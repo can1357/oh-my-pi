@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Rewinding or forking a conversation in place no longer keeps discarded transcript rows in memory through the old branch ([#23033](https://github.com/can1357/oh-my-pi/pull/23033) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

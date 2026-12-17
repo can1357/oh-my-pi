@@ -1143,7 +1143,7 @@ export class UiHelpers {
 		// The first dropped message that draws is where the cut goes.
 		for (let i = common; i < shown.length; i++) {
 			const message = shown[i]!;
-			if (message.role !== "custom" || message.display) return this.#truncateAt(message, context);
+			if (message.role !== "custom" || message.display) return this.#truncateAt(message, context, shown);
 		}
 		return true;
 	}
@@ -1164,11 +1164,32 @@ export class UiHelpers {
 	}
 
 	/** Drop the blocks at/after `message`'s, leaving the transcript `context` draws. */
-	#truncateAt(message: AgentMessage, context: SessionContext): boolean {
+	#truncateAt(
+		message: AgentMessage,
+		context: SessionContext,
+		shown: readonly AgentMessage[] = context.messages,
+	): boolean {
 		const ctx = this.ctx;
 		const cut = ctx.transcriptBlocks.get(message);
 		if (!cut || !ctx.shell.transcript.blocks().includes(cut)) return false;
 		if (!ctx.shell.transcript.truncate(cut, { replay: false })) return false;
+		// The session tree keeps discarded messages alive. Preserve live entry keys for
+		// /btw anchors even when the transcript rewrites an assistant's unpaired calls.
+		const live = new Set(ctx.shell.transcript.blocks());
+		const kept = new WeakMap<AgentMessage, TranscriptBlock>();
+		for (const entry of ctx.sessionManager.getBranchView()) {
+			if (entry.type !== "message") continue;
+			const block = ctx.transcriptBlocks.get(entry.message);
+			if (block && live.has(block)) kept.set(entry.message, block);
+		}
+		// A fork can copy the surviving messages. Keep their new identities too.
+		for (let i = 0; i < context.messages.length && i < shown.length; i++) {
+			const current = context.messages[i]!;
+			if (kept.has(current)) continue;
+			const block = ctx.transcriptBlocks.get(shown[i]!);
+			if (block && live.has(block)) kept.set(current, block);
+		}
+		ctx.transcriptBlocks = kept;
 		// Reseed the cache-invalidation baseline from the surviving transcript
 		// (mirrors the replay path's billed-usage rule).
 		let baseline: Usage | undefined;
