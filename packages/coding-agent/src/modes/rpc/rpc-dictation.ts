@@ -14,6 +14,7 @@ interface Capture {
 	volatile: string;
 	lastPreview: string;
 	error?: string;
+	warning?: string;
 	stopping: boolean;
 	ended: boolean;
 	startDone: Promise<void>;
@@ -104,6 +105,9 @@ export class RpcDictationBridge {
 			clearStatus: () => {},
 			showWarning: message => {
 				if (!capture.ended) capture.error = message;
+			},
+			showAdvisory: message => {
+				if (!capture.ended) capture.warning = message;
 			},
 			onStateChange: state => {
 				if (capture.ended) return;
