@@ -726,6 +726,40 @@ describe("speech worker host", () => {
 		await client.terminate();
 	}, 30_000);
 
+	it("flushes a keep-disable before ordinary terminate while open is pending, keeping persistence when still enabled", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ openGate: gate.promise });
+		client.syncKeepLoaded(true);
+		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
+		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await yieldMacrotask();
+		expect(fake.openRequests).toHaveLength(1);
+
+		client.syncKeepLoaded(false);
+		const terminating = client.terminate();
+		gate.resolve();
+		expect(await warm).toBe(false);
+		await terminating;
+		for (let i = 0; i < 4; i++) await yieldMacrotask();
+		expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
+		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
+
+		// With keepLoaded still enabled, an ordinary terminate() before open resolves leaves the unit persisted.
+		const keepGate = Promise.withResolvers<void>();
+		const keptClient = startClient({ openGate: keepGate.promise });
+		keptClient.syncKeepLoaded(true);
+		const keptWarm = keptClient.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
+		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await yieldMacrotask();
+		expect(fake.openRequests).toHaveLength(1);
+
+		const keptTerminating = keptClient.terminate();
+		keepGate.resolve();
+		expect(await keptWarm).toBe(false);
+		await keptTerminating;
+		for (let i = 0; i < 4; i++) await yieldMacrotask();
+		expect(fake.keepCalls).toEqual([]);
+		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "persist" } });
+	}, 30_000);
+
 	it("does not send a queued warm request aborted while its open is pending", async () => {
 		const gate = Promise.withResolvers<void>();
 		const client = startClient({ openGate: gate.promise });
