@@ -26,8 +26,12 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
-import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import {
+	providerAccessOff,
+	providerDisplayName,
+	providerManageUrl,
+	providerRequiredScope,
+} from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	buildSessionModelScope,
 	CHAT_MODEL_ROLE_IDS,
@@ -773,10 +777,7 @@ export class ModelHubState {
 		const providerEntryOf = (providerId: string, isLocked: boolean): SidebarEntry => ({
 			id: `provider:${providerId}`,
 			kind: "provider",
-			// A locked provider has no linked account yet, so only unlocked ones take the connected name.
-			label: isLocked
-				? providerId
-				: `${connectedProviderName(providerId)}${this.accessOff(providerId) ? " (off)" : ""}`,
+			label: `${providerDisplayName(providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
 			providerId,
 			locked: isLocked,
 			...(isLocked ? {} : { annotation: String(available.get(providerId) ?? 0) }),

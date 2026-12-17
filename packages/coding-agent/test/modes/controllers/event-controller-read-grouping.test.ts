@@ -4,20 +4,23 @@
  * Only a completion rendering visible content (non-empty text/thinking) breaks the run.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import {
-	cfgDisplayShowTokenUsage,
+	cfgDisplayUsageItems,
 	cfgTerminalShowImages,
 	cfgTuiMaxInlineImageRows,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { AssistantView, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { isSettled } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { TSP_KINDS } from "@oh-my-pi/pi-wire";
 import { initTheme } from "../../../src/ui/theme/service";
 import { followInlineImageLimits } from "../../../src/ui/transcript/messages/image";
@@ -86,7 +89,7 @@ const header = (group: PendingTool | undefined) =>
 
 /** A completed turn with token usage shown. */
 async function usageTurn(content: Block[]) {
-	cfgDisplayShowTokenUsage.set(settings, true);
+	cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 	const fixture = setup();
 	const message = codex(content);
 	message.usage = { ...zeroUsage, input: 1234, output: 7, totalTokens: 1241 };
@@ -151,11 +154,16 @@ describe("EventController read-group accretion", () => {
 	});
 
 	it("sends the same deduplicated read gallery live and on replay, its files as chips, else previews by path", async () => {
+		using dir = TempDir.createSync("omp-read-gallery-");
+		const svg = path.join(dir.path(), "curve.svg");
+		const source = '<svg viewBox="0 0 16 16"><path stroke="currentColor" d="M1 14Q8 1 15 3"/></svg>';
+		await Bun.write(svg, source);
 		const picture = "/tmp/grouped picture.png";
 		const pdf = "/tmp/grouped document.pdf";
 		const reads: readonly Pick<ToolResultMessage, "toolCallId" | "content" | "details">[] = [
 			{ toolCallId: "first", content: [image], details: { mediaPath: picture } },
 			{ toolCallId: "second", content: [image], details: { mediaPath: picture } },
+			{ toolCallId: "svg", content: [{ type: "text", text: source }], details: { mediaPath: svg } },
 			{ toolCallId: "pdf", content: [{ type: "text", text: "Extracted page" }], details: { mediaPath: pdf } },
 			{ toolCallId: "blob", content: [image], details: {} },
 		];
@@ -176,21 +184,20 @@ describe("EventController read-group accretion", () => {
 				.map(child => describeTree(child, env));
 		const blob = expect.any(String);
 		// One tile per file, however often it was read; a nameless image is "Image" and opens nothing.
-		const tile = (key: string, alt: string, file?: string) => ({
+		const tile = (key: string, alt: string, file?: string, size: { w?: number; h?: number } = { w: 1, h: 1 }) => ({
 			k: "image",
 			key,
 			p: {
 				role: "omp.reads.image",
 				blob,
-				w: 1,
-				h: 1,
+				...size,
 				alt,
 				...(file ? { href: Bun.pathToFileURL(file).href, actions: { menu: ["open"] } } : {}),
 				hovercard: {
 					k: "col",
 					p: { role: "omp.reads.peek" },
 					c: [
-						{ k: "image", p: { blob, w: 1, h: 1, alt } },
+						{ k: "image", p: { blob, ...size, alt } },
 						{ k: "text", p: { text: file ?? alt, truncate: "middle" } },
 					],
 				},
@@ -206,7 +213,11 @@ describe("EventController read-group accretion", () => {
 					k: "row",
 					key: "images",
 					p: { role: "omp.reads.images", wrap: true },
-					c: [tile("first:0", "grouped picture.png", picture), tile("blob:0", "Image")],
+					c: [
+						tile("first:0", "grouped picture.png", picture),
+						tile("svg:0", "curve.svg", svg, {}),
+						tile("blob:0", "Image"),
+					],
 				},
 				...(files
 					? [{ k: "row", key: "files", p: { role: "omp.reads.files", gap: "sm", wrap: true }, c: [files] }]

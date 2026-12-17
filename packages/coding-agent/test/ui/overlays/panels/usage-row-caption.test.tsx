@@ -10,11 +10,13 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { UsageRow } from "../../../../src/ui/overlays/panels/usage-row";
 import { STEP_SUMMARY_MARKER } from "../../../../src/utils/caption";
+import { USAGE_ITEMS } from "../../../../src/modes/view-model/overlays/usage-row";
 import { nodeText } from "../../../helpers/transcript-text";
 
 const env = staticEnvironment(loadThemeSync("dark"), { now: 0 });
 const USAGE = { input: 100, output: 500, cacheRead: 0, cacheWrite: 0 };
 const STAMP = new Date(2026, 0, 1, 18, 5, 9).getTime();
+const ALL_USAGE = new Set(USAGE_ITEMS);
 
 interface Tree {
 	readonly k: string;
@@ -27,7 +29,13 @@ function mount() {
 	const holder = createRoot(
 		() =>
 			(
-				<col>{(<UsageRow usage={USAGE} durationMs={2000} timestamp={STAMP} summary={summary} />) as JSXNode}</col>
+				<col>
+					{
+						(
+							<UsageRow usage={USAGE} durationMs={2000} timestamp={STAMP} summary={summary} items={ALL_USAGE} />
+						) as JSXNode
+					}
+				</col>
 			) as unknown,
 	) as UiNode;
 	const block = (): UiNode => {
