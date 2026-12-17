@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
+- `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
+- Advisor reviews now use the thinking budgets and Kimi API format you set, and still use each model's own budget when you have not set one ([#22842](https://github.com/can1357/oh-my-pi/pull/22842) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
@@ -25,9 +31,6 @@
 
 ### Fixed
 
-- `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
-- `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
-- Advisor reviews now use the thinking budgets and Kimi API format you set, and still use each model's own budget when you have not set one ([#22842](https://github.com/can1357/oh-my-pi/pull/22842) by [@eggpeat](https://github.com/eggpeat))
 - History search (Ctrl+R) no longer lags while you type in a large history: results update once you pause, and the sheet keeps its height as the matches narrow.
 - Fixed the browser relay cursor lagging during drags and showing “Dragging” after a drag was canceled ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
 - Spawning an `m<N>` agent for a model tagged with `^` no longer silently falls back to the session model when the requested model is unavailable. The error names the model and tells you which `/login` to run if sign-in has expired.
