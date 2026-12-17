@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
