@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Spotlight's compacted view of a fixed-width table keeps an empty cell in its column instead of shifting later values left, and leaves the table as printed when its columns don't line up ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
+- `@` completion no longer lists a running session twice, once as a peer and once from history
+- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
@@ -25,9 +31,6 @@
 
 ### Fixed
 
-- Spotlight's compacted view of a fixed-width table keeps an empty cell in its column instead of shifting later values left, and leaves the table as printed when its columns don't line up ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
-- `@` completion no longer lists a running session twice, once as a peer and once from history
-- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 - History search (Ctrl+R) no longer lags while you type in a large history: results update once you pause, and the sheet keeps its height as the matches narrow.
 - Fixed the browser relay cursor lagging during drags and showing “Dragging” after a drag was canceled ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
 - Spawning an `m<N>` agent for a model tagged with `^` no longer silently falls back to the session model when the requested model is unavailable. The error names the model and tells you which `/login` to run if sign-in has expired.
