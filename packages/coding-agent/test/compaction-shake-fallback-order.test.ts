@@ -6,10 +6,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
+import type { CompactionMethod, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/compaction/types";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { ShakeResult } from "@oh-my-pi/pi-coding-agent/session/shake-types";
 
 const CONTEXT_WINDOW = 100_000;
 const THRESHOLD = 50_000;
@@ -125,6 +124,9 @@ describe("auto-compaction fallback after a failed shake", () => {
 			recordAnchoredHistoryRewrite: () => {},
 			getContextBreakdown: () => undefined,
 			getContextUsage: () => undefined,
+			conversationReasoningPolicy: () => ({ forceReasoningOff: false, omitDemotedReasoning: false }),
+			isSpotlightCompactionAvailable: () => false,
+			offersSpotlightCompaction: () => false,
 			shake: async (): Promise<ShakeResult> => {
 				shakeCalls++;
 				// Reclaims a little, but the context stays above the recovery band:
