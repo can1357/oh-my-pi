@@ -52,7 +52,7 @@ import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/to
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { getConfigRootDir, getPluginsDir, sanitizeText, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getPluginsDir, sanitizeText, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
@@ -511,8 +511,7 @@ function codeActionContexts(server: FakeLspServer): Diagnostic[][] {
  */
 let lspHomeOverride: string | undefined;
 let lspOriginalHome: string | undefined;
-let lspOriginalAgentDir: string | undefined;
-const lspFallbackAgentDir = path.join(getConfigRootDir(), "agent");
+let lspRestoreDirs: (() => void) | undefined;
 
 beforeEach(() => {
 	lspOriginalHome = process.env.HOME;
@@ -522,13 +521,13 @@ beforeEach(() => {
 	// var alone does not redirect the config walk.
 	vi.spyOn(os, "homedir").mockReturnValue(lspHomeOverride);
 	// The agent directory resolves once at import. The home override alone leaves it on the real one.
-	lspOriginalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	lspRestoreDirs = __saveDirsForTests();
 	setAgentDir(path.join(lspHomeOverride, ".omp", "agent"));
 });
 
 afterEach(() => {
-	setAgentDir(lspOriginalAgentDir ?? lspFallbackAgentDir);
-	if (lspOriginalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	lspRestoreDirs?.();
+	lspRestoreDirs = undefined;
 	if (lspOriginalHome === undefined) delete process.env.HOME;
 	else process.env.HOME = lspOriginalHome;
 	if (lspHomeOverride) fs.rmSync(lspHomeOverride, { recursive: true, force: true });
