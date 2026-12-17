@@ -380,6 +380,7 @@ describe("daemon speech keepLoaded", () => {
 		});
 		expect(applied.result).toEqual({ applied: true });
 		expect(unitById(table, opened.unit.id)).toMatchObject({ leases: 1, policy: { hold: "leases" } });
+		useFakeTimers();
 		await table.release(other, leased.lease!);
 		expect(unitById(table, opened.unit.id).idleAt).toBe(Date.now() + SHORT_IDLE_MS);
 	}, 30_000);
