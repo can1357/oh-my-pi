@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { openrouterModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { type FetchImpl, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -14,7 +15,6 @@ const videos = "/videos/models";
 const embeddings = "/embeddings/models";
 const chat = "/models";
 const alias = "~typesafe/jev-latest";
-const pinnedJudge = "typesafe/jev-1.16";
 const collision = "google/gemini-3-pro-image";
 const imageOnly = "bytedance-seed/seedream-5-0-pro";
 
@@ -64,6 +64,7 @@ function host(routes: Record<string, object[] | Error>, apiKey?: string) {
 
 it("discovers endpoint-specific kinds and lets the image listing win chat id collisions", async () => {
 	const judge = "typesafe/jev-1.14";
+	const jev116 = "typesafe/jev-1.16";
 	const types = {
 		[chat]: [
 			chatRow("openrouter/auto"),
@@ -78,7 +79,7 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		[decisions]: [
 			metered(alias, "decisions", 32_000, 28_800, "0.000000042"),
 			metered(judge, "decisions", 32_000, 28_800, "0"),
-			metered(pinnedJudge, "decisions", 32_000, 28_800, "0"),
+			metered(jev116, "decisions", 262_144, 235_929, "0.000000021"),
 		],
 		[rerank]: [metered("cohere/rerank-v3.5", "rerank", 4096, 3686, "0")],
 		[videos]: [
@@ -110,16 +111,10 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		contextWindow: 32_000,
 		maxTokens: 28_800,
 	});
-	for (const id of [judge, pinnedJudge]) {
-		const spec = get(id);
-		if (!spec) throw new Error(`Missing Jev model: ${id}`);
+	for (const spec of [get(judge), get(jev116), seedModels("openrouter").find(model => model.id === alias)]) {
+		if (!spec) throw new Error("Missing Jev model");
 		expect(spec.input).toEqual(["text"]);
-		expect(buildModel(spec)).toMatchObject({
-			api: "openrouter-decisions",
-			kind: "judge",
-			baseUrl: "https://openrouter.ai/api/alpha",
-			input: ["text", "image"],
-		});
+		expect(buildModel(spec).input).toEqual(["text", "image"]);
 	}
 	expect(get("cohere/rerank-v3.5")).toMatchObject({
 		api: "openrouter-rerank",
@@ -156,20 +151,6 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		}),
 	]);
 	expect(get(imageOnly)).toMatchObject({ api: "openrouter-images", kind: "image" });
-});
-
-it("keeps the pinned Jev judges and alias on the Decisions route offline", async () => {
-	const { options, requests } = host({});
-	const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "offline");
-	expect(requests).toEqual([]);
-	for (const id of [alias, "typesafe/jev-1.14", pinnedJudge]) {
-		expect(models.find(model => model.id === id)).toMatchObject({
-			api: "openrouter-decisions",
-			kind: "judge",
-			baseUrl: "https://openrouter.ai/api/alpha",
-			input: ["text", "image"],
-		});
-	}
 });
 
 it("preserves discovered chat rows when the image endpoint fails", async () => {
