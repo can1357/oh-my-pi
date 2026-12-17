@@ -16,7 +16,7 @@ import { outputMeta } from "../tools/output-meta";
 import type { PythonExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
-import { cfgPythonInterpreter, cfgPythonKernelMode } from "../eval/settings";
+import { cfgPythonInterpreter, cfgPythonKernelIdleTtlMs, cfgPythonKernelMode } from "../eval/settings";
 
 /** Capabilities the eval runner borrows from its owning session. */
 export interface EvalRunnerHost {
@@ -82,6 +82,7 @@ export class EvalRunner {
 				sessionId: namespacePythonSessionId(this.getSessionId()),
 				kernelOwnerId: this.#kernelOwnerId,
 				kernelMode: cfgPythonKernelMode.get(this.#host.settings),
+				kernelIdleTtlMs: Math.trunc(Number(cfgPythonKernelIdleTtlMs.get(this.#host.settings)) || 0),
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
 				settings: this.#host.settings,
 				onChunk,
