@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OTLP metrics from concurrent `omp` processes landing on the same series: each process exports its own `service.instance.id`, and usage metrics no longer carry the per-spawn `omp.gen_ai.agent.id` label ([#10840](https://github.com/can1357/oh-my-pi/issues/10840), [#19961](https://github.com/can1357/oh-my-pi/pull/19961) by [@JamieJ5926](https://github.com/JamieJ5926))
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
