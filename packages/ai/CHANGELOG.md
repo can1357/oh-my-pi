@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed tool calls failing with "expected string, received function" when they omit an optional argument named like a built-in object member such as `toString` or `constructor` ([#23293](https://github.com/can1357/oh-my-pi/issues/23293)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
