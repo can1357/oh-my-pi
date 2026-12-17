@@ -1,0 +1,197 @@
+/**
+ * Cloud browser vendors as a transport for the browser tool (`browser.provider`). omp creates a session through the
+ * vendor's REST API, drives it over CDP like any connected browser, and releases it when the browser handle is
+ * disposed (the last tab closed, the session ended) or omp exits: a vendor bills a session until it is released or
+ * times out. The browser tool's tab API is unchanged; nothing is routed between vendors.
+ */
+import { type AuthStorage, resolveApiKeyOnce } from "@oh-my-pi/pi-ai";
+import { $env, errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { ToolError } from "../../tool-errors";
+import { browserUseProvider } from "./browser-use";
+import { browserbaseProvider } from "./browserbase";
+import {
+	CloudApiError,
+	type CloudBrowserProvider,
+	type CloudBrowserProviderId,
+	type CloudFetch,
+	type CloudProfileStore,
+	fileProfileStore,
+} from "./common";
+import { kernelProvider } from "./kernel";
+import { steelProvider } from "./steel";
+
+export { CLOUD_BROWSER_PROVIDERS, type CloudBrowserProviderId } from "./common";
+
+const PROVIDERS: Record<CloudBrowserProviderId, CloudBrowserProvider> = {
+	steel: steelProvider,
+	browserbase: browserbaseProvider,
+	kernel: kernelProvider,
+	"browser-use": browserUseProvider,
+};
+
+export function cloudProviderLabel(id: CloudBrowserProviderId): string {
+	return PROVIDERS[id].label;
+}
+
+/** The vendor account a session is created under: its API key and endpoint. */
+export interface CloudCredential {
+	provider: CloudBrowserProviderId;
+	apiKey: string;
+	baseUrl: string;
+	/** Names the account without the key: sessions opened under one credential are never handed to another. */
+	scope: string;
+}
+
+/** A live vendor session behind a browser handle. */
+export interface CloudBrowserSession {
+	provider: CloudBrowserProviderId;
+	label: string;
+	id: string;
+	cdpUrl: string;
+	/**
+	 * The vendor's live view of the page `targetId`, where a person can watch and take over. The link grants control
+	 * of the session: it is for the user, never for tool output. Undefined when the vendor has none; never throws.
+	 */
+	liveView(targetId: string | undefined): Promise<string | undefined>;
+	/** Ends the session at the vendor. Idempotent; a failure is logged, never thrown, and retried at omp exit. */
+	release(): Promise<void>;
+}
+
+export interface OpenCloudSessionOptions {
+	authStorage?: AuthStorage;
+	signal?: AbortSignal;
+	env?: Record<string, string | undefined>;
+	fetch?: CloudFetch;
+	profiles?: CloudProfileStore;
+	/** The account to use, resolved beforehand; else the stored credential or environment variable. */
+	credential?: CloudCredential;
+	pollIntervalMs?: number;
+}
+
+/** Sessions whose release has not been confirmed. */
+const liveSessions = new Set<CloudBrowserSession>();
+/** Creates still in flight: the vendor may bill a session before omp has its id. */
+const pendingCreates = new Set<Promise<unknown>>();
+let cancelExitRelease: (() => void) | undefined;
+/** How long omp's exit waits to release sessions: a create's request timeout plus a release's, with margin. */
+const EXIT_RELEASE_DEADLINE_MS = 45_000;
+
+/**
+ * The account `provider` sessions use: a stored credential for the provider id, else its environment variable, and
+ * the API base URL. Throws when there is no key.
+ */
+export async function resolveCloudCredential(
+	provider: CloudBrowserProviderId,
+	opts: Pick<OpenCloudSessionOptions, "authStorage" | "signal" | "env"> = {},
+): Promise<CloudCredential> {
+	const vendor = PROVIDERS[provider];
+	const env = opts.env ?? $env;
+	const stored = opts.authStorage
+		? await resolveApiKeyOnce(opts.authStorage.keys.resolver(vendor.id), opts.signal)
+		: undefined;
+	const apiKey = stored || env[vendor.apiKeyEnv]?.trim();
+	if (!apiKey) {
+		throw new ToolError(
+			`browser.provider is ${JSON.stringify(provider)}, but no ${vendor.label} API key was found: set ${vendor.apiKeyEnv} or store an API key for provider "${provider}".`,
+		);
+	}
+	const baseUrl = (env[vendor.baseUrlEnv]?.trim() || vendor.defaultBaseUrl).replace(/\/+$/, "");
+	const scope = new Bun.CryptoHasher("sha256").update(`${provider}\n${baseUrl}\n${apiKey}`).digest("hex").slice(0, 16);
+	return { provider, apiKey, baseUrl, scope };
+}
+
+/**
+ * Create a session at `provider`, starting from (and saving back to) `profile` when set. The create request is not
+ * tied to `opts.signal`: dropping its response would leave a session omp cannot release, billed until the vendor's
+ * timeout. A caller that aborted meanwhile disposes the handle, which releases the session. omp's exit waits for
+ * creates in flight and releases what they made.
+ */
+export async function openCloudBrowserSession(
+	provider: CloudBrowserProviderId,
+	profile: string | undefined,
+	opts: OpenCloudSessionOptions = {},
+): Promise<CloudBrowserSession> {
+	const vendor = PROVIDERS[provider];
+	const env = opts.env ?? $env;
+	const credential = opts.credential ?? (await resolveCloudCredential(provider, { ...opts, env }));
+	const { apiKey } = credential;
+	cancelExitRelease ??= postmortem.register(
+		"browser-cloud-sessions",
+		async () => {
+			await releaseCloudBrowserSessions();
+		},
+		// Past postmortem's 10 s pass: a create may still wait out its 30 s request timeout, then the 10 s release.
+		{ exitOnly: true, deadlineMs: EXIT_RELEASE_DEADLINE_MS, waitMessage: "Releasing cloud browser sessions" },
+	);
+	const opening = (async () => {
+		const created = await vendor.create({
+			apiKey,
+			baseUrl: credential.baseUrl,
+			profile,
+			profiles: opts.profiles ?? fileProfileStore(),
+			fetch: opts.fetch ?? fetch,
+			env,
+			pollIntervalMs: opts.pollIntervalMs ?? 1_000,
+		});
+		let ended = false;
+		let releasing: Promise<void> | undefined;
+		const session: CloudBrowserSession = {
+			provider,
+			label: vendor.label,
+			id: created.id,
+			cdpUrl: created.cdpUrl,
+			async liveView(targetId) {
+				try {
+					// The link is the user's handoff; the account key must never ride along in it.
+					return (await created.liveView(targetId))?.replaceAll(apiKey, "[redacted]");
+				} catch (err) {
+					// The session works without its live view; the user just gets no link.
+					logger.debug(`${vendor.label} live view lookup failed`, { error: errorMessage(err) });
+					return undefined;
+				}
+			},
+			release() {
+				if (ended) return Promise.resolve();
+				// Concurrent calls share one request; a failed one leaves the session for the next call or omp's exit.
+				releasing ??= (async () => {
+					try {
+						await created.release();
+						ended = true;
+					} catch (err) {
+						// Already ended at the vendor (its own timeout, a release that landed but timed out here).
+						if (err instanceof CloudApiError && (err.status === 404 || err.status === 410)) ended = true;
+						else {
+							logger.warn(
+								`Failed to release the ${vendor.label} browser session; it bills until released or timed out`,
+								{ session: created.id, error: errorMessage(err) },
+							);
+						}
+					} finally {
+						if (ended) liveSessions.delete(session);
+						releasing = undefined;
+					}
+				})();
+				return releasing;
+			},
+		};
+		liveSessions.add(session);
+		return session;
+	})();
+	pendingCreates.add(opening);
+	try {
+		return await opening;
+	} finally {
+		pendingCreates.delete(opening);
+	}
+}
+
+/**
+ * Release every vendor session whose release is unconfirmed, after the creates in flight settle; returns how many
+ * there were. Runs at omp exit.
+ */
+export async function releaseCloudBrowserSessions(): Promise<number> {
+	await Promise.allSettled(pendingCreates);
+	const open = [...liveSessions];
+	await Promise.all(open.map(session => session.release()));
+	return open.length;
+}
