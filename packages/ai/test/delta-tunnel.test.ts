@@ -154,7 +154,7 @@ interface Endpoint {
 	wsBytes: number;
 	/** Abort signals of the routed requests. */
 	signals: AbortSignal[];
-	/** While set, a reply stops after its first event until this resolves: keeps a turn in flight. */
+	/** A reply to a request arriving while this is set stops after its first event until it resolves: keeps a turn in flight. */
 	gate?: Promise<void>;
 	tunnel: AuthGatewayTunnel;
 }
@@ -169,6 +169,7 @@ function aborted(signal: AbortSignal): Promise<void> {
 /** A provider endpoint serving `/v1/messages` over HTTP and through the gateway's tunnel server. */
 function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 	const route = async (req: Request): Promise<Response> => {
+		const gate = endpoint.gate;
 		endpoint.bodies.push(new Uint8Array(await req.arrayBuffer()));
 		endpoint.signals.push(req.signal);
 		endpoint.headers.push(req.headers);
@@ -178,7 +179,7 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 		let emitted = 0;
 		const stream = new ReadableStream<Uint8Array>({
 			async pull(controller) {
-				if (emitted > 0 && endpoint.gate) await endpoint.gate;
+				if (emitted > 0 && gate) await gate;
 				const next = events[emitted++];
 				if (next === undefined) return controller.close();
 				controller.enqueue(ENCODER.encode(next));
@@ -377,6 +378,67 @@ describe("delta tunnel against the gateway tunnel server", () => {
 		expect(endpoint.httpCalls).toBe(0);
 		// The anchor outlived the cancelled turn: the identical body costs a few dozen bytes.
 		expect(endpoint.wsBytes - full).toBeLessThan(full / 20);
+	});
+
+	it("waits for the session's previous response to end instead of leaving the tunnel, when its consumer stopped reading", async () => {
+		const endpoint = startEndpoint();
+		const client = tunneled();
+		const body = requestBody([{ role: "user", content: [{ type: "text", text: prose(20_000) }] }]);
+		const end = Promise.withResolvers<void>();
+		endpoint.gate = end.promise;
+		endpoint.replies.push(["data: terminal\n\n"]);
+		const first = await post(client.fetch, endpoint.url, body);
+		const reader = (first.body as ReadableStream<Uint8Array>).getReader();
+		expect(Buffer.from((await reader.read()).value ?? []).toString()).toBe("data: terminal\n\n");
+		// The consumer is done with the turn here: it neither reads on nor cancels.
+		const full = client.sessions.wireRequestBytes;
+
+		endpoint.gate = undefined;
+		endpoint.replies.push(["data: next\n\n"]);
+		const next = post(client.fetch, endpoint.url, body);
+		await new Promise(resolve => setImmediate(resolve));
+		end.resolve();
+		expect(await (await next).text()).toBe("data: next\n\n");
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.upgrades).toBe(1);
+		expect(client.sessions.wireRequestBytes - full).toBeLessThan(400);
+	});
+
+	it("sends a turn over HTTP once the previous response has stayed open past the bound", async () => {
+		const endpoint = startEndpoint();
+		// A real timer: the bound itself is what this covers, shortened from 3 s.
+		const sessions = new DeltaTunnelSessions(30);
+		cleanups.push(() => sessions.close());
+		const fetchImpl = tunnelFetch(fetch, { url: `${endpoint.url}/v1/tunnel` }, sessions);
+		endpoint.gate = Promise.withResolvers<void>().promise;
+		endpoint.replies.push(["data: streaming\n\n", "data: never\n\n"]);
+		const streaming = await post(fetchImpl, endpoint.url, "{}");
+		const reader = (streaming.body as ReadableStream<Uint8Array>).getReader();
+		expect(Buffer.from((await reader.read()).value ?? []).toString()).toBe("data: streaming\n\n");
+
+		endpoint.gate = undefined;
+		endpoint.replies.push(["data: over http\n\n"]);
+		const concurrent = await post(fetchImpl, endpoint.url, "{}");
+		expect(await concurrent.text()).toBe("data: over http\n\n");
+		expect(endpoint.httpCalls).toBe(1);
+		expect(endpoint.upgrades).toBe(1);
+	});
+
+	it("stops waiting for the previous response when the waiting request is aborted", async () => {
+		const endpoint = startEndpoint();
+		const client = tunneled();
+		endpoint.gate = Promise.withResolvers<void>().promise;
+		endpoint.replies.push(["data: streaming\n\n", "data: never\n\n"]);
+		const streaming = await post(client.fetch, endpoint.url, "{}");
+		const reader = (streaming.body as ReadableStream<Uint8Array>).getReader();
+		await reader.read();
+
+		const abort = new AbortController();
+		const waiting = post(client.fetch, endpoint.url, "{}", { signal: abort.signal });
+		abort.abort(new Error("gave up"));
+		await expect(waiting).rejects.toThrow("gave up");
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.bodies.length).toBe(1);
 	});
 });
 
@@ -909,6 +971,70 @@ describe("stencil provider delta tunnel", () => {
 			expect(Buffer.from(endpoint.bodies[1]).equals(Buffer.from(endpoint.bodies[0]))).toBe(true);
 		});
 	}
+
+	it("anthropic-messages: back-to-back turns all ride the tunnel, though the provider returns at message_stop before the response ends", async () => {
+		const endpoint = startEndpoint();
+		const model = stencilModel(endpoint.url, "anthropic/claude-test", "anthropic-messages");
+		const sessions = new DeltaTunnelSessions();
+		cleanups.push(() => sessions.close());
+		let httpFallbacks = 0;
+		const tunnel = tunnelFetch(
+			(input, init) => {
+				httpFallbacks++;
+				return fetch(input, init);
+			},
+			{ url: `${endpoint.url}/v1/tunnel` },
+			sessions,
+		);
+		const reply = textEvents("ok")
+			.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+			.join("");
+		const context: Context = { messages: [] };
+		const wire: number[] = [];
+		let previousEnd: PromiseWithResolvers<void> | undefined;
+		for (let turn = 1; turn <= 4; turn++) {
+			// Each response stays open after `message_stop` until the test ends it.
+			const end = Promise.withResolvers<void>();
+			endpoint.gate = end.promise;
+			endpoint.replies.push([reply]);
+			context.messages.push({
+				role: "user",
+				content: `turn ${turn}: ${prose(turn === 1 ? 20_000 : 300)}`,
+				timestamp: turn,
+			});
+			const dispatched = Promise.withResolvers<void>();
+			const before = sessions.wireRequestBytes;
+			const pending = completeSimple(model, context, {
+				apiKey: "sk-omp-test",
+				sessionId: "stencil-back-to-back",
+				fetch: (input, init) => {
+					dispatched.resolve();
+					return tunnel(input, init);
+				},
+			});
+			if (previousEnd) {
+				// The request has reached a session whose previous response is still open; only now does that one end.
+				await dispatched.promise;
+				await new Promise(resolve => setImmediate(resolve));
+				previousEnd.resolve();
+			}
+			const message = await pending;
+			expect(message.content).toMatchObject([{ type: "text", text: "ok" }]);
+			context.messages.push(message);
+			wire.push(sessions.wireRequestBytes - before);
+			previousEnd = end;
+		}
+		previousEnd?.resolve();
+
+		expect(httpFallbacks).toBe(0);
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.upgrades).toBe(1);
+		expect(endpoint.bodies.length).toBe(4);
+		for (let turn = 1; turn < 4; turn++) {
+			expect(endpoint.bodies[turn].length).toBeGreaterThan(20_000);
+			expect(wire[turn]).toBeLessThan(1_000);
+		}
+	});
 
 	it("uploads only the new messages on a session's second turn", async () => {
 		const endpoint = startEndpoint();

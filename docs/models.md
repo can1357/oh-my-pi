@@ -364,9 +364,10 @@ Behavior:
   (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
   the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
   refreshed token opens a new socket.
-- One socket per session id, one request at a time. A request without a session
-  id, a second request while one is streaming, and a body over the server's limit
-  go over HTTP as before.
+- One socket per session id, one request at a time. A request made while the
+  session's previous response is still ending waits for it, for up to 3 seconds. A
+  request without a session id, one whose session is still streaming after that
+  wait, and a body over the server's limit go over HTTP as before.
 - Credentials travel on the upgrade only. Of the request headers, `content-type`,
   `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
   `idempotency-key` are sent with each turn; others are dropped.

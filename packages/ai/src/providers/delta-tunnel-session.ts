@@ -38,6 +38,13 @@ const CONNECT_FAILURE_LIMIT = 2;
 const ORIGIN_COOLDOWN_MS = 5 * 60_000;
 /** How long a cancelled turn may take to end before the socket is dropped. */
 const CANCEL_DRAIN_MS = 2_000;
+/**
+ * How long a request waits for its session's previous turn to end on the wire before it goes over
+ * HTTP. A consumer returns at the terminal event, a moment before `RES_END` arrives, and the next
+ * turn must not lose the anchor to that race. The bound sits just past the 2.5 s a provider drains
+ * a finished response before aborting it, so a stuck stream costs a caller this much at most.
+ */
+const BUSY_WAIT_MS = 3_000;
 const HEARTBEAT = { intervalMs: 20_000, pongTimeoutMs: 60_000 };
 const NO_BYTES = new Uint8Array(0);
 
@@ -101,9 +108,8 @@ export class DeltaTunnelSession {
 	#limits?: TunnelHello;
 	#anchor?: TunnelAnchor;
 	#seq = 0;
-	#active = false;
 	#draining = false;
-	#settling?: Promise<void>;
+	#turnEnd?: PromiseWithResolvers<void>;
 
 	constructor(
 		url: string,
@@ -153,17 +159,22 @@ export class DeltaTunnelSession {
 
 	/** Whether a request is connecting, in flight, or still streaming its response. */
 	get busy(): boolean {
-		return this.#active;
+		return this.#turnEnd !== undefined;
 	}
 
-	/** Resolves when a cancelled turn has ended and the socket is free again; undefined otherwise. */
-	get settling(): Promise<void> | undefined {
-		return this.#settling;
+	/** Resolves when the turn in flight has ended and the socket is free again; undefined while idle. */
+	get turnEnd(): Promise<void> | undefined {
+		return this.#turnEnd?.promise;
+	}
+
+	#endTurn(): void {
+		this.#turnEnd?.resolve();
+		this.#turnEnd = undefined;
 	}
 
 	/** Whether the socket can take another request. */
 	get reusable(): boolean {
-		return !this.#active && !this.#draining && this.connection.isHealthyForReuse();
+		return !this.#turnEnd && !this.#draining && this.connection.isHealthyForReuse();
 	}
 
 	/** How long the server keeps this socket without a request; undefined before `HELLO`. */
@@ -201,8 +212,8 @@ export class DeltaTunnelSession {
 			onSend?: (wireBytes: number) => void;
 		},
 	): Promise<DeltaTunnelResponse> {
-		if (this.#active) throw new DeltaTunnelUnsentError("refused", "tunnel request already in progress");
-		this.#active = true;
+		if (this.#turnEnd) throw new DeltaTunnelUnsentError("refused", "tunnel request already in progress");
+		this.#turnEnd = Promise.withResolvers<void>();
 		let handedOff = false;
 		const signal = request.signal;
 		// Before RES_HEAD an abort drops the socket: the server cancels with it and nothing is left to drain.
@@ -316,7 +327,7 @@ export class DeltaTunnelSession {
 		} finally {
 			if (!handedOff) {
 				signal?.removeEventListener("abort", onAbort);
-				this.#active = false;
+				this.#endTurn();
 			}
 		}
 	}
@@ -330,11 +341,9 @@ export class DeltaTunnelSession {
 	): ReadableStream<Uint8Array> {
 		let cancelled = false;
 		let cancelTimer: NodeJS.Timeout | undefined;
-		const settled = Promise.withResolvers<void>();
 		const cancel = (): void => {
 			if (cancelled) return;
 			cancelled = true;
-			this.#settling = settled.promise;
 			try {
 				this.connection.sendControl({ type: "cancel", lane: 0, seq });
 			} catch {
@@ -432,9 +441,7 @@ export class DeltaTunnelSession {
 					} finally {
 						clearTimeout(cancelTimer);
 						if (onAbort) signal?.removeEventListener("abort", onAbort);
-						this.#active = false;
-						this.#settling = undefined;
-						settled.resolve();
+						this.#endTurn();
 						this.onIdle?.();
 					}
 				};
@@ -490,6 +497,9 @@ export class DeltaTunnelSessions {
 	#cooldownUntil = new Map<string, number>();
 	#unregisterCleanup?: () => void;
 
+	/** @param busyWaitMs How long a request waits for its session's previous turn to end before using HTTP. */
+	constructor(readonly busyWaitMs = BUSY_WAIT_MS) {}
+
 	/** Wire bytes of the requests sent so far, for diagnostics and tests. */
 	wireRequestBytes = 0;
 
@@ -527,11 +537,26 @@ export class DeltaTunnelSessions {
 		request: DeltaTunnelRequest,
 		mayRetry: boolean,
 	): Promise<DeltaTunnelResponse | null> {
+		const turnEnd = entry.pooled?.session.turnEnd;
+		if (turnEnd) {
+			// A session's turns follow one another: the previous one is finished for its consumer, or
+			// just cancelled, and its end is about to arrive. Waiting keeps the socket and its anchor.
+			const signal = request.signal;
+			signal?.throwIfAborted();
+			const bound = Promise.withResolvers<void>();
+			const timer = setTimeout(bound.resolve, this.busyWaitMs);
+			const onAbort = (): void => bound.reject(signal?.reason);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				await Promise.race([turnEnd, bound.promise]);
+			} finally {
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+			}
+		}
 		let pooled = entry.pooled;
 		if (pooled) {
-			// A turn the caller just cancelled is about to end; wait for it rather than abandon the anchor.
-			await pooled.session.settling;
-			// A second request of the same session while one is in flight goes over HTTP.
+			// Still streaming past the bound, or taken by another waiter: a concurrent request goes over HTTP.
 			if (pooled.session.busy) return null;
 			clearTimeout(pooled.timer);
 			if (!pooled.session.reusable || !sameHeaders(pooled.session.headers, scope.headers)) {
