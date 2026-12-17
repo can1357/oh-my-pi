@@ -66,7 +66,8 @@ export type ModelWorkerMessage<Outbound> = Exclude<Outbound, { type: "log" | "pr
 
 /** Ordered sender bound to one tunnel; messages sent before it connects are delivered once it does. */
 export interface ModelWorkerSender<Inbound> {
-	send(message: Inbound): void;
+	/** `isLive` gates a queued send: the frame is skipped when the request was aborted or settled while waiting. */
+	send(message: Inbound, isLive?: () => boolean): void;
 }
 
 export interface ModelWorkerHostOptions<Outbound, Request> {
@@ -172,13 +173,15 @@ export class ModelWorkerHost<
 	ensureWorker(): ModelWorkerSender<Inbound> {
 		const connection = this.#connect();
 		return {
-			send: message => {
+			send: (message, isLive = () => true) => {
 				this.#holdWhileBusy();
 				void connection.then(
 					open => {
 						void open.serial
 							.run(async () => {
+								if (!isLive()) return;
 								await this.#alignKeep(open);
+								if (!isLive()) return;
 								open.writer.write(encodeMessage(message));
 							})
 							.catch(error => {
@@ -264,7 +267,7 @@ export class ModelWorkerHost<
 		};
 		signal?.addEventListener("abort", abort, { once: true });
 		try {
-			worker.send(message(id));
+			worker.send(message(id), () => this.pending.has(id));
 			return await promise;
 		} finally {
 			signal?.removeEventListener("abort", abort);
