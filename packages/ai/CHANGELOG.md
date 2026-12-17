@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Native judges now reject a yes/no probability outside 0 to 1, so the judgment falls back to the next judge instead of returning and caching it ([#NNNNN](https://github.com/can1357/oh-my-pi/pull/NNNNN) by [@Xytronix](https://github.com/Xytronix)).
-- A rejected native judgment response now reports the usage its provider billed through `onPartialUsage`, including a failing chunk of a split judgment ([#NNNNN](https://github.com/can1357/oh-my-pi/pull/NNNNN) by [@Xytronix](https://github.com/Xytronix)).
+- Native judges now reject a yes/no probability outside 0 to 1, so the judgment falls back to the next judge instead of returning and caching it ([#23231](https://github.com/can1357/oh-my-pi/pull/23231) by [@Xytronix](https://github.com/Xytronix)).
+- A rejected native judgment response now reports the usage its provider billed through `onPartialUsage`, including a failing chunk of a split judgment ([#23231](https://github.com/can1357/oh-my-pi/pull/23231) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.7.1] - 2026-12-17
 
