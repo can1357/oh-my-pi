@@ -1264,9 +1264,9 @@ async function rewriteLegacyExtensionSource(
 	sources?: ExtensionGraphSources,
 ): Promise<string> {
 	if (sources?.isPlainLeafEntry(importerPath, source)) return source;
-	// Compiled mode completes the override map from the build-supplied module
-	// keys on first use; every rewrite path must see the full map.
-	await ensureLegacyPiOverridesReady();
+	if (sourceMayTriggerSyncLegacyResolve(source)) {
+		await ensureLegacyPiOverridesReady();
+	}
 	const analysis = sources ? await sources.analyze(importerPath) : getExtensionSourceAnalysis(source, importerPath);
 	const references = analysis.references;
 	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
@@ -1278,6 +1278,10 @@ async function rewriteLegacyExtensionSource(
 		let replacement: string | null = null;
 		const remappedSpecifier = remapLegacyPiSpecifier(specifier);
 		if (remappedSpecifier) {
+			// Compiled mode completes the override map from the build-supplied module
+			// keys on first legacy-specifier use instead of eagerly loading them for
+			// extensions that only import standard/relative modules.
+			await ensureLegacyPiOverridesReady();
 			try {
 				replacement = toImportSpecifier(resolveCanonicalPiSpecifier(remappedSpecifier));
 			} catch {
@@ -1309,6 +1313,9 @@ async function rewriteLegacyExtensionSource(
 	// changes on every same-process reload and would force a Babel reparse.
 	// Import and require references never overlap, so one pass applies both.
 	replacements.push(...(await collectExtensionSpecifierReplacements(references, importerPath, false, sources)));
+	if (analysis.jsxImportSources.some(pragma => remapLegacyPiSpecifier(pragma.specifier) !== null)) {
+		await ensureLegacyPiOverridesReady();
+	}
 	return applySourceEdits(source, [
 		...replacements.map(toSpecifierEdit),
 		...jsxImportSourceEdits(analysis.jsxImportSources),
@@ -2122,6 +2129,7 @@ async function resolveExtensionCommonJsRequire(
 	}
 	const remappedSpecifier = remapLegacyPiSpecifier(specifier);
 	if (remappedSpecifier) {
+		await ensureLegacyPiOverridesReady();
 		let resolved: string | null = null;
 		try {
 			resolved = resolveCanonicalPiSpecifier(remappedSpecifier);
@@ -2444,6 +2452,22 @@ interface ExtensionModuleGraph {
  * synchronous bridge. Resolved ESM imports inside third-party dependencies
  * omit the reload tag so their importer paths stay query-free.
  */
+/**
+ * True when source text contains an `import(...)` or `require(...)` whose
+ * argument is not a single quoted string literal (including template literals,
+ * string concatenation like `import("@mariozechner/pi-ai/" + sub)`, comments
+ * around the parens, or variables) and may therefore reach the synchronous
+ * `onResolve` hook at runtime.
+ */
+function sourceMayTriggerSyncLegacyResolve(source: string): boolean {
+	return (
+		/\bcreateRequire\b/.test(source) ||
+		/\b(?:import|require)(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\r\n\u2028\u2029]*(?:[\r\n\u2028\u2029]|$))*\((?!(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\r\n\u2028\u2029]*(?:[\r\n\u2028\u2029]|$))*(?:"[^"\\\r\n]*"|'[^'\\\r\n]*')(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\r\n\u2028\u2029]*(?:[\r\n\u2028\u2029]|$))*\))/.test(
+			source,
+		)
+	);
+}
+
 async function collectExtensionModules(
 	entryRealPath: string,
 	sources: ExtensionGraphSources,
@@ -2451,6 +2475,7 @@ async function collectExtensionModules(
 	const modules = new Map<string, string>();
 	const commonJsPaths = new Set<string>();
 	const synchronousSourcePaths = new Set<string>();
+	let needsLegacyPiOverrides = false;
 	const queuedCacheBustResolvedImports = new Map<string, boolean>([[entryRealPath, true]]);
 	const queuedModuleKinds = new Map<string, ExtensionModuleKind>([[entryRealPath, "esm"]]);
 	const queuedEsmBranchPaths = new Set<string>();
@@ -2482,7 +2507,16 @@ async function collectExtensionModules(
 		// Tools often use only their injected API. Bun will compile this entry;
 		// there are no edges for the graph walker or rewriter to prepare.
 		if (sources.isPlainLeafEntry(file, source)) continue;
+		if (!needsLegacyPiOverrides && sourceMayTriggerSyncLegacyResolve(source)) {
+			needsLegacyPiOverrides = true;
+		}
 		const analysis = await sources.analyze(file);
+		if (
+			!needsLegacyPiOverrides &&
+			analysis.jsxImportSources.some(pragma => remapLegacyPiSpecifier(pragma.specifier) !== null)
+		) {
+			needsLegacyPiOverrides = true;
+		}
 		const sourceIsCommonJs = await isGraphOwnedCommonJsModule(
 			sources,
 			file,
@@ -2498,6 +2532,9 @@ async function collectExtensionModules(
 		const references = analysis.references;
 		for (const reference of references) {
 			const specifier = reference.specifier;
+			if (!needsLegacyPiOverrides && remapLegacyPiSpecifier(specifier) !== null) {
+				needsLegacyPiOverrides = true;
+			}
 			assertNoPiTuiImport(specifier, file);
 			try {
 				let resolved: string | null = null;
@@ -2551,6 +2588,7 @@ async function collectExtensionModules(
 						} else {
 							requiresNativeAddonRewrite = await moduleRequiresNativeAddon(sources, dependencyEntry);
 							if (requiresNativeAddonRewrite) resolved = dependencyEntry;
+							else needsLegacyPiOverrides = true;
 						}
 					}
 					if (resolved) {
@@ -2585,6 +2623,8 @@ async function collectExtensionModules(
 						resolvedModuleKind = targetIsCommonJs ? "commonjs" : "esm";
 						resolvedEsmBranch = !targetIsCommonJs && esmBranch;
 						requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
+					} else {
+						needsLegacyPiOverrides = true;
 					}
 				}
 				if (
@@ -2631,6 +2671,9 @@ async function collectExtensionModules(
 				// Unresolvable import (e.g. a type-only path); skip it.
 			}
 		}
+	}
+	if (needsLegacyPiOverrides) {
+		await ensureLegacyPiOverridesReady();
 	}
 	for (const [modulePath, source] of modules) {
 		if (commonJsPaths.has(modulePath)) {
@@ -2949,7 +2992,6 @@ async function importLegacyPiModule(entryRealPath: string, reload: boolean): Pro
 	const pendingSources = await logger.time("prepareModule", async () => {
 		// The entry is imported by its real path, so that is the one Bun must read.
 		if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
-		await ensureLegacyPiOverridesReady();
 		return ensureExtensionGraphHook(entryRealPath, reload);
 	});
 	try {
@@ -3086,4 +3128,12 @@ export function installLegacyPiSpecifierShim(): void {
 /** Test seam: clears the memoized canonical specifier resolutions. */
 export function __resetLegacyPiResolutionCache(): void {
 	clearLegacyPiResolutionCaches();
+}
+
+/** Test seam: invokes the synchronous legacy specifier resolver hook directly. */
+export function __resolveLegacyPiSpecifierForTests(
+	specifier: string,
+	importer: string,
+): LegacyPiResolveResult | undefined {
+	return resolveLegacyPiSpecifier({ path: specifier, importer });
 }

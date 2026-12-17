@@ -94,4 +94,168 @@ console.log(JSON.stringify({ pragma: rewritten.split("\\n")[0], pragmaText: exte
 			servedKeys: [expect.stringMatching(/^@oh-my-pi\/pi-tui\/jsx(-dev)?-runtime$/)],
 		});
 	});
+
+	it("skips bundled override initialization for node:-only and relative-only extensions", async () => {
+		using dir = TempDir.createSync("omp-bundled-lazy-overrides-");
+		const helper = dir.join("helper.mjs");
+		const entry = dir.join("extension.mjs");
+		await Bun.write(helper, 'export const label = "ok";\n');
+		await Bun.write(
+			entry,
+			[
+				'import path from "node:path";',
+				'import { label } from "./helper.mjs";',
+				'export const value = `${path.basename("/a/b")}:${label}`;',
+			].join("\n"),
+		);
+		const result = await ptree.exec(
+			[
+				process.execPath,
+				"-e",
+				`import { installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};
+let registryLoaded = false;
+Bun.plugin({
+	name: "bundled-lazy-check",
+	setup(build) {
+		build.module("omp-legacy-pi-modules", () => {
+			registryLoaded = true;
+			return { loader: "object", exports: { BUNDLED_PI_MODULE_LOADERS: {} } };
+		});
+	},
+});
+installLegacyPiSpecifierShim();
+const extension = await loadLegacyPiModule(${JSON.stringify(entry)});
+console.log(JSON.stringify({ value: extension.value, registryLoaded }));`,
+			],
+			{
+				env: { ...Bun.env, PI_BUNDLED: "1", PI_TEST_RUNTIME: "1", PI_CODING_AGENT_DIR: dir.join("agent") },
+				timeout: 15_000,
+				allowNonZero: true,
+			},
+		);
+		expect(result.exitCode, result.stderr).toBe(0);
+		expect(JSON.parse(result.stdout)).toEqual({ value: "b:ok", registryLoaded: false });
+	});
+
+	it("resolves static and computed legacy subpath imports to bundled virtual modules", async () => {
+		using dir = TempDir.createSync("omp-bundled-legacy-subpath-");
+		const staticEntry = dir.join("static-ext.mjs");
+		const dynamicEntry = dir.join("dynamic-ext.mjs");
+		await Bun.write(
+			staticEntry,
+			[
+				'import { token } from "@mariozechner/pi-ai/oauth";',
+				"export { token };",
+			].join("\n"),
+		);
+		await Bun.write(
+			dynamicEntry,
+			[
+				"export async function load(sub) { return await import(`@mariozechner/pi-ai/${sub}`); }",
+			].join("\n"),
+		);
+		const staticObserved = await runBundled(
+			dir,
+			`import { installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};`,
+			`"@oh-my-pi/pi-ai/oauth": async () => ({ token: "bundled-oauth" }),`,
+			`const staticExt = await loadLegacyPiModule(${JSON.stringify(staticEntry)});
+console.log(JSON.stringify({ staticToken: staticExt.token }));`,
+		);
+		expect(staticObserved).toEqual({ staticToken: "bundled-oauth" });
+
+		// In a fresh child with no static legacy imports, loading an extension with
+		// a computed dynamic import must still complete the bundled override map so
+		// the synchronous onResolve hook resolves legacy subpaths to the virtual namespace.
+		const dynamicObserved = await runBundled(
+			dir,
+			`import { __resolveLegacyPiSpecifierForTests, installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};`,
+			`"@oh-my-pi/pi-ai/oauth": async () => ({ token: "bundled-oauth" }),`,
+			`await loadLegacyPiModule(${JSON.stringify(dynamicEntry)});
+console.log(JSON.stringify(__resolveLegacyPiSpecifierForTests("@mariozechner/pi-ai/oauth", ${JSON.stringify(dynamicEntry)})));`,
+		);
+		expect(dynamicObserved).toEqual({
+			path: "@oh-my-pi/pi-ai/oauth",
+			namespace: "omp-legacy-pi-bundled",
+		});
+
+		// Quoted-prefix concatenation like `import("@mariozechner/pi-ai/" + sub)`
+		// must also trigger eager override completion for the sync onResolve hook.
+		const concatEntry = dir.join("concat-ext.mjs");
+		await Bun.write(
+			concatEntry,
+			'export async function load(sub) { return await import("@mariozechner/pi-ai/" + sub); }\n',
+		);
+		const concatObserved = await runBundled(
+			dir,
+			`import { __resolveLegacyPiSpecifierForTests, installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};`,
+			`"@oh-my-pi/pi-ai/oauth": async () => ({ token: "bundled-oauth" }),`,
+			`await loadLegacyPiModule(${JSON.stringify(concatEntry)});
+console.log(JSON.stringify(__resolveLegacyPiSpecifierForTests("@mariozechner/pi-ai/oauth", ${JSON.stringify(concatEntry)})));`,
+		);
+		expect(concatObserved).toEqual({
+			path: "@oh-my-pi/pi-ai/oauth",
+			namespace: "omp-legacy-pi-bundled",
+		});
+
+		// Uninterpolated template literals like import(`@mariozechner/pi-ai/oauth`)
+		// are not rewritten as StringLiterals and must also trigger override init.
+		const templateEntry = dir.join("template-ext.mjs");
+		await Bun.write(
+			templateEntry,
+			"export async function load() { return await import(`@mariozechner/pi-ai/oauth`); }\n",
+		);
+		const templateObserved = await runBundled(
+			dir,
+			`import { __resolveLegacyPiSpecifierForTests, installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};`,
+			`"@oh-my-pi/pi-ai/oauth": async () => ({ token: "bundled-oauth" }),`,
+			`await loadLegacyPiModule(${JSON.stringify(templateEntry)});
+console.log(JSON.stringify(__resolveLegacyPiSpecifierForTests("@mariozechner/pi-ai/oauth", ${JSON.stringify(templateEntry)})));`,
+		);
+		expect(templateObserved).toEqual({
+			path: "@oh-my-pi/pi-ai/oauth",
+			namespace: "omp-legacy-pi-bundled",
+		});
+
+		// Comments between `import` and `(` (including CR-terminated `//` comments) must still trigger override init.
+		const commentedEntry = dir.join("commented-ext.mjs");
+		await Bun.write(
+			commentedEntry,
+			'export async function load(sub) { return await import // comment\r ("@mariozechner/pi-ai/" + sub); }\n',
+		);
+		const commentedObserved = await runBundled(
+			dir,
+			`import { __resolveLegacyPiSpecifierForTests, installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};`,
+			`"@oh-my-pi/pi-ai/oauth": async () => ({ token: "bundled-oauth" }),`,
+			`await loadLegacyPiModule(${JSON.stringify(commentedEntry)});
+console.log(JSON.stringify(__resolveLegacyPiSpecifierForTests("@mariozechner/pi-ai/oauth", ${JSON.stringify(commentedEntry)})));`,
+		);
+		expect(commentedObserved).toEqual({
+			path: "@oh-my-pi/pi-ai/oauth",
+			namespace: "omp-legacy-pi-bundled",
+		});
+
+		// Native CJS targets left outside `modules` (e.g. ESM requiring a `.cjs` helper)
+		// must conservatively initialize overrides so sync resolution inside them works.
+		const cjsHelper = dir.join("native-helper.cjs");
+		const esmRequester = dir.join("esm-requester.mjs");
+		await Bun.write(
+			cjsHelper,
+			'module.exports = { load(sub) { return import("@mariozechner/pi-ai/" + sub); } };\n',
+		);
+		await Bun.write(
+			esmRequester,
+			'export const helper = require("./native-helper.cjs");\n',
+		);
+		const cjsObserved = await runBundled(
+			dir,
+			`import { __resolveLegacyPiSpecifierForTests, installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};`,
+			`"@oh-my-pi/pi-ai/oauth": async () => ({ token: "bundled-oauth" }),`,
+			`await loadLegacyPiModule(${JSON.stringify(esmRequester)});
+console.log(JSON.stringify(__resolveLegacyPiSpecifierForTests("@mariozechner/pi-ai/oauth", ${JSON.stringify(cjsHelper)})));`,
+		);
+		expect(cjsObserved).toEqual({
+			path: "@oh-my-pi/pi-ai/oauth",
+			namespace: "omp-legacy-pi-bundled",
+		});
+	}, 30_000);
 });
