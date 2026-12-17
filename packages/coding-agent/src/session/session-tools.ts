@@ -54,6 +54,7 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
+import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
@@ -485,6 +486,8 @@ interface PromptSurface {
 	sessionAgents: readonly AgentDefinition[];
 	/** Tool names the eval description lists as callable from cells. */
 	evalToolNames: readonly string[];
+	/** Per-call model roles the task/eval descriptions advertise (mid-session role edits). */
+	perCallModelAdvertisement: PerCallModelAdvertisement;
 	/** MCP server instructions the system prompt's instructions section renders, by server. */
 	mcpInstructions: ReadonlyMap<string, string>;
 	/** Signature of the mounted MCP route guidance the system prompt renders. */
@@ -1134,6 +1137,14 @@ export class SessionTools {
 		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).sessionAgents;
 	}
 	/**
+	 * Per-call model roles the task/eval descriptions advertise (see
+	 * {@link #promptSurface}); the candidate inside a rebuild frame.
+	 */
+	get advertisedPerCallModel(): PerCallModelAdvertisement {
+		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).perCallModelAdvertisement;
+	}
+
+	/**
 	 * Tool names the eval description advertises (see {@link #promptSurface});
 	 * the candidate inside a rebuild frame. Tools enabled since the last rebuild
 	 * stay callable from cells and ride the mount notice until a rebuild absorbs them.
@@ -1152,6 +1163,11 @@ export class SessionTools {
 			sessionAgents: this.#host.sessionAgents(),
 			// Eval-bound tools stay callable by name; their namespaces advertise them.
 			evalToolNames: this.getEvalBridgeToolNames().filter(name => !this.#evalBoundNames.has(name)),
+			perCallModelAdvertisement: getPerCallModelAdvertisement(
+				this.#host.settings,
+				this.#host.model(),
+				this.#host.modelRegistry,
+			),
 			// A copy: the committed snapshot must not follow a source that mutates its map.
 			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
 			mcpRoutes: this.#mountedMCPRouteSignature(),

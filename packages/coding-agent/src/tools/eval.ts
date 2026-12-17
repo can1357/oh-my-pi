@@ -61,6 +61,7 @@ import { FileChanges } from "./file-changes";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
+import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
 
@@ -270,6 +271,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			cfgTaskMaxRecursionDepth.get(session.settings),
 			session.taskDepth ?? 0,
 		);
+		const perCallModel = perCallModelEnabled(session.settings, "eval");
+		const perCallModelAdvertisement =
+			session.advertisedPerCallModel?.() ??
+			(perCallModel
+				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
+				: undefined);
 		return {
 			py: backends.python,
 			js: backends.js,
@@ -282,7 +289,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			inlineTopics: !docTopicsReadable(session),
 			firstCallGuides: session.noteEvalPreludeCall !== undefined,
 			autoProvision: cfgEvalAutoProvision.get(session.settings),
-			perCallModel: perCallModelEnabled(session.settings, "eval"),
+			perCallModel,
+			perCallModelAdvertisement,
 			toolNames: session.getAdvertisedEvalToolNames?.(),
 			maxTimeout: cfgToolsMaxTimeout.get(session.settings),
 		};

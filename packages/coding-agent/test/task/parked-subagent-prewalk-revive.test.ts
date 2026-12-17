@@ -139,8 +139,9 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [exact, switched, ...catalogAvailable(kind)]);
 	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
-	// Both models are credentialed and so spawnable; only the revive's model choice can move the worker.
+	// Both models are operator-approved, so only the revive's model choice can move the worker.
 	const settings = quietWorkerSettings({
+		"task.perCallModel": "on",
 		modelRoles: {
 			default: `mock/${prewalkPlanner}`,
 			review: `mock/${prewalkPlanner}`,
@@ -158,7 +159,7 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 			index: 0,
 			id: AGENT_ID,
 			modelOverride: `mock/${prewalkPlanner}:medium`,
-			perCallModelGrants: { settings, agentName: "task" },
+			perCallModelGrants: { settings, agentName: "task", agentSource: "bundled" },
 			authStorage,
 			modelRegistry,
 			settings,

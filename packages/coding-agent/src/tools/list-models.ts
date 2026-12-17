@@ -1,54 +1,74 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { formatModelStringWithRouting } from "../config/model-resolver";
-import type { Settings } from "../config/settings";
+import { prompt } from "@oh-my-pi/pi-utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
+import {
+	formatModelStringWithRouting,
+	resolveModelOverrideWithAuthFallback,
+	resolveRoleChain,
+} from "../config/model-resolver";
+import { CHAT_MODEL_ROLE_IDS, isKindRole, roleCandidatePool } from "../config/model-roles";
 import listModelsDescription from "../prompts/tools/list-models.md" with { type: "text" };
-import { perCallModelEnabled, perCallModelSetting } from "../task/settings";
-import { listRolePresets, listSpawnableModels, offlineSpawnProvider, type RolePreset } from "../task/spawnable-models";
+import listModelsResultTemplate from "../prompts/tools/list-models-result.md" with { type: "text" };
+import { configuredAgentModels, listSpawnableAgents, TaskTool } from "../task";
+import { getPerCallModelAdvertisement, parentModelGrantPattern } from "../task/model-approval";
+import { cfgTaskDisabledAgents, cfgTaskPerCallModel, perCallModelEnabled } from "../task/settings";
+import type { AgentDefinition } from "../task/types";
 import type { ToolSession } from ".";
 import type { OutputMeta } from "./output-meta-format";
 import { ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
-const listModelsSchema = type({
-	"filter?": type("string").describe("case-insensitive substring of provider/model-id"),
-});
+const listModelsSchema = type({});
+
+/** A spawnable agent and the model a spawn of it starts on now. */
+export interface ListModelsAgent {
+	name: string;
+	source: AgentDefinition["source"];
+	/** Resolved `provider/model-id[@upstream]`; absent when the spawn runs on the caller's model. */
+	model?: string;
+	/** The `@role` alias, when the agent's whole model selector is one. */
+	modelRole?: string;
+	/** The agent configures models, but none is available, so the spawn falls back to the caller's model. */
+	unavailable: boolean;
+}
+
+/** A chat model role and the model it resolves to now. */
+export interface ListModelsRole {
+	role: string;
+	/** Resolved `provider/model-id[@upstream]`; absent when nothing resolves. */
+	model?: string;
+	/** Whether the operator configured the resolved model, rather than a built-in default. */
+	configured: boolean;
+}
 
 export interface ListModelsToolDetails {
-	/** Chat role presets and the exact selector each resolves to now. */
-	roles: RolePreset[];
-	/** Exact `provider/model-id[@upstream]` selectors, after `filter`. */
-	models: string[];
-	/** Spawnable models before `filter`. */
-	total: number;
-	filter?: string;
-	/** Whether `task.perCallModel` accepts `model` on task items and in eval agent()/workpool(). */
-	perCallModel: { task: boolean; eval: boolean };
+	/** The caller's model. */
+	activeModel?: string;
+	agents: ListModelsAgent[];
+	roles: ListModelsRole[];
+	/** Whether `task.perCallModel` accepts `model` on task items and in eval agent()/workpool(), and the setting behind it. */
+	perCallModel: { task: boolean; eval: boolean; setting: string };
+	/** Operator-configured chat roles and the per-call selectors each approves. */
+	approved: { role: string; patterns: string[] }[];
+	/** The caller's own model, when a per-call `model` may name it. */
+	parentModel?: string;
+	/** `task.perCallModelAllow` entries every approved model must also match. */
+	allowlist: string[];
 	meta?: OutputMeta;
 }
 
-/** Where a per-call `model` is accepted, phrased for the usage note. */
-function usageNote(perCallModel: ListModelsToolDetails["perCallModel"], settings: Settings): string {
-	if (!perCallModel.task && !perCallModel.eval) {
-		return `Per-call \`model\` is disabled by task.perCallModel (${perCallModelSetting(settings)}); subagents run on their configured models.`;
-	}
-	const where = perCallModel.task ? "on task items, eval agent() or workpool()" : "in eval agent() or workpool()";
-	return `Pass a role preset or one model above as \`model\` ${where}; append :level for a thinking level.`;
-}
-
-/** Lists the role presets and exact models a subagent can run on now. */
+/** Lists the agents, model roles, and per-call models a subagent spawn may use now. */
 export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListModelsToolDetails> {
 	readonly name = "list_models";
 	readonly approval = "read" as const;
 	readonly label = "List Models";
-	readonly summary = "List the models and role presets subagents can use";
+	readonly summary = "List the models subagents can be spawned on";
 	readonly description = listModelsDescription;
 	readonly parameters = listModelsSchema;
-	// Strict mode marks every property required, forcing a `filter` on every call.
-	readonly strict = false;
+	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly intent = (args: Partial<typeof listModelsSchema.infer>) =>
-		args.filter ? `listing models: ${args.filter}` : "listing models";
+	readonly intent = () => "listing models";
 	readonly #session: ToolSession;
 
 	constructor(session: ToolSession) {
@@ -57,45 +77,95 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 
 	async execute(
 		_toolCallId: string,
-		params: typeof listModelsSchema.infer,
+		_params: unknown,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<ListModelsToolDetails>> {
-		const registry = this.#session.modelRegistry;
+		const session = this.#session;
+		const registry = session.modelRegistry;
 		if (!registry) throw new ToolError("No model registry is available in this session.");
 		if (registry.isBackgroundRefreshPending()) await registry.awaitBackgroundRefresh();
+		const discovered = await TaskTool.discoverAgents(session);
 		throwIfAborted(signal);
 
-		const { settings } = this.#session;
-		// `models.offline` confines subagents to the caller's provider.
-		const offlineProvider = offlineSpawnProvider(settings, this.#session.getActiveModel?.()?.provider);
-		const roles = listRolePresets(
-			settings,
-			registry,
-			this.#session.getActiveModelString?.() ?? this.#session.getModelString?.(),
-			offlineProvider,
+		const { settings } = session;
+		const activeModel = session.getActiveModel?.();
+		const activeModelPattern = session.getActiveModelString?.();
+		// As a spawn does: `models.offline` confines the child to the caller's provider.
+		const allowedProvider = cfgOffline.get(settings) ? (activeModel?.provider ?? null) : undefined;
+		const sessionAgents = session.advertisedSessionAgents?.() ?? session.getSessionAgents?.() ?? [];
+		const spawnable = listSpawnableAgents(
+			[...discovered, ...sessionAgents],
+			cfgTaskDisabledAgents.get(settings),
+			session.getSessionSpawns() ?? "*",
 		);
-		const spawnable = listSpawnableModels(settings, registry, offlineProvider).map(formatModelStringWithRouting);
-		const filter = params.filter?.trim() || undefined;
-		const needle = filter?.toLowerCase();
-		const models = needle ? spawnable.filter(selector => selector.toLowerCase().includes(needle)) : spawnable;
-		const perCallModel = { task: perCallModelEnabled(settings, "task"), eval: perCallModelEnabled(settings, "eval") };
+		// Mirrors resolveEffectiveSubagentPolicy + runSubprocessOnThisThread for a spawn without a
+		// per-call `model`. Divergences: a spawn that resolves no model retries its patterns once the
+		// child session starts, and offline mode with no model on the caller's provider fails it;
+		// both are listed as falling back to the caller's model.
+		const agents = await Promise.all(
+			spawnable.map(async (agent): Promise<ListModelsAgent> => {
+				const { models, modelRole } = configuredAgentModels(agent, settings);
+				const entry: ListModelsAgent = { name: agent.name, source: agent.source, unavailable: false };
+				if (modelRole) entry.modelRole = modelRole;
+				if (!models) return entry;
+				const resolved = await resolveModelOverrideWithAuthFallback(
+					models,
+					activeModelPattern,
+					registry,
+					settings,
+					undefined,
+					{ allowedProvider },
+				);
+				if (resolved.model && !resolved.authFallbackUsed) {
+					entry.model = formatModelStringWithRouting(resolved.model);
+				} else {
+					entry.unavailable = true;
+				}
+				return entry;
+			}),
+		);
+		throwIfAborted(signal);
 
-		const lines = ["Role presets:"];
-		for (const { role, configured, selector, inherited } of roles) {
-			const source = inherited ? " (your model)" : configured || !selector ? "" : " (built-in default)";
-			lines.push(`  ${role} → ${selector ?? "(no available model)"}${source}`);
+		const configuredRoles = settings.getModelRoles();
+		const roleIds: string[] = [...CHAT_MODEL_ROLE_IDS];
+		for (const role in configuredRoles) {
+			if (!isKindRole(role) && !roleIds.includes(role)) roleIds.push(role);
 		}
-		lines.push(
-			filter
-				? `Models matching ${JSON.stringify(filter)} (${models.length} of ${spawnable.length}):`
-				: `Models (${models.length}):`,
-		);
-		if (models.length === 0) lines.push("  (none)");
-		for (const selector of models) lines.push(`  ${selector}`);
-		lines.push(usageNote(perCallModel, settings));
+		const roles = roleIds.map((role): ListModelsRole => {
+			const [first] = resolveRoleChain(role, settings, roleCandidatePool(role, settings, registry));
+			return first
+				? { role, model: formatModelStringWithRouting(first.model), configured: first.explicit }
+				: { role, configured: false };
+		});
 
-		const details: ListModelsToolDetails = { roles, models, total: spawnable.length, perCallModel };
-		if (filter) details.filter = filter;
-		return toolResult(details).text(lines.join("\n")).done();
+		const mode = cfgTaskPerCallModel.get(settings);
+		const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
+		const perCallModel = {
+			task: perCallModelEnabled(settings, "task"),
+			eval: perCallModelEnabled(settings, "eval"),
+			// Project settings can turn the gate off but never on, so name both values when they differ.
+			setting: mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`,
+		};
+		const advertisement = getPerCallModelAdvertisement(settings, activeModel, registry);
+		const parentModel =
+			activeModel && !advertisement.parentModelWithheld ? parentModelGrantPattern(activeModel) : undefined;
+
+		const details: ListModelsToolDetails = {
+			agents,
+			roles,
+			perCallModel,
+			approved: advertisement.roles,
+			allowlist: advertisement.allowlist,
+		};
+		if (activeModel) details.activeModel = formatModelStringWithRouting(activeModel);
+		if (parentModel) details.parentModel = parentModel;
+		return toolResult(details)
+			.text(
+				prompt.render(listModelsResultTemplate, {
+					...details,
+					followRoles: roles.filter(role => role.model === undefined).map(role => role.role),
+				}),
+			)
+			.done();
 	}
 }

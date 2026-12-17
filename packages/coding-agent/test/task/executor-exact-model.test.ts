@@ -10,18 +10,18 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
-// Default `task.perCallModel` (on) and no role naming the model: its credentials alone make it usable.
-const perCallSettings = (extra: Record<string, unknown> = {}) =>
+const perCallSettings = (model: Model, extra: Record<string, unknown> = {}) =>
 	Settings.isolated({
 		"task.maxRecursionDepth": 2,
+		"task.perCallModel": "on",
 		"task.isolation.enabled": false,
 		"compaction.enabled": false,
+		modelRoles: { review: `mock/${model.id}` },
 		...extra,
 	});
 
@@ -37,8 +37,8 @@ async function runWorker(options: {
 	settings?: Settings;
 	assignment?: string;
 	setup?: (modelRegistry: ModelRegistry) => void;
-	/** The caller's active model, which `models.offline` confines children to. */
-	activeModel?: Model;
+	/** Extra fields on the caller's tool session, such as its active model. */
+	sessionOverrides?: object;
 }) {
 	const { model } = options;
 	const run = ++runs;
@@ -67,7 +67,7 @@ async function runWorker(options: {
 	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
 	const session = taskSession(undefined, {
 		cwd,
-		settings: options.settings ?? perCallSettings(),
+		settings: options.settings ?? perCallSettings(model),
 		authStorage,
 		modelRegistry,
 		restrictToolNames: true,
@@ -75,8 +75,8 @@ async function runWorker(options: {
 		enableLsp: false,
 		enableIrc: false,
 		getSessionAgents: () => [],
-		getActiveModel: options.activeModel ? () => options.activeModel : undefined,
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
+		...options.sessionOverrides,
 	});
 	const execution = await runStructuredSubagent({
 		session,
@@ -101,6 +101,20 @@ function reasoningModel(id: string, efforts: readonly Effort[]) {
 const failure = (result: { error?: string; stderr: string; output: string }) =>
 	`${result.error ?? ""}${result.stderr}${result.output}`;
 
+const POINTER = "Call list_models for the models you may pass as `model`; do not substitute another model.";
+
+/** A registry that lists `models` only once background discovery settles, so preflight defers to the executor. */
+function coldRegistry(models: Model[]) {
+	return (modelRegistry: ModelRegistry) => {
+		let warm = false;
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => (warm ? models : []));
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => models);
+		vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
+			warm = true;
+		});
+	};
+}
+
 describe("per-call exact selection after background discovery", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
@@ -113,25 +127,24 @@ describe("per-call exact selection after background discovery", () => {
 			handler: () => ({ content: ["Exact answer."] }),
 		});
 		let options: sdk.CreateAgentSessionOptions | undefined;
-		const run = runWorker({
+		const result = await runWorker({
 			model,
 			perCallModel: exact ? `mock/${model.id}` : "mock/requested-model",
 			setup: modelRegistry => {
 				let warm = false;
 				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => (warm ? [model] : []));
-				vi.spyOn(modelRegistry, "isBackgroundRefreshPending").mockImplementation(() => !warm);
 				vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
 					warm = true;
 				});
 				const createAgentSession = sdk.createAgentSession;
 				vi.spyOn(sdk, "createAgentSession").mockImplementation(created => {
+					warm = true;
 					options ??= created;
 					return createAgentSession(created);
 				});
 			},
 		});
 		if (exact) {
-			const result = await run;
 			expect(result.exitCode).toBe(0);
 			expect(result.output).toBe("Exact answer.");
 			expect(model.calls).toHaveLength(1);
@@ -140,45 +153,57 @@ describe("per-call exact selection after background discovery", () => {
 			expect(options?.disableServerSideFallback).toBe(true);
 			expect(options?.prewalk).toBeUndefined();
 		} else {
-			// A partial id names no catalog model: the spawn fails before any session exists.
-			await expect(run).rejects.toThrow(/"mock\/requested-model" is an unknown model[\s\S]*list_models/);
-			expect(options).toBeUndefined();
 			expect(model.calls).toHaveLength(0);
+			expect(result.exitCode).not.toBe(0);
+			expect(failure(result)).toMatch(/exact model|unavailable/);
 		}
 	});
 
-	it("reports the per-call offline reason when a spawn hook moves a per-call child off the active provider", async () => {
-		const model = createMockModel({ id: "local", handler: () => ({ content: ["Local answer."] }) });
-		const remote = createMockModel({ provider: "remote", id: "far", handler: () => ({ content: ["Remote."] }) });
+	it("fails an unavailable per-call model loudly and never runs the caller's own model", async () => {
+		const parent = createMockModel({ id: "parent-model", handler: () => ({ content: ["Parent answer."] }) });
+		const model = createMockModel({ id: "listed-model", handler: () => ({ content: ["Listed answer."] }) });
 		const result = await runWorker({
 			model,
-			settings: perCallSettings({ "models.offline": true }),
-			perCallModel: `mock/${model.id}`,
-			spawnHookModel: "remote/far",
-			activeModel: model,
-			setup: modelRegistry => {
-				modelRegistry.authStorage.keys.setRuntime("remote", "test-key");
-				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model, remote]);
-				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, remote]);
+			perCallModel: "mock/absent-model",
+			setup: coldRegistry([model, parent]),
+			sessionOverrides: {
+				getActiveModel: () => parent,
+				getActiveModelString: () => "mock/parent-model",
+				getModelString: () => "mock/parent-model",
 			},
 		});
 		expect(result.exitCode).not.toBe(0);
-		expect(failure(result)).toContain(
-			'"remote/far" uses provider "remote", but offline mode (models.offline) allows only provider "mock"',
-		);
-		expect(failure(result)).not.toContain("Offline mode: no subagent model");
+		expect(parent.calls).toHaveLength(0);
 		expect(model.calls).toHaveLength(0);
-		expect(remote.calls).toHaveLength(0);
+		expect(failure(result)).toContain(
+			`Requested exact model mock/absent-model is unavailable: no available chat model has this exact provider/model-id. ${POINTER}`,
+		);
 	});
 
-	it("refuses the next request once the operator's allowlist drops the model mid-run", async () => {
-		const settings = perCallSettings({ "retry.enabled": false });
+	it("names models.offline and the active provider when offline mode hides a per-call model", async () => {
+		const model = createMockModel({ id: "off-provider", handler: () => ({ content: ["Ran offline."] }) });
+		const result = await runWorker({
+			model,
+			settings: perCallSettings(model, { "models.offline": true }),
+			perCallModel: `mock/${model.id}`,
+			setup: coldRegistry([model]),
+			sessionOverrides: { getActiveModel: () => createMockModel({ provider: "remote", id: "parent" }) },
+		});
+		expect(model.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(failure(result)).toContain(
+			`Requested exact model mock/off-provider is unavailable: offline mode (models.offline) allows only the active provider "remote", and no available chat model there has this exact provider/model-id. ${POINTER}`,
+		);
+	});
+
+	it("refuses the next request once the operator revokes the grant mid-run", async () => {
+		const settings = perCallSettings(createMockModel({ id: "revoked-model" }), { "retry.enabled": false });
 		const model = createMockModel({
 			id: "revoked-model",
 			responses: [
 				() => {
-					// The operator narrows the allowlist while the worker is running.
-					cfgTaskPerCallModelAllow.override(settings, ["mock/other-model"]);
+					// The operator points the only granting role elsewhere while the worker is running.
+					settings.setModelRole("review", "mock/other-model");
 					return { content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }] };
 				},
 			],
@@ -193,7 +218,7 @@ describe("per-call exact selection after background discovery", () => {
 		// Only the request admitted before the revocation reached the model.
 		expect(model.calls).toHaveLength(1);
 		expect(result.output).not.toContain("Answer after revocation.");
-		expect(failure(result)).toMatch(/not listed in task\.perCallModelAllow/);
+		expect(failure(result)).toMatch(/not approved/);
 	});
 
 	it.each([
@@ -203,7 +228,7 @@ describe("per-call exact selection after background discovery", () => {
 		const model = reasoningModel("laddered", efforts);
 		const result = await runWorker({
 			model,
-			settings: perCallSettings({ "task.maxEffort": "low" }),
+			settings: perCallSettings(model, { "task.maxEffort": "low" }),
 			perCallModel: `mock/${model.id}:high`,
 		});
 		if (efforts.length > 1) {
@@ -253,7 +278,7 @@ describe("per-call exact selection after background discovery", () => {
 		const init = vi.spyOn(SessionManager.prototype, "appendSessionInit");
 		const result = await runWorker({
 			model,
-			settings: perCallSettings({ "task.maxEffort": "high" }),
+			settings: perCallSettings(model, { "task.maxEffort": "high" }),
 			perCallModel: selector,
 		});
 		expect(result.exitCode).toBe(0);

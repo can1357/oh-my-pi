@@ -6,7 +6,6 @@ import type {
 	SingleResult,
 	StructuredSubagentOutput,
 } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
@@ -309,36 +308,18 @@ describe("runEvalAgent", () => {
 		expect(second?.outputSchemaOverridesAgent).toBeUndefined();
 	});
 
-	// `p/requested` is credentialed, but no role, agent frontmatter or parent model names it.
-	it.each([
-		{ name: "eval-only mode", gate: { "task.perCallModel": "eval" } },
-		{ name: "default settings", gate: {} },
-	])("routes any credentialed agent() model above a pinned agent in $name", async ({ gate }) => {
+	it("routes an agent() model above a pinned agent in eval-only mode", async () => {
 		mockAgents();
 		const runSpy = spyRun();
-		const requested = createMockModel({ provider: "p", id: "requested" });
-		const session = Object.assign(
-			makeSession({ settings: Settings.isolated({ "task.isolation.enabled": false, ...gate }) }),
-			{
-				modelRegistry: {
-					getAll: () => [requested],
-					getAvailable: () => [requested],
-					isBackgroundRefreshPending: () => false,
-				},
-			},
-		);
+		const session = makeSession({ settings: settings({ "task.perCallModel": "eval" }) });
 		await runEvalAgentAndWait({ prompt: "work", agent: "reviewer", model: "p/requested:high" }, { session });
-		expect(runSpy.mock.calls[0]?.[0]).toMatchObject({
-			modelOverride: ["p/requested:high"],
-			perCallModelGrants: expect.anything(),
-			parentActiveModelPattern: undefined,
-		});
+		expect(runSpy.mock.calls[0]?.[0]?.modelOverride).toEqual(["p/requested:high"]);
 	});
 
 	it.each([
 		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
-		{ mode: "off", model: "p/*", error: /task\.perCallModel: off/ },
-		{ mode: "on", model: "p/*", error: /invalid `model`/ },
+		{ mode: "off", model: "@smol", error: /task\.perCallModel: off/ },
+		{ mode: "on", model: "default", error: /invalid `model`/ },
 		// The argument schema accepts only a string, so a candidate array never reaches preflight.
 		{ mode: "on", model: ["p/preferred:high", "p/alternative"], error: /model must be a string/ },
 	])("rejects agent() model $model under $mode before dispatch", async ({ mode, model, error }) => {
