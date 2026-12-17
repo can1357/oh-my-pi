@@ -237,27 +237,29 @@ function normalizeFailureBody(text: string, status: number | undefined): { cause
 }
 
 /**
- * Whether the provider failure a cancellation raced is an exhausted quota. Classify the full formatted
+ * The provider's own classification of a failure a cancellation raced. Classify the full formatted
  * failure, including a captured body beyond the thrown message's cap, as the ordinary path does: one
  * that cannot be formatted is classified from its own text. A blank 429/402 body is also a limit on
  * status alone, as on {@link finalize}'s blank-body path, unless it names a retry window — that is a
  * throttle, which stays a plain cancellation. Never throws.
  */
-async function providerReportsUsageLimit(
+async function classifyRacedProviderFailure(
 	error: unknown,
 	opts: FinalizeOptions,
 	errorStatus: number | undefined,
 	currentStatus: number | undefined,
-): Promise<boolean> {
+): Promise<{ id: number; blankUsageLimit: boolean }> {
 	let message: string;
 	try {
 		message = await formatMessage(error, opts);
 	} catch {
 		message = safeErrorText(error);
 	}
-	if (is(classifyProviderFailure(error, opts, errorStatus, currentStatus, message), Flag.UsageLimit)) return true;
-	if (!isUsageLimitStatus(currentStatus)) return false;
-	return normalizeFailureBody(message, currentStatus).blankUsageLimit;
+	return {
+		id: classifyProviderFailure(error, opts, errorStatus, currentStatus, message),
+		blankUsageLimit:
+			isUsageLimitStatus(currentStatus) && normalizeFailureBody(message, currentStatus).blankUsageLimit,
+	};
 }
 
 /**
@@ -334,14 +336,22 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	if (aborted && !is(finalId, Flag.RetriesExhausted) && providerDeniesRetry(error, opts, errorStatus, currentStatus)) {
 		finalId = addFlag(finalId, Flag.RetriesExhausted) & ~Flag.Abort;
 	}
+	const racedProviderFailure = aborted
+		? await classifyRacedProviderFailure(error, opts, errorStatus, currentStatus)
+		: undefined;
 	// The quota the provider reported is such a verdict too: the cancellation that won the
 	// race must not send recovery back to the same credential as a reasonless abort.
 	if (
-		aborted &&
+		racedProviderFailure &&
 		!is(finalId, Flag.UsageLimit) &&
-		(await providerReportsUsageLimit(error, opts, errorStatus, currentStatus))
+		(is(racedProviderFailure.id, Flag.UsageLimit) || racedProviderFailure.blankUsageLimit)
 	) {
 		finalId = addFlag(finalId & ~Flag.Abort, Flag.UsageLimit);
+	}
+	// Content filtering is terminal without an HTTP status. Replacing its verdict with a bare
+	// Abort would make TurnRecovery replay a request the provider already refused.
+	if (racedProviderFailure && is(racedProviderFailure.id, Flag.ContentBlocked)) {
+		finalId = addFlag(finalId & ~Flag.Abort, Flag.ContentBlocked);
 	}
 
 	return {

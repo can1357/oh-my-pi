@@ -899,6 +899,26 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(AIError.is(emptyTimeout.errorId, AIError.Flag.Abort)).toBe(false);
 	});
 
+	it("does not replay a content-filter verdict when a bare cancellation wins the provider error race", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const filtered = await AIError.finalize(
+			new AIError.ProviderResponseError("incomplete: content_filter", { kind: "content-blocked" }),
+			{ signal: controller.signal },
+		);
+		const message = msg([], {
+			stopReason: filtered.stopReason,
+			errorMessage: filtered.message,
+			errorStatus: filtered.status,
+			errorId: filtered.id,
+		});
+
+		expect(message.errorMessage).toBe("Request was aborted");
+		expect(AIError.is(message.errorId, AIError.Flag.ContentBlocked)).toBe(true);
+		expect(AIError.is(message.errorId, AIError.Flag.Abort)).toBe(false);
+		expect(rec().isRetryableReasonlessAbort(message)).toBe(false);
+	});
+
 	it("does not retry a cancellation whose provider already ruled out replaying this model", () => {
 		// finalize keeps the provider's retry veto (spent budget or `x-should-retry: false`) on the
 		// cancellation result, so it is no longer a bare abort: nothing may replay the same model.
