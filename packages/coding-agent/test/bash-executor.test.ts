@@ -175,11 +175,12 @@ describe("executeBash", () => {
 		let probes = 0;
 		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
 			const seq = nativeVersion.call(this);
-			if (fs.existsSync(started)) {
-				// Simulate a native event landing after the first revision probe.
-				if (++probes === 1) return seq - 1;
-				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
-			}
+			// The poller starts from revision -1. It forwards nothing until the command runs.
+			// A frame forwarded earlier would make the lagging probe below resend it.
+			if (!fs.existsSync(started)) return -1;
+			// Simulate a native event landing after the first revision probe.
+			if (++probes === 1) return seq - 1;
+			if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
 			return seq;
 		});
 		const frames: ShellTrace[] = [];
