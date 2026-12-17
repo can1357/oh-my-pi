@@ -297,6 +297,8 @@ export class CommandController {
 		const { focus, ...frame } = options;
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
+			// A terminal page hides everything under it: a prompt arriving there waits for the keys until it closes.
+			blockUnderlyingFocus: frame.page,
 			mouse: "off",
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {

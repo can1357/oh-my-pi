@@ -12,6 +12,7 @@
 ### Fixed
 
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
+- Fixed the app appearing frozen when a tool approval arrives while `/context` or another full-screen report is open; the report keeps the keys and the approval takes them once it closes ([#23278](https://github.com/can1357/oh-my-pi/issues/23278)).
 
 ## [19.7.1] - 2026-12-17
 

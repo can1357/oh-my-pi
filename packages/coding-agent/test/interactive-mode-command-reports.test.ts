@@ -137,4 +137,31 @@ describe("InteractiveMode command reports", () => {
 			expect(mode.shell.overlays.open()).toBe(change === "history");
 		},
 	);
+
+	// Regression (#23278): a tool approval took the keys from under the full-screen `/context` page, so the page
+	// stopped answering and the hidden approval ate every key.
+	it("leaves the keys with the /context page while an approval arrives under it, then hands them to the approval", async () => {
+		const { mode, term } = h;
+		streaming = false;
+		await mode.initHooksAndCustomTools();
+		await mode.handleContextCommand();
+		const page = mode.shell.overlays.top()!;
+		const keys = mode.shell.focused();
+		expect(within(page.node, keys)).toBe(true);
+		const abort = new AbortController();
+		const approval = mode
+			.getToolUIContext()
+			?.approve?.({ full: "Allow tool: read", compact: "Allow tool: read" }, { signal: abort.signal });
+		if (!approval) throw new Error("the interactive mode offers no approval dialog");
+		try {
+			expect(mode.shell.focused()).toBe(keys);
+
+			term.press("escape");
+			await term.waitFor(() => page.closed);
+			expect(mode.shell.focused()?.props().role).toBe("omp.approval");
+		} finally {
+			abort.abort();
+			await approval;
+		}
+	});
 });
