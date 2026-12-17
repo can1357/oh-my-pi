@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
+### Added
+
+- Attach WAV or MP3 audio to prompts for GPT-6.3 Astra on the omp pass. Run `omp models` to see which models accept audio.
+- omp pass sessions now send only what changed after the first request, reducing upload size on later turns. Sessions fall back to HTTP if the server declines the WebSocket connection. Set `providers.stencilDeltaTunnel` to `false` to disable this behavior.
+- Export omp Wrapped cards as an animated GIF. Press `s` to star cards, then `g` to save the starred cards (or the current card if none are starred) as `omp-wrapped-<year>.gif` in Downloads. The GIF omits prompts, session titles, and MCP and other non-omp tool names, and replaces project names with labels such as Project A ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch)).
+- When you're signed in to Stencil without a Parallel key, `web_search` uses Stencil Cloud's Parallel key and bills searches to your Stencil account. Results are still labeled Parallel. Without Stencil Cloud access, searches continue to use Parallel's public MCP.
+
+### Changed
+
+- Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment for Spotlight, Stencil web search, and omp pass models. Set `STENCIL_SEARCH_URL` to override only the search endpoint. Stencil Cloud web search now honors the configured endpoint.
+- Spotlight `:raw` reads now preserve text verbatim. For multiline reads over roughly 12,000 characters, Spotlight shows the opening lines verbatim and tells you which line range to read next instead of trimming by relevance.
+
+### Fixed
+
+- Fixed session freezes during large file rewrites in `commit.draft()` and other selective-commit calls. Edit auto-repair now also leaves a syntax warning instead of freezing when an edit rewrites most of a large file and introduces a syntax error.
+- Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
+- Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

@@ -612,7 +612,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			const steered = step(harness, host, messages);
 			// Let the steer prompt start, then fire the cancel cliff before agy settles the previous prompt.
 			for (let round = 0; round < 10; round++) {
-				await new Promise(resolve => setTimeout(resolve, 0));
+				await Bun.sleep(0);
 				for (const timer of [...harness.timers]) {
 					if (timer.delayMs === cancelTimeoutMs && !timer.cancelled) timer.callback();
 				}
@@ -668,7 +668,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			const steered = step(harness, host, messages);
 			// Let the steer prompt start, then fire the startup cap before agy settles the previous prompt.
 			for (let round = 0; round < 10; round++) {
-				await new Promise(resolve => setTimeout(resolve, 0));
+				await Bun.sleep(0);
 				for (const timer of [...harness.timers]) {
 					if (timer.delayMs === startupTimeoutMs && !timer.cancelled) timer.callback();
 				}
