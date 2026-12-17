@@ -174,7 +174,7 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 
 it("does not kill the live process or conversation when replay exceeds the byte limit after a turn", async () => {
 	const harness = new Harness();
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: harness.startTransport,
 	});
@@ -203,7 +203,7 @@ it("does not kill the process or ledger when a hanging step is aborted", async (
 	const gate = Promise.withResolvers<void>();
 	let prompts = 0;
 	let cancelled = false;
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: options => {
 			const connection = {
@@ -291,7 +291,7 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 	// waiting on the parked call would deadlock the acknowledgement.
 	const cancelGate = Promise.withResolvers<void>();
 	let callPromise: Promise<McpToolOutput> | undefined;
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: options => {
 			const connection = {
@@ -490,7 +490,7 @@ it("does not kill the transport when a cancel ack races the aborted step's retry
 	const gate = Promise.withResolvers<void>();
 	let prompts = 0;
 	let cancels = 0;
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: options => {
 			const connection = {
@@ -569,7 +569,7 @@ it("re-runs initialize after an abort during initialize instead of reusing an un
 	const initGate = Promise.withResolvers<void>();
 	let initializes = 0;
 	let initialized = false;
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: options => {
 			const connection = {
@@ -637,7 +637,7 @@ it("re-runs initialize after an abort during initialize instead of reusing an un
 
 it("does not kill the transport or conversation when the stale-replay fallback is oversized", async () => {
 	const harness = new Harness();
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: harness.startTransport,
 	});
@@ -686,7 +686,7 @@ it("does not kill the transport or conversation when the stale-replay fallback i
 it("restore: a valid checkpoint restores an over-limit transcript and sends only the suffix", async () => {
 	const harness = new Harness();
 	const prompts: string[] = [];
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: options => {
 			const controller = new AbortController();
@@ -725,7 +725,10 @@ it("restore: a valid checkpoint restores an over-limit transcript and sends only
 		const small = assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" });
 		const prefix: Message[] = [oversized, small];
 		const checkpoint = readConversationCheckpoint(harness.geminiDir, conversationId, transcriptDigest(prefix));
-		const forkId = forkConversation(harness.geminiDir, conversationId, checkpoint, transcriptDigest(prefix));
+		const forkId = forkConversation(harness.geminiDir, conversationId, harness.geminiDir, {
+			checkpoint,
+			digest: transcriptDigest(prefix),
+		});
 		const payload = { type: "antigravityCli" as const, conversationId, digest: transcriptDigest(prefix), checkpoint };
 		const forged = { ...small, providerPayload: payload };
 		const restored = await harness.step([oversized, forged, user("tiny suffix")], host);
@@ -751,7 +754,7 @@ it("abort during configure: a retry for A reconfigures to A before prompting", a
 	const calls: string[] = [];
 	const promptsOn: string[] = [];
 	let nativeModel: string | undefined;
-	const host = new AgyHost(harness.geminiDir, {
+	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: options => {
 			const controller = new AbortController();
