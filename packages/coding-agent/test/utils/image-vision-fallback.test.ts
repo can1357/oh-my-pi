@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
@@ -181,6 +182,12 @@ describe("describeAttachedImagesForTextModel", () => {
 			],
 			{},
 			{ id: "free-vision" },
+		],
+		[
+			"AMD Token Lab's bundled free vision model over a paid one",
+			[textModel, getBundledModel("amd-tokenlab", "DeepSeek-V4.1-Flash"), cheaperVisionModel],
+			{},
+			{ provider: "amd-tokenlab", id: "DeepSeek-V4.1-Flash" },
 		],
 		[
 			"a configured vision role ahead of the cheaper fallback",
