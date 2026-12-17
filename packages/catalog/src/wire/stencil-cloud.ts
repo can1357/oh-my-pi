@@ -1,0 +1,46 @@
+/**
+ * Stencil Cloud endpoints. The origin is the `base-url` of `providers/stencil.kdl` (override env
+ * `STENCIL_CLOUD_URL`); every `/v1/*` route omp calls — models, inference, usage, search, spotlight,
+ * systemone — derives from it, so pointing omp at another deployment is one variable.
+ */
+import { $env } from "@oh-my-pi/pi-utils";
+import { providerBaseUrl, providerBaseUrlEnv } from "../compat/providers";
+
+/** Provider id of Stencil Cloud: the `stencil` auth credential and the omp pass model provider. */
+export const STENCIL_PROVIDER = "stencil";
+
+/** Env var overriding the Spotlight ranking endpoint (`POST /v1/spotlight`). */
+export const STENCIL_SPOTLIGHT_URL_ENV = "STENCIL_SPOTLIGHT_URL";
+
+/** Env var overriding the web search endpoint (`POST /v1/search`). */
+export const STENCIL_SEARCH_URL_ENV = "STENCIL_SEARCH_URL";
+
+/** `url` without trailing slashes or a trailing `/v1`: the deployment origin every route hangs off. */
+function toOrigin(url: string): string {
+	return url.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
+
+/** The Cloud origin: `STENCIL_CLOUD_URL` when set, else the production default. */
+export function stencilCloudOrigin(): string {
+	const envName = providerBaseUrlEnv(STENCIL_PROVIDER);
+	const configured = envName ? $env[envName]?.trim() : undefined;
+	return toOrigin(configured || (providerBaseUrl(STENCIL_PROVIDER) as string));
+}
+
+/**
+ * Origin of a configured Stencil Cloud base URL (a provider override or a row's `baseUrl`, with or
+ * without `/v1`); blank or absent resolves through {@link stencilCloudOrigin}.
+ */
+export function normalizeStencilCloudOrigin(baseUrl?: string): string {
+	const trimmed = baseUrl?.trim();
+	return trimmed ? toOrigin(trimmed) : stencilCloudOrigin();
+}
+
+/**
+ * One Cloud endpoint: the endpoint's own override env (`STENCIL_SPOTLIGHT_URL`, `STENCIL_SEARCH_URL`)
+ * when set, else `path` under {@link stencilCloudOrigin}.
+ */
+export function stencilCloudUrl(path: `/v1/${string}`, overrideEnv?: string): string {
+	const override = overrideEnv ? $env[overrideEnv]?.trim() : undefined;
+	return override || `${stencilCloudOrigin()}${path}`;
+}

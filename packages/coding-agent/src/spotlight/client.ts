@@ -1,13 +1,9 @@
 import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
 import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import {
-	DEFAULT_SPOTLIGHT_URL,
-	MAX_SPOTLIGHT_BODY_BYTES,
-	STENCIL_CLIENT_HEADER,
-	STENCIL_SESSION_HEADER,
-} from "@oh-my-pi/pi-wire";
+import { MAX_SPOTLIGHT_BODY_BYTES, STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { AgentStorageApi } from "../session/agent-storage";
 import { StencilCredential } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
@@ -255,7 +251,7 @@ export class SpotlightClient {
 	onAccessDenied?: (message: string) => void;
 
 	constructor(options: SpotlightClientOptions) {
-		this.url = options.url || DEFAULT_SPOTLIGHT_URL;
+		this.url = options.url || stencilCloudUrl("/v1/spotlight");
 		this.model = options.model || DEFAULT_SPOTLIGHT_MODEL;
 		this.#timeoutMs = options.timeoutMs;
 		this.#credential = options.credential ?? new StencilCredential();

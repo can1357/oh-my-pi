@@ -294,6 +294,13 @@ behavior {
 		route "openai-completions" prefix="gemini-" prefix="kimi-" prefix="gpt-4" prefix="gpt-3.5" \
 			exact="grok-code-fast-1" exact="raptor-mini"
 	}
+	// Stencil Cloud (omp pass) serves each vendor on its native wire: OpenAI
+	// reasoning models refuse tools with reasoning on chat completions, and
+	// Claude is served best by Messages. Ids keep their vendor prefix on the wire.
+	api-routes provider="stencil" default="openai-completions" {
+		route "openai-responses" prefix="openai/"
+		route "anthropic-messages" prefix="anthropic/"
+	}
 	// Command Code serves Claude ids through its Anthropic-compatible Messages
 	// endpoint and everything else through chat completions or Responses
 	// (`supported_endpoints` on /provider/v1/models). Chat completions rejects

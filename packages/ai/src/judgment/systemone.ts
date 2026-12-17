@@ -8,6 +8,9 @@
  *   server (OpenJEV, Kev, self-hosted Clef, OpenCode Zen, Command Code).
  * - `openrouter-decisions`: `POST {baseUrl}/decisions` under OpenRouter's
  *   `/api/alpha`; usage adds the billed `cost` in USD.
+ * - `stencil-systemone`: Stencil Cloud's `POST {baseUrl}/v1/systemone`, which
+ *   forwards the body to OpenRouter Decisions: images ride as OpenRouter's
+ *   `image_url` parts of `state`, and Cloud refuses TypeSafe's image header (422).
  * - `workers-ai-systemone`: Cloudflare Workers AI's `POST {baseUrl}/{model}`
  *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`, or a proxy
  *   base URL without the placeholder). The body names the model by its last
@@ -187,6 +190,12 @@ export const openrouterDecisionsWire: JudgmentWire = {
 			questions: wireQuestions(request.questions),
 		};
 	},
+};
+
+/** Stencil Cloud's System One route: the OpenRouter Decisions dialect posted to `/v1/systemone`. */
+export const stencilSystemOneWire: JudgmentWire = {
+	...openrouterDecisionsWire,
+	target: systemOneWire("/v1/systemone").target,
 };
 
 /** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */

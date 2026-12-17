@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { STENCIL_SPOTLIGHT_URL_ENV, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { register } from "../config/registry";
 import { ALL_TOOLS, DEFAULT_SPOTLIGHT_MODEL } from "./types";
 
@@ -79,9 +79,10 @@ function parseShare(raw: string): number | undefined {
 
 export const cfgSpotlightUrl = register({
 	id: "spotlight.url",
-	env: "STENCIL_SPOTLIGHT_URL",
+	env: STENCIL_SPOTLIGHT_URL_ENV,
 	type: "string",
-	default: DEFAULT_SPOTLIGHT_URL,
+	// `STENCIL_CLOUD_URL`'s route; the variable above and a configured value both win over it.
+	default: stencilCloudUrl("/v1/spotlight"),
 });
 
 export const cfgSpotlightModel = register({

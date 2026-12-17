@@ -13,6 +13,7 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { OTARI_US_BASE_URL } from "../wire/otari";
+import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
 
 export interface ModelCacheProviderIdOptions extends AccountScope {
 	apiKey?: string;
@@ -212,6 +213,11 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// `/v1`-suffixed one; both must land on one namespace.
 			return `charm-hyper:models-v1:${Bun.hash(normalizeCharmHyperBaseUrl(options.baseUrl)).toString(36)}`;
 		}
+		case "stencil":
+			// The omp pass roster is curated per deployment, not per account: scoped by
+			// the Cloud origin alone (`STENCIL_CLOUD_URL` when no row names one yet), so
+			// switching deployments never replays another host's rows.
+			return `stencil:models-v1:${Bun.hash(normalizeStencilCloudOrigin(options.baseUrl)).toString(36)}`;
 		case "kimi-code":
 		case "kimi-code-global": {
 			// The `/coding/v1/models` roster depends on the subscription plan behind

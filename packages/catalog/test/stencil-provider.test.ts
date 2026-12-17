@@ -1,0 +1,105 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { stencilModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/stencil";
+import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import {
+	STENCIL_SEARCH_URL_ENV,
+	STENCIL_SPOTLIGHT_URL_ENV,
+	stencilCloudUrl,
+} from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+
+const ENV_NAMES = ["STENCIL_CLOUD_URL", STENCIL_SPOTLIGHT_URL_ENV, STENCIL_SEARCH_URL_ENV] as const;
+const savedEnv = Object.fromEntries(ENV_NAMES.map(name => [name, Bun.env[name]]));
+
+function setEnv(values: Partial<Record<(typeof ENV_NAMES)[number], string>>): void {
+	for (const name of ENV_NAMES) {
+		const value = values[name];
+		if (value === undefined) delete Bun.env[name];
+		else Bun.env[name] = value;
+	}
+}
+
+afterEach(() => {
+	for (const name of ENV_NAMES) {
+		const value = savedEnv[name];
+		if (value === undefined) delete Bun.env[name];
+		else Bun.env[name] = value;
+	}
+});
+
+describe("Stencil Cloud endpoint resolution", () => {
+	test("an endpoint's own env wins over STENCIL_CLOUD_URL, which wins over the production default", () => {
+		setEnv({});
+		expect(stencilCloudUrl("/v1/search", STENCIL_SEARCH_URL_ENV)).toBe("https://cloud.stencil.so/v1/search");
+
+		setEnv({ STENCIL_CLOUD_URL: "https://cloud.example.test/" });
+		expect(stencilCloudUrl("/v1/search", STENCIL_SEARCH_URL_ENV)).toBe("https://cloud.example.test/v1/search");
+		expect(stencilCloudUrl("/v1/spotlight", STENCIL_SPOTLIGHT_URL_ENV)).toBe(
+			"https://cloud.example.test/v1/spotlight",
+		);
+
+		setEnv({ STENCIL_CLOUD_URL: "https://cloud.example.test", STENCIL_SEARCH_URL: "https://search.example.test/q" });
+		expect(stencilCloudUrl("/v1/search", STENCIL_SEARCH_URL_ENV)).toBe("https://search.example.test/q");
+		// One endpoint's override never moves another.
+		expect(stencilCloudUrl("/v1/spotlight", STENCIL_SPOTLIGHT_URL_ENV)).toBe(
+			"https://cloud.example.test/v1/spotlight",
+		);
+	});
+});
+
+describe("Stencil Cloud model discovery", () => {
+	const capabilities = ["streaming", "tools", "vision", "reasoning"];
+	const roster = {
+		object: "list",
+		data: [
+			{ id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextWindow: 1_000_000, capabilities },
+			{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra", contextWindow: 1_050_000, capabilities },
+			{
+				id: "deepseek/deepseek-v4.1-flash",
+				name: "DeepSeek V4.1 Flash",
+				contextWindow: 131_072,
+				capabilities: ["streaming", "tools", "reasoning"],
+			},
+			{ id: "google/gemini-4-neon", name: "Gemini 4 Neon", contextWindow: 1_048_576, capabilities },
+			// Spotlight's ranker is served by /v1/spotlight, not the inference routes.
+			{ id: "stencil/whiskers-1.0.0", name: "Whiskers", contextWindow: 65_536, capabilities: ["text"] },
+			{ id: "openai/gpt-6-luna", name: "GPT-6 Luna", contextWindow: 1_050_000, capabilities, available: false },
+		],
+	};
+
+	test("routes each vendor to its native wire under the configured origin and keeps the judges", async () => {
+		setEnv({ STENCIL_CLOUD_URL: "https://cloud.example.test" });
+		const requests: { url: string; authorization: string | null }[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			requests.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
+			return Response.json(roster);
+		};
+		const models = await stencilModelManagerOptions({ apiKey: "sk-omp-test", fetch }).fetchDynamicModels?.();
+
+		expect(requests).toEqual([{ url: "https://cloud.example.test/v1/models", authorization: "Bearer sk-omp-test" }]);
+		const byId = new Map(models?.map(model => [model.id, model]));
+		expect([...byId.keys()].filter(id => !id.startsWith("jev-")).sort()).toEqual([
+			"anthropic/claude-sonnet-5-5",
+			"deepseek/deepseek-v4.1-flash",
+			"google/gemini-4-neon",
+			"openai/gpt-6.3-astra",
+		]);
+		expect(byId.get("anthropic/claude-sonnet-5-5")).toMatchObject({
+			api: "anthropic-messages",
+			baseUrl: "https://cloud.example.test",
+		});
+		expect(byId.get("openai/gpt-6.3-astra")).toMatchObject({
+			api: "openai-responses",
+			baseUrl: "https://cloud.example.test/v1",
+		});
+		expect(byId.get("google/gemini-4-neon")).toMatchObject({
+			api: "openai-completions",
+			baseUrl: "https://cloud.example.test/v1",
+			input: ["text", "image"],
+		});
+		const deepseek = byId.get("deepseek/deepseek-v4.1-flash");
+		expect(deepseek).toMatchObject({ api: "openai-completions", contextWindow: 131_072, input: ["text"] });
+		// The vendor's output budget never exceeds the window Cloud admits.
+		expect(deepseek?.maxTokens ?? 0).toBeLessThanOrEqual(131_072);
+		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", baseUrl: "https://cloud.example.test" });
+	});
+});

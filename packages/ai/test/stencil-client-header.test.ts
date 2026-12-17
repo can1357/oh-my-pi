@@ -45,7 +45,7 @@ async function sentHeaders(target: Model<Api>): Promise<Headers[]> {
 describe("Stencil Cloud client identity", () => {
 	for (const [api, thirdParty, thirdPartyUrl] of ROUTER_APIS) {
 		it(`sends X-Stencil-Client and X-Session-ID to the stencil provider over ${api}`, async () => {
-			for (const headers of await sentHeaders(model(api, "stencil", "https://cloud.stencil.so/v1"))) {
+			for (const headers of await sentHeaders(model(api, "stencil", "https://cloud.example.test/v1"))) {
 				expect(headers.get("x-stencil-client")).toBe(CLIENT_IDENTITY);
 				expect(headers.get("x-session-id")).toBe("session-1");
 			}

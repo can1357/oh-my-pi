@@ -9,10 +9,12 @@
 
 ### Changed
 
+- `STENCIL_CLOUD_URL` moves Spotlight, Stencil web search and the omp pass models to another Stencil Cloud deployment; `STENCIL_SEARCH_URL` overrides the search endpoint alone
 - Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
 
 ### Fixed
 
+- Fixed Stencil Cloud web search ignoring any configured endpoint
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
 ## [19.7.1] - 2026-12-17

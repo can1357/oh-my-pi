@@ -1,0 +1,69 @@
+// Stencil Cloud, the omp pass: one subscription serving vendor models over
+// their native wires. The `stencil` auth credential (the `/login` OAuth access
+// token or a personal `sk-omp-…` key in STENCIL_API_KEY) is the bearer on
+// every route.
+//
+// `base-url` is the Cloud origin; every `/v1/*` route omp calls (models,
+// inference, usage, search, spotlight, systemone) derives from it through
+// `wire/stencil-cloud.ts`. Discovery reads the curated `GET /v1/models` roster
+// (`<vendor>/<model>` ids carrying `contextWindow` and `capabilities`), and
+// `api-routes provider="stencil"` in runtime/behavior.kdl puts each row on its
+// vendor's wire: OpenAI reasoning models refuse tools with reasoning on chat
+// completions, and Claude is served best by Messages.
+provider "stencil" {
+	default-model "anthropic/claude-sonnet-5-5"
+	env "STENCIL_API_KEY"
+	base-url "https://cloud.stencil.so" {
+		env "STENCIL_CLOUD_URL"
+	}
+	dynamic-models-authoritative #true
+	use-model-names-in-picker #true
+	// The roster's `contextWindow` is what Cloud admits for the pass.
+	context-window-authoritative #true
+
+	// `/v1/systemone` forwards hosted Jev through OpenRouter Decisions; its
+	// allowlist is not part of `/v1/models`, so the judges are authored here.
+	seed api="stencil-systemone" base-url="https://cloud.stencil.so" bundle="never" {
+		model "jev-latest" name="Jev Latest" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.042 output=0 cache-read=0 cache-write=0
+			limits context=32000 max-tokens=28800
+			supports-tools #false
+		}
+		model "jev-1.16.0" name="Jev 1.16" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.042 output=0 cache-read=0 cache-write=0
+			limits context=32000 max-tokens=28800
+			supports-tools #false
+		}
+		model "jev-1.14.0" name="Jev 1.14" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.042 output=0 cache-read=0 cache-write=0
+			limits context=32000 max-tokens=28800
+			supports-tools #false
+		}
+		model "jev-1.13.0" name="Jev 1.13" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.042 output=0 cache-read=0 cache-write=0
+			limits context=32000 max-tokens=28800
+			supports-tools #false
+		}
+	}
+
+	models "jev-*" {
+		kind "judge"
+		// Jev's bounds on OpenRouter Decisions, which serves Cloud's systemone.
+		judgment-image-input {
+			mime-types "image/png,image/jpeg"
+			max-bytes 16777216
+			min-pixels 78400
+			max-pixels 2458624
+			min-side 280
+			max-side 1568
+		}
+	}
+}

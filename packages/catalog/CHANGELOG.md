@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `stencil` provider for the omp pass: models discovered from Stencil Cloud's `/v1/models`, each sent on its vendor's wire (Anthropic over Messages, OpenAI over Responses, others over Chat Completions), plus the `jev-*` judges on Cloud's System One route
+- Added `STENCIL_CLOUD_URL` to point every Stencil Cloud route at another deployment
+
 ### Changed
 
 - New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again

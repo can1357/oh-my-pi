@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Removed `DEFAULT_SPOTLIGHT_URL`; the Spotlight endpoint now resolves from `STENCIL_CLOUD_URL` through `@oh-my-pi/pi-catalog/wire/stencil-cloud`
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `stencil-systemone` judgment API for Stencil Cloud's `/v1/systemone`, which sends images as OpenRouter media parts
+- Added omp pass usage for the `stencil` provider: the 5-hour and weekly windows from `/v1/usage`, revalidated with `ETag`, and from the `Stencil-Limit-*` headers of each response
+
+### Changed
+
+- The auth gateway's `/v1/spotlight` forwards to the Stencil Cloud named by `STENCIL_CLOUD_URL`
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
