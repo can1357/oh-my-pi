@@ -848,6 +848,11 @@ export class SessionMaintenance {
 	#spotlightProbe: Promise<void> | undefined;
 	/** When {@link probeSpotlightAccess} may ask again after a probe that left the account's access unknown. */
 	#spotlightProbeRetryAt = 0;
+	/**
+	 * A shake committed while a run was streaming: it rewrote the agent's history, but the running loop still
+	 * sends its own copy, so {@link maintainContextMidRun} splices the shaken history in at the next turn end.
+	 */
+	#liveHistoryStale = false;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
 	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
@@ -1197,6 +1202,7 @@ export class SessionMaintenance {
 		this.#coldCompactionSuppressed = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		if (this.#host.isStreaming()) this.#liveHistoryStale = true;
 		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
@@ -3858,6 +3864,7 @@ export class SessionMaintenance {
 	}
 
 	#replaceActiveMessages(activeMessages: AgentMessage[]): void {
+		this.#liveHistoryStale = false;
 		const compactedMessages = this.#host.agent.state.messages;
 		if (compactedMessages === activeMessages) return;
 		replaceLiveMessages(activeMessages, compactedMessages);
@@ -3878,6 +3885,7 @@ export class SessionMaintenance {
 		context: AgentTurnEndContext | undefined,
 	): Promise<void> {
 		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
+		if (this.#liveHistoryStale) this.#replaceActiveMessages(activeMessages);
 
 		const ready = this.#readyCompaction;
 		if (ready && context) {

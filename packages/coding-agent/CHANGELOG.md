@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/shake` run while the agent is mid-turn now takes effect on the turn's next request. Before, the running turn kept sending the unshaken history until it ended, so the context meter stayed where it was.
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

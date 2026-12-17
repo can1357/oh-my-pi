@@ -1209,6 +1209,56 @@ describe("AgentSession shake", () => {
 		expect(messages[blockCall + 1]).toMatchObject({ role: "toolResult", toolCallId: "call_block" });
 	});
 
+	it("sends the shaken history on the running loop's next model call", async () => {
+		seedToolResult("X".repeat(20_000));
+		appendRecentProtectedTail();
+		syncAgent();
+		const toolEntered = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		session.agent.setTools([
+			{
+				name: "block",
+				label: "Block",
+				description: "Blocks until released",
+				parameters: type({}),
+				async execute() {
+					toolEntered.resolve();
+					await releaseTool.promise;
+					return { content: [{ type: "text", text: "released" }] };
+				},
+			},
+		]);
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }],
+					stopReason: "toolUse",
+					usage: { cacheRead: 50_000 },
+				},
+				{ content: ["done"], stopReason: "stop", usage: { cacheRead: 1_000 } },
+			],
+		});
+		const sent: string[] = [];
+		session.agent.streamFn = (model, context, options) => {
+			sent.push(JSON.stringify(context.messages));
+			return mock.stream(model, context, options);
+		};
+
+		const run = session.prompt("continue");
+		await toolEntered.promise;
+		const result = await session.shake("elide");
+		expect(result.tokensFreed).toBeGreaterThan(0);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("X".repeat(20_000));
+		releaseTool.resolve();
+		await run;
+
+		expect(sent).toHaveLength(2);
+		expect(sent[0]).toContain("X".repeat(20_000));
+		// The call made after the shake must not resend the elided result, and still carries the in-flight turn.
+		expect(sent[1]).not.toContain("X".repeat(20_000));
+		expect(sent[1]).toContain('"toolCallId":"call_block"');
+	});
+
 	it("drops an earlier turn's unpaired tool call from a rebuild while the next turn streams", async () => {
 		const staleUser = userText("start", Date.now() - 2);
 		const staleAssistant = assistant(
