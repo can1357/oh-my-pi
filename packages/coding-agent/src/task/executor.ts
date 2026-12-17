@@ -3665,25 +3665,28 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		reportOutput?.status === "valid" &&
 		exitCode === 0 &&
 		finalized.hasYield &&
-		!finalized.abortedViaYield &&
-		!done.aborted &&
-		!signal?.aborted &&
-		!monitor.runtimeLimitExceeded()
+		!finalized.abortedViaYield
 	) {
-		// The run's wall-clock cap still bounds the check (a proof check may provision its toolchain first):
-		// the monitor already cleared its timer, so the remaining time becomes the check's deadline.
-		const deadline = monitor.runtimeDeadline();
-		const timeout = deadline === undefined ? undefined : AbortSignal.timeout(Math.max(0, deadline - Date.now()));
-		const checkSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
-		try {
-			const report = await validateWorkerResult(reportOutput.data, workerResultContract, checkSignal);
-			workerResult = { mode: workerResultContract.mode, report };
-		} catch (error) {
-			rejectReport(
-				timeout?.aborted
-					? `Worker result rejected: its check outlived the subagent runtime limit (task.maxRuntimeMs)`
-					: `Worker result rejected: ${error instanceof Error ? error.message : String(error)}`,
-			);
+		// A cancellation or timeout during post-yield cleanup leaves no room for the check (a Lean proof's
+		// included): the run fails instead of settling as success with a report nothing verified.
+		if (done.aborted || signal?.aborted || monitor.runtimeLimitExceeded()) {
+			rejectReport("Worker result rejected: the run was cancelled before its report was checked");
+		} else {
+			// The run's wall-clock cap still bounds the check (a proof check may provision its toolchain first):
+			// the monitor already cleared its timer, so the remaining time becomes the check's deadline.
+			const deadline = monitor.runtimeDeadline();
+			const timeout = deadline === undefined ? undefined : AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+			const checkSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
+			try {
+				const report = await validateWorkerResult(reportOutput.data, workerResultContract, checkSignal);
+				workerResult = { mode: workerResultContract.mode, report };
+			} catch (error) {
+				rejectReport(
+					timeout?.aborted
+						? `Worker result rejected: its check outlived the subagent runtime limit (task.maxRuntimeMs)`
+						: `Worker result rejected: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
 		}
 	}
 	// Salvage for cancelled/aborted children that produced no completed output:

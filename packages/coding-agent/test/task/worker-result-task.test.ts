@@ -336,6 +336,38 @@ describe("worker report finalization", () => {
 		expect(result.workerResult).toBeUndefined();
 	});
 
+	it("fails a proof-bearing run cancelled after its yield instead of publishing an unchecked report", async () => {
+		const check = vi.spyOn(leanProof, "checkLeanProof").mockResolvedValue(undefined);
+		const controller = new AbortController();
+		const { emit, subscribe } = sessionEvents();
+		mockCreateAgentSession({
+			...childSessionDefaults(),
+			subscribe,
+			getLastAssistantMessage: () => undefined,
+			prompt: async () => {
+				emit(yieldEnd({ ...blocked, status: "completed", leanProof: { proof: "by intro n; rfl" } }));
+				// The caller cancels during the cleanup that follows the yield.
+				controller.abort();
+				return true;
+			},
+		} as unknown as AgentSession);
+		const result = await runSubprocess(
+			executorOptions("Cancelled", {
+				outputSchema: workerResultSchema(LEAN),
+				outputSchemaMode: "strict",
+				outputSchemaSource: "caller",
+				workerResult: { lean4: STATEMENT },
+				settings: Settings.isolated(),
+				signal: controller.signal,
+			}),
+		);
+
+		expect(check).not.toHaveBeenCalled();
+		expect(result.exitCode).not.toBe(0);
+		expect(result.workerResult).toBeUndefined();
+		expect(result.structuredOutput?.status).toBe("invalid");
+	});
+
 	it("never turns a provider failure after a valid yield into a worker report", async () => {
 		const result = await runSubprocess(
 			workerRun("Terminated", { ...blocked, status: "completed" }, "529 overloaded_error"),
