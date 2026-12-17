@@ -985,6 +985,16 @@ export declare class RunTrace {
    */
   snapshot(): string
   /**
+   * Incremental JSON relative to a snapshot of this run (`since` is its
+   * `seq`, or zero for the first poll). `historyStart` is the absolute
+   * index of the first retained record. Keep `historyKeep` records from
+   * there, then append `snapshot.history`, replacing any coalesced tail.
+   * A null `unitIndices` replaces all units and the script; otherwise
+   * retain the script and replace/append just the indexed `snapshot.units`.
+   * All remaining `snapshot` fields replace their previous values.
+   */
+  snapshotSince(since: number): string
+  /**
    * Render directly over the borrowed native state; no snapshot or syntax
    * roundtrip.
    */
