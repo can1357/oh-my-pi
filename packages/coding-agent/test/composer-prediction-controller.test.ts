@@ -42,6 +42,14 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction("compare $$IMG1$$ with $$IMG2$$")).toBeUndefined();
 		expect(parseComposerPrediction("echo $$APIKEY_ABCD1234:U$$")).toBeUndefined();
 	});
+
+	it("rejects instruction echoes but keeps ordinary replies", () => {
+		expect(parseComposerPrediction('Seg" or "Pode seguir". Short, under 20 words.')).toBeUndefined();
+		expect(
+			parseComposerPrediction("One message per line. No numbering, bullets, quotes, preamble, or markdown."),
+		).toBeUndefined();
+		expect(parseComposerPrediction("keep the tests running")).toBe("keep the tests running");
+	});
 });
 
 describe("parseComposerPredictions", () => {
@@ -57,6 +65,13 @@ describe("parseComposerPredictions", () => {
 		expect(parseComposerPredictions("\nNO_PREDICTION\nship it", 4)).toBeUndefined();
 		expect(parseComposerPredictions(`ship it\nNO_PREDICTION\n${"word ".repeat(200)}\n""`, 4)).toEqual(["ship it"]);
 		expect(parseComposerPredictions(" \n", 4)).toBeUndefined();
+	});
+
+	it("drops instruction echoes from alternatives", () => {
+		expect(parseComposerPredictions("run the tests\nShort, under 20 words.\nship it", 4)).toEqual([
+			"run the tests",
+			"ship it",
+		]);
 	});
 
 	it("drops a leading preamble line and keeps distinct lines without letters or digits", () => {

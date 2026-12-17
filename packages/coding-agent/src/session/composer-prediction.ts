@@ -26,6 +26,8 @@ const WRAPPING_QUOTES = /^(?:"([^"]*)"|“([^“”]*)”|`([^`]*)`)$/;
 const LIST_MARKER = /^\s*(?:[-*•]|\d{1,2}[.)])\s+/;
 /** Everything but letters and digits, so alternatives differing only in case or punctuation fold together. */
 const NON_WORD = /[^\p{L}\p{N}]+/gu;
+/** Consecutive words shared with the instruction prompt before a reply counts as an echo of it. */
+const INSTRUCTION_ECHO_WORDS = 3;
 
 /** Session slice needed to check whether {@link COMPOSER_PREDICTION_MAX_TOKENS} can be sent safely. */
 export interface ComposerPredictionCapSession {
@@ -42,6 +44,34 @@ export function renderComposerPredictionPrompt(alternatives = false): string {
 	});
 }
 
+/** Split text into lowercase words, dropping punctuation so prompt and reply compare cleanly. */
+function splitWords(text: string): string[] {
+	return text.toLowerCase().split(NON_WORD).filter(Boolean);
+}
+
+let instructionEchoRuns: Set<string> | undefined;
+
+/** Word runs from the instruction prompt; a reply that reuses one is echoing the prompt. */
+function getInstructionEchoRuns(): Set<string> {
+	if (instructionEchoRuns) return instructionEchoRuns;
+	const runs = new Set<string>();
+	for (const alternatives of [false, true]) {
+		const promptWords = splitWords(renderComposerPredictionPrompt(alternatives));
+		for (let i = 0; i + INSTRUCTION_ECHO_WORDS <= promptWords.length; i++) {
+			runs.add(promptWords.slice(i, i + INSTRUCTION_ECHO_WORDS).join(" "));
+		}
+	}
+	instructionEchoRuns = runs;
+	return runs;
+}
+
+/** Whether the reply reuses a run of instruction words instead of predicting a user message. */
+function echoesInstruction(text: string): boolean {
+	const runs = getInstructionEchoRuns();
+	const replyWords = splitWords(text);
+	return replyWords.some((_, i) => runs.has(replyWords.slice(i, i + INSTRUCTION_ECHO_WORDS).join(" ")));
+}
+
 /**
  * Normalize a prediction reply to the single line the composer shows, or
  * `undefined` when the model skipped, rambled, or replied with nothing usable.
@@ -51,6 +81,7 @@ export function parseComposerPrediction(reply: string): string | undefined {
 	const quoted = WRAPPING_QUOTES.exec(text);
 	if (quoted) text = (quoted[1] ?? quoted[2] ?? quoted[3] ?? "").trim();
 	if (!text || text.includes(COMPOSER_PREDICTION_SKIP_REPLY) || text.length > MAX_PREDICTION_LENGTH) return undefined;
+	if (echoesInstruction(text)) return undefined;
 	if (text.includes("$$")) {
 		PLACEHOLDER_RE.lastIndex = 0;
 		if (PLACEHOLDER_RE.test(text)) return undefined;

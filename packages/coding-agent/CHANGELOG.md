@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Composer prediction no longer offers instruction echoes such as "Short, under 20 words." as ghost text ([#23249](https://github.com/can1357/oh-my-pi/issues/23249)).
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
 ## [19.7.1] - 2026-12-17
