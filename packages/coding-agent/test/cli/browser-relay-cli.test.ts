@@ -155,8 +155,10 @@ describe("omp browser-relay install", () => {
 		const home = await fs.realpath(dir.path());
 		const config = path.join(home, "config");
 		const chrome = path.join(config, "google-chrome");
-		const bin = path.join(home, "bin");
-		const executable = path.join(bin, "google-chrome");
+		// A launcher in a directory named `bin` makes stopBrowser match every process whose image is `chrome`. The
+		// test would then quit the Chrome running on this machine and the headless browsers of the tests beside it.
+		const install = path.join(home, "opt", "chrome");
+		const executable = path.join(install, "google-chrome");
 		const extension = path.join(home, "extension");
 		const id = extensionIdForPath(extension);
 		const work = Bun.file(path.join(chrome, "Default", "Preferences"));
@@ -181,7 +183,7 @@ describe("omp browser-relay install", () => {
 			.env({
 				...process.env,
 				HOME: home,
-				PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+				PATH: `${install}${path.delimiter}${process.env.PATH ?? ""}`,
 				PI_CODING_AGENT_DIR: path.join(home, "agent"),
 				PI_CONFIG_DIR: ".omp",
 				XDG_CONFIG_HOME: config,
