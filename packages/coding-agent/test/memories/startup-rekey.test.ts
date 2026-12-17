@@ -167,6 +167,28 @@ describe("memory startup takes in the threads an older version filed under a wor
 		);
 	});
 
+	it("keeps shared lessons for a capture-only owner when another owner becomes independent", async () => {
+		const first = path.join(worktree, "service");
+		const siblingRoot = path.join(path.dirname(worktree), "feature-y");
+		const second = path.join(siblingRoot, "service");
+		fs.mkdirSync(first);
+		fs.mkdirSync(second, { recursive: true });
+		linkWorktree(path.join(main, ".git"), siblingRoot);
+		await saveLearnedLesson(agentDir, first, { content: "First capture-only lesson" });
+		await saveLearnedLesson(agentDir, second, { content: "Second capture-only lesson" });
+		initRepository(path.join(first, ".git"));
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		const secondInstructions = await buildMemoryToolDeveloperInstructions(agentDir, second, settings);
+		expect(secondInstructions).toContain("First capture-only lesson");
+		expect(secondInstructions).toContain("Second capture-only lesson");
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, first, settings)) ?? "").not.toContain(
+			"capture-only lesson",
+		);
+	});
+
 	it("moves captured lessons back to the originating scope when the synthetic destination becomes independent", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);
@@ -332,6 +354,45 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
 			"Shared lesson",
 		);
+	});
+
+	it("revalidates the capture root after waiting for its lesson file lock", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		await saveLearnedLesson(agentDir, worktree, { content: "Original lesson" });
+		const synthetic = path.join(main, "service");
+		const oldFile = path.join(getMemoryRoot(agentDir, synthetic), "learned.md");
+		const waiting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let blockFirstLock = true;
+		const lock = vi.spyOn(piUtils, "withFileLock").mockImplementation(async (lockedPath, fn) => {
+			if (lockedPath === oldFile && blockFirstLock) {
+				blockFirstLock = false;
+				waiting.resolve();
+				await release.promise;
+			}
+			return fn();
+		});
+		const saving = saveLearnedLesson(agentDir, worktree, { content: "Late lesson" });
+		await waiting.promise;
+
+		initRepository(path.join(synthetic, ".git"));
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			rekeyStoredThreads(db);
+			await migrateLearnedLessons(agentDir, db, listPendingLessonMigrations(db));
+		} finally {
+			closeMemoryDb(db);
+		}
+		release.resolve();
+		await saving;
+		lock.mockRestore();
+
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		const sourceInstructions = await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings);
+		expect(sourceInstructions).toContain("Original lesson");
+		expect(sourceInstructions).toContain("Late lesson");
+		expect(fs.existsSync(oldFile)).toBe(false);
 	});
 
 	it("retries a pending lesson migration after a lock failure", async () => {

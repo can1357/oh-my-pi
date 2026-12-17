@@ -438,14 +438,17 @@ function wholeScopeMoves(
 	previousCommonDirs = new Map<MemoryScopeMove, string | null>(),
 ): MemoryScopeMove[] {
 	if (moves.length === 0) return moves;
-	const retained = db.prepare<{ sourceCwd: string | null; sourceCommonDir: string | null }, [string]>(
+	const retainedThreads = db.prepare<{ sourceCwd: string | null; sourceCommonDir: string | null }, [string]>(
 		"SELECT source_cwd AS sourceCwd, source_common_dir AS sourceCommonDir FROM threads WHERE cwd = ?",
+	);
+	const retainedCaptures = db.prepare<{ sourceCwd: string | null; sourceCommonDir: string | null }, [string]>(
+		"SELECT source_cwd AS sourceCwd, source_common_dir AS sourceCommonDir FROM learned_captures WHERE cwd = ?",
 	);
 	return moves.filter(move => {
 		// A session whose header cwd changed is an ordinary `/move`, not an evacuation:
 		// every retained session in the source scope keeps the project captures there.
-		if (!move.fromSyntheticScope) return !retained.get(move.from);
-		const rows = retained.all(move.from);
+		if (!move.fromSyntheticScope) return !retainedThreads.get(move.from);
+		const rows = [...retainedThreads.all(move.from), ...retainedCaptures.all(move.from)];
 		const originalSource = previousCommonDirs.has(move)
 			? previousCommonDirs.get(move)
 			: db

@@ -1631,19 +1631,33 @@ export async function saveLearnedLesson(
 	}
 	const context = input.context ? normalizeLearnedText(input.context, MAX_LEARNED_CONTEXT_CHARS) : "";
 	const line = context ? `- ${content} _(context: ${context})_` : `- ${content}`;
-	const filePath = path.join(getMemoryRoot(agentDir, cwd), LEARNED_LESSONS_FILE);
+	const initialFilePath = path.join(getMemoryRoot(agentDir, cwd), LEARNED_LESSONS_FILE);
 
 	// Serialize the read-modify-write per file: parallel `learn` calls (sibling
 	// subagents, or two shared tool calls in one turn) share the project memory
 	// root, so an unguarded RMW would let the last writer drop the other's lesson.
 	// Sessions in other checkouts of the repository write the same file from their
 	// own processes, so the write also holds a lock across processes.
-	const run = (learnedWriteChains.get(filePath) ?? Promise.resolve()).then(async () => {
-		await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-		await withFileLock(filePath, () => appendLearnedLine(filePath, line));
+	const run = (learnedWriteChains.get(initialFilePath) ?? Promise.resolve()).then(async () => {
+		let filePath = initialFilePath;
+		let appended = false;
+		while (!appended) {
+			await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+			await withFileLock(filePath, async () => {
+				// A startup may finish evacuating this scope while the writer waits. Never
+				// recreate the old file; retry against the capture's current memory root.
+				const currentFilePath = path.join(getMemoryRoot(agentDir, cwd), LEARNED_LESSONS_FILE);
+				if (currentFilePath !== filePath) {
+					filePath = currentFilePath;
+					return;
+				}
+				await appendLearnedLine(filePath, line);
+				appended = true;
+			});
+		}
 	});
 	const guarded = run.catch(() => {});
-	learnedWriteChains.set(filePath, guarded);
+	learnedWriteChains.set(initialFilePath, guarded);
 	try {
 		await run;
 		const db = openMemoryDb(getAgentDbPath(agentDir));
@@ -1655,7 +1669,7 @@ export async function saveLearnedLesson(
 	} finally {
 		// Drop the entry once this write is the chain tail, so the map does not
 		// retain one promise per distinct memory root for the process lifetime.
-		if (learnedWriteChains.get(filePath) === guarded) learnedWriteChains.delete(filePath);
+		if (learnedWriteChains.get(initialFilePath) === guarded) learnedWriteChains.delete(initialFilePath);
 	}
 	return { backend: "local", stored: 1, message: `Lesson saved to ${LEARNED_LESSONS_FILE}.` };
 }
