@@ -102,7 +102,13 @@ export async function embedOpenAI(
 		async key => {
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/embeddings`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "Content-Type": "application/json" },
+				headers: {
+					...model.headers,
+					...(await model.resolveHeaders?.(options.signal)),
+					Authorization: `Bearer ${key}`,
+					Accept: "application/json",
+					"Content-Type": "application/json",
+				},
 				body: JSON.stringify(body),
 				signal: options.signal,
 			});

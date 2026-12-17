@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LiteLLM discovery now lists speech, transcription, embedding, image, rerank, and video models under their own kinds without adding them to the chat roster ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
 ## [19.7.1] - 2026-12-17
 
 ### Added
