@@ -789,6 +789,10 @@ export class SelectorController {
 					target.setText(text);
 				},
 				onCancel: done,
+				schedule: (run, ms) => {
+					const timer = setTimeout(run, ms);
+					return () => clearTimeout(timer);
+				},
 			}),
 		);
 	}
