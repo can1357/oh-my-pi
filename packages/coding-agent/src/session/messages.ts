@@ -14,6 +14,9 @@ import {
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_ENDED_MESSAGE_TYPE,
 	type LiveDelegationDetails,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	PREWALK_PLAN_MESSAGE_TYPE,
+	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	type HookMessage,
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
@@ -73,6 +76,7 @@ import type {
 	Message,
 	Model,
 	TextContent,
+	ToolResultMessage,
 	UserContentBlock,
 	UserMessage,
 	VideoReferenceContent,
@@ -1209,6 +1213,55 @@ export function invalidateConvertToLlmArrayCache(messages: AgentMessage[]): void
 export function replaceLiveMessages(live: AgentMessage[], replacement: AgentMessage[]): void {
 	live.splice(0, live.length, ...replacement);
 	invalidateConvertToLlmArrayCache(live);
+}
+
+/**
+ * One-run instructions the session never journals: a prewalk plan nudge, and the plan and Vibe directives a
+ * prompt rebuilds while its mode is active. A history rebuilt from the journal lacks them.
+ */
+export function isLiveOnlyMessage(message: AgentMessage): boolean {
+	return (
+		message.role === "custom" &&
+		(message.customType === PREWALK_PLAN_MESSAGE_TYPE ||
+			message.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
+			message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE)
+	);
+}
+
+/**
+ * A running loop's next history after `rebuilt` replaced the agent's history mid-run: `rebuilt`, with each
+ * {@link isLiveOnlyMessage} message of `live` put back ahead of the message it preceded, and with the messages
+ * `live` gained after the rebuild (newer than the last one `rebuilt` still has) appended. Messages match by
+ * identity, else by role, timestamp and tool call id, since a rebuild may copy them. `live` comes back
+ * unchanged when `rebuilt` shares none of its messages.
+ */
+export function mergeLiveMessages(live: readonly AgentMessage[], rebuilt: readonly AgentMessage[]): AgentMessage[] {
+	const result = [...rebuilt];
+	const indexInResult = (message: AgentMessage) =>
+		result.findIndex(
+			kept =>
+				kept === message ||
+				(kept.role === message.role &&
+					kept.timestamp === message.timestamp &&
+					(kept.role !== "toolResult" || kept.toolCallId === (message as ToolResultMessage).toolCallId)),
+		);
+	let anchor = live.length - 1;
+	while (anchor >= 0 && (isLiveOnlyMessage(live[anchor]!) || indexInResult(live[anchor]!) < 0)) anchor--;
+	if (anchor < 0) return [...live];
+	let held: AgentMessage[] = [];
+	for (const message of live.slice(0, anchor + 1)) {
+		if (isLiveOnlyMessage(message)) {
+			if (!result.includes(message)) held.push(message);
+			continue;
+		}
+		if (held.length === 0) continue;
+		const index = indexInResult(message);
+		if (index < 0) continue;
+		result.splice(index, 0, ...held);
+		held = [];
+	}
+	result.push(...held, ...live.slice(anchor + 1));
+	return result;
 }
 
 registerMessageCacheInvalidator(message => {

@@ -1160,103 +1160,144 @@ describe("AgentSession shake", () => {
 		});
 	});
 
-	it("keeps the in-flight tool call and lowers context usage when shaking mid-turn", async () => {
-		seedToolResult("X".repeat(20_000));
-		appendRecentProtectedTail();
-		syncAgent();
-		const toolEntered = Promise.withResolvers<void>();
-		const releaseTool = Promise.withResolvers<void>();
-		session.agent.setTools([
-			{
-				name: "block",
-				label: "Block",
-				description: "Blocks until released",
-				parameters: type({}),
-				async execute() {
-					toolEntered.resolve();
-					await releaseTool.promise;
-					return { content: [{ type: "text", text: "released" }] };
-				},
-			},
-		]);
-		session.agent.streamFn = createMockModel({
-			responses: [
+	describe("mid-turn", () => {
+		const HEAVY = "X".repeat(20_000);
+
+		/**
+		 * Seed a heavy historical result, then stage a run whose first request calls a tool that blocks until
+		 * released. `sent` collects each request's messages as the provider receives them.
+		 */
+		function stageBlockedTurn() {
+			seedToolResult(HEAVY);
+			appendRecentProtectedTail();
+			syncAgent();
+			const toolEntered = Promise.withResolvers<void>();
+			const releaseTool = Promise.withResolvers<void>();
+			session.agent.setTools([
 				{
-					content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }],
-					stopReason: "toolUse",
-					usage: { cacheRead: 50_000 },
+					name: "block",
+					label: "Block",
+					description: "Blocks until released",
+					parameters: type({}),
+					async execute() {
+						toolEntered.resolve();
+						await releaseTool.promise;
+						return { content: [{ type: "text", text: "released" }] };
+					},
 				},
-				{ content: ["done"], stopReason: "stop", usage: { cacheRead: 1_000 } },
-			],
-		}).stream;
+			]);
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }],
+						stopReason: "toolUse",
+						usage: { cacheRead: 50_000 },
+					},
+					{ content: ["done"], stopReason: "stop", usage: { cacheRead: 1_000 } },
+				],
+			});
+			const sent: string[] = [];
+			session.agent.streamFn = (model, context, options) => {
+				sent.push(JSON.stringify(context.messages));
+				return mock.stream(model, context, options);
+			};
+			return { toolEntered, releaseTool, sent };
+		}
 
-		const run = session.prompt("continue");
-		await toolEntered.promise;
-		expect(session.getContextUsage()?.tokens).toBe(50_000);
-		const result = await session.shake("elide");
-		expect(result.tokensFreed).toBeGreaterThan(0);
-		expect(session.getContextUsage()?.tokens).toBe(50_000 - result.tokensFreed);
-		releaseTool.resolve();
-		await run;
+		it("keeps the in-flight tool call and sends the shaken history on the run's next request", async () => {
+			const { toolEntered, releaseTool, sent } = stageBlockedTurn();
 
-		const messages = convertToLlm(session.agent.state.messages, SONNET);
-		const blockCall = messages.findIndex(
-			message =>
-				message.role === "assistant" &&
-				message.content.some(block => block.type === "toolCall" && block.id === "call_block"),
-		);
-		expect(blockCall).toBeGreaterThan(-1);
-		expect(messages[blockCall + 1]).toMatchObject({ role: "toolResult", toolCallId: "call_block" });
-	});
+			const run = session.prompt("continue");
+			await toolEntered.promise;
+			expect(session.getContextUsage()?.tokens).toBe(50_000);
+			const result = await session.shake("elide");
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			expect(session.getContextUsage()?.tokens).toBe(50_000 - result.tokensFreed);
+			releaseTool.resolve();
+			await run;
 
-	it("sends the shaken history on the running loop's next model call", async () => {
-		seedToolResult("X".repeat(20_000));
-		appendRecentProtectedTail();
-		syncAgent();
-		const toolEntered = Promise.withResolvers<void>();
-		const releaseTool = Promise.withResolvers<void>();
-		session.agent.setTools([
-			{
-				name: "block",
-				label: "Block",
-				description: "Blocks until released",
-				parameters: type({}),
-				async execute() {
-					toolEntered.resolve();
-					await releaseTool.promise;
-					return { content: [{ type: "text", text: "released" }] };
-				},
-			},
-		]);
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }],
-					stopReason: "toolUse",
-					usage: { cacheRead: 50_000 },
-				},
-				{ content: ["done"], stopReason: "stop", usage: { cacheRead: 1_000 } },
-			],
+			expect(sent).toHaveLength(2);
+			expect(sent[0]).toContain(HEAVY);
+			expect(sent[1]).not.toContain(HEAVY);
+			expect(sent[1]).toContain('"toolCallId":"call_block"');
+			const messages = convertToLlm(session.agent.state.messages, SONNET);
+			const blockCall = messages.findIndex(
+				message =>
+					message.role === "assistant" &&
+					message.content.some(block => block.type === "toolCall" && block.id === "call_block"),
+			);
+			expect(blockCall).toBeGreaterThan(-1);
+			expect(messages[blockCall + 1]).toMatchObject({ role: "toolResult", toolCallId: "call_block" });
 		});
-		const sent: string[] = [];
-		session.agent.streamFn = (model, context, options) => {
-			sent.push(JSON.stringify(context.messages));
-			return mock.stream(model, context, options);
-		};
 
-		const run = session.prompt("continue");
-		await toolEntered.promise;
-		const result = await session.shake("elide");
-		expect(result.tokensFreed).toBeGreaterThan(0);
-		expect(JSON.stringify(session.agent.state.messages)).not.toContain("X".repeat(20_000));
-		releaseTool.resolve();
-		await run;
+		it("sends a shake committed after the turn ended, while steering drains, on the next request", async () => {
+			const { toolEntered, releaseTool, sent } = stageBlockedTurn();
+			const dequeueEntered = Promise.withResolvers<void>();
+			const releaseDequeue = Promise.withResolvers<void>();
+			session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+				dequeueEntered.resolve();
+				await releaseDequeue.promise;
+			});
 
-		expect(sent).toHaveLength(2);
-		expect(sent[0]).toContain("X".repeat(20_000));
-		// The call made after the shake must not resend the elided result, and still carries the in-flight turn.
-		expect(sent[1]).not.toContain("X".repeat(20_000));
-		expect(sent[1]).toContain('"toolCallId":"call_block"');
+			const run = session.prompt("continue");
+			await toolEntered.promise;
+			session.agent.steer(userText("also check the logs"));
+			releaseTool.resolve();
+			await dequeueEntered.promise;
+			expect((await session.shake("elide")).tokensFreed).toBeGreaterThan(0);
+			releaseDequeue.resolve();
+			await run;
+
+			expect(sent[1]).not.toContain(HEAVY);
+			expect(sent[1]).toContain("also check the logs");
+			expect(sent[1]).toContain('"toolCallId":"call_block"');
+		});
+
+		it.each(["plan", "vibe"] as const)("keeps the active %s directive in the run after a shake", async mode => {
+			const { toolEntered, releaseTool } = stageBlockedTurn();
+			if (mode === "plan") session.setPlanModeState({ enabled: true, planFilePath: tempDir.join("plan.md") });
+			else session.setVibeModeState({ enabled: true });
+			const customType = `${mode}-mode-context`;
+			// Runs after the session's own pre-request hooks, so it sees exactly what the request carries.
+			const requests: AgentMessage[][] = [];
+			session.agent.addBeforeModelCallHook((_signal, context) => {
+				requests.push([...context.messages]);
+			});
+
+			const run = session.prompt("continue");
+			await toolEntered.promise;
+			await session.shake("elide");
+			releaseTool.resolve();
+			await run;
+
+			expect(requests).toHaveLength(2);
+			expect(JSON.stringify(requests[1])).not.toContain(HEAVY);
+			const [before, after] = requests.map(messages =>
+				messages.findIndex(message => message.role === "custom" && message.customType === customType),
+			);
+			expect(before).toBeGreaterThan(-1);
+			expect(after).toBeGreaterThan(-1);
+			// The directive still precedes the same message it did before the shake.
+			const next = requests[0]![before! + 1]!;
+			expect(requests[1]![after! + 1]).toMatchObject({ role: next.role, timestamp: next.timestamp });
+		});
+
+		it("leaves the run's history alone when the branch changes after a shake", async () => {
+			const root = sessionManager.appendMessage(userText("old request", Date.now() - 10));
+			const { toolEntered, releaseTool, sent } = stageBlockedTurn();
+
+			const run = session.prompt("continue");
+			await toolEntered.promise;
+			await session.shake("elide");
+			await session.navigateTree(root);
+			releaseTool.resolve();
+			await run;
+
+			// The shake belonged to the branch the run left; the other branch's history must not replace the run's.
+			expect(sent[1]).toContain('"id":"call_block"');
+			expect(sent[1]).toContain('"toolCallId":"call_block"');
+			expect(sent[1]).toContain("continue");
+		});
 	});
 
 	it("drops an earlier turn's unpaired tool call from a rebuild while the next turn streams", async () => {
