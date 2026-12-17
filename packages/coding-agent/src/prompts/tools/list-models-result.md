@@ -39,3 +39,9 @@ Allowlist (task.perCallModelAllow): {{ allowlist | join(", ") }}
 {% else %}
 An operator enables it with `task.perCallModel: on` (or `eval` for eval calls only) in the user config (~/.omp/agent/config.yml); project settings cannot.
 {% endif %}
+{% if modelFacts %}
+Model facts:
+{% for model in modelFacts %}
+  {{ model.identity }}: {% for fact in model.facts %}{{ ", " if not loop.first }}{% if fact.kind == "intelligence" %}intelligence {{ fact.value }}{% elif fact.kind == "tps" %}~{{ fact.value }} tok/s{% elif fact.kind == "price" %}${{ fact.input }}/${{ fact.output }} per 1M in/out{% else %}{{ fact.value }} context{% endif %}{% endfor %}
+{% endfor %}
+{% endif %}

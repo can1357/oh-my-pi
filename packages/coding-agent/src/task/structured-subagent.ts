@@ -7,7 +7,6 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import type { Model } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -409,17 +408,6 @@ export function invalidModelSelectorReason(
 	return undefined;
 }
 
-/** Why no available model matches a per-call selector; see {@link unmatchedPerCallModelReason}. */
-function unmatchedPerCallModelMessage(
-	perCallModel: string,
-	available: Model[],
-	catalog: Model[],
-	settings: Settings,
-): string {
-	const reason = unmatchedPerCallModelReason(perCallModel, available, catalog, settings);
-	return `No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. Stop and report an unavailable model instead of substituting another or dropping \`model\`. ${LIST_MODELS_POINTER}`;
-}
-
 /** Whether `agent` is a session agent whose `^model:level` tag pins its effort, so it takes no per-call `model`. */
 export function hasUserTaggedEffort(agent: AgentDefinition, sessionAgents: readonly AgentDefinition[]): boolean {
 	return (
@@ -480,9 +468,10 @@ function preflightPerCallModel(
 	// Discovery still running may add it; the executor checks again once the refresh settles.
 	if (!model && modelRegistry.isBackgroundRefreshPending()) return grants;
 	if (!model) {
+		const reason = unmatchedPerCallModelReason(perCallModel, available, modelRegistry.getAll(), settings);
 		throw new StructuredSubagentError(
 			"preflight",
-			unmatchedPerCallModelMessage(perCallModel, available, modelRegistry.getAll(), settings),
+			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. Stop and report an unavailable model instead of substituting another or dropping \`model\`. ${LIST_MODELS_POINTER}`,
 		);
 	}
 	if (modelKind(model) !== "chat") {
@@ -715,27 +704,21 @@ async function applySpawnHook(
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
 	if (!policy.perCallModelGrants) return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
-	if (!samePerCallModel(policy.modelOverride, replacement)) {
-		const requested = (policy.modelOverride ?? []).join(", ");
+	// The hook may route the per-call model but never swap it. Its level is ignored: the caller's exact selector
+	// stays, so its `:level` keeps precedence over `effort`.
+	const requested = policy.modelOverride ?? [];
+	if (
+		requested.length !== 1 ||
+		replacement.length !== 1 ||
+		splitThinkingSuffix(requested[0], -1, MAX_THINKING_SUFFIX_OPTIONS).base !==
+			splitThinkingSuffix(replacement[0], -1, MAX_THINKING_SUFFIX_OPTIONS).base
+	) {
 		throw new StructuredSubagentError(
 			"preflight",
-			`Per-call model ${requested} cannot be rerouted: a before_subagent_spawn extension replaced it with ${replacement.join(", ")}, but a per-call model runs as requested or not at all. ${LIST_MODELS_POINTER}`,
+			`Per-call model ${requested.join(", ")} cannot be rerouted: a before_subagent_spawn extension replaced it with ${replacement.join(", ")}, but a per-call model runs as requested or not at all. ${LIST_MODELS_POINTER}`,
 		);
 	}
-	// The hook's level is ignored: the caller's exact selector stays, so its `:level` keeps precedence over `effort`.
 	return { ...policy, modelRoute: spawnResult.note };
-}
-
-/**
- * Whether a spawn hook's `replacement` names the per-call `requested` model, ignoring both thinking-level
- * suffixes: the hook may route that model, but never decides its level.
- */
-function samePerCallModel(requested: string[] | undefined, replacement: string[]): boolean {
-	if (requested?.length !== 1 || replacement.length !== 1) return false;
-	const [want, got] = [...requested, ...replacement].map(
-		pattern => splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base,
-	);
-	return want === got;
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */

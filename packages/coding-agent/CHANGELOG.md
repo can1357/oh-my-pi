@@ -5,6 +5,7 @@
 ### Added
 
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
+- The `list_models` tool shows the model each subagent and model role runs on, the exact models a per-call `model` may name, and each listed model's catalog intelligence, speed, price and context window.
 ### Changed
 
 - Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
@@ -12,7 +13,6 @@
 ### Fixed
 
 - A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`, and a `before_subagent_spawn` extension can no longer silently move a per-call subagent to another model.
-- Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
 ## [19.7.1] - 2026-12-17
@@ -24,8 +24,6 @@
 
 ### Added
 
-- In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
-- The `list_models` tool shows the model each subagent and model role runs on, and the exact models a per-call `model` may name.
 - Click a Tern composer attachment to edit text in place or open it in an editor, annotate images, or play audio and video.
 - Review your year in omp with omp Wrapped, a card-by-card recap with a soundtrack. omp offers it once at startup during the December 1–January 15 window; `/wrapped [year]` and `omp wrapped [year]` open it anytime.
 - RPC tool approval requests include `toolCallId` and, for calls from Eval or a `bash` tool command, `parentToolCallId`, so hosts can display each approval on the call it controls ([#22870](https://github.com/can1357/oh-my-pi/pull/22870) by [@pasquale95](https://github.com/pasquale95)).

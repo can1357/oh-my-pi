@@ -507,8 +507,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
 			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models (an in-session switch to another approved model included), and keeps the live
-			// task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
 			...(assertApprovedModel
 				? {
 						thinkingLevelCeiling: taskEffortCeiling(spec.settings),

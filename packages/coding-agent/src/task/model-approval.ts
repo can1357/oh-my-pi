@@ -212,30 +212,11 @@ const advertisementCache = new WeakMap<Settings, ApprovalCacheKey & AdvertisedGr
  * without a `:level`), so rendering never composes the full catalog; a bare value needs the registry
  * to name its provider.
  */
-class GrantAdvertiser {
-	readonly allowlists: string[][];
-	readonly #authority: Settings;
-	readonly #registry: ApprovalRegistry | undefined;
-	#models: { chat: Model<Api>[]; catalog: Model<Api>[]; preferences: ModelMatchPreferences } | undefined;
-
-	constructor(settings: Settings, registry: ApprovalRegistry | undefined) {
-		this.#authority = settings.grantAuthority();
-		this.#registry = registry;
-		this.allowlists = perCallAllowlists(settings);
-	}
-
-	/** The catalog snapshot, when advertising read it. */
-	get catalog(): Model<Api>[] | undefined {
-		return this.#models?.catalog;
-	}
-
-	/** Each value's advertised selector, without duplicates or values that cannot be sent. */
-	selectors(patterns: string[]): string[] {
-		return [...new Set(patterns.map(pattern => this.#advertise(pattern)).filter(selector => selector !== undefined))];
-	}
-
-	#advertise(pattern: string): string | undefined {
-		const { allowlists } = this;
+function grantAdvertiser(settings: Settings, registry: ApprovalRegistry | undefined) {
+	const authority = settings.grantAuthority();
+	const allowlists = perCallAllowlists(settings);
+	let models: { chat: Model<Api>[]; catalog: Model<Api>[]; preferences: ModelMatchPreferences } | undefined;
+	const advertise = (pattern: string): string | undefined => {
 		if (/[*?]/.test(pattern)) return undefined;
 		if (pattern.includes("/")) {
 			const base = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
@@ -243,14 +224,12 @@ class GrantAdvertiser {
 				? pattern
 				: undefined;
 		}
-		const registry = this.#registry;
 		if (!registry) return undefined;
-		this.#models ??= {
+		models ??= {
 			chat: registry.getAvailable("chat"),
 			catalog: registry.getAll(),
-			preferences: getModelMatchPreferences(this.#authority),
+			preferences: getModelMatchPreferences(authority),
 		};
-		const models = this.#models;
 		const resolved = resolveGrantPattern(pattern, models.chat, models.catalog, models.preferences);
 		if (!resolved.model) return undefined;
 		const identity = formatModelStringWithRouting(resolved.model);
@@ -258,7 +237,16 @@ class GrantAdvertiser {
 		return resolved.explicitThinkingLevel && resolved.thinkingLevel
 			? `${identity}:${resolved.thinkingLevel}`
 			: identity;
-	}
+	};
+	return {
+		allowlists,
+		/** The catalog snapshot, when advertising read it. */
+		catalog: () => models?.catalog,
+		/** Each value's advertised selector, without duplicates or values that cannot be sent. */
+		selectors: (patterns: string[]): string[] => [
+			...new Set(patterns.map(advertise).filter(selector => selector !== undefined)),
+		],
+	};
 }
 
 /** Each granting role value as a selector a caller can send. */
@@ -267,7 +255,7 @@ function advertisedGrants(
 	registry: ApprovalRegistry | undefined,
 ): ApprovalCacheKey & AdvertisedGrants {
 	const authority = settings.grantAuthority();
-	const advertiser = new GrantAdvertiser(settings, registry);
+	const advertiser = grantAdvertiser(settings, registry);
 	const { allowlists } = advertiser;
 	const [operatorAllow, liveAllow] = allowlists;
 	const roles = configuredRoleGrantPatterns(authority).flatMap(({ role, patterns }) => {
@@ -277,7 +265,7 @@ function advertisedGrants(
 	return {
 		authority,
 		revision: settings.revision,
-		catalog: advertiser.catalog,
+		catalog: advertiser.catalog(),
 		roles,
 		allowlist: [...new Set((operatorAllow.length > 0 ? operatorAllow : liveAllow).map(entry => entry.trim()))].filter(
 			entry => allowlistsAdmitIdentity(allowlists, entry),
@@ -332,7 +320,7 @@ export function getAgentModelGrants(
 	registry?: ApprovalRegistry,
 ): { agent: string; patterns: string[] }[] {
 	const authority = settings.grantAuthority();
-	const advertiser = new GrantAdvertiser(settings, registry);
+	const advertiser = grantAdvertiser(settings, registry);
 	return agents.flatMap(({ name, source, model }) => {
 		if (!isTrustedAgent(settings, name, source)) return [];
 		const selectors = advertiser.selectors(modelGrantPatterns(model, authority));
