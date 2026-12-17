@@ -23,13 +23,17 @@ function countReaddirs(readdirs: string[], dir: string): number {
 	return readdirs.filter(target => target === dir).length;
 }
 
-/** Spy on `fs.promises.readdir` (the binding the roster scan uses), recording each scanned directory. */
+/**
+ * Spy on `fs.readdirSync` (the binding the roster scan uses), recording each
+ * directory the scan lists. The scan asks for `withFileTypes`; an `agent://`
+ * lookup lists artifact dirs by name only, so it is not counted.
+ */
 function spyOnReaddirs(readdirs: string[]): void {
-	const realReaddir = fs.promises.readdir;
-	spyOn(fs.promises, "readdir").mockImplementation((async (target: fs.PathLike) => {
-		readdirs.push(String(target));
-		return realReaddir(target, { withFileTypes: true });
-	}) as unknown as typeof fs.promises.readdir);
+	const realReaddirSync = fs.readdirSync;
+	spyOn(fs, "readdirSync").mockImplementation(((target: fs.PathLike, options?: { withFileTypes?: boolean }) => {
+		if (options?.withFileTypes) readdirs.push(String(target));
+		return realReaddirSync(target, options as never);
+	}) as unknown as typeof fs.readdirSync);
 }
 
 function makeSession(cwd: string, sessionFile: string | null = null): ToolSession {

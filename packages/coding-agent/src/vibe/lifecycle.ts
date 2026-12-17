@@ -88,6 +88,15 @@ export function parseLifecycleEvent(value: unknown): VibeLifecycleEvent | undefi
 	return event instanceof type.errors ? undefined : event;
 }
 
+/**
+ * Whether `id` can be a Vibe child id: letters, digits, `_` and `-` only, so
+ * never a dotted nested subagent id. A spawn record of any other id claims no
+ * child ({@link persistedVibeChildIds}).
+ */
+export function isVibeChildIdForm(id: string): boolean {
+	return /^[A-Za-z0-9_-]+$/.test(id);
+}
+
 /** Child ids claimed by valid Vibe spawn records from untrusted persisted JSON. */
 export function persistedVibeChildIds(entries: Iterable<unknown>): Set<string> {
 	const ids = new Set<string>();
@@ -95,11 +104,7 @@ export function persistedVibeChildIds(entries: Iterable<unknown>): Set<string> {
 		const entry = objectRecord(value);
 		if (entry?.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
 		const event = parseLifecycleEvent(entry.data);
-		if (
-			event?.action === "spawn" &&
-			/^[A-Za-z0-9_-]+$/.test(event.id) &&
-			event.childSessionFile === `${event.id}.jsonl`
-		) {
+		if (event?.action === "spawn" && isVibeChildIdForm(event.id) && event.childSessionFile === `${event.id}.jsonl`) {
 			ids.add(event.id);
 		}
 	}
