@@ -127,6 +127,15 @@ describe("raw field selection", () => {
 		type("!");
 		expect(composer.text()).toBe("draft!");
 	});
+	test("Tab leaves a selected command intact even with a completion already open", async () => {
+		const autocomplete = fixtureProvider({ commands: [{ value: "settings", label: "settings" }], files: [] });
+		const { composer, type } = make({ autocomplete });
+		type("/sett");
+		await settle();
+		expect(composer.completing()).toBe(true);
+		type(SELECT_ALL, "\t");
+		expect(composer.text()).toBe("/sett");
+	});
 	test("Tab preserves selected text and Right collapses the selection before a ghost can complete it", () => {
 		const { composer, type } = make({ text: "test" });
 		composer.setPredictions({ choices: () => ["testing now"], shown() {}, accepted() {} });

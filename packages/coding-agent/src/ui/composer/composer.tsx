@@ -1613,7 +1613,7 @@ export class Composer {
 	/** The word completion shown as ghost text at the end of the caret's line (never over a prediction). */
 	readonly #shownWord = computed((): string | undefined => {
 		const source = this.#words();
-		if (!source || this.#completion() !== null || this.#shownPrediction()) return undefined;
+		if (!source || this.#completion() !== null || this.#shownPrediction() || this.#hasSelection()) return undefined;
 		source.revision();
 		const at = this.#wordQuery();
 		if (!at) return undefined;
@@ -1622,7 +1622,6 @@ export class Composer {
 
 	/** The draft as lines and the caret's line/column, when the caret ends its line. */
 	#wordQuery(): { lines: string[]; line: number; col: number } | undefined {
-		if (this.#hasSelection()) return undefined;
 		const text = this.#text();
 		const cursor = this.#cursor();
 		const end = text.indexOf("\n", cursor);
