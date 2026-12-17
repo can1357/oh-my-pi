@@ -20,7 +20,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
-import { sanitizeText, formatNumber } from "@oh-my-pi/pi-utils";
+import { sanitizeText, formatMetric, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspPickerGroup, TspPickerItem, TspText } from "@oh-my-pi/pi-wire";
 import {
 	buildSearchAffinity,
@@ -77,13 +77,12 @@ export type PerfMode = "off" | "tps" | "full";
 
 /** `118t/s` average output speed; one decimal below 10 t/s. */
 export function formatTps(tps: number): string {
-	return `${tps >= 10 ? String(Math.round(tps)) : tps.toFixed(1)}t/s`;
+	return `${formatMetric(tps)}t/s`;
 }
 
 /** `0.9s` average time-to-first-token; whole seconds from 10s up. */
 export function formatTtft(ms: number): string {
-	const seconds = ms / 1000;
-	return seconds >= 10 ? `${Math.round(seconds)}s` : `${seconds.toFixed(1)}s`;
+	return `${formatMetric(ms / 1000)}s`;
 }
 
 /** A model's measured perf, with the tier aggregate it came from. */

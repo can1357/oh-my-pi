@@ -14,7 +14,7 @@ import {
 	StructuredSubagentError,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ListModelsTool, type ListModelsToolDetails } from "@oh-my-pi/pi-coding-agent/tools/list-models";
 import { toolSession } from "../helpers/tcodingagen12";
 
@@ -122,6 +122,19 @@ const onHaiku: Partial<ToolSession> = {
 	getActiveModel: () => haiku,
 	getActiveModelString: () => "mock/claude-haiku-4-5",
 };
+
+describe("list_models registration", () => {
+	it.each<[string, Record<string, unknown>, boolean]>([
+		["per-call model is off", { "task.perCallModel": "off" }, false],
+		["per-call model is on", { "task.perCallModel": "on" }, true],
+		["per-call model is on for eval calls only", { "task.perCallModel": "eval" }, true],
+		["the session cannot spawn subagents", { "task.perCallModel": "on", "task.maxRecursionDepth": 0 }, false],
+	])("offers the tool only when usable: %s", async (_name, config, offered) => {
+		const plan = await resolveBuiltinToolPlan(toolSession({ settings: Settings.isolated(config) }));
+		expect(plan.names.includes("list_models")).toBe(offered);
+		expect(plan.isAllowed("list_models")).toBe(offered);
+	});
+});
 
 describe("list_models", () => {
 	afterEach(() => {
