@@ -4,9 +4,9 @@
  * a newer client replaces an idle kept unit spawned by an older build.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { Settings } from "../src/config/settings";
 import { daemonBuildId } from "../src/daemon/build";
 import { daemonClient } from "../src/daemon/client";
@@ -28,13 +28,13 @@ describe("stt.keepLoaded reaches the daemon speech unit", () => {
 	let state: SettingsTestState | undefined;
 	let daemon: IsolatedDaemon | undefined;
 	let client: SttClient | undefined;
-	let tempDir: string | undefined;
+	let tempDir: TempDir | undefined;
 
 	beforeEach(async () => {
 		state = beginSettingsTest();
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stt-keep-e2e-"));
+		tempDir = await TempDir.create("omp-stt-keep-e2e-");
 		// An empty agent dir: the worker runs in isolation and has no cached model.
-		process.env.PI_CODING_AGENT_DIR = path.join(tempDir, "agent");
+		process.env.PI_CODING_AGENT_DIR = path.join(tempDir.path(), "agent");
 	});
 
 	afterEach(async () => {
@@ -44,12 +44,12 @@ describe("stt.keepLoaded reaches the daemon speech unit", () => {
 		daemon = undefined;
 		vi.restoreAllMocks();
 		restoreSettingsTestState(state);
-		if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
+		if (tempDir) await tempDir.remove();
 		tempDir = undefined;
 	});
 
 	it("opens the speech unit kept from the session's config-file setting and switches it live when the setting turns off", async () => {
-		const dir = tempDir!;
+		const dir = tempDir!.path();
 		const config = path.join(dir, "config.yml");
 		await Bun.write(config, "stt:\n  enabled: true\n  keepLoaded: true\n");
 		const sessionSettings = await Settings.init({

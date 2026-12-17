@@ -139,6 +139,8 @@ export class ModelWorkerHost<
 	#daemonReconnectOff: (() => void) | undefined;
 	/** Bumped on every connect/teardown; stale tunnel callbacks compare against it. */
 	#generation = 0;
+	/** Generations superseded by a rollover (`terminate({ releaseKeep: true })`), which still owe an unkeep if their open lands. */
+	#releaseKeepGenerations = new Set<number>();
 	#progressListeners = new Set<(event: Progress) => void>();
 	#downloads: ModelDownloadActivity;
 	#nextRequestId = 0;
@@ -312,10 +314,12 @@ export class ModelWorkerHost<
 	/** Close the tunnel and drop the lease; the shared worker stays warm for its idle window. */
 	async terminate(options: { releaseKeep?: boolean } = {}): Promise<void> {
 		const connection = this.#connection;
+		const superseded = this.#generation;
 		this.#connection = null;
 		this.#connectionKey = undefined;
 		this.#lastUnit = undefined;
 		this.#generation++;
+		if (connection && options.releaseKeep) this.#releaseKeepGenerations.add(superseded);
 		this.#unwatchDaemon();
 		this.#failAll(new Error(`${this.#options.name} worker terminated`), true);
 		if (!connection) return;
@@ -398,6 +402,7 @@ export class ModelWorkerHost<
 		this.#connection = connection;
 		this.#connectionKey = key;
 		connection.catch(error => {
+			this.#releaseKeepGenerations.delete(generation);
 			if (generation !== this.#generation) return;
 			const failure = error instanceof Error ? error : new Error(String(error));
 			logger.warn(`${this.#options.name}: worker unavailable`, { error: failure.message });
@@ -435,6 +440,15 @@ export class ModelWorkerHost<
 			replaceIf,
 		});
 		if (generation !== this.#generation) {
+			// A rollover superseded this pending open before it had a Connection to unkeep; apply the same
+			// conditional cleanup once its unit lands, before releasing this open's lease.
+			if (
+				this.#releaseKeepGenerations.delete(generation) &&
+				capability >= SPEECH_MODULE_VERSION &&
+				unit.policy.hold === "persist"
+			) {
+				await this.#callKeep(daemon, unit.id, false, lease ? 1 : 0);
+			}
 			if (lease) void daemon.release(lease).catch(() => {});
 			throw new Error(`${this.#options.name} worker connection superseded`);
 		}
