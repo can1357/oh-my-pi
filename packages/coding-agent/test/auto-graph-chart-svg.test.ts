@@ -1034,6 +1034,45 @@ describe("chart width", () => {
 		expect(label!.content.endsWith("…")).toBe(true);
 	});
 
+	it("keeps distinguishing legend suffixes when fitting same-prefix labels", () => {
+		const prefix = "本番環境で観測された毎秒あたりの成功リクエスト総数の測定値";
+		const oldName = `${prefix}旧方式`;
+		const newName = `${prefix}新方式`;
+		const table = analyzeTable(
+			["Process", "RSS", "Threads", "Handles"],
+			[
+				["Chrome", "812", "4", "30"],
+				["Slack", "410", "6", "25"],
+				["Telegram", "250", "8", "20"],
+				["Other", "200", "3", "15"],
+			],
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			series: base.series.map((entry, index) =>
+				index === 0 ? { ...entry, name: oldName } : index === 1 ? { ...entry, name: newName } : entry,
+			),
+		};
+		const wide = renderChartSvg(spec);
+		expect(wide).toContain(`>${oldName}</text>`);
+		expect(wide).toContain(`>${newName}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const labels = [...svg.matchAll(/<text ([^>]*)>(本番環境[^<]*)<\/text>/g)].map(([, attrs, content]) => ({
+			x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
+			content: content!,
+		}));
+		expect(labels).toHaveLength(2);
+		expect(new Set(labels.map(label => label.content)).size).toBe(2);
+		for (const label of labels) {
+			const width =
+				[...label.content].reduce((sum, char) => sum + (char.codePointAt(0)! >= 0x1100 ? 1 : 0.64), 0) * 11;
+			expect(label.x + width).toBeLessThanOrEqual(320);
+			expect(label.content).toContain("…");
+		}
+	});
+
 	it("draws the default width unless one is asked for, and keeps none past its call", () => {
 		const first = charts["grouped bars"]!();
 		expect(first).toContain('width="720" height="');

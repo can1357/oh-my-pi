@@ -5294,7 +5294,7 @@ function drawLegend(items: readonly LegendItem[], left: number, right: number, y
 		const tones = item.tones ?? [];
 		tones.forEach((tone, slot) => parts.push(dot(x + 13 + slot * 9, y, 4, tone, item.opacity)));
 		const labelX = x + 12 + 9 * tones.length;
-		const label = fitText(labels[at]!, right - labelX, TICK_SIZE);
+		const label = fitMiddleText(labels[at]!, right - labelX, TICK_SIZE);
 		parts.push(text(labelX, y, label, { size: TICK_SIZE, fill: "muted" }));
 		x += 12 + 9 * tones.length + measure(label, TICK_SIZE) + 16;
 	});
@@ -5988,6 +5988,14 @@ function clipMiddle(name: string, chars: number): string {
 		/\s/.test(name[start - 1]!) ? name.slice(start) : name.slice(start).replace(/^\S*\s+/, "")
 	).trimStart();
 	return `${head} … ${tail}`;
+}
+
+/** `content` fitted to `width` while keeping both ends (and any distinguishing suffix). */
+function fitMiddleText(content: string, width: number, size: number): string {
+	if (measure(content, size) <= width) return content;
+	let chars = content.length;
+	while (chars > 1 && measure(clipMiddle(content, chars), size) > width) chars--;
+	return clipMiddle(content, chars);
 }
 
 function token(name: string): string {
