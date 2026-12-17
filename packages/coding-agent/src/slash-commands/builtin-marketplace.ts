@@ -22,14 +22,12 @@ async function loadPluginManager() {
 }
 
 /**
- * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
- * caches, rediscover skills, file slash commands, and task agents, reset the
- * capability cache, and reconnect MCP servers (rebinding the session's MCP
- * tools). Backs the TUI runtime's `reloadPlugins` hook (`/reload`, `/plugins`).
- * Extension hooks, tools, and modules are bound once at session creation and
- * are not rebuilt here; changing them requires restarting omp.
+ * Refresh the interactive session's plugin capabilities after a marketplace
+ * install, upgrade, or uninstall: invalidate fs/plugin-root caches, rediscover
+ * skills, file slash commands, and task agents, and reset the capability cache.
+ * Running MCP servers are left connected; `/reload keep` reconnects them.
  */
-export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
+async function refreshTuiPluginCapabilities(ctx: InteractiveModeContext): Promise<void> {
 	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
 	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 	const { refreshAgentDiscovery } = await import("../task");
@@ -37,6 +35,29 @@ export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise
 	await ctx.refreshSkillState();
 	await ctx.refreshSlashCommandState();
 	resetCapabilities();
+}
+
+/** Apply and report the live refresh after a marketplace change has already succeeded on disk. */
+export async function finishTuiMarketplaceChange(ctx: InteractiveModeContext, status: string): Promise<void> {
+	try {
+		await refreshTuiPluginCapabilities(ctx);
+	} catch (err) {
+		ctx.showWarning(`${status}\nPlugin refresh failed: ${errorMessage(err)}\nRun /reload keep to retry.`);
+		return;
+	}
+	ctx.showStatus(status);
+}
+
+/**
+ * Reload the interactive session's plugin runtime: everything
+ * {@link refreshTuiPluginCapabilities} refreshes, plus reconnecting MCP servers
+ * (rebinding the session's MCP tools). Backs the TUI runtime's `reloadPlugins`
+ * hook (`/reload`, `/plugins`). Extension hooks, tools, and modules are bound
+ * once at session creation and are not rebuilt here; changing them requires
+ * restarting omp.
+ */
+export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
+	await refreshTuiPluginCapabilities(ctx);
 	if (ctx.mcpManager) {
 		const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
 		await new MCPCommandController(ctx).reloadServers();
@@ -69,8 +90,8 @@ function marketplaceHelp(tui: boolean): string {
 interface MarketplaceIo {
 	tui: boolean;
 	output: (text: string) => Promise<void> | void;
-	/** Reload plugin state after install, uninstall, or upgrade (ACP only). */
-	reload?: () => Promise<void> | undefined;
+	/** Refresh plugin state after a successful install, uninstall, or upgrade, then report the outcome. */
+	finishChange: (status: string) => Promise<void>;
 }
 
 /** Run one `/marketplace` subcommand; returns false when it was rejected (the reason is already reported). */
@@ -84,6 +105,10 @@ async function runMarketplaceVerb(
 	const reject = async (text: string) => {
 		await output(text);
 		return false;
+	};
+	const finish = async (status: string) => {
+		await io.finishChange(status);
+		return true;
 	};
 	const listMarketplaces = async (short: boolean) => {
 		const marketplaces = await mgr.listMarketplaces();
@@ -152,9 +177,7 @@ async function runMarketplaceVerb(
 			const pluginName = parsed.installSpec.slice(0, atIndex);
 			const marketplace = parsed.installSpec.slice(atIndex + 1);
 			await mgr.installPlugin(pluginName, marketplace, { force: parsed.force, scope: parsed.scope });
-			await io.reload?.();
-			await output(`Installed ${pluginName} from ${marketplace}`);
-			return true;
+			return finish(`Installed ${pluginName} from ${marketplace}`);
 		}
 		case "uninstall": {
 			const parsed = parsePluginScopeArgs(
@@ -163,9 +186,7 @@ async function runMarketplaceVerb(
 			);
 			if ("error" in parsed) return reject(parsed.error);
 			await mgr.uninstallPlugin(parsed.pluginId, parsed.scope);
-			await io.reload?.();
-			await output(`Uninstalled ${parsed.pluginId}`);
-			return true;
+			return finish(`Uninstalled ${parsed.pluginId}`);
 		}
 		case "installed": {
 			const installed = await mgr.listInstalledPlugins();
@@ -185,19 +206,15 @@ async function runMarketplaceVerb(
 				);
 				if ("error" in parsed) return reject(parsed.error);
 				const result = await mgr.upgradePlugin(parsed.pluginId, parsed.scope);
-				await io.reload?.();
-				await output(`Upgraded ${parsed.pluginId} to ${result.version}`);
-				return true;
+				return finish(`Upgraded ${parsed.pluginId} to ${result.version}`);
 			}
 			const results = await mgr.upgradeAllPlugins();
 			if (results.length === 0) {
 				await output("All marketplace plugins are up to date");
 				return true;
 			}
-			await io.reload?.();
 			const lines = results.map(r => `  ${r.pluginId}: ${r.from} -> ${r.to}`);
-			await output(`Upgraded ${results.length} plugin(s):\n${lines.join("\n")}`);
-			return true;
+			return finish(`Upgraded ${results.length} plugin(s):\n${lines.join("\n")}`);
 		}
 		case "help":
 			await output(marketplaceHelp(io.tui));
@@ -250,7 +267,10 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				const io: MarketplaceIo = {
 					tui: false,
 					output: text => runtime.output(text),
-					reload: () => runtime.reloadPlugins?.(),
+					finishChange: async status => {
+						await runtime.reloadPlugins?.();
+						await runtime.output(status);
+					},
 				};
 				const ok = await runMarketplaceVerb(verb, rest, await createMarketplaceManager(runtime), io);
 				if (!ok) return commandConsumed({ failed: true });
@@ -287,7 +307,12 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 			});
 			try {
 				if (verb === "uninstall" && !rest) await ctx.showPluginSelector("uninstall");
-				else await runMarketplaceVerb(verb, rest, mgr, { tui: true, output: text => ctx.showStatus(text) });
+				else
+					await runMarketplaceVerb(verb, rest, mgr, {
+						tui: true,
+						output: text => ctx.showStatus(text),
+						finishChange: status => finishTuiMarketplaceChange(ctx, status),
+					});
 			} catch (err) {
 				ctx.showStatus(`Marketplace error: ${errorMessage(err)}`);
 			}

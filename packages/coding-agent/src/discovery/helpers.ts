@@ -1232,7 +1232,8 @@ async function resolvePluginRegistryFiles(home: string, cwd: string | undefined)
 			: null;
 	const files = [ompRegistryPath];
 	if (resolvedProjectPath) files.push(resolvedProjectPath);
-	return { ompRegistryPath, resolvedProjectPath, files };
+	const cacheKey = `${ompRegistryPath}:${resolvedProjectPath ?? ""}`;
+	return { ompRegistryPath, resolvedProjectPath, files, cacheKey };
 }
 
 /**
@@ -1250,9 +1251,27 @@ async function registrySignature(filePath: string): Promise<string> {
 }
 
 /** Whether a registry file changed on disk since `entry` was read from it. */
-async function isStaleRootsEntry(entry: PluginRootsCacheEntry): Promise<boolean> {
+async function isStaleRootsEntry(entry: Pick<PluginRootsCacheEntry, "files" | "signatures">): Promise<boolean> {
 	const [recorded, current] = await Promise.all([entry.signatures, Promise.all(entry.files.map(registrySignature))]);
 	return recorded.some((signature, index) => signature !== current[index]);
+}
+
+/**
+ * Whether the registries discovery reads for `cwd` changed since this call: one was written, or the
+ * nearest project registry moved (a first project install, or a nearer one superseding an ancestor's).
+ * The baseline is this session's own, so another session replacing the shared roots cache cannot consume it.
+ */
+export function pluginRegistryChangeCheck(cwd: string): () => Promise<boolean> {
+	const home = os.homedir();
+	const baseline = resolvePluginRegistryFiles(home, cwd).then(({ files, cacheKey }) => ({
+		cacheKey,
+		files,
+		signatures: pluginRootsCache.get(cacheKey)?.signatures ?? Promise.all(files.map(registrySignature)),
+	}));
+	return async () => {
+		const [recorded, current] = await Promise.all([baseline, resolvePluginRegistryFiles(home, cwd)]);
+		return current.cacheKey !== recorded.cacheKey || isStaleRootsEntry(recorded);
+	};
 }
 
 async function recordRegisteredPluginRoots(roots: readonly ClaudePluginRoot[]): Promise<void> {
@@ -1315,8 +1334,7 @@ export function listClaudePluginRoots(
 
 /** {@link listClaudePluginRoots}; with `revalidate`, a cached result whose registry files changed is read again. */
 async function readPluginRoots(home: string, cwd: string | undefined, revalidate: boolean): Promise<PluginRootsResult> {
-	const { ompRegistryPath, resolvedProjectPath, files } = await resolvePluginRegistryFiles(home, cwd);
-	const cacheKey = `${ompRegistryPath}:${resolvedProjectPath ?? ""}`;
+	const { ompRegistryPath, resolvedProjectPath, files, cacheKey } = await resolvePluginRegistryFiles(home, cwd);
 	const cached = pluginRootsCache.get(cacheKey);
 	if (cached) {
 		if (!revalidate || !(await isStaleRootsEntry(cached))) return cached.result;

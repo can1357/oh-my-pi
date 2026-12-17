@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Installing, upgrading, or uninstalling a marketplace plugin from a TUI `/marketplace` command or the plugin browser now updates skills, slash commands, and task agents without `/reload keep` ([#22704](https://github.com/can1357/oh-my-pi/pull/22704) by [@clssck](https://github.com/clssck)).
+
+### Fixed
+
+- Running sessions stop advertising removed marketplace skills after a plugin upgrade, including upgrades made from another shell. A change made from another process refreshes skills only; run `/reload keep` to pick up its slash commands and task agents ([#22704](https://github.com/can1357/oh-my-pi/pull/22704) by [@clssck](https://github.com/clssck)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

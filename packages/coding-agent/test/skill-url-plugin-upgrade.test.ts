@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSy
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -83,8 +84,8 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		return path.join(tempHomeDir, ".omp", "plugins", "installed_plugins.json");
 	}
 
-	function projectRegistryPath(): string {
-		return path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
+	function projectRegistryPath(projectDir = tempDir): string {
+		return path.join(projectDir, ".omp", "plugins", "installed_plugins.json");
 	}
 
 	function writeSkill(dir: string, name: string, body: string): void {
@@ -154,17 +155,23 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		});
 	}
 
-	async function startSession(options: { skills?: AgentSession["skills"]; cwd?: string } = {}): Promise<AgentSession> {
+	async function startSession(
+		options: { skills?: AgentSession["skills"]; cwd?: string; mock?: MockModel } = {},
+	): Promise<AgentSession> {
 		const cwd = options.cwd ?? tempDir;
+		const { mock } = options;
+		if (mock) vi.spyOn(sharedModelRegistry, "getApiKey").mockResolvedValue("test-key");
 		const { session } = await sdkModule.createAgentSession({
 			cwd,
 			agentDir: tempDir,
 			sessionManager: SessionManager.inMemory(cwd),
+			model: mock?.model,
 			modelRegistry: sharedModelRegistry,
 			settings: skillsSettings(),
 			...(options.skills ? { skills: [...options.skills] } : {}),
 		});
 		sessions.push(session);
+		if (mock) vi.spyOn(session.agent, "streamFn").mockImplementation(mock.stream);
 		return session;
 	}
 
@@ -324,6 +331,92 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 			const built = await session.buildUserSkillPrompt(skill, { args: "" });
 			expect(built.message).toContain("Body of version 2.0.0.");
 			expect(built.details.path.startsWith(pluginDir("2.0.0"))).toBe(true);
+		},
+	);
+
+	it("updates the next ordinary prompt after an external upgrade even when the previous files remain", async () => {
+		const mock = createMockModel({
+			responses: [{ content: ["Done."] }, { content: ["OK."] }, { content: ["Done."] }],
+		});
+		const session = await startSession({ mock });
+		expect(session.systemPrompt.join("\n")).toContain(SKILL);
+		writePluginVersion("2.0.0", "renamed-skill");
+		writeRegistry(userRegistryPath(), "2.0.0");
+
+		await session.prompt("hello");
+		const advertised = mock.calls[0].context.systemPrompt?.join("\n");
+		expect(advertised).toContain("renamed-skill");
+		expect(advertised).not.toContain(SKILL);
+		expect(skillEntry(session)).toBeUndefined();
+
+		const refreshes = countRediscoveries();
+		await session.prompt("continue");
+		expect(refreshes).not.toHaveBeenCalled();
+
+		writePlugins(userRegistryPath(), {});
+		// A reload that reads the registry proposes the new skill list for the head: with a cold cache
+		// it folds at once, so the prompt drops the skill the registry no longer has.
+		discoveryHelpers.clearPluginRootsAndCaches();
+		await session.refreshSkills();
+		expect(session.systemPrompt.join("\n")).not.toContain("renamed-skill");
+		await session.prompt("finish");
+		expect(mock.calls[2].context.systemPrompt?.join("\n")).not.toContain("renamed-skill");
+		expect(skillEntry(session, "renamed-skill")).toBeUndefined();
+	});
+
+	it("refreshes a same-version reinstall even when the registry has the same length and paths", async () => {
+		const mock = createMockModel({ responses: [{ content: ["Done."] }] });
+		const session = await startSession({ mock });
+		const existing = skillEntry(session);
+		writeSkill(existing.baseDir, "new-command", "New instructions.");
+		const replacement = `${userRegistryPath()}.tmp`;
+		writeRegistry(replacement, "1.0.0");
+		fs.renameSync(replacement, userRegistryPath());
+
+		await session.prompt("hello");
+		const advertised = mock.calls[0].context.systemPrompt?.join("\n");
+		expect(advertised).toContain("new-command");
+		expect(advertised).not.toContain(SKILL);
+	});
+
+	it("picks up a first project registry without widening a fixed skill list", async () => {
+		const mock = createMockModel({ responses: [{ content: ["Done."] }, { content: ["Done."] }] });
+		const session = await startSession({ mock });
+		const fixed = await startSession({ mock, skills: session.skills });
+		writePluginVersion("2.0.0", "project-only");
+		writeRegistry(projectRegistryPath(), "2.0.0", "project");
+
+		await session.prompt("hello");
+		await fixed.prompt("hello");
+		expect(mock.calls[0].context.systemPrompt?.join("\n")).toContain("project-only");
+		expect(mock.calls[1].context.systemPrompt?.join("\n")).not.toContain("project-only");
+		expect(skillEntry(fixed).filePath).toContain("1.0.0");
+	});
+
+	it.each([false, true])(
+		"picks up a new project registry above the session cwd (existing ancestor registry=%s)",
+		async hasAncestorRegistry => {
+			const projectDir = path.join(tempDir, "proj");
+			const cwd = path.join(projectDir, "subdir");
+			fs.mkdirSync(cwd, { recursive: true });
+			if (hasAncestorRegistry) {
+				writePluginVersion("2.0.0", "ancestor-only");
+				writeRegistry(projectRegistryPath(), "2.0.0", "project");
+			}
+
+			const mock = createMockModel({ responses: [{ content: ["Done."] }] });
+			const session = await startSession({ cwd, mock });
+			const initial = session.systemPrompt.join("\n");
+			expect(initial).not.toContain("project-only");
+			if (hasAncestorRegistry) expect(initial).toContain("ancestor-only");
+
+			writePluginVersion("3.0.0", "project-only");
+			writeRegistry(projectRegistryPath(projectDir), "3.0.0", "project");
+
+			await session.prompt("hello");
+			const advertised = mock.calls[0].context.systemPrompt?.join("\n");
+			expect(advertised).toContain("project-only");
+			expect(advertised).not.toContain("ancestor-only");
 		},
 	);
 

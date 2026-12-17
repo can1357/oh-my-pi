@@ -113,6 +113,7 @@ import { LiveImageUrlService } from "./blob-broker/live-service";
 import { resolveProviderFileCredential } from "./blob-broker/provider-file-credential";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
+import { pluginRegistryChangeCheck } from "./discovery/helpers";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
@@ -2404,6 +2405,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	customCommandsPromise.catch(() => {});
 	const skillsSettings = cfgSkills.get(settings);
 	const disabledExtensionIds = cfgDisabledExtensions.get(settings);
+	// Start tracking before discovery: a plugin may be replaced while the rest of the session initializes.
+	const pluginRegistryChanged =
+		options.skills === undefined && skillsSettings.enabled ? pluginRegistryChangeCheck(cwd) : undefined;
 	const discoveredSkillsPromise =
 		options.skills === undefined
 			? logger.time("discoverSkills", discoverSkills, cwd, agentDir, {
@@ -6160,6 +6164,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
+			pluginRegistryChanged,
 			skillsSettings: cfgSkills.get(settings),
 			modelRegistry,
 			allowSessionModelFallback: options.hasUI === true && options.allowSessionModelFallback !== false,

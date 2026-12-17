@@ -310,6 +310,8 @@ export interface AgentSessionConfig {
 	skillWarnings?: SkillWarning[];
 	/** Whether runtime reloads may rediscover disk-backed skills. */
 	skillsReloadable?: boolean;
+	/** Detects changes since the SDK discovered this session's marketplace skills. */
+	pluginRegistryChanged?: () => Promise<boolean>;
 	/** Custom TypeScript slash commands. */
 	customCommands?: LoadedCustomCommand[];
 	skillsSettings?: SkillsSettings;
