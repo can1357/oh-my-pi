@@ -461,7 +461,7 @@ describe("executeBash", () => {
 					cwd: repoDir,
 					timeout: 10_000,
 					sessionKey: crypto.randomUUID(),
-					env: { GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: "1" },
+					env: { GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: "1", PI_GIT_GUARD: "0" },
 				});
 			const setup = await git(
 				[
