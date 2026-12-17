@@ -1,7 +1,9 @@
 /**
  * The pre-plan selection plan mode journals on its `mode_change` entries, so a reopened session can return to the
- * model and effort it used before planning. Every mode host writes and reads it through these helpers.
+ * model, effort and service tiers it used before planning. Every mode host writes and reads it through these helpers.
  */
+import { coerceServiceTierByFamily, type ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
@@ -27,4 +29,17 @@ export function readPrePlanJournalData(data: Record<string, unknown> | undefined
 	const level = data?.prePlanThinkingLevel;
 	const thinkingLevel = typeof level === "string" ? parseConfiguredThinkingLevel(level) : undefined;
 	return thinkingLevel === undefined ? { identity } : { identity, thinkingLevel };
+}
+
+/** The journal field for the service tiers plan mode's PLAN fast preference replaced; none without a snapshot. */
+export function prePlanServiceTierJournalData(tiers: ServiceTierByFamily | undefined): Record<string, unknown> {
+	return tiers ? { prePlanServiceTier: tiers } : {};
+}
+
+/** The pre-plan service tiers a `mode_change` entry's data carries (`{}` is the standard tier), if any. */
+export function readPrePlanServiceTierJournalData(
+	data: Record<string, unknown> | undefined,
+): ServiceTierByFamily | undefined {
+	const tiers = data?.prePlanServiceTier;
+	return isRecord(tiers) ? (coerceServiceTierByFamily(tiers) ?? {}) : undefined;
 }

@@ -110,6 +110,46 @@ describe("role model fast mode", () => {
 		expect(current.serviceTierByFamily.openai).toBe("priority");
 	});
 
+	it("keeps a tier change made during plan mode when no role-fast preference is configured", async () => {
+		const current = createSession({ modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" } });
+		current.setFastMode(true);
+		current.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		current.setFastMode(false);
+		current.setPlanModeState(undefined);
+		expect(current.serviceTierByFamily.openai).toBeUndefined();
+	});
+
+	it("does not write a planning session's pre-plan tiers into the session it switches to", async () => {
+		const dir = TempDir.createSync("@pi-plan-tier-switch-");
+		try {
+			const agent = new Agent({ initialState: { model: gpt(), systemPrompt: ["Test"], tools: [], messages: [] } });
+			const current = new AgentSession({
+				agent,
+				sessionManager: SessionManager.create(dir.path(), dir.path()),
+				settings: Settings.isolated({
+					modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" },
+					modelRoleFast: { plan: false },
+				}),
+				modelRegistry,
+			});
+			session = current;
+			current.setFastMode(true);
+			current.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+			const target = SessionManager.create(dir.path(), dir.path());
+			await target.ensureOnDisk();
+			const targetFile = target.getSessionFile()!;
+			await target.close();
+			expect(await current.switchSession(targetFile)).toBe(true);
+			current.setPlanModeState(undefined);
+			expect(current.serviceTierByFamily).toEqual({});
+			expect(current.sessionManager.getEntries().some(entry => entry.type === "service_tier_change")).toBe(false);
+		} finally {
+			await session?.dispose();
+			session = undefined;
+			dir.removeSync();
+		}
+	});
+
 	it("keeps a manual /fast across a model switch that is not role-driven", async () => {
 		const current = createSession({ modelRoles: { default: "openai/gpt-5.5" }, modelRoleFast: { smol: true } });
 		current.setFastMode(true);

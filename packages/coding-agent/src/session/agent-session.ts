@@ -10243,7 +10243,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.state;
 	}
 
-	setPlanModeState(state: PlanModeState | undefined): void {
+	/** The service tiers plan mode's PLAN fast preference replaced, which leaving it returns; none outside plan mode. */
+	get prePlanServiceTiers(): ServiceTierByFamily | undefined {
+		return this.#prePlanServiceTiers;
+	}
+
+	/**
+	 * `options.prePlanServiceTiers`: the pre-plan tiers a resumed plan session journaled, returned when plan mode
+	 * ends in place of the tiers the resume restored (PLAN's).
+	 */
+	setPlanModeState(state: PlanModeState | undefined, options?: { prePlanServiceTiers?: ServiceTierByFamily }): void {
 		const entering = state?.enabled === true && this.#planModeState?.enabled !== true;
 		const leaving = state?.enabled !== true && this.#planModeState?.enabled === true;
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
@@ -10251,11 +10260,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planModeState = state;
 		// Plan mode runs the PLAN role (its model switch is temporary, or none when PLAN is the current model):
 		// its fast preference applies while it is on, and leaving returns the tiers it replaced, as leaving
-		// returns the pre-plan model.
+		// returns the pre-plan model. Without a role-fast policy nothing is replaced, so a manual tier change
+		// made while planning stays.
 		if (entering) {
+			this.#prePlanServiceTiers = options?.prePlanServiceTiers;
 			const planModel = this.#models.resolveRoleModelWithThinking("plan").model;
-			this.#prePlanServiceTiers = planModel ? this.#models.serviceTierByFamily : undefined;
-			if (planModel) this.#models.applyRoleFastMode("plan", planModel);
+			if (planModel && this.settings.getRoleSwitchFast("plan") !== undefined) {
+				this.#prePlanServiceTiers ??= this.#models.serviceTierByFamily;
+				this.#models.applyRoleFastMode("plan", planModel);
+			}
 		} else if (leaving) {
 			const tiers = this.#prePlanServiceTiers;
 			this.#prePlanServiceTiers = undefined;
@@ -15764,6 +15777,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#models.setServiceTierFamily(family, tier);
 	}
 
+	/** Replaces the per-family service tiers, persisted when they change. */
+	setServiceTiers(tiers: ServiceTierByFamily): void {
+		this.#models.setServiceTiers(tiers);
+	}
+
 	/** Enables or disables priority service for the active model family. */
 	setFastMode(enabled: boolean): boolean {
 		return this.#models.setFastMode(enabled);
@@ -17342,6 +17360,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousAutoThinking = this.isAutoThinking;
 		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
 		const previousServiceTierByFamily = this.serviceTierByFamily;
+		const previousPrePlanServiceTiers = this.#prePlanServiceTiers;
 		const previousModelPreset = this.settings.sessionModelPreset;
 		const previousTools = [...this.agent.state.tools];
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
@@ -17570,6 +17589,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#models.restoreServiceTiers(
 				hasServiceTierEntry ? (sessionContext.serviceTier ?? {}) : configuredServiceTierByFamily,
 			);
+			// The outgoing transcript's pre-plan tiers are not this one's: leaving its plan mode must not write them here.
+			this.#prePlanServiceTiers = undefined;
 			this.#restoreSamplingOverrides();
 
 			if (switchingToDifferentSession) {
@@ -17701,6 +17722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
+			this.#prePlanServiceTiers = previousPrePlanServiceTiers;
 			if (this.settings.sessionModelPreset !== previousModelPreset) {
 				this.settings.setSessionModelPreset(previousModelPreset);
 			}

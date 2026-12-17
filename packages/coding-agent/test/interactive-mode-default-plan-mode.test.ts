@@ -6,7 +6,7 @@ import { Effort } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveExactModelIdentity } from "../src/config/model-resolver";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
@@ -176,6 +176,56 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.model?.id).toBe(routedModel.id);
 		expect(session.model).toMatchObject({ compat: { openRouterRouting: { only: ["anthropic"] } } });
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+	});
+
+	it("returns the journaled pre-plan service tiers when a resumed plan session leaves plan mode", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+				modelRoleFast: { default: false, plan: true },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		const planFile = session.sessionFile!;
+
+		// Another process resumes the transcript: the resume restores PLAN's tiers, its last recorded change.
+		const resumedSession = new AgentSession({
+			agent: new Agent({
+				initialState: { model: harness!.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.create(harness!.dir, harness!.dir),
+			settings: session.settings,
+			modelRegistry: harness!.modelRegistry,
+		});
+		const resumed = new InteractiveMode(
+			resumedSession,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+		try {
+			await resumed.init({ suppressWelcomeIntro: true });
+			expect(await resumedSession.switchSession(planFile)).toBe(true);
+			expect(resumed.planModeEnabled).toBe(true);
+			expect(resumedSession.serviceTierByFamily).toEqual({ anthropic: "priority" });
+
+			await resumed.handlePlanModeCommand();
+			expect(resumed.planModeEnabled).toBe(false);
+			expect(resumedSession.serviceTierByFamily).toEqual({});
+		} finally {
+			resumed.stop();
+			await resumed.shell.stop();
+			await resumedSession.dispose();
+		}
 	});
 
 	it("restores the pre-plan model and thinking level when /new leaves plan mode on a plan-role model", async () => {
