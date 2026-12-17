@@ -139,29 +139,24 @@ describe("Shell session commands", () => {
 		expect(calls).toBe(1);
 	});
 
-	it("scopes commands to their run, including background jobs that outlive it", async () => {
+	it("keeps a run's commands for the background jobs it leaves, never for later runs", async () => {
 		const root = tempDir("pi-shell-commands-");
 		const go = `'${path.join(root, "go")}'`;
 		const late = `'${path.join(root, "late")}'`;
 		const shell = new Shell();
-		let staleCalls = 0;
 		const first = await run(
 			shell,
-			`{ while [ ! -e ${go} ]; do sleep 0.01; done; omp_probe late 2>/dev/null; echo "status=$?" > ${late}; } & printf done`,
-			{
-				names: ["omp_probe"],
-				handler: async () => {
-					staleCalls++;
-					return ok("must-not-run");
-				},
-			},
+			`{ while [ ! -e ${go} ]; do sleep 0.01; done; omp_probe late > ${late} 2>&1; echo "status=$?" >> ${late}; } & printf done`,
+			{ names: ["omp_probe"], handler: async request => ok(`${request.argv.join(",")}\n`) },
 		);
 		expect(first.output).toBe("done");
 
-		const second = await run(shell, `touch ${go}; while [ ! -s ${late} ]; do sleep 0.01; done; cat ${late}`);
+		const second = await run(
+			shell,
+			`omp_probe 2>/dev/null; echo "fg=$?"; touch ${go}; while ! grep -q status ${late} 2>/dev/null; do sleep 0.01; done; cat ${late}`,
+		);
 		expect(second.result.exitCode).toBe(0);
-		expect(second.output).toBe("status=127\n");
-		expect(staleCalls).toBe(0);
+		expect(second.output).toBe("fg=127\nlate\nstatus=0\n");
 	});
 
 	it("cancels a pending call on timeout and serves the next run", async () => {

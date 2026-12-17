@@ -3,7 +3,7 @@ import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
-import type { RichTextPart, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
@@ -35,6 +35,7 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
+import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
@@ -311,8 +312,8 @@ export interface PresentAssistantOptions {
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
 	readonly before?: TranscriptBlock;
-	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
-	readonly tone?: TspTone;
+	/** The voice model's spoken words, rather than a written reply. */
+	readonly spoken?: boolean;
 }
 
 /** A tool call about to get its transcript block. */
@@ -536,6 +537,13 @@ export interface InteractiveModeContext {
 	readonly sessionName: string | undefined;
 	/** Session the transcript/editor/status are attached to: the focused agent's, else `session`. */
 	readonly viewSession: AgentViewSession;
+	/**
+	 * The session a session-scoped command (`/session`, `/context`, `/tools`, `/dump`, …) acts on:
+	 * {@link viewSession} when it is homed on this thread (main, or a focused in-process subagent), so a
+	 * focused view runs the same command against the agent it shows. Warns and returns undefined while a
+	 * worker-homed subagent is focused: its full session lives on that worker.
+	 */
+	commandSession(): AgentSession | undefined;
 	/** Bind idle maintenance to the given view (default: the current one), or release the UI activity binding on null. */
 	syncIdleMaintenanceView(target?: AgentViewSession | null): void;
 	/** Id of the focused agent, undefined when the main session is attached. */
@@ -1038,6 +1046,8 @@ export interface InteractiveModeContext {
 	handleAdvisorStatusCommand(): Promise<void>;
 	handleJobsCommand(options?: { full?: boolean }): Promise<void>;
 	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
+	/** Open the omp Wrapped recap of `year` (default: the season's year, else this year). */
+	handleWrappedCommand(year: number | undefined): Promise<void>;
 	handleChangelogCommand(args?: string): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
@@ -1119,7 +1129,13 @@ export interface InteractiveModeContext {
 	showSessionPinSelector(): Promise<void>;
 	showResetUsageSelector(): Promise<void>;
 	showProviderSetup(): Promise<void>;
-	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean>;
+	/** A yes/no question; it reports a `permission` (blocked) unless `extra.kind` says otherwise (`user`: the user asked for it). */
+	showHookConfirm(
+		title: string,
+		message: string,
+		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: DialogKind },
+	): Promise<boolean>;
 	showDebugSelector(): Promise<void>;
 	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
 	runDebugTool(id: string): Promise<void>;
@@ -1276,6 +1292,8 @@ export interface InteractiveModeContext {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
+	/** Ask how to keep a pasted secret: protect it (named or for this session) or paste it as text. */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined>;
 	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
 	showHookEditor(

@@ -174,6 +174,11 @@ describe("buildModel", () => {
 		["Stealth: Claude Opus 4.6 (20% off)", "Claude Opus 4.6"],
 		["NousResearch: Hermes 2 Pro (retires Jun 5)", "Hermes 2 Pro"],
 		["Z.ai: GLM 5", "GLM 5"],
+		// Brand casing is canonical whatever the upstream spelling; letters on either side block it.
+		["Glm 5.3", "GLM 5.3"],
+		["zai-org/glm-4.6v", "zai-org/GLM-4.6v"],
+		["Glmx 1", "Glmx 1"],
+		["Minimax M2.5", "MiniMax M2.5"],
 		// Variant tags that map to distinct wire ids stay.
 		["Trinity Large Preview (free)", "Trinity Large Preview (free)"],
 		["Grok 4.1 Fast (Non-Reasoning)", "Grok 4.1 Fast (Non-Reasoning)"],

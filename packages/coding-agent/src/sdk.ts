@@ -11,11 +11,11 @@ import {
 	type AgentTelemetryConfig,
 	type AgentTool,
 	type AgentToolResult,
-	AppendOnlyContextManager,
 	filterProviderReplayMessages,
 	resolveTelemetry,
 	type StreamFn,
 	type ThinkingLevel,
+	wireModelKey,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessageEventStream,
@@ -74,7 +74,6 @@ import {
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
-import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
@@ -286,7 +285,7 @@ import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
-import { SessionManager } from "./session/session-manager";
+import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -326,12 +325,15 @@ import { closeAllConnections } from "./ssh/connection-manager";
 import {
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
-	cfgSystemPromptInputs,
 	composeAppendPrompt,
+	loadDiscoveredAppendSystemPrompt,
 	loadProjectContextFiles as loadContextFilesInternal,
+	loadSystemPromptTemplateFile,
+	type PromptFiles,
 	projectSystemPromptToolMetadata,
 	withoutAgentsMd,
 } from "./system-prompt";
+import { expandAtImports } from "./discovery/at-imports";
 import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
@@ -454,7 +456,6 @@ import {
 	cfgIncludeWorkspaceTree,
 	cfgInlineToolDescriptors,
 	cfgPersonality,
-	cfgProviderAppendOnlyContext,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheWarmingCompactPercent,
 	cfgProvidersCacheWarmingCompactTokens,
@@ -498,6 +499,7 @@ import {
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
+	cfgImagesEvictionStep,
 	cfgImagesNoAutoResize,
 	cfgImagesBlockImages,
 	cfgStartupQuiet,
@@ -538,6 +540,15 @@ import {
 } from "./task/settings";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
+
+/**
+ * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
+ * holds (see the session's listener).
+ */
+const cfgSecuritySettings = combine({
+	security: cfgSecurityEnabled,
+	secrets: cfgSecretsEnabled,
+});
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
@@ -832,6 +843,11 @@ export interface CreateAgentSessionOptions {
 	 * then, incoming IRC messages queue for that prompt's turn instead of waking one without it.
 	 */
 	awaitingAssignment?: boolean;
+	/**
+	 * A workpool worker for the session's whole life: its `yield` keeps the pooled shape in and out of a
+	 * batch. Defaults to what the transcript's `session_init` records (a revived worker).
+	 */
+	workPoolWorker?: boolean;
 	/** Force read-only plan mode at start, auto-approve on the model's first resolve call, then switch to execute. */
 	planYolo?: PlanYolo;
 
@@ -843,6 +859,12 @@ export interface CreateAgentSessionOptions {
 	customSystemPrompt?: string;
 	/** Already-loaded text appended through the bundled system prompt templates. */
 	appendSystemPrompt?: string;
+	/**
+	 * Prompt files re-read on every prompt rebuild, so edits apply mid-session; each set field takes the
+	 * place of its literal counterpart above. A file that later fails to read keeps its last loaded text.
+	 * Setting this also enables `APPEND_SYSTEM.md` discovery when neither append input is set.
+	 */
+	promptFiles?: PromptFiles;
 	/**
 	 * Already-loaded title-generation system prompt override (typically
 	 * {@link discoverTitleSystemPromptFile} → {@link resolvePromptInput}). When
@@ -1906,6 +1928,8 @@ export function createAutoLearnCaptureRunner(
 		const sourceThinkingLevel = source.thinkingLevel;
 		const sourceDisableReasoning = source.disableReasoning;
 		const sourceTools = [...source.tools];
+		// The committed tool head the primary sends: live tool specs can differ from it while it is held.
+		const sourceWire = options.sourceAgent.wireTools;
 		const sourceMessages = [...source.messages];
 		const sourceSentToolDefinitions = options.sourceAgent.copySentToolDefinitions();
 		const capturePromptCacheKey =
@@ -1972,6 +1996,28 @@ export function createAutoLearnCaptureRunner(
 			onPayload: options.onPayload,
 			onResponse: options.onResponse,
 		});
+		// The request declares the primary's pinned specs verbatim and in order, so it opens with the primary's
+		// cached prefix; capture-only tools follow. The refused copies above are only what executes.
+		if (sourceWire && sourceWire.modelKey === wireModelKey(captureModel)) {
+			const own = captureAgent.commitWireTools();
+			if (own) {
+				const capturing = new Set(captureTools.map(tool => tool.name));
+				const pinned = new Map([...sourceWire.standby, ...sourceWire.tools].map(tool => [tool.name, tool]));
+				// A capture tool the primary withdrew stays declared with its pinned spec, now callable.
+				const active = new Set(sourceWire.tools.map(tool => tool.name));
+				captureAgent.setWireTools({
+					...sourceWire,
+					tools: [
+						...sourceWire.tools.filter(tool => !hostRuns(tool.name)),
+						// Live tools the held head does not declare stay undeclared, as on the primary.
+						...own.tools
+							.filter(tool => capturing.has(tool.name) && !active.has(tool.name))
+							.map(tool => pinned.get(tool.name) ?? tool),
+					],
+					standby: sourceWire.standby.filter(tool => !hostRuns(tool.name) && !capturing.has(tool.name)),
+				});
+			}
+		}
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
 		// The capture runs detached from the primary session, so its tool cards never reach the UI.
 		// Forward a successful skill mutation to the host so an automatic mint stays visible.
@@ -2090,7 +2136,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
-	if (options.systemPromptTemplate !== undefined && options.customSystemPrompt !== undefined) {
+	if (
+		(options.systemPromptTemplate !== undefined || options.promptFiles?.systemPromptTemplateFile !== undefined) &&
+		(options.customSystemPrompt !== undefined || options.promptFiles?.systemPromptFile !== undefined)
+	) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
 	}
 	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
@@ -2469,6 +2518,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.systemPromptTemplate !== undefined ||
 		options.customSystemPrompt !== undefined ||
 		options.appendSystemPrompt !== undefined ||
+		options.promptFiles?.systemPromptFile !== undefined ||
+		options.promptFiles?.systemPromptTemplateFile !== undefined ||
+		options.promptFiles?.appendSystemPromptFile !== undefined ||
 		options.toolNames !== undefined ||
 		options.customTools !== undefined ||
 		options.mcpTools !== undefined ||
@@ -3003,7 +3055,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get hiddenSkillNames() {
 				return session?.hiddenSkillNames;
 			},
-			refreshSkills: () => session.reloadSkills(),
+			refreshSkills: () => session.refreshSkills(),
 			skillRediscoveryHost: () => session.skillRediscoveryHost(),
 			rules: allRules,
 			activeRules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
@@ -3108,6 +3160,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			commitTodoPhases: phases => session.commitTodoPhases(phases),
 			applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
+			workPoolWorker:
+				options.workPoolWorker ?? extractSessionInit(sessionManager.getEntries())?.workPoolYieldItems !== undefined,
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
@@ -4803,6 +4857,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
+		// Last text each CLI prompt file yielded: the first build fails on an unreadable file, a later
+		// rebuild (a mid-save truncation, a moved file) keeps what the model already has.
+		const loadedPromptFiles = new Map<string, string>();
+		const readPromptFile = async (file: string, read: (file: string) => Promise<string>): Promise<string> => {
+			try {
+				const text = await read(file);
+				loadedPromptFiles.set(file, text);
+				return text;
+			} catch (error) {
+				const last = loadedPromptFiles.get(file);
+				if (last === undefined) throw error;
+				logger.warn("Prompt file unreadable; keeping its last loaded text", { path: file, error: String(error) });
+				return last;
+			}
+		};
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -4966,7 +5035,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					appendParts.push(`### ${srvName}\n${truncated}`);
 				}
 			}
-			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
+			const files = options.promptFiles;
+			const [filePrompt, fileTemplate, fileAppend] = files
+				? await Promise.all([
+						files.systemPromptFile && readPromptFile(files.systemPromptFile, file => Bun.file(file).text()),
+						files.systemPromptTemplateFile &&
+							readPromptFile(files.systemPromptTemplateFile, loadSystemPromptTemplateFile),
+						files.appendSystemPromptFile
+							? readPromptFile(files.appendSystemPromptFile, async file =>
+									expandAtImports(await Bun.file(file).text(), file),
+								)
+							: options.appendSystemPrompt === undefined
+								? loadDiscoveredAppendSystemPrompt()
+								: undefined,
+					])
+				: [];
+			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
 			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
@@ -5022,10 +5106,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolCommandDocs: toolCommandPromptDocs
 					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
 					: "",
-				resolvedCustomPrompt: options.customSystemPrompt,
-				systemPromptTemplate: options.systemPromptTemplate,
+				resolvedCustomPrompt: filePrompt ?? options.customSystemPrompt,
+				systemPromptTemplate: fileTemplate ?? options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
-				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
+				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
 				contextFiles,
 				tools: promptTools,
@@ -5251,11 +5335,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const {
-			systemPrompt,
-			sources: systemPromptSources,
-			toolCatalog: systemPromptToolCatalog,
-		} = await logger.time(
+		const { systemPrompt, sources: systemPromptSources } = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -5314,7 +5394,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal);
+			const withContext = await extensionRunner.emitContext(current, signal, extensions =>
+				session?.noteExtensionPrefixRewrite("context", extensions),
+			);
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
@@ -5344,6 +5426,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				get shape() {
 					return cfgSnapcompactShape.get(settings);
 				},
+				get evictionStepPercent() {
+					return cfgImagesEvictionStep.get(settings);
+				},
 			},
 			// Journal the tokens each imaged tool result keeps off the wire
 			// (frames never reach session.jsonl, so this is their only trace).
@@ -5354,6 +5439,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		);
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
+			sentFormEpoch: model => session?.sentFormEpochFor(model) ?? 0,
 			modelRegistry,
 			settings,
 			localProtocolOptions,
@@ -5374,7 +5460,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
-				transformed = clampProviderContextImages(transformed, transformModel);
+				transformed = clampProviderContextImages(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = await normalizeProviderContextImagesForModel(
 					transformed,
 					transformModel,
@@ -5384,9 +5470,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				transformed = await blobBroker.decorateContext(transformed, transformModel);
+				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
+				transformed = await blobBroker.decorateContext(
+					transformed,
+					transformModel,
+					session?.sentFormEpochFor(transformModel) ?? 0,
+					() => {
+						session?.notePrefixRewrite(transformModel);
+						return session?.sentFormEpochFor(transformModel) ?? 0;
+					},
+				);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
-				transformed = clampProviderContextImageBytes(transformed, transformModel);
+				transformed = clampProviderContextImageBytes(
+					transformed,
+					transformModel,
+					cfgImagesEvictionStep.get(settings),
+				);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
@@ -5474,6 +5573,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				),
 			),
 			() => blobBroker.current,
+			() => cfgImagesEvictionStep.get(settings),
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK
@@ -5731,11 +5831,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolChoice: () => session?.nextToolChoiceDirective(),
 			onToolChoiceUnavailable: () => session?.toolChoiceQueue.reject("unavailable"),
 			telemetry: options.telemetry,
-			appendOnlyContext: model
-				? shouldEnableAppendOnlyContext(cfgProviderAppendOnlyContext.get(settings), model)
-					? new AppendOnlyContextManager()
-					: undefined
-				: undefined,
 		});
 		agent.setStandbyTools(standbyTools(toolRegistry, initialToolNames));
 		// The main Agent's issued provider is available before AgentSession accounts
@@ -6117,7 +6212,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
 			systemPromptSources,
-			systemPromptToolCatalog,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
@@ -6164,7 +6258,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
-		session.captureInitialToolSignature();
+		session.seedHeadSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;
@@ -6198,24 +6292,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).
 		if (ownsAuthStorage) createAuthStorageSettingsSync(session, authStorage, modelRegistry);
-		// One coalesced prompt rebuild for every prompt input (rule bucketing, the
-		// `tools.format` catalog dialect, personality, …), so a bulk change rebuilds once.
-		// The placeholder rule depends on policy, not on the active registry.
-		cfgSystemPromptInputs.listen(session, async (next, previous) => {
-			if (next.secretsEnabled !== previous.secretsEnabled) {
-				try {
-					await secrets.reconfigure();
-				} catch (error) {
-					logger.warn("Hide Secrets change not applied", { error: String(error) });
-				}
-			}
-			if (session.isDisposed) return;
-			try {
-				await session.refreshBaseSystemPrompt();
-			} catch (error) {
-				session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
-			}
-		});
+		// Prompt inputs (rule bucketing, the `tools.format` dialect, personality, …) reach the
+		// head through the settings-wide head refresh below; security settings fold at once (further down).
+		// Privacy applies at once: sent messages re-render without images from the next request.
+		cfgImagesBlockImages.listen(session, () => session.notePrefixRewrite());
+		cfgImagesNoAutoResize.listen(session, () => session.notePrefixRewrite());
 		// Agent-level tool-call switches: the loop snapshots them per prompt run, so a
 		// change applies from the next run without splitting one response's schema/strip.
 		// The prompt listener above republishes the intent-field guidance.
@@ -6226,14 +6307,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Tool-gating settings add or remove the tools they gate and refresh the
 		// prompt once per coalesced change. Restricted (structured) sessions keep the
 		// exact host-provided tool list they were built with.
-		if (!restrictToolNames) {
-			const reconcileGatedTools = async (options?: { refreshPrompt?: boolean }): Promise<void> => {
+		const reconcileGatedTools = async (options?: { refreshPrompt?: boolean }): Promise<void> => {
+			try {
+				await session.reconcileBuiltinTools(options);
+			} catch (error) {
+				session.emitNotice("error", `Failed to apply tool settings: ${error}`);
+			}
+		};
+		// Security settings apply at once, warm cache or not: Hide Secrets re-keys the obfuscator,
+		// `security.enabled` gates its tools, and either change is a forced head fold, so the guidance
+		// the prompt renders for them reaches the model with the first request they shape.
+		cfgSecuritySettings.listen(session, async (current, previous) => {
+			if (current.secrets !== previous.secrets) {
 				try {
-					await session.reconcileBuiltinTools(options);
+					await secrets.reconfigure();
 				} catch (error) {
-					session.emitNotice("error", `Failed to apply tool settings: ${error}`);
+					logger.warn("Hide Secrets change not applied", { error: String(error) });
 				}
-			};
+			}
+			if (current.security !== previous.security && !restrictToolNames) await reconcileGatedTools();
+			try {
+				await session.forceHeadFold();
+			} catch (error) {
+				session.emitNotice("error", `Failed to apply security settings: ${error}`);
+			}
+		});
+		if (!restrictToolNames) {
 			cfgSessionToolGates.listen(session, () => reconcileGatedTools());
 			// `find.enabled: auto` follows the judge role; a role change only touches
 			// the prompt when it actually adds or removes `find`.
@@ -6241,21 +6340,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// A judge rejecting the account withdraws `find` (and its hints) once no native judge is left.
 			session.addDisposer(onJudgeRejection(modelRegistry, () => void reconcileGatedTools({ refreshPrompt: false })));
 		}
-		// Any setting can reshape a tool the prompt's catalog renders (`task.steps` swaps the
-		// task parameter, `tools.maxTimeout` rewrites bash's `timeout`, `eval.js` drops a
-		// language even where the roster stays fixed); the session rebuilds only when a
-		// rendered tool's description or parameters actually changed. Registered last, so the
-		// prompt-input refresh and tool-gate reconcile above settle the same change first.
-		// Coalesced per microtask, so a bulk reload touching many settings refreshes once.
-		let toolCatalogRefreshQueued = false;
+		// Any setting can reshape what the head renders (`task.steps` swaps the task parameter,
+		// `tools.maxTimeout` rewrites bash's `timeout`, a prompt input changes the system prompt):
+		// every effective change proposes a head refresh, which folds when free and is held
+		// otherwise. Registered last, so the tool-gate reconcile above settles the same change
+		// first. Coalesced per microtask, so a bulk reload touching many settings proposes once.
+		let headRefreshQueued = false;
 		session.addDisposer(
 			settings.onAnyEffectiveChange(() => {
-				if (toolCatalogRefreshQueued) return;
-				toolCatalogRefreshQueued = true;
+				if (headRefreshQueued) return;
+				headRefreshQueued = true;
 				queueMicrotask(async () => {
-					toolCatalogRefreshQueued = false;
+					headRefreshQueued = false;
 					try {
-						await session.refreshToolCatalog();
+						const alreadyHeld = session.headChangeHeld;
+						await session.proposeHeadRefresh();
+						if (!alreadyHeld && session.headChangeHeld) {
+							session.emitNotice(
+								"info",
+								"Settings change applies to the model's context at the next refresh (cold cache or compaction); /reload applies it now (one prompt-cache break).",
+							);
+						}
 					} catch (error) {
 						session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
 					}
@@ -6330,7 +6435,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await session.setActiveToolPresentation(
 							enabled.filter(enabledName => enabledName !== name),
 							mounted.filter(mountedName => mountedName !== name),
-							existingTool !== undefined,
 							activationSignal,
 						);
 						return;
@@ -6352,9 +6456,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					await session.setActiveToolPresentation(
 						alreadyEnabled ? enabled : [...enabled, name],
 						nextMounted,
-						existingTool !== undefined,
 						activationSignal,
 					);
+					// A replacement may reword what the head renders (a mounted command's docs) without
+					// changing the applied signature: propose a re-render.
+					if (existingTool) await session.proposeHeadRefresh();
 				} catch (error) {
 					if (existingTool) {
 						toolRegistry.set(name, existingTool);
@@ -6591,7 +6697,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner));
 							builtInRegistryToolNames.add(name);
 							session.setToolBuiltIn(name, true);
-							await session.setActiveToolPresentation(enabledTools, mounted, true);
+							await session.setActiveToolPresentation(enabledTools, mounted);
 							return;
 						}
 						toolRegistry.delete(name);
@@ -6952,12 +7058,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					pruneToolDescriptions: agent.pruneToolDescriptions,
 					dialect: resolveDialect(cfgToolsFormat.get(settings), captureModel),
 					abortOnFabricatedToolResult: cfgToolsAbortOnFabricatedResult.get(settings),
-					appendOnlyContext: shouldEnableAppendOnlyContext(
-						cfgProviderAppendOnlyContext.get(settings),
-						captureModel,
-					)
-						? new AppendOnlyContextManager()
-						: undefined,
 				});
 			},
 		});

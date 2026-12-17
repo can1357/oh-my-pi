@@ -28,7 +28,15 @@ import type { AgentActivitySnapshot, JobSnapshot } from "../../../tools/details/
 import { formatArtifactErrorNotice, stripOutputNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, PREVIEW_LIMITS } from "../../../utils/render-utils";
 import { countText, feedModel } from "../../tools/agent-common";
-import { jobTile, notifySourceLabel, sortJobs, type WaitRun, type WaitTerm, waitTitle } from "../../tools/wait";
+import {
+	jobTile,
+	notifySourceLabel,
+	sortJobs,
+	unwrapTaskResult,
+	type WaitRun,
+	type WaitTerm,
+	waitTitle,
+} from "../../tools/wait";
 import { styledModelBadge } from "./agent-common";
 import { spinnerGlyph, statusIcon, statusLine } from "./frame";
 import { jobTileRows } from "./jobs/widget";
@@ -101,13 +109,6 @@ function rowLabel(job: JobSnapshot): string {
 
 function oneLine(text: string): string {
 	return replaceTabs(text).replace(/\s+/g, " ");
-}
-
-/** A task result's inner `<output>`/`<preview>` body instead of its envelope. */
-function unwrapTaskResult(text: string): string {
-	if (!text.startsWith("<task-result")) return text;
-	const body = /<(output|preview)(?:\s[^>]*)?>\n?([\s\S]*?)\n?<\/\1>/.exec(text)?.[2];
-	return body?.trim() || text;
 }
 
 /** Pretty JSON flattened onto one line so a one-line preview shows more than `{`. */

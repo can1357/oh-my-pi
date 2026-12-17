@@ -272,9 +272,9 @@ let touchStepSeq = 0;
  *
  * Forwarding is linear in the trace (serialize, parse, validate, then every
  * consumer redacts and publishes it), and the trace grows with the run. So the
- * next poll waits {@link TRACE_POLL_IDLE_RATIO} times as long as the last one
- * took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}: small
- * traces keep the fast cadence, a large one costs a bounded share of the thread.
+ * next poll waits {@link TRACE_POLL_IDLE_RATIO} times as long as forwarding
+ * took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}. When the
+ * trace is unchanged, the interval doubles up to the same ceiling instead.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -284,9 +284,7 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let last = -1;
 	let latest: ShellTrace | undefined;
 	let warned = false;
-	const forward = (): void => {
-		const version = trace.version();
-		if (version === last) return;
+	const forward = (version: number): void => {
 		last = version;
 		const snapshot: unknown = JSON.parse(trace.snapshot());
 		if (!isShellTrace(snapshot)) {
@@ -294,25 +292,34 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 			warned = true;
 			return;
 		}
+		// Native events can land between the revision probe and serialization.
+		last = snapshot.seq;
 		latest = snapshot;
 		attachShellTrace(latest, trace);
 		onTrace(latest);
 	};
+	let delay = TRACE_POLL_MS;
 	let timer: NodeJS.Timeout;
 	const poll = (): void => {
-		const started = performance.now();
+		let started: number | undefined;
 		try {
-			forward();
+			const version = trace.version();
+			if (version !== last) {
+				started = performance.now();
+				forward(version);
+			}
 		} finally {
-			const delay = (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
-			timer = setTimeout(poll, Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, delay)));
+			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
+			delay = Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
+			timer = setTimeout(poll, delay);
 		}
 	};
-	timer = setTimeout(poll, TRACE_POLL_MS);
+	timer = setTimeout(poll, delay);
 	return {
 		stop: () => {
 			clearTimeout(timer);
-			forward();
+			const version = trace.version();
+			if (version !== last) forward(version);
 			return latest;
 		},
 	};

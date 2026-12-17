@@ -1005,6 +1005,16 @@ describe("remote compaction input forwarding", () => {
 			[0],
 		],
 		[
+			"keeps tool and effort updates while fitting the tool output immediately before them",
+			[
+				output("call_1", "large tool output".repeat(1_000)),
+				{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+			],
+			1_000,
+			[0],
+		],
+		[
 			"scans past a synthetic tool-image attachment to rewrite its output",
 			[
 				output("call_1", "large tool output".repeat(1_000)),
@@ -1061,6 +1071,18 @@ describe("remote compaction input forwarding", () => {
 		expect(result.estimatedTokensAfter).toBeGreaterThan(minTokensAfter);
 		if (rewritten.length > 0) expect(result.estimatedTokensBefore).toBeGreaterThan(contextWindow);
 		expect(input).toEqual(original);
+	});
+
+	test("does not trim an earlier tool result across a user message and a tool update", () => {
+		const input = [
+			output("call_1", "large tool output".repeat(1_000)),
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "next" }] },
+			{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+		];
+		const result = trim(input, 1_000);
+		expect(result.fits).toBe(false);
+		expect(result.rewrittenOutputs).toBe(0);
+		expect(result.input).toEqual(input);
 	});
 
 	test("keeps the original input when trailing rewrites cannot make the request fit", () => {
