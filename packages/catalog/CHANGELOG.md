@@ -6,6 +6,10 @@
 
 - Added Tokenlane as a provider with API key sign-in and automatic discovery of chat models that support tools ([#23028](https://github.com/can1357/oh-my-pi/pull/23028) by [@jannikhst](https://github.com/jannikhst))
 
+### Changed
+
+- New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
