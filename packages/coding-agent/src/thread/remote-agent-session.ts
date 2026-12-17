@@ -942,6 +942,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return this.#command("reloadContext", keepCache);
+	}
+
 	/**
 	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
 	 * aborts, every command in flight here (this dispose included, also once the home closed the

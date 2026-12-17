@@ -264,6 +264,7 @@ const EVENT_SHAPES = {
 	edit: [{ ...UI, from: isNumber, to: isNumber, text: isString, cursor: isNumber, len: isNumber }],
 	undo: [UI],
 	send: [{ ...UI, text: isString }],
+	hold: [{ ...UI, key: isString, on: isBoolean }],
 	focus: [UI],
 	error: [{ sf: optional(isId), s: optional(isNumber), op: optional(isNumber), msg: isString }],
 	gone: [{ sf: optional(isId), ids: isStrings }],
