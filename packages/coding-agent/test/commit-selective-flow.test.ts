@@ -214,7 +214,7 @@ describe("selective commit flow", () => {
 		expect(draft.summary()).toContain("review the net change");
 		expect(draft.diff()).toContain("+main: pending");
 		expect(draft.diff()).not.toContain("+## B");
-		draft.take({ path: "notes.md", units: ["1"] }); // C only, not the other writer's footer
+		await draft.take({ path: "notes.md", units: ["1"] }); // C only, not the other writer's footer
 		await repo.commit(draft, "add C");
 		expect(await repo.git("show", "HEAD:notes.md")).toBe(contents("ABCD", "pending", "old"));
 		expect(await repo.read("notes.md")).toBe(contents("ABCD", "pending", "pending"));
@@ -251,7 +251,7 @@ describe("selective commit flow", () => {
 		await Bun.write(repo.at("big.txt"), text);
 
 		const draft = await repo.draft();
-		draft.take({ path: "big.txt" });
+		await draft.take({ path: "big.txt" });
 		await repo.commit(draft, "test: big file");
 
 		expect(await repo.git("show", "HEAD:big.txt")).toBe(text);
@@ -260,7 +260,8 @@ describe("selective commit flow", () => {
 	it("expires older drafts once the kept drafts hold more file text than the budget, never the newest", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "README.md": "seed\n" });
-		// Nine untracked 4 MB text files: one draft of them holds 36M characters, over the 32M budget.
+		// Nine untracked 4 MB text files: reading them into a draft holds 36M characters, over the 32M budget.
+		// Unrecorded paths are read on show/take, so show one file per draft to load its text.
 		const text = `${"x".repeat(999)}\n`.repeat(4000);
 		for (let n = 0; n < 9; n++) await Bun.write(repo.at(`data-${n}.txt`), text);
 		const session = preludeSession(repo);
@@ -269,8 +270,10 @@ describe("selective commit flow", () => {
 		const draft = async () => type({ id: "string" }).assert((await call({ action: "draft" })).details).id;
 
 		const first = await draft();
-		await call({ action: "show", draft: first });
+		// Reading all nine files into the first draft loads its 36M characters.
+		await call({ action: "show", draft: first, path: "data-*.txt" });
 		const second = await draft();
+		await call({ action: "show", draft: second, path: "data-*.txt" });
 		await expect(call({ action: "show", draft: first })).rejects.toThrow(`Draft ${first} expired`);
 		await call({ action: "show", draft: second });
 	});
@@ -344,12 +347,12 @@ describe("selective commit flow", () => {
 
 			expect(paths(draft)).toEqual(["agent.txt"]);
 			expect(draft.skipped).not.toContain("module");
-			expect(draft.show()).toContain(`${before} → ${after}`);
-			expect(() => draft.take({ path: "module", units: ["2"] })).toThrow(/only unit 1/);
-			draft.take({ path: "module", units: ["1"] });
+			expect(await draft.show()).toContain(`${before} → ${after}`);
+			await expect(draft.take({ path: "module", units: ["2"] })).rejects.toThrow(/only unit 1/);
+			await draft.take({ path: "module", units: ["1"] });
 			draft.drop({ path: "module" });
 			expect(paths(draft)).toEqual(["agent.txt"]);
-			draft.take({ path: "module" });
+			await draft.take({ path: "module" });
 			draft.only(["module", "agent.txt"]);
 			expect(draft.diff()).toContain(`-Subproject commit ${before}\n+Subproject commit ${after}\n`);
 			const outcome = await repo.commit(draft, "fix: update module and agent");
@@ -379,7 +382,7 @@ describe("selective commit flow", () => {
 		])("rejects $name after drafting without changing the parent HEAD or index", async ({ name, error }) => {
 			const repo = await gitlinkWorkspace();
 			const draft = await repo.draft();
-			draft.take({ path: "module" });
+			await draft.take({ path: "module" });
 			if (name === "a changed child HEAD") {
 				await git(repo.module, ["checkout", "-q", repo.later]);
 			} else {
@@ -398,7 +401,7 @@ describe("selective commit flow", () => {
 			const repo = await gitlinkWorkspace();
 			await repo.git("update-index", "--cacheinfo", `160000,${repo.later},module`);
 			const draft = await repo.draft();
-			draft.take({ path: "module" });
+			await draft.take({ path: "module" });
 			const outcome = await repo.commit(draft, "fix: selected pointer");
 			expect((await repo.git("rev-parse", "HEAD:module")).trim()).toBe(repo.after);
 			expect(await repo.git("ls-files", "--stage", "module")).toBe(`160000 ${repo.later} 0\tmodule\n`);
@@ -461,7 +464,7 @@ describe("selective commit flow", () => {
 		await repo.journal.flush();
 
 		const draft = await repo.draft();
-		draft.take({ path: "**" });
+		await draft.take({ path: "**" });
 		const outcome = await repo.commit(draft, "refactor: moved a.txt into dir");
 
 		expect(outcome.indexNotes).toEqual([]);
@@ -607,7 +610,7 @@ describe("selective commit flow", () => {
 		await repo.journal.flush();
 
 		const draft = await repo.draft();
-		draft.take({ path: "**" });
+		await draft.take({ path: "**" });
 		await repo.commit(draft, "chore: committed everything");
 
 		// The commit is exactly git's own snapshot of the worktree on top of the seed, as `git add -A` records it.
@@ -668,7 +671,7 @@ describe("selective commit flow", () => {
 		expect(beforeUnrecorded).toContain("take(path) to select");
 		expect(beforeUnrecorded).toContain("  · second.txt  +1  [Main]");
 		expect(unrecorded).toContain("1 path(s)");
-		expect(unrecorded).toContain("  · unrecorded.txt  +1");
+		expect(unrecorded).toContain("  · unrecorded.txt  new, 20B");
 		expect(unrecorded).not.toContain("second.txt");
 	});
 
@@ -687,9 +690,9 @@ describe("selective commit flow", () => {
 		expect(summary).toContain("take(path, units)");
 		expect(summary).not.toContain("take()");
 
-		const unit = draft.show("mixed.txt").match(/^ {2}(\d+[a-z]+) · Main$/m)?.[1];
+		const unit = (await draft.show("mixed.txt")).match(/^ {2}(\d+[a-z]+) · Main$/m)?.[1];
 		if (!unit) throw new Error("Expected show() to list Main's deselected unit");
-		draft.take({ path: "mixed.txt", units: [unit] });
+		await draft.take({ path: "mixed.txt", units: [unit] });
 		expect(draft.diff()).toContain("+agent line");
 		expect(draft.diff()).not.toContain("manual line");
 	});
@@ -728,9 +731,9 @@ describe("selective commit flow", () => {
 			/No changed path matches .*missing\.txt.*docs\/\*\*/,
 		);
 		for (const target of ["missing.txt", "docs/**"]) {
-			expect(() => draft.take({ path: target })).toThrow(/No changed path matches/);
+			await expect(draft.take({ path: target })).rejects.toThrow(/No changed path matches/);
 			expect(() => draft.drop({ path: target })).toThrow(/No changed path matches/);
-			expect(() => draft.show(target)).toThrow(/No changed path matches/);
+			await expect(draft.show(target)).rejects.toThrow(/No changed path matches/);
 		}
 		expect(draft.selection()).toEqual(selected);
 	});
@@ -742,7 +745,7 @@ describe("selective commit flow", () => {
 		await Bun.write(repo.at("a.txt"), "line 1 formatted\nline 2\n");
 
 		const draft = await repo.draft();
-		draft.take({ path: "a.txt" });
+		await draft.take({ path: "a.txt" });
 		expect(draft.diff()).toContain("+line 1 formatted\n");
 	});
 
@@ -764,15 +767,15 @@ describe("selective commit flow", () => {
 
 			const draft = await repo.draft();
 			const selected = draft.selection();
-			expect(() => draft.take({ path: file })).toThrow(
+			await expect(draft.take({ path: file })).rejects.toThrow(
 				new RegExp(`take\\(\\) without units would add lines that are not yours: .*${owner}`),
 			);
 			expect(draft.selection()).toEqual(selected);
 			draft.drop({ path: file });
-			draft.take({ path: file, grep: "other session" });
+			await draft.take({ path: file, grep: "other session" });
 			expect(draft.diff()).toContain("-line 1\n+other session\n");
 			expect(draft.diff()).not.toContain("main session");
-			draft.take({ path: "**" });
+			await draft.take({ path: "**" });
 			expect(draft.diff()).toContain("-line 10\n+main session\n");
 		},
 	);
@@ -811,7 +814,7 @@ describe("selective commit flow", () => {
 		const unrecorded = ["generated.ts", "gone.ts", "new.ts", "old.ts", "user.ts"];
 		expect(summary.split("\n").flatMap(line => line.match(/^ {2}· (\S+) {2}/)?.slice(1) ?? [])).toEqual(unrecorded);
 
-		for (const file of unrecorded.slice(0, 4)) draft.take({ path: file });
+		for (const file of unrecorded.slice(0, 4)) await draft.take({ path: file });
 		await repo.commit(draft, "refactor: moved files");
 		expect(await repo.git("ls-tree", "-r", "--name-only", "HEAD")).toBe("generated.ts\nnew.ts\nown.ts\nuser.ts\n");
 		expect(await repo.git("show", "HEAD:generated.ts")).toBe("export const generated = true;\n");
@@ -836,9 +839,9 @@ describe("selective commit flow", () => {
 			"? lib.rs  hunk 1: in-scope lines rewritten afterwards by an unrecorded change",
 		);
 		expect(draft.summary()).toContain('show("lib.rs") lists unit ids; take("lib.rs", units)');
-		expect(draft.show()).toContain("+    let x = 1;");
+		expect(await draft.show()).toContain("+    let x = 1;");
 
-		draft.take({ path: "lib.rs", units: ["1"] });
+		await draft.take({ path: "lib.rs", units: ["1"] });
 		await repo.commit(draft, "feat: a");
 		expect(await repo.git("show", "HEAD:lib.rs")).toBe(formatted);
 		expect(await repo.read("lib.rs")).toBe(work);
@@ -855,7 +858,7 @@ describe("selective commit flow", () => {
 		const draft = await repo.draft();
 		expect(draft.selection()).toEqual([]);
 		expect(draft.summary()).toContain("? data.txt  +1; edited by Main, but the edit record cannot be replayed");
-		expect(draft.show()).toContain("+two");
+		expect(await draft.show()).toContain("+two");
 	});
 
 	it("refuses to commit on a HEAD that moved onto the same lines", async () => {
@@ -1038,20 +1041,20 @@ describe("selective commit flow", () => {
 		expect(selected).toContain("export const a = 2");
 		expect(selected).not.toContain("foreign");
 
-		expect(() => draft.take({ path: "a.ts", units: ["1z"] })).toThrow(/a\.ts has no unit "1z"/);
+		await expect(draft.take({ path: "a.ts", units: ["1z"] })).rejects.toThrow(/a\.ts has no unit "1z"/);
 		expect(() => draft.drop({ path: "a.ts", units: ["1z"] })).toThrow(/a\.ts has no unit "1z"/);
 		// b.ts has hunk 1 but no unit 1b; the call must fail before a.ts's 1b is selected.
-		expect(() => draft.take({ path: "*.ts", units: ["1b"] })).toThrow(/has no unit "1b"/);
-		expect(() => draft.take({ path: "a.ts", units: ["1b", "1z"] })).toThrow(/a\.ts has no unit "1z"/);
+		await expect(draft.take({ path: "*.ts", units: ["1b"] })).rejects.toThrow(/has no unit "1b"/);
+		await expect(draft.take({ path: "a.ts", units: ["1b", "1z"] })).rejects.toThrow(/a\.ts has no unit "1z"/);
 		expect(draft.diff()).toBe(selected);
 
-		expect(draft.take({ path: "a.ts", units: ["1b"] })).toBe("Selected 1 change line(s).");
+		expect(await draft.take({ path: "a.ts", units: ["1b"] })).toBe("Selected 1 change line(s).");
 		expect(draft.diff()).toContain("+export const foreign = 4;");
 		expect(draft.drop({ path: "a.ts", units: ["1a"] })).toBe("Deselected 3 change line(s).");
 		expect(draft.diff()).not.toContain("export const extra = 3");
 
 		const byHunk = await repo.draft();
-		expect(byHunk.take({ path: "a.ts", units: ["1"] })).toBe("Selected 1 change line(s).");
+		expect(await byHunk.take({ path: "a.ts", units: ["1"] })).toBe("Selected 1 change line(s).");
 		expect(byHunk.diff()).toContain("+export const foreign = 4;");
 		expect(byHunk.diff()).toContain("export const a = 2");
 	});
@@ -1086,7 +1089,7 @@ describe("selective commit flow", () => {
 			for (const file in drafted) await Bun.write(repo.at(file), drafted[file as keyof typeof drafted]);
 			await fs.rm(repo.at("gone.bin"));
 			const draft = await repo.draft();
-			draft.take({ path: "**" });
+			await draft.take({ path: "**" });
 
 			// Another process edits the whole-file paths after the draft captured them.
 			await Bun.write(repo.at("logo.bin"), Buffer.from([0, 7, 7, 7, 7, 7]));
@@ -1121,8 +1124,8 @@ describe("selective commit flow", () => {
 			await Bun.write(repo.at("logo.bin"), draftedLogo);
 			await Bun.write(repo.at("wide.dat"), wide("c\r\nd\r\n"));
 			const draft = await repo.draft();
-			draft.take({ path: "logo.bin" });
-			draft.take({ path: "wide.dat" });
+			await draft.take({ path: "logo.bin" });
+			await draft.take({ path: "wide.dat" });
 			await Bun.write(repo.at("logo.bin"), Buffer.from([0, 9, 9, 9, 9]));
 			await Bun.write(repo.at("wide.dat"), wide("z\r\nz\r\n"));
 
@@ -1146,7 +1149,7 @@ describe("selective commit flow", () => {
 			await repo.edit({ "notes.txt": "after\n" });
 
 			const draft = await repo.draft();
-			draft.take({ path: "**" });
+			await draft.take({ path: "**" });
 			const outcome = await repo.commit(draft, "fix: notes");
 
 			expect(outcome.paths).toEqual(["notes.txt"]);
@@ -1161,7 +1164,7 @@ describe("selective commit flow", () => {
 			await repo.seed({ "logo.bin": Buffer.from([0xff, 1]) });
 			await Bun.write(repo.at("logo.bin"), Buffer.from([0xff, 2, 2]));
 			const draft = await repo.draft();
-			draft.take({ path: "logo.bin" });
+			await draft.take({ path: "logo.bin" });
 			return { ...repo, draft };
 		}
 
@@ -1205,7 +1208,7 @@ describe("selective commit flow", () => {
 			const draft = await repo.draft();
 
 			expect(draft.summary()).toContain("? blob.bin  whole binary, non-UTF-8, or large file; edited by Main");
-			expect(draft.show()).toBe(
+			expect(await draft.show()).toBe(
 				"blob.bin  whole-file change (binary, non-UTF-8, or large file); edited by Main\n  1 ? whole file",
 			);
 		});
@@ -1347,10 +1350,38 @@ describe("selective commit flow", () => {
 		await Bun.write(repo.at("notes.txt"), edit([1, 18]));
 		const draft = await repo.draft();
 
-		draft.take({ path: "notes.txt", units: ["2"] });
-		expect(draft.show("notes.txt")).toContain("+line 18 edited");
+		await draft.take({ path: "notes.txt", units: ["2"] });
+		expect(await draft.show("notes.txt")).toContain("+line 18 edited");
 		await repo.commit(draft, "fix: notes");
 		expect(await repo.git("show", "HEAD:notes.txt")).toBe(edit([18]));
+	});
+
+	it("searches every unread path when a grep names no path", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.ts": "export const a = 1;\n" });
+		await repo.edit({ "a.ts": "export const a = 2; // marker\n" });
+		await Bun.write(repo.at("notes.txt"), "marker\n");
+		const draft = await repo.draft();
+		draft.drop({ path: "a.ts" });
+
+		// A pathless grep reads the unread notes.txt first, so both changed files match and are selected.
+		expect(await draft.take({ grep: "marker" })).toBe("Selected 4 change line(s).");
+		expect(paths(draft)).toEqual(["a.ts", "notes.txt"]);
+	});
+
+	it("fails a take of a literal name whose file is gone instead of matching it as a glob", async () => {
+		const repo = await emptyRepo();
+		await Bun.write(repo.at("a[1].txt"), "literal\n");
+		await Bun.write(repo.at("a1.txt"), "another writer's file\n");
+		const draft = await repo.draft();
+		await draft.show("a1.txt");
+		await fs.rm(repo.at("a[1].txt"));
+
+		// Read as a glob, `a[1].txt` matches a1.txt: resolving the name again after the read selected that file.
+		await expect(draft.take({ path: "a[1].txt" })).rejects.toThrow(
+			/changed from file to absent since the draft was made; redraft/,
+		);
+		expect(draft.selection()).toEqual([]);
 	});
 
 	describe("large unrelated files (#20176)", () => {
@@ -1367,7 +1398,7 @@ describe("selective commit flow", () => {
 			return repo;
 		}
 
-		it("converts large unrelated files one at a time", async () => {
+		it("stores and converts nothing for unrelated files until one is taken", async () => {
 			const repo = await largeUnrelatedRepo();
 			// Spy on the native conversion, recording the paths each call converts together.
 			const calls: string[][] = [];
@@ -1391,23 +1422,67 @@ describe("selective commit flow", () => {
 				return found && observe(found);
 			});
 			vi.spyOn(vcs, "requireGit").mockImplementation(dir => observe(realRequireGit(dir)));
+			const converted = () => calls.flat().filter(file => LARGE_FILES.includes(file));
+			const objects = () => repo.git("count-objects");
+			const stored = await objects();
 
-			expect((await repo.draft()).paths).toEqual(expect.arrayContaining(LARGE_FILES));
+			// Before the fix a draft read both files and left each in .git as a loose object nobody referenced.
+			const draft = await repo.draft();
+			expect(draft.paths).toEqual(expect.arrayContaining(LARGE_FILES));
+			expect(draft.summary()).toContain("  · unrelated.asar  new, 8.0MB");
+			// Narrowing the selection and dropping an unread path need no content either.
+			expect(draft.only(["unrelated.*"])).toBe("Deselected 1 path(s) outside unrelated.*.");
+			expect(draft.drop({ path: "unrelated.dmg" })).toBe("Deselected 0 change line(s).");
+			expect(converted()).toEqual([]);
+			expect(await objects()).toBe(stored);
+
+			await draft.take({ path: "unrelated.*" });
+			expect(converted().sort()).toEqual(LARGE_FILES);
 			for (const call of calls) {
 				if (call.some(file => LARGE_FILES.includes(file))) expect(call).toHaveLength(1);
 			}
-			expect(
-				calls
-					.flat()
-					.filter(file => LARGE_FILES.includes(file))
-					.sort(),
-			).toEqual(LARGE_FILES);
 		});
+
+		it("reads a path two concurrent takes name once", async () => {
+			const repo = await largeUnrelatedRepo();
+			const draft = await repo.draft();
+			await Promise.all([draft.take({ path: "unrelated.asar" }), draft.take({ path: "unrelated.*" })]);
+
+			expect(paths(draft)).toEqual(["src.ts", ...LARGE_FILES]);
+		});
+
+		it("leaves the selection alone when a take is cancelled while it waits for another read", async () => {
+			const repo = await largeUnrelatedRepo();
+			const draft = await repo.draft();
+			const cancel = new AbortController();
+			const showing = draft.show("unrelated.asar");
+			// Caught at once: `expect(promise).rejects` would settle the take before the abort below.
+			const taking = draft.take({ path: "unrelated.asar" }, cancel.signal).catch((error: unknown) => error);
+			cancel.abort();
+
+			await showing;
+			expect(await taking).toMatchObject({ name: "AbortError" });
+			expect(paths(draft)).toEqual(["src.ts"]);
+		});
+
+		posixOnly.skipIf(process.getuid?.() === 0)(
+			"lists a file it cannot read and fails only the take that needs it",
+			async () => {
+				const repo = await largeUnrelatedRepo();
+				await fs.chmod(repo.at("unrelated.dmg"), 0o000);
+
+				const draft = await repo.draft();
+				expect(draft.summary()).toContain("Unrecorded: 2 path(s)");
+				await expect(draft.take({ path: "unrelated.dmg" })).rejects.toThrow(/EACCES|permission denied/i);
+				await draft.take({ path: "unrelated.asar" });
+				expect(paths(draft)).toEqual(["src.ts", "unrelated.asar"]);
+			},
+		);
 
 		it("selected large file commits its exact bytes", async () => {
 			const repo = await largeUnrelatedRepo();
 			const draft = await repo.draft();
-			draft.take({ path: "unrelated.asar" });
+			await draft.take({ path: "unrelated.asar" });
 			const change = draft.selection().find(item => item.path === "unrelated.asar");
 			if (change?.kind !== "whole" || !change.after) throw new Error("expected a whole-file change");
 			expect((await repo.git("cat-file", "-s", change.after.id)).trim()).toBe(String(LARGE_BYTES));
