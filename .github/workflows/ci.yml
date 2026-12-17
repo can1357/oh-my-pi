@@ -876,6 +876,23 @@ jobs:
               name: natives-release-${{ matrix.target_id }}
               path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
               if-no-files-found: error
+         # macOS native addons must be Developer ID-signed and notarized
+         # before being embedded: the standalone binary extracts the addon to
+         # disk at runtime, and a browser-spawned native host can be the
+         # first to unpack it while Chrome quarantines it
+         # (com.apple.quarantine) — Gatekeeper then blocks dlopen() unless
+         # the addon carries a notarized Developer ID signature (issue
+         # #22863). Ad hoc until the APPLE_* secrets exist, mirroring the
+         # binary itself.
+         - name: Sign macOS native addon
+           if: matrix.platform == 'darwin'
+           env:
+              APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+              APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+              APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+              APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+              APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+           run: bash scripts/ci-macos-sign.sh "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}

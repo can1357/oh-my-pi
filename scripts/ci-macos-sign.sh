@@ -38,7 +38,13 @@
 #   APPLE_API_ISSUER_ID          App Store Connect API issuer id (UUID)
 #   APPLE_API_KEY                base64 of the App Store Connect .p8 private key
 #
-# Usage: scripts/ci-macos-sign.sh <path-to-binary>
+# loadable Mach-O dylibs (pi_natives.darwin-*.node) share this script: they
+# are signed like the binary but without entitlements or the hardened runtime
+# flag (neither applies to a dylib), then notarized the same way, so
+# Gatekeeper accepts them even when a browser-spawned process was the first
+# to unpack them and they inherited com.apple.quarantine (issue #22863).
+#
+# Usage: scripts/ci-macos-sign.sh <path-to-binary-or-native-addon>
 
 set -euo pipefail
 
@@ -86,6 +92,19 @@ aarch64 | arm64) arch=aarch64 sha=4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df74
 	;;
 esac
 
+# Native addons (pi_natives.*.node) are loadable Mach-O dylibs, not
+# executables: entitlements and the hardened runtime flag do not apply to
+# them. They are signed with the same identity as the binary, then
+# notarized like it, so Gatekeeper accepts them even when they inherit
+# com.apple.quarantine from a browser-spawned process (issue #22863).
+if [[ "$(basename "$BINARY")" == pi_natives.*.node ]]; then
+	addon=1
+	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")")
+else
+	addon=0
+	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")" --entitlements-xml-file "$ENTITLEMENTS")
+fi
+
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
@@ -119,10 +138,12 @@ echo "ci-macos-sign: decoding credentials"
 )
 
 echo "ci-macos-sign: signing with the Developer ID identity"
+runtime=()
+((addon)) || runtime=(--code-signature-flags runtime)
 "${sign[@]}" \
 	--p12-file "$CERT_PATH" \
 	--p12-password-file "$CERT_PASSWORD_PATH" \
-	--code-signature-flags runtime \
+	"${runtime[@]}" \
 	--for-notarization \
 	"$BINARY"
 
