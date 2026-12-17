@@ -227,6 +227,8 @@ export interface EffectiveSubagentPolicy {
 	structured: boolean;
 	/** Present for a per-call `model`: every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
+	/** The selector the user tagged this `m<N>` agent with; absent for every other agent. */
+	taggedModel?: string;
 	schema: StructuredSubagentSchemaResolution;
 	planMode: boolean;
 	isIsolated: boolean;
@@ -568,8 +570,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
 	const perCallSelector: unknown = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
+	const userTagged = sessionAgents.includes(agent);
 	const userTaggedEffort =
-		sessionAgents.includes(agent) &&
+		userTagged &&
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
@@ -624,6 +627,7 @@ export async function resolveEffectiveSubagentPolicy(
 		oauthAccountPools,
 		parentActiveModelPattern,
 		perCallModelGrants,
+		taggedModel: userTagged ? agent.model?.[0] : undefined,
 		structured,
 		schema,
 		planMode,
@@ -827,6 +831,12 @@ function buildExecutorOptions(
 			request.perCallModel !== undefined &&
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === request.perCallModel.trim(),
+		// An operator override, a per-call model or a spawn-hook reroute replaces the tag's selector and lifts the pin.
+		pinnedModel:
+			policy.taggedModel !== undefined &&
+			policy.perCallModelGrants === undefined &&
+			policy.modelOverride?.length === 1 &&
+			policy.modelOverride[0] === policy.taggedModel,
 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,

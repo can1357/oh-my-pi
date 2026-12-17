@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- A model tagged with `^` no longer runs silently on the session's model when its provider's sign-in has expired or the model is gone: spawning its `m<N>` agent now fails with a message naming the model and the `/login` that restores it.
 - In Tern, push-to-talk follows the key's real press and release: holding Space no longer keeps typing spaces while omp transcribes, and fast repeated taps of Space no longer start dictation.
 - The Eval tool description says that images a nested `tool.<name>()` call returns attach when the call returns, even without printing ([#23189](https://github.com/can1357/oh-my-pi/pull/23189) by [@alphastorm](https://github.com/alphastorm))
 - Reading a PDF page as an image (`file.pdf:p3.png`) works with no external tools, including on Linux arm64 and in minimal containers: omp renders the page itself and falls back to `pdftoppm`, `mutool` or Chromium only for a document it cannot render, and a page past the end of the document reports the page count. When no Chromium is installed, `read` and the browser name what to install instead of failing with `Failed to install Chromium for puppeteer`, and a Chromium installed afterwards is used without restarting omp.

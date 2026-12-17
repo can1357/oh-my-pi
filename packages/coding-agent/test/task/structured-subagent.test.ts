@@ -397,6 +397,24 @@ describe("structured subagent dispatch", () => {
 		expect(dispatched[0]?.effort).toBeUndefined();
 	});
 
+	it("pins a tagged agent to its model until an operator override or a spawn hook replaces it", async () => {
+		mockDiscovery();
+		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y"] };
+		const dispatched = captureDispatch();
+		const spawnTagged = (config: Config = {}, reroute?: string) => {
+			const parent = session({ sessionAgents: [tagged], config });
+			if (reroute) parent.emitBeforeSubagentSpawn = async () => ({ model: reroute });
+			return settle({ session: parent, agent: "m1" });
+		};
+
+		await spawnTagged();
+		await spawnTagged({ "task.agentModelOverrides": { m1: GPT } });
+		await spawnTagged({}, GPT);
+		await settle();
+
+		expect(dispatched.map(options => options.pinnedModel)).toEqual([true, false, false, false]);
+	});
+
 	it("holds the parent on an inline child until it settles, but not on a detached one", async () => {
 		mockDiscovery();
 		const awaits = AgentRegistry.global().awaits;
