@@ -2349,10 +2349,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#probeProgramStatus();
 	}
 
-	/** Ask whether the terminal keeps OSC 7501 program-status records; multiplexer panes are not asked (they leak replies). */
+	/** Ask the terminal whether it keeps OSC 7501 program-status records. */
 	#probeProgramStatus(): void {
 		const driver = this.shell.host?.driver;
-		if (!driver || insideMultiplexer(Bun.env)) return;
+		if (!driver) return;
+		const { multiplexer } = driver.identity;
+		// Zellij answers in the pane itself. Other grid-owning multiplexers may leak forwarded replies.
+		if (multiplexer !== null && multiplexer !== "orca" && multiplexer !== "zellij") return;
 		const stop = this.interceptInput(event => {
 			if (event.type !== "osc" || !event.raw.startsWith("\x1b]7501;")) return false;
 			stop();

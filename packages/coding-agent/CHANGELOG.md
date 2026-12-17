@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Zellij's tab indicator stays working through pane redraws until the turn ends ([#22924](https://github.com/can1357/oh-my-pi/issues/22924)).
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
