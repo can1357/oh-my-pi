@@ -23,6 +23,12 @@ BLOCKING agents return inline.
   - Prefer one agent to investigate + edit.
 {% if batchEnabled %}
 - `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+{% if asyncEnabled %}
+- `wake`: `"each"` (default) delivers results as they land; `"all"` holds each briefly for its siblings (a slow one never holds the rest), then delivers them as one follow-up, and `wait` returns the batch.
+  - `"each"`: each result actionable alone (integrate a slice while others run; act on the first finisher).
+  - `"all"`: you act only on the set (merge scout or reviewer findings, compare designs, verify slices at the join). One result alone would get only "noted, waiting on the others" → `"all"`.
+  - Top level: call default; a `tasks[]` item's `wake` overrides it (e.g. `"each"` for the result that unblocks you).
+{% endif %}
 {% endif %}
 {% if steps %}
 - `steps`: ordered stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned.

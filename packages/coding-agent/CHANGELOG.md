@@ -2,10 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
 - `splitBtwInject` and `BtwInjectParts` moved from `@oh-my-pi/pi-coding-agent/session/btw-history-model` to `@oh-my-pi/pi-coding-agent/session/btw-inject`, which imports nothing native or Bun-only, so RPC hosts can bundle it ([#22962](https://github.com/can1357/oh-my-pi/pull/22962) by [@pasquale95](https://github.com/pasquale95))
+
+### Added
+
+- In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
 
 ### Changed
 
@@ -17,6 +24,7 @@
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - Sign in to AMD Token Lab with `/login amd-tokenlab`, or set `AMD_TOKENLAB_API_KEY` (now listed in `omp --help`) ([#22450](https://github.com/can1357/oh-my-pi/pull/22450) by [@matrived](https://github.com/matrived))
 
@@ -34,6 +42,7 @@
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
 - An Eval cell that ends with a commit draft call (`draft`, `only`, `take`, `drop`, `show`, `diff` or `commit`) prints nothing with `silent` and its output once without it ([#23188](https://github.com/can1357/oh-my-pi/pull/23188) by [@alphastorm](https://github.com/alphastorm))
 - Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))
+- A large rich-text paste holding images (e.g. Discord messages copied from a browser) asks once what to do with all of its text: "Attach as local file" saves every message with `[image N]` where each image stood instead of only the text before the first image, and the images still attach after it; a page's blank placeholder images (a picture it had not loaded yet) are left out instead of attaching a solid grey box ([#22490](https://github.com/can1357/oh-my-pi/pull/22490) by [@Xytronix](https://github.com/Xytronix))
 - A long paste whose text starts with `!` or `$ ` (such as Markdown opening with an image) is sent as a message instead of running its lines in the shell or Python ([#23149](https://github.com/can1357/oh-my-pi/pull/23149) by [@Xytronix](https://github.com/Xytronix))
 - In Tern, a question or prompt that arrives while a sheet such as Background jobs is open no longer takes the keys from the sheet: Esc closes the sheet, then the question gets the keys. Previously Esc went to the hidden question and left the sheet open with no way to close it.
 - `maxTokens` set on a `models.yml` custom model or in `modelOverrides` is now sent as-is to OpenAI-compatible endpoints instead of being silently capped at 64000 ([#23190](https://github.com/can1357/oh-my-pi/issues/23190))
