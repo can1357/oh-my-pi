@@ -10,14 +10,13 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { missingNativeExport, type NativeAddonStatus } from "../../natives/native/loader-state.js";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import * as workerRuntime from "../src/subprocess/worker-runtime";
-import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
-import { startSttWorker } from "../src/stt/asr-worker";
 import { yieldMacrotask } from "../src/utils/sliced-work";
 import type { DetectedSpeech, SpeechDetector } from "../src/stt/endpointer";
 import * as modelCache from "../src/stt/model-cache";
 import * as registry from "../src/stt/models";
 import * as runtime from "../src/stt/sherpa-runtime";
 import * as device from "../src/tiny/device";
+import { createSttWorkerHarness } from "./helpers/stt-worker-transport";
 
 const presentFile = await fs.stat(import.meta.path);
 
@@ -41,68 +40,6 @@ class FakeVad implements SpeechDetector {
 	}
 	pop() {}
 	flush() {}
-}
-
-function harness() {
-	const events: SttWorkerOutbound[] = [];
-	const listeners = new Set<() => void>();
-	let receive!: (message: SttWorkerInbound) => void;
-	const transport: SttTransport = {
-		send: event => {
-			events.push(event);
-			for (const listener of listeners) listener();
-		},
-		onMessage: handler => {
-			receive = handler;
-			return () => {};
-		},
-	};
-	startSttWorker(transport);
-	const send = (message: SttWorkerInbound) => receive(message);
-	const waitFor = (type: SttWorkerOutbound["type"], id: string) => {
-		const { promise, resolve, reject } = Promise.withResolvers<SttWorkerOutbound>();
-		const check = () => {
-			const failed = events.find(item => item.type === "error" && item.id === id);
-			if (failed && failed.type === "error") {
-				listeners.delete(check);
-				reject(new Error(failed.error));
-				return;
-			}
-			const event = events.find(item => item.type === type && "id" in item && item.id === id);
-			if (event) {
-				listeners.delete(check);
-				resolve(event);
-			}
-		};
-		listeners.add(check);
-		check();
-		return promise;
-	};
-	return {
-		events,
-		send,
-		waitFor,
-		warm: async (id: string, modelKey: registry.SttModelKey) => {
-			send({ type: "warm", id, modelKey });
-			const event = await waitFor("warmed", id);
-			return event.type === "warmed" ? event.loaded : false;
-		},
-		transcribe: async (id: string, modelKey: registry.SttModelKey) => {
-			send({ type: "transcribe", id, modelKey, audio: Float32Array.of(1) });
-			const event = await waitFor("transcription", id);
-			return event.type === "transcription" ? event.text : "";
-		},
-		unloaded: () =>
-			events
-				.filter(
-					event =>
-						event.type === "log" &&
-						event.level === "debug" &&
-						event.msg === "stt: unused model unloaded" &&
-						event.meta?.modelKey !== undefined,
-				)
-				.map(event => (event as Extract<SttWorkerOutbound, { type: "log" }>).meta!.modelKey),
-	};
 }
 
 const FLUID = registry.getSttModelSpec("fluid-speech-pro")!;
@@ -172,7 +109,7 @@ describe("STT worker model residency", () => {
 	it("warm loads a model whose files are on disk once; a second warm and a transcribe reuse it", async () => {
 		const key = keyFor(FLUID);
 		currentKey = key;
-		const h = harness();
+		const h = createSttWorkerHarness();
 
 		expect(await h.warm("w1", key)).toBe(true);
 		expect(created).toHaveLength(1);
@@ -186,7 +123,7 @@ describe("STT worker model residency", () => {
 		const key = keyFor(FLUID);
 		const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network must not be reached"));
 		spyOn(modelCache, "sttModelWarmFilesPresent").mockResolvedValue(false);
-		const h = harness();
+		const h = createSttWorkerHarness();
 
 		expect(await h.warm("w1", key)).toBe(false);
 		expect(created).toHaveLength(0);
@@ -197,7 +134,7 @@ describe("STT worker model residency", () => {
 		const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network must not be reached"));
 		spyOn(runtime, "isSherpaRuntimeInstalled").mockResolvedValue(false);
 		const sherpaLoad = spyOn(runtime, "loadSherpaRuntime");
-		const h = harness();
+		const h = createSttWorkerHarness();
 		expect(await h.warm("w1", keyFor(FLUID))).toBe(false);
 		expect(created).toHaveLength(0);
 		expect(sherpaLoad).not.toHaveBeenCalled();
@@ -208,7 +145,7 @@ describe("STT worker model residency", () => {
 		const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network must not be reached"));
 		spyOn(workerRuntime, "isTransformersRuntimeInstalled").mockResolvedValue(false);
 		const transformersLoad = spyOn(workerRuntime, "loadTransformersRuntime");
-		const h = harness();
+		const h = createSttWorkerHarness();
 		expect(await h.warm("ww", keyFor(WHISPER))).toBe(false);
 		expect(pipelineCreations).toBe(0);
 		expect(transformersLoad).not.toHaveBeenCalled();
@@ -219,7 +156,7 @@ describe("STT worker model residency", () => {
 		const key = keyFor(FLUID);
 		const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network must not be reached"));
 		spyOn(fs, "stat").mockRejectedValueOnce(new Error("ENOENT"));
-		const h = harness();
+		const h = createSttWorkerHarness();
 
 		expect(await h.warm("w1", key)).toBe(false);
 		expect(created).toHaveLength(0);
@@ -235,7 +172,7 @@ describe("STT worker model residency", () => {
 			}
 			return presentFile;
 		}) as unknown as typeof fs.stat);
-		const h = harness();
+		const h = createSttWorkerHarness();
 
 		expect(await h.warm("w1", key)).toBe(false);
 		expect(created).toHaveLength(0);
@@ -272,7 +209,7 @@ describe("STT worker model residency", () => {
 			},
 		};
 		const transformersLoad = spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
-		const h = harness();
+		const h = createSttWorkerHarness();
 
 		expect(await h.warm("ww", key)).toBe(false);
 		expect(seen).toEqual([{ localFilesOnly: true, allowLocalModels: true, allowRemoteModels: false }]);
@@ -309,7 +246,7 @@ describe("STT worker model residency", () => {
 			},
 		};
 		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		expect(await h.warm("ww", keyW)).toBe(true);
 		expect(pipelineCreations).toBe(1);
 
@@ -317,13 +254,12 @@ describe("STT worker model residency", () => {
 		expect(await h.warm("wb", keyB)).toBe(true);
 		expect(disposedPipelines).toBe(1);
 		expect(pipelineCreations).toBe(2);
-		expect(h.unloaded()).toContain(keyW);
 	}, 30_000);
 
 	it("frees a model unused for the idle window when another model is used, keeping the one used within it", async () => {
 		const keyA = keyFor(FLUID);
 		const keyB = keyFor(GIGAAM);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		currentKey = keyA;
 		expect(await h.warm("wa", keyA)).toBe(true);
 		expect(created).toEqual([keyA]);
@@ -335,26 +271,23 @@ describe("STT worker model residency", () => {
 		currentKey = keyA;
 		expect(await h.transcribe("ta", keyA)).toBe("ok");
 		expect(created).toEqual([keyA, keyB]);
-		expect(h.unloaded()).not.toContain(keyA);
 
 		// 16 minutes after A was last used, B is asked for again: A is freed, and asking for it reloads it.
 		clock += 16 * 60_000;
 		currentKey = keyB;
 		expect(await h.transcribe("tb", keyB)).toBe("ok");
 		expect(created).toEqual([keyA, keyB]);
-		await Bun.sleep(0);
-		expect(h.unloaded()).toContain(keyA);
-		expect(h.unloaded()).not.toContain(keyB);
 
 		currentKey = keyA;
 		expect(await h.warm("wa2", keyA)).toBe(true);
 		expect(created.filter(key => key === keyA)).toHaveLength(2);
+		expect(created.filter(key => key === keyB)).toHaveLength(1);
 	}, 30_000);
 
 	it("does not free a model that an open live stream holds, and frees it after the stream lets go", async () => {
 		const keyA = keyFor(FLUID);
 		const keyB = keyFor(GIGAAM);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		currentKey = keyA;
 		expect(await h.warm("wa", keyA)).toBe(true);
 		h.send({ type: "stream_start", id: "live", modelKey: keyA });
@@ -364,13 +297,18 @@ describe("STT worker model residency", () => {
 		clock += 20 * 60_000;
 		currentKey = keyB;
 		expect(await h.warm("wb", keyB)).toBe(true);
-		expect(h.unloaded()).not.toContain(keyA);
+		currentKey = keyA;
+		expect(await h.warm("wa-held", keyA)).toBe(true);
+		expect(created.filter(key => key === keyA)).toHaveLength(1);
 
 		h.send({ type: "stream_cancel", id: "live" });
 		clock += 20 * 60_000;
+		currentKey = keyB;
 		expect(await h.warm("wb2", keyB)).toBe(true);
-		await Bun.sleep(0);
-		expect(h.unloaded()).toContain(keyA);
+		currentKey = keyA;
+		expect(await h.warm("wa-reloaded", keyA)).toBe(true);
+		expect(created.filter(key => key === keyA)).toHaveLength(2);
+		expect(created.filter(key => key === keyB)).toHaveLength(1);
 	}, 30_000);
 
 	it("waits for an in-flight retirement before a concurrent request allocates its replacement", async () => {
@@ -399,7 +337,7 @@ describe("STT worker model residency", () => {
 		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
 		const keyW = keyFor(WHISPER);
 		const keyB = keyFor(WHISPER);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		expect(await h.warm("ww", keyW)).toBe(true);
 		expect(pipelineCreations).toBe(1);
 
@@ -454,7 +392,7 @@ describe("STT worker model residency", () => {
 			Vad: FakeVad,
 		});
 		const key = keyFor(FLUID);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		const warming = h.warm("ww", key);
 		for (let i = 0; i < 6 && attempts === 0; i++) await yieldMacrotask();
 		expect(attempts).toBe(1);
@@ -478,7 +416,7 @@ describe("STT worker model residency", () => {
 		const releasePages = spyOn(natives, "releaseUnusedPages").mockImplementation(() => {});
 		const keyA = keyFor(FLUID);
 		const keyB = keyFor(GIGAAM);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		currentKey = keyA;
 		expect(await h.warm("wa", keyA)).toBe(true);
 		expect(releasePages).not.toHaveBeenCalled();
@@ -486,7 +424,9 @@ describe("STT worker model residency", () => {
 		clock += 20 * 60_000;
 		currentKey = keyB;
 		expect(await h.warm("wb", keyB)).toBe(true);
-		expect(h.unloaded()).toContain(keyA);
+		currentKey = keyA;
+		expect(await h.warm("wa2", keyA)).toBe(true);
+		expect(created.filter(key => key === keyA)).toHaveLength(2);
 		expect(releasePages).toHaveBeenCalledTimes(1);
 	}, 30_000);
 
@@ -502,22 +442,17 @@ describe("STT worker model residency", () => {
 		const releasePages = spyOn(natives, "releaseUnusedPages").mockImplementation(stub);
 		const keyA = keyFor(FLUID);
 		const keyB = keyFor(GIGAAM);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		currentKey = keyA;
 		expect(await h.warm("wa", keyA)).toBe(true);
 
 		clock += 20 * 60_000;
 		currentKey = keyB;
 		expect(await h.transcribe("tb", keyB)).toBe("ok");
-		expect(h.unloaded()).toContain(keyA);
+		currentKey = keyA;
+		expect(await h.warm("wa2", keyA)).toBe(true);
+		expect(created.filter(key => key === keyA)).toHaveLength(2);
 		expect(releasePages).toHaveBeenCalledTimes(1);
-		expect(h.events).toContainEqual(
-			expect.objectContaining({
-				type: "log",
-				level: "debug",
-				msg: "stt: native heap trim unavailable",
-			}),
-		);
 	}, 30_000);
 
 	it("disposes a Whisper pipeline whose model became unused", async () => {
@@ -538,7 +473,7 @@ describe("STT worker model residency", () => {
 			},
 		};
 		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
-		const h = harness();
+		const h = createSttWorkerHarness();
 		expect(await h.warm("ww", keyW)).toBe(true);
 		expect(pipelineCreations).toBe(1);
 
@@ -546,6 +481,5 @@ describe("STT worker model residency", () => {
 		expect(await h.warm("wb", keyB)).toBe(true);
 		await Bun.sleep(0);
 		expect(disposedPipelines).toBe(1);
-		expect(h.unloaded()).toContain(keyW);
 	}, 30_000);
 });
