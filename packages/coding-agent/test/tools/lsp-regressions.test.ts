@@ -50,7 +50,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { getPluginsDir, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getPluginsDir, sanitizeText, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
@@ -416,10 +416,13 @@ function diag(message: string, line = 0, severity: Diagnostic["severity"] = 1): 
  * lsp.json there flips loadConfig off its auto-detect path onto the override
  * path, where their rootMarkers replace the packaged ones — so these tests
  * would assert against that machine's config instead of the defaults. Point
- * HOME at an empty directory so every case sees a pristine environment.
+ * HOME and the agent directory at an empty directory so every case sees a
+ * pristine environment.
  */
 let lspHomeOverride: string | undefined;
 let lspOriginalHome: string | undefined;
+let lspOriginalAgentDir: string | undefined;
+const lspFallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 beforeEach(() => {
 	lspOriginalHome = process.env.HOME;
@@ -428,9 +431,14 @@ beforeEach(() => {
 	// Bun's os.homedir() reads the passwd entry rather than $HOME, so the env
 	// var alone does not redirect the config walk.
 	vi.spyOn(os, "homedir").mockReturnValue(lspHomeOverride);
+	// The agent directory resolves once at import. The home override alone leaves it on the real one.
+	lspOriginalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	setAgentDir(path.join(lspHomeOverride, ".omp", "agent"));
 });
 
 afterEach(() => {
+	setAgentDir(lspOriginalAgentDir ?? lspFallbackAgentDir);
+	if (lspOriginalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	if (lspOriginalHome === undefined) delete process.env.HOME;
 	else process.env.HOME = lspOriginalHome;
 	if (lspHomeOverride) fs.rmSync(lspHomeOverride, { recursive: true, force: true });
