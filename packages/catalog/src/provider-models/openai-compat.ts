@@ -5898,6 +5898,13 @@ export function hopscotchModelManagerOptions(config?: ProviderConfig): ModelMana
 				const { wireModelIdMode: _mode, ...compat } = model.compat;
 				model.compat = compat;
 			}
+			// Hosted search, image tools and output-cap suppression are the
+			// reference host's transport policy, not Hopscotch's Chat Completions.
+			delete model.webSearch;
+			delete model.webSearchModel;
+			delete model.hostedImage;
+			delete model.imageModel;
+			delete model.omitMaxOutputTokens;
 			return applyHopscotchMetadata(entry, model);
 		},
 	});
