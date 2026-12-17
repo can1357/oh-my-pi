@@ -389,8 +389,9 @@ export async function buildMemoryToolDeveloperInstructions(
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
-		const moves = clearMemoryDataInDb(db, cwd);
-		await migrateLearnedLessons(agentDir, db, moves);
+	const moves = clearMemoryDataInDb(db, cwd);
+	const migrated = await migrateLearnedLessons(agentDir, db, moves);
+	if (!migrated) throw new Error("Memory clear could not migrate captured lessons; artifact removal skipped");
 	} finally {
 		closeMemoryDb(db);
 	}
@@ -1675,7 +1676,8 @@ async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<
 }
 
 /** Move captured lessons with the threads whose scope produced them, never leaving them for a new repository at the old path. */
-async function migrateLearnedLessons(agentDir: string, db: Database, moves: MemoryScopeMove[]): Promise<void> {
+async function migrateLearnedLessons(agentDir: string, db: Database, moves: MemoryScopeMove[]): Promise<boolean> {
+	let succeeded = true;
 	const groups = new Map<string, MemoryScopeMove[]>();
 	for (const move of moves) {
 		const group = groups.get(move.from) ?? [];
@@ -1737,6 +1739,7 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 				for (const move of targets) clearLessonMigration(db, move);
 			});
 		} catch (error) {
+			succeeded = false;
 			logger.warn("Captured lessons could not be moved with their memory scope", {
 				scope: from,
 				destinations: targets.map(move => move.to),
@@ -1744,6 +1747,7 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 			});
 		}
 	}
+	return succeeded;
 }
 
 /**

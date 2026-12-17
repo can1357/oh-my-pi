@@ -23,6 +23,7 @@ export interface MemoryScopeMove {
 	from: string;
 	to: string;
 	source: string;
+	fromSyntheticScope?: boolean;
 }
 
 export interface Stage1OutputRow {
@@ -305,7 +306,6 @@ export function clearMemoryData(db: Database, cwd: string): MemoryScopeMove[] {
 		);
 		db.prepare("DELETE FROM jobs WHERE kind = ? AND job_key = ?").run(GLOBAL_KIND, globalJobKey(cwd));
 		db.prepare("DELETE FROM threads WHERE cwd = ?").run(scope);
-		db.prepare("DELETE FROM lesson_migrations WHERE target_scope = ?").run(scope);
 	});
 	clear();
 	return listPendingLessonMigrations(db);
@@ -328,8 +328,8 @@ ON CONFLICT(id) DO UPDATE SET
 	source_kind = excluded.source_kind,
 	source_cwd = excluded.source_cwd
 `);
-	const stored = db.prepare<{ cwd: string; sourceUpdatedAt: number | null }, [string]>(`
-SELECT t.cwd AS cwd, o.source_updated_at AS sourceUpdatedAt
+	const stored = db.prepare<{ cwd: string; sourceCwd: string | null; sourceUpdatedAt: number | null }, [string]>(`
+SELECT t.cwd AS cwd, t.source_cwd AS sourceCwd, o.source_updated_at AS sourceUpdatedAt
 FROM threads t LEFT JOIN stage1_outputs o ON o.thread_id = t.id
 WHERE t.id = ?
 `);
@@ -357,11 +357,18 @@ WHERE t.id = ?
 					? (before.sourceUpdatedAt ?? pendingScopeConsolidation(db, before.cwd) ?? null)
 					: null;
 			if (before) {
-				if (before.cwd !== filedUnder) scopeMoves.push({ from: before.cwd, to: filedUnder, source: row.cwd });
+				if (before.cwd !== filedUnder) {
+					scopeMoves.push({
+						from: before.cwd,
+						to: filedUnder,
+						source: row.cwd,
+						fromSyntheticScope: before.sourceCwd !== null && before.sourceCwd !== before.cwd,
+					});
+				}
 			} else if (row.cwd !== filedUnder) {
 				// The first normalized insertion also carries artifacts left by an older version
 				// under the worktree's own scope, even though there is no stored row to move from it.
-				scopeMoves.push({ from: row.cwd, to: filedUnder, source: row.cwd });
+				scopeMoves.push({ from: row.cwd, to: filedUnder, source: row.cwd, fromSyntheticScope: true });
 			}
 			stmt.run(row.id, row.updatedAt, row.rolloutPath, filedUnder, row.sourceKind, row.cwd);
 			if (before && before.cwd !== filedUnder && before.sourceUpdatedAt !== null) {
@@ -386,6 +393,9 @@ function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMov
 		"SELECT source_cwd AS sourceCwd FROM threads WHERE cwd = ?",
 	);
 	return moves.filter(move => {
+		// An ordinary `/move` is not an evacuation while any session row remains in the
+		// source scope, including another row indexed in the same batch.
+		if (!move.fromSyntheticScope) return !retained.get(move.from);
 		const rows = retained.all(move.from);
 		// A row indexed by the new independent owner at the old path is not one of the
 		// rows that emptied it. It must not strand the originating scope's lessons there.
@@ -395,8 +405,17 @@ function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMov
 
 function finishScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMove[] {
 	const wholeMoves = wholeScopeMoves(db, moves);
+	const retarget = db.prepare(`
+INSERT OR IGNORE INTO lesson_migrations (source_scope, target_scope, source_cwd)
+SELECT source_scope, ?, source_cwd FROM lesson_migrations WHERE target_scope = ? AND source_scope != ?
+`);
 	const superseded = db.prepare("DELETE FROM lesson_migrations WHERE target_scope = ?");
-	for (const move of wholeMoves) superseded.run(move.from);
+	for (const move of wholeMoves) {
+		// A pending A→B migration must follow B→C, not disappear with B. Its source
+		// file is still at A, so compose it into A→C while preserving that provenance.
+		retarget.run(move.to, move.from, move.to);
+		superseded.run(move.from);
+	}
 	const queue = db.prepare(
 		"INSERT OR IGNORE INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)",
 	);
@@ -465,7 +484,7 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 		}
 		return finishScopeMoves(
 			db,
-			moves.map(([from, to, source]) => ({ from, to, source })),
+			moves.map(([from, to, source]) => ({ from, to, source, fromSyntheticScope: from !== source })),
 		);
 	});
 	// IMMEDIATE, for the reason given in upsertThreads: the rows are read before they are written.

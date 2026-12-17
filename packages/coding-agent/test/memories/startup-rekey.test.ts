@@ -7,6 +7,7 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildMemoryToolDeveloperInstructions,
+	clearMemoryData,
 	getMemoryRoot,
 	saveLearnedLesson,
 	startMemoryStartupTask,
@@ -280,6 +281,78 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(fs.existsSync(sourceFile)).toBe(false);
 	});
 
+	it("retargets a pending lesson migration when the destination scope moves again", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Retargeted lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const sourceFile = path.join(getMemoryRoot(agentDir, synthetic), "learned.md");
+		const lock = vi.spyOn(piUtils, "withFileLock").mockRejectedValueOnce(new Error("lock timeout"));
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+		lock.mockRestore();
+		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Retargeted lesson");
+		const finalScope = path.join(path.dirname(main), "c-app");
+		initRepository(path.join(finalScope, ".git"));
+		const second = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(second, [
+				{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: finalScope, sourceKind: "cli" },
+			]);
+		} finally {
+			closeMemoryDb(second);
+		}
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, finalScope, settings)).toContain("Retargeted lesson");
+		expect(fs.existsSync(sourceFile)).toBe(false);
+	});
+
+	it("skips root removal when lesson evacuation cannot acquire its lock", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [{ id: "thread-w", updatedAt, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" }]);
+			db.run(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+				["thread-w", updatedAt, updatedAt],
+			);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Lesson to preserve" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const sourceRoot = getMemoryRoot(agentDir, synthetic);
+		const sourceFile = path.join(sourceRoot, "learned.md");
+		const lock = vi.spyOn(piUtils, "withFileLock").mockRejectedValueOnce(new Error("lock timeout"));
+
+		await expect(clearMemoryData(agentDir, synthetic)).rejects.toThrow();
+		lock.mockRestore();
+		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Lesson to preserve");
+
+		await clearMemoryData(agentDir, synthetic);
+
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		expect(fs.existsSync(sourceRoot)).toBe(false);
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain("Lesson to preserve");
+	});
+
 	it.skipIf(process.platform === "win32")("keeps lessons when both memory roots name the same file", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);
@@ -323,10 +396,7 @@ describe("memory startup takes in the threads an older version filed under a wor
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
 			for (const id of ["retained", "moved"]) {
-				db.run(
-					"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, 1000, ?, ?, 'cli')",
-					[id, `/${id}.jsonl`, main],
-				);
+				upsertThreads(db, [{ id, updatedAt: 1000, rolloutPath: `/${id}.jsonl`, cwd: main, sourceKind: "cli" }]);
 			}
 		} finally {
 			closeMemoryDb(db);
