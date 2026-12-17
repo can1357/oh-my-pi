@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The downloaded Chrome for Testing now follows the current Chrome Stable release instead of the version pinned at omp's release: new releases (checked twice a day) download in the background, resuming across sessions, and are used from the next session; outdated copies are deleted once no browser runs them.
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
