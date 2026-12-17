@@ -223,7 +223,8 @@ CREATE TABLE IF NOT EXISTS threads (
 	rollout_path TEXT NOT NULL,
 	cwd TEXT NOT NULL,
 	source_kind TEXT NOT NULL,
-	source_cwd TEXT
+	source_cwd TEXT,
+	source_common_dir TEXT
 );
 
 CREATE TABLE IF NOT EXISTS lesson_migrations (
@@ -272,6 +273,9 @@ export function openMemoryDb(dbPath: string): Database {
 			if (!columns.some(column => column.name === "source_cwd")) {
 				db.run("ALTER TABLE threads ADD COLUMN source_cwd TEXT");
 			}
+			if (!columns.some(column => column.name === "source_common_dir")) {
+				db.run("ALTER TABLE threads ADD COLUMN source_common_dir TEXT");
+			}
 		});
 	} catch (error) {
 		db.close();
@@ -319,14 +323,15 @@ export function clearMemoryData(db: Database, cwd: string): MemoryScopeMove[] {
 export function upsertThreads(db: Database, threads: MemoryThread[]): MemoryScopeMove[] {
 	if (threads.length === 0) return [];
 	const stmt = db.prepare(`
-INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd, source_common_dir)
+VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	updated_at = excluded.updated_at,
 	rollout_path = excluded.rollout_path,
 	cwd = excluded.cwd,
 	source_kind = excluded.source_kind,
-	source_cwd = excluded.source_cwd
+	source_cwd = excluded.source_cwd,
+	source_common_dir = excluded.source_common_dir
 `);
 	const stored = db.prepare<{ cwd: string; sourceCwd: string | null; sourceUpdatedAt: number | null }, [string]>(`
 SELECT t.cwd AS cwd, t.source_cwd AS sourceCwd, o.source_updated_at AS sourceUpdatedAt
@@ -335,6 +340,7 @@ WHERE t.id = ?
 `);
 	// The sessions of one folder share their cwd: resolve each distinct one once, not per thread.
 	const scopes = new Map<string, string>();
+	const commonDirs = new Map<string, string | null>();
 	const scopeMoves: MemoryScopeMove[] = [];
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
@@ -342,6 +348,7 @@ WHERE t.id = ?
 			if (scope === undefined) {
 				scope = normalizeScopeCwd(row.cwd);
 				scopes.set(row.cwd, scope);
+				commonDirs.set(row.cwd, commonDirOf(row.cwd) ?? null);
 			}
 			const before = stored.get(row.id);
 			// The directory the thread recorded is gone (a worktree removed after its sessions were filed under the primary
@@ -386,23 +393,38 @@ WHERE t.id = ?
 	return tx.immediate(threads) as MemoryScopeMove[];
 }
 
+function commonDirOf(cwd: string): string | undefined {
+	try {
+		return ownerOf(cwd)?.asGit()?.info().commonDir;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Only scope-wide migrations transfer project-level captures; one session's `/move` leaves them with the sessions that stay. */
 function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMove[] {
 	if (moves.length === 0) return moves;
-	const retained = db.prepare<{ sourceCwd: string | null }, [string]>(
-		"SELECT source_cwd AS sourceCwd FROM threads WHERE cwd = ?",
+	const retained = db.prepare<{ sourceCwd: string | null; sourceCommonDir: string | null }, [string]>(
+		"SELECT source_cwd AS sourceCwd, source_common_dir AS sourceCommonDir FROM threads WHERE cwd = ?",
 	);
 	return moves.filter(move => {
 		// A session whose header cwd changed is an ordinary `/move`, not an evacuation:
 		// every retained session in the source scope keeps the project captures there.
 		if (!move.fromSyntheticScope) return !retained.get(move.from);
 		const rows = retained.all(move.from);
+		const originalSource = db
+			.prepare<{ sourceCommonDir: string | null }, [string]>(
+				"SELECT source_common_dir AS sourceCommonDir FROM threads WHERE source_cwd = ? LIMIT 1",
+			)
+			.get(move.source)?.sourceCommonDir;
 		return !rows.some(row => {
-			if (row.sourceCwd === null) return true;
-			// A row indexed by the new independent owner at the old path is not one of the
-			// rows that emptied it. Any sibling that still resolves to the shared scope,
-			// however, keeps its captures there.
-			return row.sourceCwd !== move.from && normalizeScopeCwd(row.sourceCwd) === move.from;
+			if (row.sourceCwd === null || row.sourceCommonDir === null) return true;
+			if (row.sourceCwd === move.from) {
+				// An unchanged primary occupant has the same original common dir as the source
+				// worktree. A newly indexed independent owner has a different common dir.
+				return originalSource == null || row.sourceCommonDir === originalSource;
+			}
+			return normalizeScopeCwd(row.sourceCwd) === move.from;
 		});
 	});
 }
@@ -440,6 +462,14 @@ export function listPendingLessonMigrations(db: Database): MemoryScopeMove[] {
 
 export function clearLessonMigration(db: Database, move: MemoryScopeMove): void {
 	db.prepare("DELETE FROM lesson_migrations WHERE source_scope = ? AND target_scope = ?").run(move.from, move.to);
+}
+
+export function clearLessonMigrationGroup(db: Database, moves: MemoryScopeMove[]): void {
+	const clear = () => {
+		for (const move of moves) clearLessonMigration(db, move);
+	};
+	if (db.inTransaction) return clear();
+	db.transaction(clear).immediate();
 }
 
 /**

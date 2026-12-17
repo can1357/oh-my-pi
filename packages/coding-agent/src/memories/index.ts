@@ -40,7 +40,7 @@ import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
 import {
 	claimStage1Jobs,
-	clearLessonMigration,
+	clearLessonMigrationGroup,
 	clearMemoryData as clearMemoryDataInDb,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
@@ -389,7 +389,7 @@ export async function buildMemoryToolDeveloperInstructions(
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
-		const moves = clearMemoryDataInDb(db, cwd);
+		const moves = clearMemoryDataInDb(db, cwd).filter(move => move.from === cwd || move.to === cwd);
 		const migrated = await migrateLearnedLessons(agentDir, db, moves);
 		if (!migrated) throw new Error("Memory clear could not migrate captured lessons; artifact removal skipped");
 	} finally {
@@ -1718,6 +1718,24 @@ async function samePhysicalFile(source: string, target: string): Promise<boolean
 	}
 }
 
+function sameMigrationGroup(a: MemoryScopeMove[], b: MemoryScopeMove[]): boolean {
+	if (a.length !== b.length) return false;
+	const keys = new Set(a.map(move => move.to));
+	return b.every(move => keys.has(move.to));
+}
+
+async function inImmediateTransaction<T>(db: Database, fn: () => Promise<T>): Promise<T> {
+	db.run("BEGIN IMMEDIATE");
+	try {
+		const result = await fn();
+		db.run("COMMIT");
+		return result;
+	} catch (error) {
+		if (db.inTransaction) db.run("ROLLBACK");
+		throw error;
+	}
+}
+
 async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<T> {
 	const [first, ...rest] = [...new Set(paths)].sort();
 	if (!first) return fn();
@@ -1739,13 +1757,13 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 		const source = path.join(sourceRoot, LEARNED_LESSONS_FILE);
 		try {
 			if (targets.every(move => getMemoryRootForScope(agentDir, move.to) === sourceRoot)) {
-				for (const move of targets) clearLessonMigration(db, move);
+				clearLessonMigrationGroup(db, targets);
 				continue;
 			}
 			// A first normalized insertion can have no legacy directory at all. Probe it
 			// without taking a lock whose sidecar would require that directory to exist.
 			if ((await readOptionalText(source)) === undefined) {
-				for (const move of targets) clearLessonMigration(db, move);
+				clearLessonMigrationGroup(db, targets);
 				continue;
 			}
 			await Promise.all(
@@ -1761,33 +1779,40 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 			await withFileLocks([source, ...targetPaths], async () => {
 				const sourceText = await readOptionalText(source);
 				if (sourceText === undefined) {
-					for (const move of targets) clearLessonMigration(db, move);
+					clearLessonMigrationGroup(db, targets);
 					return;
 				}
-				let preserveSource = preserveRoots.has(from);
-				for (const [index, move] of targets.entries()) {
-					const target = targetPaths[index];
-					const targetRoot = getMemoryRootForScope(agentDir, move.to);
-					if (targetRoot === sourceRoot) {
-						preserveSource = true;
-						continue;
+				const applied = await inImmediateTransaction(db, async () => {
+					const latest = listPendingLessonMigrations(db).filter(move => move.from === from);
+					if (latest.length === 0) return true;
+					if (!sameMigrationGroup(targets, latest)) return false;
+					let preserveSource = preserveRoots.has(from);
+					for (const [index, move] of targets.entries()) {
+						const target = targetPaths[index];
+						const targetRoot = getMemoryRootForScope(agentDir, move.to);
+						if (targetRoot === sourceRoot) {
+							preserveSource = true;
+							continue;
+						}
+						const targetText = await readOptionalText(target);
+						if (targetText === undefined) {
+							// Fan out, not rename: every destination gets the captures before the source is removed.
+							await Bun.write(target, sourceText);
+							continue;
+						}
+						if (await samePhysicalFile(source, target)) {
+							preserveSource = true;
+							continue;
+						}
+						await Bun.write(target, mergeLearnedSections(targetText, sourceText));
 					}
-					const targetText = await readOptionalText(target);
-					if (targetText === undefined) {
-						// Fan out, not rename: every destination gets the captures before the source is removed.
-						await Bun.write(target, sourceText);
-						continue;
-					}
-					if (await samePhysicalFile(source, target)) {
-						preserveSource = true;
-						continue;
-					}
-					await Bun.write(target, mergeLearnedSections(targetText, sourceText));
-				}
-				if (!preserveSource) await fs.rm(source, { force: true });
-				// The DB marker is cleared only after every file operation succeeded. A lock timeout
-				// leaves the complete group queued for the next startup.
-				for (const move of targets) clearLessonMigration(db, move);
+					if (!preserveSource) await fs.rm(source, { force: true });
+					// The DB marker is cleared only after every file operation succeeded. A lock timeout
+					// leaves the complete group queued for the next startup.
+					clearLessonMigrationGroup(db, targets);
+					return true;
+				});
+				if (!applied) succeeded = false;
 			});
 		} catch (error) {
 			succeeded = false;

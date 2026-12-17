@@ -9,11 +9,15 @@ import {
 	buildMemoryToolDeveloperInstructions,
 	clearMemoryData,
 	getMemoryRoot,
+	migrateLearnedLessons,
 	saveLearnedLesson,
 	startMemoryStartupTask,
 } from "@oh-my-pi/pi-coding-agent/memories";
+import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
 import {
+	clearLessonMigrationGroup,
 	closeMemoryDb,
+	listPendingLessonMigrations,
 	listStage1OutputsForGlobal,
 	openMemoryDb,
 	upsertThreads,
