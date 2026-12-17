@@ -415,11 +415,13 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		t.controller.setupEditorSubmitHandler();
 		t.fn.shell.paste.mockImplementation(text => t.editor.field.handlers.onPaste?.({ text }) ?? false);
 		const typed: string[] = [];
+		const typedAfterSend = Promise.withResolvers<void>();
 		Object.assign(t.fn.shell, {
 			input: (event: InputEvent) => {
 				if (event.type === "key") {
 					typed.push(event.key.id);
 					t.editor.insertText(event.key.id);
+					if (event.key.id === "y") typedAfterSend.resolve();
 				}
 			},
 		});
@@ -430,11 +432,15 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		t.press("x");
 		enhancedPaste(t, "text/plain", " second");
 		t.editor.submit();
+		// A key typed after Send waits for the submission and starts the next draft.
+		t.press("y");
 		await submitted;
+		await typedAfterSend.promise;
 		const [input] = onInputCallback.mock.calls[0]!;
-		expect(typed).toEqual(["x"]);
-		expect(input.text).toContain("first");
-		expect(input.text).toContain("second");
+		expect(input.text).toMatch(/first[^]*x[^]*second/);
+		expect(input.text).not.toContain("y");
+		expect(typed).toEqual(["x", "y"]);
+		expect(t.editor.text()).toBe("y");
 	});
 
 	it("reads the native clipboard at the paste event, not when its queued placement runs", async () => {
@@ -464,5 +470,68 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		clipboard = { image: null, text: "copied later" };
 		await both.promise;
 		expect(t.editor.text()).not.toContain("copied later");
+	});
+
+	it("holds a Send click until a queued native paste's image is in the draft", async () => {
+		const t = createInputContext({ ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": 100 }) } });
+		const native = Promise.withResolvers<{ data: Buffer; mimeType: string } | null>();
+		const controller = new InputController(t.ctx, { readImage: () => native.promise, readText: async () => "" });
+		controller.setupKeyHandlers();
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		Object.assign(t.ctx, { onInputCallback });
+		controller.setupEditorSubmitHandler();
+		const htmlImage = nextCall(vi.spyOn(t.editor, "attachImage"));
+		const submitted = nextCall(onInputCallback);
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		for (const packet of [
+			"type=read:status=OK:pw=secret",
+			`type=read:status=DATA:mime=${b64("image/tiff")}`,
+			"type=read:status=DONE",
+		])
+			t.input.dispatch(t.ctx, { type: "osc", raw: `\x1b]5522;${packet}\x1b\\` });
+		t.editor.submit();
+		// The native read is still pending after the HTML paste is in the draft and its work has drained.
+		const htmlSettled = (async () => {
+			await htmlImage;
+			for (let turn = 0; turn < 20; turn++) {
+				const tick = Promise.withResolvers<void>();
+				setImmediate(tick.resolve);
+				await tick.promise;
+			}
+		})();
+		await Promise.race([submitted, htmlSettled]);
+		native.resolve({ data: Buffer.from(picture, "base64"), mimeType: "image/png" });
+		await submitted;
+		const [input] = onInputCallback.mock.calls[0]!;
+		expect(input.images).toHaveLength(2);
+	});
+
+	it("falls back to the image copied with an unreadable file URL, not one copied later", async () => {
+		const t = createInputContext({ ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": 100 }) } });
+		let copied = picture;
+		const readImage = vi.fn(async () => ({ data: Buffer.from(copied, "base64"), mimeType: "image/png" }));
+		const readMacFileUrls = async () => [`file://${path.join(os.tmpdir(), "omp-missing-screenshot.png")}`];
+		new InputController(t.ctx, { readImage, readText: async () => "", readMacFileUrls }).setupKeyHandlers();
+		const both = Promise.withResolvers<void>();
+		let attached = 0;
+		const attach = t.editor.attachImage.bind(t.editor);
+		vi.spyOn(t.editor, "attachImage").mockImplementation((...args) => {
+			if (++attached === 2) both.resolve();
+			return attach(...args);
+		});
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		for (const packet of [
+			"type=read:status=OK:pw=secret",
+			`type=read:status=DATA:mime=${b64("image/tiff")}`,
+			"type=read:status=DONE",
+		])
+			t.input.dispatch(t.ctx, { type: "osc", raw: `\x1b]5522;${packet}\x1b\\` });
+		// The user copies another screenshot while the HTML paste still checks its images.
+		copied = encodeRawPng(new Uint8Array([255, 0, 0, 0, 0, 255]), 2, 1, 3).toString("base64");
+		await both.promise;
+		// Only the read at the paste event: the missing file falls back to its result.
+		expect(readImage).toHaveBeenCalledTimes(1);
 	});
 });
