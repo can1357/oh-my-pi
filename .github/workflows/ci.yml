@@ -893,6 +893,19 @@ jobs:
               APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
               APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
            run: bash scripts/ci-macos-sign.sh "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+         # ci-macos-sign.sh signs ad hoc whenever its step lacks the APPLE_*
+         # credentials, so an ad-hoc addon while the signing mode is required
+         # means the secrets stopped reaching it (mirrors the binary check in
+         # release_smoke).
+         - name: Assert macOS addon signature
+           if: matrix.platform == 'darwin' && needs.release_metadata.outputs.signing == 'required'
+           run: |
+              info="$(codesign -dvvv "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node" 2>&1)"
+              echo "$info"
+              if grep -qE "flags=.*adhoc|Signature=adhoc" <<< "$info"; then
+                echo "::error::macOS native addon is ad-hoc signed (Developer ID signing did not run)"
+                exit 1
+              fi
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}

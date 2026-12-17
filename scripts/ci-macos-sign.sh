@@ -97,14 +97,8 @@ esac
 # them. They are signed with the same identity as the binary, then
 # notarized like it, so Gatekeeper accepts them even when they inherit
 # com.apple.quarantine from a browser-spawned process (issue #22863).
-if [[ "$(basename "$BINARY")" == pi_natives.*.node ]]; then
-	addon=1
-	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")")
-else
-	addon=0
-	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")" --entitlements-xml-file "$ENTITLEMENTS")
-fi
-
+# The addon/binary branch is selected after rcodesign is fetched, so the
+# array never references $RCODESIGN before it is assigned (set -u).
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
@@ -115,7 +109,13 @@ curl -fsSL --retry 3 -o "$tarball" \
 echo "$sha  $tarball" | sha256sum -c - >/dev/null
 tar -xzf "$tarball" -C "$WORKDIR" --strip-components=1
 RCODESIGN="$WORKDIR/rcodesign"
-sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")" --entitlements-xml-file "$ENTITLEMENTS")
+if [[ "$(basename "$BINARY")" == pi_natives.*.node ]]; then
+	addon=1
+	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")")
+else
+	addon=0
+	sign=("$RCODESIGN" sign --binary-identifier "$(basename "$BINARY")" --entitlements-xml-file "$ENTITLEMENTS")
+fi
 
 if ((!developer_id)); then
 	echo "ci-macos-sign: no APPLE_* credentials; signing ad hoc"
