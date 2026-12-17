@@ -27,6 +27,7 @@ export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
 	"antigravity-cli": () => import("../oauth/antigravity-cli").then(module => module.refreshAntigravityCli),
 	"google-ai-ultra": () => import("../oauth/google-ai-ultra").then(module => module.refreshGoogleAiUltra),
 	"kiro-refresh": () => import("../oauth/kiro").then(module => module.refreshKiroHook),
+	"zai-project-token": () => import("../oauth/zai").then(module => module.refreshZaiProjectTokenHook),
 };
 export const CUSTOM_SIGN_OUT_HOOKS: Record<string, Lazy<SignOutHook>> = {
 	"google-ai-ultra": () => import("../oauth/google-ai-ultra").then(module => module.signOutGoogleAiUltra),
