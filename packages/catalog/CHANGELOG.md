@@ -5,10 +5,20 @@
 ### Added
 
 - Added the AMD Token Lab provider with DeepSeek V4.1 Flash, DeepSeek V4 Flash, Qwen3.8 27B, Qwen4 35B A3B, Gemma 4 31B, and MiniCPM models. Sign in with `/login amd-tokenlab` or set `AMD_TOKENLAB_API_KEY` ([#22450](https://github.com/can1357/oh-my-pi/pull/22450) by [@matrived](https://github.com/matrived))
+## [19.8.0] - 2026-12-17
+
+### Added
+
+- Added jev-1.16 to the catalog, served through Stencil and OpenRouter
+- Added the `stencil` provider for the omp pass. It discovers models from Stencil Cloud, uses each vendor’s native API, and supports `jev-*` judge models. Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment.
+- GPT-6.3 Astra on the omp pass now advertises audio input support, even when using the bundled catalog offline.
+- Added the `supports-delta-tunnel` provider rule to indicate support for the WebSocket delta tunnel at `/v1/tunnel`. Stencil enables this rule.
 
 ### Changed
 
-- New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
+- Default model selection for the smol, slow, and judge roles now prefers Stencil-hosted models
+- Stencil now appears first in `/login`, without the “invite only” label.
+- New sessions reuse the previously downloaded model catalog when it hasn’t changed, avoiding another download.
 
 ## [19.7.1] - 2026-12-17
 

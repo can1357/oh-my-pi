@@ -11,6 +11,7 @@ import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/int
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { createSpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
@@ -363,6 +364,21 @@ describe("spotlight shaping hooks", () => {
 });
 
 describe("Spotlight request transport", () => {
+	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
+		const url = "http://spotlight.test/v1/spotlight";
+		const settings = Settings.isolated({ "spotlight.url": url, ...(model && { "spotlight.model": model }) });
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch((input, init) => {
+				expect(String(input)).toBe(url);
+				expect(JSON.parse(requestBodyText(init)!).model).toBe(model ?? "whiskers-latest");
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}),
+		);
+		const client = createSpotlightClient(settings, { credential });
+		await client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+	});
 	it.each([
 		{ name: "plain", item: "🔭", encoding: null },
 		{ name: "zstd", item: "🔭\t星\n".repeat(130_000), encoding: "zstd" },

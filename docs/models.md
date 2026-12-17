@@ -335,6 +335,56 @@ share sticky state; without `providerSessionState`, it lasts only for that call.
 Normal idle retirement is not a downgrade. Codex's protocol and recovery remain
 independent.
 
+### Delta tunnel
+
+The delta tunnel is a WebSocket transport for the omp pass (the `stencil`
+provider). Stencil Cloud serves it at `GET /v1/tunnel` (subprotocol
+`omp-tunnel.v1`) next to its HTTP routes. It carries the same request bodies omp
+POSTs to `/v1/messages`, `/v1/responses` and `/v1/chat/completions`, but each
+request after a session's first uploads only the bytes that changed since the
+previous one; Cloud rebuilds the full body and answers with the route's usual
+response. A 60-turn session whose requests grow to 700 KB uploads under 1% of what
+the same session sends over HTTP.
+
+It is on by default. A server that refuses the upgrade gets the request over HTTP
+instead (see below), so a Cloud without the tunnel keeps working. Turn it off with
+the `providers.stencilDeltaTunnel` setting:
+
+```yaml
+providers:
+   stencilDeltaTunnel: false
+```
+
+With the setting off, omp opens no tunnel socket and every request is plain HTTP.
+With it on, session turns of a provider whose catalog rule sets
+`supports-delta-tunnel` use the tunnel; the bundled `stencil` rule is the only one
+that does. Other providers are unaffected.
+
+Behavior:
+
+- The socket goes to the Stencil Cloud origin the model's requests go to
+  (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
+  the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
+  refreshed token opens a new socket.
+- One socket per session id, one request at a time. A request made while the
+  session's previous response is still ending waits for it, for up to 3 seconds. A
+  request without a session id, one whose session is still streaming after that
+  wait, and a body over the server's limit go over HTTP as before.
+- Credentials travel on the upgrade only. Of the request headers, `content-type`,
+  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
+  `idempotency-key` are sent with each turn; others are dropped.
+- If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
+  origin on HTTP for 5 minutes, and two failed connections keep the session there.
+- Both ends hold the previous request body and the end of its response in memory
+  while the socket is open, and nowhere else. The server closes a socket after
+  5 minutes without a request and after 60 minutes in total; the next request
+  reconnects and uploads the full body once.
+- A socket that fails after a request was sent surfaces as a network error, and the
+  provider's normal retry policy applies.
+- Requires Bun 1.4.5 or newer (zstd dictionaries); older runtimes stay on HTTP.
+
+`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes.
+
 ### Bedrock request options
 
 Provider-level `guardrailIdentifier`, `guardrailVersion`, and `guardrailTrace` attach a guardrail to
@@ -1060,6 +1110,7 @@ Related settings:
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
 - `providers.openaiLiveSteering` (deliver mid-response user messages into GPT-6 responses over the Codex WebSocket)
+- `providers.stencilDeltaTunnel` (omp pass transport, on by default; see [Delta tunnel](#delta-tunnel))
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only
