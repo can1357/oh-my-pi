@@ -670,6 +670,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "resume",
+		opensPicker: true,
 		icon: "history",
 		description: "Resume a different session",
 		inlineHint: "[session id|@claude|@codex|@agy]",
@@ -790,6 +791,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "debug",
+		opensPicker: true,
 		inline: true,
 		icon: "bug",
 		description: "Open debug tools selector",

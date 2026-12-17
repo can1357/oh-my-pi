@@ -1340,6 +1340,10 @@ export class InputController {
 		} else if (this.ctx.cancelAsk()) {
 			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
 			this.ctx.lastEscapeTime = 0;
+		} else if (this.ctx.queuedStepsOrigin) {
+			// A held `=>` list step runs after its turn ended (a slow command): Esc takes the rest back.
+			this.#withdrawQueuedMessages();
+			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;

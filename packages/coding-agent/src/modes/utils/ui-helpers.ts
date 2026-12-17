@@ -1650,6 +1650,13 @@ export class UiHelpers {
 		step = false,
 	): Promise<void> {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
+		if (step) {
+			// A picker returns before the choice, so the next step would run on the old model or session.
+			const parsed = parseSlashCommand(text);
+			if (parsed && !parsed.args && lookupBuiltinSlashCommand(parsed.name)?.opensPicker) {
+				throw new Error(`/${parsed.name} opens a picker; run it from the editor`);
+			}
+		}
 		// A session reset the step's own command makes (`/new`, `/resume <id>`) keeps the rest of the list.
 		const runBuiltin = () =>
 			executeBuiltinSlashCommand(text, {

@@ -618,6 +618,46 @@ describe("queue shorthand sent while a turn streams", () => {
 		expect(composer.text()).toBe("=>\n1. /aside two\n2. ITEM THREE");
 	});
 
+	it("returns a held step that would open a picker, and the steps after it", async () => {
+		const { mock, events, ctx, composer, queueMidTurn, finishTurn } = await setup();
+		Object.assign(ctx, { showModelSelector: () => events.push("model picker") });
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. /model\n3. ITEM THREE");
+		await finishTurn();
+
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. /model\n2. ITEM THREE");
+	});
+
+	it("returns the rest of the list on Esc while a held step's command runs after the turn ended", async () => {
+		const { mock, events, ctx, input, composer, queueMidTurn, finishTurn, holdGoal } = await setup();
+		// Nothing else owns Esc: no side panel, report, ask or async wait.
+		Object.assign(ctx, {
+			mcpTestEscapeHandlers: new Set(),
+			hasActiveBtw: () => false,
+			handleTangentEscape: () => false,
+			hasActiveOmfg: () => false,
+			hasActiveCleanse: () => false,
+			dismissCommandReport: () => false,
+			dismissDeferredCommandOutput: () => false,
+			eventController: { isAwaitingAsyncWork: () => false },
+			cancelAsk: () => false,
+		});
+		const goal = holdGoal();
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO\n3. /note dependent");
+		const finished = finishTurn();
+		await goal.reached.promise;
+		input.handleInterrupt();
+		goal.release.resolve();
+		await finished;
+
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. ITEM TWO\n2. /note dependent");
+	});
+
 	it("keeps the recording of a follow-up sent behind held steps", async () => {
 		const { mock, composer, input, queueMidTurn, finishTurn } = await setup();
 		const audio: AudioContent = { type: "audio", data: "YXVkaW8=", mimeType: "audio/mpeg" };

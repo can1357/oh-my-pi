@@ -762,6 +762,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "extensions",
+		opensPicker: true,
 		aliases: ["status"],
 		icon: "extension",
 		description: "Open Extension Control Center dashboard",
@@ -769,6 +770,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "agents",
+		opensPicker: true,
 		icon: "agents",
 		description: "Open the agents hub (per-agent model, prewalk, and advisor)",
 		handleTui: thenClear(ctx => ctx.showAgentsDashboard()),
@@ -791,6 +793,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "hub",
+		opensPicker: true,
 		aliases: ["subagents"],
 		icon: "agents",
 		description: "Open the live Agent Hub (subagents, including finished ones)",
@@ -801,6 +804,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "branch",
+		opensPicker: true,
 		aliases: ["rewind"],
 		icon: "branch",
 		description: "Rewind to a previous message, keeping the old path as a branch",
@@ -827,12 +831,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "tree",
+		opensPicker: true,
 		icon: "tree",
 		description: "Navigate session tree (switch branches)",
 		handleTui: clearThen(ctx => ctx.showTreeSelector()),
 	},
 	{
 		name: "login",
+		opensPicker: true,
 		icon: "signIn",
 		description: "Login with OAuth provider",
 		inlineHint: "[provider|redirect URL]",
@@ -862,6 +868,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "logout",
+		opensPicker: true,
 		icon: "signOut",
 		description: "Logout from OAuth provider",
 		inlineHint: "[provider]",
