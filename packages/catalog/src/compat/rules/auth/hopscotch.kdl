@@ -1,0 +1,10 @@
+auth "hopscotch" {
+	name "Hopscotch"
+	login "api-key" {
+		auth-url "https://hopscotchlabs.ai/"
+		instructions "Create an API key in the Hopscotch dashboard and paste it here"
+		prompt "Paste your Hopscotch API key" placeholder="..."
+		// `/v1/models` rejects a wrong key with 401, so validation spends no tokens.
+		validate "models-endpoint" label="Hopscotch" url="https://api.hopscotchlabs.ai/v1/models"
+	}
+}
