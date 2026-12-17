@@ -5,6 +5,9 @@
 ### Changed
 
 - The downloaded Chrome for Testing now follows the current Chrome Stable release instead of the version pinned at omp's release: new releases (checked twice a day) download in the background, resuming across sessions, and are used from the next session; outdated copies are deleted once no browser runs them.
+### Fixed
+
+- `completion()` with the `smol` or `slow` tier and no `modelRoles` entry no longer fails when the role's preferred default model is unavailable; it uses the next available model in the role's default list.
 
 ## [19.8.0] - 2026-12-17
 
