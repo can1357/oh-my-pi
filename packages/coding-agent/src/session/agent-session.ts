@@ -523,6 +523,7 @@ import {
 	type HookMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
+	isLiveOnlyMessage,
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
@@ -546,12 +547,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
-import {
-	isPrewalkPlanNudge,
-	PrewalkCoordinator,
-	type PrewalkCoordinatorHost,
-	type PrewalkRestartResult,
-} from "./prewalk";
+import { PrewalkCoordinator, type PrewalkCoordinatorHost, type PrewalkRestartResult } from "./prewalk";
 import {
 	formatRefusalReport,
 	PROVIDER_REFUSAL_CUSTOM_TYPE,
@@ -3826,9 +3822,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
-			this.agent.addBeforeModelCallHook((_signal, context) =>
-				this.#maintenance.renderArchiveForModel(context.messages),
-			),
+			this.agent.addBeforeModelCallHook((_signal, context) => {
+				this.#maintenance.syncShakenHistory(context.messages);
+				return this.#maintenance.renderArchiveForModel(context.messages);
+			}),
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
@@ -5795,11 +5792,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (message.role === "hookMessage" || message.role === "custom") {
 			// One-run instructions must not return from persisted history: prewalk
 			// nudges are consumed once; plan and Vibe context are rebuilt only while active.
-			if (
-				!isPrewalkPlanNudge(message) &&
-				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
-				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
-			) {
+			if (!isLiveOnlyMessage(message)) {
 				this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,

@@ -138,6 +138,7 @@ import {
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
+	mergeLiveMessages,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
@@ -848,6 +849,11 @@ export class SessionMaintenance {
 	#spotlightProbe: Promise<void> | undefined;
 	/** When {@link probeSpotlightAccess} may ask again after a probe that left the account's access unknown. */
 	#spotlightProbeRetryAt = 0;
+	/**
+	 * Session and branch of a shake committed while a run streamed. The shake rebuilt the agent's history, but the
+	 * running loop sends its own copy until {@link syncShakenHistory} splices the shake in before its next request.
+	 */
+	#pendingLiveShake: { sessionId: string; navigation: number } | undefined;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
 	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
@@ -1197,6 +1203,7 @@ export class SessionMaintenance {
 		this.#coldCompactionSuppressed = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		if (this.#host.isStreaming()) this.#pendingLiveShake = { sessionId, navigation };
 		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
@@ -3857,7 +3864,28 @@ export class SessionMaintenance {
 		return queuedSubmissionQuery(steering.length > 0 || context?.willContinue ? steering : agent.peekFollowUpQueue());
 	}
 
+	/**
+	 * Before a model call, splice a shake committed during the run ({@link #pendingLiveShake}) into the loop's
+	 * live array, keeping the live-only messages the journal never held and the messages the loop added since
+	 * ({@link mergeLiveMessages}). A shake from another session or branch is dropped: the agent's history no
+	 * longer continues this loop.
+	 */
+	syncShakenHistory(activeMessages: AgentMessage[]): void {
+		const pending = this.#pendingLiveShake;
+		if (!pending) return;
+		this.#pendingLiveShake = undefined;
+		if (
+			this.#host.sessionId() !== pending.sessionId ||
+			this.#host.sessionManager.branchNavigationRevision !== pending.navigation
+		)
+			return;
+		const history = this.#host.agent.state.messages;
+		if (history === activeMessages) return;
+		replaceLiveMessages(activeMessages, mergeLiveMessages(activeMessages, history));
+	}
+
 	#replaceActiveMessages(activeMessages: AgentMessage[]): void {
+		this.#pendingLiveShake = undefined;
 		const compactedMessages = this.#host.agent.state.messages;
 		if (compactedMessages === activeMessages) return;
 		replaceLiveMessages(activeMessages, compactedMessages);

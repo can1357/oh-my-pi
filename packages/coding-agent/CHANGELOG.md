@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/shake` run while the agent is mid-turn now shrinks the turn's next request instead of waiting for the turn to end ([#23264](https://github.com/can1357/oh-my-pi/pull/23264) by [@jaredlyon](https://github.com/jaredlyon)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
