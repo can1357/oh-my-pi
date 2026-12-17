@@ -917,6 +917,10 @@ describe("chart width", () => {
 
 	describe.each([320, 366, 1300])("at a viewport of %i units", width => {
 		it.each(Object.keys(charts))("lays out %s inside it with finite geometry", kind => {
+			if (kind === "heatmap" && width < 720) {
+				expect(() => charts[kind]!({ width })).toThrow(RangeError);
+				return;
+			}
 			const svg = charts[kind]!({ width });
 			expect(svg).toContain(`width="${width}" height="`);
 			expect(svg).toContain(`viewBox="0 0 ${width} `);
@@ -1455,6 +1459,54 @@ describe("chart width", () => {
 		const svg = renderChartSvg(spec, { width: 366 });
 		for (const service of services) expect(svg).toContain(`>${service}</text>`);
 		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("rejects a grouped heatmap viewport that leaves no room for group and member labels", () => {
+		const groups = ["Production", "Staging"];
+		const members = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"];
+		const table = analyzeTable(
+			["Category", "Process", ...Array.from({ length: 8 }, (_, at) => `M${at + 1}`)],
+			members.map((member, row) => [
+				groups[row < 3 ? 0 : 1],
+				member,
+				...Array.from({ length: 8 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("heatmap");
+		const spec = buildChart(table, plan)!;
+		expect(spec.groups?.length).toBe(2);
+		const svg = renderChartSvg(spec);
+		for (const name of [...groups, ...members]) expect(svg).toContain(`>${name}</text>`);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("renders an unbounded missing-value note without quadratic prefix rescanning", () => {
+		const table = analyzeTable(
+			["Service", "M1", "M2", "M3", "M4"],
+			Array.from({ length: 6 }, (_, row) => [
+				`Service ${row}`,
+				...Array.from({ length: 4 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			series: base.series.map((entry, index) =>
+				index === 0
+					? {
+							...entry,
+							points: entry.points.map((point, row) => (row === 0 ? null : point)),
+							notes: entry.notes.map((note, row) => (row === 0 ? "UNSUPPORTED" + "x".repeat(20_000) : note)),
+						}
+					: entry,
+			),
+		};
+		const started = performance.now();
+		const svg = renderChartSvg(spec);
+		expect(svg).toContain("UNSUPPORTED");
+		expect(performance.now() - started).toBeLessThan(250);
 	});
 
 	it("fits heatmap figures inside their columns at a narrow viewport", () => {
@@ -2131,6 +2183,40 @@ describe("chart width", () => {
 			expect(tick.x - previous.x).toBeGreaterThanOrEqual((width(tick.content) + width(previous.content)) / 2 - 0.01);
 		}
 		expect(ticks(720)).toHaveLength(5);
+	});
+
+	it("accounts for the timeline's start-anchored first tick when thinning labels", () => {
+		const table = analyzeTable(
+			["Phase", "Start", "Duration"],
+			[
+				["A", "-400 ms", "20 ms"],
+				["B", "-380 ms", "80 ms"],
+				["C", "-300 ms", "200 ms"],
+				["D", "-100 ms", "90 ms"],
+				["E", "-10 ms", "110 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("timeline");
+		const spec = buildChart(table, plan)!;
+		const ticks = (width: number) =>
+			[...renderChartSvg(spec, { width }).matchAll(/<text ([^>]*)>(-?\d+ms)<\/text>/g)]
+				.map(([, attrs, content]) => ({ attrs: attrs!, content: content! }))
+				.filter(({ attrs }) => attrs.includes('font-size="11"'))
+				.map(({ attrs, content }) => {
+					const x = Number(/x="([\d.]+)"/.exec(attrs)![1]);
+					const width =
+						[...content].reduce((sum, char) => sum + (char === "m" ? 0.99 : char === "-" ? 0.37 : 0.64), 0) * 11;
+					const anchored = attrs.includes('text-anchor="start"');
+					return { left: anchored ? x : x - width / 2, right: anchored ? x + width : x + width / 2 };
+				});
+		const narrow = ticks(320);
+		expect(narrow.length).toBeGreaterThan(0);
+		for (const [at, tick] of narrow.entries()) {
+			if (at === 0) continue;
+			expect(tick.left).toBeGreaterThanOrEqual(narrow[at - 1]!.right + 4);
+		}
+		expect(ticks(720)).toHaveLength(7);
 	});
 
 	it("rejects a timeline viewport whose total rail leaves no plot", () => {

@@ -2506,7 +2506,25 @@ function drawTimeline(spec: RenderSpec): Layer {
 	const tickLabels = ticks.map(tick => formatValue(Number(tick.toPrecision(12)), entry.dim, entry.unit, to));
 	const widest = Math.max(0, ...tickLabels.map(label => measure(label, TICK_SIZE)));
 	const tickGap = ((right - left) / span) * step;
-	const labelEvery = Math.max(1, Math.ceil((widest + 4) / Math.max(1, tickGap)));
+	const tickBox = (index: number) => {
+		const x = at(ticks[index]!);
+		const label = tickLabels[index]!;
+		const width = measure(label, TICK_SIZE);
+		const edge = x - width / 2 < 2;
+		return { left: edge ? x - 1 : x - width / 2, right: edge ? x - 1 + width : x + width / 2 };
+	};
+	let labelEvery = Math.max(1, Math.ceil((widest + 4) / Math.max(1, tickGap)));
+	for (;;) {
+		let overlaps = false;
+		for (let index = 0; index + labelEvery < ticks.length; index += labelEvery) {
+			if (tickBox(index).right + 4 > tickBox(index + labelEvery).left) {
+				overlaps = true;
+				break;
+			}
+		}
+		if (!overlaps) break;
+		labelEvery++;
+	}
 	for (const [index, tick] of ticks.entries()) {
 		const x = at(tick);
 		const label = tickLabels[index]!;
@@ -3061,7 +3079,11 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 	const fixed = categoryFixedParts(spec);
 	requireChartWidth(
 		spec.width,
-		spec.width - labelLimit + fixed.badges + fixed.matrix + MIN_LABEL_COLUMN,
+		spec.width -
+			labelLimit +
+			fixed.badges +
+			fixed.matrix +
+			(heat ? Math.max(MIN_LABEL_COLUMN, groupedLabelMinimum(spec)) : MIN_LABEL_COLUMN),
 		heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
 	);
 	const layout = categoryLayout(spec, strong, labelLimit);
@@ -5599,6 +5621,14 @@ function categoryFixedParts(spec: RenderSpec): { badges: number; matrix: number 
 	};
 }
 
+/** Space a grouped grid needs for its group heading, member names and their gap. */
+function groupedLabelMinimum(spec: RenderSpec): number {
+	if (!spec.groups) return 0;
+	const head = Math.max(0, ...spec.groups.map(group => measure(group.name, LABEL_SIZE * SEMIBOLD_WIDTH)));
+	const member = Math.max(0, ...spec.groups.flatMap(group => group.members).map(name => measure(name, LABEL_SIZE)));
+	return head + LABEL_GAP + member;
+}
+
 /** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
 function categoryLayout(spec: RenderSpec, strong: ReadonlySet<number>, maxWidth = Infinity): CategoryLayout {
 	const { groups } = spec;
@@ -5948,9 +5978,18 @@ function clip(content: string, chars: number): string {
 
 /** `content` clipped to fit `width` user units at `size` (an em scale; pass the semibold width for bold text). */
 function fitText(content: string, width: number, size: number): string {
-	let chars = content.length;
-	while (chars > 1 && measure(clip(content, chars), size) > width) chars--;
-	return clip(content, chars);
+	if (measure(content, size) <= width) return content;
+	let low = 1;
+	let high = content.length - 1;
+	let best = 1;
+	while (low <= high) {
+		const mid = (low + high) >> 1;
+		if (measure(clip(content, mid), size) <= width) {
+			best = mid;
+			low = mid + 1;
+		} else high = mid - 1;
+	}
+	return clip(content, best);
 }
 
 /**
