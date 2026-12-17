@@ -128,7 +128,7 @@ static BOOL ClearToAnchor(CFArrayRef above, CFIndex end, CGRect sprite, BOOL *re
 }
 
 static BOOL Place(Record r, CGRect sprite) {
-	if (!r.target || !r.anchor) return NO;
+	if (!r.target) return NO;
 	NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, r.target));
 	NSDictionary *row = rows.firstObject;
 	CGRect bounds;
@@ -155,21 +155,22 @@ static BOOL Place(Record r, CGRect sprite) {
 	CFArrayRef above = CGWindowListCreate(kCGWindowListOptionOnScreenAboveWindow, r.target);
 	if (!above) return NO;
 	CFIndex n = CFArrayGetCount(above);
-	if (r.anchor != r.target) {
+	if (!r.anchor) {
+		// No local placement. A foreign or opening presenter may still
+		// hold the lease. On Darwin F_GETLK observes flock without taking it.
+		struct flock probe = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+		if (presenterFD < 0 || fcntl(presenterFD, F_GETLK, &probe) < 0 || probe.l_type != F_UNLCK) {
+			CFRelease(above);
+			return NO;
+		}
+		r.anchor = r.target;
+	} else if (r.anchor != r.target) {
 		CFIndex i = CFArrayGetFirstIndexOfValue(above, CFRangeMake(0, n), (const void *)(uintptr_t)r.anchor);
 		if (i == kCFNotFound || !ClearGap(above, i + 1, n, visible)) {
 			CFRelease(above);
 			return NO;
 		}
 		n = i;
-	} else {
-		// A presenter in another process can outlive its input run. On
-		// Darwin F_GETLK sees its flock without taking a competing lock.
-		struct flock probe = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
-		if (presenterFD < 0 || fcntl(presenterFD, F_GETLK, &probe) < 0 || probe.l_type != F_UNLCK) {
-			CFRelease(above);
-			return NO;
-		}
 	}
 	BOOL reorder = panel.level != level;
 	BOOL placed = ClearToAnchor(above, n, visible, &reorder);
