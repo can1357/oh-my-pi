@@ -348,32 +348,46 @@ function holdLeg(jobs: readonly AsyncJob[]): { promise: Promise<void>; clear(): 
 	const { promise, resolve } = Promise.withResolvers<void>();
 	if (!Number.isFinite(release)) return { promise, clear: () => {} };
 	const timer = setTimeout(resolve, release - now);
+	timer.unref();
 	return { promise, clear: () => clearTimeout(timer) };
 }
 
 /**
  * Settles once the jobs `read` returns have something to report: a job outside a wave settles, or a wave releases
  * a member (its hold window ends, or none of its siblings runs). A member its wave holds is not news yet, so a wait
- * keeps blocking through the window as the manager does, each sibling that settles restarting it. Never settles
- * while nothing runs or is held.
+ * keeps blocking through the window as the manager does, each sibling that settles restarting it. A job whose row
+ * is gone once it settled counts as reportable. Never settles while nothing runs or is held; `signal` ends the
+ * watch once the caller stopped listening.
  */
-async function nextReport(read: () => readonly AsyncJob[]): Promise<void> {
-	for (let rows = waitedJobs(read()); rows.length > 0; rows = waitedJobs(read())) {
-		const running = new Set(rows.filter(stillRunning).map(job => job.id));
-		const hold = holdLeg(rows);
-		try {
-			const released = await Promise.race([
-				...settleLegs(rows).map(leg => leg.then(() => false)),
-				hold.promise.then(() => true),
-			]);
-			if (released) return;
-		} finally {
-			hold.clear();
+async function nextReport(read: () => readonly AsyncJob[], signal: AbortSignal): Promise<void> {
+	const stopped = Promise.withResolvers<boolean>();
+	const onAbort = () => stopped.resolve(true);
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		for (let rows = waitedJobs(read()); rows.length > 0 && !signal.aborted; rows = waitedJobs(read())) {
+			const running = new Set(rows.filter(stillRunning).map(job => job.id));
+			const hold = holdLeg(rows);
+			try {
+				const released = await Promise.race([
+					...settleLegs(rows).map(leg => leg.then(() => false)),
+					hold.promise.then(() => true),
+					stopped.promise,
+				]);
+				if (released) return;
+			} finally {
+				hold.clear();
+			}
+			const now = Date.now();
+			const current = new Map(read().map(job => [job.id, job]));
+			for (const id of running) {
+				const job = current.get(id);
+				if (!job || (!stillRunning(job) && !waveHeld(job, now))) return;
+			}
 		}
-		const now = Date.now();
-		if (read().some(job => running.has(job.id) && !stillRunning(job) && !waveHeld(job, now))) return;
+		await stopped.promise;
+	} finally {
+		signal.removeEventListener("abort", onAbort);
 	}
-	await Promise.withResolvers<void>().promise;
 }
 
 /**
@@ -514,8 +528,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				},
 			);
 			// A result that lands while the daemon is still being reached ends the wait without it (#16303).
-			const settled = manager ? [nextReport(() => manager.getAllJobs({ ownerId: senderId }))] : [];
-			await awaitRefresh(Promise.race([refresh, ...settled]));
+			const reportAbort = new AbortController();
+			const settled = manager
+				? [nextReport(() => manager.getAllJobs({ ownerId: senderId }), reportAbort.signal)]
+				: [];
+			try {
+				await awaitRefresh(Promise.race([refresh, ...settled]));
+			} finally {
+				reportAbort.abort();
+			}
 			if (!refreshed) pendingRefresh = refresh;
 			const handOff = messaging && handOffMail(messaging);
 			if (handOff) {
@@ -657,6 +678,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Only the parent can end this wait, and the caller asked it nothing.
 		const parentOnly = asked.length === 1 && asked[0] === initialReplies?.parent;
 		const busAbort = new AbortController();
+		// Ends the job watch (see nextReport) once the wait settles.
+		const reportAbort = new AbortController();
 		// Only `busAbort` can reject this leg, and it fires once the wait has settled.
 		// Without a session to hand it to, a message the leg took would be lost.
 		const busLeg = messaging?.registry.get(messaging.senderId)?.session
@@ -760,7 +783,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				abort.promise.then(() => "abort" as const),
 			];
 			// A member its wave holds is not news yet: the wait wakes once something is reportable.
-			const jobLegs = waited.length > 0 ? [nextReport(watchedJobs).then(() => "job" as const)] : [];
+			const jobLegs =
+				waited.length > 0 ? [nextReport(watchedJobs, reportAbort.signal).then(() => "job" as const)] : [];
 			wake = await Promise.race([...jobLegs, ...otherLegs]);
 			if (wake === "job" && watchedJobs().some(job => job.status === "running")) {
 				const settle = Promise.withResolvers<void>();
@@ -816,6 +840,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			clearTimeout(progressTimer);
 			busAbort.abort();
 			serviceAbort.abort();
+			reportAbort.abort();
 			for (const unsubscribe of unsubscribers) unsubscribe();
 			releaseHold?.();
 			signal?.removeEventListener("abort", onAbort);

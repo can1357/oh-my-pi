@@ -313,6 +313,16 @@ describe("wait", () => {
 		expect(manager.isJobResultConsumed(early.id)).toBe(true);
 	});
 
+	test("a wait wakes when a job it watches settles and its row is evicted at once", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {}, retentionMs: 0 });
+		const job = runningJob(manager);
+		const waiting = new WaitTool(session(manager)).execute("wait", {});
+		await flushMicrotasks();
+		job.resolve("built");
+		await withTimeout(waiting, 3_000, "the wait missed a job whose row was evicted as it settled");
+		expect(manager.getJob(job.id)).toBeUndefined();
+	});
+
 	test("a wait on a wave returns its held member once the hold window ends, while a sibling still runs", async () => {
 		vi.useFakeTimers();
 		const manager = quietManager();
