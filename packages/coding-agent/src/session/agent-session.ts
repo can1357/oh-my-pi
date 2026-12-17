@@ -18923,7 +18923,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * List live saved-reset eligibility. An explicit provider lists only that
-	 * provider; the public default aggregates Codex and Claude independently.
+	 * provider; the public default aggregates Codex, Claude and omp pass independently.
 	 */
 	async listResetCredits(signal?: AbortSignal, provider?: string): Promise<ResetCreditAccountStatus[]> {
 		const options = {
@@ -18934,11 +18934,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (provider) {
 			return this.#modelRegistry.authStorage.resets.list({ ...options, provider });
 		}
-		const [codex, claude] = await Promise.all([
+		const [codex, claude, stencil] = await Promise.all([
 			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "openai-codex" }),
 			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "anthropic" }),
+			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "stencil" }),
 		]);
-		return [...codex, ...claude];
+		return [...codex, ...claude, ...stencil];
 	}
 	/**
 	 * Ask before spending resets whose governing window is unset and return the

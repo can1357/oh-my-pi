@@ -14,6 +14,8 @@ import type {
 	UsageLimit,
 	UsageProvider,
 	UsageReport,
+	UsageResetCredit,
+	UsageResetCredits,
 	UsageStatus,
 } from "../usage";
 import { isRecord } from "../utils";
@@ -71,10 +73,81 @@ export function parseStencilRateLimitHeaders(headers: Record<string, string>, no
 		limits.push(windowLimit(id, used, parsePositiveTimestamp(headers[`stencil-limit-${id}-reset`])));
 	}
 	if (limits.length === 0) return null;
-	return { provider: STENCIL_PROVIDER, fetchedAt: now, limits, metadata: { source: "ratelimit-headers" } };
+	return {
+		provider: STENCIL_PROVIDER,
+		fetchedAt: now,
+		limits,
+		metadata: { source: "ratelimit-headers" },
+	};
 }
 
-function parseUsageBody(payload: unknown, endpoint: string, etag: string | null, now: number): UsageReport | null {
+/** Cloud's machine reasons for banked resets that cannot be spent now, in user terms. */
+const RESET_REASONS: Record<string, string> = {
+	nothing_to_reset: "nothing to reset: the 5-hour and weekly windows have no usage",
+	plan_inactive: "the omp pass plan is not active",
+};
+
+function unixSecondsToIso(value: unknown): string | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? new Date(value * 1000).toISOString()
+		: undefined;
+}
+
+function countField(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
+/** The `resets` block of a `GET /v1/usage` body: banked omp pass resets (absent on unmetered plans). */
+export function parseStencilResetCredits(
+	payload: unknown,
+): (UsageResetCredits & { credits: UsageResetCredit[] }) | undefined {
+	if (!isRecord(payload) || !isRecord(payload.resets)) return undefined;
+	const resets = payload.resets;
+	const availableCount = countField(resets.available);
+	const redeemableCount = Math.min(availableCount, countField(resets.redeemable));
+	const credits: UsageResetCredit[] = [];
+	if (Array.isArray(resets.credits)) {
+		for (const entry of resets.credits) {
+			if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id) continue;
+			const grantedAt = unixSecondsToIso(entry.grantedAt);
+			const expiresAt = unixSecondsToIso(entry.expiresAt);
+			const clears = Array.isArray(entry.clears)
+				? entry.clears
+						.filter((id): id is string => id === "5h" || id === "7d")
+						.map(id => `${STENCIL_PROVIDER}:${id}`)
+				: [];
+			credits.push({
+				id: entry.id,
+				status: "available",
+				usable: redeemableCount > 0,
+				clears: clears.length > 0 ? clears : [`${STENCIL_PROVIDER}:5h`, `${STENCIL_PROVIDER}:7d`],
+				...(grantedAt && { grantedAt }),
+				...(expiresAt && { expiresAt }),
+			});
+		}
+	}
+	const nextCreditId =
+		typeof resets.nextCreditId === "string" && resets.nextCreditId ? resets.nextCreditId : undefined;
+	const reason =
+		typeof resets.reason === "string" && resets.reason && redeemableCount === 0
+			? (RESET_REASONS[resets.reason] ?? resets.reason)
+			: undefined;
+	return {
+		availableCount,
+		redeemableCount,
+		...(nextCreditId && { nextCreditId }),
+		...(reason && { reason }),
+		credits,
+	};
+}
+
+/** One `GET /v1/usage` body as a usage report. */
+export function parseStencilUsageBody(
+	payload: unknown,
+	endpoint: string,
+	etag: string | null,
+	now: number,
+): UsageReport | null {
 	if (!isRecord(payload)) return null;
 	const limits: UsageLimit[] = [];
 	if (isRecord(payload.windows)) {
@@ -92,16 +165,22 @@ function parseUsageBody(payload: unknown, endpoint: string, etag: string | null,
 	}
 	const plan = isRecord(payload.plan) ? payload.plan : {};
 	const pollAfterMs = typeof payload.pollAfter === "number" ? payload.pollAfter * 1000 : 0;
+	const resetCredits = parseStencilResetCredits(payload);
 	return {
 		provider: STENCIL_PROVIDER,
 		fetchedAt: now,
 		limits,
-		...(plan.exempt === true && { notes: ["Usage on this account is not metered."] }),
+		...(resetCredits && { resetCredits }),
+		...(plan.exempt === true && {
+			notes: ["Usage on this account is not metered."],
+		}),
 		metadata: {
 			endpoint,
 			...(etag && { etag }),
 			pollAfterMs: pollAfterMs > 0 && Number.isFinite(pollAfterMs) ? pollAfterMs : DEFAULT_POLL_AFTER_MS,
-			...(typeof payload.workspaceId === "string" && { accountId: payload.workspaceId }),
+			...(typeof payload.workspaceId === "string" && {
+				accountId: payload.workspaceId,
+			}),
 			...(typeof plan.name === "string" && plan.status !== "none" && { subscriptionPlan: plan.name }),
 			...(typeof plan.status === "string" && { planStatus: plan.status }),
 		},
@@ -132,13 +211,17 @@ async function fetchStencilUsage(params: UsageFetchParams, ctx: UsageFetchContex
 		if (!response.ok) {
 			throwOnUsageAuthFailure(response, "Stencil Cloud");
 			if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
-			ctx.logger?.warn("Stencil Cloud usage fetch failed", { status: response.status });
+			ctx.logger?.warn("Stencil Cloud usage fetch failed", {
+				status: response.status,
+			});
 			return null;
 		}
-		return parseUsageBody(await response.json(), endpoint, response.headers.get("etag"), Date.now());
+		return parseStencilUsageBody(await response.json(), endpoint, response.headers.get("etag"), Date.now());
 	} catch (error) {
 		if (error instanceof ProviderHttpError) throw error;
-		ctx.logger?.warn("Stencil Cloud usage fetch error", { error: String(error) });
+		ctx.logger?.warn("Stencil Cloud usage fetch error", {
+			error: String(error),
+		});
 		return null;
 	}
 }

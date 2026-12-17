@@ -1264,6 +1264,8 @@ Salvaging a credit before a window is exhausted resets the whole window, so any 
 
 To spend one by hand, use `/usage reset` in a session or `omp usage reset` from a shell, which needs no session or TTY and works from an auth-broker client: without arguments it lists each account's saved resets by `<provider>/<credential id>`, and with one it spends a single reset on that account.
 
+omp pass accounts (`stencil`, aliases `omp` and `pass`) list their banked resets the same way; spending one (for example `omp usage reset stencil/4`) clears both the 5-hour and weekly windows at once. Banked resets are spent only by hand, never automatically. They need an omp login (`/login stencil`): an API key cannot spend them. A reset that would clear nothing (`nothing to reset`) or a plan that is not active spends nothing, and a retry after a lost answer never spends a second reset.
+
 `omp usage` and the active account's status-line usage segment flag banked resets expiring within **7 days** when the account's fullest window they restore is at least 25% used. Within **24 hours**, `omp usage` opens with a banner per account: whether the sweep above spends the reset or asks first (only while an interactive omp session is open), or that it will not, and the `/usage reset` target that spends it now when the provider allows. In a reset's final 6 hours, the interactive TUI shows a one-line warning about it once, across every conversation and omp window (`agent.db` records which resets were announced).
 
 ### Cost limits
