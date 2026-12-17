@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-17
+
+### Fixed
+
+- The agent cursor now stops when a drag is released, refused, or canceled on macOS, Windows, and X11 ([#22964](https://github.com/can1357/oh-my-pi/pull/22964) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Windows and X11, moving the agent cursor over a window no longer hides existing annotations or prevents new ones from appearing. On X11, it also no longer causes `presentCanvas` to fail with `WindowUnavailable` ([#22965](https://github.com/can1357/oh-my-pi/pull/22965) by [@will-bogusz](https://github.com/will-bogusz), [#23063](https://github.com/can1357/oh-my-pi/pull/23063) by [@will-bogusz](https://github.com/will-bogusz)).
+- The `diff` builtin now accepts options between its two file operands ([#23186](https://github.com/can1357/oh-my-pi/pull/23186) by [@alphastorm](https://github.com/alphastorm)).
+- On Windows, `computer` can now click a WPF button in a background window without bringing the window forward or switching to takeover mode, as long as the click point is unobstructed. This matches `press()` behavior ([#21900](https://github.com/can1357/oh-my-pi/pull/21900) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
@@ -2427,20 +2436,4 @@
 - Removed the optional `db` parameter from `fuzzyFind`, `glob`, and `grep`
 - Removed the `fuzzyFind`, `glob`, and `grep` cache database argument previously used for search state
 
-## [14.0.5] - 2026-04-11
-
-### Breaking Changes
-
-- Made `tabWidth` parameter required (no longer optional) for `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments`
-- Removed `getIndentation`, `getDefaultTabWidth`, and `setDefaultTabWidth` (moved to `@oh-my-pi/pi-utils`)
-- `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments` now require an explicit `tabWidth` argument
-
-## [14.0.4] - 2026-04-10
-
-### Added
-
-- Added `normalizeIndent` option to `EditParams` to control indentation normalization for response rendering and inserted content
-- Added `hasConflicts()` method to detect unresolved merge conflicts in parsed files
-- Added `conflictCount()` method to count unresolved merge conflicts in the chunk tree
-
-Older entries are archived in [packages/natives/CHANGELOG.md@6dd75fd4e1e8](https://github.com/can1357/oh-my-pi/blob/6dd75fd4e1e827bac0b0d41a3fbbd759b8da4836/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@7355b4316582](https://github.com/can1357/oh-my-pi/blob/7355b4316582187c082c47cab951f128d4153e3b/packages/natives/CHANGELOG.md).
