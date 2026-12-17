@@ -22,8 +22,10 @@ pub(super) const fn available(_: Option<&str>) -> bool {
 pub(super) fn open() -> CoreResult<Box<dyn Surface>> {
 	let directory = HelperDirectory::create("omp-agent-cursor")?;
 	let path = directory.write("omp-agent-cursor", HELPER, 0o700)?;
-	let mut child = Command::new(path)
-		.arg(std::process::id().to_string())
+	let mut cmd = Command::new(path);
+	cmd.arg(std::process::id().to_string());
+	let _probe = super::super::presenter::cursor_probe(&mut cmd);
+	let mut child = cmd
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
@@ -100,7 +102,7 @@ impl Surface for Helper {
 	fn show(&mut self, f: &Frame, scope: Scope, refresh: bool) -> CoreResult<()> {
 		let placement = match scope {
 			Scope::Display => [0; 3],
-			Scope::Window { id, pid } => {
+			Scope::Window { id, pid, .. } => {
 				let id = u32::try_from(id).unwrap_or_default();
 				[id, pid, super::super::presenter::cursor_anchor(id, pid)]
 			},

@@ -32,7 +32,7 @@ use super::{CoreResult, DesktopWindow, OperationToken, backend::PointerEvent};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
 	Display,
-	Window { id: u64, pid: u32 },
+	Window { id: u64, pid: u32, origin: (i32, i32) },
 	Hidden,
 }
 
@@ -42,7 +42,9 @@ impl Scope {
 			return Self::Display;
 		}
 		match (window.id.parse::<u32>(), window.pid) {
-			(Ok(id), Some(pid)) if id != 0 && pid != 0 => Self::Window { id: id.into(), pid },
+			(Ok(id), Some(pid)) if id != 0 && pid != 0 => {
+				Self::Window { id: id.into(), pid, origin: (window.x, window.y) }
+			},
 			_ => Self::Hidden,
 		}
 	}
@@ -445,7 +447,8 @@ fn run(
 			if let Command::Lead(_, target, _) | Command::Track(_, target) = &command
 				&& *target != scope
 			{
-				// Never fly through another app or carry a click to its window.
+				// A parked cursor follows its window. After a move, the old
+				// global position is no longer a valid starting point either.
 				scope = *target;
 				motion = Motion::new(now);
 				motion.set_reduced(surface.reduced_motion());
@@ -646,15 +649,20 @@ mod tests {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, true, false);
 		let (_source, token) = token();
-		let first = Scope::Window { id: 1, pid: 42 };
-		c.lead((10.0, 10.0), first, &token);
-		c.lead((610.0, 10.0), first, &token);
+		let window = |id, x| Scope::Window { id, pid: 42, origin: (x, 0) };
+		c.lead((10.0, 10.0), window(1, 0), &token);
+		c.lead((610.0, 10.0), window(1, 0), &token);
+		c.lead((730.0, 10.0), window(1, 50), &token);
 		c.click(1);
-		c.track((900.0, 10.0), Scope::Window { id: 2, pid: 42 });
+		c.track((900.0, 10.0), window(2, 50));
 		drop(c);
 		let frames = shown(&log);
 		assert!(frames.iter().any(|f| f.x > 10.0 && f.x < 610.0), "glide within a window");
-		assert!(frames.iter().all(|f| f.x <= 610.0 || f.x == 900.0), "jump between windows");
+		assert!(
+			frames
+				.iter()
+				.all(|f| f.x <= 610.0 || f.x == 730.0 || f.x == 900.0)
+		);
 		let last = frames.last().unwrap();
 		assert_eq!((last.x, last.y), (900.0, 10.0));
 		assert!(last.ripples.iter().all(Option::is_none));

@@ -11,6 +11,7 @@
 // window number), then one byte per hide.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 static const CGFloat Side = 56, Hotspot = 24;
@@ -78,6 +79,7 @@ static CGWindowID lastTarget;
 static uint32_t lastOwner;
 static CGPoint lastPoint, localPoint;
 static BOOL anchored;
+static int presenterFD = -1;
 
 static void Position(CGRect sprite, CGRect visible) {
 	// The panel clips the sprite. Keep the view in sprite coordinates so
@@ -90,6 +92,21 @@ static void Position(CGRect sprite, CGRect visible) {
 		[view setBoundsOrigin:offset];
 		view.needsDisplay = YES;
 	}
+}
+
+static BOOL ClearGap(CFArrayRef above, CFIndex i, CFIndex end, CGRect sprite) {
+	if (i == end) return YES;
+	CFMutableArrayRef gap = CFArrayCreateMutable(NULL, end - i, NULL);
+	CFArrayAppendArray(gap, above, CFRangeMake(i, end - i));
+	NSArray *windows = CFBridgingRelease(CGWindowListCreateDescriptionFromArray(gap));
+	CFRelease(gap);
+	if (windows.count != (NSUInteger)(end - i)) return NO;
+	for (NSDictionary *row in windows) {
+		CGRect rect;
+		if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)row[(__bridge NSString *)kCGWindowBounds], &rect) ||
+			CGRectIntersectsRect(rect, sprite)) return NO;
+	}
+	return YES;
 }
 
 // Try once to get below each new neighbour. Two cursors parked on one
@@ -107,22 +124,11 @@ static BOOL ClearToAnchor(CFArrayRef above, CFIndex end, CGRect sprite, BOOL *re
 		*reorder = YES;
 		return NO;
 	}
-	// An intervening panel is harmless only while it misses the whole sprite.
-	CFMutableArrayRef gap = CFArrayCreateMutable(NULL, end - i, NULL);
-	CFArrayAppendArray(gap, above, CFRangeMake(i, end - i));
-	NSArray *windows = CFBridgingRelease(CGWindowListCreateDescriptionFromArray(gap));
-	CFRelease(gap);
-	if (windows.count != (NSUInteger)(end - i)) return NO;
-	for (NSDictionary *row in windows) {
-		CGRect rect;
-		if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)row[(__bridge NSString *)kCGWindowBounds], &rect) ||
-			CGRectIntersectsRect(rect, sprite)) return NO;
-	}
-	return YES;
+	return ClearGap(above, i, end, sprite);
 }
 
 static BOOL Place(Record r, CGRect sprite) {
-	if (!r.target) return NO;
+	if (!r.target || !r.anchor) return NO;
 	NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, r.target));
 	NSDictionary *row = rows.firstObject;
 	CGRect bounds;
@@ -142,17 +148,28 @@ static BOOL Place(Record r, CGRect sprite) {
 		anchored = YES;
 	}
 	if (level >= kCGDockWindowLevel || !CGRectContainsPoint(bounds, CGPointMake(sprite.origin.x + Hotspot, sprite.origin.y + Hotspot))) return NO;
+	sprite.origin.x = floor(sprite.origin.x);
+	sprite.origin.y = floor(sprite.origin.y);
 	CGRect visible = CGRectIntersection(bounds, sprite);
 
 	CFArrayRef above = CGWindowListCreate(kCGWindowListOptionOnScreenAboveWindow, r.target);
 	if (!above) return NO;
 	CFIndex n = CFArrayGetCount(above);
-	if (r.anchor && r.anchor != r.target) {
-		if (n == 0 || (uintptr_t)CFArrayGetValueAtIndex(above, n - 1) != r.anchor) {
+	if (r.anchor != r.target) {
+		CFIndex i = CFArrayGetFirstIndexOfValue(above, CFRangeMake(0, n), (const void *)(uintptr_t)r.anchor);
+		if (i == kCFNotFound || !ClearGap(above, i + 1, n, visible)) {
 			CFRelease(above);
 			return NO;
 		}
-		n--;
+		n = i;
+	} else {
+		// A presenter in another process can outlive its input run. On
+		// Darwin F_GETLK sees its flock without taking a competing lock.
+		struct flock probe = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+		if (presenterFD < 0 || fcntl(presenterFD, F_GETLK, &probe) < 0 || probe.l_type != F_UNLCK) {
+			CFRelease(above);
+			return NO;
+		}
 	}
 	BOOL reorder = panel.level != level;
 	BOOL placed = ClearToAnchor(above, n, visible, &reorder);
@@ -164,7 +181,7 @@ static BOOL Place(Record r, CGRect sprite) {
 	}
 	// Never expose a new position until WindowServer confirms its order.
 	panel.alphaValue = 0;
-	if (!r.anchor || !reorder) return YES;
+	if (!reorder) return YES;
 	Position(sprite, visible);
 	panel.level = level;
 	[panel orderWindow:NSWindowAbove relativeTo:r.anchor];
@@ -182,7 +199,7 @@ static void Show(Record record) {
 		lastOwner = record.owner;
 		anchored = NO;
 	}
-	CGRect sprite = CGRectMake(round(r[1] - Hotspot), round(r[2] - Hotspot), Side, Side);
+	CGRect sprite = CGRectMake(r[1] - Hotspot, r[2] - Hotspot, Side, Side);
 	if (scoped) {
 		if (!Place(record, sprite)) {
 			if (panel.visible) { panel.alphaValue = 0; [panel orderOut:nil]; }
@@ -190,6 +207,8 @@ static void Show(Record record) {
 			return;
 		}
 	} else {
+		sprite.origin.x = round(sprite.origin.x);
+		sprite.origin.y = round(sprite.origin.y);
 		Position(sprite, sprite);
 		if (!panel.visible) {
 			panel.level = CGWindowLevelForKey(kCGCursorWindowLevelKey) - 1;
@@ -232,7 +251,8 @@ static void Hide(void) {
 
 int main(int argc, char **argv) {
 	@autoreleasepool {
-		if (argc != 2) return 2;
+		if (argc != 2 && argc != 3) return 2;
+		if (argc == 3) presenterFD = atoi(argv[2]);
 		pid_t parent = (pid_t)atoi(argv[1]);
 		if (getppid() != parent) return 3;
 		[NSApplication sharedApplication];
