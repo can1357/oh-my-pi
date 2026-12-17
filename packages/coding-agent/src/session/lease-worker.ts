@@ -1,14 +1,11 @@
 import { parentPort } from "node:worker_threads";
 import { hasFsCode, isEacces } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { DaemonRejectedError, DaemonRestartingError, probeDaemon } from "../daemon/client";
+import { DaemonRejectedError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
 import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-transport";
 import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
-
-/** How long a probe that found no usable daemon holds back the next one. */
-const PROBE_RETRY_MS = 1_000;
 
 if (!parentPort) throw new Error("Session lease worker requires a parent port");
 const host = parentPort;
