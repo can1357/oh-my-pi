@@ -21,6 +21,7 @@ import {
 	type DaemonTunnel,
 	GLOBAL_SCOPE,
 	type OpenRequest,
+	type UnitSnapshot,
 } from "../daemon/protocol";
 import { ModelDownloadActivity, type ModelLoadProgressEvent } from "../downloads/model-downloads";
 import { tinyWorkerEnv } from "../tiny/title-client";
@@ -446,13 +447,7 @@ export class ModelWorkerHost<
 		if (generation !== this.#generation) {
 			// A rollover superseded this pending open before it had a Connection to unkeep; apply the same
 			// conditional cleanup once its unit lands, before releasing this open's lease.
-			if (
-				this.#releaseKeepGenerations.delete(generation) &&
-				capability >= SPEECH_MODULE_VERSION &&
-				unit.policy.hold === "persist"
-			) {
-				await this.#callKeep(daemon, unit.id, false, lease ? 1 : 0);
-			}
+			await this.#unkeepSupersededOpen(generation, daemon, unit, lease, capability);
 			if (lease) void daemon.release(lease).catch(() => {});
 			throw new Error(`${this.#options.name} worker connection superseded`);
 		}
@@ -468,6 +463,9 @@ export class ModelWorkerHost<
 		try {
 			tunnel = await daemon.attach(unit.id);
 		} catch (error) {
+			// A rollover during a pending attach gets a rejected connection, so terminate() never sees a
+			// Connection to unkeep; clean up a persistent unit here before releasing this open's lease.
+			await this.#unkeepSupersededOpen(generation, daemon, unit, lease, capability);
 			if (lease) void daemon.release(lease).catch(() => {});
 			throw error;
 		}
@@ -503,6 +501,23 @@ export class ModelWorkerHost<
 		};
 		await this.#alignKeep(open);
 		return open;
+	}
+
+	/** Conditionally unkeep a persistent unit opened by a generation a rollover already superseded. */
+	async #unkeepSupersededOpen(
+		generation: number,
+		daemon: DaemonClient,
+		unit: UnitSnapshot,
+		lease: string | undefined,
+		capability: number,
+	): Promise<void> {
+		if (
+			this.#releaseKeepGenerations.delete(generation) &&
+			capability >= SPEECH_MODULE_VERSION &&
+			unit.policy.hold === "persist"
+		) {
+			await this.#callKeep(daemon, unit.id, false, lease ? 1 : 0);
+		}
 	}
 
 	/**

@@ -421,6 +421,59 @@ describe("STT worker model residency", () => {
 		expect(pipelineCreations).toBe(2);
 	}, 30_000);
 
+	it("retries a foreground transcribe with a normal load when a concurrent cache-only warm fails", async () => {
+		const warmGate = Promise.withResolvers<void>();
+		let attempts = 0;
+		spyOn(runtime, "loadSherpaRuntime").mockResolvedValue({
+			OnlineRecognizer: class {
+				createStream() {
+					return { acceptWaveform() {}, inputFinished() {} };
+				}
+				isReady() {
+					return false;
+				}
+				decode() {}
+				getResult() {
+					return { text: "" };
+				}
+				isEndpoint() {
+					return false;
+				}
+				reset() {}
+			},
+			OfflineRecognizer: {
+				createAsync: async () => {
+					attempts++;
+					if (attempts === 1) {
+						await warmGate.promise;
+						throw new Error("local file missing");
+					}
+					return new FakeOfflineRecognizer();
+				},
+			},
+			Vad: FakeVad,
+		});
+		const key = keyFor(FLUID);
+		const h = harness();
+		const warming = h.warm("ww", key);
+		for (let i = 0; i < 6 && attempts === 0; i++) await yieldMacrotask();
+		expect(attempts).toBe(1);
+
+		// A foreground request shares the in-flight cache-only attempt, then retries normally when it fails.
+		const transcribing = h.transcribe("tt", key);
+		for (let i = 0; i < 6; i++) await yieldMacrotask();
+		expect(attempts).toBe(1);
+
+		warmGate.resolve();
+		expect(await warming).toBe(false);
+		expect(await transcribing).toBe("ok");
+		expect(attempts).toBe(2);
+
+		// Keep the worker's cached model fresh for the following residency cases, as the other loads here do.
+		clock += 20 * 60_000;
+		expect(await h.warm("ww2", key)).toBe(true);
+	}, 30_000);
+
 	it("hands freed model pages to the native idle trimmer once the model is unloaded", async () => {
 		const releasePages = spyOn(natives, "releaseUnusedPages").mockImplementation(() => {});
 		const keyA = keyFor(FLUID);

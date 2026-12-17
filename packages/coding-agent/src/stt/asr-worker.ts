@@ -138,6 +138,8 @@ type LoadedModel =
 	| { engine: "sherpa"; mode: "online"; recognizer: SherpaOnlineRecognizer };
 
 const models = new Map<SttModelKey, Promise<LoadedModel>>();
+/** Model keys whose in-flight `models` entry is a cache-only warm rather than a normal download/load. */
+const cacheOnlyLoads = new Set<SttModelKey>();
 
 // ── Model residency ─────────────────────────────────────────────────
 //
@@ -675,33 +677,50 @@ async function loadModel(
 ): Promise<LoadedModel> {
 	const spec = getSttModelSpec(modelKey);
 	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
-	const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
-	if (cached) return cached;
 	const cacheOnly = options.cacheOnly === true;
+	for (;;) {
+		const inFlight = models.get(modelKey);
+		if (inFlight) {
+			if (!cacheOnly && cacheOnlyLoads.has(modelKey)) {
+				try {
+					return await inFlight;
+				} catch {
+					// A cache-only warm failed (e.g. an uncached file): loop so this and any concurrent foreground
+					// caller share one normal download/load attempt.
+					continue;
+				}
+			}
+			const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
+			if (cached) return cached;
+		}
 
-	const loading = Promise.all([
-		spec.engine === "sherpa"
-			? loadSherpaModel(spec, modelKey, transport, requestId, cacheOnly)
-			: loadTransformersModel(spec, modelKey, transport, requestId, cacheOnly),
-		// Prefetch the live-session VAD with the model so the first recording never waits on it.
-		needsEndpointer(spec) && ensureVadModel(modelKey, transport, requestId, cacheOnly),
-	]);
-	const loaded = loading.then(
-		([model]) => {
-			transport.send({
-				type: "progress",
-				id: requestId,
-				event: { modelKey, status: "ready", task: ASR_TASK, model: spec.repo },
-			});
-			return model;
-		},
-		error => {
-			models.delete(modelKey);
-			throw error;
-		},
-	);
-	models.set(modelKey, loaded);
-	return loaded;
+		const loading = Promise.all([
+			spec.engine === "sherpa"
+				? loadSherpaModel(spec, modelKey, transport, requestId, cacheOnly)
+				: loadTransformersModel(spec, modelKey, transport, requestId, cacheOnly),
+			// Prefetch the live-session VAD with the model so the first recording never waits on it.
+			needsEndpointer(spec) && ensureVadModel(modelKey, transport, requestId, cacheOnly),
+		]);
+		if (cacheOnly) cacheOnlyLoads.add(modelKey);
+		const loaded = loading.then(
+			([model]) => {
+				cacheOnlyLoads.delete(modelKey);
+				transport.send({
+					type: "progress",
+					id: requestId,
+					event: { modelKey, status: "ready", task: ASR_TASK, model: spec.repo },
+				});
+				return model;
+			},
+			error => {
+				cacheOnlyLoads.delete(modelKey);
+				if (models.get(modelKey) === loaded) models.delete(modelKey);
+				throw error;
+			},
+		);
+		models.set(modelKey, loaded);
+		return loaded;
+	}
 }
 
 /** End of the window starting at `from`: the centre of its quietest frame within the cut search range. */

@@ -4,6 +4,8 @@
  * speech protocol is not sent keep/warm calls, and an idle kept unit from an older build is replaced.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import * as daemonClientModule from "../src/daemon/client";
 import { daemonBuildId } from "../src/daemon/build";
 import {
@@ -25,6 +27,22 @@ import {
 import { SttClient } from "../src/stt/asr-client";
 import * as titleClientModule from "../src/tiny/title-client";
 import { yieldMacrotask } from "../src/utils/sliced-work";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
+
+type ChildProcess = Bun.Subprocess<"ignore", "ignore", "pipe">;
+
+/** The child's exit code, or null if it is still running after `ms`. */
+async function exitedWithin(proc: ChildProcess, ms: number): Promise<number | null> {
+	// Observing that a live process stays alive has no event to await; only a real clock window can prove it.
+	const { promise, resolve } = Promise.withResolvers<null>();
+	const timer = setTimeout(() => resolve(null), ms);
+	try {
+		return await Promise.race([proc.exited, promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 function snapshot(overrides: Partial<UnitSnapshot> = {}): UnitSnapshot {
 	return {
@@ -58,6 +76,7 @@ interface FakeDaemon {
 	keepCalls: { keepLoaded: boolean; unitId: string; maxLeases?: number }[];
 	units: Map<string, UnitSnapshot>;
 	tunnels: FakeTunnel[];
+	attachRequests: string[];
 	closeTunnels(reason?: string): void;
 	reconnect(): void;
 }
@@ -82,6 +101,7 @@ function fakeDaemon(
 	const units = new Map<string, UnitSnapshot>();
 	const leaseUnits = new Map<string, string>();
 	const tunnels: FakeTunnel[] = [];
+	const attachRequests: string[] = [];
 	let attachFailures = options.attachFailures ?? 0;
 	const welcome: DaemonWelcome = {
 		v: 1,
@@ -191,6 +211,7 @@ function fakeDaemon(
 			throw new Error(`unexpected speech method ${module}/${method}`);
 		},
 		attach: async (unitId: string) => {
+			attachRequests.push(unitId);
 			await options.attachGate;
 			if (attachFailures > 0) {
 				attachFailures--;
@@ -214,6 +235,7 @@ function fakeDaemon(
 		keepCalls,
 		units,
 		tunnels,
+		attachRequests,
 		closeTunnels: reason => {
 			for (const tunnel of tunnels) tunnel.closeFromDaemon(reason);
 		},
@@ -256,20 +278,52 @@ function startClient(options?: {
 }
 
 describe("speech worker host", () => {
-	it("a quiet warm request does not hold the process alive, an interactive request does", async () => {
-		const client = startClient({});
-		const intervals = vi.spyOn(globalThis, "setInterval");
-		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
-		for (let i = 0; i < 3; i++) await yieldMacrotask();
-		expect(fake.openRequests).toHaveLength(1);
-		expect(intervals).not.toHaveBeenCalled();
+	it("lets a child with an unresolved quiet warm exit, while a foreground request holds it open", async () => {
+		const daemon = await IsolatedDaemon.running();
+		const dir = await TempDir.create("omp-stt-liveness-");
+		const marker = dir.join("frames.log");
+		const fixture = path.join(import.meta.dir, "fixtures", "stt-worker-liveness.ts");
+		const spawnChild = (args: string[]) =>
+			Bun.spawn([process.execPath, fixture, ...args], {
+				env: { ...process.env, OMP_DAEMON_DIR: daemon.dir, STT_LIVENESS_MARKER: marker },
+				stdout: "ignore",
+				stderr: "pipe",
+			});
+		const sawFrame = async (type: string, proc: ChildProcess): Promise<void> => {
+			try {
+				await waitFor(
+					async () =>
+						(await Bun.file(marker).exists()) && (await Bun.file(marker).text()).includes(`${type}-received`),
+					`worker ${type} frame`,
+					30_000,
+				);
+			} catch (error) {
+				proc.kill("SIGKILL");
+				await proc.exited;
+				const stderr = await new Response(proc.stderr).text();
+				throw new Error(`${errorMessage(error)}; child stderr: ${stderr}`);
+			}
+		};
+		let quiet: ChildProcess | undefined;
+		let foreground: ChildProcess | undefined;
+		try {
+			quiet = spawnChild([]);
+			// The real worker received `warm` and has not answered; nothing may hold the child's event loop.
+			await sawFrame("warm", quiet);
+			expect(await exitedWithin(quiet, 30_000)).toBe(0);
 
-		const transcribe = client.transcribe("gigaam-multilingual-v2", Float32Array.of(1)).catch(() => "");
-		for (let i = 0; i < 3; i++) await yieldMacrotask();
-		expect(intervals).toHaveBeenCalledTimes(1);
-		await client.terminate();
-		await Promise.all([warm, transcribe]);
-	}, 30_000);
+			foreground = spawnChild(["--foreground"]);
+			await sawFrame("transcribe", foreground);
+			expect(await exitedWithin(foreground, 1_500)).toBeNull();
+			foreground.kill("SIGKILL");
+			await foreground.exited;
+		} finally {
+			quiet?.kill("SIGKILL");
+			foreground?.kill("SIGKILL");
+			await dir.remove();
+			await daemon.dispose();
+		}
+	}, 90_000);
 
 	it("notifies when the daemon connection comes back and sends a keep change through the daemon control connection while no tunnel is open", async () => {
 		const client = startClient({});
@@ -559,6 +613,38 @@ describe("speech worker host", () => {
 			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
 			expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
 			expect(fake.units.get("u2")).toMatchObject({ policy: { hold: "persist" } });
+			await client.terminate();
+		} finally {
+			envSpy.mockRestore();
+		}
+	}, 30_000);
+
+	it("unkeeps a persistent unit when a rollover supersedes its pending attach and attach rejects", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ attachGate: gate.promise, attachFailures: 1 });
+		let env: Record<string, string> = { PI_TINY_DTYPE: "q8" };
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			client.syncKeepLoaded(true);
+			const abort = new AbortController();
+			const warm = client
+				.warmModel("gigaam-multilingual-v2", { keepLoaded: true, signal: abort.signal })
+				.catch(() => false);
+			for (let i = 0; i < 6 && fake.attachRequests.length === 0; i++) await yieldMacrotask();
+			expect(fake.attachRequests).toEqual(["u1"]);
+
+			abort.abort();
+			expect(await warm).toBe(false);
+			env = { PI_TINY_DTYPE: "fp32" };
+			const ping = client.ping(5_000);
+			for (let i = 0; i < 6 && fake.attachRequests.length < 2; i++) await yieldMacrotask();
+			expect(fake.attachRequests).toEqual(["u1", "u2"]);
+
+			gate.resolve();
+			await ping;
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
+			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
+			expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
 			await client.terminate();
 		} finally {
 			envSpy.mockRestore();
