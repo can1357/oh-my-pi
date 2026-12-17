@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- `/fast` and `/ultrafast` switch to an eligible account before falling back to standard speed when account checks are still in flight. Concurrent Fast refusals no longer turn off the setting.
 - OpenAI Codex over WebSocket: a connection whose peer stops answering pings now fails the request after the pong timeout (60 s by default) instead of waiting forever.
 
 ## [19.7.1] - 2026-12-17

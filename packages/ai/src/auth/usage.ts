@@ -115,6 +115,13 @@ async function settledWithoutIo<T>(pending: Promise<T>, fallback: () => T): Prom
 	return settled ? settled.value : fallback();
 }
 
+/** Request scope for a known usage read, with a bounded wait when routing depends on fresh metadata. */
+export interface KnownUsageOptions {
+	baseUrl?: string;
+	signal?: AbortSignal;
+	waitForRefresh?: boolean;
+}
+
 /** Dependencies for usage fetching and cache coordination; supplied by AuthStorage. */
 export interface UsageServiceDeps {
 	store: AuthCredentialStore;
@@ -1012,13 +1019,13 @@ export class UsageService implements UsageApi {
 	 * that needs no I/O (a fresh cache entry, an in-process provider); otherwise
 	 * the last known report, while the fetch finishes in the background to serve
 	 * later reads and heal stale blocks. Credential selection and model usage
-	 * health read usage through this, so a slow or unreachable usage source never
-	 * delays a request.
+	 * health read usage through this. Only callers opting into `waitForRefresh`
+	 * wait for I/O, up to the usage timeout.
 	 */
 	async known(
 		provider: Provider,
 		credential: AuthCredential,
-		options?: { baseUrl?: string },
+		options?: KnownUsageOptions,
 	): Promise<UsageReport | null> {
 		if (providerPauseReason(provider) !== undefined) return null;
 		let lastKnown: () => UsageReport | null;
@@ -1033,13 +1040,23 @@ export class UsageService implements UsageApi {
 			lastKnown = () => this.#deps.cache.lastGood(cacheKey);
 			refresh = this.#fetchUsageCached(request, { timeoutMs: this.requestTimeoutMs, background: true });
 		}
-		const report = await settledWithoutIo(
-			refresh.catch(error => {
-				logger.debug("Background usage refresh failed", { provider, error: String(error) });
-				return lastKnown();
-			}),
-			lastKnown,
-		);
+		const pending = refresh.catch(error => {
+			logger.debug("Background usage refresh failed", { provider, error: String(error) });
+			return lastKnown();
+		});
+		let report: UsageReport | null;
+		if (options?.waitForRefresh) {
+			const deadline = AbortSignal.timeout(this.requestTimeoutMs);
+			const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+			try {
+				report = await raceSignal(pending, signal, "usage lookup aborted");
+			} catch (error) {
+				if (!deadline.aborted || options.signal?.aborted) throw error;
+				report = lastKnown();
+			}
+		} else {
+			report = await settledWithoutIo(pending, lastKnown);
+		}
 		if (!report) return null;
 		const nowMs = Date.now();
 		const limits = report.limits.filter(limit => isCurrentUsageLimit(report, limit, nowMs));
