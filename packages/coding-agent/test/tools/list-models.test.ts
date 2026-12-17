@@ -3,12 +3,19 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { formatModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { loadBundledAgents, parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import {
+	resolveEffectiveSubagentPolicy,
+	StructuredSubagentError,
+} from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ListModelsTool } from "@oh-my-pi/pi-coding-agent/tools/list-models";
+import { ListModelsTool, type ListModelsToolDetails } from "@oh-my-pi/pi-coding-agent/tools/list-models";
 import { toolSession } from "../helpers/tcodingagen12";
 
 const fast = createMockModel({ id: "fast" });
@@ -16,14 +23,20 @@ const strong = createMockModel({ id: "strong" });
 const haiku = createMockModel({ id: "claude-haiku-4-5" });
 const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
 const chat = [strong, fast, haiku];
-const registry = {
-	getAll: () => [...chat, painter],
-	getAvailable: (kind?: string) => (kind === "chat" ? chat : [...chat, painter]),
-	getApiKey: async () => "key",
-	getError: () => undefined,
-	isBackgroundRefreshPending: () => false,
-	awaitBackgroundRefresh: async () => {},
-};
+
+/** `catalogOnly` models are known but not available, as the registry lists a disabled provider's models. */
+function mockRegistry(models: readonly (typeof strong)[], catalogOnly: readonly (typeof strong)[] = []) {
+	return {
+		getAll: () => [...models, painter, ...catalogOnly],
+		getAvailable: (kind?: string) => (kind === "chat" ? [...models] : [...models, painter]),
+		getApiKey: async () => "key",
+		getError: () => undefined,
+		isBackgroundRefreshPending: () => false,
+		awaitBackgroundRefresh: async () => {},
+	};
+}
+
+const registry = mockRegistry(chat);
 
 function agentFile(filePath: string, name: string, model: string, source: "user" | "project") {
 	return parseAgent(
@@ -40,19 +53,69 @@ const userAgents = [
 const projectAgents = [agentFile("/repo/.omp/agents/local.md", "local", "mock/missing-model", "project")];
 
 const ENABLE_PER_CALL =
-	"An operator enables it with `task.perCallModel: on` (or `eval`) in the user config (~/.omp/agent/config.yml); project settings cannot.";
+	"An operator enables it with `task.perCallModel: on` (or `eval` for eval calls only) in the user config (~/.omp/agent/config.yml); project settings cannot.";
 
-async function listModels(settings: Settings) {
+async function listModels(
+	settings: Settings,
+	options: { registry?: typeof registry; session?: Partial<ToolSession> } = {},
+) {
 	const session = toolSession({
 		settings,
-		modelRegistry: registry as unknown as ToolSession["modelRegistry"],
+		modelRegistry: (options.registry ?? registry) as unknown as ToolSession["modelRegistry"],
 		getActiveModel: () => strong,
 		getActiveModelString: () => "mock/strong",
+		...options.session,
 	});
 	const result = await new ListModelsTool(session).execute("call", {});
 	const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
-	return { text, details: result.details! };
+	return { text, details: result.details!, session };
 }
+
+/** Whether the spawn preflight accepts `model` as a per-call `model` for `agent`. */
+async function preflightAccepts(session: ToolSession, agent: string, model: string): Promise<boolean> {
+	try {
+		await resolveEffectiveSubagentPolicy({
+			session,
+			invocationKind: "task",
+			assignment: "Work.",
+			agent,
+			perCallModel: model,
+		});
+		return true;
+	} catch (error) {
+		if (error instanceof StructuredSubagentError) return false;
+		throw error;
+	}
+}
+
+/**
+ * For each listed agent and each available model that no role or the caller's model approves,
+ * preflight accepts the model exactly when list_models lists it as that agent's own model.
+ */
+async function expectAgentGrantsMatchPreflight(session: ToolSession, details: ListModelsToolDetails) {
+	const shared = new Set([
+		...details.approved.flatMap(grant => grant.patterns),
+		...(details.parentModel ? [details.parentModel] : []),
+	]);
+	for (const { name } of details.agents) {
+		const listed = details.agentGrants.find(grant => grant.agent === name)?.patterns ?? [];
+		for (const model of chat) {
+			const selector = formatModelString(model);
+			if (shared.has(selector)) continue;
+			expect({ agent: name, selector, approved: await preflightAccepts(session, name, selector) }).toEqual({
+				agent: name,
+				selector,
+				approved: listed.includes(selector),
+			});
+		}
+	}
+}
+
+/** The caller runs on haiku so the caller's own-model grant never covers an agent's frontmatter model. */
+const onHaiku: Partial<ToolSession> = {
+	getActiveModel: () => haiku,
+	getActiveModelString: () => "mock/claude-haiku-4-5",
+};
 
 describe("list_models", () => {
 	afterEach(() => {
@@ -76,7 +139,7 @@ describe("list_models", () => {
 		expect(lines).toContain("  scout: mock/fast (@smol)");
 		expect(lines).toContain("  helper [user]: mock/strong");
 		// Nothing available matches its configured model, so the spawn falls back to the caller's.
-		expect(lines).toContain("  local [project]: your model (configured model unavailable)");
+		expect(lines).toContain("  local [project]: your model (its configured model is unavailable)");
 		expect(details.agents.map(agent => agent.name)).not.toContain("hidden");
 		expect(details.agents.find(agent => agent.name === "local")).toEqual({
 			name: "local",
@@ -91,13 +154,15 @@ describe("list_models", () => {
 		expect(text.split("\n")).toContain("  scout: mock/claude-haiku-4-5 (@smol)");
 	});
 
-	it("lists each chat model role, configured or built-in default", async () => {
+	it("lists each chat model role, configured or by default", async () => {
 		discover();
 		const settings = Settings.isolated({ modelRoles: { slow: "mock/strong", reviewer: "mock/fast" } });
 		const { text, details } = await listModels(settings);
 		const lines = text.split("\n");
 		expect(lines).toContain("  @slow: mock/strong (configured)");
-		expect(lines).toContain("  @smol: mock/claude-haiku-4-5 (built-in default)");
+		expect(lines).toContain("  @smol: mock/claude-haiku-4-5 (default)");
+		// Unconfigured, it follows the configured @slow.
+		expect(lines).toContain("  @advisor: mock/strong (default)");
 		expect(lines).toContain("  @reviewer: mock/fast (configured)");
 		// No kind roles: a subagent needs a chat model.
 		expect(details.roles.map(role => role.role)).not.toContain("image");
@@ -121,7 +186,8 @@ describe("list_models", () => {
 				"Approved per-call `model` values:",
 				"  mock/fast (@smol)",
 				"  mock/strong (your model)",
-				"  the selected bundled or user agent's own model",
+				"  mock/strong (helper's own model; only when spawning helper)",
+				"  mock/fast (hidden's own model; only when spawning hidden)",
 			].join("\n"),
 		);
 		// Available, but no operator setting grants it.
@@ -130,8 +196,168 @@ describe("list_models", () => {
 			perCallModel: { task: true, eval: true, setting: "on" },
 			approved: [{ role: "smol", patterns: ["mock/fast"] }],
 			parentModel: "mock/strong",
+			unavailable: {},
 			allowlist: [],
 		});
+	});
+
+	it("marks an approved selector whose provider is disabled as unavailable, as preflight refuses it", async () => {
+		discover();
+		const big = createMockModel({ id: "big", provider: "other" });
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			disabledProviders: ["other"],
+			modelRoles: { review: "other/big", smol: "mock/fast" },
+		});
+		const { text, details, session } = await listModels(settings, { registry: mockRegistry(chat, [big]) });
+		const lines = text.split("\n");
+		const reason = 'provider "other" is disabled (disabledProviders)';
+		expect(lines).toContain(`  other/big (@review; unavailable: ${reason})`);
+		expect(lines).toContain("  mock/fast (@smol)");
+		expect(lines).toContain("  mock/strong (your model)");
+		expect(details.unavailable).toEqual({ "other/big": reason });
+		expect(await preflightAccepts(session, "task", "other/big")).toBe(false);
+		expect(await preflightAccepts(session, "task", "mock/fast")).toBe(true);
+	});
+
+	it("marks approved selectors off the caller's provider as unavailable under models.offline", async () => {
+		discover();
+		const parent = createMockModel({ id: "parent", provider: "remote" });
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			"models.offline": true,
+			modelRoles: { review: "mock/fast" },
+		});
+		const { text, details } = await listModels(settings, {
+			registry: mockRegistry([...chat, parent]),
+			session: { getActiveModel: () => parent, getActiveModelString: () => "remote/parent" },
+		});
+		const lines = text.split("\n");
+		const reason =
+			'offline mode (models.offline) allows only the active provider "remote", and no available chat model there has this exact provider/model-id';
+		expect(lines).toContain(`  mock/fast (@review; unavailable: ${reason})`);
+		expect(lines).toContain(`  mock/strong (helper's own model; only when spawning helper; unavailable: ${reason})`);
+		expect(lines).toContain("  remote/parent (your model)");
+		expect(details.unavailable).toEqual({ "mock/fast": reason, "mock/strong": reason });
+	});
+
+	it("lists an agent's own model only when preflight approves it for that agent", async () => {
+		const projectAgent = agentFile("/repo/.omp/agents/proj.md", "proj", "mock/fast", "project");
+		const agents = [...loadBundledAgents(), ...userAgents, ...projectAgents, projectAgent];
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents,
+			projectAgentsDir: "/repo/.omp/agents",
+		});
+		const settings = Settings.isolated({ "task.perCallModel": "on", "task.disabledAgents": ["hidden"] });
+		const { text, details, session } = await listModels(settings, { session: onHaiku });
+		expect(text).not.toContain("the selected bundled or user agent's own model");
+		expect(text.split("\n")).toContain("  mock/strong (helper's own model; only when spawning helper)");
+		// `scout` names an unconfigured role, a project agent's frontmatter never grants, and `hidden` is disabled.
+		expect(details.agentGrants).toEqual([{ agent: "helper", patterns: ["mock/strong"] }]);
+		await expectAgentGrantsMatchPreflight(session, details);
+	});
+
+	it("lists no own model for an agent whose every per-call model preflight refuses", async () => {
+		discover();
+		const task = loadBundledAgents().find(agent => agent.name === "task")!;
+		// Model-mention session agents are the bundled `task` agent pinned to the tagged model.
+		const tagged: AgentDefinition = {
+			...task,
+			name: "tagged",
+			model: ["mock/fast:high"],
+			thinkingLevel: Effort.High,
+		};
+		const untagged: AgentDefinition = { ...task, name: "untagged", model: ["mock/fast"], thinkingLevel: undefined };
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			"task.agentModelOverrides": { helper: "mock/fast" },
+		});
+		const { details, session } = await listModels(settings, {
+			session: { ...onHaiku, getSessionAgents: () => [tagged, untagged] },
+		});
+		expect(details.agentGrants).toEqual([
+			{ agent: "hidden", patterns: ["mock/fast"] },
+			{ agent: "untagged", patterns: ["mock/fast"] },
+		]);
+		expect(await preflightAccepts(session, "helper", "mock/strong")).toBe(false);
+		expect(await preflightAccepts(session, "tagged", "mock/fast")).toBe(false);
+		await expectAgentGrantsMatchPreflight(session, details);
+	});
+
+	it("resolves role lines within the providers a spawn may use", async () => {
+		discover();
+		const big = createMockModel({ id: "big", provider: "other" });
+		const withOther = mockRegistry([...chat, big]);
+		for (const confinement of [{ "models.offline": true }, { disabledProviders: ["other"] }]) {
+			const settings = Settings.isolated({ ...confinement, modelRoles: { slow: "other/big" } });
+			const { text, details } = await listModels(settings, { registry: withOther });
+			const lines = text.split("\n");
+			expect(text).not.toContain("other/big");
+			expect(details.roles.find(role => role.role === "slow")).toEqual({ role: "slow", configured: false });
+			expect(lines.find(line => line.startsWith("  @") && line.endsWith(": your model"))).toContain("@slow");
+			// Same as an agent naming the role.
+			expect(lines).toContain("  reviewer: your model (@slow has no usable model)");
+		}
+	});
+
+	it("lists a name once, with the definition a spawn of that name uses", async () => {
+		discover();
+		const shadowed: AgentDefinition = { ...userAgents[0], model: ["mock/fast"] };
+		const { text, details } = await listModels(Settings.isolated(), {
+			session: { getSessionAgents: () => [shadowed] },
+		});
+		expect(text.split("\n").filter(line => line.startsWith("  helper"))).toEqual(["  helper [user]: mock/strong"]);
+		expect(details.agents.filter(agent => agent.name === "helper")).toHaveLength(1);
+	});
+
+	it("lists a session agent tagged after the prompt was built, as a spawn finds it", async () => {
+		discover();
+		const task = loadBundledAgents().find(agent => agent.name === "task")!;
+		const tagged: AgentDefinition = { ...task, name: "tagged-now", model: ["mock/fast"], thinkingLevel: undefined };
+		const { text } = await listModels(Settings.isolated(), {
+			session: { getSessionAgents: () => [tagged], advertisedSessionAgents: () => [] },
+		});
+		expect(text.split("\n")).toContain("  tagged-now: mock/fast");
+	});
+
+	it("omits the agent a spawn refuses as recursion (PI_BLOCKED_AGENT)", async () => {
+		discover();
+		const previous = Bun.env.PI_BLOCKED_AGENT;
+		Bun.env.PI_BLOCKED_AGENT = "helper";
+		try {
+			const { details, session } = await listModels(Settings.isolated());
+			const names = details.agents.map(agent => agent.name);
+			expect(names).not.toContain("helper");
+			expect(names).toContain("hidden");
+			await expect(
+				resolveEffectiveSubagentPolicy({ session, invocationKind: "task", assignment: "Work.", agent: "helper" }),
+			).rejects.toBeInstanceOf(StructuredSubagentError);
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_BLOCKED_AGENT;
+			else Bun.env.PI_BLOCKED_AGENT = previous;
+		}
+	});
+
+	it("lists an agent file's model as edited mid-session", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-list-models-cwd-"));
+		const file = path.join(cwd, ".omp", "agents", "lm-edited.md");
+		const writeAgent = (model: string) =>
+			Bun.write(
+				file,
+				["---", "name: lm-edited", "description: Edited.", `model: ${model}`, "---", "Work."].join("\n"),
+			);
+		const agentLine = async () =>
+			(await listModels(Settings.isolated(), { session: { cwd } })).text
+				.split("\n")
+				.find(line => line.startsWith("  lm-edited"));
+		try {
+			await writeAgent("mock/fast");
+			expect(await agentLine()).toBe("  lm-edited [project]: mock/fast");
+			await writeAgent("mock/strong");
+			expect(await agentLine()).toBe("  lm-edited [project]: mock/strong");
+		} finally {
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it("names the allowlist and withholds the caller's model when the allowlist omits it", async () => {

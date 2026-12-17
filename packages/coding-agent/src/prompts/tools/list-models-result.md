@@ -3,7 +3,7 @@ Your model: {{ activeModel }}
 {% endif %}
 Agents (agent: model it runs on now):
 {% for agent in agents %}
-  {{ agent.name }}{% if agent.source != "bundled" %} [{{ agent.source }}]{% endif %}: {{ agent.model | default("your model") }}{% if agent.modelRole %} ({{ agent.modelRole }}{% if agent.unavailable %} unavailable{% endif %}){% elif agent.unavailable %} (configured model unavailable){% endif %}
+  {{ agent.name }}{% if agent.source != "bundled" %} [{{ agent.source }}]{% endif %}: {{ agent.model | default("your model") }}{% if agent.modelRole %} ({{ agent.modelRole }}{% if agent.unavailable %} has no usable model{% endif %}){% elif agent.unavailable %} (its configured model is unavailable){% endif %}
 {% endfor %}
 {% if not agents %}
   (none)
@@ -11,7 +11,7 @@ Agents (agent: model it runs on now):
 Model roles (@role: model it resolves to):
 {% for role in roles %}
 {% if role.model %}
-  @{{ role.role }}: {{ role.model }} ({{ "configured" if role.configured else "built-in default" }})
+  @{{ role.role }}: {{ role.model }} ({{ "configured" if role.configured else "default" }})
 {% endif %}
 {% endfor %}
 {% if followRoles %}
@@ -22,16 +22,20 @@ Per-call model: task {{ "on" if perCallModel.task else "off" }}, eval {{ "on" if
 Approved per-call `model` values:
 {% for grant in approved %}
 {% for pattern in grant.patterns %}
-  {{ pattern }} (@{{ grant.role }})
+  {{ pattern }} (@{{ grant.role }}{% if unavailable[pattern] %}; unavailable: {{ unavailable[pattern] }}{% endif %})
 {% endfor %}
 {% endfor %}
 {% if parentModel %}
-  {{ parentModel }} (your model)
+  {{ parentModel }} (your model{% if unavailable[parentModel] %}; unavailable: {{ unavailable[parentModel] }}{% endif %})
 {% endif %}
-  the selected bundled or user agent's own model
+{% for grant in agentGrants %}
+{% for pattern in grant.patterns %}
+  {{ pattern }} ({{ grant.agent }}'s own model; only when spawning {{ grant.agent }}{% if unavailable[pattern] %}; unavailable: {{ unavailable[pattern] }}{% endif %})
+{% endfor %}
+{% endfor %}
 {% if allowlist %}
 Allowlist (task.perCallModelAllow): {{ allowlist | join(", ") }}
 {% endif %}
 {% else %}
-An operator enables it with `task.perCallModel: on` (or `eval`) in the user config (~/.omp/agent/config.yml); project settings cannot.
+An operator enables it with `task.perCallModel: on` (or `eval` for eval calls only) in the user config (~/.omp/agent/config.yml); project settings cannot.
 {% endif %}

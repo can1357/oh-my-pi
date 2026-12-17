@@ -17,7 +17,7 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import type { AgentSource } from "./task-details";
-import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix, splitUpstreamRouting } from "../config/model-selector";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
@@ -31,7 +31,7 @@ import {
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import { isKindRole } from "../config/model-roles";
+import { isKindRole, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow } from "./settings";
 
@@ -207,20 +207,35 @@ export function modelGrantAdvertisementNeedsCatalog(settings: Settings): boolean
 const advertisementCache = new WeakMap<Settings, ApprovalCacheKey & AdvertisedGrants>();
 
 /**
- * Each granting role value as a selector a caller can send; globs never grant, so they are skipped.
+ * Turns granting values into selectors a caller can send; globs never grant, so they are skipped.
  * Provider-qualified values are shown as written (compared to the allowlists
  * without a `:level`), so rendering never composes the full catalog; a bare value needs the registry
  * to name its provider.
  */
-function advertisedGrants(
-	settings: Settings,
-	registry: ApprovalRegistry | undefined,
-): ApprovalCacheKey & AdvertisedGrants {
-	const authority = settings.grantAuthority();
-	const allowlists = perCallAllowlists(settings);
-	const [operatorAllow, liveAllow] = allowlists;
-	let models: { chat: Model<Api>[]; catalog: Model<Api>[]; preferences: ModelMatchPreferences } | undefined;
-	const advertise = (pattern: string): string | undefined => {
+class GrantAdvertiser {
+	readonly allowlists: string[][];
+	readonly #authority: Settings;
+	readonly #registry: ApprovalRegistry | undefined;
+	#models: { chat: Model<Api>[]; catalog: Model<Api>[]; preferences: ModelMatchPreferences } | undefined;
+
+	constructor(settings: Settings, registry: ApprovalRegistry | undefined) {
+		this.#authority = settings.grantAuthority();
+		this.#registry = registry;
+		this.allowlists = perCallAllowlists(settings);
+	}
+
+	/** The catalog snapshot, when advertising read it. */
+	get catalog(): Model<Api>[] | undefined {
+		return this.#models?.catalog;
+	}
+
+	/** Each value's advertised selector, without duplicates or values that cannot be sent. */
+	selectors(patterns: string[]): string[] {
+		return [...new Set(patterns.map(pattern => this.#advertise(pattern)).filter(selector => selector !== undefined))];
+	}
+
+	#advertise(pattern: string): string | undefined {
+		const { allowlists } = this;
 		if (/[*?]/.test(pattern)) return undefined;
 		if (pattern.includes("/")) {
 			const base = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
@@ -228,12 +243,14 @@ function advertisedGrants(
 				? pattern
 				: undefined;
 		}
+		const registry = this.#registry;
 		if (!registry) return undefined;
-		models ??= {
+		this.#models ??= {
 			chat: registry.getAvailable("chat"),
 			catalog: registry.getAll(),
-			preferences: getModelMatchPreferences(authority),
+			preferences: getModelMatchPreferences(this.#authority),
 		};
+		const models = this.#models;
 		const resolved = resolveGrantPattern(pattern, models.chat, models.catalog, models.preferences);
 		if (!resolved.model) return undefined;
 		const identity = formatModelStringWithRouting(resolved.model);
@@ -241,15 +258,26 @@ function advertisedGrants(
 		return resolved.explicitThinkingLevel && resolved.thinkingLevel
 			? `${identity}:${resolved.thinkingLevel}`
 			: identity;
-	};
+	}
+}
+
+/** Each granting role value as a selector a caller can send. */
+function advertisedGrants(
+	settings: Settings,
+	registry: ApprovalRegistry | undefined,
+): ApprovalCacheKey & AdvertisedGrants {
+	const authority = settings.grantAuthority();
+	const advertiser = new GrantAdvertiser(settings, registry);
+	const { allowlists } = advertiser;
+	const [operatorAllow, liveAllow] = allowlists;
 	const roles = configuredRoleGrantPatterns(authority).flatMap(({ role, patterns }) => {
-		const selectors = [...new Set(patterns.map(advertise).filter(selector => selector !== undefined))];
+		const selectors = advertiser.selectors(patterns);
 		return selectors.length > 0 ? [{ role, patterns: selectors }] : [];
 	});
 	return {
 		authority,
 		revision: settings.revision,
-		catalog: models?.catalog,
+		catalog: advertiser.catalog,
 		roles,
 		allowlist: [...new Set((operatorAllow.length > 0 ? operatorAllow : liveAllow).map(entry => entry.trim()))].filter(
 			entry => allowlistsAdmitIdentity(allowlists, entry),
@@ -283,15 +311,38 @@ export function getPerCallModelAdvertisement(
 	};
 }
 
+/** Whether the agent's own frontmatter may grant: bundled or user-level, and disabled neither by the operator nor live. */
+function isTrustedAgent(settings: Settings, name: string, source: AgentSource | undefined): boolean {
+	// Live settings can disable an agent the operator left enabled, never the reverse.
+	return (
+		(source === "bundled" || source === "user") &&
+		!cfgTaskDisabledAgents.get(settings.grantAuthority()).includes(name) &&
+		!cfgTaskDisabledAgents.get(settings).includes(name)
+	);
+}
+
+/**
+ * Prompt data: per agent, the selectors its own frontmatter `model` grants a per-call `model` on a
+ * spawn of that agent, as {@link getPerCallModelAdvertisement} renders role grants. Agents whose
+ * frontmatter grants nothing are left out.
+ */
+export function getAgentModelGrants(
+	agents: readonly { name: string; source: AgentSource; model?: string | string[] }[],
+	settings: Settings,
+	registry?: ApprovalRegistry,
+): { agent: string; patterns: string[] }[] {
+	const authority = settings.grantAuthority();
+	const advertiser = new GrantAdvertiser(settings, registry);
+	return agents.flatMap(({ name, source, model }) => {
+		if (!isTrustedAgent(settings, name, source)) return [];
+		const selectors = advertiser.selectors(modelGrantPatterns(model, authority));
+		return selectors.length > 0 ? [{ agent: name, patterns: selectors }] : [];
+	});
+}
+
 function perCallModelGrantPatterns(grants: PerCallModelGrants): string[] {
 	const settings = grants.settings.grantAuthority();
-	const { agentName } = grants;
-	// Live settings can disable an agent the operator left enabled, never the reverse.
-	const trustedAgent =
-		(grants.agentSource === "bundled" || grants.agentSource === "user") &&
-		!grants.agentRemoved &&
-		!cfgTaskDisabledAgents.get(settings).includes(agentName) &&
-		!cfgTaskDisabledAgents.get(grants.settings).includes(agentName);
+	const trustedAgent = !grants.agentRemoved && isTrustedAgent(grants.settings, grants.agentName, grants.agentSource);
 	return [
 		...new Set([
 			...configuredRoleGrantPatterns(settings).flatMap(({ patterns }) => patterns),
@@ -333,7 +384,8 @@ const decisionCache = new WeakMap<
 /** Why a catalog model is not an available chat model. */
 export function perCallModelUnavailableReason(model: Model<Api>, settings: Settings): string {
 	const kind = modelKind(model);
-	if (kind !== "chat") return `it is a ${kind} model; a subagent needs a chat model`;
+	if (kind !== "chat")
+		return `it is ${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind} model; a subagent needs a chat model`;
 	if (
 		disabledProviderIds(settings).has(model.provider) ||
 		disabledProviderIds(settings.grantAuthority()).has(model.provider)
@@ -341,6 +393,36 @@ export function perCallModelUnavailableReason(model: Model<Api>, settings: Setti
 		return `provider "${model.provider}" is disabled (disabledProviders)`;
 	}
 	return `provider "${model.provider}" has no credentials or does not offer it`;
+}
+
+/**
+ * Why no model in `available` matches a per-call selector, naming a catalog model's missing credentials,
+ * a pin the base model cannot take, or a role alias.
+ */
+export function unmatchedPerCallModelReason(
+	perCallModel: string,
+	available: Model<Api>[],
+	catalog: Model<Api>[],
+	settings: Settings,
+): string {
+	const exact = (selector: string, models: Model<Api>[]) =>
+		resolveModelOverride([selector], { getAvailable: () => models }, settings, { exactOnly: true }).model;
+	const known = exact(perCallModel.trim(), catalog);
+	if (known) return perCallModelUnavailableReason(known, settings);
+	const routing = splitUpstreamRouting(perCallModel.trim());
+	const base = routing && exact(routing.base, available);
+	if (routing && base) {
+		return `provider "${base.provider}" does not support @upstream routing, so it cannot pin upstream "${routing.upstream}"`;
+	}
+	if (perCallModel.trim().startsWith(LEGACY_MODEL_ROLE_ALIAS_PREFIX)) {
+		return "per-call `model` takes no role aliases; pass the role's model shown by list_models";
+	}
+	return "no available model has this exact provider/model-id and thinking level";
+}
+
+/** Why `models.offline` hides a per-call model; `allowedProvider` is the caller's provider, `null` when it has none. */
+export function offlinePerCallModelReason(allowedProvider: string | null): string {
+	return `offline mode (models.offline) allows only ${allowedProvider ? `the active provider "${allowedProvider}"` : "the caller's active provider, and it has none"}, and no available chat model there has this exact provider/model-id`;
 }
 
 /** Throw {@link PerCallModelError} unless `model` is an available chat model the configuration approves. */

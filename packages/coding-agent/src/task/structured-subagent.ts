@@ -11,8 +11,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "../config/model-roles";
-import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix, splitUpstreamRouting } from "../config/model-selector";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
@@ -105,7 +104,7 @@ import {
 	parentModelGrantPattern,
 	PerCallModelError,
 	type PerCallModelGrants,
-	perCallModelUnavailableReason,
+	unmatchedPerCallModelReason,
 } from "./model-approval";
 
 /** A selected schema paired with its source and enforcement mode. */
@@ -408,36 +407,30 @@ export function invalidModelSelectorReason(
 		// Settings make a legacy `pi/<custom role>` alias read as the role it names.
 		resolveExplicitModelRole(model.trim(), gate.settings) !== undefined
 	) {
-		return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use one exact provider/model-id selector, optionally followed by a supported :level. Role aliases, patterns, and candidate arrays are not accepted.`;
+		return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use one exact provider/model-id selector, optionally followed by a supported :level. Role aliases, patterns, and candidate arrays are not accepted. ${LIST_MODELS_POINTER}`;
 	}
 	return undefined;
 }
 
-/**
- * Why no available model matches a per-call selector, naming a catalog model's missing credentials,
- * a pin the base model cannot take, or a role alias.
- */
+/** Why no available model matches a per-call selector; see {@link unmatchedPerCallModelReason}. */
 function unmatchedPerCallModelMessage(
 	perCallModel: string,
 	available: Model[],
 	catalog: Model[],
 	settings: Settings,
 ): string {
-	const requested = JSON.stringify(perCallModel);
-	let reason = "no available model has this exact provider/model-id and thinking level";
-	const exact = (selector: string, models: Model[]) =>
-		resolveModelOverride([selector], { getAvailable: () => models }, settings, { exactOnly: true }).model;
-	const known = exact(perCallModel.trim(), catalog);
-	const routing = splitUpstreamRouting(perCallModel.trim());
-	const base = routing && exact(routing.base, available);
-	if (known) {
-		reason = perCallModelUnavailableReason(known, settings);
-	} else if (routing && base) {
-		reason = `provider "${base.provider}" does not support @upstream routing, so it cannot pin upstream "${routing.upstream}"`;
-	} else if (perCallModel.trim().startsWith(LEGACY_MODEL_ROLE_ALIAS_PREFIX)) {
-		reason = "per-call `model` takes no role aliases; pass the role's model shown by list_models";
-	}
-	return `No available model matches \`model\` ${requested}: ${reason}. Stop and report an unavailable model instead of substituting another or dropping \`model\`. ${LIST_MODELS_POINTER}`;
+	const reason = unmatchedPerCallModelReason(perCallModel, available, catalog, settings);
+	return `No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. Stop and report an unavailable model instead of substituting another or dropping \`model\`. ${LIST_MODELS_POINTER}`;
+}
+
+/** Whether `agent` is a session agent whose `^model:level` tag pins its effort, so it takes no per-call `model`. */
+export function hasUserTaggedEffort(agent: AgentDefinition, sessionAgents: readonly AgentDefinition[]): boolean {
+	return (
+		sessionAgents.includes(agent) &&
+		agent.thinkingLevel !== undefined &&
+		agent.thinkingLevel !== AUTO_THINKING &&
+		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true
+	);
 }
 
 /** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
@@ -456,14 +449,15 @@ function preflightPerCallModel(
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
 	const disabled = perCallModelDisabledReason(settings, request.invocationKind, selector);
 	if (disabled) fail(disabled);
+	const requested = JSON.stringify(selector);
 	if (hasModelOverride) {
 		fail(
-			`Per-call model conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override.`,
+			`Per-call model ${requested} conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override. ${LIST_MODELS_POINTER}`,
 		);
 	}
 	if (userTaggedEffort) {
 		fail(
-			`Per-call model conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
+			`Per-call model ${requested} conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort. ${LIST_MODELS_POINTER}`,
 		);
 	}
 	const selectorProblem = invalidModelSelectorReason(selector, "The call", {
@@ -521,7 +515,7 @@ function preflightPerCallModel(
  */
 const inflightDiscovery = new Map<string, { fn: typeof discoverAgents; promise: Promise<DiscoveryResult> }>();
 
-function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
+export function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
 	const fn = discoverAgents;
 	const policy = [isProviderEnabled("omp-plugins"), isProviderEnabled("claude-plugins")].join(",");
 	const key = `${path.resolve(cwd)}\0${policy}\0${JSON.stringify(extensionRoots ?? null)}`;
@@ -618,11 +612,7 @@ export async function resolveEffectiveSubagentPolicy(
 	const perCallSelector: unknown = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTagged = sessionAgents.includes(agent);
-	const userTaggedEffort =
-		userTagged &&
-		agent.thinkingLevel !== undefined &&
-		agent.thinkingLevel !== AUTO_THINKING &&
-		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
+	const userTaggedEffort = hasUserTaggedEffort(agent, sessionAgents);
 	const perCallModelGrants =
 		perCallSelector === undefined
 			? undefined
@@ -728,17 +718,22 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
-	if (policy.perCallModelGrants && !samePerCallModel(policy.modelOverride, replacement)) {
+	if (!policy.perCallModelGrants) return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	if (!samePerCallModel(policy.modelOverride, replacement)) {
 		const requested = (policy.modelOverride ?? []).join(", ");
 		throw new StructuredSubagentError(
 			"preflight",
 			`Per-call model ${requested} cannot be rerouted: a before_subagent_spawn extension replaced it with ${replacement.join(", ")}, but a per-call model runs as requested or not at all. ${LIST_MODELS_POINTER}`,
 		);
 	}
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	// The hook's level is ignored: the caller's exact selector stays, so its `:level` keeps precedence over `effort`.
+	return { ...policy, modelRoute: spawnResult.note };
 }
 
-/** Whether a spawn hook's `replacement` names the per-call `requested` model, ignoring a thinking-level suffix. */
+/**
+ * Whether a spawn hook's `replacement` names the per-call `requested` model, ignoring both thinking-level
+ * suffixes: the hook may route that model, but never decides its level.
+ */
 function samePerCallModel(requested: string[] | undefined, replacement: string[]): boolean {
 	if (requested?.length !== 1 || replacement.length !== 1) return false;
 	const [want, got] = [...requested, ...replacement].map(

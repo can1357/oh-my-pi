@@ -39,6 +39,7 @@ import { extractSessionInit, hasConversationalHistory, SessionManager } from "..
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
+	assertPerCallDispatchIdentity,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -518,6 +519,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
 							assertApprovedModel(model);
+							assertPerCallDispatchIdentity(model, init.perCallModelIdentity);
 							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
 						},
 					}

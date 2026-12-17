@@ -189,8 +189,10 @@ import { yieldSectionShapes } from "./yield-assembly";
 import {
 	assertPerCallModelApproved,
 	LIST_MODELS_POINTER,
+	offlinePerCallModelReason,
 	PerCallModelError,
 	type PerCallModelGrants,
+	unmatchedPerCallModelReason,
 } from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
@@ -5269,8 +5271,23 @@ interface DispatchModelGuardInputs {
 	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
 	allowedProvider: string | null | undefined;
 	perCallModelGrants: PerCallModelGrants | undefined;
+	/** The exact model a per-call child was resolved to, `@upstream` included; every dispatch must use it. */
+	perCallModelIdentity: string | undefined;
 	modelRegistry: ModelRegistry;
 	effortCeiling: ThinkingLevelCeiling | undefined;
+}
+
+/**
+ * Refuses a per-call worker's dispatch on any model but its requested `identity` (`@upstream` included).
+ * Approval alone admits the parent's and every role's model, so an in-session switch must not reroute.
+ */
+export function assertPerCallDispatchIdentity(model: Model, identity: string | undefined): void {
+	const dispatched = formatModelStringWithRouting(model);
+	if (dispatched !== identity) {
+		throw new PerCallModelError(
+			`Per-call model ${identity} cannot run as ${dispatched}: a per-call subagent runs on its requested model only. ${LIST_MODELS_POINTER}`,
+		);
+	}
 }
 
 /**
@@ -5279,12 +5296,13 @@ interface DispatchModelGuardInputs {
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
  */
 function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
-	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
+	const { allowedProvider, perCallModelGrants, perCallModelIdentity, modelRegistry, effortCeiling } = inputs;
 	return model => {
 		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 		}
 		if (perCallModelGrants) {
+			assertPerCallDispatchIdentity(model, perCallModelIdentity);
 			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
 			assertModelFitsTaskEffortCeiling(model, effortCeiling);
 		}
@@ -5793,8 +5811,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// A per-call caller learns why its exact model is missing rather than the generic offline error.
 			if (options.perCallModelGrants && !model) {
 				const reason = cfgOffline.get(settings)
-					? `offline mode (models.offline) allows only ${allowedProvider ? `the active provider "${allowedProvider}"` : "the caller's active provider, and it has none"}, and no available chat model there has this exact provider/model-id`
-					: "no available chat model has this exact provider/model-id";
+					? offlinePerCallModelReason(allowedProvider ?? null)
+					: unmatchedPerCallModelReason(
+							modelPatterns[0],
+							modelRegistry.getAvailable("all"),
+							modelRegistry.getAll(),
+							settings,
+						);
 				throw new PerCallModelError(
 					`Requested exact model ${modelPatterns.join(", ")} is unavailable: ${reason}. ${LIST_MODELS_POINTER}`,
 				);
@@ -6121,6 +6144,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								assertDispatchModel: createDispatchModelGuard({
 									allowedProvider,
 									perCallModelGrants,
+									perCallModelIdentity:
+										perCallModelGrants && model ? formatModelStringWithRouting(model) : undefined,
 									modelRegistry,
 									effortCeiling: taskCeiling,
 								}),
