@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `flattenLine` moved from `@oh-my-pi/pi-tui/text/sanitize` to `@oh-my-pi/pi-utils` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

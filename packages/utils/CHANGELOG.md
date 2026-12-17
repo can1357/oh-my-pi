@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `flattenLine`, which collapses every whitespace run to one space and trims, moved here from `@oh-my-pi/pi-tui/text/sanitize` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed
