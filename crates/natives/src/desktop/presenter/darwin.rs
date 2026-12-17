@@ -59,7 +59,9 @@ static PLACEMENT: parking_lot::Mutex<Option<Placement>> = parking_lot::Mutex::ne
 pub(in crate::desktop) fn cursor_anchor(id: u32, pid: u32) -> u32 {
 	match &*PLACEMENT.lock() {
 		Some(p) if p.target == id && p.owner == pid => p.panel,
-		_ => id,
+		// Our presenter holds the exclusive lease, but on a different target.
+		Some(_) => id,
+		None => 0,
 	}
 }
 
@@ -120,9 +122,7 @@ impl Native {
 			.map_err(|e| DesktopError::internal(format!("cannot launch annotation presenter: {e}")))?;
 		let mut surface =
 			Self { child, frames: None, writer: None, window: 0, _directory: directory };
-		*PLACEMENT.lock() = a
-			.window
-			.map(|_| Placement { target: window, owner: pid, panel: 0 });
+		*PLACEMENT.lock() = Some(Placement { target: window, owner: pid, panel: 0 });
 		let input = surface
 			.child
 			.stdin
