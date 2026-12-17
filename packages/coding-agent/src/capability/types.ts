@@ -33,6 +33,8 @@ export interface LoadContext {
 	cwd: string;
 	/** User home directory */
 	home: string;
+	/** Absolute XDG config directory for this load; unset uses home/.config */
+	xdgConfigHome?: string;
 	/** Git repository root (directory containing .git), or null if not in a repo */
 	repoRoot: string | null;
 	/**
