@@ -1037,6 +1037,31 @@ describe("per-call model preflight", () => {
 		expect(dispatched).toEqual([]);
 	});
 
+	it("lifts a user tag's pin for a per-call model, which a spawn hook still cannot reroute, even back to the tag", async () => {
+		mockDiscovery();
+		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/agent-own"] };
+		const dispatched = captureDispatch();
+		const spawnTagged = (reroute: string) => {
+			const parent = perCallSession({ config: REVIEW, sessionAgents: [tagged] });
+			parent.emitBeforeSubagentSpawn = async () => ({ model: reroute });
+			return runStructuredSubagent(request({ session: parent, agent: "m1", perCallModel: "mock/target:high" }));
+		};
+
+		await spawnTagged("mock/target:high");
+		const error = await spawnTagged("mock/agent-own").catch((cause: unknown) => cause);
+
+		expect(dispatched).toHaveLength(1);
+		expect(dispatched[0]).toMatchObject({
+			modelOverride: ["mock/target:high"],
+			callerSelectedModel: true,
+			pinnedModel: false,
+		});
+		expect(error).toMatchObject({
+			kind: "preflight",
+			message: `Per-call model mock/target:high cannot be rerouted: a before_subagent_spawn extension replaced it with mock/agent-own, but a per-call model runs as requested or not at all. ${POINTER}`,
+		});
+	});
+
 	it.each([
 		["changes its level", "mock/target:low"],
 		["drops its level", "mock/target"],

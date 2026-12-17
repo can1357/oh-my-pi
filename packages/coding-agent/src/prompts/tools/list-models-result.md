@@ -3,7 +3,7 @@ Your model: {{ activeModel }}
 {% endif %}
 Agents (agent: model it runs on now):
 {% for agent in agents %}
-  {{ agent.name }}{% if agent.source != "bundled" %} [{{ agent.source }}]{% endif %}: {{ agent.model | default("your model") }}{% if agent.modelRole %} ({{ agent.modelRole }}{% if agent.unavailable %} has no usable model{% endif %}){% elif agent.unavailable %} (its configured model is unavailable){% endif %}
+  {{ agent.name }}{% if agent.source != "bundled" %} [{{ agent.source }}]{% endif %}: {% if agent.unavailableReason %}{{ agent.pinnedModel }} (pinned; unavailable: {{ agent.unavailableReason }}, spawn fails){% else %}{{ agent.model | default("your model") }}{% if agent.modelRole %} ({{ agent.modelRole }}{% if agent.unavailable %} has no usable model{% endif %}){% elif agent.unavailable %} (its configured model is unavailable){% endif %}{% endif %}
 {% endfor %}
 {% if not agents %}
   (none)
@@ -38,4 +38,10 @@ Allowlist (task.perCallModelAllow): {{ allowlist | join(", ") }}
 {% endif %}
 {% else %}
 An operator enables it with `task.perCallModel: on` (or `eval` for eval calls only) in the user config (~/.omp/agent/config.yml); project settings cannot.
+{% endif %}
+{% if modelFacts %}
+Model facts:
+{% for model in modelFacts %}
+  {{ model.identity }}: {% for fact in model.facts %}{{ ", " if not loop.first }}{% if fact.kind == "intelligence" %}intelligence {{ fact.value }}{% elif fact.kind == "tps" %}~{{ fact.value }} tok/s{% elif fact.kind == "price" %}${{ fact.input }}/${{ fact.output }} per 1M in/out{% else %}{{ fact.value }} context{% endif %}{% endfor %}
+{% endfor %}
 {% endif %}

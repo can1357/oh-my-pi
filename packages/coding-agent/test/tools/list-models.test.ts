@@ -52,6 +52,12 @@ const userAgents = [
 ];
 const projectAgents = [agentFile("/repo/.omp/agents/local.md", "local", "mock/missing-model", "project")];
 
+/** The output above its trailing `Model facts:` section. */
+function withoutModelFacts(text: string): string {
+	const facts = text.indexOf("\nModel facts:\n");
+	return facts < 0 ? text : text.slice(0, facts);
+}
+
 const ENABLE_PER_CALL =
 	"An operator enables it with `task.perCallModel: on` (or `eval` for eval calls only) in the user config (~/.omp/agent/config.yml); project settings cannot.";
 
@@ -180,7 +186,7 @@ describe("list_models", () => {
 			modelRoles: { smol: "mock/fast" },
 		});
 		const { text, details } = await listModels(settings);
-		expect(text).toEndWith(
+		expect(withoutModelFacts(text)).toEndWith(
 			[
 				"Per-call model: task on, eval on (task.perCallModel: on)",
 				"Approved per-call `model` values:",
@@ -320,6 +326,51 @@ describe("list_models", () => {
 		expect(text.split("\n")).toContain("  tagged-now: mock/fast");
 	});
 
+	it("lists a user-tagged agent whose model cannot run as a failed spawn, never the caller's model", async () => {
+		discover();
+		const task = loadBundledAgents().find(agent => agent.name === "task")!;
+		const tag = (name: string, model: string): AgentDefinition => ({
+			...task,
+			name,
+			model: [model],
+			thinkingLevel: undefined,
+		});
+		const signedOut = createMockModel({ id: "big", provider: "other" });
+		const withSignedOut = {
+			...mockRegistry([...chat, signedOut]),
+			getApiKey: async (model: typeof strong) => (model.provider === "other" ? undefined : "key"),
+		};
+		const { text, details } = await listModels(
+			// An operator override replaces the tag's selector and lifts the pin, so `m3` falls back as before.
+			Settings.isolated({ "task.agentModelOverrides": { m3: "mock/missing-model" } }),
+			{
+				registry: withSignedOut as unknown as typeof registry,
+				session: {
+					getSessionAgents: () => [
+						tag("m1", "mock/missing-model"),
+						tag("m2", "other/big"),
+						tag("m3", "other/big"),
+						tag("m4", "mock/fast"),
+					],
+				},
+			},
+		);
+		const lines = text.split("\n");
+		expect(lines).toContain(
+			"  m1: mock/missing-model (pinned; unavailable: not an available model; its provider may be signed out or disabled, spawn fails)",
+		);
+		expect(lines).toContain(
+			"  m2: other/big (pinned; unavailable: no usable credentials; `/login other` signs the provider in again, spawn fails)",
+		);
+		expect(lines).toContain("  m3: your model (its configured model is unavailable)");
+		expect(lines).toContain("  m4: mock/fast");
+		expect(details.agents.find(agent => agent.name === "m2")).toMatchObject({
+			pinnedModel: "other/big",
+			unavailable: true,
+		});
+		expect(details.agents.find(agent => agent.name === "m2")?.model).toBeUndefined();
+	});
+
 	it("omits the agent a spawn refuses as recursion (PI_BLOCKED_AGENT)", async () => {
 		discover();
 		const previous = Bun.env.PI_BLOCKED_AGENT;
@@ -369,15 +420,65 @@ describe("list_models", () => {
 		});
 		const { text, details } = await listModels(settings);
 		expect(text).toContain("Per-call model: task off, eval on (task.perCallModel: eval)\n");
-		expect(text).toEndWith("\nAllowlist (task.perCallModelAllow): mock/fast");
+		expect(withoutModelFacts(text)).toEndWith("\nAllowlist (task.perCallModelAllow): mock/fast");
 		expect(text).not.toContain("(your model)");
 		expect(details.parentModel).toBeUndefined();
+	});
+
+	it("ends with each listed model's catalog facts once, omitting facts the catalog lacks", async () => {
+		discover();
+		const rich = Object.assign(
+			createMockModel({
+				id: "rich",
+				cost: { input: 0.3, output: 1.2, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 400_000,
+			}),
+			{ int: 48.4, tps: 210.4 },
+		);
+		const partial = Object.assign(createMockModel({ id: "partial", contextWindow: 32_000 }), { int: 31.6 });
+		const bare = createMockModel({ id: "bare", contextWindow: 0 });
+		// Approved but on a disabled provider: named only as an approved selector.
+		const remote = Object.assign(createMockModel({ id: "remote", provider: "other", contextWindow: 1_000_000 }), {
+			tps: 8.04,
+		});
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			disabledProviders: ["other"],
+			modelRoles: { smol: "mock/rich", slow: "mock/partial", reviewer: "mock/bare", review: "other/remote" },
+		});
+		const { text, details } = await listModels(settings, {
+			registry: mockRegistry([...chat, rich, partial, bare], [remote]),
+		});
+		const lines = text.split("\n");
+		expect(lines).toContain("  @smol: mock/rich (configured)");
+		expect(lines).toContain("  @reviewer: mock/bare (configured)");
+		expect(lines).toContain("  mock/rich (@smol)");
+		const facts = text.slice(text.indexOf("\nModel facts:\n") + 1).split("\n");
+		expect(facts[0]).toBe("Model facts:");
+		expect(facts).toContain("  mock/rich: intelligence 48, ~210 tok/s, $0.3/$1.2 per 1M in/out, 400k context");
+		expect(facts).toContain("  mock/partial: intelligence 32, 32k context");
+		expect(facts).toContain("  other/remote: ~8.0 tok/s, 1m context");
+		expect(facts).toContain("  mock/strong: 200k context");
+		expect(facts.filter(line => line.startsWith("  mock/rich:"))).toHaveLength(1);
+		expect(facts.join("\n")).not.toContain("mock/bare");
+		expect(details.models["mock/rich"]).toStrictEqual({
+			intelligence: 48.4,
+			tps: 210.4,
+			cost: { input: 0.3, output: 1.2 },
+			contextWindow: 400_000,
+		});
+		expect(details.models["mock/partial"]).toStrictEqual({ intelligence: 31.6, contextWindow: 32_000 });
+		expect(details.models["other/remote"]).toStrictEqual({ tps: 8.04, contextWindow: 1_000_000 });
+		expect(Object.hasOwn(details.models, "mock/bare")).toBe(false);
+		expect(Object.keys(details.models)).toHaveLength(facts.length - 1);
 	});
 
 	it("says per-call model is off and how an operator enables it", async () => {
 		discover();
 		const { text, details } = await listModels(Settings.isolated());
-		expect(text).toEndWith(`Per-call model: task off, eval off (task.perCallModel: off)\n${ENABLE_PER_CALL}`);
+		expect(withoutModelFacts(text)).toEndWith(
+			`Per-call model: task off, eval off (task.perCallModel: off)\n${ENABLE_PER_CALL}`,
+		);
 		expect(text).not.toContain("Approved per-call");
 		expect(details.perCallModel).toEqual({ task: false, eval: false, setting: "off" });
 	});
@@ -393,7 +494,7 @@ describe("list_models", () => {
 		try {
 			const { text, details } = await listModels(settings);
 			expect(details.perCallModel).toEqual({ task: false, eval: false, setting: "off, project: on" });
-			expect(text).toEndWith(
+			expect(withoutModelFacts(text)).toEndWith(
 				`Per-call model: task off, eval off (task.perCallModel: off, project: on)\n${ENABLE_PER_CALL}`,
 			);
 		} finally {
