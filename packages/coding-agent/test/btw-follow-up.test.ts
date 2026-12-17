@@ -899,3 +899,35 @@ describe("BTW follow-up composer", () => {
 		expect(h.onCancel).not.toHaveBeenCalled();
 	});
 });
+
+describe("BTW follow-up push-to-talk where Tern reports holds", () => {
+	it("lists the keys while a follow-up is open, takes back the space a held Space typed, then starts and stops", () => {
+		const events: string[] = [];
+		const model = new BtwHistoryModel({
+			records: [topicRecord("hold-root", "Original question", "Original answer", 1)],
+			onClose: () => {},
+			onCopy: () => {},
+			onCancel: () => {},
+			canFollowUp: () => true,
+			onFollowUp: async () => true,
+			terminalRows: () => 30,
+			spaceHold: () => ({
+				enabled: () => true,
+				hosted: () => true,
+				onStart: () => events.push("start"),
+				onEnd: () => events.push("end"),
+			}),
+		});
+		expect(model.holdKeys()).toBeUndefined();
+		model.openFollowUp("hold-root");
+		expect(model.holdKeys()).toEqual(["space"]);
+		model.paste("Why");
+		model.key(keyEvent("space"));
+		expect(model.composer?.draft.text).toBe("Why ");
+		model.hold("space", true);
+		expect(model.composer?.draft.text).toBe("Why");
+		model.hold("space", false);
+		expect(events).toEqual(["start", "end"]);
+		model.dispose();
+	});
+});
