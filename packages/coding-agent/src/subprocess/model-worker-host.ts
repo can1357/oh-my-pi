@@ -223,14 +223,15 @@ export class ModelWorkerHost<
 			try {
 				const open = await connection;
 				await open.serial.run(() => this.#alignKeep(open));
+				return;
 			} catch {
-				// Never connected; nothing to align.
+				// The open rejected (e.g. attach failed after recording #lastUnit): fall through to the last unit.
 			}
-			return;
 		}
 		const last = this.#lastUnit;
+		const latest = this.#keepLoaded;
 		// Without a tunnel this host holds no lease on the unit; unkeep only when nobody else leases it either.
-		if (last) await this.#callKeep(last.daemon, last.unitId, keepLoaded, keepLoaded ? undefined : 0);
+		if (last && latest !== undefined) await this.#callKeep(last.daemon, last.unitId, latest, latest ? undefined : 0);
 	}
 
 	/** Register a pending request. */

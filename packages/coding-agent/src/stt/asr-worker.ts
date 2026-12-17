@@ -160,6 +160,8 @@ interface ModelUse {
 }
 
 const uses = new Map<SttModelKey, ModelUse>();
+/** Retirements in flight: their models already left `models`, but their memory is not released yet. */
+const retirements = new Set<Promise<void>>();
 
 /** Mark `modelKey` used and keep it loaded until the matching {@link releaseModel}. */
 function holdModel(modelKey: SttModelKey): void {
@@ -185,17 +187,22 @@ function releaseModel(modelKey: SttModelKey): void {
  */
 async function retireUnusedModels(current: SttModelKey, transport: SttTransport): Promise<void> {
 	const now = performance.now();
-	const retiring: Promise<void>[] = [];
 	for (const [modelKey, loaded] of models) {
 		if (modelKey === current) continue;
 		const use = uses.get(modelKey);
 		if (use && (use.holds > 0 || now - use.usedAt < UNUSED_MODEL_MS)) continue;
 		models.delete(modelKey);
 		uses.delete(modelKey);
-		// The release must run after `unloadModel` returned: its frame still references the model.
-		retiring.push(unloadModel(modelKey, loaded, transport).then(() => releaseNativeMemory(transport)));
+		// The release must run after `unloadModel` returned: its frame still references the model. Share the
+		// promise so a concurrent request arriving after `models.delete` still waits for the memory to leave.
+		const retirement = unloadModel(modelKey, loaded, transport)
+			.then(() => releaseNativeMemory(transport))
+			.finally(() => {
+				retirements.delete(retirement);
+			});
+		retirements.add(retirement);
 	}
-	await Promise.all(retiring);
+	if (retirements.size > 0) await Promise.all(retirements);
 }
 
 /** Release what a loaded model holds explicitly; a sherpa recognizer has no such call and goes with its last reference. */

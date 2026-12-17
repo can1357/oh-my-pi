@@ -5,9 +5,9 @@
  * Time is controlled with fake timers; waiting on the worker's exit is event-driven through its tunnel closing.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { ModuleClient, ModuleTunnel } from "../../src/daemon/module";
 import {
 	encodeFrame,
@@ -94,8 +94,8 @@ function connection(): UnitConnection & { closed: boolean } {
 }
 
 async function startTable(): Promise<{ table: UnitTable; client: UnitConnection & { closed: boolean } }> {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-speech-keep-"));
-	const store = DaemonStore.open(path.join(dir, "daemon.db"));
+	const dir = await TempDir.create("daemon-speech-keep-");
+	const store = DaemonStore.open(dir.join("daemon.db"));
 	const table = new UnitTable({
 		store,
 		modules: [speechModule],
@@ -105,7 +105,7 @@ async function startTable(): Promise<{ table: UnitTable; client: UnitConnection 
 	});
 	await table.start();
 	cleanups.push(
-		() => fs.rmSync(dir, { recursive: true, force: true }),
+		() => dir.remove(),
 		() => store.close(),
 		() => table.shutdown(),
 	);
