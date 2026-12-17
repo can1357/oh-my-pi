@@ -919,7 +919,10 @@ export interface WrappedTransition {
 }
 
 /** What a key does on the deck. */
-export type WrappedKeyAction = "next" | "prev" | "pause" | "mute" | "star" | "share" | "close";
+export type WrappedKeyAction = "next" | "prev" | "pause" | "mute" | "star" | "share" | "video" | "close";
+
+/** What the deck's share is saved as: an animated GIF (`g`), or an MP4 with the keygen tune (`v`). */
+export type WrappedShareFormat = "gif" | "mp4";
 
 /** The deck action of key `id`, if it has one. */
 export function wrappedKeyAction(id: string): WrappedKeyAction | undefined {
@@ -940,6 +943,8 @@ export function wrappedKeyAction(id: string): WrappedKeyAction | undefined {
 			return "star";
 		case "g":
 			return "share";
+		case "v":
+			return "video";
 		case "escape":
 		case "q":
 			return "close";
@@ -955,15 +960,15 @@ export interface WrappedDeckOptions {
 	readonly now?: () => number;
 	/** The deck was asked to close (esc, q). */
 	readonly onClose?: () => void;
-	/** Ids of the cards that can go in a share GIF (default: none can). */
+	/** Ids of the cards that can be shared (default: none can). */
 	readonly shareable?: ReadonlySet<string>;
-	/** Save the cards `ids` (in deck order) as a GIF (`g`); report the outcome with {@link WrappedDeck.say}. */
-	readonly onShare?: (ids: readonly string[]) => void;
+	/** Save the cards `ids` (in deck order) as a GIF (`g`) or a video (`v`); report the outcome with {@link WrappedDeck.say}. */
+	readonly onShare?: (ids: readonly string[], format: WrappedShareFormat) => void;
 }
 
 /**
  * The presentation's state: the card shown, the auto-advance timer (paused and resumed where it stopped), the
- * card change animating, mute, the cards starred for the share GIF and a passing notice. It stops on the last card.
+ * card change animating, mute, the cards starred for sharing and a passing notice. It stops on the last card.
  */
 export class WrappedDeck {
 	readonly cards: readonly WrappedCard[];
@@ -977,7 +982,7 @@ export class WrappedDeck {
 	readonly #music: MusicHandle | undefined;
 	readonly #onClose: (() => void) | undefined;
 	readonly #shareable: ReadonlySet<string>;
-	readonly #onShare: ((ids: readonly string[]) => void) | undefined;
+	readonly #onShare: ((ids: readonly string[], format: WrappedShareFormat) => void) | undefined;
 	/** When the shown card's timer started, moved forward by the time spent paused. */
 	#shownAt: number;
 	#pausedAt: number | undefined;
@@ -1004,7 +1009,7 @@ export class WrappedDeck {
 	readonly muted: Accessor<boolean> = () => this.#muted();
 	/** The card change animating, if any. */
 	readonly transition: Accessor<WrappedTransition | undefined> = () => this.#transition();
-	/** Ids of the cards starred for the share GIF. */
+	/** Ids of the cards starred for sharing. */
 	readonly starred: Accessor<ReadonlySet<string>> = () => this.#starred();
 	/** The passing notice, if one is up. */
 	readonly notice: Accessor<string | undefined> = () => this.#notice();
@@ -1069,11 +1074,11 @@ export class WrappedDeck {
 		this.#music?.setMuted(muted);
 	}
 
-	/** Star the shown card for the share GIF, or unstar it; a card showing private text cannot be starred. */
+	/** Star the shown card for sharing, or unstar it; a card showing private text cannot be starred. */
 	toggleStar(): void {
 		const id = this.card().id;
 		if (!this.#shareable.has(id)) {
-			this.say("This card shows your own words, so it stays out of the GIF");
+			this.say("Your own words stay out of both GIFs and videos");
 			return;
 		}
 		const starred = new Set(this.#starred());
@@ -1081,25 +1086,27 @@ export class WrappedDeck {
 		this.#starred.set(starred);
 		this.say(
 			starred.size === 0
-				? "No cards starred: g saves the card shown"
-				: `★ ${starred.size} starred · g saves ${starred.size === 1 ? "it" : "them"} as a GIF`,
+				? "No stars · save this card: g for GIF, v for video"
+				: `★ ${starred.size} starred · g saves ${starred.size === 1 ? "it" : "them"} as a GIF, v as a video`,
 		);
 	}
 
-	/** Save the starred cards, or the shown one when none is starred, as a GIF. */
-	share(): void {
+	/** Save the starred cards, or the shown one when none is starred, as a GIF or a video. */
+	share(format: WrappedShareFormat = "gif"): void {
 		if (!this.#onShare) return;
 		const starred = this.#starred();
 		const ids = starred.size > 0 ? this.cards.filter(card => starred.has(card.id)).map(card => card.id) : [];
 		if (ids.length === 0) {
 			const id = this.card().id;
 			if (!this.#shareable.has(id)) {
-				this.say("This card shows your own words: star others with s, then save them with g");
+				this.say(
+					`This card shows your own words: star others with s, then save them with ${format === "gif" ? "g" : "v"}`,
+				);
 				return;
 			}
 			ids.push(id);
 		}
-		this.#onShare(ids);
+		this.#onShare(ids, format);
 	}
 
 	/** Show `text` as the deck's notice for a few seconds, or until the next notice when `hold`. */
@@ -1125,6 +1132,7 @@ export class WrappedDeck {
 		else if (action === "mute") this.toggleMute();
 		else if (action === "star") this.toggleStar();
 		else if (action === "share") this.share();
+		else if (action === "video") this.share("mp4");
 		else this.#onClose?.();
 	}
 
