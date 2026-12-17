@@ -2533,7 +2533,7 @@ async function streamAssistantResponse(
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
-			config.onModelCallDispatch?.();
+			config.onModelCallDispatch?.(llmContext);
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,

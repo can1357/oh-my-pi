@@ -10,7 +10,7 @@ it("keeps apply-patch targets when unchanged source contains a sloppy marker", (
 
 it("keeps only sloppy targets when the replacement quotes apply-patch headers", () => {
 	const input =
-		'@@:begin\n@@:open "target.txt"\n@@:find\nold\n@@:rep\n*** Edit File: literal.txt\n*** Update File: literal.txt\n*** Move to: literal-move.txt\n\\@@:open escaped.txt\n @@:open indented.txt\n@@:OPEN wrong-case.txt\n@@:end';
+		'@@:open "target.txt"\n@@:find\nold\n@@:rep\n*** Edit File: literal.txt\n*** Update File: literal.txt\n*** Move to: literal-move.txt\n\\@@:open escaped.txt\n @@:open indented.txt\n@@:OPEN wrong-case.txt\n*** End Patch';
 	expect(getEditInputPaths(input)).toEqual(["target.txt"]);
 });
 

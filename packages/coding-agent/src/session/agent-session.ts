@@ -124,6 +124,7 @@ import {
 	stringProperty,
 	toError,
 	untilAborted,
+	VERSION,
 	withTimeout,
 	spillUrl,
 	withFileLock,
@@ -137,6 +138,8 @@ import {
 	type MentionChipHost,
 	obfuscateRichText,
 	parseTypedRichText,
+	maskAtoms,
+	unmaskAtoms,
 	richTextToLlmText,
 	richTextToPlainCopy,
 	SessionAtomRefs,
@@ -730,7 +733,7 @@ import type { UsageLimitState } from "./usage-limit";
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
-import { resolveSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
+import { isSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
 import {
 	PromptScheduler,
 	resolveRateLimitResetAt,
@@ -1527,6 +1530,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/**
+	 * Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
+	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
+	 */
+	readonly #waveClaims = new Map<string, { generation: number; receipt: Promise<void> }>();
+	/**
+	 * Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again.
+	 * Maps job id to the queued job generation: a reused job id's new run is not the queued one.
+	 */
+	readonly #waveQueued = new Map<string, number>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
 	#passiveCutoff = 0;
 
@@ -1580,11 +1593,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
 	#inFlightFold: HeadFold | undefined;
 	/**
-	 * Sanctioned moves of the request prefix so far: forced events, folds, provider latches, model
-	 * swaps, transcript changes and message-layer rewrites. The payload assertion and the transforms
-	 * that keep a sent form ({@link sentFormEpoch}) read it.
+	 * Sanctioned moves of every model's request prefix so far: forced events, transcript changes and
+	 * message-layer rewrites. With {@link #modelPrefixEpochs}, the epoch the transforms that keep a sent
+	 * form read ({@link sentFormEpochFor}).
 	 */
 	#prefixEpoch = 0;
+	/** Sanctioned moves of one model's prefix ({@link cacheModelKey}): its head folds and provider latches. */
+	readonly #modelPrefixEpochs = new Map<string, number>();
+	/** {@link cacheModelKey} of the model a dispatched request awaits a reply from: its cache is being written. */
+	#replyPendingFor: string | undefined;
+	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold. */
+	#replySettled = false;
 	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
 	#persistedHeadMemo:
 		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
@@ -3315,7 +3334,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memoryBackendSession: () => this,
 			forcedSeq: () => this.#forcedHeadSeq,
 			headFoldAllowed: (modelKey, foldedAtSeq) =>
-				foldedAtSeq < this.#forcedHeadSeq || !this.#promptCacheWarmFor(modelKey),
+				foldedAtSeq < this.#forcedHeadSeq ||
+				this.#promptCachePersistentFor(modelKey) ||
+				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
 			onHeadFolded: fold => this.#onHeadFolded(fold),
 			persistedHead: model => this.#persistedHeadFor(model),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
@@ -3411,6 +3432,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnModelCallDispatch(() => {
 			this.#persistFoldedHead();
 			this.#tools.markHeadSent();
+			const model = this.agent.state.model;
+			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
 		this.#secrets =
 			config.secrets ??
@@ -3584,6 +3607,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscator: () => this.#obfuscator,
 			imageDescriptions: config.imageDescriptions,
 			providerSessionState: this.#providerSessionState,
+			observeProviderLatches: options => this.observeProviderLatches(options),
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
@@ -4157,6 +4181,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#agentId;
 	}
 
+	/** `"sub"` for a task subagent's session, else `"main"`. */
+	get agentKind(): "main" | "sub" {
+		return this.#agentKind;
+	}
+
 	/** Main session whose tree work spawned by this session joins. */
 	getSpawnRootSessionId(): string | undefined {
 		return this.#evalToolSession ? spawnRootSessionId(this.#evalToolSession) : this.sessionId;
@@ -4486,6 +4515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// queued, so a prior session's background job cannot inject into the next
 		// transcript.
 		this.#asyncDeliveryEpoch += 1;
+		this.#waveClaims.clear();
 		this.yieldQueue.clear("async-result");
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
 		this.yieldQueue.clear("passive-job-result");
@@ -4812,22 +4842,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
-			throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
-		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
+		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
+		if (!entry) return;
 		const passive = job?.holdsRun === false;
 		const delivery = this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>(
 			passive ? "passive-job-result" : "async-result",
-			{
-				jobId,
-				result: formatted,
-				job,
-				durationMs,
-				epoch,
-			},
+			entry,
 		);
 		if (!passive) return delivery;
 		try {
@@ -4837,6 +4858,133 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 			throw error;
 		}
+	}
+
+	/**
+	 * One formatted async-result entry; undefined once the session, its generation, or the delivery moved on.
+	 * `checkSuppressed: false` leaves the watch/acknowledgement check to the caller (see {@link #deliverWave}).
+	 */
+	async #asyncResultEntry(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		text: string,
+		job: AsyncJob | undefined,
+		epoch: number,
+		checkSuppressed = true,
+	): Promise<AsyncResultEntry | undefined> {
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
+		if (this.#isDisposed) return;
+		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
+			throw new Error(CLOSED_ASYNC_DELIVERY);
+		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
+			throw new Error(yieldQueueStaleMessage("async-result"));
+		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+		return { jobId, result: formatted, job, durationMs, epoch };
+	}
+
+	/**
+	 * A released `wake: "all"` wave queues one delivery per member; formatting each on its own could reorder them,
+	 * or split them across follow-ups when an artifact write outlasts the idle window. The first member to arrive
+	 * formats every member still owed and enqueues them together in registration order; the others take the
+	 * receipts it left them.
+	 */
+	async #deliverWave(manager: AsyncJobManagerApi, job: AsyncJob, text: string, epoch: number): Promise<void> {
+		// The release queues its members synchronously, so one microtask later every one of them is pending.
+		await Promise.resolve();
+		const claimed = this.#waveClaims.get(job.id);
+		if (claimed) {
+			this.#waveClaims.delete(job.id);
+			if (claimed.generation === job.generation) return claimed.receipt;
+		}
+		if (this.#isDisposed) return;
+		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
+		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
+		// Job rows list in registration order; this member reads as the row its delivery carries.
+		const members = manager
+			.getAllJobs({ ownerId: job.ownerId })
+			.filter(
+				member =>
+					member.id === job.id ||
+					(member.deliveryGroup === job.deliveryGroup &&
+						this.#waveClaims.get(member.id)?.generation !== member.generation &&
+						this.#waveQueued.get(member.id) !== member.generation &&
+						manager.isDeliveryPending(member.id) &&
+						!manager.isDeliverySuppressed(member.id)),
+			)
+			.map(member => (member.id === job.id ? job : member));
+		if (!members.includes(job)) members.unshift(job);
+		const receipts = members.map(member => {
+			const receipt = Promise.withResolvers<void>();
+			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
+			receipt.promise.catch(() => {});
+			if (member !== job)
+				this.#waveClaims.set(member.id, { generation: member.generation, receipt: receipt.promise });
+			return receipt;
+		});
+		const entries = await Promise.allSettled(
+			members.map(member => {
+				const result = member === job ? text : member.status === "completed" ? member.resultText : member.errorText;
+				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch, false);
+			}),
+		);
+		// Receipts before `next` are settled or handed to the yield queue.
+		let next = 0;
+		try {
+			// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
+			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
+			// or comes back when the watch ends, and the next batch collects them together.
+			const deferred = members.some(
+				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
+			);
+			for (; next < entries.length; next++) {
+				const settled = entries[next]!;
+				const index = next;
+				const { resolve, reject } = receipts[index]!;
+				if (settled.status === "rejected") {
+					reject(settled.reason);
+					continue;
+				}
+				const entry = settled.value;
+				if (deferred) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				if (!entry) {
+					resolve();
+					continue;
+				}
+				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
+				if (manager.isDeliverySuppressed(entry.jobId)) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				const generation = members[index]!.generation;
+				this.#waveQueued.set(entry.jobId, generation);
+				this.yieldQueue
+					.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
+					.finally(() => {
+						if (this.#waveQueued.get(entry.jobId) === generation) this.#waveQueued.delete(entry.jobId);
+					})
+					.then(resolve, reject);
+			}
+			// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.
+			for (const member of members) {
+				const claim = this.#waveClaims.get(member.id);
+				if (claim?.generation !== member.generation) continue;
+				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
+					this.#waveClaims.delete(member.id);
+			}
+		} catch (error) {
+			// A manager read failed (a worker's RPC can time out): settle every receipt not yet handed off and drop its
+			// claim, so each of those members' deliveries retries instead of awaiting a batch that never finishes.
+			for (let index = next; index < members.length; index++) {
+				const receipt = receipts[index]!;
+				receipt.reject(error);
+				const memberId = members[index]!.id;
+				if (this.#waveClaims.get(memberId)?.receipt === receipt.promise) this.#waveClaims.delete(memberId);
+			}
+		}
+		return receipts[members.indexOf(job)]!.promise;
 	}
 
 	/**
@@ -6002,9 +6150,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
 			this.requests.finish(event.message);
+			// The reply (or its error) settled: the branch's observation of it decides warmth from here.
+			this.#replyPendingFor = undefined;
+			this.#replySettled = true;
 		}
 		if (event.type === "agent_end") {
 			this.requests.release();
+			if (this.#replyPendingFor !== undefined) {
+				this.#replyPendingFor = undefined;
+				this.#replySettled = true;
+			}
 			// A model call the run captured but never sent leaves its head and fold as they were.
 			this.#tools.clearHeadInFlight();
 			this.#inFlightFold = undefined;
@@ -7777,17 +7932,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#unpersistedHead = fold;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
-		// already sent keeps its form.
-		if (fold.cause !== "tool-change") this.#prefixEpoch++;
+		// already sent keeps its form. A fold moves only its own model's prefix.
+		if (fold.cause !== "tool-change") {
+			const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
+			this.#moveModelPrefix(provider, modelId);
+		}
+	}
+
+	#moveModelPrefix(provider: string, modelId: string): void {
+		const key = cacheModelKey(provider, modelId);
+		this.#modelPrefixEpochs.set(key, (this.#modelPrefixEpochs.get(key) ?? 0) + 1);
 	}
 
 	/**
-	 * A message-layer forced event (`images.blockImages`, `images.noAutoResize`, sent-inline images
-	 * switched to references over the byte budget) rewrote how sent messages render from the next
-	 * request on: a sanctioned prefix move.
+	 * Whether `modelKey`'s model keeps its prompt cache without a lifetime: holding a change would wait
+	 * for a cold cache that never comes, so its head changes always fold at once.
 	 */
-	notePrefixRewrite(): void {
-		this.#prefixEpoch++;
+	#promptCachePersistentFor(modelKey: string): boolean {
+		const [provider = "", modelId = ""] = modelKey.split("\u0000");
+		const model = this.#modelRegistry.find(provider, modelId);
+		return model !== undefined && isPromptCachePersistent(model);
+	}
+
+	/**
+	 * Whether a dispatched request to `modelKey`'s model still awaits its reply, which writes the cache
+	 * under the head it sent. Not before the session's first request settled: tools and MCP servers
+	 * arriving at startup may still fold into the next request.
+	 */
+	#promptCacheBeingWritten(modelKey: string): boolean {
+		if (!this.#replySettled || this.#replyPendingFor === undefined) return false;
+		const [provider = "", modelId = ""] = modelKey.split("\u0000");
+		return this.#replyPendingFor === cacheModelKey(provider, modelId);
+	}
+
+	/**
+	 * A message-layer forced event rewrote how sent messages render from the next request on: a
+	 * sanctioned prefix move. With `model` (sent-inline images switched to references over its byte
+	 * budget) only that model's prefix moves; without (`images.blockImages`, `images.noAutoResize`) every model's.
+	 */
+	notePrefixRewrite(model?: Model): void {
+		if (model) this.#moveModelPrefix(model.provider, model.id);
+		else this.#prefixEpoch++;
 	}
 
 	/**
@@ -7816,7 +8001,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * hidden notice: the messages the images rode keep their bytes (see `ImageDescriptions`).
 	 */
 	#takeImageDescriptionNotice(): CustomMessage | undefined {
-		const late = this.#imageDescriptions?.takeLateDescriptions();
+		const model = this.model;
+		const late = model ? this.#imageDescriptions?.takeLateDescriptions(model) : undefined;
 		if (!late || late.length === 0) return undefined;
 		return {
 			role: "custom",
@@ -7828,9 +8014,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/**
+	 * `options` with its latch observer also reporting to {@link noteProviderLatch} when the request runs on
+	 * this session's provider state: a latch any request flips there (main turn, side request, advisor,
+	 * compaction) changes how every later request on it serializes. A request on its own state (the
+	 * auto-learn capture) moves nothing here.
+	 */
+	observeProviderLatches(options: SimpleStreamOptions): SimpleStreamOptions {
+		if (options.providerSessionState !== this.#providerSessionState) return options;
+		const observer = options.onProviderLatch;
+		return {
+			...options,
+			onProviderLatch: latch => {
+				this.noteProviderLatch(latch);
+				observer?.(latch);
+			},
+		};
+	}
+
 	/** A provider changed how it serializes unchanged input for the rest of its session: a sanctioned prefix move. */
 	noteProviderLatch(latch: ProviderLatch): void {
-		this.#prefixEpoch++;
+		this.#moveModelPrefix(latch.provider, latch.modelId);
 		if (latch.name === "additional-tools") this.#tools.noteToolCarryRefused(latch.provider, latch.modelId);
 		logger.debug("Provider latch moved the request prefix", { ...latch });
 	}
@@ -7845,6 +8049,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightFold = undefined;
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
 		const data: PersistedHeadData = {
+			version: VERSION,
 			modelKey: fold.modelKey,
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
@@ -7859,12 +8064,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The prefix epoch: moves at every sanctioned move of the request prefix. Request transforms
-	 * that pick a form for content already sent (image descriptions, blob references) keep their
-	 * first choice until it moves.
+	 * `model`'s prefix epoch: moves at every sanctioned move of that model's request prefix (its own
+	 * folds and latches, and moves of every model's). Request transforms that pick a form for content
+	 * already sent to it (image descriptions, blob references) keep their first choice until it moves,
+	 * so a switch back to a still-warm model resends what its cache holds.
 	 */
-	get sentFormEpoch(): number {
-		return this.#prefixEpoch;
+	sentFormEpochFor(model: Model): number {
+		return this.#prefixEpoch + (this.#modelPrefixEpochs.get(cacheModelKey(model.provider, model.id)) ?? 0);
 	}
 
 	/** A forced event: every head may fold at its next use, and the prefix may move. */
@@ -7874,15 +8080,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * `/refresh`: applies what the head would render now (held settings, skills, tools, and disk edits
-	 * no event reported) as a forced fold. False, with nothing moved, when the head is already current.
+	 * `/reload` on this session alone: reload its skills and commands, then {@link foldHead}. With
+	 * `keepCache` the reload only proposes the new head (held while the cache is warm) and returns false.
 	 */
-	async foldHead(): Promise<boolean> {
-		// Disk edits no event reported sit behind the discovery read cache until it is dropped.
-		resetCapabilities();
-		if (!(await this.#tools.liveHeadDiffers())) return false;
-		await this.forceHeadFold();
-		return true;
+	async reloadContext(keepCache = false): Promise<boolean> {
+		if (!keepCache) return await this.foldHead(() => this.refreshSkillsAndCommands());
+		await this.refreshSkillsAndCommands();
+		return false;
+	}
+
+	/**
+	 * `/reload tree`: {@link AgentSessionHandle.reloadContext} on every live descendant subagent,
+	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
+	 * Parked subagents are skipped; a revive builds its prompt from disk anyway.
+	 */
+	async reloadSubagents(keepCache = false): Promise<{ reloaded: number; changed: number; failed: string[] }> {
+		const registry = this.#agentRegistry;
+		const result = { reloaded: 0, changed: 0, failed: [] as string[] };
+		if (!registry || !this.#agentId) return result;
+		const refs = registry.list();
+		const byId = new Map(refs.map(ref => [ref.id, ref]));
+		// The registry does not enforce a tree (reclaimed ids, restored records), so stop on a repeated id.
+		const descends = (ref: AgentRef): boolean => {
+			const seen = new Set<string>([ref.id]);
+			for (let parent = ref.parentId; parent && !seen.has(parent); parent = byId.get(parent)?.parentId) {
+				if (parent === this.#agentId) return true;
+				seen.add(parent);
+			}
+			return false;
+		};
+		for (const ref of refs) {
+			const session = ref.session;
+			if (!session || ref.runsElsewhere || !descends(ref)) continue;
+			try {
+				if (await session.reloadContext(keepCache)) result.changed++;
+				result.reloaded++;
+			} catch (error) {
+				logger.warn("Subagent refresh failed", { id: ref.id, error: String(error) });
+				result.failed.push(ref.id);
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * `/reload`: applies what the head would render now (held settings, skills, tools, and disk edits
+	 * no event reported: prompt files, context files, rules, skills) as a forced fold, after `reload`
+	 * (the runtime's plugin/agent/command/MCP reload). False when the head the model gets is unchanged.
+	 * `reload` owns skill rediscovery, which also drops the discovery read cache that hides disk edits;
+	 * the default does only that.
+	 */
+	async foldHead(reload: () => Promise<void> = () => this.#tools.rediscoverSkills()): Promise<boolean> {
+		const before = this.#tools.committedHead;
+		// A reload may itself fold the head when a fold is free; the hash comparison below reports that.
+		await reload();
+		if (await this.#tools.liveHeadDiffers()) {
+			await this.forceHeadFold();
+			return true;
+		}
+		const after = this.#tools.committedHead;
+		return before?.promptHash !== after?.promptHash || before?.toolsHash !== after?.toolsHash;
 	}
 
 	/**
@@ -9208,7 +9465,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		cached.init = { ...init, systemPrompt: base, workPoolYieldItems: items.length > 0 ? [...items] : undefined };
+		// A worker keeps an (empty) item list between batches: a revival still knows it is one.
+		cached.init = {
+			...init,
+			systemPrompt: base,
+			workPoolYieldItems: items.length > 0 || init.workPoolYieldItems ? [...items] : undefined,
+		};
 		this.sessionManager.appendSessionInit(cached.init);
 	}
 
@@ -10920,6 +11182,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
+	/**
+	 * Expand `text` — typed as `richText` describes, or a command's rewrite of it — keeping the atoms
+	 * the user chose explicitly: they are masked so the expansion cannot mangle or re-resolve them.
+	 * Text that `expand` leaves as typed keeps its whole document.
+	 */
+	#expandKeepingAtoms(
+		text: string,
+		typed: string,
+		richText: readonly RichTextPart[] | undefined,
+		expand: (text: string) => string,
+	): { text: string; richText: readonly RichTextPart[] | undefined } {
+		if (richText === undefined) return { text: expand(text), richText: undefined };
+		// Commands and templates only expand `/…` text; a typed prompt has nothing to rewrite.
+		if (text === typed && !text.startsWith("/")) return { text, richText };
+		// The command name stays visible to the expander; only its arguments are masked.
+		const argsStart = text.startsWith("/") ? text.indexOf(" ") : 0;
+		const masked = argsStart === -1 ? undefined : maskAtoms(text, richText, argsStart);
+		const input = masked?.text ?? text;
+		const expanded = expand(input);
+		if (expanded === input && text === typed) return { text, richText };
+		if (!masked) return { text: expanded, richText: undefined };
+		const parts = unmaskAtoms(expanded, masked.atoms);
+		return { text: richTextToLlmText(parts), richText: parts };
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
@@ -11017,20 +11304,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					text = customResult;
 				}
 			}
-
-			// Try file-based slash commands (markdown files from commands/ directories)
-			// Only if text still starts with "/" (wasn't transformed by custom command)
-			if (text.startsWith("/")) {
-				text = expandSlashCommand(text, this.#slashCommands);
-			}
 		}
 
-		// Expand file-based prompt templates if requested
-		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
+		// File-based slash commands (markdown files from commands/ directories), only while the text
+		// still starts with "/" (not transformed away by a custom command), then prompt templates.
+		const expanded = this.#expandKeepingAtoms(
+			text,
+			typedText,
+			options?.synthetic ? undefined : options?.richText,
+			value => {
+				if (!expandPromptTemplates) return value;
+				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands) : value;
+				return expandPromptTemplate(command, [...this.#promptTemplates]);
+			},
+		);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
-			templated,
-			options?.synthetic || templated !== typedText ? undefined : options?.richText,
+			expanded.text,
+			expanded.richText,
 			!options?.synthetic && options?.attribution !== "agent",
 			{ images: options?.images, audios: options?.audios },
 		);
@@ -12095,7 +12386,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * subagent's transcript (shown to the operator, never sent to the model).
 	 *
 	 * Returns `true` when a command consumed `text`. Commands resolve through the
-	 * shared subagent table ({@link resolveSubagentCommand}), so the set matches
+	 * shared subagent table ({@link isSubagentCommand}), so the set matches
 	 * what a focused subagent view runs; TUI-only commands (no text `handle`) are
 	 * skipped here.
 	 */
@@ -12104,7 +12395,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!parsed) return false;
 		const command = lookupBuiltinSlashCommand(parsed.name);
 		if (!command?.handle) return false;
-		if (!resolveSubagentCommand(command.name, parsed.args)) return false;
+		if (!isSubagentCommand(command.name, parsed.args)) return false;
 		await command.handle(parsed, {
 			session: this,
 			sessionManager: this.sessionManager,
@@ -12119,7 +12410,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: () => this.refreshSkillsAndCommands(),
 		});
 		return true;
 	}
@@ -12321,14 +12612,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expanded = this.#expandKeepingAtoms(text, text, options?.richText, value =>
+			expandPromptTemplate(value, [...this.#promptTemplates]),
+		);
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		const preparing = this.#queueUserMessage(expanded, images, "steer", {
+		const preparing = this.#queueUserMessage(expanded.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
-			richText: expanded === text ? options?.richText : undefined,
+			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
@@ -12385,16 +12678,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expandedText =
-			options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expand = (value: string) =>
+			options?.expandPromptTemplates === false ? value : expandPromptTemplate(value, [...this.#promptTemplates]);
 		// Stamp before image preprocessing so a queued image follow-up measures
 		// from the operator's submission.
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
-			await this.#queueUserMessage(expandedText, images, "followUp", {
+			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
+			await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
-				richText: expandedText === text ? options?.richText : undefined,
+				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
@@ -12406,7 +12700,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
 		const normalizedImages = await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
+		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -12676,7 +12970,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The awaits above (image normalization) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
 			// queue with no loop left to drain it. Resuming here is a no-op while streaming and
-			// wakes/refreshs correctly once idle (see #resumeStrandedIrcAsides).
+			// wakes/folds correctly once idle (see #resumeStrandedIrcAsides).
 			this.#resumeStrandedIrcAsides();
 			return true;
 		}
@@ -12774,9 +13068,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await batch.prepare(async draft => {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
-			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
-			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
-			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
+			const expanded = this.#expandKeepingAtoms(
+				text,
+				text,
+				typeof draft === "string" ? undefined : draft.richText,
+				value => expandPromptTemplate(value, [...this.#promptTemplates]),
+			);
+			const input = await this.#prepareUserInput(expanded.text, expanded.richText, true, { deferMentions: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
@@ -13263,7 +13561,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptAdmitted?.();
 			// The image-normalization await above can span the run's settle, so the run may
 			// already be idle by the time the record lands in the aside queue with no loop
-			// left to drain it. Resuming here is a no-op while streaming and wakes/refreshs
+			// left to drain it. Resuming here is a no-op while streaming and wakes/folds
 			// correctly once idle, matching #queueUserMessage's aside branch.
 			this.#resumeStrandedIrcAsides();
 			return true;
@@ -14101,11 +14399,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Replace the pooled-turn yield contract. The `yield` schema is the same for every nonempty
-	 * contract, and each batch message states its protocol, so a batch change is only a head
-	 * proposal: it folds when free and is held while the cache is warm. Entering or leaving pooled
-	 * mode (no items ↔ some) swaps the `yield` schema itself, which live calls are validated
-	 * against: that is a forced fold, so the declared schema never disagrees with the live one.
+	 * Replace the pooled-turn yield contract. The `yield` schema is one shape in and out of pooled
+	 * mode (its item number optional, the call checked against the live mode), and each batch message
+	 * states its protocol, so any contract change, entering or leaving pooled mode included, is only a
+	 * head proposal: it folds when free and is held while the cache is warm.
 	 */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {
 		// Publish the new contract synchronously: prompt dispatchers (IRC wakes,
@@ -14119,9 +14416,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return this.#workPoolYieldTransition;
 		}
 		this.#workPoolYieldItems = items.map(item => ({ ...item }));
-		const modeChanged = (current.length === 0) !== (items.length === 0);
 		const run = this.#workPoolYieldTransition.then(async () => {
-			await (modeChanged ? this.forceHeadFold() : this.proposeHeadRefresh());
+			await this.proposeHeadRefresh();
 			// Persist the contract now: a batch-end clear makes no model call, and a
 			// cold revival must not restore the finished batch's items. Only once a
 			// model call has resolved this transcript's session_init; before that,
@@ -16106,7 +16402,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.agent.setModel(model);
-		if (isChanging) this.#prefixEpoch++;
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config
@@ -16648,7 +16943,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): { context: Context; options: SimpleStreamOptions } {
 		const policy = this.conversationReasoningPolicy(model);
 		const prepared: SimpleStreamOptions = {
-			...options,
+			...this.observeProviderLatches(options),
 			promptCacheKey: options.promptCacheKey ?? this.getPromptCacheKeyForModel(model),
 			forceReasoningOff: policy.forceReasoningOff || options.forceReasoningOff,
 			omitDemotedReasoning: policy.omitDemotedReasoning || options.omitDemotedReasoning,
@@ -19485,7 +19780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * active selector post-discovery and, when its context window changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
-	 * append-only state before `model_changed` notifies the status line and RPC
+	 * the head before `model_changed` notifies the status line and RPC
 	 * subscribers. Issue #10488.
 	 */
 	async #rebindActiveModelAfterModelDiscovery(): Promise<void> {
@@ -19539,7 +19834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Refresh the project context prompt advisor sessions run against after
-	 * context files change on `/reload-plugins`. Rebuilds live advisor runtimes so
+	 * context files change on `/reload keep`. Rebuilds live advisor runtimes so
 	 * they stop evaluating turns against stale `AGENTS.md` instructions.
 	 */
 	setAdvisorContextPrompt(contextPrompt: string | undefined): void {

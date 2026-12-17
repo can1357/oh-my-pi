@@ -178,7 +178,7 @@ test("the composer model chip keeps the user's model display options", () => {
 					.model()
 					.map(span => span.t)
 					.join("");
-			expect(label({ showProvider: true })).toBe("anthropic/Opus 4.8");
+			expect(label({ showProvider: true })).toBe("Anthropic/Opus 4.8");
 			expect(label({ showProvider: true, display: "id" })).toBe("anthropic/claude-opus-4-8");
 		} finally {
 			dispose();

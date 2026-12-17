@@ -92,6 +92,61 @@ def _patch_harbor_cleanup_cancellation() -> None:
     Trial._omp_cleanup_cancellation_patch = True
 
 
+_TIME_BUDGET_NOTE = (
+    Path(__file__).with_name("time-budget-note.md").read_text(encoding="utf-8").strip()
+)
+
+
+def _with_time_budget(
+    instruction: str, enforced_sec: float | None, declared_sec: float | None
+) -> str:
+    """Append the enforced wall-clock limit when it differs from the task's declared one.
+
+    Task instructions state their declared agent timeout ("You have 28800
+    seconds..."); a timeout multiplier or override makes Harbor stop the agent
+    at a different time, so the agent is told the real limit. Unchanged otherwise.
+    """
+    if enforced_sec is None:
+        return instruction
+    seconds = round(enforced_sec)
+    if declared_sec is not None and round(declared_sec) == seconds:
+        return instruction
+    return f"{instruction}\n\n{_TIME_BUDGET_NOTE.format(seconds=seconds)}"
+
+
+def _patch_time_budget_note() -> None:
+    """State the enforced agent timeout in the instruction when it differs from the task's.
+
+    Harbor resolves the enforced timeout (task or step `timeout_sec`, the
+    agent's override and max cap, and the timeout multipliers) only on
+    the Trial, which passes it to `_run_agent_phase` beside the instruction;
+    agents never see it. Wrapping that method gives every agent this module
+    serves (omp and upstream pi) the exact limit `asyncio.wait_for` enforces.
+    """
+    from harbor.trial.trial import Trial
+
+    if getattr(Trial, "_omp_time_budget_patch", False):
+        return
+    run_agent_phase = Trial._run_agent_phase
+
+    async def _run_agent_phase(
+        self, *, instruction: str, timeout_sec: float | None, step_cfg=None, **kwargs
+    ) -> None:
+        declared = self.task.config.agent.timeout_sec
+        if step_cfg is not None and step_cfg.agent.timeout_sec is not None:
+            declared = step_cfg.agent.timeout_sec
+        await run_agent_phase(
+            self,
+            instruction=_with_time_budget(instruction, timeout_sec, declared),
+            timeout_sec=timeout_sec,
+            step_cfg=step_cfg,
+            **kwargs,
+        )
+
+    Trial._run_agent_phase = _run_agent_phase
+    Trial._omp_time_budget_patch = True
+
+
 def _patch_apple_container_dns() -> None:
     """Inject an explicit resolver into every Apple Container `container run`.
 
@@ -118,6 +173,7 @@ def _patch_apple_container_dns() -> None:
 
 
 _patch_harbor_cleanup_cancellation()
+_patch_time_budget_note()
 _patch_apple_container_dns()
 
 # Container-side staging paths (absolute; never depend on $HOME at write time).
@@ -275,8 +331,9 @@ class OmpLocal(BaseInstalledAgent):
         # Extra settings for the container config.yml: {"edit.mode": "sloppy", ...}.
         raw_settings = _env("OMP_BENCH_SETTINGS")
         self._settings: dict[str, object] = json.loads(raw_settings) if raw_settings else {}
-        # Extra env (PI_* dialect knobs, explicit --env) the runner forwards into
-        # the in-container omp run, JSON-encoded in OMP_BENCH_FORWARD_ENV.
+        # Extra env the runner forwards into the in-container omp run (explicit
+        # --env, plus STENCIL_API_KEY under --spotlight), JSON-encoded in
+        # OMP_BENCH_FORWARD_ENV.
         self._forward_env = self._parse_forward_env()
         # Source-mount paths (defaults must match the runner's compose overlay).
         self._source_dir = _env("OMP_BENCH_SOURCE_DIR", "/opt/omp/src")
@@ -654,7 +711,7 @@ class OmpLocal(BaseInstalledAgent):
         run = " ".join(parts) + f" < /dev/null > /logs/agent/{_OUTPUT_FILENAME} 2>&1"
         # Exec env for the omp run: the service grace first, then direct-auth
         # (no-gateway) mode's selected providers' keys (via exec env, never
-        # argv); forwarded PI_* / --env knobs apply last so an explicit --env
+        # argv); the runner's forwarded env applies last so an explicit --env
         # always wins.
         run_env: dict[str, str] = dict(_SERVICE_GRACE_ENV)
         if not self._gateway_on:

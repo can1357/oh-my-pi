@@ -49,6 +49,7 @@ import {
 	type TspPickerProps,
 } from "@oh-my-pi/pi-wire";
 import type { CanvasProps, UiNode } from "../node";
+import type { NodeAnchor } from "../types";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
 import { holdPartialTableRow, speculativeStreamingSource } from "../text/markdown/stream";
@@ -59,7 +60,7 @@ import { estimateRows } from "./measure";
 
 type Props = Readonly<Record<string, unknown>>;
 /** An anchor naming a node by keypath: an overlay's, or a picker's caret anchor with its `query` range. */
-type AnchorRef = Exclude<TspOverlayAnchor | NonNullable<TspPickerProps["anchor"]>, string>;
+type AnchorRef = Exclude<TspOverlayAnchor | NonNullable<TspPickerProps["anchor"]>, string> | NodeAnchor;
 
 const TEXT_KINDS: ReadonlySet<string> = new Set(TSP_TEXT_KINDS);
 const HOISTED_KINDS: Readonly<Record<string, true>> = { overlay: true, picker: true };
@@ -80,7 +81,7 @@ export function floats(node: UiNode): boolean {
 	return children.length > 0 && children.every(floats);
 }
 /** Kinds whose wire props name a child by its wire id (see `#wireProps`). */
-const CHILD_REF_KINDS: Readonly<Record<string, true>> = { list: true, card: true, section: true };
+const CHILD_REF_KINDS: Readonly<Record<string, true>> = { list: true, card: true, section: true, overlay: true };
 /** The document's top-level regions, children of the surface's root. */
 const REGION_IDS = ["main", "dock", "layer"] as const;
 type RegionId = (typeof REGION_IDS)[number];
@@ -826,7 +827,8 @@ export class Reconciler {
 
 	/**
 	 * A node's props as sent: canvas rows, a list's selection as its item's wire id, a card's or
-	 * section's child keyed `head` (when no `head` prop is set) as its `head` wire id.
+	 * section's child keyed `head` (when no `head` prop is set) as its `head` wire id, an overlay's
+	 * child keyed `end` (when no `end` prop is set) as its `end` wire id.
 	 */
 	#wireProps(rec: Rec, node: UiNode): Props {
 		return normalizeIconProps(rec.kind, this.#sentProps(rec, node));
@@ -861,6 +863,11 @@ export class Reconciler {
 			// A terminal lays out every row it gets: hold the table row being written, close an open link/math span.
 			return { ...raw, text: speculativeStreamingSource(holdPartialTableRow(raw.text)) };
 		}
+		if (rec.kind === "overlay" && raw.end === undefined) {
+			// The child keyed `end` sits at the title row's end: the terminal is given its wire id.
+			const end = rec.kids.find(kid => kid.node?.key() === "end");
+			if (end) raw = { ...raw, end: end.id };
+		}
 		if (rec.kind === "overlay" || rec.kind === "picker") {
 			const ref = (raw as TspOverlayProps).anchor;
 			if (ref && typeof ref === "object") {
@@ -886,19 +893,26 @@ export class Reconciler {
 
 	/** Resolve an owner's keypath through structural children, never guessing a collision suffix or a moved id. */
 	#anchorProps(rec: Rec, props: Props, ref: AnchorRef): Props {
-		const path = "caret" in ref ? ref.caret : ref.node;
-		let target = rec.owner;
-		for (const segment of path.split("/")) {
-			if (!target) break;
-			const child: UiNode | undefined = this.#sourceOf(target).find((node, i) => {
-				const key = node.key();
-				return (key === undefined ? String(i) : escapeSegment(key)) === segment;
-			});
-			const record: Rec | undefined = child && this.#byNode.get(child);
-			target = record?.owner === target ? record : null;
+		let record: Rec | null | undefined;
+		const named = "caret" in ref ? ref.caret : ref.node;
+		if (typeof named !== "string") {
+			// A node anchor: that node's record, wherever it is placed.
+			record = this.#byNode.get(named);
+		} else {
+			const path = named;
+			let target = rec.owner;
+			for (const segment of path.split("/")) {
+				if (!target) break;
+				const child: UiNode | undefined = this.#sourceOf(target).find((node, i) => {
+					const key = node.key();
+					return (key === undefined ? String(i) : escapeSegment(key)) === segment;
+				});
+				const found: Rec | undefined = child && this.#byNode.get(child);
+				target = found?.owner === target ? found : null;
+			}
+			// A layer may also name an already-qualified wire id in another region.
+			record = target ?? this.#byId.get(path);
 		}
-		// A layer may also name an already-qualified wire id in another region.
-		const record = target ?? this.#byId.get(path);
 		const id = record?.node && this.idOf(record.node) === record.id ? record.id : undefined;
 		const prev = (props as TspOverlayProps).anchor;
 		if (id === undefined) {
