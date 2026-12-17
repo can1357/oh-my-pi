@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Codex streaming quota errors now preserve the reset time so `retry.waitForUsageReset` can resume an interrupted turn even when cached usage still shows quota remaining ([#22713](https://github.com/can1357/oh-my-pi/issues/22713)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
