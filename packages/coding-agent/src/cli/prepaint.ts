@@ -4,11 +4,13 @@
  * `flag-tables.ts` validates `--prepaint` with it.
  */
 
-export const PREPAINT_MODES = ["on", "off", "force"] as const;
+export const PREPAINT_MODES = ["on", "off", "force", "native"] as const;
 
 /**
- * `--prepaint`: `on` (default) paints when the launch allows it (see {@link scanPrepaintArgv}), `off`
- * never paints, `force` paints whatever the other flags and config overlays say.
+ * `--prepaint`: `on` (default) paints the JS composer when the launch allows it
+ * (see {@link scanPrepaintArgv}), `off` never paints, `force` paints the JS
+ * composer regardless of flags/overlays, and `native` opts in to the POSIX
+ * off-main-thread native prompt while Bun loads `main.ts`.
  */
 export type PrepaintMode = (typeof PREPAINT_MODES)[number];
 
@@ -17,12 +19,45 @@ export function parsePrepaintMode(value: string): PrepaintMode | undefined {
 	return PREPAINT_MODES.find(mode => mode === value);
 }
 
+/** Flags that switch off interactive TTY input or exit before entering InteractiveMode. */
+const NON_INTERACTIVE_FLAGS: Record<string, true> = {
+	"-p": true,
+	"--print": true,
+	"-v": true,
+	"-V": true,
+	"--version": true,
+	"-h": true,
+	"--help": true,
+	"--mode": true,
+	"--export": true,
+	"--no-ui": true,
+};
+
+/**
+ * True when `argv` selects a protocol/non-interactive mode (`--mode rpc`, `-p`,
+ * `--version`, `--help`, `--export`, etc.) where a native stdin reader must
+ * never start — even under explicit `--prepaint native` / `PI_PREPAINT=native`.
+ */
+export function hasNonInteractiveLaunchFlag(argv: readonly string[]): boolean {
+	for (let index = 0; index < argv.length; index++) {
+		const arg = argv[index]!;
+		const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		const flag = eq === -1 ? arg : arg.slice(0, eq);
+		if (NON_INTERACTIVE_FLAGS[flag] === true) return true;
+		if (PREPAINT_VALUE_FLAGS[flag] === true && eq === -1) {
+			index += 1;
+		}
+	}
+	return false;
+}
+
 /**
  * Launch flags that only switch off discovery or persistence. An argv made of
  * these still enters interactive mode, so the speculative first frame is
  * valid; anything else (subcommands, `-p`, model/session selectors) skips it.
  */
 const PREPAINT_SAFE_FLAGS: Record<string, true> = {
+	"--allow-home": true,
 	"--no-session": true,
 	"--no-extensions": true,
 	"--no-skills": true,
@@ -66,8 +101,8 @@ export interface PrepaintArgv {
 }
 
 /** Classify a launch `argv` (no `process.argv` prefix) for the prepaint decision. */
-export function scanPrepaintArgv(argv: readonly string[]): PrepaintArgv {
-	let mode: PrepaintMode = "on";
+export function scanPrepaintArgv(argv: readonly string[], envPrepaint?: string): PrepaintArgv {
+	let mode: PrepaintMode = (envPrepaint ? parsePrepaintMode(envPrepaint) : undefined) ?? "on";
 	let safe = true;
 	const overlays: string[] = [];
 	for (let index = 0; index < argv.length; index++) {

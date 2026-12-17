@@ -1,4 +1,9 @@
 /** The lifecycle of an already-started prepaint frame, without loading the interactive UI. */
+import {
+	type NativePrepaintResult,
+	restoreNativePrepaintTermios,
+	stopNativePrepaint,
+} from "@oh-my-pi/pi-natives/sqlite-locks";
 import type { AppFrame } from "./interactive/frame";
 import type { StartupCache, StartupPreferences } from "./interactive/startup-cache";
 import type { ComposerThemePreferences } from "./view-model/prompt/composer-cache";
@@ -89,4 +94,54 @@ export function applyStartupComposerPreferences(update: PrepaintComposerPreferen
 	// A stale cached mode switches live: the commit frontier keeps every block written once.
 	frame.screen.set(preferences.screen);
 	current.cache?.write(current.cwd, preferences, theme);
+}
+
+interface PendingNativePrepaint {
+	readonly leaseId: number;
+	readonly unregisterExit: () => void;
+}
+
+let pendingNative: PendingNativePrepaint | undefined;
+
+/** Record the active native prepaint lease acquired by this launch. */
+export function ownNativePrepaintLease(leaseId: number, unregisterExit: () => void): void {
+	if (pendingNative) {
+		stopNativePrepaint(leaseId);
+		unregisterExit();
+		return;
+	}
+	pendingNative = { leaseId, unregisterExit };
+}
+
+/** True while this launch still owns an active native prepaint prompt on the TTY. */
+export function hasActiveNativePrepaintLease(): boolean {
+	return pendingNative !== undefined;
+}
+
+/**
+ * Take and stop the owned native prepaint lease, returning any captured draft
+ * or deferred raw bytes. When `keepRaw` is `true`, stdin stays in raw mode
+ * across the handoff until the live TUI takes over; call
+ * {@link restoreNativePrepaintTermiosAfterTui} once the TUI stops.
+ */
+export function takeNativePrepaintDraft(keepRaw = false): NativePrepaintResult | null {
+	const current = pendingNative;
+	if (!current) return null;
+	pendingNative = undefined;
+	current.unregisterExit();
+	return stopNativePrepaint(current.leaseId, keepRaw);
+}
+
+/** Restore the original cooked termios saved before native prepaint after a `keepRaw` TUI handoff. */
+export function restoreNativePrepaintTermiosAfterTui(): void {
+	restoreNativePrepaintTermios();
+}
+
+/** Stop and discard the owned native prepaint lease when a launch exits before InteractiveMode. */
+export function stopPendingNativePrepaint(): void {
+	const current = pendingNative;
+	if (!current) return;
+	pendingNative = undefined;
+	current.unregisterExit();
+	stopNativePrepaint(current.leaseId);
 }

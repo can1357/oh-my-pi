@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in off-main-thread POSIX startup prompt (`--prepaint native` / `PI_PREPAINT=native`) that renders and echoes drafts with sub-5ms keystroke latency while startup modules load, deferring bracketed pastes and replaying submissions through the live editor pipeline ([#23236](https://github.com/can1357/oh-my-pi/pull/23236) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+
+### Changed
+
+- Allow `--allow-home` in prepaint-safe launch flags ([#23236](https://github.com/can1357/oh-my-pi/pull/23236) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

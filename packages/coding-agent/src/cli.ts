@@ -38,13 +38,13 @@ import {
 	isWorkerHostSelector,
 	SHELL_PROCESS_SELECTOR,
 } from "@oh-my-pi/pi-utils/worker-host";
-import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
+import { installSqliteLockShim, startNativePrepaint, stopNativePrepaint } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
 import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
-import { scanPrepaintArgv } from "./cli/prepaint";
+import { hasNonInteractiveLaunchFlag, scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
 	AUTO_UPDATE_WORKER_ARG,
@@ -63,7 +63,11 @@ import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
-import { stopPendingStartupComposer } from "./modes/startup-frame";
+import {
+	ownNativePrepaintLease,
+	stopPendingNativePrepaint,
+	stopPendingStartupComposer,
+} from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
@@ -109,19 +113,49 @@ function getWorkerParentPort(): MessagePort | null {
 
 /**
  * Start the speculative first frame when `--prepaint` and the launch allow it: `force` always, `off`
- * never, and the default `on` for prepaint-safe flags whose config overlays leave the cached frame
- * valid. Returns whether it started.
+ * never, `native` (opt-in via `--prepaint native` or `PI_PREPAINT=native`) for interactive POSIX
+ * launches, and the default `on` for prepaint-safe flags whose config overlays leave the cached
+ * frame valid.
  */
-async function beginPrepaint(argv: readonly string[]): Promise<boolean> {
-	const { mode, safe, overlays } = scanPrepaintArgv(argv);
-	if (mode === "off" || (mode === "on" && !safe)) return false;
+async function beginPrepaint(argv: readonly string[]): Promise<"native" | "js" | false> {
+	const { mode, safe, overlays } = scanPrepaintArgv(argv, process.env.PI_PREPAINT);
+	if (mode === "off" || ((mode === "on" || mode === "native") && !safe)) return false;
+	if (mode === "native") {
+		if (hasNonInteractiveLaunchFlag(argv)) return false;
+		// When CLI `--config` or `PI_CONFIG_FILES` overlays are present, skip native
+		// prepaint and fall through to the standard JS prepaint path, which validates
+		// overlay eligibility without blocking native startup on AppFrame evaluation.
+		if (overlays.length === 0 && !process.env.PI_CONFIG_FILES?.trim()) {
+			const leaseId = startNativePrepaint(VERSION, process.cwd());
+			if (leaseId !== 0) {
+				const cleanup = () => {
+					// Restore terminal modes without moving the cursor up or erasing
+					// rows that may hold fatal startup diagnostics printed before exit.
+					stopNativePrepaint(leaseId, false, false);
+				};
+				process.on("exit", cleanup);
+				const onSignal = (signal: NodeJS.Signals) => {
+					cleanup();
+					process.exit(signal === "SIGINT" ? 130 : 143);
+				};
+				process.once("SIGTERM", onSignal);
+				process.once("SIGINT", onSignal);
+				ownNativePrepaintLease(leaseId, () => {
+					process.off("exit", cleanup);
+					process.off("SIGTERM", onSignal);
+					process.off("SIGINT", onSignal);
+				});
+				return "native";
+			}
+		}
+	}
 	// Intentional exception to the static-import convention: this latency boundary
 	// keeps the TUI graph out of worker, subcommand, help, and version launches.
 	// Loading it statically would erase the measured cold-start improvement.
 	const composer = await import("./modes/startup-composer");
-	if (mode === "on" && !(await composer.overlaysKeepPrepaint(overlays))) return false;
+	if ((mode === "on" || mode === "native") && !(await composer.overlaysKeepPrepaint(overlays))) return false;
 	composer.beginStartupComposer({ version: VERSION });
-	return true;
+	return "js";
 }
 
 /** Complete the OS-visible process-name setup after speculative first paint. */
@@ -673,13 +707,13 @@ export async function runCli(argv: string[]): Promise<void> {
 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
 	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
 	let stopStartupComposer: (() => void) | undefined;
-	if (
-		!process.env.PI_TIMING &&
-		process.stdin.isTTY === true &&
-		process.stdout.isTTY === true &&
-		(await beginPrepaint(resolvedArgv))
-	) {
-		stopStartupComposer = stopPendingStartupComposer;
+	if (!process.env.PI_TIMING && process.stdin.isTTY === true && process.stdout.isTTY === true) {
+		const prepaintKind = await beginPrepaint(resolvedArgv);
+		if (prepaintKind === "native") {
+			stopStartupComposer = stopPendingNativePrepaint;
+		} else if (prepaintKind === "js") {
+			stopStartupComposer = stopPendingStartupComposer;
+		}
 	}
 
 	// The speculative composer owns stdin before either loader yields, so input

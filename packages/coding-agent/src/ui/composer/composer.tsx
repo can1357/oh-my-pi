@@ -446,6 +446,16 @@ interface StashedDraft {
 	readonly undo: UndoStacks;
 }
 
+interface QueuedSubmission {
+	readonly text: string;
+	readonly richText: readonly RichTextPart[];
+	readonly entry: HistoryEntry;
+	readonly images: readonly DraftImage[];
+	readonly links: readonly (string | undefined)[];
+	readonly audios: readonly AudioContent[];
+	readonly audioLinks: readonly (string | undefined)[];
+}
+
 export type { ComposerClipboard } from "./atom-doc";
 
 interface ImageAttachmentOptions {
@@ -495,8 +505,12 @@ export class Composer {
 	/** Edits made to entries `k` recalled, by index, kept (as zsh keeps them) until the prompt is sent. */
 	readonly #vimEdits = new Map<number, DraftState>();
 	#persistHistory: ((text: string) => void) | undefined;
-	/** The last submission handed to the app's {@link onSubmit}: its recall entry waits for {@link addToHistory}. */
-	#submitted: { readonly entry: HistoryEntry; readonly sent: string } | undefined;
+	/** In-flight submissions handed to the app's {@link onSubmit}: each recall entry waits for {@link addToHistory}. */
+	readonly #submitted: { readonly entry: HistoryEntry; readonly sent: string }[] = [];
+	/** When true, `submit()` while `#disableSubmit()` is armed snapshots and queues the structured draft instead of dropping Enter. */
+	#queueDisabledSubmit = false;
+	#dispatchingSnapshot = false;
+	readonly #queuedSubmissions: QueuedSubmission[] = [];
 	#linkResolver: ImageLinkResolver | undefined;
 	/** The draft's atoms and attachments came from a recalled entry: recalling a plain entry clears them. */
 	#recalledState = false;
@@ -1827,12 +1841,12 @@ export class Composer {
 	 */
 	addToHistory(text: string, richText?: RichText): void {
 		const trimmed = text.trim();
-		const submitted = this.#submitted;
-		if (submitted && submitted.sent.trim() === trimmed) {
-			this.#submitted = undefined;
-			const safe = richTextToPlainCopy(submitted.entry.state!.document.toRichText()).trim();
+		const matchIdx = this.#submitted.findIndex(item => item.sent.trim() === trimmed);
+		if (matchIdx !== -1) {
+			const [submitted] = this.#submitted.splice(matchIdx, 1);
+			const safe = richTextToPlainCopy(submitted!.entry.state!.document.toRichText()).trim();
 			if (safe) this.#persistHistory?.(safe);
-			this.#remember(submitted.entry);
+			this.#remember(submitted!.entry);
 			return;
 		}
 		if (richText !== undefined) {
@@ -2820,9 +2834,126 @@ export class Composer {
 		this.#onEdit({ from, to, text: "", cursor: from, len: text.length });
 	}
 
+	/** Snapshot the current structured draft (paste chips, atoms, media) and reset the live editor. */
+	#captureDraftSnapshot(): QueuedSubmission {
+		this.#atomizeTyped(true);
+		const originalRichText = this.richText();
+		const compacted = compactImageAtoms(originalRichText, this.pendingImages);
+		const compactedAudios = compactAudioAtoms(compacted?.richText ?? originalRichText, this.pendingAudios);
+		const richText = compactedAudios?.richText ?? compacted?.richText ?? originalRichText;
+		const text = richTextToLlmText(richText);
+		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
+		const images = compacted ? compacted.keep.map(i => this.pendingImages[i]!) : this.pendingImages.splice(0);
+		const links = compacted ? compacted.keep.map(i => this.pendingImageLinks[i]) : this.pendingImageLinks.splice(0);
+		const audios = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudios[i]!)
+			: this.pendingAudios.splice(0);
+		const audioLinks = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
+			: this.pendingAudioLinks.splice(0);
+		this.#resetDraft();
+		return { text, richText, entry, images, links, audios, audioLinks };
+	}
+
+	/** True while `onSubmit` is being invoked for a detached snapshot (never owns the live draft). */
+	isDispatchingSnapshot(): boolean {
+		return this.#dispatchingSnapshot;
+	}
+
+	/**
+	 * Remove a pending `#submitted` entry once its `onSubmit` dispatch settles
+	 * (synchronously or when the returned promise settles) so a handled/rejected
+	 * submission never matches a later accepted submission with identical text.
+	 */
+	#retireSubmittedAfter(
+		item: { readonly entry: HistoryEntry; readonly sent: string } | undefined,
+		result: unknown,
+	): void {
+		if (!item) return;
+		const retire = () => {
+			const idx = this.#submitted.indexOf(item);
+			if (idx !== -1) this.#submitted.splice(idx, 1);
+		};
+		if (result !== null && (typeof result === "object" || typeof result === "function") && "then" in result) {
+			const thenable = result as PromiseLike<unknown>;
+			if (typeof thenable.then === "function") {
+				Promise.resolve(thenable).finally(retire);
+				return;
+			}
+		}
+		retire();
+	}
+
+	/**
+	 * Dispatch a structured submission snapshot through `#submitTransform`,
+	 * history recording, and `onSubmit` while isolating the live draft's media
+	 * arrays. `InputController` reads `isDispatchingSnapshot()` to propagate
+	 * `draftDetached: true` across asynchronous hook/builtin dispatch so the
+	 * live draft and its attachments remain untouched.
+	 */
+	#dispatchSnapshot(snapshot: QueuedSubmission): void {
+		let text = snapshot.text;
+		if (this.#submitTransform) {
+			const next = this.#submitTransform(text);
+			if (next === undefined) {
+				// Preserve a canceled queued draft: restore it directly when the
+				// live editor is empty, or record it in history if newer typing exists.
+				if (
+					snapshot.entry.state &&
+					this.#text() === "" &&
+					this.pendingImages.length === 0 &&
+					this.pendingAudios.length === 0
+				) {
+					this.#restoreState(snapshot.entry.state, snapshot.entry.state.document.text.length);
+					this.pendingAudios.push(...snapshot.audios);
+					this.pendingAudioLinks.push(...snapshot.audioLinks);
+				} else {
+					this.#remember(snapshot.entry);
+				}
+				return;
+			}
+			text = next;
+		}
+		let submittedItem: { readonly entry: HistoryEntry; readonly sent: string } | undefined;
+		if (this.onSubmit) {
+			submittedItem = { entry: snapshot.entry, sent: text };
+			this.#submitted.push(submittedItem);
+			if (this.#submitted.length > 32) this.#submitted.shift();
+		} else {
+			const plain = richTextToPlainCopy(snapshot.richText).trim();
+			if (plain) this.#persistHistory?.(plain);
+			this.#remember(snapshot.entry);
+		}
+		const savedImages = this.pendingImages.splice(0, this.pendingImages.length, ...snapshot.images);
+		const savedImageLinks = this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...snapshot.links);
+		const savedAudios = this.pendingAudios.splice(0, this.pendingAudios.length, ...snapshot.audios);
+		const savedAudioLinks = this.pendingAudioLinks.splice(0, this.pendingAudioLinks.length, ...snapshot.audioLinks);
+		const prevDispatching = this.#dispatchingSnapshot;
+		this.#dispatchingSnapshot = true;
+		let submitResult: unknown;
+		try {
+			submitResult = (this.onSubmit ?? this.#options.onSubmit)?.(text, snapshot.richText);
+		} finally {
+			this.#dispatchingSnapshot = prevDispatching;
+			this.pendingImages.splice(0, this.pendingImages.length, ...savedImages);
+			this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...savedImageLinks);
+			this.pendingAudios.splice(0, this.pendingAudios.length, ...savedAudios);
+			this.pendingAudioLinks.splice(0, this.pendingAudioLinks.length, ...savedAudioLinks);
+			this.#retireSubmittedAfter(submittedItem, submitResult);
+		}
+	}
+
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit()) {
+			if (this.#queueDisabledSubmit) {
+				if (this.afterAttachments(() => this.submit())) return;
+				if (this.#text().trim() !== "") {
+					this.#queuedSubmissions.push(this.#captureDraftSnapshot());
+				}
+			}
+			return;
+		}
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -2840,8 +2971,12 @@ export class Composer {
 		}
 		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
 		// The app's handler records what it accepted (`addToHistory`); without one the draft is recorded here.
-		if (this.onSubmit) this.#submitted = { entry, sent: text };
-		else {
+		let submittedItem: { readonly entry: HistoryEntry; readonly sent: string } | undefined;
+		if (this.onSubmit) {
+			submittedItem = { entry, sent: text };
+			this.#submitted.push(submittedItem);
+			if (this.#submitted.length > 32) this.#submitted.shift();
+		} else {
 			const plain = richTextToPlainCopy(richText).trim();
 			if (plain) this.#persistHistory?.(plain);
 			this.#remember(entry);
@@ -2860,7 +2995,49 @@ export class Composer {
 		this.pendingImageLinks.push(...links);
 		this.pendingAudios.push(...audios);
 		this.pendingAudioLinks.push(...audioLinks);
-		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
+		let submitResult: unknown;
+		try {
+			submitResult = (this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
+		} finally {
+			this.#retireSubmittedAfter(submittedItem, submitResult);
+		}
+	}
+
+	/**
+	 * Submit an explicit plain-text snapshot through the same transform and
+	 * `onSubmit` pipeline as `submit()` without reading or clearing the live
+	 * draft buffer. Used when replaying a native startup submission after live
+	 * stdin has already opened.
+	 */
+	submitText(rawText: string): void {
+		if (this.#disableSubmit()) return;
+		if (rawText.trim() === "" && !this.onSubmit) return;
+		this.#dispatchSnapshot({
+			text: rawText,
+			richText: [{ type: "text", text: rawText }],
+			entry: {
+				text: rawText,
+				state: { document: new AtomDocument(rawText), images: [], links: [] },
+			},
+			images: [],
+			links: [],
+			audios: [],
+			audioLinks: [],
+		});
+	}
+
+	/** Enable or disable queuing Enter submissions that arrive while submission is disabled during startup. */
+	setQueueDisabledSubmit(enabled: boolean): void {
+		this.#queueDisabledSubmit = enabled;
+	}
+
+	/** Replay any structured snapshots queued while submission was disabled, leaving the live draft untouched. */
+	flushQueuedSubmissions(): void {
+		if (this.#disableSubmit()) return;
+		const pending = this.#queuedSubmissions.splice(0);
+		for (const snapshot of pending) {
+			this.#dispatchSnapshot(snapshot);
+		}
 	}
 
 	#nativeSendable(): boolean {
