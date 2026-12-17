@@ -1,8 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { buildWrappedCards } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/wrapped";
+import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { WRAPPED_SCENE_HEIGHT, WRAPPED_SCENE_WIDTH } from "@oh-my-pi/pi-coding-agent/wrapped/card-svg";
 import { GifWriter } from "@oh-my-pi/pi-coding-agent/wrapped/gif";
 import {
@@ -267,6 +268,10 @@ describe("wrappedShareDir", () => {
 });
 
 describe("saveWrappedGif", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	it("leaves the newest selection on disk when an earlier, longer save finishes last", async () => {
 		using dir = TempDir.createSync("omp-wrapped-share-");
 		const report = privateReport();
@@ -304,11 +309,11 @@ describe("saveWrappedGif", () => {
 		using dir = TempDir.createSync("omp-wrapped-share-");
 		const report = privateReport();
 		const target = path.join(dir.path(), `omp-wrapped-${report.year}.gif`);
-		fs.mkdirSync(target);
-		fs.writeFileSync(path.join(target, "keep"), "x");
+		await Bun.write(target, "earlier");
+		vi.spyOn(atomicFile, "replaceFileAtomically").mockRejectedValue(new Error("publish failed"));
 		expect(await rejectionOf(saveWrappedGif(report, ["hours"], dir.path()))).toBeInstanceOf(Error);
 		expect(fs.readdirSync(dir.path())).toEqual([path.basename(target)]);
-		expect(fs.readFileSync(path.join(target, "keep"), "utf8")).toBe("x");
+		expect(await Bun.file(target).text()).toBe("earlier");
 	});
 });
 
