@@ -357,6 +357,7 @@ behavior {
         fallback "chat" substring="gpt-"
     }
     hosted-default provider="zai-search" model="glm-4.7"
+    spotlight-models "whiskers-latest" "whiskers-1.0.0"  // /v1/spotlight wire ids, default first
     api-routes provider="cloudflare-ai-gateway" {
         route "anthropic-messages" prefix="anthropic/" strip-prefix=#true
         route "openai-completions" prefix="openai/" strip-prefix=#true
