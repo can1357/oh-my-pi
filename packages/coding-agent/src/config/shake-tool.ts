@@ -12,11 +12,21 @@ export interface ShakeToolPolicy {
 /** One `task.agentShakeToolOverrides` entry; `null` clears an entry from a lower-priority layer. */
 export type AgentShakeToolOverride = Partial<ShakeToolPolicy> | null;
 
-const FIELD_TYPES: Record<string, "boolean" | "number"> = {
-	enabled: "boolean",
-	minContextPercent: "number",
-	cooldownTurns: "number",
+const FIELDS: Record<string, { valid: (value: unknown) => boolean; expected: string }> = {
+	enabled: { valid: value => typeof value === "boolean", expected: "a boolean" },
+	minContextPercent: {
+		valid: value => typeof value === "number" && value >= 0 && value <= 100,
+		expected: "a number from 0 to 100",
+	},
+	cooldownTurns: { valid: value => typeof value === "number" && value >= 0, expected: "a number of 0 or more" },
 };
+
+/** Throws unless `value` is valid for the policy field `key`; `path` names the setting in the error. */
+export function checkShakeToolField(path: string, key: string, value: unknown): void {
+	const field = Object.hasOwn(FIELDS, key) ? FIELDS[key] : undefined;
+	if (!field) throw new Error(`Invalid ${path}: expected enabled, minContextPercent or cooldownTurns.`);
+	if (!field.valid(value)) throw new Error(`Invalid ${path}: expected ${field.expected}.`);
+}
 
 /** Validate the exact-agent-name map of `shake` tool overrides. */
 export function validateAgentShakeToolOverrides(value: unknown): Record<string, Partial<ShakeToolPolicy>> {
@@ -28,11 +38,7 @@ export function validateAgentShakeToolOverrides(value: unknown): Record<string, 
 		if (entry === null) continue;
 		if (!isRecord(entry)) throw new Error(`Invalid task.agentShakeToolOverrides.${agentName}: expected an object.`);
 		for (const [key, field] of Object.entries(entry)) {
-			if (!Object.hasOwn(FIELD_TYPES, key) || typeof field !== FIELD_TYPES[key]) {
-				throw new Error(
-					`Invalid task.agentShakeToolOverrides.${agentName}.${key}: expected enabled (boolean), minContextPercent or cooldownTurns (number).`,
-				);
-			}
+			checkShakeToolField(`task.agentShakeToolOverrides.${agentName}.${key}`, key, field);
 		}
 		overrides[agentName] = entry as Partial<ShakeToolPolicy>;
 	}

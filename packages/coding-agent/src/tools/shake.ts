@@ -66,19 +66,29 @@ export class ShakeTool implements AgentTool<typeof shakeSchema, ShakeToolDetails
 		private readonly manager: SessionManagerHandle,
 	) {}
 
-	/** Only sessions with a journal get the tool: the cooldown is read from the branch. */
+	/**
+	 * Only a session that owns its journal gets the tool: the cooldown is read from the branch, and only the
+	 * owner's turn end runs the shake. An advisor borrows the primary's journal under its own session id.
+	 */
 	static createIf(session: ToolSession): ShakeTool | null {
 		const manager = session.sessionManager;
-		return manager && cfgCompactionShakeToolEnabled.get(session.settings) ? new ShakeTool(session, manager) : null;
+		const ownerId = session.getSessionId?.();
+		if (!manager || !ownerId || manager.getSessionId?.() !== ownerId) return null;
+		return cfgCompactionShakeToolEnabled.get(session.settings) ? new ShakeTool(session, manager) : null;
 	}
 
 	async execute(_id: string, params: typeof shakeSchema.infer): Promise<AgentToolResult<ShakeToolDetails>> {
 		const settings = this.session.settings;
 		const minPercent = cfgCompactionShakeToolMinContextPercent.get(settings);
-		const percent = this.session.getContextUsage?.()?.percent ?? 0;
-		if (percent < minPercent) {
+		const usage = this.session.getContextUsage?.();
+		if (!usage?.contextWindow) {
 			throw new ToolError(
-				`Shake refused: context is at ${Math.round(percent)}% of the window; shake is allowed from ${minPercent}%.`,
+				"Shake refused: the model's context window is unknown, so context usage cannot be measured.",
+			);
+		}
+		if (usage.percent < minPercent) {
+			throw new ToolError(
+				`Shake refused: context is at ${Math.round(usage.percent)}% of the window; shake is allowed from ${minPercent}%.`,
 			);
 		}
 

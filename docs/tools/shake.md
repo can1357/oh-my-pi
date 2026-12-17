@@ -34,7 +34,7 @@ The result acknowledges a request. The shake runs at the next tool-loop boundary
 
 The tool refuses with a `ToolError` that states the reason when:
 
-- context usage is below `compaction.shakeTool.minContextPercent` of the window (default `50`; `0` = always allowed), or usage is not known yet;
+- context usage is below `compaction.shakeTool.minContextPercent` of the window (default `50`; `0` = always allowed), or the model's context window is unknown;
 - fewer than `compaction.shakeTool.cooldownTurns` model requests have passed since the last accepted `shake` call on the current branch (default `10`; `0` = no cooldown). The count is read from the branch, so it survives a restart.
 
 ## Flow and Side Effects
@@ -46,7 +46,9 @@ The tool refuses with a `ToolError` that states the reason when:
    - `thinking` and `images` behave like `/shake thinking` and `/shake images`.
 4. The shake appends branch edits like any other shake. The transcript keeps the original messages and shows a compaction divider.
 
-An accepted request runs even with Auto-Compact or mid-turn compaction turned off. A failed run shows a warning notice; a request that finds nothing eligible changes nothing.
+An accepted request runs even with Auto-Compact or mid-turn compaction turned off, and when the turn ends in the same batch. A failed run shows a warning notice; a request that finds nothing eligible changes nothing.
+
+Advisors do not get the tool: they borrow the primary's journal, and only the session that owns a journal runs its shakes.
 
 ## Per-agent configuration
 

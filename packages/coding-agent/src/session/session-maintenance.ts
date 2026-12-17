@@ -3914,20 +3914,21 @@ export class SessionMaintenance {
 		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
 
 		const ready = this.#readyCompaction;
+		let readyApplied = false;
 		if (ready && context) {
 			try {
-				if (
+				readyApplied =
 					(await this.#host.persistTurnMessagesForMidRunCompaction(context)) &&
 					!signal?.aborted &&
-					(await ready.apply(activeMessages))
-				) {
-					await this.#runAgentShakes(activeMessages, signal, context);
-					return;
-				}
+					(await ready.apply(activeMessages));
 			} catch (error) {
 				ready.fail(error);
 			}
 		}
+		// The `shake` tool already told the model its shake is scheduled, so it runs before every return below,
+		// including a turn that ends in the same batch.
+		const agentShakeRan = await this.#runAgentShakes(activeMessages, signal, context);
+		if (readyApplied) return;
 		// A user submission queued behind this turn goes out next, from a stop boundary too, so it gets what a typed
 		// prompt gets before its request: the pass its composer chip previews, then the threshold check.
 		const submission = this.#queuedSubmissionQuery(context);
@@ -3948,7 +3949,6 @@ export class SessionMaintenance {
 				}));
 			if (signal?.aborted) return;
 		}
-		const agentShakeRan = await this.#runAgentShakes(activeMessages, signal, context);
 		const compactionSettings = this.#compactionSettings;
 		const experimentalNewContextRequest =
 			this.#usesExperimentalContextManagement() && this.#host.takeExperimentalContextRolloverRequest(context);

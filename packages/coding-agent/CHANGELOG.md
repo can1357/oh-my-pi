@@ -196,7 +196,7 @@
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
 ### Added
 
-- `compaction.shakeTool.enabled` gives the agent a `shake` tool to drop old tool output, thinking or images from its own context; `compaction.shakeTool.minContextPercent` and `compaction.shakeTool.cooldownTurns` limit when it is accepted, and `task.agentShakeToolOverrides` sets all three per agent ([#23057](https://github.com/can1357/oh-my-pi/pull/23057) by [@Samyazz](https://github.com/Samyazz)).
+- Added an opt-in `shake` tool the agent can call to drop old tool output, thinking or images from its own context: `compaction.shakeTool.enabled` turns it on, `compaction.shakeTool.minContextPercent` and `compaction.shakeTool.cooldownTurns` limit when it is accepted, and `task.agentShakeToolOverrides` sets all three per agent ([#23057](https://github.com/can1357/oh-my-pi/pull/23057) by [@Samyazz](https://github.com/Samyazz)).
 
 ## [19.7.0] - 2026-12-15
 

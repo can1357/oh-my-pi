@@ -3,6 +3,7 @@ import {
 	validateModelCompactionThresholds,
 } from "../config/compaction-threshold";
 import { combine, register, type SettingValueOf } from "../config/registry";
+import { checkShakeToolField } from "../config/shake-tool";
 import {
 	COMPACTION_METHOD_CHOICES,
 	DEFAULT_COMPACTION_METHOD_ORDER,
@@ -497,6 +498,9 @@ export const cfgCompactionShakeToolMinContextPercent = register({
 			{ value: "80", label: "80%" },
 		],
 	},
+	validate: raw => {
+		if (raw !== undefined) checkShakeToolField("compaction.shakeTool.minContextPercent", "minContextPercent", raw);
+	},
 });
 
 export const cfgCompactionShakeToolCooldownTurns = register({
@@ -516,6 +520,9 @@ export const cfgCompactionShakeToolCooldownTurns = register({
 			{ value: "20", label: "20 requests" },
 			{ value: "50", label: "50 requests" },
 		],
+	},
+	validate: raw => {
+		if (raw !== undefined) checkShakeToolField("compaction.shakeTool.cooldownTurns", "cooldownTurns", raw);
 	},
 });
 

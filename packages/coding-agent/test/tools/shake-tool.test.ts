@@ -83,7 +83,12 @@ describe("shake tool", () => {
 		await tempDir.remove().catch(() => {});
 	});
 
-	function toolSession(manager: SessionManager, settings: Settings, percent?: number): ToolSession {
+	function toolSession(
+		manager: SessionManager,
+		settings: Settings,
+		percent?: number,
+		contextWindow = 100,
+	): ToolSession {
 		return {
 			cwd: tempDir.path(),
 			hasUI: false,
@@ -93,7 +98,7 @@ describe("shake tool", () => {
 			sessionManager: manager,
 			settings,
 			getContextUsage: () =>
-				percent === undefined ? session?.getContextUsage() : { tokens: 0, contextWindow: 100, percent },
+				percent === undefined ? session?.getContextUsage() : { tokens: 0, contextWindow, percent },
 		};
 	}
 
@@ -159,6 +164,9 @@ describe("shake tool", () => {
 		await expect(new ShakeTool(toolSession(manager, settings, 20), manager).execute("t1", {})).rejects.toThrow(
 			"context is at 20% of the window; shake is allowed from 50%",
 		);
+		await expect(new ShakeTool(toolSession(manager, settings, 0, 0), manager).execute("t0", {})).rejects.toThrow(
+			"context window is unknown",
+		);
 
 		const tool = new ShakeTool(toolSession(manager, settings, 70), manager);
 		appendToolResult(manager, "shake", "scheduled", { requested: true, mode: "elide" });
@@ -171,6 +179,14 @@ describe("shake tool", () => {
 		manager.appendMessage(assistant([{ type: "text", text: "three" }]));
 		const accepted = await tool.execute("t3", { mode: "thinking" });
 		expect(accepted.details).toEqual({ requested: true, mode: "thinking" });
+	});
+
+	it("is not offered to a session that borrows another session's journal", () => {
+		const manager = SessionManager.inMemory();
+		const settings = Settings.isolated({ "compaction.shakeTool.enabled": true });
+		expect(ShakeTool.createIf(toolSession(manager, settings))).toBeInstanceOf(ShakeTool);
+		const advisor = { ...toolSession(manager, settings), getSessionId: () => `${manager.getSessionId()}-advisor` };
+		expect(ShakeTool.createIf(advisor)).toBeNull();
 	});
 
 	it("applies a per-agent override to that agent only, not to the agents it spawns", () => {
@@ -202,5 +218,7 @@ describe("shake tool", () => {
 			"task.agentShakeToolOverrides.task.minContextPercent",
 		);
 		expect(() => validateAgentShakeToolOverrides(["task"])).toThrow("expected a map");
+		expect(() => validateAgentShakeToolOverrides({ task: { minContextPercent: 150 } })).toThrow("from 0 to 100");
+		expect(() => validateAgentShakeToolOverrides({ task: { cooldownTurns: -1 } })).toThrow("0 or more");
 	});
 });
