@@ -8,6 +8,7 @@ import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
+import { bindCoordination } from "./coord/bind";
 import {
 	APP_NAME,
 	directoryIsMissing,
@@ -688,6 +689,9 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 		}
+		nextSession.addDisposer(
+			bindCoordination(cwd, nextSettings, nextSession, { interactive: false, sharesProcess: true }),
+		);
 		return { session: nextSession, setToolUIContext };
 	};
 }
@@ -2511,6 +2515,12 @@ export async function runRootCommand(
 		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
+		// Every session takes and releases mutexes; only an interactive one answers motions.
+		session.addDisposer(
+			bindCoordination(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session, {
+				interactive: isInteractive,
+			}),
+		);
 		if (!isInteractive) session.validateRetryFallbackChains();
 
 		const sessionToolNames = session.getAllToolNames();

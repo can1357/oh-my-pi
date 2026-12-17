@@ -4,6 +4,7 @@ import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-nativ
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { toolCommandGuardRefusal } from "../coord/guard";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
 import { specialToolCommands } from "../tools/resolve";
@@ -242,6 +243,8 @@ export function createToolCommandHandler(options: {
 						exitCode: 2,
 					};
 				}
+				const guarded = await toolCommandGuardRefusal(session, tool.name, args);
+				if (guarded) return { stdout: "", stderr: `${guarded}\n`, exitCode: 1 };
 				const outcome = await dispatchToolCommand(
 					dispatchState,
 					tool.name,

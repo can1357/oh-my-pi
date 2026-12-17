@@ -15,12 +15,15 @@ import {
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
 	buildMcpArgumentCompletions,
+	buildMotionArgumentCompletions,
+	buildMutexArgumentCompletions,
 	buildReloadArgumentCompletions,
 	buildModelRoleCompletions,
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
+import { BUILTIN_COORD_SLASH_COMMANDS } from "./builtin-coord";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
 import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
@@ -58,6 +61,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MARKETPLACE_SLASH_COMMANDS,
 	...BUILTIN_SKILLS_SLASH_COMMANDS,
 	...BUILTIN_CONTROL_SLASH_COMMANDS,
+	...BUILTIN_COORD_SLASH_COMMANDS,
 ];
 
 const BUILTIN_SLASH_COMMAND_LOOKUP = new Map<string, SlashCommandSpec>();
@@ -109,6 +113,12 @@ function materializeTuiBuiltinSlashCommand(
 	} else if (subcommands && runtime && cmd.name === "reload") {
 		materialized.getArgumentCompletions = buildReloadArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
+	} else if (subcommands && (cmd.name === "motion" || cmd.name === "mutex")) {
+		const options = { optional: cmd.subcommandOptional };
+		materialized.getArgumentCompletions = (
+			cmd.name === "motion" ? buildMotionArgumentCompletions : buildMutexArgumentCompletions
+		)(subcommands, options);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };
 		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);

@@ -1,0 +1,1 @@
+This line starts with `{{command}}` but could not be read as one command: it holds a backtick, `$(`, a heredoc or a group. Run `{{command}}` alone in its `bash` call, and write any `--reason` or `--text` in single quotes without backticks or `$(`.

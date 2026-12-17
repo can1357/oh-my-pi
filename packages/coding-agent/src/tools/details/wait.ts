@@ -29,7 +29,7 @@ export type CoordinationOp = "send" | "wait" | "cancel";
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
 	id: string;
-	type: "bash" | "task" | "eval" | "extension";
+	type: "bash" | "task" | "eval" | "extension" | "coord";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
 	/** The shell step executing when sampled, or the final step of a settled command. */

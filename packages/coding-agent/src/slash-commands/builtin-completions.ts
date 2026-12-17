@@ -8,8 +8,14 @@ import { cfgCycleOrder } from "../config/model-settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
 import { InternalUrlRouter } from "../internal-urls";
+import { holdLabel } from "../coord/format";
+import { type CoordLink, coordLink } from "../coord/link";
+import type { CoordMotion, CoordState } from "../coord/protocol";
+import { hiddenMotions, shownMotions } from "../coord/widget";
+import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
-import { replaceTabs } from "../utils/text-width";
+import { TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
@@ -210,6 +216,88 @@ async function buildMcpRemoveCompletions(
 		)
 		.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
 	return matches.length > 0 ? matches : null;
+}
+
+/** `/motion` subcommands that take a motion id, and the motions of `state` each one can act on. */
+const MOTION_ID_SUBCOMMANDS: Readonly<Record<string, (state: CoordState, selfPid: number) => CoordMotion[]>> = {
+	aye: (state, selfPid) => state.motions.filter(m => m.outcome === undefined && m.voters.includes(selfPid)),
+	hold: (state, selfPid) => state.motions.filter(m => m.outcome === undefined && m.voters.includes(selfPid)),
+	nay: (state, selfPid) => state.motions.filter(m => m.outcome === undefined && m.voters.includes(selfPid)),
+	force: state => state.motions.filter(m => m.outcome === undefined),
+	withdraw: (state, selfPid) => state.motions.filter(m => m.outcome === undefined && m.pid === selfPid),
+	hide: state => hiddenMotions.visible(shownMotions(state)),
+};
+
+/** What a completion row says about a stranger's text: one line, cut to a preview's width. */
+function previewText(text: string): string {
+	return truncateToWidth(sanitizeText(text).replace(/\s+/g, " ").trim(), TRUNCATE_LENGTHS.CONTENT);
+}
+
+/**
+ * getArgumentCompletions for `/motion`: the subcommands, then, after one that takes a motion id, the
+ * motions it can act on as `#N` with the motion's text. `#N` is offered as the whole argument
+ * (`aye #2 `), so a fully typed `aye #2` is its own completion and Enter submits it as typed
+ * instead of falling to the GitHub reference menu `#2` would open.
+ */
+export function buildMotionArgumentCompletions(
+	subcommands: SubcommandDef[],
+	options: SubcommandCompletionOptions = {},
+	link: () => CoordLink = coordLink,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	const complete = buildArgumentCompletions(subcommands, options);
+	return argumentPrefix => {
+		const spaceIndex = argumentPrefix.indexOf(" ");
+		if (spaceIndex === -1) return complete(argumentPrefix);
+		const verb = argumentPrefix.slice(0, spaceIndex);
+		const motions = Object.hasOwn(MOTION_ID_SUBCOMMANDS, verb.toLowerCase())
+			? MOTION_ID_SUBCOMMANDS[verb.toLowerCase()]
+			: undefined;
+		// After the verb only an id is completed; a reason or anything else is typed free.
+		const rest = argumentPrefix.slice(spaceIndex + 1).trimStart();
+		const typed = rest === "" ? ["", ""] : /^#(\d*)$/.exec(rest);
+		const { state, pid } = link();
+		if (!motions || !typed || !state) return null;
+		const digits = typed[1]!;
+		const matches = motions(state, pid)
+			.filter(motion => motion.id.startsWith(digits))
+			// The id typed in full comes first: Enter must not pick `#20` for `#2`.
+			.sort((a, b) => Number(b.id === digits) - Number(a.id === digits))
+			.map(motion => ({
+				value: `${verb} #${motion.id} `,
+				label: `#${motion.id}`,
+				description: previewText(motion.text),
+			}));
+		return matches.length > 0 ? matches : null;
+	};
+}
+
+/** getArgumentCompletions for `/mutex`: `release`, then the names of the held mutexes with their holders. */
+export function buildMutexArgumentCompletions(
+	subcommands: SubcommandDef[],
+	options: SubcommandCompletionOptions = {},
+	link: () => CoordLink = coordLink,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	const complete = buildArgumentCompletions(subcommands, options);
+	return argumentPrefix => {
+		const spaceIndex = argumentPrefix.indexOf(" ");
+		if (spaceIndex === -1) return complete(argumentPrefix);
+		const verb = argumentPrefix.slice(0, spaceIndex);
+		const namePrefix = argumentPrefix
+			.slice(spaceIndex + 1)
+			.trimStart()
+			.toLowerCase();
+		const { state, pid } = link();
+		if (verb.toLowerCase() !== "release" || !state || /\s/.test(namePrefix)) return null;
+		const matches = state.mutexes
+			.filter(mutex => mutex.name.toLowerCase().startsWith(namePrefix))
+			.sort((a, b) => Number(b.name.toLowerCase() === namePrefix) - Number(a.name.toLowerCase() === namePrefix))
+			.map(mutex => ({
+				value: `${verb} ${mutex.name} `,
+				label: mutex.name,
+				description: previewText(`held by ${holdLabel(state, mutex.holder, { pid, agent: MAIN_AGENT_ID })}`),
+			}));
+		return matches.length > 0 ? matches : null;
+	};
 }
 
 /**
