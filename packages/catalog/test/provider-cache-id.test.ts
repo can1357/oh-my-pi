@@ -14,6 +14,8 @@ test("lightweight cache resolver matches every descriptor default and scoped inp
 		expect(resolveModelCacheProviderId(descriptor.providerId)).toBe(options.cacheProviderId ?? descriptor.providerId);
 	}
 	const scoped = {
+		coralbricks: "https://inference.coralbricks.ai/v1",
+		"coralbricks-subscription": "https://inference.coralbricks.ai/v1",
 		litellm: "http://litellm.example:4100/v1",
 		ollama: "http://ollama.example:11434/v1/",
 		"muse-code": "https://api.meta.example/subscriber/v1",

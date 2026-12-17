@@ -3,36 +3,39 @@ import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { providerEntry, seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
+import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
-	CORALBRICKS_BASE_URL,
-	coralbricksModelManagerOptions,
-} from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+	isCredentialScopedModelCacheProvider,
+	resolveModelCacheProviderId,
+} from "@oh-my-pi/pi-catalog/provider-models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
+import { coralbricksModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { CORALBRICKS_BASE_URL } from "@oh-my-pi/pi-catalog/wire/coralbricks";
 import { applyGeneratedModelPolicies } from "../scripts/generated-policies";
 
 const DISCOVERY_URL = `${CORALBRICKS_BASE_URL}/models`;
 
 /**
- * A Coral `/v1/models` row shaped as the gateway returns it (2026-10-08):
- * OpenAI list fields plus Coral's own per-million pricing block and the
+ * A CoralBricks `/v1/models` row shaped as the gateway returns it (2026-10-08):
+ * OpenAI list fields plus CoralBricks' own per-million pricing block and the
  * capability flags its docs declare authoritative.
  */
 function coralRow(overrides: Record<string, unknown> = {}) {
 	return {
-		id: "glm-5.3-fast",
+		id: "deepseek-v4.1-flash-fast",
 		object: "model",
 		context_length: 1048576,
 		pricing: {
-			cache_write_multiple: 0.3,
-			cache_write_per_m: 1.68,
-			cached_input_per_m: 0,
-			input_per_m: 1.12,
-			output_per_m: 4.4,
+			cache_write_per_m: 0,
+			cached_input_per_m: 0.009,
+			input_per_m: 0.45,
+			output_per_m: 1.8,
 		},
 		supports_chat: true,
 		supports_image_input: false,
@@ -42,8 +45,8 @@ function coralRow(overrides: Record<string, unknown> = {}) {
 }
 
 const apiKey = "cb-test-key";
-const glmId = "glm-5.3-fast";
 const flashId = "deepseek-v4.1-flash-fast";
+const abliteratedId = "deepseek-v4.1-flash-abliterated";
 
 function host(data: object[], fail = () => false) {
 	const calls: [string, string | null][] = [];
@@ -68,13 +71,14 @@ describe("CoralBricks built-in provider", () => {
 		]);
 		const models = await options.fetchDynamicModels?.();
 		expect(calls).toEqual([[DISCOVERY_URL, `Bearer ${apiKey}`]]);
-		expect(models?.map(model => model.id)).toEqual(["coral-unknown-model", glmId]);
+		expect(models?.map(model => model.id)).toEqual(["coral-unknown-model", flashId]);
+		expect(models?.every(model => model.api === "openai-responses")).toBe(true);
 
 		// Legacy rows without reasoning metadata keep the bundled fallback;
 		// the endpoint still publishes no output cap.
-		const glm = models?.find(item => item.id === "glm-5.3-fast");
-		expect(glm?.maxTokens).toBe(131072);
-		expect(glm?.reasoning).toBe(true);
+		const flash = models?.find(item => item.id === flashId);
+		expect(flash?.maxTokens).toBe(131072);
+		expect(flash?.reasoning).toBe(true);
 
 		// Unknown ids stay neutral: no reasoning evidence either way, no output
 		// cap, and the live tools flag maps through.
@@ -82,6 +86,7 @@ describe("CoralBricks built-in provider", () => {
 		expect(unknown?.reasoning).toBeUndefined();
 		expect(unknown?.maxTokens).toBeNull();
 		expect(unknown?.cost).toEqual({ input: 0.75, output: 2.4, cacheRead: 0, cacheWrite: 0 });
+		expect(unknown?.api).toBe("openai-responses");
 		expect(unknown?.supportsTools).toBe(false);
 	});
 
@@ -99,6 +104,7 @@ describe("CoralBricks built-in provider", () => {
 					},
 				}),
 				coralRow({
+					id: abliteratedId,
 					supports_reasoning: true,
 					reasoning: {
 						supported_efforts: ["high", "low"],
@@ -117,11 +123,11 @@ describe("CoralBricks built-in provider", () => {
 				expect(future?.thinking?.efforts).toEqual([Effort.Low, Effort.Max]);
 				expect(future?.thinking?.defaultLevel).toBe(Effort.Max);
 				expect(future?.thinking?.requiresEffort).toBe(true);
-				const glm = models.find(model => model.id === "glm-5.3-fast");
-				expect(glm?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
-				expect(glm?.thinking?.defaultLevel).toBe(Effort.High);
-				expect(glm?.thinking?.requiresEffort).toBe(false);
-				expect(glm?.compat?.reasoningDisableMode).toBe("none-effort");
+				const abliterated = models.find(model => model.id === abliteratedId);
+				expect(abliterated?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+				expect(abliterated?.thinking?.defaultLevel).toBe(Effort.High);
+				expect(abliterated?.thinking?.requiresEffort).toBe(false);
+				expect(abliterated?.compat?.reasoningDisableMode).toBe("none-effort");
 				const disabled = models.find(model => model.id === "deepseek-v4.1-flash-fast");
 				expect(disabled?.reasoning).toBe(false);
 				expect(disabled?.thinking).toBeUndefined();
@@ -135,7 +141,11 @@ describe("CoralBricks built-in provider", () => {
 			let fail = false;
 			const { options } = host(
 				[
-					coralRow({ supports_reasoning: true, reasoning: { supported_efforts: [] } }),
+					coralRow({
+						id: abliteratedId,
+						supports_reasoning: true,
+						reasoning: { supported_efforts: [] },
+					}),
 					coralRow({
 						id: "coral-unknown-efforts",
 						supports_reasoning: true,
@@ -150,7 +160,7 @@ describe("CoralBricks built-in provider", () => {
 				fail = failing;
 				const { models, stale } = await resolveProviderModels({ ...options, cacheDbPath }, "online");
 				expect(stale).toBe(failing);
-				expect(models.find(model => model.id === "glm-5.3-fast")?.thinking).toBeUndefined();
+				expect(models.find(model => model.id === abliteratedId)?.thinking).toBeUndefined();
 				expect(models.find(model => model.id === "coral-unknown-efforts")?.thinking).toBeUndefined();
 				expect(models.find(model => model.id === "deepseek-v4.1-flash-fast")?.thinking?.efforts).toEqual([
 					Effort.Low,
@@ -181,6 +191,91 @@ describe("CoralBricks built-in provider", () => {
 		expect(coralbricksModelManagerOptions({}).fetchDynamicModels).toBeUndefined();
 	});
 
+	test("defaults to the non-fast DeepSeek V4.1 Flash slug", () => {
+		const entry = providerEntry("coralbricks");
+		expect(entry?.defaultModel).toBe("deepseek-v4.1-flash");
+		expect(getBundledModels("coralbricks").some(model => model.id === entry?.defaultModel)).toBe(true);
+	});
+
+	test("prices live discovery authoritatively over compiled seeds, including explicit zero rates", async () => {
+		await withTempDir(async tempDir => {
+			for (const providerId of ["coralbricks", "coralbricks-subscription"] as const) {
+				const seeds = seedModels<"openai-responses">(providerId);
+				const builtSeeds = seeds.map(spec => buildModel(spec));
+				const priced = builtSeeds.find(
+					model => model.cost.input > 0 && model.cost.output > 0 && model.cost.cacheRead > 0,
+				);
+				const zeroed =
+					builtSeeds.find(model => model.id !== priced?.id && model.cost.cacheWrite > 0) ??
+					builtSeeds.find(model => model.id !== priced?.id && model.cost.output > 0);
+				if (!priced || !zeroed) throw new Error(`${providerId} seed pricing fixture is missing`);
+
+				const liveInput = priced.cost.input + 1;
+				const liveOutput = priced.cost.output + 1;
+				const calls: [string, string | null][] = [];
+				const fetch: FetchImpl = async (input, init) => {
+					calls.push([String(input), new Headers(init?.headers).get("authorization")]);
+					return Response.json({
+						data: [
+							coralRow({
+								id: priced.id,
+								pricing: {
+									input_per_m: liveInput,
+									output_per_m: liveOutput,
+									cached_input_per_m: 0,
+									cache_write_per_m: 0,
+								},
+							}),
+							coralRow({
+								id: zeroed.id,
+								pricing: {
+									input_per_m: 0,
+									output_per_m: 0,
+									cached_input_per_m: 0,
+									cache_write_per_m: 0,
+								},
+							}),
+						],
+					});
+				};
+				const descriptor = PROVIDER_DESCRIPTORS.find(item => item.providerId === providerId);
+				if (!descriptor) throw new Error(`Missing ${providerId} descriptor`);
+				const options = descriptor.createModelManagerOptions({ apiKey, fetch });
+				const { models } = await resolveProviderModels(
+					{
+						...options,
+						staticModels: seeds,
+						cacheDbPath: path.join(tempDir, `${providerId}.db`),
+					},
+					"online",
+				);
+
+				expect(calls).toEqual([[DISCOVERY_URL, `Bearer ${apiKey}`]]);
+				const live = models.find(model => model.id === priced.id);
+				expect(live?.cost).toMatchObject({ input: liveInput, output: liveOutput, cacheRead: 0, cacheWrite: 0 });
+				const zero = models.find(model => model.id === zeroed.id);
+				expect(zero?.cost).toMatchObject({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+			}
+		});
+	});
+
+	test("uses the Responses API for CoralBricks and its subscription variant", () => {
+		for (const providerId of ["coralbricks", "coralbricks-subscription"] as const) {
+			const entry = providerEntry(providerId);
+			const seeds = seedModels<"openai-responses">(providerId);
+			expect(seeds.some(seed => seed.id === entry?.defaultModel)).toBe(true);
+			for (const seed of seeds) {
+				const model = buildModel(seed);
+				expect(model.api).toBe("openai-responses");
+				expect(model.baseUrl).toBe(CORALBRICKS_BASE_URL);
+				expect(resolveModelPolicy(seed).compat).toMatchObject({
+					storeResponses: false,
+					statefulResponses: false,
+				});
+			}
+		}
+	});
+
 	test("declares the subscription roster with a required single slot", () => {
 		const entry = providerEntry("coralbricks-subscription");
 		expect(entry?.defaultModel).toBe("deepseek-v4.1-flash-value");
@@ -191,8 +286,10 @@ describe("CoralBricks built-in provider", () => {
 		const bundled = getBundledModels("coralbricks-subscription");
 		expect(bundled.map(model => model.id).sort()).toEqual([
 			"amazon-ergo-1.0-value",
-			"deepseek-v4.1-flash-abliterated",
+			"deepseek-v4.1-flash-abliterated-value",
 			"deepseek-v4.1-flash-value",
+			"qwen4-35b-a3b-abliterated-value",
+			"qwen4-35b-a3b-value",
 		]);
 
 		expect(authPolicyFor("coralbricks-subscription")).toMatchObject({
@@ -211,12 +308,34 @@ describe("CoralBricks built-in provider", () => {
 			);
 			expect(models.map(model => model.id).sort()).toEqual([
 				"amazon-ergo-1.0-value",
-				"deepseek-v4.1-flash-abliterated",
+				"deepseek-v4.1-flash-abliterated-value",
 				"deepseek-v4.1-flash-value",
+				"qwen4-35b-a3b-abliterated-value",
+				"qwen4-35b-a3b-value",
 			]);
-			expect(models.find(model => model.id === "amazon-ergo-1.0-value")?.reasoning).toBe(false);
-			expect(models.find(model => model.id === "deepseek-v4.1-flash-abliterated")?.reasoning).toBe(true);
+			expect(models.find(model => model.id === "amazon-ergo-1.0-value")?.reasoning).toBe(true);
+			expect(models.find(model => model.id === "deepseek-v4.1-flash-abliterated-value")?.reasoning).toBe(true);
 		});
+	});
+
+	test("scopes the model cache namespace per key and endpoint", () => {
+		for (const providerId of ["coralbricks", "coralbricks-subscription"] as const) {
+			const options = coralbricksModelManagerOptions({ apiKey, baseUrl: CORALBRICKS_BASE_URL }, providerId);
+			const namespace = resolveModelCacheProviderId(providerId, { apiKey, baseUrl: CORALBRICKS_BASE_URL });
+			expect(options.cacheProviderId).toBe(namespace);
+			expect(isCredentialScopedModelCacheProvider(providerId)).toBe(true);
+			expect(namespace.startsWith(`${providerId}:models-v2:`)).toBe(true);
+			expect(namespace).not.toContain(apiKey);
+			expect(namespace).not.toBe(
+				resolveModelCacheProviderId(providerId, { apiKey: "cb-other", baseUrl: CORALBRICKS_BASE_URL }),
+			);
+			expect(namespace).not.toBe(
+				resolveModelCacheProviderId(providerId, { apiKey, baseUrl: "https://proxy.example/v1" }),
+			);
+			expect(resolveModelCacheProviderId(providerId, { apiKey, baseUrl: `${CORALBRICKS_BASE_URL}/` })).toBe(
+				namespace,
+			);
+		}
 	});
 
 	test("discovers the subscription roster under its own provider id", async () => {
@@ -235,16 +354,16 @@ describe("CoralBricks built-in provider", () => {
 		expect(models?.map(model => model.id)).toEqual(["deepseek-v4.1-flash-value"]);
 	});
 
-	test("keeps live modality removal and zero prices authoritative through the production manager merge", async () => {
-		const base = fixtureModel(flashId, "openai-completions", "coralbricks", {
+	test("keeps live modality and prices authoritative", async () => {
+		const base = fixtureModel(flashId, "openai-responses", "coralbricks", {
 			baseUrl: CORALBRICKS_BASE_URL,
 			input: ["text", "image"],
-			cost: { input: 0.3, output: 1.2, cacheRead: 0, cacheWrite: 0.09 },
+			cost: { input: 0.45, output: 1.8, cacheRead: 0.009, cacheWrite: 0.2 },
 		});
 		const { options } = host([
 			coralRow({
 				id: flashId,
-				pricing: { input_per_m: 0.3, output_per_m: 1.2, cache_write_per_m: 0 },
+				pricing: { input_per_m: 0.45, output_per_m: 1.8, cached_input_per_m: 0, cache_write_per_m: 0.08 },
 				supports_image_input: false,
 			}),
 		]);
@@ -254,6 +373,7 @@ describe("CoralBricks built-in provider", () => {
 		);
 		const model = models.find(item => item.id === flashId);
 		expect(model?.input).toEqual(["text"]);
-		expect(model?.cost).toMatchObject({ input: 0.3, output: 1.2, cacheRead: 0, cacheWrite: 0 });
+		expect(model?.api).toBe("openai-responses");
+		expect(model?.cost).toMatchObject({ input: 0.45, output: 1.8, cacheRead: 0, cacheWrite: 0.08 });
 	});
 });

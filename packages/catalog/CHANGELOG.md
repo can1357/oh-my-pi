@@ -2,9 +2,21 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- CoralBricks no longer offers GLM 5.3 models: `glm-5.3-fast` was removed from the bundled catalog and `coralbricks` now defaults to `deepseek-v4.1-flash` ([#23290](https://github.com/can1357/oh-my-pi/pull/23290) by [@iamtimmy](https://github.com/iamtimmy)).
+- The CoralBricks subscription roster now has five `-value` models, and `deepseek-v4.1-flash-abliterated` is renamed to `deepseek-v4.1-flash-abliterated-value` ([#23290](https://github.com/can1357/oh-my-pi/pull/23290) by [@iamtimmy](https://github.com/iamtimmy)).
+
 ### Changed
 
 - New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
+- CoralBricks and its subscription variant now use the Responses API, preserving reasoning and prompt cache hits across turns ([#23290](https://github.com/can1357/oh-my-pi/pull/23290) by [@iamtimmy](https://github.com/iamtimmy)).
+- CoralBricks metered login now requires `deepseek-v4.1-flash` ([#23290](https://github.com/can1357/oh-my-pi/pull/23290) by [@iamtimmy](https://github.com/iamtimmy)).
+
+### Fixed
+
+- CoralBricks and its subscription variant now reload their model lists when the API key or endpoint changes ([#23290](https://github.com/can1357/oh-my-pi/pull/23290) by [@iamtimmy](https://github.com/iamtimmy)).
+- CoralBricks bundled models now include DeepSeek V4.1 Flash Abliterated Fast and correct DeepSeek V4.1 Flash Fast pricing ([#23290](https://github.com/can1357/oh-my-pi/pull/23290) by [@iamtimmy](https://github.com/iamtimmy)).
 
 ## [19.7.1] - 2026-12-17
 

@@ -1,5 +1,6 @@
 import { providerEntry } from "../compat/providers";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
+import { CORALBRICKS_BASE_URL } from "../wire/coralbricks";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
 import { CURSOR_DEFAULT_BASE_URL } from "../wire/cursor";
@@ -58,6 +59,9 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// CoralBricks rosters depend on the key plan and are authoritative.
+	coralbricks: true,
+	"coralbricks-subscription": true,
 };
 
 /**
@@ -109,6 +113,9 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 			return "https://opencode.ai/inference/v1";
 		case "vllm":
 			return "http://127.0.0.1:8000/v1";
+		case "coralbricks":
+		case "coralbricks-subscription":
+			return CORALBRICKS_BASE_URL;
 		default:
 			return providerEntry(providerId)?.baseUrl;
 	}
@@ -341,6 +348,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// v4: rows cached before discovery dropped Fusion pairings and folded
 			// `-fast` lanes into `priorityLane` list 1000+ duplicate rows.
 			return "devin:models-v4";
+		case "coralbricks":
+		case "coralbricks-subscription": {
+			// Key plan and endpoint scope the authoritative roster. v2 invalidates
+			// Chat Completions cache rows after the Responses change.
+			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
+			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
+			return `${providerId}:models-v2:${Bun.hash(scope).toString(36)}`;
+		}
 		default:
 			return providerId;
 	}
