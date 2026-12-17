@@ -2840,6 +2840,7 @@ function drawSankey(spec: RenderSpec): Layer {
 		const spacing = side.layout.length > 1 ? (span - side.heightSum) / (side.layout.length - 1) : 0;
 		const nodeX = incoming ? x1 : first;
 		const labelX = incoming ? last + SANKEY_LABEL_GAP : first - SANKEY_LABEL_GAP;
+		const seen = new Map<string, string>();
 		let y = top + (side.layout.length === 1 ? (span - side.span) / 2 : 0);
 		return side.layout.map((node, at) => {
 			const middle = y + node.slot / 2;
@@ -2850,15 +2851,15 @@ function drawSankey(spec: RenderSpec): Layer {
 			const room = side.gutter - measure(initialTotal, LABEL_SIZE) * SEMIBOLD_WIDTH - 4;
 			const sharesName = room < MIN_SANKEY_NAME_ROOM;
 			const nameRoom = sharesName ? Math.min(measure(node.name, LABEL_SIZE), side.gutter / 2) : room;
-			let name = fitText(node.name, nameRoom, LABEL_SIZE);
-			if (name !== node.name) {
-				for (let chars = name.length; chars >= 7; chars--) {
-					const candidate = clipMiddle(node.name, chars);
-					if (measure(candidate, LABEL_SIZE) > nameRoom) continue;
-					name = candidate;
-					break;
-				}
-			}
+			const name = fitMiddleText(node.name, nameRoom, LABEL_SIZE);
+			const previous = seen.get(name);
+			if (previous !== undefined && previous !== node.name)
+				requireChartWidth(
+					spec.width,
+					spec.width + Math.max(1, MIN_SANKEY_NAME_ROOM - nameRoom),
+					"this Sankey's node labels",
+				);
+			seen.set(name, node.name);
 			const totalText = sharesName
 				? fitText(node.figure, (side.gutter - measure(name, LABEL_SIZE) - 4) / SEMIBOLD_WIDTH, LABEL_SIZE)
 				: initialTotal;
@@ -5761,7 +5762,7 @@ function categoryLayout(spec: RenderSpec, strong: ReadonlySet<number>, maxWidth 
 			}
 		}
 	}
-	if (!scorecard) {
+	if (!scorecard && (spec.kind === "heatmap" || spec.kind === "multiples" || spec.matrix?.length)) {
 		disambiguateClippedRows(
 			spec,
 			spec.groups?.flatMap(group => group.members) ?? spec.categories,

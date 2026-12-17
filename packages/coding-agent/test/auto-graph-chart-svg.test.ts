@@ -2693,6 +2693,49 @@ describe("chart width", () => {
 		expect(wide).toContain(">Alpha pool 02 VM</text>");
 	});
 
+	it("defers value-row collision rejection until the final label fit", () => {
+		const names = ["alpha", "beta", "gamma"].map(
+			pool =>
+				`Production request processing service running the standard memory allocator ${pool} workers runtime diagnostics`,
+		);
+		const table = analyzeTable(
+			["Scenario", "Change"],
+			[...names.map((name, index) => [name, `${(index + 1) * 100 + 50}`]), ["Control", "-100"]],
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		const svg = renderChartSvg(spec);
+		for (const pool of ["alpha", "beta", "gamma"]) expect(svg).toContain(pool);
+	});
+
+	it("keeps Sankey source suffixes distinguishable at narrow widths", () => {
+		const table = analyzeTable(
+			["From", "To", "Jobs"],
+			[
+				["Queued pool 01", "Running", "1000000 jobs"],
+				["Queued pool 02", "Running", "3000000 jobs"],
+				["Queued pool 03", "Running", "2000000 jobs"],
+				["Queued pool 01", "Done", "5000000 jobs"],
+				["Queued pool 02", "Done", "4000000 jobs"],
+				["Queued pool 03", "Done", "7000000 jobs"],
+				["Running", "Done", "6000000 jobs"],
+			],
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		const wide = renderChartSvg(spec);
+		for (const name of ["Queued pool 01", "Queued pool 02", "Queued pool 03"]) expect(wide).toContain(name);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const names = [...svg.matchAll(/<text ([^>]*)>(.*?)<\/text>/g)]
+			.map(([, attrs, content]) => ({ attrs: attrs!, content: content! }))
+			.filter(({ attrs }) => attrs.includes('text-anchor="end"'))
+			.map(({ content }) => content);
+		const sources = names
+			.filter(content => content.includes("Q"))
+			.map(content => content.replace(/<tspan[^>]*>.*?<\/tspan>/g, "").trim());
+		expect(sources.length).toBeGreaterThanOrEqual(3);
+		expect(new Set(sources).size).toBe(sources.length);
+		for (const content of ["Q … 1", "Q … 2", "Q … 3"]) expect(sources).toContain(content);
+	});
+
 	it("keeps fitted group headings distinguishable at narrow widths", () => {
 		const groups = ["Production worker pool 01", "Production worker pool 02"];
 		const table = analyzeTable(
