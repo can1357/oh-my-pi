@@ -915,6 +915,10 @@ export interface TspOverlayProps {
 	size?: "sm" | "md" | "lg" | "full";
 	modal?: boolean;
 	head?: TspText;
+	/** Muted text after the title. */
+	meta?: TspText;
+	/** The id of the child drawn at the title row's right end (a close or edit button) instead of in the body. */
+	end?: string;
 }
 export interface TspToastProps {
 	text: string;
