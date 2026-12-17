@@ -45,6 +45,8 @@ import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/ut
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { stream } from "@oh-my-pi/pi-ai/stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import {
 	createAssistantMessage,
@@ -3774,6 +3776,66 @@ describe("speculative tool execution", () => {
 			...(done ? [{ type: "done" as const, reason: "toolUse" as const, message: final }] : []),
 		];
 	}
+
+	it("delivers incremental arguments through stream() on non-official endpoints", async () => {
+		const model = buildModel({
+			id: "local",
+			name: "Local",
+			api: "openai-completions",
+			provider: "local",
+			baseUrl: "https://local.example.test/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 512,
+		});
+		const parts = ['{"value":"', 'ok"}'];
+		const frames = parts.map((args, index) => {
+			const call = {
+				index: 0,
+				...(index === 0 ? { id: "tc", type: "function" } : {}),
+				function: { ...(index === 0 ? { name: "echo" } : {}), arguments: args },
+			};
+			return { delta: { tool_calls: [call] }, finish_reason: null };
+		});
+		const body =
+			[...frames, { delta: {}, finish_reason: "tool_calls" }]
+				.map(choice => `data: ${JSON.stringify({ choices: [{ index: 0, ...choice }] })}\n\n`)
+				.join("") + "data: [DONE]\n\n";
+		const fixture = Object.assign(
+			async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+			{ preconnect: fetch.preconnect },
+		);
+		const received: string[] = [];
+		const executed: string[] = [];
+		const echo = echoTool(executed, {
+			speculation: {
+				stream: {
+					open: () => ({
+						...noopSession,
+						update(_call, _partial, delta) {
+							if (delta) received.push(delta);
+						},
+					}),
+				},
+			},
+		});
+		const finish = scriptedStream();
+		let first = true;
+		await runLoop({
+			model,
+			tools: [echo],
+			speculativeToolExecution: { enabled: true },
+			streamFn: (...args) => {
+				if (!first) return finish(...args);
+				first = false;
+				return stream(model, args[1], { apiKey: "test", fetch: fixture });
+			},
+		});
+		expect(received).toEqual(parts);
+		expect(executed).toEqual(["ok"]);
+	});
 
 	// Even an identity transformer can rewrite or remove the call before dispatch, so stream sessions
 	// planning from pre-transform arguments open only when it declares streamed calls untouched.

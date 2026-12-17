@@ -2854,7 +2854,7 @@ async function streamAssistantResponse(
 										try {
 											await speculationCoordinator
 												?.streamSession(toolCall.id)
-												?.update(toolCall, getStreamingPartialJson(toolCall));
+												?.update(toolCall, getStreamingPartialJson(toolCall), event.delta);
 										} catch {
 											await speculationCoordinator?.discardStreamSession(
 												toolCall.id,

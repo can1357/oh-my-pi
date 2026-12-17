@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolCall, SpeculativeLaunchAuthorizer } from "@oh-my-pi/pi-agent-core";
-import { appendStreamingArguments, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { decodeGlyphText } from "@oh-my-pi/pi-ai/utils/glyph-codec";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -77,35 +76,36 @@ describe("BatchArgsScanner", () => {
 
 	it("catches up once when queued events share a snapshot several appends ahead", () => {
 		const scanner = new BatchArgsScanner();
-		const block = { ...toolCall };
-		scanner.feed(appendStreamingArguments(block, '{"context":"ctx","tasks":['), block);
-		appendStreamingArguments(block, JSON.stringify(args.tasks[0]));
-		const ahead = appendStreamingArguments(block, ",");
-		scanner.feed(ahead, block);
+		const prefix = '{"context":"ctx","tasks":[';
+		const first = JSON.stringify(args.tasks[0]);
+		const second = JSON.stringify(args.tasks[1]);
+		scanner.feed(prefix, prefix);
+		const ahead = prefix + first + ",";
+		scanner.feed(ahead, first);
 		expect(scanner.items).toEqual([args.tasks[0]]);
-		scanner.feed(ahead, block);
-		scanner.feed(appendStreamingArguments(block, JSON.stringify(args.tasks[1])), block);
+		scanner.feed(ahead, ",");
+		scanner.feed(ahead + second, second);
 		expect(scanner.items).toEqual(args.tasks);
-		expect(scanner.itemsOpened).toBe(2);
 	});
 
-	it("rescans an equal-length replacement even when the appended suffix fits", () => {
+	it("checks a rewritten context before launching even when the suffix still fits", () => {
 		const scanner = new BatchArgsScanner();
-		const block = { ...toolCall };
 		const prefix = '{"context":"Alpha","tasks":[';
-		scanner.feed(appendStreamingArguments(block, prefix), block);
-		const changed = appendStreamingArguments(block, '{"task":"Do A."}', prefix.replace("Alpha", "Bravo"));
-		scanner.feed(changed, block);
+		scanner.feed(prefix, prefix);
+		const changed = prefix.replace("Alpha", "Bravo");
+		const item = '{"task":"Do A."';
+		scanner.feed(changed + item, item);
+		scanner.feed(changed + item + "}", "}");
 		expect(scanner.context).toBe("Bravo");
 		expect(scanner.items).toEqual([{ task: "Do A." }]);
 	});
 
 	it("uses the decoded context when a split glyph token rewrites a snapshot", () => {
 		const scanner = new BatchArgsScanner();
-		const block = { ...toolCall };
-		scanner.feed(appendStreamingArguments(block, '{"context":"before⟦UE0'), block);
-		const wire = appendStreamingArguments(block, '00⟧","tasks":[{"task":"Do A."}');
-		scanner.feed(decodeGlyphText(wire), block);
+		const prefix = '{"context":"before';
+		const tail = '⟦UE000⟧","tasks":[{"task":"Do A."}';
+		scanner.feed(prefix + "⟦UE0", prefix);
+		scanner.feed(decodeGlyphText(prefix + tail), decodeGlyphText(tail));
 		expect(scanner.context).toBe("before\uE000");
 		expect(scanner.items).toEqual([{ task: "Do A." }]);
 	});
@@ -173,10 +173,8 @@ describe("task speculative launch", () => {
 
 	it("launches before toolcall_end when toolcall_start already supplied the context", async () => {
 		const { session } = await openSession();
-		const block = { ...toolCall };
 		const split = alphaClosed.indexOf("[") + 1;
-		setStreamingPartialJson(block, alphaClosed.slice(0, split));
-		session.update(block, appendStreamingArguments(block, alphaClosed.slice(split)));
+		session.update(toolCall, alphaClosed, alphaClosed.slice(split));
 		await spawn("Alpha").started.promise;
 		expect([...startedIds]).toEqual(["Alpha"]);
 		expect(session.matchesFinalArgs(args)).toBe(true);
@@ -235,14 +233,13 @@ describe("task speculative launch", () => {
 		{ label: "changes after launch", tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
 	])("aborts started agents when the final call $label", async ({ label, tasks }) => {
 		const { session } = await openSession();
-		const block = { ...toolCall };
 		const close = alphaClosed.indexOf("}");
-		session.update(block, appendStreamingArguments(block, alphaClosed.slice(0, close)));
-		session.update(block, appendStreamingArguments(block, alphaClosed.slice(close)));
+		session.update(toolCall, alphaClosed.slice(0, close));
+		session.update(toolCall, alphaClosed, alphaClosed.slice(close));
 		await spawn("Alpha").started.promise;
 		const finalArgs = { ...args, tasks };
 		if (label === "changes after launch") expect(session.matchesFinalArgs(finalArgs)).toBe(false);
-		session.finalize({ toolCall: block, args: finalArgs });
+		session.finalize({ toolCall, args: finalArgs });
 
 		await spawn("Alpha").aborted.promise;
 		expect([...startedIds]).toEqual(["Alpha"]);

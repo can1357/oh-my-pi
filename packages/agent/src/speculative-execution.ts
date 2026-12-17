@@ -58,8 +58,8 @@ class TrackedStreamSession implements ToolSpeculationStreamSession {
 
 	constructor(readonly inner: ToolSpeculationStreamSession) {}
 
-	update(toolCall: AgentToolCall, partialJson?: string): void | Promise<void> {
-		if (!this.#closed) return this.inner.update(toolCall, partialJson);
+	update(toolCall: AgentToolCall, partialJson?: string, delta?: string): void | Promise<void> {
+		if (!this.#closed) return this.inner.update(toolCall, partialJson, delta);
 	}
 
 	async finalize(context: Parameters<ToolSpeculationStreamSession["finalize"]>[0]): Promise<void> {

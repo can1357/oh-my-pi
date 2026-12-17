@@ -854,7 +854,8 @@ export interface ToolSpeculationFinalizeContext {
  * after the call settles, so anything not committed by then is aborted.
  */
 export interface ToolSpeculationStreamSession {
-	update(toolCall: AgentToolCall, partialJson?: string): void | Promise<void>;
+	/** The event delta is a hint. A shared partial snapshot may already include later updates. */
+	update(toolCall: AgentToolCall, partialJson?: string, delta?: string): void | Promise<void>;
 	finalize(context: ToolSpeculationFinalizeContext): void | Promise<void>;
 	commit(): void | Promise<void>;
 	discard(reason: string): void | Promise<void>;

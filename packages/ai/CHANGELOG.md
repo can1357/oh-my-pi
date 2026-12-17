@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Stream consumers can use `trackStreamingArgumentDelta` to read just the argument text appended between two consecutive tool-call snapshots ([#23157](https://github.com/can1357/oh-my-pi/pull/23157) by [@zzboat](https://github.com/zzboat)).
-
 ## [19.7.1] - 2026-12-17
 
 ### Added

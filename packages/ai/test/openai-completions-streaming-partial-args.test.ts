@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-ai/types";
-import { getStreamingPartialJson, trackStreamingArgumentDelta } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const model = buildModel({
@@ -75,8 +75,6 @@ describe("openai-completions streamed tool arguments", () => {
 			{ apiKey: "test-key", fetch: pacedFetch(fixture) },
 		);
 		const events: [type: string, contentIndex: number, partialJson: string | undefined][] = [];
-		const previous = new Map<number, string>();
-		const appends: string[] = [];
 		// The replay-safe retry wrapper holds the starts and empty deltas until the first
 		// argument bytes commit the stream, then flushes them late, so `partial` already
 		// shows later state when they are read. Read the carrier at argument deltas, which
@@ -84,13 +82,7 @@ describe("openai-completions streamed tool arguments", () => {
 		for await (const event of stream) {
 			if (event.type === "toolcall_delta" && event.delta.length > 0) {
 				const block = event.partial.content[event.contentIndex];
-				const raw = getStreamingPartialJson(block);
-				events.push([event.type, event.contentIndex, raw]);
-				if (block?.type === "toolCall" && raw !== undefined) {
-					const delta = trackStreamingArgumentDelta(block, previous.get(event.contentIndex) ?? "", raw);
-					if (delta !== undefined) appends.push(delta);
-					previous.set(event.contentIndex, raw);
-				}
+				events.push([event.type, event.contentIndex, getStreamingPartialJson(block)]);
 			} else if (event.type === "toolcall_end") {
 				events.push([event.type, event.contentIndex, getStreamingPartialJson(event.toolCall)]);
 			}
@@ -105,8 +97,6 @@ describe("openai-completions streamed tool arguments", () => {
 			["toolcall_end", 0, undefined],
 			["toolcall_end", 1, undefined],
 		]);
-		// Each call starts from a snapshot, then exposes only its own appended bytes.
-		expect(appends).toEqual(['mark1"}', 'mark2"}']);
 		expect(result.content.map(block => (block.type === "toolCall" ? block.arguments : undefined))).toEqual([
 			{ command: "echo mark1" },
 			{ command: "echo mark2" },

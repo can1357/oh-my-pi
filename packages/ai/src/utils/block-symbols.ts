@@ -6,26 +6,6 @@ export const kStreamingPartialJson = Symbol("provider.block.partialJson");
 /** Carries streamed tool-call argument JSON without exposing a string-keyed property. */
 export type StreamingPartialJsonCarrier = object & { [kStreamingPartialJson]?: string };
 
-// Track only blocks with incremental readers. The provider reuses the same strings
-// for consecutive snapshots, so matching endpoints need no prefix scan.
-const observedAppends = new WeakMap<StreamingPartialJsonCarrier, { before?: string; after?: string; delta?: string }>();
-
-/**
- * Observe this block from the first snapshot on. Return a delta only when the
- * producer joined exactly these two snapshots. Queued events can share a block
- * that has already advanced past the event's own delta.
- */
-export function trackStreamingArgumentDelta(
-	block: StreamingPartialJsonCarrier,
-	previous: string,
-	current: string,
-): string | undefined {
-	const append = observedAppends.get(block);
-	if (!append) observedAppends.set(block, {});
-	else if (append.before === previous && append.after === current) return append.delta;
-	return undefined;
-}
-
 /** Reads streamed tool-call argument JSON from a block or event snapshot. */
 export function getStreamingPartialJson(block: StreamingPartialJsonCarrier | null | undefined): string | undefined {
 	return block?.[kStreamingPartialJson];
@@ -33,13 +13,12 @@ export function getStreamingPartialJson(block: StreamingPartialJsonCarrier | nul
 
 /** Writes streamed tool-call argument JSON to a block or clears it with `undefined`. */
 export function setStreamingPartialJson(block: StreamingPartialJsonCarrier, value: string | undefined): void {
-	observedAppends.delete(block);
 	block[kStreamingPartialJson] = value;
 }
 
 /** Clears streamed tool-call argument JSON without deleting or changing object shape. */
 export function clearStreamingPartialJson(block: StreamingPartialJsonCarrier): void {
-	if (Object.hasOwn(block, kStreamingPartialJson)) setStreamingPartialJson(block, undefined);
+	if (Object.hasOwn(block, kStreamingPartialJson)) block[kStreamingPartialJson] = undefined;
 }
 
 /** Stores a provider-local stream block index without exposing a string-keyed property. */
@@ -48,7 +27,7 @@ export const kStreamingBlockIndex = Symbol("provider.block.index");
 /** Stores the last parsed argument prefix length for throttled streaming JSON parsing. */
 export const kStreamingLastParseLen = Symbol("provider.block.lastParseLen");
 
-/** Append to the provider's argument buffer, refresh parsed arguments (throttled) and return the new buffer. */
+/** Appends `delta` to a tool call's streamed argument JSON and refreshes its parsed `arguments` (throttled). */
 export function appendStreamingArguments(
 	block: {
 		arguments: Record<string, unknown>;
@@ -56,22 +35,14 @@ export function appendStreamingArguments(
 		[kStreamingLastParseLen]?: number;
 	},
 	delta: string,
-	previous = block[kStreamingPartialJson] ?? "",
-): string {
-	const partialJson = previous + delta;
+): void {
+	const partialJson = (block[kStreamingPartialJson] ?? "") + delta;
 	block[kStreamingPartialJson] = partialJson;
-	const append = observedAppends.get(block);
-	if (append) {
-		append.before = previous;
-		append.after = partialJson;
-		append.delta = delta;
-	}
 	const throttled = parseStreamingJsonThrottled(partialJson, block[kStreamingLastParseLen] ?? 0);
 	if (throttled) {
 		block.arguments = throttled.value;
 		block[kStreamingLastParseLen] = throttled.parsedLen;
 	}
-	return partialJson;
 }
 
 /**
