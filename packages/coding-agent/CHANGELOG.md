@@ -8,6 +8,7 @@
 ### Fixed
 
 - A PDF the browser relay saved from a tab reaches the tab's next `tab.waitForDownload()` and `tab.downloads()` after Chrome's PDF viewer made omp restart the tab's worker. The wait could time out with the file already saved, or a later wait could take the same file again ([#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight)).
+- A browser relay download that Chrome resumed after an interruption reaches `tab.downloads()` and the next `tab.waitForDownload()` with its saved file. The tab kept only the interruption ([#23160](https://github.com/can1357/oh-my-pi/pull/23160) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.7.1] - 2026-12-17
 

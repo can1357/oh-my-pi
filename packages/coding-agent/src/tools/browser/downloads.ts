@@ -421,7 +421,9 @@ export class DownloadManager {
 		const item = relayDownloadItem(event.download);
 		if (!item) return;
 		const known = this.#relayItems.get(item.id);
-		if (known?.ended) return;
+		// Chrome can resume an interrupted download, which then runs and ends again. Every other change of an ended
+		// download repeats what this tab already has.
+		if (known?.ended && (known.item.state !== "interrupted" || item.state !== "in_progress")) return;
 		const entry = { item, ended: item.state !== "in_progress", dangerNoticed: known?.dangerNoticed ?? false };
 		this.#relayItems.set(item.id, entry);
 		if (!entry.ended) {

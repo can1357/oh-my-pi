@@ -441,6 +441,25 @@ describe("browser open options CDP helpers", () => {
 		expect(await downloads.wait()).toMatchObject({ state: "blocked", error: "FILE_BLOCKED" });
 	});
 
+	it("lists the file of a relay download Chrome resumed after an interruption, and takes no repeated change for a new end", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		// The relay hands a new worker the interruption it held, and repeats it when the next run arms the tab.
+		const interrupted = item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 });
+		emit(interrupted);
+		emit(interrupted);
+		// Chrome resumes the download, so it runs and ends a second time.
+		emit(item({ bytesReceived: 3 }));
+		const complete = item({ filename: "/d/statement.csv", state: "complete", bytesReceived: 8, fileSize: 8 });
+		emit(complete);
+		emit(complete);
+		emit(item({ id: 8, state: "interrupted", error: "USER_CANCELED" }));
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "NETWORK_FAILED" });
+		expect(await downloads.wait()).toMatchObject({ state: "complete", path: "/d/statement.csv" });
+		expect(await downloads.wait()).toMatchObject({ state: "interrupted", error: "USER_CANCELED" });
+		expect(downloads.list().map(download => download.state)).toEqual(["interrupted", "complete", "interrupted"]);
+	});
+
 	it("tells the relay it is leaving when the tab closes with a run in flight, and stays unarmed after", async () => {
 		const { downloads, sent } = fakeRelayDownloads();
 		await downloads.start();
