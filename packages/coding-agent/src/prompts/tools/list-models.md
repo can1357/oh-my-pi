@@ -1,6 +1,6 @@
 Lists the agents you can spawn with the model each runs on now, the model roles (`@smol`, `@slow`, …) with the model each resolves to, and whether `task` items and eval `agent()`/`workpool()` accept a per-call `model`, with exactly which values are approved.
 
 - Prefer an existing agent whose model fits, or an agent whose model is the role you want.
-- Pass a per-call `model` only for a one-off, and only a listed approved value; append `:level` for a thinking level.
+- Pass a per-call `model` only for a one-off, and only a listed approved value not marked `unavailable`; append `:level` for a thinking level; an `@upstream` pin is part of the selector.
 - `your model` means the spawn runs on your own model.
 - Wanted model not listed? Stop and tell the user; NEVER substitute another model.

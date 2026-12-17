@@ -39,6 +39,7 @@ import { extractSessionInit, hasConversationalHistory, SessionManager } from "..
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
+	assertPerCallDispatchIdentity,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -506,7 +507,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
 			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+			// never switches models (an in-session switch to another approved model included), and keeps the live
+			// task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
 			...(assertApprovedModel
 				? {
 						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
@@ -514,6 +516,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
 							assertApprovedModel(model);
+							assertPerCallDispatchIdentity(model, init.perCallModelIdentity);
 							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
 						},
 					}

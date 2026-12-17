@@ -5,7 +5,13 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import {
+	createMockModel,
+	type MockResponse,
+	type MockResponseSource,
+	registerMockApi,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -923,6 +929,54 @@ describe("persisted subagent revival", () => {
 		const direct = await childOf("Main", rootModel);
 		expect(direct(rootModel)).toBeUndefined();
 		expect(() => direct(parentModel)).toThrow(/not approved/);
+	});
+
+	it("refuses a cold-revived per-call worker switched to another approved model before that model runs", async () => {
+		discoverAgents();
+		const cwd = makeTempDir();
+		const sourceId = "persisted-revive-per-call-switch";
+		registerMockApi(sourceId);
+		const authStorage = await AuthStorage.create(":memory:");
+		cleanups.push(() => {
+			unregisterCustomApis(sourceId);
+			authStorage.close();
+		});
+		authStorage.keys.setRuntime("mock", "test-key");
+		const model = createMockModel({ id: "requested-only", handler: () => ({ content: ["Requested answer."] }) });
+		const other = createMockModel({ id: "approved-other", handler: () => ({ content: ["Other answer."] }) });
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model, other]);
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, other]);
+		const identity = `mock/${model.id}`;
+		const ref = registerAgent(
+			"persisted-restricted",
+			createRef(
+				await createPersistedSession(
+					cwd,
+					perCall(identity, Effort.Low, { agent: "task", resolvedModel: identity }),
+				),
+			),
+		);
+		// Both models are granted: the switch target is a configured role model.
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			modelRoles: { review: identity, slow: `mock/${other.id}` },
+		});
+		const reviver = await reviverFor(cwd, ref, { settings, authStorage, modelRegistry });
+		const session = localSession(await reviver(ref));
+		cleanups.unshift(() => session.dispose());
+		expect(session.model).toBe(model);
+
+		// An in-session switch (extension, hook) moves the revived worker before its next request.
+		await session.setModelTemporary(other);
+		await session.prompt("Answer the question.").catch(() => {});
+
+		expect(other.calls).toHaveLength(0);
+		expect(model.calls).toHaveLength(0);
+		expect(JSON.stringify(session.getLastAssistantMessage())).toContain(
+			`Per-call model ${identity} cannot run as mock/${other.id}: a per-call subagent runs on its requested model only. Call list_models for the models you may pass as \`model\`; do not substitute another model.`,
+		);
 	});
 
 	it("restores the persisted per-agent advisor opt-in on cold revival", async () => {

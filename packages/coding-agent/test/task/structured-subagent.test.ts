@@ -962,6 +962,46 @@ describe("per-call model preflight", () => {
 		});
 		expect(dispatched).toEqual([]);
 	});
+
+	it.each([
+		["changes its level", "mock/target:low"],
+		["drops its level", "mock/target"],
+		["repeats it", "mock/target:high"],
+	])("keeps the caller's selector and level above an effort hint when a spawn hook %s", async (_name, replacement) => {
+		mockDiscovery();
+		const dispatched = captureDispatch();
+		const parent = perCallSession({ config: REVIEW });
+		parent.emitBeforeSubagentSpawn = async () => ({ model: replacement, note: "pool" });
+
+		await runStructuredSubagent(request({ session: parent, perCallModel: " mock/target:high ", effort: "lo" }));
+
+		expect(dispatched).toHaveLength(1);
+		expect(dispatched[0]).toMatchObject({
+			modelOverride: ["mock/target:high"],
+			callerSelectedModel: true,
+			modelRoute: "pool",
+		});
+	});
+
+	it.each<[string, PerCallCase, string]>([
+		["a role alias", pick("@smol"), '"@smol"'],
+		["a glob pattern", pick("mock/tar*"), '"mock/tar*"'],
+		[
+			"a model for an agent with task.agentModelOverrides",
+			pick("mock/target", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
+			'Per-call model "mock/target" conflicts with task.agentModelOverrides',
+		],
+		[
+			"a model for an agent with the user's ^model:level tag",
+			pick("mock/target:high", { sessionAgents: [TAGGED], call: { agent: "m1" } }),
+			'Per-call model "mock/target:high" conflicts with the user\'s `^model:level` tag',
+		],
+	])("names the model and points to list_models when refusing %s", async (_name, perCallCase, named) => {
+		const error = await resolvePerCall(perCallCase).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as Error).message).toContain(named);
+		expect((error as Error).message.endsWith(POINTER)).toBe(true);
+	});
 });
 
 describe("session upstream routing inheritance", () => {

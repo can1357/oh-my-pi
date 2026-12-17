@@ -176,7 +176,21 @@ describe("per-call exact selection after background discovery", () => {
 		expect(parent.calls).toHaveLength(0);
 		expect(model.calls).toHaveLength(0);
 		expect(failure(result)).toContain(
-			`Requested exact model mock/absent-model is unavailable: no available chat model has this exact provider/model-id. ${POINTER}`,
+			`Requested exact model mock/absent-model is unavailable: no available model has this exact provider/model-id and thinking level. ${POINTER}`,
+		);
+	});
+
+	it("names the missing @upstream routing once a cold registry loads", async () => {
+		const model = createMockModel({ id: "routed-model", handler: () => ({ content: ["Routed answer."] }) });
+		const result = await runWorker({
+			model,
+			perCallModel: `mock/${model.id}@anthropic`,
+			setup: coldRegistry([model]),
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(model.calls).toHaveLength(0);
+		expect(failure(result)).toContain(
+			`Requested exact model mock/${model.id}@anthropic is unavailable: provider "mock" does not support @upstream routing, so it cannot pin upstream "anthropic". ${POINTER}`,
 		);
 	});
 
@@ -193,6 +207,66 @@ describe("per-call exact selection after background discovery", () => {
 		expect(result.exitCode).not.toBe(0);
 		expect(failure(result)).toContain(
 			`Requested exact model mock/off-provider is unavailable: offline mode (models.offline) allows only the active provider "remote", and no available chat model there has this exact provider/model-id. ${POINTER}`,
+		);
+	});
+
+	it("fails a per-call worker switched to another approved model before that model runs", async () => {
+		const model = createMockModel({ id: "requested-only", handler: () => ({ content: ["Requested answer."] }) });
+		const other = createMockModel({ id: "approved-other", handler: () => ({ content: ["Other answer."] }) });
+		const result = await runWorker({
+			model,
+			// Both models are granted: the switch target is a configured role model.
+			settings: perCallSettings(model, { modelRoles: { review: `mock/${model.id}`, slow: `mock/${other.id}` } }),
+			perCallModel: `mock/${model.id}`,
+			setup: modelRegistry => {
+				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model, other]);
+				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, other]);
+				const createAgentSession = sdk.createAgentSession;
+				vi.spyOn(sdk, "createAgentSession").mockImplementation(async created => {
+					const result = await createAgentSession(created);
+					// An in-session switch (extension, hook) moves the worker before its first request.
+					await result.session.setModelTemporary(other);
+					return result;
+				});
+			},
+		});
+		expect(other.calls).toHaveLength(0);
+		expect(model.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(failure(result)).toContain(
+			`Per-call model mock/${model.id} cannot run as mock/${other.id}: a per-call subagent runs on its requested model only. ${POINTER}`,
+		);
+	});
+
+	it.each([
+		{
+			label: "an image model",
+			requested: { ...createMockModel({ id: "picture-model" }), kind: "image" as const },
+			extra: {},
+			reason: "it is an image model; a subagent needs a chat model",
+		},
+		{
+			label: "a disabled provider's chat model",
+			requested: createMockModel({ provider: "blocked", id: "blocked-chat" }),
+			extra: { disabledProviders: ["blocked"] },
+			reason: 'provider "blocked" is disabled (disabledProviders)',
+		},
+	])("names why $label is unavailable once a cold registry loads", async ({ requested, extra, reason }) => {
+		const model = createMockModel({ id: "listed-chat", handler: () => ({ content: ["Listed answer."] }) });
+		const result = await runWorker({
+			model,
+			settings: perCallSettings(model, extra),
+			perCallModel: `${requested.provider}/${requested.id}`,
+			setup: modelRegistry => {
+				// Discovery lists the requested model in the catalog but never as an available chat model.
+				coldRegistry([model])(modelRegistry);
+				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, requested]);
+			},
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(model.calls).toHaveLength(0);
+		expect(failure(result)).toContain(
+			`Requested exact model ${requested.provider}/${requested.id} is unavailable: ${reason}. ${POINTER}`,
 		);
 	});
 

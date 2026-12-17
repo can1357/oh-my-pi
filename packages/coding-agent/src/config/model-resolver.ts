@@ -1941,6 +1941,20 @@ export function disabledProviderIds(settings?: Settings): ReadonlySet<string> {
 	return new Set(settings ? cfgDisabledProviders.get(settings) : undefined);
 }
 
+/**
+ * The models a subagent spawn may use: none on a disabled provider and, under `models.offline`, only
+ * `allowedProvider`'s (none when it is `null`). `undefined` when nothing is excluded.
+ */
+export function subagentModelFilter(
+	settings: Settings | undefined,
+	allowedProvider: string | null | undefined,
+): ((model: Model<Api>) => boolean) | undefined {
+	const disabledProviders = disabledProviderIds(settings);
+	if (disabledProviders.size === 0 && allowedProvider === undefined) return undefined;
+	return model =>
+		!disabledProviders.has(model.provider) && (allowedProvider === undefined || model.provider === allowedProvider);
+}
+
 function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, selector: string) {
 	return parseModelString(selector, {
 		...MAX_THINKING_SUFFIX_OPTIONS,
@@ -2069,16 +2083,10 @@ export async function resolveModelOverrideWithAuthFallback(
 	authFallbackUsed: boolean;
 	warning?: string;
 }> {
-	const disabledProviders = disabledProviderIds(settings);
+	const usable = subagentModelFilter(settings, options?.allowedProvider);
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
-		const enabledModels = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabledProviders.has(model.provider) &&
-					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
-			);
+	if (usable) {
+		const enabledModels = modelRegistry.getAvailable().filter(usable);
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
