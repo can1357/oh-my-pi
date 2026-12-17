@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed MCP tool command guidance leading with the raw MCP name, which made agents run `<raw-name> --help` (command not found) instead of the registered `mcp__...` command ([#22794](https://github.com/can1357/oh-my-pi/issues/22794), [#22918](https://github.com/can1357/oh-my-pi/pull/22918) by [@JamieJ5926](https://github.com/JamieJ5926)).
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

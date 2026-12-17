@@ -29,7 +29,7 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 // section for every mounted MCP tool plus any server instructions.
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "instructions-mcp.ts");
 const MCP_TOOL_NAME = "mcp__instr_do_thing";
-/** Route line for the fixture's backtick-named tool: escaped label, normalized mount path. */
+/** Route line for the fixture's backtick-named tool: mount path first, escaped MCP name in parentheses. */
 const DO_THING_ROUTE = '- `mcp__instr_do_thing` (MCP tool "do\\u0060thing")';
 const MCP_ROUTE_SECTION = "## MCP Tool Commands";
 const INSTRUCTIONS_SECTION = "## MCP Server Instructions";
@@ -202,16 +202,34 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			expect(renderedMappings[63]).toBe(
 				'- `mcp__instr_row_cl` (MCP tool "row_cl") — Bounded guidance fixture tool cl.',
 			);
-			expect(prompt).toContain("omitted");
-			// The tool the bound omits still appears once, on its catalog line.
-			const omittedLine = lines.find(
-				line => line.includes("mcp__instr_row_cm") && line.includes("Bounded guidance fixture tool cm."),
-			);
-			expect(omittedLine).not.toContain("(MCP tool");
 			const mountedRows = session
 				.getToolCommandEntries()
 				.map(entry => entry.name)
 				.filter(name => name.startsWith("mcp__instr_row_"));
+			const mountedNames = new Set(mountedRows);
+			// Routing contract (#22794): the first command token on each route row must be a
+			// mounted command and the raw MCP name must not be one, whatever the prose says.
+			// A raw-name-first row yields no `- \`...\`` first token, so this fails that layout.
+			for (const line of renderedMappings) {
+				const firstCommand = line.match(/^- `([^`]+)`/)?.[1];
+				const rawName = line.match(/\(MCP tool "([^"]+)"\)/)?.[1];
+				expect(firstCommand).toBeDefined();
+				expect(mountedNames.has(firstCommand ?? "")).toBe(true);
+				expect(rawName).toBeDefined();
+				expect(mountedNames.has(rawName ?? "")).toBe(false);
+			}
+			expect(prompt).toContain("omitted");
+			// Omitted hint shape: safe `<tool-name>` placeholder, never the bare `<tool>`
+			// form OpenRouter's role_tag_injection guardrail 403s (#18756), nor `__` form.
+			expect(prompt).toMatch(/`mcp__<server>_<tool-name>`/);
+			expect(prompt).not.toMatch(/`mcp__<server>_<tool>(?![-\w])`/);
+			expect(prompt).not.toContain("`mcp__<server>__<tool-name>`");
+			// The tool the bound omits still appears once, on its catalog line, never as a route row.
+			const omittedLine = lines.find(
+				line => line.includes("`mcp__instr_row_cm`") && line.includes("Bounded guidance fixture tool cm."),
+			);
+			expect(omittedLine).toBeDefined();
+			expect(renderedMappings.some(line => line.includes("`mcp__instr_row_cm`"))).toBe(false);
 			expect(mountedRows).toHaveLength(BOUNDED_GUIDANCE_TOOL_COUNT);
 			const listings = (name: string) => lines.filter(line => line.includes(`\`${name}\``)).length;
 			expect(mountedRows.filter(name => listings(name) !== 1)).toEqual([]);
