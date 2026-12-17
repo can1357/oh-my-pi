@@ -10335,6 +10335,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async refreshScopedModels(): Promise<void> {
 		try {
 			await this.#scopedModelsRefresher?.();
+			const current = this.model;
+			if (current?.provider === "stencil") await this.#rebindDiscoveredModel(current);
 		} catch (error) {
 			logger.warn("Scoped model refresh failed", { error: String(error) });
 		}
@@ -15956,6 +15958,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = this.model;
 		if (!model) return undefined;
 		if (model.provider === "anthropic") return { kind: "anthropic" };
+		if (model.provider === "stencil") return undefined;
 		const family = serviceTierFamily(model);
 		return family && isServiceTierForFamily(family, "flex") ? { kind: "flex", family } : undefined;
 	}
@@ -19777,7 +19780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its context window changed, fold
+	 * active selector post-discovery and, when its window or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -19793,9 +19796,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// switched models while discovery was in flight.
 		const current = this.model;
 		if (!current || !routedModelsAreEqual(current, boundAtStartup)) return;
+		await this.#rebindDiscoveredModel(current);
+	}
+
+	async #rebindDiscoveredModel(current: Model): Promise<void> {
 		const found = this.#modelRegistry.find(current.provider, current.id);
-		const refreshed = found && this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, current), this.settings);
-		if (!refreshed || refreshed.contextWindow === current.contextWindow) return;
+		const speedsChanged =
+			current.provider === "stencil" &&
+			(["priority", "ultrafast"] as const).some(
+				tier => !!current.serviceTiers?.includes(tier) !== !!found?.serviceTiers?.includes(tier),
+			);
+		// If discovery delisted the bound row, it no longer offers any pass speeds.
+		const refreshed = found
+			? this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, current), this.settings)
+			: speedsChanged
+				? { ...current, serviceTiers: [] }
+				: undefined;
+		if (!refreshed || (!speedsChanged && refreshed.contextWindow === current.contextWindow)) return;
 		this.agent.setModel(refreshed);
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;

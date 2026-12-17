@@ -123,6 +123,26 @@ describe("Stencil Cloud model discovery", () => {
 		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
 	});
 
+	test("a fresh roster replaces every speed on the previous row, including when none remain", async () => {
+		const id = "openai/gpt-6.2-sol";
+		let speeds: string[] = ["fast", "ultrafast"];
+		const options = stencilModelManagerOptions({
+			baseUrl: "https://pass.example.test",
+			fetch: async () => Response.json({ data: [{ id, capabilities: ["streaming", ...speeds] }] }),
+		});
+		const resolve = (staticModels = options.staticModels) =>
+			resolveProviderModels({ ...options, staticModels, cacheDbPath: ":memory:" }, "online", new Map());
+		expect(options.staticModels?.find(model => model.id === id)?.serviceTiers).toBeUndefined();
+		const full = await resolve();
+		expect(full.models.find(model => model.id === id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		speeds = ["fast"];
+		const fast = await resolve(full.models);
+		expect(fast.models.find(model => model.id === id)?.serviceTiers).toEqual(["priority"]);
+		speeds = [];
+		const revoked = await resolve(fast.models);
+		expect(revoked.models.find(model => model.id === id)?.serviceTiers).toEqual([]);
+	});
+
 	test("routes each vendor to its native wire under the configured origin and keeps the judges", async () => {
 		setEnv({ STENCIL_CLOUD_URL: "https://cloud.example.test" });
 		const requests: { url: string; authorization: string | null }[] = [];

@@ -1398,8 +1398,9 @@ export class ModelRegistry {
 			if (
 				disabledProviders.has(providerId) ||
 				configuredDiscoveryProviders.has(providerId) ||
-				(this.#runtimeProviderOverrides.get(providerId)?.transport ??
-					this.#providerOverrides.get(providerId)?.transport) === "pi-native"
+				(providerId !== STENCIL_PROVIDER &&
+					(this.#runtimeProviderOverrides.get(providerId)?.transport ??
+						this.#providerOverrides.get(providerId)?.transport) === "pi-native")
 			) {
 				launch?.hits.delete(providerId);
 				continue;
@@ -4027,8 +4028,20 @@ export class ModelRegistry {
 			configuredDiscoveryProviders,
 			credentialScoped,
 		);
+		const replaceRuntimeProviders = new Set<string>();
+		// With the last pass credential gone, there is no manager to return a
+		// replacement roster. Drop the old workspace's layer rather than keeping Max.
+		if (
+			(!providerFilter || providerFilter.has(STENCIL_PROVIDER)) &&
+			!configuredDiscoveryProviders.has(STENCIL_PROVIDER) &&
+			this.#providerDiscoveryStates.has(STENCIL_PROVIDER) &&
+			!managerOptions.some(options => options.providerId === STENCIL_PROVIDER)
+		) {
+			this.#providerDiscoveryStates.delete(STENCIL_PROVIDER);
+			replaceRuntimeProviders.add(STENCIL_PROVIDER);
+		}
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
 		}
 		const writesBefore = getModelCacheWriteStats();
 		// A provider with multiple managers (e.g. special discovery plus an
@@ -4085,7 +4098,6 @@ export class ModelRegistry {
 			});
 		}
 		const authoritativeProviders = new Set<string>();
-		const replaceRuntimeProviders = new Set<string>();
 		const models: Model<Api>[] = [];
 		for (const discovery of discoveries) {
 			models.push(...discovery.models);
@@ -4325,15 +4337,18 @@ export class ModelRegistry {
 			if (!gateway || disabledProviders.has(providerId) || configuredDiscoveryProviders.has(providerId)) continue;
 			if ((providerFilter && !providerFilter.has(providerId)) || this.#runtimeModelManagers.has(providerId))
 				continue;
-			const cacheProviderId = resolvePiNativeModelCacheProviderId(providerId, gateway);
-			// The same bearer the provider's pi-native streams carry.
-			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, cacheProviderId, true);
+			const configuredScope =
+				providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
+			// Stencil's gateway roster includes workspace entitlements. Resolve the
+			// bearer before naming its cache, just like direct pass discovery.
+			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
 			options.push(
 				piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
 					apiKey: isAuthenticated(apiKey) ? apiKey : undefined,
-					cacheProviderId,
+					cacheProviderId:
+						configuredScope ?? resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
 					fetch: this.#fetch,
 				}),
 			);

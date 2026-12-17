@@ -54,6 +54,11 @@ export function mapStencilModel(
 		...(reasoning && reference?.thinking && { thinking: reference.thinking }),
 		input,
 		supportsTools: capabilities.includes("tools"),
+		// An explicit empty list revokes tiers on refresh, including during catalog merges.
+		serviceTiers: [
+			...(capabilities.includes("fast") ? ["priority"] : []),
+			...(capabilities.includes("ultrafast") ? ["ultrafast"] : []),
+		],
 		contextWindow,
 		maxTokens,
 	};
@@ -67,7 +72,7 @@ export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelMa
 		...(origin !== providerBaseUrl(STENCIL_PROVIDER) && {
 			staticModels: getBundledModels(STENCIL_PROVIDER).map(model => bundledAtOrigin(model, origin)),
 		}),
-		cacheProviderId: resolveModelCacheProviderId(STENCIL_PROVIDER, { baseUrl: origin }),
+		cacheProviderId: resolveModelCacheProviderId(STENCIL_PROVIDER, { baseUrl: origin, apiKey: config?.apiKey }),
 		dynamicModelsAuthoritative: true,
 		dynamicInputAuthoritative: true,
 		dynamicReasoningAuthoritative: true,

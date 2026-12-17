@@ -121,6 +121,58 @@ describe("ModelRegistry default custom models config", () => {
 		}
 	});
 
+	test.each(["direct", "pi-native"] as const)("warm Stencil %s discovery isolates Max speeds", async transport => {
+		const provider = "stencil";
+		const id = "openai/gpt-6.2-sol";
+		const baseUrl = "https://pass.example.test";
+		const path = await writeProviders(fx.dir.join("models.yml"), {
+			stencil: transport === "direct" ? { baseUrl } : { baseUrl, transport },
+		});
+		const maxKey = "sk-omp-max-test";
+		fx.auth.keys.setRuntime(provider, maxKey);
+		const registry = new ModelRegistry(fx.auth, path, {
+			fetch: async (url, init) => {
+				expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${maxKey}`);
+				if (transport === "direct") {
+					expect(String(url)).toBe(`${baseUrl}/v1/models`);
+					return Response.json({ data: [{ id, capabilities: ["streaming", "fast", "ultrafast"] }] });
+				}
+				expect(String(url)).toBe(`${baseUrl}/v1/pi/models`);
+				return Response.json({
+					models: [{
+						provider,
+						id,
+						name: "Sol",
+						api: "openai-responses",
+						input: ["text"],
+						reasoning: true,
+						contextWindow: 128_000,
+						maxTokens: 32_000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						serviceTiers: ["priority", "ultrafast"],
+					}],
+				});
+			},
+		});
+		await registry.refreshProvider(provider, "online");
+		expect(registry.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+
+		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+		const scope = new Set([provider]);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		fx.auth.keys.setRuntime(provider, "sk-omp-other-workspace");
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+		fx.auth.keys.setRuntime(provider, maxKey);
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		fx.auth.keys.removeRuntime(provider);
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+	});
+
 	test("retains STB decoder metadata on a renamed custom provider and loads Bedrock cache capabilities from an override", async () => {
 		const compat = {
 			promptCacheMode: "explicit",

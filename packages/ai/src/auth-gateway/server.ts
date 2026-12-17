@@ -34,6 +34,7 @@ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-ca
 import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { STENCIL_SPEED_HEADER } from "@oh-my-pi/pi-wire";
 import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
@@ -534,6 +535,19 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
+	if (model.provider === "stencil") {
+		// Native body fields never opt a caller into a paid Cloud route. Like a pi-native
+		// serviceTier option, only an unscoped gateway credential can select it.
+		const speed = req.headers.get(STENCIL_SPEED_HEADER);
+		const tier = speed === "fast" ? "priority" : speed === "ultrafast" ? "ultrafast" : undefined;
+		if (speed !== null && bootOpts.client !== undefined) {
+			return route.module.formatError(403, "permission_error", "This client cannot select a Stencil speed");
+		}
+		if (speed !== null && (!tier || !model.serviceTiers?.includes(tier))) {
+			return route.module.formatError(400, "invalid_request_error", "Unsupported Stencil speed for this model");
+		}
+		parsed.options.serviceTier = tier;
+	}
 	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
 		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
 	}

@@ -13,6 +13,7 @@
  * objects (unknown keys ignored); payloads are raw bytes.
  */
 import * as zlib from "node:zlib";
+import { STENCIL_SPEED_HEADER } from "@oh-my-pi/pi-wire";
 
 /** WebSocket subprotocol both ends must agree on. */
 export const TUNNEL_SUBPROTOCOL = "omp-tunnel.v1";
@@ -29,6 +30,7 @@ export const TUNNEL_TURN_HEADERS = [
 	"anthropic-beta",
 	"x-session-id",
 	"idempotency-key",
+	STENCIL_SPEED_HEADER,
 ];
 /** Bytes of a turn's response kept as dictionary for the next request. */
 export const TUNNEL_RESPONSE_DICTIONARY_BYTES = 262_144;

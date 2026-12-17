@@ -14,7 +14,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
-import { completeSimple } from "@oh-my-pi/pi-ai/stream";
+import { complete, completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
@@ -1111,6 +1111,40 @@ describe("stencil provider delta tunnel", () => {
 			expect(Buffer.from(endpoint.bodies[1]).equals(Buffer.from(endpoint.bodies[0]))).toBe(true);
 		});
 	}
+
+	it("changes Stencil speed per turn without reopening the socket or inferring the served tier", async () => {
+		const endpoint = startEndpoint();
+		const model = {
+			...stencilModel(endpoint.url, "openai/gpt-6.2-sol", "openai-responses"),
+			serviceTiers: ["priority", "ultrafast"],
+		};
+		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		const turns = [
+			["default", null, undefined, undefined],
+			["priority", "fast", "standard", "default"],
+			["ultrafast", "ultrafast", "fast", "priority"],
+			["default", null, undefined, undefined],
+			["priority", "fast", undefined, undefined],
+			["ultrafast", "ultrafast", "ultrafast", "ultrafast"],
+		] as const;
+		for (const [serviceTier, header, echo, served] of turns) {
+			endpoint.replies.push([await responsesSse("hi", echo).text()]);
+			const options = { apiKey: "sk-omp-test", sessionId: "speed", deltaTunnel: true, serviceTier };
+			const result =
+				serviceTier === "ultrafast"
+					? await complete(model, context, options)
+					: await completeSimple(model, context, options);
+			expect(result.stopReason).toBe("stop");
+			expect(result.serviceTier).toBe(served);
+			expect(result.usage.premiumRequests ?? 0).toBe(served === "priority" || served === "ultrafast" ? 1 : 0);
+			expect(endpoint.headers.at(-1)?.get("x-stencil-speed")).toBe(header);
+			const body = JSON.parse(Buffer.from(endpoint.bodies.at(-1)!).toString());
+			expect(body).not.toHaveProperty("service_tier");
+			expect(body).not.toHaveProperty("speed");
+		}
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.upgradeHeaders.map(headers => headers.get("x-stencil-speed"))).toEqual([null]);
+	});
 
 	it("anthropic-messages: back-to-back turns all ride the tunnel, though the provider returns at message_stop before the response ends", async () => {
 		const endpoint = startEndpoint();
