@@ -401,7 +401,9 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             repo_full = str((payload.get("repository") or {}).get("full_name") or "")
             if repo_full and repo_full in cfg.repo_allowlist:
                 try:
-                    issue_index.ingest_webhook_payload(db, repo_full, x_github_event, payload)
+                    await asyncio.to_thread(
+                        issue_index.ingest_webhook_payload, db, repo_full, x_github_event, payload
+                    )
                 except Exception:
                     log.exception("issue index webhook ingest failed", extra={"repo": repo_full})
 
@@ -463,7 +465,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
 
         if not decision.should_queue:
             log.info("skip", extra={"event": x_github_event, "reason": decision.reason})
-            db.record_event(
+            await asyncio.to_thread(
+                db.record_event,
                 delivery_id=x_github_delivery,
                 event_type=x_github_event,
                 repo=decision.repo,
@@ -508,7 +511,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                         "cap": cap,
                     },
                 )
-                db.record_event(
+                await asyncio.to_thread(
+                    db.record_event,
                     delivery_id=x_github_delivery,
                     event_type=x_github_event,
                     repo=decision.repo,
@@ -522,7 +526,8 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                     status_code=202,
                 )
 
-        inserted = db.record_event(
+        inserted = await asyncio.to_thread(
+            db.record_event,
             delivery_id=x_github_delivery,
             event_type=x_github_event,
             repo=decision.repo,
