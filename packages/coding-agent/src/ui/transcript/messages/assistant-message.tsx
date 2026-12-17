@@ -895,6 +895,7 @@ function ReplyPart(props: {
 		return (
 			<md
 				key={slot}
+				run={false}
 				text={() => prose()?.text ?? ""}
 				marks={() => prose()?.marks}
 				stream={() => (text()?.stream ? true : undefined)}
@@ -1030,6 +1031,7 @@ function ReplyPart(props: {
 				}
 				<md
 					key="body"
+					run={false}
 					text={() => {
 						const part = thinking();
 						return part?.stream && !part.marks?.length

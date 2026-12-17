@@ -404,6 +404,21 @@ test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to 
 	expect(String(ui.node("md", "t0").p.text)).toBe(text);
 });
 
+test("in Tern agent Markdown disables Tern's pipe-only Run on shell fences", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const text = "Run:\n\n```sh\ndoas sh /home/user/cairn/ac-power/install.sh\n```";
+	const message = assistant([{ type: "text", text }], 2);
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true, now: () => 0 }} />);
+	expect(ui.node("md", "t0").p).toMatchObject({ text, run: false });
+	const thought = "Think about it.";
+	const thinking = assistant([{ type: "thinking", thinking: thought }], 2);
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message: thinking, finalized: true, now: () => 0 }} />
+	));
+	expect(ui.node("md", "body").p).toMatchObject({ text: thought, run: false });
+});
+
 test("in Tern a streaming reply lifts its pictures as their tags close, side by side, into the nodes they settle in", async () => {
 	const ui = await nativeShell();
 	await using _ = ui;
