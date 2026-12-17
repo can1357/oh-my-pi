@@ -8,18 +8,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 import { writeFiles } from "../helpers/tcodingagen30-discovery-context";
-
-/** Linked-worktree shape `vcs.git` resolves without invoking git. */
-async function linkWorktree(project: string, worktreeRoot: string): Promise<void> {
-	const commonDir = path.join(project, ".git");
-	const gitDir = path.join(commonDir, "worktrees", path.basename(worktreeRoot));
-	await Promise.all([
-		Bun.write(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n"),
-		Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/feature\n"),
-		Bun.write(path.join(gitDir, "commondir"), `${path.relative(gitDir, commonDir)}\n`),
-		Bun.write(path.join(worktreeRoot, ".git"), `gitdir: ${path.relative(worktreeRoot, gitDir)}\n`),
-	]);
-}
+import { linkWorktree } from "../helpers/worktree-layout";
 
 describe("contextFiles.extra", () => {
 	let state: SettingsTestState;
@@ -83,7 +72,7 @@ describe("contextFiles.extra", () => {
 	test("keeps a walked workspace copy and the primary checkout copy when they share a depth", async () => {
 		const primary = home.join("code", "proj");
 		const worktree = home.join("code", "proj-wt");
-		await linkWorktree(primary, worktree);
+		linkWorktree(path.join(primary, ".git"), worktree, { relativePointer: true });
 		await writeFiles(home.join("code"), { "AGENTS.local.md": "# ws\n", "proj/AGENTS.local.md": "# primary\n" });
 
 		const byPath = contents(await load(["AGENTS.local.md"], worktree));
@@ -95,7 +84,7 @@ describe("contextFiles.extra", () => {
 	test("loads the primary checkout copy from a linked worktree without importing the primary AGENTS.md", async () => {
 		const primary = tmp.join("primary");
 		const worktree = tmp.join(".wt", "feature");
-		await linkWorktree(primary, worktree);
+		linkWorktree(path.join(primary, ".git"), worktree, { relativePointer: true });
 		await writeFiles(tmp.path(), {
 			"primary/AGENTS.md": "# primary shared\n",
 			"primary/AGENTS.local.md": "# primary personal\n",

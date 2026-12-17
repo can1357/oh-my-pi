@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported `standardizeProjectPath` from `@oh-my-pi/pi-utils/dirs`, with an optional platform argument: the spelling `getProjectDir()` gives the process directory (macOS `/private/tmp` as `/tmp`, Windows 8.3 aliases expanded), for a path that comes from another source, such as the resolved paths a repository records ([#22999](https://github.com/can1357/oh-my-pi/pull/22999) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.7.0] - 2026-12-15
 
 ### Fixed

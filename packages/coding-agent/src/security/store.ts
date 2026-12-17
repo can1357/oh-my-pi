@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getSecurityProjectDir, isEnoent } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { readOptionalText } from "../utils/optional-text";
 import { compareSecurityLineage } from "./comparison";
 import type {
 	SecurityComparisonReport,
@@ -133,15 +134,6 @@ export async function writeSecurityBundleToDirectory(directory: string, input: S
 
 async function readJsonFile(filePath: string): Promise<unknown> {
 	return JSON.parse(await Bun.file(filePath).text()) as unknown;
-}
-
-async function readOptionalText(filePath: string): Promise<string | undefined> {
-	try {
-		return await Bun.file(filePath).text();
-	} catch (error) {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	}
 }
 
 export class SecurityStore {

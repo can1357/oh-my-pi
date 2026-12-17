@@ -161,8 +161,8 @@ function isProfileDerivedAgentDir(profile: string | undefined, agentDirEnv: stri
  * On macOS, strip /private prefix only when both paths resolve to the same location.
  * This preserves aliases like /private/tmp -> /tmp without rewriting unrelated paths.
  */
-function standardizeMacOSPath(p: string): string {
-	if (process.platform !== "darwin" || !p.startsWith("/private/")) return p;
+function standardizeMacOSPath(p: string, platform: NodeJS.Platform): string {
+	if (platform !== "darwin" || !p.startsWith("/private/")) return p;
 	const stripped = p.slice("/private".length);
 	try {
 		if (fs.realpathSync(p) === fs.realpathSync(stripped)) {
@@ -172,9 +172,14 @@ function standardizeMacOSPath(p: string): string {
 	return p;
 }
 
-/** Keep the current directory's spelling while expanding Windows 8.3 aliases. */
-function standardizeProjectPath(p: string): string {
-	return process.platform === "win32" ? expandWindowsLongPath(p) : standardizeMacOSPath(p);
+/**
+ * Keep the path's spelling while expanding Windows 8.3 aliases and, on macOS, stripping `/private` when both spellings
+ * are one place (`/private/tmp/app` as `/tmp/app`, likewise under `/private/var` and `/private/etc`). This is the
+ * spelling {@link getProjectDir} gives the process's directory, so a path from another source (a repository's metadata,
+ * which records resolved paths) names the same directory the way a session in it does. Symlinks are not resolved.
+ */
+export function standardizeProjectPath(p: string, platform: NodeJS.Platform = process.platform): string {
+	return platform === "win32" ? expandWindowsLongPath(p) : standardizeMacOSPath(p, platform);
 }
 
 export interface EquivalentPathOptions {

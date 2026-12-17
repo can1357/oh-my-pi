@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
-import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -15,6 +15,7 @@ import {
 import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { getAgentDbPath, logger, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -99,13 +100,7 @@ async function createFixture(overrides?: Record<string, unknown>) {
 	return { agentDir, sessionDir, session, modelRegistry, model, start, rollout, root, whenSettled: settled.promise };
 }
 
-function answer(payload: object): AssistantMessage {
-	return {
-		stopReason: "end_turn",
-		content: [{ type: "text", text: JSON.stringify(payload) }],
-		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
-	} as unknown as AssistantMessage;
-}
+const answer = (payload: object) => createAssistantMessage(JSON.stringify(payload));
 
 // Resolve any already-scheduled microtasks/macrotasks without a fixed wall delay.
 const flushAsync = (): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, 0));

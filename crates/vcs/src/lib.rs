@@ -290,12 +290,62 @@ const fn require_jj_diff_options(options: &DiffOptions) -> Result<()> {
 /// automation is safe there. Returns `Ok(None)` for directories backed by
 /// neither tool.
 pub fn detect(dir: &Path) -> Result<Option<Repo>> {
-	let jj = jj::JjWorkspace::discover(dir)?;
-	let Some(jj) = jj else {
-		return Ok(git::GitRepo::discover(dir)?.map(|repo| Repo::Git(Arc::new(repo))));
+	detect_with(dir, git::GitRepo::discover)
+}
+
+/// Like [`detect`], but stops at a git directory the walk reaches.
+///
+/// A bare repository, or a checkout's `.git` directory, is the repository
+/// itself, as [`git::GitRepo::discover_with_git_dirs`] finds it, rather than a
+/// step toward an enclosing checkout. The result is the nearest repository of
+/// either kind around `dir`: a jj workspace kept inside a bare repository's
+/// directory is nearer than the bare repository, and a bare repository kept
+/// inside a jj workspace is nearer than the workspace. A [`Repo::Git`] found at
+/// a git directory has no work tree ([`git::GitRepo::has_worktree`]).
+pub fn detect_with_git_dirs(dir: &Path) -> Result<Option<Repo>> {
+	detect_with(dir, git::GitRepo::discover_with_git_dirs)
+}
+
+/// [`detect`] over a choice of git discovery.
+fn detect_with(
+	dir: &Path,
+	discover_git: fn(&Path) -> Result<Option<git::GitRepo>>,
+) -> Result<Option<Repo>> {
+	detect_with_backends(dir, discover_git, jj::JjWorkspace::discover, false)
+}
+
+fn detect_with_backends(
+	dir: &Path,
+	discover_git: fn(&Path) -> Result<Option<git::GitRepo>>,
+	discover_jj: impl FnOnce(&Path) -> Result<Option<jj::JjWorkspace>>,
+	prefer_jj_tie: bool,
+) -> Result<Option<Repo>> {
+	let jj = match discover_jj(dir) {
+		Ok(jj) => jj,
+		Err(Error::InaccessibleWorkspace { path, source }) => {
+			// A confirmed Git checkout at or below the denied boundary is nearer
+			// and remains usable. Operational detection also keeps a resolved Git
+			// root unrelated to the spelled boundary. Only a boundary strictly
+			// inside the Git checkout makes that repository's ownership
+			// indeterminate.
+			if let Some(repo) = discover_git(dir)?
+				&& (repo.root().starts_with(&path)
+					|| (!prefer_jj_tie && !is_strict_descendant(&path, repo.root())))
+			{
+				return Ok(Some(Repo::Git(Arc::new(repo))));
+			}
+			return Err(Error::InaccessibleWorkspace { path, source });
+		},
+		Err(error) => return Err(error),
 	};
-	match git::GitRepo::discover(dir)? {
-		Some(repo) if !is_strict_descendant(jj.root(), repo.root()) => {
+	let Some(jj) = jj else {
+		return Ok(discover_git(dir)?.map(|repo| Repo::Git(Arc::new(repo))));
+	};
+	match discover_git(dir)? {
+		Some(repo)
+			if is_strict_descendant(repo.root(), jj.root())
+				|| (!prefer_jj_tie && !is_strict_descendant(jj.root(), repo.root())) =>
+		{
 			Ok(Some(Repo::Git(Arc::new(repo))))
 		},
 		_ => Ok(Some(Repo::Jj(Arc::new(jj)))),
@@ -313,16 +363,7 @@ pub fn detect(dir: &Path) -> Result<Option<Repo>> {
 /// backend (status counts stay on the operational handle), while automation
 /// keeps the [`detect`] result.
 pub fn detect_for_display(dir: &Path) -> Result<Option<Repo>> {
-	let jj = jj::JjWorkspace::discover(dir)?;
-	let Some(jj) = jj else {
-		return Ok(git::GitRepo::discover(dir)?.map(|repo| Repo::Git(Arc::new(repo))));
-	};
-	match git::GitRepo::discover(dir)? {
-		Some(repo) if is_strict_descendant(repo.root(), jj.root()) => {
-			Ok(Some(Repo::Git(Arc::new(repo))))
-		},
-		_ => Ok(Some(Repo::Jj(Arc::new(jj)))),
-	}
+	detect_with_backends(dir, git::GitRepo::discover, jj::JjWorkspace::discover, true)
 }
 
 /// Detect a "pure" Jujutsu workspace — one where git-mutating automation has
@@ -361,6 +402,38 @@ mod tests {
 		run_git(root, &["init", "-q"]);
 		run_git(root, &["config", "user.name", "VCS Test"]);
 		run_git(root, &["config", "user.email", "vcs@example.com"]);
+	}
+
+	fn detect_with_jj_probe_error(
+		dir: &Path,
+		discover_git: fn(&Path) -> Result<Option<git::GitRepo>>,
+		blocked: &Path,
+		operation: &str,
+	) -> Result<Option<Repo>> {
+		detect_with_backends(
+			dir,
+			discover_git,
+			|current| {
+				jj::JjWorkspace::discover_with(
+					current,
+					|path| {
+						if operation == "metadata" && path == blocked {
+							Err(std::io::ErrorKind::PermissionDenied.into())
+						} else {
+							fs::metadata(path)
+						}
+					},
+					|path| {
+						if operation == "read" && path == blocked {
+							Err(std::io::ErrorKind::PermissionDenied.into())
+						} else {
+							fs::read_to_string(path)
+						}
+					},
+				)
+			},
+			false,
+		)
 	}
 
 	#[test]
@@ -484,6 +557,162 @@ mod tests {
 		fs::create_dir_all(jj_inner.join(".jj/repo")).unwrap();
 		assert!(matches!(detect(&jj_inner).unwrap(), Some(Repo::Jj(_))));
 		assert!(matches!(detect_for_display(&jj_inner).unwrap(), Some(Repo::Jj(_))));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn detection_prefers_a_resolved_git_root_over_an_unrelated_spelled_jj_root() {
+		let temp = tempfile::tempdir().unwrap();
+		let jj = temp.path().join("jj");
+		let git = temp.path().join("other-git");
+		fs::create_dir_all(jj.join(".jj/repo")).unwrap();
+		fs::create_dir_all(git.join("src")).unwrap();
+		init_git(&git);
+		let link = jj.join("link");
+		std::os::unix::fs::symlink(git.join("src"), &link).unwrap();
+
+		for found in [detect(&link), detect_with_git_dirs(&link)] {
+			let found = found.unwrap().expect("resolved Git repository");
+			assert!(
+				matches!(&found, Repo::Git(repo) if repo.root() == git),
+				"unrelated spelled jj root displaced resolved Git: {found:?}"
+			);
+		}
+
+		let blocked = jj.join(".jj/repo");
+		for discover_git in [git::GitRepo::discover, git::GitRepo::discover_with_git_dirs] {
+			let found = detect_with_jj_probe_error(&link, discover_git, &blocked, "metadata")
+				.unwrap()
+				.expect("resolved Git repository past an unrelated inaccessible jj boundary");
+			assert!(
+				matches!(&found, Repo::Git(repo) if repo.root() == git),
+				"unrelated inaccessible jj boundary rejected resolved Git: {found:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn git_dir_detection_rejects_an_inaccessible_nested_jj_boundary() {
+		let temp = tempfile::tempdir().unwrap();
+		init_git(temp.path());
+		let nested = temp.path().join("service");
+		let project = nested.join("project");
+		fs::create_dir_all(&project).unwrap();
+		fs::create_dir(nested.join(".jj")).unwrap();
+		let blocked = nested.join(".jj/repo");
+		fs::write(&blocked, "../../.jj/repo\n").unwrap();
+
+		for operation in ["metadata", "read"] {
+			// A non-root process gets EACCES below a mode-000 `.jj`, or reading a
+			// mode-000 repo file. Inject both failures so this also runs as root.
+			let found = detect_with_jj_probe_error(
+				&project,
+				git::GitRepo::discover_with_git_dirs,
+				&blocked,
+				operation,
+			);
+			assert!(
+				found.is_err(),
+				"inaccessible jj {operation} probe fell through to Git: {found:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn git_dir_detection_preserves_a_nearer_git_checkout_when_jj_is_inaccessible() {
+		let temp = tempfile::tempdir().unwrap();
+		let project = temp.path().join("project");
+		fs::create_dir(&project).unwrap();
+		init_git(&project);
+		fs::create_dir(temp.path().join(".jj")).unwrap();
+		let blocked = temp.path().join(".jj/repo");
+		fs::write(&blocked, "repo\n").unwrap();
+
+		for operation in ["metadata", "read"] {
+			let found = detect_with_jj_probe_error(
+				&project,
+				git::GitRepo::discover_with_git_dirs,
+				&blocked,
+				operation,
+			)
+			.unwrap()
+			.expect("nearer Git checkout");
+			assert!(
+				matches!(&found, Repo::Git(repo) if repo.root() == project),
+				"jj {operation} error hid the nearer Git checkout"
+			);
+		}
+	}
+
+	#[test]
+	fn git_dir_detection_stops_at_a_bare_repository_kept_in_a_checkout() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+		init_git(&root);
+		run_git(&root, &["init", "-q", "--bare", "bare.git"]);
+		let bare = root.join("bare.git");
+		fs::create_dir_all(root.join("plain/sub")).unwrap();
+
+		// Plain detection climbs past a git directory to the checkout around it;
+		// the git-directory-aware one stops there, also for a path below it that
+		// does not exist.
+		for dir in [bare.clone(), bare.join("refs"), bare.join("no/such/folder")] {
+			assert_eq!(detect(&dir).unwrap().unwrap().root(), root);
+			let owner = detect_with_git_dirs(&dir).unwrap().unwrap();
+			assert!(matches!(&owner, Repo::Git(repo) if !repo.has_worktree()));
+			assert_eq!(owner.root(), bare);
+		}
+		// A folder of the checkout, existing or not, is the checkout's in both.
+		for dir in [root.join("plain/sub"), root.join("no/such/folder")] {
+			assert_eq!(detect(&dir).unwrap().unwrap().root(), root);
+			assert_eq!(detect_with_git_dirs(&dir).unwrap().unwrap().root(), root);
+		}
+		// Outside any repository neither finds one.
+		let outside = tempfile::tempdir().unwrap();
+		assert!(detect(outside.path()).unwrap().is_none());
+		assert!(detect_with_git_dirs(outside.path()).unwrap().is_none());
+	}
+
+	#[test]
+	fn git_dir_detection_keeps_the_nearest_of_git_and_jj() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+
+		// A bare repository kept inside a jj workspace is nearer than the
+		// workspace, which plain detection prefers because it cannot see the
+		// bare repository.
+		let workspace = root.join("workspace");
+		fs::create_dir_all(workspace.join(".jj/repo")).unwrap();
+		run_git(&workspace, &["init", "-q", "--bare", "bare.git"]);
+		let bare = workspace.join("bare.git");
+		assert!(matches!(detect(&bare).unwrap(), Some(Repo::Jj(_))));
+		let owner = detect_with_git_dirs(&bare).unwrap().unwrap();
+		assert!(matches!(owner, Repo::Git(_)));
+		assert_eq!(owner.root(), bare);
+
+		// A jj workspace kept inside a bare repository's directory is nearer than
+		// the bare repository, in a checkout that keeps one too.
+		let checkout = root.join("checkout");
+		fs::create_dir_all(&checkout).unwrap();
+		init_git(&checkout);
+		run_git(&checkout, &["init", "-q", "--bare", "bare.git"]);
+		let kept = checkout.join("bare.git/jj");
+		fs::create_dir_all(kept.join(".jj/repo")).unwrap();
+		fs::create_dir_all(kept.join("sub")).unwrap();
+		for dir in [kept.clone(), kept.join("sub")] {
+			assert!(matches!(detect(&dir).unwrap(), Some(Repo::Jj(_))));
+			let owner = detect_with_git_dirs(&dir).unwrap().unwrap();
+			assert!(matches!(owner, Repo::Jj(_)));
+			assert_eq!(owner.root(), kept);
+		}
+
+		// A jj workspace kept inside a checkout, and a colocated one, as with
+		// `detect`: the strictly deeper root wins, and equal roots are git's.
+		let nested = checkout.join("nested");
+		fs::create_dir_all(nested.join(".jj/repo")).unwrap();
+		assert!(matches!(detect_with_git_dirs(&nested).unwrap(), Some(Repo::Jj(_))));
+		fs::create_dir_all(checkout.join(".jj/repo")).unwrap();
+		assert!(matches!(detect_with_git_dirs(&checkout).unwrap(), Some(Repo::Git(_))));
 	}
 
 	#[test]

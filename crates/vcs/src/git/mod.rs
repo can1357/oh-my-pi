@@ -58,9 +58,10 @@ impl GitRepo {
 	/// A `.git` entry only counts when its resolved git dir contains `HEAD`;
 	/// unpopulated `.git` directories are skipped, as `git rev-parse` does.
 	/// Returns `Ok(None)` when `dir` is outside any git repository, or when a
-	/// `.git` pointer file is unreadable due to permissions (matching the
-	/// historical wrapper, which treated that as "not a repo" rather than an
-	/// error).
+	/// `.git` marker or its metadata is unreadable due to permissions (matching
+	/// the historical wrapper, which treated that as "not a repo" rather than
+	/// an error). An inaccessible nested boundary ends the walk instead of
+	/// adopting an enclosing repository.
 	pub fn discover(dir: &Path) -> Result<Option<Self>> {
 		let Some(info) = discover_info(dir)? else {
 			return Ok(None);
@@ -132,6 +133,7 @@ impl GitRepo {
 		Some(LinkedWorktree {
 			root:         self.info.repo_root.clone(),
 			primary_root: self.primary_root(),
+			registered:   entry_lists_checkout(&self.info.git_dir, &self.info.git_entry_path),
 		})
 	}
 
@@ -198,7 +200,15 @@ fn discover_info_with(dir: &Path, git_dirs: bool) -> Result<Option<GitRepoInfo>>
 /// The repository holding `current` (an absolute path), up its parents as
 /// spelled. With `git_dirs`, a git directory on the way (git's
 /// `is_git_directory`) is the repository, with no work tree.
-fn walk_up(mut current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> {
+fn walk_up(current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> {
+	walk_up_with(current, git_dirs, |path| std::fs::metadata(path))
+}
+
+fn walk_up_with(
+	mut current: PathBuf,
+	git_dirs: bool,
+	metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<GitRepoInfo>> {
 	let info = |repo_root: PathBuf, git_entry_path: PathBuf, git_dir: PathBuf| {
 		let common_dir = resolve_common_dir(&git_dir);
 		let is_reftable = read_optional(&common_dir.join("config"))
@@ -214,16 +224,26 @@ fn walk_up(mut current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> 
 	};
 	loop {
 		let git_entry_path = current.join(".git");
-		// Historically a marker (or its HEAD) that cannot be inspected is
-		// skipped. Only errors *reading a gitfile* affect the whole walk.
-		match git_dir_at(&git_entry_path, |p| Ok(std::fs::metadata(p).ok())) {
+		// An absent or invalid marker is skipped, as git does. Permission
+		// failures are different: an inaccessible repository here must not be
+		// mistaken for a folder of an enclosing repository.
+		match git_dir_at(&git_entry_path, |p| match metadata(p) {
+			Ok(meta) => Ok(Some(meta)),
+			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(err),
+			Err(_) => Ok(None),
+		}) {
 			Ok(Some(git_dir)) => return Ok(Some(info(current, git_entry_path, git_dir))),
 			Ok(None) => {},
 			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
 			Err(err) => return Err(err.into()),
 		}
-		if git_dirs && is_git_directory(&current) {
-			return Ok(Some(info(current.clone(), current.clone(), current)));
+		if git_dirs {
+			match is_git_directory_with(&current, &metadata) {
+				Ok(true) => return Ok(Some(info(current.clone(), current.clone(), current))),
+				Ok(false) => {},
+				Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+				Err(err) => return Err(err.into()),
+			}
 		}
 		if !current.pop() {
 			return Ok(None);
@@ -241,12 +261,26 @@ pub fn worktree_common_dir_at(dir: &Path) -> std::io::Result<Option<PathBuf>> {
 /// Whether `dir` is itself a git directory, as git's `is_git_directory`
 /// decides: a `HEAD` file plus `objects` and `refs` directories in its common
 /// dir (itself, unless it is a linked worktree's admin directory).
-fn is_git_directory(dir: &Path) -> bool {
-	if !dir.join("HEAD").is_file() {
-		return false;
+fn is_git_directory_with(
+	dir: &Path,
+	metadata: &impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<bool> {
+	match metadata(&dir.join("HEAD")) {
+		Ok(meta) if meta.is_file() => {},
+		Ok(_) => return Ok(false),
+		Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(err),
+		Err(_) => return Ok(false),
 	}
 	let common = resolve_common_dir(dir);
-	common.join("objects").is_dir() && common.join("refs").is_dir()
+	for entry in ["objects", "refs"] {
+		match metadata(&common.join(entry)) {
+			Ok(meta) if meta.is_dir() => {},
+			Ok(_) => return Ok(false),
+			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(err),
+			Err(_) => return Ok(false),
+		}
+	}
+	Ok(true)
 }
 
 fn metadata_at(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
@@ -295,6 +329,48 @@ fn parse_gitdir_pointer(content: &str) -> Option<&str> {
 	let rest = content.trim().strip_prefix("gitdir:")?;
 	let target = rest.trim();
 	(!target.is_empty()).then_some(target)
+}
+
+/// `path` with the directory that holds it resolved through symlinks and its
+/// last component left as spelled. A symlink named `.git` that points into
+/// another checkout is an alias of that checkout's file, not the file itself,
+/// so resolving the last component as well would make the two compare equal.
+fn resolve_parent(path: &Path) -> PathBuf {
+	path
+		.parent()
+		.zip(path.file_name())
+		.and_then(|(parent, name)| Some(std::fs::canonicalize(parent).ok()?.join(name)))
+		.unwrap_or_else(|| normalize_path(path))
+}
+
+/// Whether the worktree entry `admin` (`<common dir>/worktrees/<id>`) lists the
+/// checkout whose `.git` file is `git_entry`: the entry's `gitdir` file records
+/// that file. A relative `gitdir` (git writes one with
+/// `worktree.useRelativePaths`) is joined to the entry's directory, as git
+/// joins it. The two compare by the directory that holds each file, resolved
+/// through symlinks, so a link to the checkout directory is the checkout, and a
+/// link to its `.git` file is not.
+fn entry_lists_checkout(admin: &Path, git_entry: &Path) -> bool {
+	let Ok(recorded) = std::fs::read_to_string(admin.join("gitdir")) else {
+		return false;
+	};
+	resolve_parent(&admin.join(recorded.trim())) == resolve_parent(git_entry)
+}
+
+/// The worktree entry a checkout's `.git` file points to, when that entry
+/// lists the checkout back.
+fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
+	let text = std::fs::read_to_string(git_entry)?;
+	let Some(target) = parse_gitdir_pointer(&text) else {
+		return Ok(None);
+	};
+	let admin = normalize_path(
+		&git_entry
+			.parent()
+			.unwrap_or_else(|| Path::new("."))
+			.join(target),
+	);
+	Ok(entry_lists_checkout(&admin, git_entry).then_some(admin))
 }
 
 fn resolve_common_dir(git_dir: &Path) -> PathBuf {
@@ -477,6 +553,59 @@ mod tests {
 	}
 
 	#[test]
+	fn discovery_rejects_an_inaccessible_nested_repository_boundary() {
+		let temp = tempfile::tempdir().unwrap();
+		run_git(temp.path(), &["init", "-q", "-b", "main"]);
+		let nested = temp.path().join("service");
+		let project = nested.join("project");
+		fs::create_dir_all(&project).unwrap();
+		fs::create_dir(nested.join(".git")).unwrap();
+		let blocked = nested.join(".git/HEAD");
+		fs::write(&blocked, "ref: refs/heads/main\n").unwrap();
+
+		// A non-root process gets EACCES for HEAD below a mode-000 `.git`. Inject
+		// that metadata failure so this regression also runs as root.
+		let found = walk_up_with(project, true, |path| {
+			if path == blocked {
+				Err(std::io::ErrorKind::PermissionDenied.into())
+			} else {
+				fs::metadata(path)
+			}
+		})
+		.unwrap();
+		assert!(
+			found.is_none(),
+			"inaccessible nested repository fell through to the parent: {found:?}"
+		);
+	}
+
+	#[test]
+	fn discovery_rejects_an_inaccessible_bare_repository_boundary() {
+		let temp = tempfile::tempdir().unwrap();
+		run_git(temp.path(), &["init", "-q", "-b", "main"]);
+		let bare = temp.path().join("cache.git");
+		fs::create_dir_all(bare.join("objects")).unwrap();
+		fs::create_dir_all(bare.join("refs")).unwrap();
+		fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+		for component in ["objects", "refs"] {
+			let blocked = bare.join(component);
+			let found = walk_up_with(bare.clone(), true, |path| {
+				if path == blocked {
+					Err(std::io::ErrorKind::PermissionDenied.into())
+				} else {
+					fs::metadata(path)
+				}
+			})
+			.unwrap();
+			assert!(
+				found.is_none(),
+				"inaccessible bare {component} probe fell through to the parent: {found:?}"
+			);
+		}
+	}
+
+	#[test]
 	fn discovery_ignores_a_gitfile_whose_target_has_no_head() {
 		let temp = tempfile::tempdir().unwrap();
 		let fence = temp.path().join("fence");
@@ -581,6 +710,91 @@ mod tests {
 				.unwrap()
 				.is_linked_worktree()
 		);
+	}
+
+	/// The repository lists a worktree it made, also after `git worktree move`,
+	/// when its entry records a relative `gitdir`, and when the checkout is
+	/// reached through a symlink to its directory. It does not list a copy of
+	/// a worktree, one moved without `git worktree move` (its entry still
+	/// records the old place), one whose entry records nothing, nor a
+	/// directory whose `.git` is a symlink to a listed worktree's `.git` file.
+	/// `registered_admin` agrees with `linked_worktree().registered`.
+	#[test]
+	fn linked_worktree_reports_whether_the_repository_lists_it() {
+		let temp = tempfile::tempdir().unwrap();
+		let main = temp.path().join("main");
+		fs::create_dir_all(&main).unwrap();
+		run_git(&main, &["init", "-q", "-b", "main"]);
+		run_git(&main, &["config", "user.name", "VCS Test"]);
+		run_git(&main, &["config", "user.email", "vcs@example.com"]);
+		run_git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+		let add = |name: &str| {
+			let path = temp.path().join(name);
+			run_git(&main, &["worktree", "add", "-q", path.to_str().unwrap(), "-b", name]);
+			path
+		};
+		let registered = |dir: &Path| {
+			GitRepo::discover(dir)
+				.unwrap()
+				.expect("checkout")
+				.linked_worktree()
+				.expect("linked worktree")
+				.registered
+		};
+
+		let listed = add("listed");
+		assert!(registered(&listed));
+		let by_git = temp.path().join("moved-by-git");
+		run_git(&main, &["worktree", "move", listed.to_str().unwrap(), by_git.to_str().unwrap()]);
+		assert!(registered(&by_git));
+
+		// A checkout reached through a symlink is the checkout its entry
+		// records, and so is one the entry records through a symlink.
+		#[cfg(unix)]
+		{
+			let link = temp.path().join("moved-by-git-link");
+			std::os::unix::fs::symlink(&by_git, &link).unwrap();
+			assert!(registered(&link));
+			let record = main.join(".git/worktrees/listed/gitdir");
+			let original = fs::read_to_string(&record).unwrap();
+			fs::write(&record, format!("{}\n", link.join(".git").display())).unwrap();
+			assert!(registered(&by_git));
+			fs::write(&record, original).unwrap();
+		}
+
+		// A directory whose `.git` is a symlink to a listed worktree's `.git` is
+		// an alias of that file, not the checkout the entry records.
+		#[cfg(unix)]
+		{
+			let alias = temp.path().join("gitfile-alias");
+			fs::create_dir(&alias).unwrap();
+			std::os::unix::fs::symlink(by_git.join(".git"), alias.join(".git")).unwrap();
+			assert!(!registered(&alias));
+			assert!(registered_admin(&alias.join(".git")).unwrap().is_none());
+		}
+
+		// The entry is `main/.git/worktrees/relative`: four `..` reach the
+		// directory that holds both checkouts.
+		let relative = add("relative");
+		fs::write(main.join(".git/worktrees/relative/gitdir"), "../../../../relative/.git\n")
+			.unwrap();
+		assert!(registered(&relative));
+		assert!(registered_admin(&relative.join(".git")).unwrap().is_some());
+
+		let copy = temp.path().join("copy");
+		fs::create_dir(&copy).unwrap();
+		fs::copy(relative.join(".git"), copy.join(".git")).unwrap();
+		assert!(!registered(&copy));
+		assert!(registered_admin(&copy.join(".git")).unwrap().is_none());
+
+		let moved_from = add("moved-from");
+		let moved = temp.path().join("moved");
+		fs::rename(&moved_from, &moved).unwrap();
+		assert!(!registered(&moved));
+
+		let no_record = add("no-record");
+		fs::remove_file(main.join(".git/worktrees/no-record/gitdir")).unwrap();
+		assert!(!registered(&no_record));
 	}
 
 	#[test]

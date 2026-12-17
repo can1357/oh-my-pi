@@ -11,6 +11,7 @@ import { clearMemoryData, getMemoryRoot } from "@oh-my-pi/pi-coding-agent/memori
 import {
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	normalizeScopeCwd,
 	openMemoryDb,
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
@@ -63,7 +64,7 @@ describe("memory clear project scope", () => {
 		expect(rows("SELECT id FROM threads ORDER BY id")).toEqual([{ id: "thread-b" }]);
 		expect(rows("SELECT thread_id FROM stage1_outputs ORDER BY thread_id")).toEqual([{ thread_id: "thread-b" }]);
 		expect(rows("SELECT kind, job_key FROM jobs ORDER BY kind, job_key")).toEqual([
-			{ kind: GLOBAL_KIND, job_key: `global:${CWD_B}` },
+			{ kind: GLOBAL_KIND, job_key: `global:${normalizeScopeCwd(CWD_B)}` },
 			{ kind: STAGE1_KIND, job_key: "thread-b" },
 		]);
 		closeMemoryDb(check);

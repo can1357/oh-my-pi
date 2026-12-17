@@ -13,6 +13,7 @@ import {
 	relativePathWithinRoot,
 	resolveEquivalentPath,
 	setProjectDir,
+	standardizeProjectPath,
 } from "@oh-my-pi/pi-utils/dirs";
 
 const originalProjectDir = fs.realpathSync(process.cwd()).replace(/^\/private(?=\/)/, "");
@@ -141,6 +142,39 @@ describe("getTestTempDir", () => {
 				Reflect.deleteProperty(process, "getuid");
 			}
 		}
+	});
+});
+
+describe("standardizeProjectPath", () => {
+	// macOS: /tmp, /var and /etc are links into /private, /Users is a directory of its own (and /private/Users is no alias of it).
+	const macosRealpath = (p: string): string => {
+		if (p.startsWith("/private/") || p.startsWith("/Users/")) return p;
+		if (/^\/(tmp|var|etc)(\/|$)/.test(p)) return `/private${p}`;
+		throw Object.assign(new Error(`ENOENT: no such file or directory, realpath '${p}'`), { code: "ENOENT" });
+	};
+	const standInForMacosRealpath = () =>
+		spyOn(fs, "realpathSync").mockImplementation(((p: fs.PathLike) =>
+			macosRealpath(String(p))) as typeof fs.realpathSync);
+
+	it("writes a macOS /private alias the way getProjectDir spells the process directory", () => {
+		standInForMacosRealpath();
+		// A repository records the resolved path of its checkout; a session in the checkout is in the alias.
+		expect(standardizeProjectPath("/private/tmp/app", "darwin")).toBe("/tmp/app");
+		expect(standardizeProjectPath("/private/var/folders/ab/T/app", "darwin")).toBe("/var/folders/ab/T/app");
+		// Only when both spellings are one place: /private/Users and /Users are two, and /missing does not exist.
+		expect(standardizeProjectPath("/private/Users/me/app", "darwin")).toBe("/private/Users/me/app");
+		expect(standardizeProjectPath("/private/missing/app", "darwin")).toBe("/private/missing/app");
+		expect(standardizeProjectPath("/tmp/app", "darwin")).toBe("/tmp/app");
+	});
+
+	it("applies the rule of the platform it is given, whatever the host is", () => {
+		standInForMacosRealpath();
+		spyOn(nativePath, "expandWindowsLongPath").mockImplementation(input =>
+			input.replaceAll("ADMINI~1", "Administrator"),
+		);
+		// Linux keeps the spelling: a symlinked path is a path of its own, and so is /private/tmp.
+		expect(standardizeProjectPath("/private/tmp/app", "linux")).toBe("/private/tmp/app");
+		expect(standardizeProjectPath("C:\\Users\\ADMINI~1\\app", "win32")).toBe("C:\\Users\\Administrator\\app");
 	});
 });
 

@@ -20,13 +20,27 @@ pub struct JjWorkspace {
 
 impl JjWorkspace {
 	/// Discover the workspace containing `dir` by walking toward the root.
-	/// Returns `Ok(None)` when `dir` is not inside a Jujutsu workspace.
+	/// Returns `Ok(None)` when `dir` is not inside a Jujutsu workspace. An
+	/// inaccessible workspace boundary is an error, so combined discovery cannot
+	/// fall back to an enclosing Git repository.
 	pub fn discover(dir: &Path) -> Result<Option<Self>> {
+		Self::discover_with(dir, |path| std::fs::metadata(path), |path| std::fs::read_to_string(path))
+	}
+
+	pub(crate) fn discover_with(
+		dir: &Path,
+		metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+		read_to_string: impl Fn(&Path) -> std::io::Result<String>,
+	) -> Result<Option<Self>> {
 		let start = std::path::absolute(dir)?;
 		let mut current = start.as_path();
 		loop {
-			if let Some(repo_dir) = resolve_repo_dir(current) {
-				return Ok(Some(Self { root: current.to_owned(), repo_dir }));
+			match resolve_repo_dir_with(current, &metadata, &read_to_string) {
+				Ok(Some(repo_dir)) => return Ok(Some(Self { root: current.to_owned(), repo_dir })),
+				Ok(None) => {},
+				Err(source) => {
+					return Err(Error::InaccessibleWorkspace { path: current.to_owned(), source });
+				},
 			}
 			match current.parent() {
 				Some(parent) => current = parent,
@@ -77,20 +91,34 @@ impl JjWorkspace {
 /// a workspace. jj marks a workspace via `.jj/repo`: a directory in the
 /// default workspace, or a FILE (created by `jj workspace add`) whose contents
 /// are a path — relative to `.jj` — to the default workspace's repo dir.
-fn resolve_repo_dir(root: &Path) -> Option<PathBuf> {
+fn resolve_repo_dir_with(
+	root: &Path,
+	metadata: &impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+	read_to_string: &impl Fn(&Path) -> std::io::Result<String>,
+) -> std::io::Result<Option<PathBuf>> {
 	let jj_dir = root.join(".jj");
 	let repo_path = jj_dir.join("repo");
-	let meta = std::fs::metadata(&repo_path).ok()?;
+	// Missing or invalid markers are skipped. Permission failures instead make
+	// the boundary indeterminate, so discovery must not adopt an enclosing repo.
+	let meta = match metadata(&repo_path) {
+		Ok(meta) => meta,
+		Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(err),
+		Err(_) => return Ok(None),
+	};
 	if meta.is_dir() {
-		return Some(repo_path);
+		return Ok(Some(repo_path));
 	}
 	if !meta.is_file() {
-		return None;
+		return Ok(None);
 	}
-	let target = std::fs::read_to_string(&repo_path).ok()?;
+	let target = match read_to_string(&repo_path) {
+		Ok(target) => target,
+		Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(err),
+		Err(_) => return Ok(None),
+	};
 	let target = target.trim();
 	if target.is_empty() {
-		return None;
+		return Ok(None);
 	}
-	Some(crate::git::normalize_path(&jj_dir.join(target)))
+	Ok(Some(crate::git::normalize_path(&jj_dir.join(target))))
 }
