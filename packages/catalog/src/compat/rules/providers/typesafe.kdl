@@ -33,6 +33,7 @@ provider "typesafe" {
 	// The introductory rate ends at midnight UTC (https://docs.typesafe.ai/models).
 	models "jev-1.16.0" {
 		cost-patch {
+			input 0.021
 			effective-rates {
 				list-price {
 					effective-from "2027-01-01T00:00:00Z"
