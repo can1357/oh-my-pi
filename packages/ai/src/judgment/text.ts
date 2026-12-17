@@ -41,6 +41,8 @@ export interface TextPrompt {
 	images?: readonly ImageContent[];
 	/** Format-correction attempt; chat backends may enforce tool suppression on the wire. */
 	retry?: boolean;
+	/** The answers' shape; backends that can enforce it send it with the request. Keyword replies stay valid. */
+	answerSchema?: AnswerSchema;
 }
 
 export interface TextCompletion {
@@ -213,13 +215,28 @@ export function parseScoreReply(text: string, levels: number): number | undefine
 /**
  * Split a multi-question reply into `id → answer text`. Lines are matched as
  * `<id>: <answer>` (also `=` / `-` separators and quoted ids); unknown ids are
- * ignored so a chatty preamble does not poison parsing.
+ * ignored so a chatty preamble does not poison parsing. A literal id is matched
+ * first (longest first, so a comment-suffixed id beats its prefix), because an
+ * id may itself contain a separator character — e.g. `: ` inside an Ark comment
+ * suffix — which the generic first-separator cut would mistake for the delimiter.
  */
 export function splitAnswerLines(text: string, ids: readonly string[]): Map<string, string> {
 	const byId = new Map<string, string>();
 	const wanted = new Set(ids);
+	const longestFirst = [...ids].sort((a, b) => b.length - a.length);
 	for (const rawLine of text.split("\n")) {
 		const line = rawLine.replace(/^[\s\-*•]+/, "").trim();
+		let assigned = false;
+		for (const id of longestFirst) {
+			if (byId.has(id) || !line.startsWith(id)) continue;
+			const rest = line.slice(id.length);
+			const separator = /^\s*[:=]\s*/.exec(rest) ?? /^\s+-\s+/.exec(rest);
+			if (!separator) continue;
+			byId.set(id, rest.slice(separator[0].length));
+			assigned = true;
+			break;
+		}
+		if (assigned) continue;
 		const separator = line.search(/\s*[:=]\s*|\s+-\s+/);
 		if (separator <= 0) continue;
 		const id = line.slice(0, separator).replace(/^[`"']|[`"']$/g, "");
@@ -263,6 +280,38 @@ export function parseAnswer(id: string, question: Question, reply: string): Answ
 	}
 }
 
+export type AnswerProperty = { type: "string"; enum: string[] } | { type: "integer"; enum: number[] };
+
+/** Object schema with one property per question id: choice labels, `yes`/`no`, or score level numbers. */
+export type AnswerSchema = {
+	type: "object";
+	properties: Record<string, AnswerProperty>;
+	required: string[];
+	additionalProperties: false;
+};
+
+export function buildAnswerSchema(questions: Questions): AnswerSchema {
+	// Null prototype via idMap: a question id such as `__proto__` must become an own property, not set the prototype.
+	const properties = idMap<AnswerProperty>();
+	for (const id in questions) {
+		const question = questions[id];
+		switch (question.type) {
+			case "choice":
+				properties[id] = { type: "string", enum: Object.keys(question.criteria) };
+				break;
+			case "noul":
+				properties[id] = { type: "string", enum: ["yes", "no"] };
+				break;
+			case "score":
+				properties[id] = { type: "integer", enum: question.criteria.map((_level, index) => index) };
+				break;
+			case "box":
+				throw new AIError.ValidationError(`judgment "${id}": text judges cannot answer box questions`);
+		}
+	}
+	return { type: "object", properties, required: Object.keys(properties), additionalProperties: false };
+}
+
 export class TextJudge implements Judge {
 	readonly supportsImages?: boolean;
 	readonly label: string;
@@ -287,7 +336,10 @@ export class TextJudge implements Judge {
 			if (request.questions[id].type !== "box") continue;
 			throw new AIError.ValidationError(`Text judgment backend ${this.label} does not answer box questions`);
 		}
-		const rendered = renderJudgmentPrompt(request, { guardState: this.#backend.guardState });
+		const rendered: TextPrompt = {
+			...renderJudgmentPrompt(request, { guardState: this.#backend.guardState }),
+			answerSchema: buildAnswerSchema(request.questions),
+		};
 		const retries = this.#backend.parseRetries ?? 0;
 		for (let attempt = 0; ; attempt++) {
 			const textPrompt =
