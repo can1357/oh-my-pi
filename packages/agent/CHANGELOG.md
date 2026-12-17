@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentTool.verbatimArgs`: such a tool receives its arguments exactly as the model sent them, without normalization, coercion or healing ([#23199](https://github.com/can1357/oh-my-pi/pull/23199) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

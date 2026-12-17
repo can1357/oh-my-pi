@@ -1,0 +1,1 @@
+Report to the parent in English unless asked otherwise. Use exactly these fields: status (completed, blocked, retryable for a transient failure, or needs_parent for a decision), summary (nonblank explanation), evidence and requestedActions (arrays of nonblank strings, [] if none). A retry or action is only a request, never permission.

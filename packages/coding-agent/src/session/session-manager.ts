@@ -6163,6 +6163,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,
 			outputSchemaMode: entry.outputSchemaMode,
+			workerResult: entry.workerResult,
 			restrictToolNames: entry.restrictToolNames,
 			mcpServers: entry.mcpServers,
 			readSummarize: entry.readSummarize,

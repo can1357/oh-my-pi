@@ -35,6 +35,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { workerResultSchema } from "@oh-my-pi/pi-coding-agent/worker-result";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
@@ -419,6 +420,27 @@ describe("runSubprocess result acceptance", () => {
 		await finish(undefined);
 
 		expectTerminalized();
+	});
+
+	it("publishes each resumed status worker turn's own report status with its progress", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const settled: (string | undefined)[] = [];
+		const observer = idleChild(harness, undefined, {
+			outputSchema: workerResultSchema("status"),
+			outputSchemaMode: "strict",
+			workerResult: "status",
+			onWakeJob: update => {
+				if (update.state !== "running") settled.push(update.progress.workerResultStatus);
+			},
+		});
+		for (const status of ["blocked", "completed"] as const) {
+			const finish = observer([ircRecord("Parent", "follow up", `msg-${status}`)]);
+			harness.emitTerminalYield({ status, summary: "Resumed.", evidence: [], requestedActions: [] });
+			await finish?.(undefined);
+			await jobs.waitForAll();
+		}
+		expect(settled).toEqual(["blocked", "completed"]);
 	});
 
 	it("delivers every yield of a woken agent to its parent as a job completion", async () => {

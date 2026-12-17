@@ -37,22 +37,32 @@ export interface SubagentEventPayload {
 
 // Keep this explicit: ArkType serializes `unknown` as a boolean subschema, which llama.cpp grammars reject.
 const outputSchemaInputSchema = type("object | boolean | string | null");
+// Opt-in typed worker report (`src/worker-result.ts`); replaces `outputSchema` for the spawn.
+const workerResultInputSchema = type('"status"');
+
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
 
+/** Batch item keys that must reach preflight even when the wire schema does not declare them. */
+const PREFLIGHT_ITEM_KEYS = ["model", "outputSchema", "schemaMode"] as const;
+
 /**
- * Keep a batch item's `model` key through undeclared-key deletion: argument
+ * Keep a batch item's preflight keys through undeclared-key deletion: argument
  * validation re-attaches only root keys, so without this an undeclared
  * `tasks[].model` (per-call model disabled) is deleted before execute()
  * instead of reaching the preflight refusal, leaving the child on its own
- * model while the caller believes it pinned another. Other stale item keys are
- * still deleted, and the wire schema is unchanged.
+ * model while the caller believes it pinned another. Likewise an undeclared
+ * `outputSchema`/`schemaMode` (`task.structured` off) must reach the
+ * `workerResult` conflict check instead of vanishing. Other stale item keys
+ * are still deleted, and the wire schema is unchanged.
  */
-function keepItemModelKey<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
+function keepItemPreflightKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
 		const out: unknown = item(input);
 		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
-		if (Object.hasOwn(input, "model") && !Object.hasOwn(out, "model")) out.model = input.model;
+		for (const key of PREFLIGHT_ITEM_KEYS) {
+			if (Object.hasOwn(input, key) && !Object.hasOwn(out, key)) out[key] = input[key];
+		}
 		return out;
 	});
 }
@@ -64,6 +74,7 @@ export const taskItemSchema = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"wake?": '"each" | "all"',
 	"+": "delete",
@@ -75,6 +86,7 @@ const taskItemSchemaIsolated = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"isolated?": "boolean",
 	"wake?": '"each" | "all"',
@@ -88,6 +100,7 @@ export const taskSchema = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"isolated?": "boolean",
 	"+": "delete",
@@ -99,6 +112,7 @@ const taskSchemaNoIsolation = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
 	"tools?": "string[]",
 	"+": "delete",
 });
@@ -118,7 +132,7 @@ const taskSchemaBatch = guardBatchAgent(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
-		tasks: keepItemModelKey(taskItemSchemaIsolated).array(),
+		tasks: keepItemPreflightKeys(taskItemSchemaIsolated).array(),
 		"+": "delete",
 	}),
 );
@@ -126,7 +140,7 @@ const taskSchemaBatchNoIsolation = guardBatchAgent(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
-		tasks: keepItemModelKey(taskItemSchema).array(),
+		tasks: keepItemPreflightKeys(taskItemSchema).array(),
 		"+": "delete",
 	}),
 );
@@ -164,11 +178,13 @@ function createTaskSchema(options: {
 	const schemaFields = options.structured
 		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
 		: {};
+	// Declared regardless of `task.structured`: the opt-in forces its own strict result contract.
+	const workerResultField = { "workerResult?": workerResultInputSchema };
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
 	// `model` is declared only when the caller may send it: a per-call selector
 	// while `task.perCallModel` allows task calls. An
 	// undeclared `model` still reaches preflight (root keys survive lenient
-	// validation; batch items keep it via keepItemModelKey) and is refused there.
+	// validation; batch items keep it via keepItemPreflightKeys) and is refused there.
 	const gatedFields = options.perCallModel ? { "model?": "string" } : {};
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
@@ -179,6 +195,7 @@ function createTaskSchema(options: {
 				solutionSpace: "string",
 				...effortField,
 				...schemaFields,
+				...workerResultField,
 				...toolsField,
 				...gatedFields,
 				"isolated?": "boolean",
@@ -189,7 +206,7 @@ function createTaskSchema(options: {
 				type.raw({
 					context: "string",
 					"wake?": '"each" | "all"',
-					tasks: keepItemModelKey(item).array(),
+					tasks: keepItemPreflightKeys(item).array(),
 					"+": "delete",
 				}),
 			);
@@ -201,6 +218,7 @@ function createTaskSchema(options: {
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
+			...workerResultField,
 			...toolsField,
 			...gatedFields,
 			"wake?": '"each" | "all"',
@@ -210,7 +228,7 @@ function createTaskSchema(options: {
 			type.raw({
 				context: "string",
 				"wake?": '"each" | "all"',
-				tasks: keepItemModelKey(item).array(),
+				tasks: keepItemPreflightKeys(item).array(),
 				"+": "delete",
 			}),
 		);
@@ -223,6 +241,7 @@ function createTaskSchema(options: {
 			solutionSpace: "string",
 			...effortField,
 			...schemaFields,
+			...workerResultField,
 			...toolsField,
 			...gatedFields,
 			"isolated?": "boolean",
@@ -236,6 +255,7 @@ function createTaskSchema(options: {
 		solutionSpace: "string",
 		...effortField,
 		...schemaFields,
+		...workerResultField,
 		...toolsField,
 		...gatedFields,
 		"+": "delete",
