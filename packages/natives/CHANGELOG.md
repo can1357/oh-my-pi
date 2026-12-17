@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Export `startNativePrepaint(version, cwd)` and `stopNativePrepaint(leaseId?)` from `@oh-my-pi/pi-natives/sqlite-locks` for lease-scoped POSIX off-main-thread speculative startup prompts with bracketed-paste deferral, control-character sanitization, and cell-width viewport clamping ([#23236](https://github.com/can1357/oh-my-pi/pull/23236) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed

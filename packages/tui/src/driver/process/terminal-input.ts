@@ -11,6 +11,7 @@
  */
 import * as os from "node:os";
 import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader } from "@oh-my-pi/pi-natives";
+import { restoreNativePrepaintTermios } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
@@ -776,6 +777,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (!stdin.isTTY || !stdin.setRawMode) return;
 		try {
 			stdin.setRawMode(this.#wasRaw);
+			if (!this.#wasRaw) restoreNativePrepaintTermios();
 		} catch (error) {
 			if (isRevokedTtyError(error)) return;
 			throw error;

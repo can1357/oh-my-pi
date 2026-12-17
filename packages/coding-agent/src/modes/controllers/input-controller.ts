@@ -1619,13 +1619,23 @@ export class InputController {
 
 	setupEditorSubmitHandler(): void {
 		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+			const detachedSnapshot = this.ctx.composer.isDispatchingSnapshot();
+			const clearOwnedDraft = (historyText?: string, historyRich?: readonly RichTextPart[]): void => {
+				if (detachedSnapshot) {
+					if (historyText !== undefined && !shouldSkipHistory(historyText)) {
+						this.ctx.composer.addToHistory(historyText, historyRich);
+					}
+					return;
+				}
+				this.#clearDraft(historyText, historyRich);
+			};
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			const submittedAudios = [...this.ctx.composer.pendingAudios];
 			const captured = this.#captureDraft(raw.trim(), document);
 			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = captured;
 			const inputAudios = captured.audios;
-			this.#dropSubmittedPending(submittedImages, submittedAudios);
+			if (!detachedSnapshot) this.#dropSubmittedPending(submittedImages, submittedAudios);
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
 			const draftText = this.ctx.composer.text();
@@ -1665,7 +1675,7 @@ export class InputController {
 			// Enter does nothing); commands and shell drafts run as usual.
 			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (!text && !hasPendingImages && !richText?.length) return;
-				this.#clearDraft(text, richText);
+				clearOwnedDraft(text, richText);
 				try {
 					await this.ctx.submitTangentMessage(text, inputImages, richText);
 				} catch (error) {
@@ -1685,7 +1695,7 @@ export class InputController {
 					this.ctx.composer.addressTo(address.id);
 					return;
 				}
-				this.#clearDraft(text, richText);
+				clearOwnedDraft(text, richText);
 				try {
 					const first = richText?.[0];
 					const bodyRichText =
@@ -1731,11 +1741,11 @@ export class InputController {
 			// interrupting a running turn (see AgentSession.resume).
 			if (isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())) {
 				if (this.ctx.onInputCallback) {
-					this.#clearDraft();
+					clearOwnedDraft();
 					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true });
 				} else if (this.ctx.session.isStreaming) {
 					// The input loop is parked on the running turn's prompt; resume here.
-					this.#clearDraft();
+					clearOwnedDraft();
 					try {
 						await this.ctx.session.resume();
 					} catch (error) {
@@ -1773,7 +1783,8 @@ export class InputController {
 				hooksDone.resolve();
 			}
 			const submittedMode = parseSlashCommand(text)?.name;
-			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
+			const draftDetached =
+				detachedSnapshot || (submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode));
 
 			if (!text && !hasInputImages && !richText?.length) return;
 
@@ -1792,7 +1803,11 @@ export class InputController {
 			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
 			if (bareSlashCommand?.confirm) {
 				this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
-				this.ctx.composer.setText(text);
+				if (detachedSnapshot) {
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+				} else {
+					this.ctx.composer.setText(text);
+				}
 				this.ctx.showStatus(
 					`Press Enter again to run ${bareSlashCommand.command}; add a leading space to send "${text}" as a message`,
 					feedback.hint,
@@ -1836,12 +1851,12 @@ export class InputController {
 			if (this.ctx.collabGuest) {
 				if (text.startsWith("/")) {
 					this.ctx.showStatus(`${text.split(/\s+/, 1)[0]} is host-only during a collab session`);
-					this.ctx.composer.setText("");
+					if (!detachedSnapshot) this.ctx.composer.setText("");
 					return;
 				}
 				if (isCommandDraft(text, richText)) {
 					this.ctx.showStatus("Local execution is host-only during a collab session");
-					this.ctx.composer.setText("");
+					if (!detachedSnapshot) this.ctx.composer.setText("");
 					return;
 				}
 				if (this.ctx.collabGuest.readOnly) {
@@ -1850,7 +1865,7 @@ export class InputController {
 					return;
 				}
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.#clearDraft(text, richText);
+				clearOwnedDraft(text, richText);
 				// No local render: the prompt comes back from the host as a
 				// collab-prompt event/entry and renders with the author badge.
 				this.ctx.collabGuest.sendPrompt(text, images);
@@ -1862,7 +1877,9 @@ export class InputController {
 			// The side question carries text only, so the submitted attachments drop.
 			if (
 				await this.#runSideFileCommand(text, {
-					detach: () => this.#detachSideSubmission(draftText, submittedImages),
+					detach: () => {
+						if (!detachedSnapshot) this.#detachSideSubmission(draftText, submittedImages);
+					},
 					restore: () =>
 						restoreDetachedDraft(this.ctx.composer, richText ?? submittedText, inputImages, inputImageLinks),
 				})
@@ -1882,10 +1899,18 @@ export class InputController {
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-					this.ctx.queueCompactionMessage(text, "steer", images, { richText });
+					this.ctx.queueCompactionMessage(text, "steer", images, {
+						richText,
+						preserveDraft: detachedSnapshot,
+					});
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, { richText })) {
+				if (
+					await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, {
+						richText,
+						preserveDraft: detachedSnapshot,
+					})
+				) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -1906,7 +1931,11 @@ export class InputController {
 						this.ctx.showWarning(
 							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
-						this.ctx.composer.setText(text);
+						if (detachedSnapshot) {
+							restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						} else {
+							this.ctx.composer.setText(text);
+						}
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
@@ -1927,7 +1956,11 @@ export class InputController {
 						this.ctx.showWarning(
 							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
-						this.ctx.composer.setText(text);
+						if (detachedSnapshot) {
+							restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						} else {
+							this.ctx.composer.setText(text);
+						}
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
@@ -1941,7 +1974,10 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images, { richText });
+				this.ctx.queueCompactionMessage(text, "steer", images, {
+					richText,
+					preserveDraft: detachedSnapshot,
+				});
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -1955,7 +1991,7 @@ export class InputController {
 			// submission path creates an optimistic user message; otherwise a
 			// consumed command remains rendered like a prompt sent to the model.
 			if (this.#isLocalExtensionCommand(text)) {
-				this.#clearDraft(text, richText);
+				clearOwnedDraft(text, richText);
 				try {
 					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText });
 				} catch (error) {

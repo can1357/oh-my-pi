@@ -748,7 +748,7 @@ fn apply_hangul_compat_jamo_delta(width: usize, c: char) -> usize {
 }
 
 #[inline]
-fn char_width_corrected(c: char) -> usize {
+pub(crate) fn char_width_corrected(c: char) -> usize {
 	if is_hangul_compat_jamo(c) {
 		return hangul_compat_jamo_width(c);
 	}
@@ -756,7 +756,7 @@ fn char_width_corrected(c: char) -> usize {
 }
 
 #[inline]
-fn grapheme_width_str(g: &str, tab_width: usize) -> usize {
+pub(crate) fn grapheme_width_str(g: &str, tab_width: usize) -> usize {
 	if g == "\t" {
 		return tab_width;
 	}

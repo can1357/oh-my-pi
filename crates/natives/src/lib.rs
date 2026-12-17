@@ -75,6 +75,7 @@ pub mod web;
 pub use omp_ast::language;
 
 pub mod power;
+pub mod prepaint;
 
 pub mod iso;
 pub mod prof;
