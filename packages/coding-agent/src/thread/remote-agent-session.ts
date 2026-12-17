@@ -622,6 +622,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			compactionHistoryLimit: options?.compactionHistoryLimit,
+			collectReplaySources: options?.collectReplaySources,
 			keepBackgroundResult: options?.keepBackgroundResult,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),

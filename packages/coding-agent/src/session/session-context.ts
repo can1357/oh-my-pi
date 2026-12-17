@@ -210,6 +210,11 @@ interface ReplayUsage {
 
 export interface SessionContext {
 	messages: AgentMessage[];
+	/** Canonical assistant events consumed by a focus replay but absent from its displayed rows. */
+	replaySources?: {
+		readonly original: ReadonlyMap<number, AgentMessage>;
+		readonly hidden: readonly AgentMessage[];
+	};
 	/** Temporary display rows above a terminal divider, until a fresh request starts. */
 	terminalPinCount?: number;
 	/** Complete turn state at gaps in the bounded display transcript, keyed by the next visible index. */
@@ -285,6 +290,8 @@ export interface BuildSessionContextOptions {
 	includeLiveTranscript?: boolean;
 	/** Recent logical compactions to keep inline for a live transcript. Zero or omitted keeps all. */
 	compactionHistoryLimit?: number;
+	/** Only a focus handoff needs to reconcile live events against the original rows. */
+	collectReplaySources?: boolean;
 	/** True when a returned call still owns a live background card in this view. */
 	keepBackgroundResult?: (result: ToolResultMessage) => boolean;
 	/**
@@ -328,7 +335,11 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	"collapseCompactedHistory" | "compactionHistoryLimit" | "keepBackgroundResult" | "includeLiveTranscript"
+	| "collapseCompactedHistory"
+	| "compactionHistoryLimit"
+	| "keepBackgroundResult"
+	| "includeLiveTranscript"
+	| "collectReplaySources"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -772,6 +783,7 @@ export function buildBranchContext(
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
 	let terminalPinCount: number | undefined;
+	let replaySources: { original: Map<number, AgentMessage>; hidden: AgentMessage[] } | undefined;
 	let usageBefore: Map<number, ReplayUsage> | undefined;
 	let pendingReset = false;
 	let currentMode = "none";
@@ -887,6 +899,9 @@ export function buildBranchContext(
 		// Emit pinned rows and then the visible suffix in journal order. Full exports
 		// omit the live limit and retain all history, including entries before /clear.
 		const { start, pinned, terminal } = transcriptWindow(path, options, resetBoundaryIdx);
+		if (options.collectReplaySources && !options.diagnosticTranscript && options.compactionHistoryLimit) {
+			replaySources = { original: new Map(), hidden: [] };
+		}
 		// Replay the same clock, reset and billing rules as the renderer, even across
 		// hidden steps. A snapshot replaces the tally, so a pinned call counts once.
 		const tally = start > resetBoundaryIdx + 1 ? new TurnUsageTally() : undefined;
@@ -905,6 +920,8 @@ export function buildBranchContext(
 			if (tally && i > resetBoundaryIdx && (entry.type === "message" || entry.type === "custom_message")) {
 				const message = transcriptEntryMessage(entry);
 				if (message?.role === "assistant") {
+					if (!pin) replaySources?.hidden.push(message);
+					else if (pin !== entry) replaySources?.original.set(messages.length, message);
 					tally.add(message);
 					const { usage } = message;
 					if (usage && usage.cacheRead + usage.cacheWrite + usage.input > 0) previous = usage;
@@ -1243,6 +1260,7 @@ export function buildBranchContext(
 		} else {
 			const rewritten = { ...message, content: normalized };
 			if (options?.transcript) {
+				if (replaySources && !replaySources.original.has(i)) replaySources.original.set(i, message);
 				// Display transcript: keep the turn (even content-less) and mark
 				// how many calls were dropped so the TUI renders a placeholder
 				// row instead of silently erasing the turn's activity.
@@ -1292,6 +1310,7 @@ export function buildBranchContext(
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		...(terminalPinCount && { terminalPinCount }),
+		...(replaySources && { replaySources }),
 		...(usageBefore && { usageBefore }),
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,

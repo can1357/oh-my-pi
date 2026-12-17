@@ -595,6 +595,64 @@ describe("bounded inline history", () => {
 		usage: { ...usage, input: 100, output: 10, totalTokens: 110, cost: { ...usage.cost, total: 1 } },
 	});
 
+	it.each(["filtered", "hidden", "unpaired"])(
+		"consumes a queued %s assistant end once across a focus cut",
+		async kind => {
+			const { journal, ctx, main, focus } = bounded(true);
+			const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			const step = billed(1100, "toolUse");
+			if (kind === "filtered") step.content.push(grep("late", "search pattern"));
+			if (kind === "unpaired") {
+				step.content = [text("visible part"), grep("off-branch", "omitted tool")];
+			} else {
+				journal.appendMessage(step);
+			}
+			journal.appendCompaction("summary", undefined, first, 9000);
+			if (kind === "unpaired") journal.appendMessage(step);
+			if (kind === "filtered") {
+				journal.appendMessage({
+					role: "toolResult",
+					toolCallId: "late",
+					toolName: "grep",
+					content: [text("one match")],
+					isError: false,
+					timestamp: 1150,
+				});
+			}
+			const returning = focus.unfocus();
+			const arrival = main.emit({ type: "message_end", message: structuredClone(step) });
+			await Promise.all([returning, arrival]);
+			expect(rendered(ctx)).not.toContain("hidden step");
+			if (kind === "filtered") expect(count(ctx, "search pattern")).toBe(1);
+			if (kind === "unpaired") {
+				expect(count(ctx, "visible part")).toBe(1);
+				expect(rendered(ctx)).not.toContain("omitted tool");
+			}
+			const answer = billed(1200, "stop");
+			await main.emit({ type: "message_start", message: answer });
+			await main.emit({ type: "message_end", message: answer });
+			const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(answer)!);
+			if (entry?.kind !== "assistant") throw new Error("Missing live answer");
+			expect(entry.view.turnUsage.peek()).toEqual({ input: 200, output: 20, cost: 2, elapsedMs: 300 });
+		},
+	);
+
+	it("keeps a distinct queued reply with the same persistence key as a hidden step", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		const first = journal.appendMessage({ role: "user", content: "start", timestamp: 1000 });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const step = billed(1100, "toolUse");
+		journal.appendMessage(step);
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const returning = focus.unfocus();
+		const distinct = { ...step, content: [text("separate reply")] };
+		await Promise.all([returning, main.emit({ type: "message_end", message: distinct })]);
+		expect(count(ctx, "separate reply")).toBe(1);
+	});
+
 	it("shows the full turn cost after a cut without drawing hidden steps", async () => {
 		const { journal, ctx } = bounded(false);
 		const first = journal.appendMessage({ role: "user", content: "request", timestamp: 1000 });

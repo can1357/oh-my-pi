@@ -91,6 +91,33 @@ function userTexts(calls: ReadonlyArray<readonly [AgentMessage, ...unknown[]]>):
 describe("EventController after a terminal compaction", () => {
 	const fixture = useInteractiveMode({ initialized: true });
 
+	it("keeps a formerly pinned question when a fork before the divider gets its next prompt", async () => {
+		const { mode, session } = fixture;
+		const journal = session.sessionManager;
+		const first = journal.appendMessage(userMessage("Forked question"));
+		journal.appendMessage(assistantMessage("Discarded answer"));
+		journal.appendCompaction("summary", undefined, first, 9000);
+		const read = session.buildTranscriptSessionContext.bind(session);
+		vi.spyOn(session, "buildTranscriptSessionContext").mockImplementation(() =>
+			read({ collapseCompactedHistory: false, compactionHistoryLimit: 1 }),
+		);
+		mode.initialChatRendered = true;
+		mode.renderSessionContext(session.buildTranscriptSessionContext());
+		const shown = mode.transcriptMessages();
+		journal.branch(first);
+		if (!mode.keepTranscriptPrefix(shown)) await mode.renderInitialMessages({ clearTerminalHistory: true });
+		const rows = () =>
+			mode.shell.transcript
+				.blocks()
+				.map(block => blockText(block, 100))
+				.join("\n");
+		expect(rows()).toContain("Forked question");
+		expect(rows()).not.toContain("Discarded answer");
+		await fixture.send(userStart("New prompt"));
+		expect(rows()).toContain("New prompt");
+		expect(rows()).toContain("Forked question");
+	});
+
 	it("releases the previous prompt after forking back from a steer to the divider", async () => {
 		const { mode, session } = fixture;
 		const journal = session.sessionManager;

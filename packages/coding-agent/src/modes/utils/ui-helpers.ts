@@ -1187,18 +1187,26 @@ export class UiHelpers {
 	#editableInPlace(): boolean {
 		const ctx = this.ctx;
 		if (!ctx.initialChatRendered || ctx.focusedAgentId || ctx.viewSession.isStreaming) return false;
+		// A fork before the divider can turn a temporary prompt into permanent history.
+		// Replaying replaces the block map that would otherwise retire it on the next request.
+		if (ctx.eventController?.hasTerminalPins()) return false;
 		// In-flight blocks route future events; a rewind with any of them live takes the full replay.
 		return ctx.pendingTools.size === 0;
 	}
 
 	/** Use the same live job evidence for a full replay, a parked view and an in-place rebuild. */
-	transcriptContext(session: AgentViewSession = this.ctx.viewSession, keepInFlight = false): SessionContext {
+	transcriptContext(
+		session: AgentViewSession = this.ctx.viewSession,
+		keepInFlight = false,
+		focus = false,
+	): SessionContext {
 		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
 		const compactionHistoryLimit = cfgDisplayCompactionHistoryLimit.get(settings);
 		const options = {
 			collapseCompactedHistory,
 			includeLiveTranscript: true,
 			compactionHistoryLimit,
+			...(focus && { collectReplaySources: true }),
 			...(keepInFlight && { keepInFlightToolCalls: true }),
 		};
 		if (collapseCompactedHistory || !compactionHistoryLimit) return session.buildTranscriptSessionContext(options);
@@ -1421,7 +1429,8 @@ export class UiHelpers {
 		const session = ctx.viewSession;
 		const superseded = () => generation !== this.#replayGeneration || ctx.viewSession !== session;
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
-		const buildContext = (): SessionContext => this.transcriptContext(ctx.viewSession, ctx.viewSession.isStreaming);
+		const buildContext = (): SessionContext =>
+			this.transcriptContext(ctx.viewSession, ctx.viewSession.isStreaming, options.focus);
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;
 		let context = buildContext();
 

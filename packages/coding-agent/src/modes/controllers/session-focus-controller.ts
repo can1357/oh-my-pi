@@ -387,12 +387,17 @@ export class SessionFocusController {
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
 		const resultTools = new Set<string>();
+		let hidden: readonly AgentMessage[] | undefined;
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
 			renew: true,
 			focus: true,
 			onCommit: context => {
-				for (const message of context.messages) {
+				// A cut can show only a tool call or account for a hidden step in usageBefore.
+				// Match the canonical event, never a different reply resembling the shortened row.
+				hidden = context.replaySources?.hidden;
+				for (const [index, row] of context.messages.entries()) {
+					const message = context.replaySources?.original.get(index) ?? row;
 					const key = transcriptKey(message);
 					const colliding = replayed.get(key);
 					if (colliding) colliding.push(message);
@@ -410,6 +415,8 @@ export class SessionFocusController {
 		const live = target.agent.state.streamMessage;
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
+			// The queued events have drained. Do not retain the hidden history in the subscription.
+			hidden = undefined;
 			if (live?.role === "assistant") await restoreAssistant(live);
 			else this.ctx.eventController.restorePendingReply(target);
 			for (const event of running) {
@@ -433,6 +440,19 @@ export class SessionFocusController {
 				case "message_start":
 				case "message_update":
 				case "message_end":
+					if (event.type === "message_end" && event.message.role === "assistant" && hidden?.length) {
+						const message = event.message;
+						const key = transcriptKey(message);
+						if (
+							hidden.some(
+								source =>
+									source.timestamp === message.timestamp &&
+									transcriptKey(source) === key &&
+									sameMessageContent(source, message),
+							)
+						)
+							return true;
+					}
 					// The replay drew this message as persisted. A reply still streaming at `liveRead`
 					// is `live`, drawn by the restore; one that ended by then is drawn by its own end.
 					return (

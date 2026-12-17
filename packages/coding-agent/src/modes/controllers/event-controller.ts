@@ -1930,6 +1930,10 @@ export class EventController {
 		this.#terminalPins.set(this.ctx.transcriptBlocks, { all, prompts });
 	}
 
+	hasTerminalPins(): boolean {
+		return this.#terminalPins.has(this.ctx.transcriptBlocks);
+	}
+
 	#reconcileTerminalPins(message: AgentMessage): void {
 		const { transcriptBlocks, shell } = this.ctx;
 		const pins = this.#terminalPins.get(transcriptBlocks);
