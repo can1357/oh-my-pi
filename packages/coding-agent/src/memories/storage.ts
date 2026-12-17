@@ -234,6 +234,11 @@ CREATE TABLE IF NOT EXISTS lesson_migrations (
 	PRIMARY KEY (source_scope, target_scope)
 );
 
+CREATE TABLE IF NOT EXISTS lesson_migration_generations (
+	scope TEXT PRIMARY KEY,
+	generation INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS learned_captures (
 	cwd TEXT NOT NULL,
 	source_cwd TEXT PRIMARY KEY,
@@ -414,6 +419,14 @@ WHERE t.id = ?
 	return tx.immediate(threads) as MemoryScopeMove[];
 }
 
+/** Register the current session's ownership migration without indexing it for extraction. */
+export function registerCurrentSessionScope(db: Database, cwd: string): MemoryScopeMove[] {
+	const scope = normalizeScopeCwd(cwd);
+	if (scope === cwd) return [];
+	const move: MemoryScopeMove = { from: cwd, to: scope, source: cwd, fromSyntheticScope: true };
+	return finishScopeMoves(db, [move], new Map([[move, commonDirOf(cwd) ?? null]]));
+}
+
 /** Remember where a captured lesson was filed even when its originating session is not indexed as a thread. */
 export function recordLearnedCapture(db: Database, cwd: string): void {
 	db.prepare("INSERT OR IGNORE INTO learned_captures (cwd, source_cwd, source_common_dir) VALUES (?, ?, ?)").run(
@@ -425,7 +438,10 @@ export function recordLearnedCapture(db: Database, cwd: string): void {
 
 function commonDirOf(cwd: string): string | undefined {
 	try {
-		return ownerOf(cwd)?.asGit()?.info().commonDir;
+		const owner = ownerOf(cwd);
+		const git = owner?.asGit();
+		if (git) return git.info().commonDir;
+		return owner?.asJj() ? `jj:${resolveEquivalentPath(owner.root())}` : undefined;
 	} catch {
 		return undefined;
 	}
@@ -507,6 +523,31 @@ export function listPendingLessonMigrations(db: Database): MemoryScopeMove[] {
 
 export function clearLessonMigration(db: Database, move: MemoryScopeMove): void {
 	db.prepare("DELETE FROM lesson_migrations WHERE source_scope = ? AND target_scope = ?").run(move.from, move.to);
+}
+
+export function getLessonMigrationGeneration(db: Database, scope: string): number {
+	return (
+		db
+			.prepare<{ generation: number }, [string]>(
+				"SELECT generation FROM lesson_migration_generations WHERE scope = ?",
+			)
+			.get(scope)?.generation ?? 0
+	);
+}
+
+/** Mark an applied migration and durably invalidate snapshots of both scopes, including startups on other connections. */
+export function completeLessonMigrationGroup(db: Database, moves: MemoryScopeMove[]): void {
+	const complete = () => {
+		const bump = db.prepare(`
+INSERT INTO lesson_migration_generations (scope, generation) VALUES (?, 1)
+ON CONFLICT(scope) DO UPDATE SET generation = generation + 1
+`);
+		const scopes = new Set(moves.flatMap(move => [move.from, move.to]));
+		for (const scope of scopes) bump.run(scope);
+		for (const move of moves) clearLessonMigration(db, move);
+	};
+	if (db.inTransaction) return complete();
+	db.transaction(complete).immediate();
 }
 
 export function clearLessonMigrationGroup(db: Database, moves: MemoryScopeMove[]): void {

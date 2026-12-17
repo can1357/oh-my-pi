@@ -1181,6 +1181,29 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		},
 	);
 
+	it("distinguishes a confirmed jj owner from an unknown repository identity", () => {
+		const db = openMemoryDb(":memory:");
+		try {
+			const source = path.join(worktree, "service");
+			const synthetic = path.join(main, "service");
+			fs.mkdirSync(source);
+			upsertThreads(db, [
+				{ id: "original", updatedAt: 1000, rolloutPath: "/original.jsonl", cwd: source, sourceKind: "cli" },
+			]);
+			db.run("DELETE FROM lesson_migrations");
+			fs.mkdirSync(path.join(synthetic, ".jj", "repo"), { recursive: true });
+			upsertThreads(db, [
+				{ id: "jj-owner", updatedAt: 1001, rolloutPath: "/jj.jsonl", cwd: synthetic, sourceKind: "cli" },
+			]);
+
+			rekeyStoredThreads(db);
+
+			expect(listPendingLessonMigrations(db)).toEqual([{ from: synthetic, to: source, source }]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
 	it("retains a primary owner whose common directory uses an equivalent alias", () => {
 		const db = openMemoryDb(":memory:");
 		try {

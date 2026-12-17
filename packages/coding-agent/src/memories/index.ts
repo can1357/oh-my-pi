@@ -40,9 +40,11 @@ import { journalCompletion } from "../session/model-usage-journal";
 import {
 	claimStage1Jobs,
 	clearLessonMigrationGroup,
+	completeLessonMigrationGroup,
 	clearMemoryData as clearMemoryDataInDb,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	getLessonMigrationGeneration,
 	heartbeatGlobalJob,
 	listPendingLessonMigrations,
 	listStage1OutputsForGlobal,
@@ -57,6 +59,7 @@ import {
 	normalizeScopeCwd,
 	openMemoryDb,
 	recordLearnedCapture,
+	registerCurrentSessionScope,
 	rekeyStoredThreads,
 	type Stage1Claim,
 	type Stage1OutputRow,
@@ -184,6 +187,7 @@ interface MemoryInstructionSession {
 interface MemoryToolDeveloperInstructionsSnapshot {
 	summary: string;
 	learned: string;
+	migrationVersion?: number;
 }
 
 // The first user message means a request was built from the current prompt,
@@ -237,7 +241,11 @@ function readPersistedMemoryToolDeveloperInstructionsSnapshot(
 			if (!isPersistedMemoryToolDeveloperInstructionsSnapshot(entry.data) || entry.data.root !== root) {
 				return undefined;
 			}
-			return { summary: entry.data.summary, learned: entry.data.learned };
+			return {
+				summary: entry.data.summary,
+				learned: entry.data.learned,
+				migrationVersion: entry.data.migrationVersion ?? 0,
+			};
 		}
 	}
 	return undefined;
@@ -331,6 +339,7 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	cwd: string,
 	settings: Settings,
 	refreshLearned = false,
+	migrationVersion = 0,
 ): Promise<void> {
 	if (!refreshLearned && memoryConversationStarted(session)) return;
 	const sessionFile = getMemoryInstructionSessionFile(session);
@@ -345,9 +354,14 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const learned = refreshLearned
 		? (current?.learned ?? "")
 		: (recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "");
-	const snapshot = current ? { summary: current.summary, learned } : undefined;
+	const snapshot = current ? { summary: current.summary, learned, migrationVersion } : undefined;
 	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
-	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
+	if (
+		snapshot &&
+		(recorded?.summary !== snapshot.summary ||
+			recorded?.learned !== snapshot.learned ||
+			recorded?.migrationVersion !== snapshot.migrationVersion)
+	) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 	}
 	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
@@ -429,6 +443,7 @@ interface MemoryStartupOptions {
 	config: MemoryRuntimeConfig;
 	signal: AbortSignal;
 	refreshLearnedAfterMigration?: boolean;
+	migrationVersion?: number;
 }
 
 function isMemoryStartupActive(options: MemoryStartupOptions): boolean {
@@ -447,6 +462,7 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 		options.session.sessionManager.getCwd(),
 		options.settings,
 		options.refreshLearnedAfterMigration,
+		options.migrationVersion,
 	);
 	if (!isMemoryStartupActive(options)) return;
 	if (memoryConversationStarted(options.session)) return;
@@ -466,14 +482,17 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
+		registerCurrentSessionScope(db, session.sessionManager.getCwd());
 		// The claims below and the listing of phase 2 read every row, not only the ones this checkout's session folder gave.
 		rekeyStoredThreads(db);
 		const pendingMigrations = listPendingLessonMigrations(db);
 		const currentScope = normalizeScopeCwd(session.sessionManager.getCwd());
-		options.refreshLearnedAfterMigration = pendingMigrations.some(
-			move => move.from === currentScope || move.to === currentScope,
-		);
+		const relevantMigration = pendingMigrations.some(move => move.from === currentScope || move.to === currentScope);
 		await migrateLearnedLessons(agentDir, db, pendingMigrations);
+		const migrationVersion = getLessonMigrationGeneration(db, currentScope);
+		const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, memoryRoot);
+		options.refreshLearnedAfterMigration = relevantMigration || migrationVersion > (recorded?.migrationVersion ?? 0);
+		options.migrationVersion = migrationVersion;
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
@@ -1929,7 +1948,7 @@ export async function migrateLearnedLessons(
 						// Keep this synchronous unlink inside the short write transaction: a re-key
 						// cannot install a keep-source generation between the check and removal.
 						if (!preserveSource) fs.rmSync(source, { force: true });
-						clearLessonMigrationGroup(db, targets);
+						completeLessonMigrationGroup(db, targets);
 						return true;
 					})
 					.immediate();

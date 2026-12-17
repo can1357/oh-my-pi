@@ -288,6 +288,40 @@ describe("memory startup takes in the threads an older version filed under a wor
 		);
 	});
 
+	it("invalidates a snapshot when another startup already completed the migration", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		await saveLearnedLesson(agentDir, worktree, { content: "Completed migration lesson" });
+		const synthetic = path.join(main, "service");
+		const root = getMemoryRoot(agentDir, synthetic);
+		initRepository(path.join(synthetic, ".git"));
+		const branch: Array<{ type: string; customType?: string; data?: unknown }> = [
+			{
+				type: "custom",
+				customType: "memory-snapshot",
+				data: { root, summary: "", learned: "Completed migration lesson" },
+			},
+		];
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			expect(listPendingLessonMigrations(db)).toEqual([]);
+		} finally {
+			closeMemoryDb(db);
+		}
+
+		const session = await startIn(synthetic, { "memories.minRolloutIdleHours": 1_000_000 }, branch);
+
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings, session)) ?? "").not.toContain(
+			"Completed migration lesson",
+		);
+		const latest = branch.findLast(entry => entry.customType === "memory-snapshot")?.data as {
+			learned: string;
+		};
+		expect(latest.learned).toBe("");
+	});
+
 	it("refreshes evacuated lessons even when a resumed conversation already has messages", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);
@@ -1328,6 +1362,24 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect((await buildMemoryToolDeveloperInstructions(agentDir, other, settings)) ?? "").not.toContain(
 			"A project lesson",
 		);
+	});
+
+	it("migrates a legacy lesson owned only by the current excluded session", async () => {
+		fs.rmSync(path.join(worktree, ".git"));
+		const legacyRoot = getMemoryRoot(agentDir, worktree);
+		fs.mkdirSync(legacyRoot, { recursive: true });
+		const legacyFile = path.join(legacyRoot, "learned.md");
+		fs.writeFileSync(legacyFile, "- Current session legacy lesson\n");
+		linkWorktree(path.join(main, ".git"), worktree);
+		fs.rmSync(rollout);
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(worktree, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, main, settings)).toContain(
+			"Current session legacy lesson",
+		);
+		expect(fs.existsSync(legacyFile)).toBe(false);
 	});
 
 	it("migrates a legacy worktree lesson on the thread's first normalized insertion", async () => {
