@@ -1229,6 +1229,35 @@ describe("spotlight shaping", () => {
 		expect(shown).not.toContain("01|aa||0|ok");
 	});
 
+	it("measures Indic clusters with the native width engine when finding fixed-width columns", async () => {
+		// 26/24/24-display-column fields: 24 क्ष clusters are 24 cells, not the 48 Bun.stringWidth counts, so the
+		// empty-first row's values start at the shared column edge instead of a column counted twice.
+		const clusters = "क्ष".repeat(24);
+		const row = (name: string) => `${name ? `${name}  ` : " ".repeat(26)}${"aa".padEnd(24)}${"bb".padEnd(24)}cc`;
+		const table = Array.from({ length: 42 }, (_, i) => row(i === 1 ? "" : clusters));
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain(`${clusters}|aa|bb|cc`);
+		expect(shown).toContain("|aa|bb|cc");
+		expect(shown).not.toContain("aa|bb|cc|");
+	});
+
+	it("does not read a row's empty first cell as a value in the first column", async () => {
+		// 41 rows start with a 46-character value that overflows its 22-column field, so the shared edges sit past the
+		// empty-first row's columns; that row must keep its empty first cell rather than shift its values left.
+		const long = "x".repeat(46);
+		const row = (cells: string[]) => cells.map(c => c.padEnd(22)).join("  ");
+		const table = Array.from({ length: 42 }, (_, i) =>
+			row(i === 1 ? ["", "aa", "bb", "cc"] : [long, "aa", "bb", "cc"]),
+		);
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("|aa|bb|cc");
+		expect(shown).not.toContain("aa|bb|cc|");
+	});
+
 	it("shapes wide multi-line local :raw reads via window without capping line width, while narrow retries stay whole", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
 		const state = newShapeState();

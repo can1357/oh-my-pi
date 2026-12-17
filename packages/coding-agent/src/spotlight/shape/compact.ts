@@ -4,6 +4,7 @@
  * line up (their padding collapsed otherwise). Every transform applies only where it makes the text shorter.
  */
 
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 
 /** A number whose source spelling `JSON.stringify` would not preserve (`9007199254740993`, `1.0`), kept as-is. */
@@ -411,7 +412,7 @@ function lineLayout(line: string): LineLayout | undefined {
 	let unit = 0;
 	let column = 0;
 	for (const { segment } of segmentGraphemes(line)) {
-		const width = Bun.stringWidth(segment);
+		const width = visibleWidth(segment);
 		if (width < 1) return undefined;
 		blanks.push(segment === " ");
 		unit += segment.length;
@@ -451,34 +452,36 @@ function markBlank(line: string, layout: LineLayout, blank: Uint8Array): void {
 	}
 }
 
-/** Display columns where `line`'s non-space runs start. */
-function tokenStarts(line: string, layout: LineLayout): number[] {
-	const starts: number[] = [];
+/** `[start, end)` display columns of `line`'s non-space runs. */
+function tokenRuns(line: string, layout: LineLayout): [number, number][] {
+	const runs: [number, number][] = [];
 	if (layout.plain) {
-		let inToken = false;
 		for (let i = 0; i < line.length; i++) {
-			const blank = line[i] === " ";
-			if (!blank && !inToken) starts.push(i);
-			inToken = !blank;
+			if (line[i] === " ") continue;
+			const start = i;
+			while (i < line.length && line[i] !== " ") i++;
+			runs.push([start, i]);
 		}
-		return starts;
+		return runs;
 	}
 	const { columns, blanks } = layout;
-	let inToken = false;
 	for (let k = 0; k < blanks.length; k++) {
-		if (!blanks[k] && !inToken) starts.push(columns[k]);
-		inToken = !blanks[k];
+		if (blanks[k]) continue;
+		const start = columns[k];
+		while (k < blanks.length && !blanks[k]) k++;
+		runs.push([start, columns[k]]);
 	}
-	return starts;
+	return runs;
 }
 
 /**
  * The rows of a fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told apart without
  * moving a value out of its column. A boundary is a run of 2+ display columns blank on every row, so each row gets one
  * separator per boundary and an empty cell stays in its column (`02||bb|cc`); padding blank on every row before the
- * first value is every row's empty first cell (`|aa|bb|cc`). Every value in a row after its first must start at a cell
- * edge, and one row must fill every cell but a leading empty one: a row that overflows its column, or padding that only
- * some rows share, would otherwise put values in the wrong cells.
+ * first value is every row's empty first cell (`|aa|bb|cc`). A row's first value may start inside its cell, but only
+ * when it is left-aligned there or right-aligned against the cell's edge; every later value must start at a cell edge,
+ * and one row must fill every cell but a leading empty one: a row that overflows its column, or padding that only some
+ * rows share, would otherwise put values in the wrong cells.
  */
 function alignedCells(block: readonly string[]): string[] | undefined {
 	const layouts: LineLayout[] = [];
@@ -502,11 +505,21 @@ function alignedCells(block: readonly string[]): string[] | undefined {
 	// Leading padding is every row's empty first cell, so no row can have a value in that cell.
 	const leading = boundaries[0][0] === 0;
 	const edges = new Set(boundaries.map(([, end]) => end));
+	const cellStarts = [0, ...boundaries.map(([, end]) => end)];
+	const cellEnds = boundaries.map(([start]) => start);
 	let fullest = 0;
 	for (let i = 0; i < block.length; i++) {
-		const starts = tokenStarts(block[i], layouts[i]);
-		for (let k = 1; k < starts.length; k++) if (!edges.has(starts[k])) return undefined;
-		fullest = Math.max(fullest, starts.length);
+		const runs = tokenRuns(block[i], layouts[i]);
+		for (let k = 1; k < runs.length; k++) if (!edges.has(runs[k][0])) return undefined;
+		if (runs.length) {
+			// The first value has no separator before it: anchor it to its cell's left or right edge, so padding that
+			// puts it in a later cell (`aa|bb|cc`, an empty first cell) cannot be read as the first cell's own value.
+			const [start, end] = runs[0];
+			let cell = cellStarts.length - 1;
+			while (cell > 0 && cellStarts[cell] > start) cell--;
+			if (start !== cellStarts[cell] && end !== cellEnds[cell]) return undefined;
+		}
+		fullest = Math.max(fullest, runs.length);
 	}
 	if (fullest !== boundaries.length + (leading ? 0 : 1)) return undefined;
 	const rows: string[] = [];
