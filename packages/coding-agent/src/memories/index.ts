@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
-import * as fsNode from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
@@ -57,6 +56,7 @@ import {
 	markStage1SucceededWithOutput,
 	normalizeScopeCwd,
 	openMemoryDb,
+	recordLearnedCapture,
 	rekeyStoredThreads,
 	type Stage1Claim,
 	type Stage1OutputRow,
@@ -406,7 +406,7 @@ export async function clearMemoryData(agentDir: string, cwd: string): Promise<vo
 	} finally {
 		closeMemoryDb(db);
 	}
-	await fs.rm(root, { recursive: true, force: true });
+	await fs.promises.rm(root, { recursive: true, force: true });
 }
 
 /**
@@ -788,14 +788,14 @@ function markPhase2FailureWithFallback(
 /** @internal Exported for unit-testing. */
 export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
-	const files = await fs.readdir(sessionDir);
+	const files = await fs.promises.readdir(sessionDir);
 	const threads: MemoryThread[] = [];
 	for (const name of files) {
 		if (!name.endsWith(".jsonl")) continue;
 		const fullPath = path.join(sessionDir, name);
-		let stat: fsNode.Stats;
+		let stat: fs.Stats;
 		try {
-			stat = await fs.stat(fullPath);
+			stat = await fs.promises.stat(fullPath);
 		} catch {
 			continue;
 		}
@@ -1060,7 +1060,7 @@ async function runStage1Job(options: {
 
 async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[]): Promise<void> {
 	const summariesDir = path.join(memoryRoot, "rollout_summaries");
-	await fs.mkdir(summariesDir, { recursive: true });
+	await fs.promises.mkdir(summariesDir, { recursive: true });
 
 	const keepFiles = new Set<string>();
 	for (const row of outputs) {
@@ -1073,11 +1073,11 @@ async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[
 		await Bun.write(path.join(summariesDir, filename), `${body.trim()}\n`);
 	}
 
-	const currentFiles = await fs.readdir(summariesDir).catch(() => [] as string[]);
+	const currentFiles = await fs.promises.readdir(summariesDir).catch(() => [] as string[]);
 	for (const file of currentFiles) {
 		if (!file.endsWith(".md")) continue;
 		if (keepFiles.has(file)) continue;
-		await fs.rm(path.join(summariesDir, file), { force: true });
+		await fs.promises.rm(path.join(summariesDir, file), { force: true });
 	}
 
 	const rawBody = buildRawMemoriesMarkdown(outputs);
@@ -1085,9 +1085,9 @@ async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[
 }
 
 async function cleanupConsolidatedArtifacts(memoryRoot: string): Promise<void> {
-	await fs.rm(path.join(memoryRoot, "MEMORY.md"), { force: true });
-	await fs.rm(path.join(memoryRoot, "memory_summary.md"), { force: true });
-	await fs.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true });
+	await fs.promises.rm(path.join(memoryRoot, "MEMORY.md"), { force: true });
+	await fs.promises.rm(path.join(memoryRoot, "memory_summary.md"), { force: true });
+	await fs.promises.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true });
 }
 
 function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[]): string {
@@ -1104,7 +1104,7 @@ function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[]): string {
 
 async function readRolloutSummaries(memoryRoot: string): Promise<string> {
 	const summariesDir = path.join(memoryRoot, "rollout_summaries");
-	const names = await fs.readdir(summariesDir).catch(() => [] as string[]);
+	const names = await fs.promises.readdir(summariesDir).catch(() => [] as string[]);
 	const summaryNames = names.filter(name => name.endsWith(".md")).sort((a, b) => a.localeCompare(b));
 	if (summaryNames.length === 0) return "No rollout summaries yet.";
 
@@ -1209,12 +1209,12 @@ async function applyConsolidation(
 	await Bun.write(path.join(memoryRoot, "MEMORY.md"), `${consolidated.memoryMd.trim()}\n`);
 	await Bun.write(path.join(memoryRoot, "memory_summary.md"), `${consolidated.memorySummary.trim()}\n`);
 	const skillsDir = path.join(memoryRoot, "skills");
-	await fs.mkdir(skillsDir, { recursive: true });
+	await fs.promises.mkdir(skillsDir, { recursive: true });
 	const keep = new Set<string>();
 	for (const skill of consolidated.skills) {
 		const dir = path.join(skillsDir, skill.name);
 		keep.add(skill.name);
-		await fs.mkdir(dir, { recursive: true });
+		await fs.promises.mkdir(dir, { recursive: true });
 		const files = new Map<string, string>();
 		files.set("SKILL.md", `${skill.content.trim()}\n`);
 		for (const item of skill.scripts) {
@@ -1235,20 +1235,20 @@ async function applyConsolidation(
 		const existingFiles = await listRelativeFiles(dir);
 		for (const relativePath of existingFiles) {
 			if (keepFiles.has(relativePath)) continue;
-			await fs.rm(path.join(dir, ...relativePath.split("/")), { force: true });
+			await fs.promises.rm(path.join(dir, ...relativePath.split("/")), { force: true });
 		}
 		await pruneEmptyDirectories(dir);
 	}
-	const dirs = await fs.readdir(skillsDir, { withFileTypes: true }).catch(() => []);
+	const dirs = await fs.promises.readdir(skillsDir, { withFileTypes: true }).catch(() => []);
 	for (const dirent of dirs) {
 		if (!dirent.isDirectory()) continue;
 		if (keep.has(dirent.name)) continue;
-		await fs.rm(path.join(skillsDir, dirent.name), { recursive: true, force: true });
+		await fs.promises.rm(path.join(skillsDir, dirent.name), { recursive: true, force: true });
 	}
 }
 
 async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]> {
-	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(() => []);
+	const entries = await fs.promises.readdir(rootDir, { withFileTypes: true }).catch(() => []);
 	const files: string[] = [];
 	for (const entry of entries) {
 		const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -1262,14 +1262,14 @@ async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]
 }
 
 async function pruneEmptyDirectories(rootDir: string): Promise<void> {
-	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(() => []);
+	const entries = await fs.promises.readdir(rootDir, { withFileTypes: true }).catch(() => []);
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
 		const child = path.join(rootDir, entry.name);
 		await pruneEmptyDirectories(child);
-		const childEntries = await fs.readdir(child).catch(() => []);
+		const childEntries = await fs.promises.readdir(child).catch(() => []);
 		if (childEntries.length === 0) {
-			await fs.rm(child, { recursive: true, force: true });
+			await fs.promises.rm(child, { recursive: true, force: true });
 		}
 	}
 }
@@ -1639,13 +1639,19 @@ export async function saveLearnedLesson(
 	// Sessions in other checkouts of the repository write the same file from their
 	// own processes, so the write also holds a lock across processes.
 	const run = (learnedWriteChains.get(filePath) ?? Promise.resolve()).then(async () => {
-		await fs.mkdir(path.dirname(filePath), { recursive: true });
+		await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
 		await withFileLock(filePath, () => appendLearnedLine(filePath, line));
 	});
 	const guarded = run.catch(() => {});
 	learnedWriteChains.set(filePath, guarded);
 	try {
 		await run;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			recordLearnedCapture(db, cwd);
+		} finally {
+			closeMemoryDb(db);
+		}
 	} finally {
 		// Drop the entry once this write is the chain tail, so the map does not
 		// retain one promise per distinct memory root for the process lifetime.
@@ -1722,7 +1728,28 @@ function mergeLearnedSections(targetText: string, sourceText: string): string {
 				section.parents.every((heading, index) => heading === source.parents[index]),
 		);
 		if (!existing) {
-			target.push({ heading: source.heading, parents: [...source.parents], lines: [...source.lines] });
+			const inserted = { heading: source.heading, parents: [...source.parents], lines: [...source.lines] };
+			const parentHeading = source.parents.at(-1);
+			const grandparents = source.parents.slice(0, -1);
+			const parentIndex = target.findIndex(
+				section =>
+					section.heading === parentHeading &&
+					section.parents.length === grandparents.length &&
+					section.parents.every((heading, index) => heading === grandparents[index]),
+			);
+			if (parentIndex === -1) {
+				target.push(inserted);
+				continue;
+			}
+			let insertion = parentIndex + 1;
+			while (
+				insertion < target.length &&
+				target[insertion].parents.length >= source.parents.length &&
+				source.parents.every((heading, index) => target[insertion].parents[index] === heading)
+			) {
+				insertion++;
+			}
+			target.splice(insertion, 0, inserted);
 			continue;
 		}
 		// Prepending oldest-to-newest preserves each source section's chronology while
@@ -1753,7 +1780,7 @@ function mergeLearnedSections(targetText: string, sourceText: string): string {
 
 async function samePhysicalFile(source: string, target: string): Promise<boolean> {
 	try {
-		const [sourceStat, targetStat] = await Promise.all([fs.stat(source), fs.stat(target)]);
+		const [sourceStat, targetStat] = await Promise.all([fs.promises.stat(source), fs.promises.stat(target)]);
 		return sourceStat.dev === targetStat.dev && sourceStat.ino === targetStat.ino;
 	} catch (error) {
 		if (isEnoent(error)) return false;
@@ -1787,7 +1814,7 @@ function writeLessonDestination(
 			const generation = migrationGeneration(db, from, targets);
 			// A synchronous write inside this short transaction cannot interleave with an
 			// in-process re-key, and other processes cannot commit one until it commits.
-			if (generation === "current") fsNode.writeFileSync(target, text);
+			if (generation === "current") fs.writeFileSync(target, text);
 			return generation;
 		})
 		.immediate();
@@ -1829,7 +1856,7 @@ export async function migrateLearnedLessons(
 			}
 			await Promise.all(
 				targets.map(({ to }) =>
-					fs.mkdir(path.dirname(path.join(getMemoryRootForScope(agentDir, to), LEARNED_LESSONS_FILE)), {
+					fs.promises.mkdir(path.dirname(path.join(getMemoryRootForScope(agentDir, to), LEARNED_LESSONS_FILE)), {
 						recursive: true,
 					}),
 				),
@@ -1880,7 +1907,7 @@ export async function migrateLearnedLessons(
 						if (generation === "changed") return false;
 						// Keep this synchronous unlink inside the short write transaction: a re-key
 						// cannot install a keep-source generation between the check and removal.
-						if (!preserveSource) fsNode.rmSync(source, { force: true });
+						if (!preserveSource) fs.rmSync(source, { force: true });
 						clearLessonMigrationGroup(db, targets);
 						return true;
 					})

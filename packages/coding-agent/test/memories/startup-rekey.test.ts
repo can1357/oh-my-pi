@@ -149,6 +149,24 @@ describe("memory startup takes in the threads an older version filed under a wor
 		return session as unknown as AgentSession;
 	}
 
+	it("moves a lesson saved by the current session even when no originating thread is indexed", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		await saveLearnedLesson(agentDir, worktree, { content: "Unindexed session lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain(
+			"Unindexed session lesson",
+		);
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings)) ?? "").not.toContain(
+			"Unindexed session lesson",
+		);
+	});
+
 	it("moves captured lessons back to the originating scope when the synthetic destination becomes independent", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);
@@ -995,6 +1013,39 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(merged.slice(backend, frontend)).toContain("- Backend API lesson");
 		expect(merged.slice(backend, frontend)).not.toContain("- Frontend API lesson");
 		expect(merged.slice(frontend)).toContain("- Frontend API lesson");
+	});
+
+	it("inserts a new subsection beneath its matched parent instead of the next parent", async () => {
+		worktree = path.join(worktree, "service");
+		const target = path.join(main, "service");
+		const sourceFile = path.join(getMemoryRoot(agentDir, worktree), "learned.md");
+		const targetFile = path.join(getMemoryRoot(agentDir, target), "learned.md");
+		fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+		fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+		fs.writeFileSync(sourceFile, "# Frontend\n## API\n- Frontend API lesson\n");
+		fs.writeFileSync(targetFile, "# Frontend\n- Frontend lesson\n# Backend\n- Backend lesson\n");
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+			worktree,
+			target,
+			worktree,
+		]);
+		try {
+			await migrateLearnedLessons(agentDir, db, [
+				{ from: worktree, to: target, source: worktree, fromSyntheticScope: true },
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+
+		const merged = fs.readFileSync(targetFile, "utf8");
+		const frontend = merged.indexOf("# Frontend");
+		const api = merged.indexOf("## API");
+		const backend = merged.indexOf("# Backend");
+		expect(api).toBeGreaterThan(frontend);
+		expect(api).toBeLessThan(backend);
+		expect(merged.slice(api, backend)).toContain("- Frontend API lesson");
+		expect(merged.slice(backend)).not.toContain("- Frontend API lesson");
 	});
 
 	it("preserves hand-edited section context when merging lesson files", async () => {

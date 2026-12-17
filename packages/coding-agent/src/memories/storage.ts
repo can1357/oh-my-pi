@@ -234,6 +234,12 @@ CREATE TABLE IF NOT EXISTS lesson_migrations (
 	PRIMARY KEY (source_scope, target_scope)
 );
 
+CREATE TABLE IF NOT EXISTS learned_captures (
+	cwd TEXT NOT NULL,
+	source_cwd TEXT PRIMARY KEY,
+	source_common_dir TEXT
+);
+
 CREATE TABLE IF NOT EXISTS stage1_outputs (
 	thread_id TEXT PRIMARY KEY,
 	source_updated_at INTEGER NOT NULL,
@@ -310,6 +316,7 @@ export function clearMemoryData(db: Database, cwd: string): MemoryScopeMove[] {
 		);
 		db.prepare("DELETE FROM jobs WHERE kind = ? AND job_key = ?").run(GLOBAL_KIND, globalJobKey(cwd));
 		db.prepare("DELETE FROM threads WHERE cwd = ?").run(scope);
+		db.prepare("DELETE FROM learned_captures WHERE cwd = ?").run(scope);
 	});
 	clear();
 	return listPendingLessonMigrations(db);
@@ -405,6 +412,15 @@ WHERE t.id = ?
 	// then fails it at once, without the busy timeout, if another session holds the write lock (SQLITE_BUSY) or has committed
 	// since the read (SQLITE_BUSY_SNAPSHOT). IMMEDIATE takes the write lock first and waits for it like any other write.
 	return tx.immediate(threads) as MemoryScopeMove[];
+}
+
+/** Remember where a captured lesson was filed even when its originating session is not indexed as a thread. */
+export function recordLearnedCapture(db: Database, cwd: string): void {
+	db.prepare("INSERT OR IGNORE INTO learned_captures (cwd, source_cwd, source_common_dir) VALUES (?, ?, ?)").run(
+		normalizeScopeCwd(cwd),
+		cwd,
+		commonDirOf(cwd) ?? null,
+	);
 }
 
 function commonDirOf(cwd: string): string | undefined {
@@ -514,6 +530,7 @@ export function rekeyStoredThreads(db: Database): MemoryScopeMove[] {
 		source: string;
 		storedSource: string | null;
 		sourceCommonDir: string | null;
+		storedSourceCommonDir: string | null;
 	}> = [];
 	const rows = db
 		.prepare<{ cwd: string; sourceCwd: string | null; sourceCommonDir: string | null }, []>(
@@ -521,7 +538,7 @@ export function rekeyStoredThreads(db: Database): MemoryScopeMove[] {
 		)
 		.all();
 	const scopes = new Map<string, string>();
-	for (const { cwd, sourceCwd, sourceCommonDir } of rows) {
+	for (const { cwd, sourceCwd, sourceCommonDir: storedSourceCommonDir } of rows) {
 		const source = sourceCwd ?? cwd;
 		// As in upsertThreads, a source that is gone cannot be re-rooted and keeps its filing.
 		if (sourceCwd !== null && !fs.existsSync(source)) continue;
@@ -531,22 +548,62 @@ export function rekeyStoredThreads(db: Database): MemoryScopeMove[] {
 			scopes.set(source, scope);
 		}
 		if (scope !== cwd) {
-			moves.push({ from: cwd, to: scope, source, storedSource: sourceCwd, sourceCommonDir });
+			const sourceCommonDir = storedSourceCommonDir ?? commonDirOf(source) ?? null;
+			moves.push({
+				from: cwd,
+				to: scope,
+				source,
+				storedSource: sourceCwd,
+				sourceCommonDir,
+				storedSourceCommonDir,
+			});
 		}
 	}
-	if (moves.length === 0) return [];
+	const captureMoves: Array<{
+		from: string;
+		to: string;
+		source: string;
+		sourceCommonDir: string | null;
+		storedSourceCommonDir: string | null;
+	}> = [];
+	const captures = db
+		.prepare<{ cwd: string; sourceCwd: string; sourceCommonDir: string | null }, []>(
+			"SELECT cwd, source_cwd AS sourceCwd, source_common_dir AS sourceCommonDir FROM learned_captures",
+		)
+		.all();
+	for (const { cwd, sourceCwd, sourceCommonDir: storedSourceCommonDir } of captures) {
+		if (!fs.existsSync(sourceCwd)) continue;
+		let scope = scopes.get(sourceCwd);
+		if (scope === undefined) {
+			scope = normalizeScopeCwd(sourceCwd);
+			scopes.set(sourceCwd, scope);
+		}
+		if (scope !== cwd) {
+			captureMoves.push({
+				from: cwd,
+				to: scope,
+				source: sourceCwd,
+				sourceCommonDir: storedSourceCommonDir ?? commonDirOf(sourceCwd) ?? null,
+				storedSourceCommonDir,
+			});
+		}
+	}
+	if (moves.length === 0 && captureMoves.length === 0) return [];
 	const newestOutput = db.prepare<{ sourceUpdatedAt: number | null }, [string, string | null]>(`
 SELECT MAX(o.source_updated_at) AS sourceUpdatedAt
 FROM threads t JOIN stage1_outputs o ON o.thread_id = t.id
 WHERE t.cwd = ? AND t.source_cwd IS ?
 `);
 	const move = db.prepare(
-		"UPDATE threads SET cwd = ?, source_cwd = ? WHERE cwd = ? AND source_cwd IS ? AND source_common_dir IS ?",
+		"UPDATE threads SET cwd = ?, source_cwd = ?, source_common_dir = ? WHERE cwd = ? AND source_cwd IS ? AND source_common_dir IS ?",
+	);
+	const moveCapture = db.prepare(
+		"UPDATE learned_captures SET cwd = ?, source_common_dir = ? WHERE cwd = ? AND source_cwd = ? AND source_common_dir IS ?",
 	);
 	const tx = db.transaction(() => {
 		const previousCommonDirs = new Map<MemoryScopeMove, string | null>();
 		const scopeMoves: MemoryScopeMove[] = [];
-		for (const { from, to, source, storedSource, sourceCommonDir } of moves) {
+		for (const { from, to, source, storedSource, sourceCommonDir, storedSourceCommonDir } of moves) {
 			const scopeMove: MemoryScopeMove = { from, to, source, fromSyntheticScope: from !== source };
 			// Keep this row group's identity attached to its move. Another sibling may have
 			// been upserted with the destination repository's identity before this pass.
@@ -554,9 +611,15 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 			scopeMoves.push(scopeMove);
 			const movedOutput = newestOutput.get(from, storedSource)?.sourceUpdatedAt ?? null;
 			const movedWork = movedOutput ?? pendingScopeConsolidation(db, from) ?? null;
-			move.run(to, source, from, storedSource, sourceCommonDir);
+			move.run(to, source, sourceCommonDir, from, storedSource, storedSourceCommonDir);
 			if (movedOutput !== null) markMovedOutputAtKey(db, from, `global:${from}`, movedOutput);
 			if (movedWork !== null) markMovedOutput(db, to, movedWork);
+		}
+		for (const { from, to, source, sourceCommonDir, storedSourceCommonDir } of captureMoves) {
+			const scopeMove: MemoryScopeMove = { from, to, source, fromSyntheticScope: true };
+			previousCommonDirs.set(scopeMove, sourceCommonDir);
+			scopeMoves.push(scopeMove);
+			moveCapture.run(to, sourceCommonDir, from, source, storedSourceCommonDir);
 		}
 		return finishScopeMoves(db, scopeMoves, previousCommonDirs);
 	});

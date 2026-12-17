@@ -1106,6 +1106,49 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	it("backfills legacy repository identity before an independent owner blocks evacuation", () => {
+		const file = temp.join("legacy-identity.db");
+		const legacy = new Database(file);
+		legacy.exec(`CREATE TABLE threads (
+			id TEXT PRIMARY KEY,
+			updated_at INTEGER NOT NULL,
+			rollout_path TEXT NOT NULL,
+			cwd TEXT NOT NULL,
+			source_kind TEXT NOT NULL
+		)`);
+		const source = path.join(worktree, "service");
+		const synthetic = path.join(main, "service");
+		fs.mkdirSync(source);
+		legacy.run(
+			"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('original', 1000, '/original.jsonl', ?, 'cli')",
+			[source],
+		);
+		legacy.close();
+		const db = openMemoryDb(file);
+		try {
+			rekeyStoredThreads(db);
+			expect(
+				db
+					.query<{ source_common_dir: string | null }, []>(
+						"SELECT source_common_dir FROM threads WHERE id = 'original'",
+					)
+					.get()?.source_common_dir,
+			).toBe(path.join(main, ".git"));
+			db.run("DELETE FROM lesson_migrations");
+
+			initRepository(path.join(synthetic, ".git"));
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, source_cwd, source_common_dir) VALUES ('independent', 1001, '/independent.jsonl', ?, 'cli', ?, ?)",
+				[synthetic, synthetic, path.join(synthetic, ".git")],
+			);
+			rekeyStoredThreads(db);
+
+			expect(listPendingLessonMigrations(db)).toEqual([{ from: synthetic, to: source, source }]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
 	it.each(["rekey", "upsert"] as const)(
 		"dirties the source consolidation when a retained output moves out via %s",
 		mode => {
