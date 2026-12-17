@@ -5764,50 +5764,33 @@ export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): Mod
 		mapModel: (entry, defaults, reference) => {
 			const model = mapWithBundledReference(entry, defaults, reference);
 			const reasoning = isRecord(entry.reasoning) ? entry.reasoning : undefined;
-			const advertised = reasoning?.supported_efforts;
+			const levels = reasoning?.supported_efforts;
 			const hasReasoning =
 				reasoning !== undefined ||
 				(Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes("reasoning"));
 			const fallback =
 				model.thinking ?? (hasReasoning ? resolveModelPolicy({ ...model, reasoning: true }).thinking : undefined);
-			const efforts = advertised === undefined ? fallback?.efforts : knownEffortLadder(advertised);
-			const mandatory = typeof reasoning?.mandatory === "boolean" ? reasoning.mandatory : fallback?.requiresEffort;
-			const defaultOff = !mandatory && reasoning?.default_effort === "none";
-			// Live levels are wire values, even when the underlying family aliases a tier.
-			const effortMap =
-				efforts && advertised !== undefined ? Object.fromEntries(efforts.map(level => [level, level])) : undefined;
-			const thinking: ThinkingConfig | undefined = efforts && {
-				mode: "effort",
-				efforts,
-				requiresEffort: mandatory ?? false,
-				...(effortMap && { effortMap }),
-				...(defaultOff
-					? { defaultOff: true }
-					: {
-							defaultLevel:
-								efforts.find(value => value === reasoning?.default_effort) ??
-								efforts.find(value => value === fallback?.defaultLevel) ??
-								efforts[0],
-						}),
-			};
+			// Null means the gateway passes efforts through. An empty list explicitly removes the dial.
+			const efforts = levels == null ? fallback?.efforts : knownEffortLadder(levels);
+			const mandatory =
+				typeof reasoning?.mandatory === "boolean" ? reasoning.mandatory : fallback?.requiresEffort === true;
+			const advertised: AdvertisedReasoning = efforts
+				? {
+						kind: "ladder",
+						efforts,
+						acceptsNone: !mandatory,
+						requiresEffort: mandatory,
+						defaultLevel: efforts.find(level => level === reasoning?.default_effort),
+						defaultOff: reasoning?.default_effort === "none" || reasoning?.default_enabled === false,
+						wireLevels: levels == null ? "inherited" : "identity",
+					}
+				: { kind: "none" };
+			const spec = { ...model, thinking: fallback, reasoning: !!efforts };
 			const inputs = isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined;
-			const top = isRecord(entry.top_provider) ? entry.top_provider : {};
 			return {
-				...model,
-				// A mandatory endpoint rejects "none" even for callers bypassing streamSimple.
-				compat: {
-					...model.compat,
-					...(mandatory && { reasoningDisableMode: "lowest-effort" }),
-					...(effortMap && {
-						reasoningEffortMap: effortMap,
-						supportsReasoningEffort: true,
-						omitReasoningEffort: false,
-					}),
-				},
-				reasoning: !!thinking,
-				thinking,
+				...(withAdvertisedEfforts(spec, advertised, false) as ModelSpec<"openai-completions">),
 				input: Array.isArray(inputs) ? toInputCapabilities(inputs) : model.input,
-				maxTokens: toPositiveNumber(top.max_completion_tokens, model.maxTokens),
+				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), model.maxTokens),
 			};
 		},
 	});

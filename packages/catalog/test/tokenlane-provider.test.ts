@@ -75,12 +75,14 @@ test("Tokenlane keeps missing capabilities but respects explicit restrictions", 
 	});
 });
 
-test("Tokenlane treats a missing ladder differently from an empty one", async () => {
+test("Tokenlane preserves inherited tiers for missing or pass-through efforts but clears an empty ladder", async () => {
 	const chat = { endpoints: ["/v1/chat/completions"], supported_parameters: ["tools", "reasoning"] };
 	const { fetch } = listFetch([
 		{ ...chat, id: "deepseek/deepseek-v4.1-flash-1017", reasoning: { mandatory: true } },
 		{ ...chat, id: "moonshotai/kimi-k3.1-pro", reasoning: { supported_efforts: [] } },
 		{ ...chat, id: "moonshotai/kimi-k3", reasoning: { mandatory: true } },
+		{ ...chat, id: "openai/gpt-oss-120b", reasoning: { supported_efforts: null, default_effort: "low" } },
+		{ ...chat, id: "org/optional", reasoning: { supported_efforts: ["low", "high"], default_enabled: false } },
 	]);
 	await withTempDir(async dir => {
 		const options = tokenlaneModelManagerOptions({ apiKey: "test", fetch });
@@ -92,6 +94,11 @@ test("Tokenlane treats a missing ladder differently from an empty one", async ()
 			expect(byId.get("moonshotai/kimi-k3.1-pro")?.reasoning).toBe(false);
 			expect(byId.get("moonshotai/kimi-k3.1-pro")?.thinking).toBeUndefined();
 			expect(byId.get("moonshotai/kimi-k3")?.thinking?.requiresEffort).toBe(true);
+			expect(byId.get("openai/gpt-oss-120b")?.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Medium, Effort.High],
+				defaultLevel: Effort.Low,
+			});
+			expect(byId.get("org/optional")?.thinking?.defaultOff).toBe(true);
 		}
 	});
 });
@@ -99,7 +106,7 @@ test("Tokenlane treats a missing ladder differently from an empty one", async ()
 test("Tokenlane keeps live effort names and disabled defaults without losing mandatory reasoning", async () => {
 	const chat = { endpoints: ["/v1/chat/completions"], supported_parameters: ["tools", "reasoning"] };
 	const { fetch } = listFetch([
-		{ ...chat, id: "z-ai/glm-5.3-flash", reasoning: { supported_efforts: ["high", "low"] } },
+		{ ...chat, id: "z-ai/glm-5.3-flash", reasoning: { supported_efforts: ["high", "low"], default_effort: "none" } },
 		{
 			...chat,
 			id: "moonshotai/kimi-k3",
@@ -118,6 +125,7 @@ test("Tokenlane keeps live effort names and disabled defaults without losing man
 			const get = (id: string) => models.find(model => model.id === id);
 			const glm = get("z-ai/glm-5.3-flash");
 			expect(glm?.thinking?.requiresEffort).toBe(true);
+			expect(glm?.thinking?.defaultLevel).toBeDefined();
 			expect(glm?.compat.reasoningDisableMode).toBe("lowest-effort");
 			const kimi = get("moonshotai/kimi-k3");
 			expect(kimi?.compat.reasoningEffortMap?.medium).toBe("medium");
@@ -146,6 +154,7 @@ test("Tokenlane treats parameter evidence and explicit wire levels independently
 			const { models } = await resolveProviderModels(opts, mode);
 			const kimi = models.find(m => m.id === "moonshotai/kimi-k3");
 			expect(kimi?.thinking?.requiresEffort).toBe(true);
+			expect(kimi?.thinking?.defaultLevel).toBe(Effort.Max);
 			expect(kimi?.thinking?.efforts).toContain(Effort.High);
 			const grok = models.find(m => m.id === "x-ai/grok-4");
 			expect(grok?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
