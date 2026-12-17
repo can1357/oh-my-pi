@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
 	type AgentRef,
@@ -11,6 +11,12 @@ import {
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
+import {
+	asyncJobState,
+	backgroundJobIds,
+	isSettledJobFrame,
+	matchesJobFrame,
+} from "../../session/transcript/tool-execution";
 import type { InteractiveModeContext } from "../types";
 
 /** Whether a rebuild's own reads of the session already show `event`, the `arrival`-th it emitted. */
@@ -32,6 +38,104 @@ function transcriptKey(message: AgentMessage): unknown {
 /** Whether the rebuilt transcript (grouped by {@link transcriptKey}) already shows this exact message. */
 function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]>, message: AgentMessage): boolean {
 	return replayed.get(transcriptKey(message))?.some(candidate => sameMessageContent(candidate, message)) ?? false;
+}
+
+/**
+ * Match only events already consumed by this particular cut. Execution ends arrive in
+ * completion order, persisted messages in call order. A retry may reuse a call ID, even
+ * before focus returns, so consume arrival numbers rather than blacklisting IDs.
+ */
+function hiddenToolEvents(
+	queue: readonly AgentSessionEvent[],
+	hidden: readonly AgentMessage[],
+	target: AgentViewSession,
+	attachedAt: string | null,
+): Set<number> {
+	const consumed = new Set<number>();
+	const results = new Map<unknown, ToolResultMessage[]>();
+	for (const event of queue) {
+		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult")
+			results.set(transcriptKey(event.message), []);
+	}
+	if (!results.size) return consumed;
+	// A repeated result already in the journal when we subscribed owns its
+	// message events, never the start/end of a newer attempt with the same ID.
+	// Compare journal positions, since dispatch may have rewritten the tool args.
+	const added = attachedAt ? new Set<AgentMessage>() : undefined;
+	if (added) {
+		const branch = target.sessionManager.getBranch();
+		const boundary = branch.findLastIndex(entry => entry.id === attachedAt);
+		if (boundary >= 0) {
+			for (let i = boundary + 1; i < branch.length; i++) {
+				const entry = branch[i];
+				if (entry.type === "message" && entry.message.role === "toolResult") added.add(entry.message);
+			}
+		}
+	}
+	for (const source of hidden) {
+		if (source.role === "toolResult") results.get(transcriptKey(source))?.push(source);
+	}
+
+	// A preview can precede the start. Only a persisted result proves a completion
+	// belongs to this cut: parallel batches may delay another attempt's identical output.
+	interface Attempt {
+		name: string;
+		arrivals: number[];
+		started: boolean;
+		error?: boolean;
+		hidden?: boolean;
+	}
+	const pending = new Map<string, Attempt>();
+	const finish = (call: Attempt) => {
+		if (call.hidden) for (const number of call.arrivals) consumed.add(number);
+	};
+	const matched = new Set<ToolResultMessage>();
+	for (const [index, event] of queue.entries()) {
+		const arrival = index + 1;
+		if (event.type === "message_start" || event.type === "message_end") {
+			const message = event.message;
+			if (message.role !== "toolResult") continue;
+			const source = results
+				.get(transcriptKey(message))
+				?.find(
+					candidate =>
+						candidate.isError === message.isError &&
+						matchesJobFrame(backgroundJobIds(candidate.details), message.details) &&
+						sameMessageContent(candidate, message),
+				);
+			if (source) consumed.add(arrival);
+			// A repeated message must not consume a later invocation of the same ID.
+			if (source && (matched.has(source) || (added && !added.has(source)))) continue;
+			if (source) matched.add(source);
+			const call = pending.get(message.toolCallId);
+			if (!call || call.name !== message.toolName || call.error === undefined) continue;
+			// A stale copy can arrive before a fresh result with the same ID. Leave
+			// the attempt live if either result is outside the committed snapshot.
+			if (source && call.error === source.isError) call.hidden = true;
+			else pending.delete(message.toolCallId);
+		} else if (
+			event.type === "tool_execution_start" ||
+			event.type === "tool_execution_end" ||
+			event.type === "tool_stream_update"
+		) {
+			let call = pending.get(event.toolCallId);
+			if (
+				!call ||
+				call.name !== event.toolName ||
+				call.error !== undefined ||
+				(call.started && event.type === "tool_execution_start")
+			) {
+				if (call) finish(call);
+				call = { name: event.toolName, arrivals: [], started: false };
+				pending.set(event.toolCallId, call);
+			}
+			call.arrivals.push(arrival);
+			if (event.type === "tool_execution_start") call.started = true;
+			if (event.type === "tool_execution_end") call.error = !!event.isError;
+		}
+	}
+	for (const call of pending.values()) finish(call);
+	return consumed;
 }
 
 /**
@@ -239,6 +343,8 @@ export class SessionFocusController {
 		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
 		this.ctx.hud.tangents.viewed.set(target === this.ctx.session ? undefined : this.#focusedAgentId);
 		this.ctx.syncIdleMaintenanceView(target);
+		const queue: AgentSessionEvent[] = [];
+		let collecting = true;
 		try {
 			// Ahead of the view's own subscription: a start records its row before the view draws it.
 			this.ctx.eventController.watchCompactionRows(target);
@@ -262,12 +368,17 @@ export class SessionFocusController {
 			// this same tick: no handler runs in the middle of it, and it drops each event its own
 			// reads of `target` already show, so nothing is drawn twice or into a replaced chat.
 			let arrivals = 0;
+			const attachedAt = target.sessionManager?.getLeafId?.() ?? null;
 			let shown: ShownByRebuild | undefined;
 			this.ctx.unsubscribe = target.subscribe(event => {
 				const arrival = ++arrivals;
+				if (collecting) queue.push(event);
 				const streamMessage = target.agent.state.streamMessage;
 				return this.#runSerialized(generation, async () => {
-					if (shown?.(event, arrival)) return;
+					if (shown?.(event, arrival)) {
+						if (event.type === "tool_execution_end") this.ctx.eventController.applyToolEndEffects(event);
+						return;
+					}
 					if (event.type === "message_start" && event.message.role === "assistant") {
 						assistantStreamSynced = true;
 					} else if (
@@ -299,7 +410,9 @@ export class SessionFocusController {
 			this.ctx.eventController.watchRequests(target);
 			let restored: Promise<void> | undefined;
 			await this.#runSerialized(generation, async () => {
-				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);
+				const rebuilt = await this.#rebuild(target, generation, queue, attachedAt, restoreAssistant);
+				collecting = false;
+				queue.length = 0;
 				shown = rebuilt?.shown;
 				restored = rebuilt?.restored;
 			});
@@ -327,6 +440,10 @@ export class SessionFocusController {
 				}
 			}
 			throw error;
+		} finally {
+			// A failed main replay deliberately leaves its subscription active.
+			collecting = false;
+			queue.length = 0;
 		}
 	}
 
@@ -354,7 +471,8 @@ export class SessionFocusController {
 	async #rebuild(
 		target: AgentViewSession,
 		generation: number,
-		arrivals: () => number,
+		queue: readonly AgentSessionEvent[],
+		attachedAt: string | null,
 		restoreAssistant: (message: AssistantMessage) => Promise<void>,
 	): Promise<{ shown: ShownByRebuild; restored: Promise<void> } | undefined> {
 		// A tool result emitted while nothing listened must be in the transcript rebuilt below.
@@ -362,7 +480,7 @@ export class SessionFocusController {
 		if (generation !== this.#attachGeneration) return undefined;
 		this.ctx.statusLine.setSession(target, this.#focusedAgentId);
 		// Reset run bookkeeping before replay populates pending tool handles.
-		const statusRead = arrivals();
+		const statusRead = queue.length;
 		// A run paused between loops (awaiting jobs, child agents or queued input) is
 		// still active: its working row stays, not idle because nothing streams.
 		const runOpen = target.isStreaming || target.runStartedAt !== undefined;
@@ -386,7 +504,7 @@ export class SessionFocusController {
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
-		const resultTools = new Set<string>();
+		const resultTools = new Map<string, ToolResultMessage>();
 		let hidden: readonly AgentMessage[] | undefined;
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
@@ -402,7 +520,7 @@ export class SessionFocusController {
 					const colliding = replayed.get(key);
 					if (colliding) colliding.push(message);
 					else replayed.set(key, [message]);
-					if (message.role === "toolResult") resultTools.add(message.toolCallId);
+					if (message.role === "toolResult") resultTools.set(message.toolCallId, message);
 				}
 			},
 		});
@@ -411,12 +529,32 @@ export class SessionFocusController {
 
 		// Read and queued in one tick: every event up to `liveRead` runs before the restore, every
 		// later one after it.
-		const liveRead = arrivals();
+		const liveRead = queue.length;
+		const consumed = hidden?.length ? hiddenToolEvents(queue, hidden, target, attachedAt) : undefined;
 		const live = target.agent.state.streamMessage;
-		const running = target.activeToolExecutionUpdates();
+		// A cached terminal update can still present file changes even without a card.
+		// Keep updates for live jobs and for calls belonging to the displayed branch.
+		const running = target.activeToolExecutionUpdates().filter(event => {
+			if (!hidden?.length || !isSettledJobFrame(event.partialResult.details)) return true;
+			const visible = resultTools.get(event.toolCallId);
+			if (visible)
+				return (
+					visible.toolName === event.toolName &&
+					asyncJobState(visible.details) === "running" &&
+					matchesJobFrame(backgroundJobIds(visible.details), event.partialResult.details)
+				);
+			return !hidden.some(
+				source =>
+					source.role === "toolResult" &&
+					source.toolCallId === event.toolCallId &&
+					source.toolName === event.toolName &&
+					matchesJobFrame(backgroundJobIds(source.details), event.partialResult.details),
+			);
+		});
 		const restored = this.#runSerialized(generation, async () => {
 			// The queued events have drained. Do not retain the hidden history in the subscription.
 			hidden = undefined;
+			consumed?.clear();
 			if (live?.role === "assistant") await restoreAssistant(live);
 			else this.ctx.eventController.restorePendingReply(target);
 			for (const event of running) {
@@ -425,6 +563,7 @@ export class SessionFocusController {
 			}
 		});
 		const shown: ShownByRebuild = (event, arrival) => {
+			if (consumed?.has(arrival)) return true;
 			switch (event.type) {
 				case "agent_start":
 					// The status read started this run, or found it already over.

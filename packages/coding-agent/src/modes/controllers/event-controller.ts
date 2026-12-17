@@ -39,6 +39,8 @@ import {
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
+	backgroundJobIds,
+	matchesJobFrame,
 	followsViewportOnly,
 	isSettledJobFrame,
 	parksAsBackground,
@@ -2979,6 +2981,8 @@ export class EventController {
 	async #handleToolExecutionUpdate(
 		event: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
 	): Promise<void> {
+		const component = this.ctx.pendingTools.get(event.toolCallId);
+		if (!matchesJobFrame(component?.backgroundJobIds, event.partialResult.details)) return;
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (isSettledJobFrame(event.partialResult.details)) {
 			// The files a backgrounded call's job changed ride on its settled frame, not the call's result. Its
@@ -2990,7 +2994,6 @@ export class EventController {
 			);
 			if (made) this.ctx.presentFileChanges(event.toolCallId, event.toolName, event.partialResult.details);
 		}
-		const component = this.ctx.pendingTools.get(event.toolCallId);
 		if (component) {
 			const parked = this.#backgroundCallIds.has(event.toolCallId);
 			const viewportOnly = parked && followsViewportOnly(event.toolName, this.ctx.shell.native());
@@ -3108,7 +3111,8 @@ export class EventController {
 		this.#settledBeforeReturn.delete(event.toolCallId);
 		const native = this.ctx.shell.native();
 		const parks = parksAsBackground(event.toolName, event.result.details, native);
-		if (parks && settled) {
+		if (parks) component.backgroundJobIds = backgroundJobIds(event.result.details);
+		if (parks && settled && matchesJobFrame(component.backgroundJobIds, settled.details)) {
 			// The job finished before the call returned: its settled frame, not the
 			// `running` start result, is the card's final state.
 			settleWithJobFrame(component, settled, event.toolCallId);
@@ -3185,6 +3189,11 @@ export class EventController {
 			}
 		}
 		if (syntheticFailureCard) this.#syntheticFailureCards.set(event.toolCallId, syntheticFailureCard);
+		this.applyToolEndEffects(event);
+	}
+
+	/** A completion hidden by a focus cut still carries todo and plan changes. */
+	applyToolEndEffects(event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>): void {
 		if (event.toolName === "todo" && !event.isError) {
 			const details = event.result.details as { op?: string; phases?: TodoPhase[] } | undefined;
 			if (details?.op !== "view" && details?.phases) this.ctx.setTodos(details.phases);

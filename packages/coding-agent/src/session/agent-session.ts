@@ -147,10 +147,13 @@ import {
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import {
+	acceptsJobUpdate,
 	asyncJobState,
+	backgroundJobIds,
 	isSettledJobFrame,
 	JOB_RESULT_CUSTOM_TYPE,
 	type JobResultData,
+	matchesJobFrame,
 } from "./transcript/tool-execution";
 import { formatUsageResetWindow } from "./usage-display";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
@@ -1364,7 +1367,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Calls of this logical session that returned while their background job runs. The job's settled frame
 	 * is the call's final state, which {@link #recordJobResult} persists.
 	 */
-	#runningJobCalls = new Set<string>();
+	#runningJobCalls = new Map<string, { name: string; ids: string[]; current: boolean }[]>();
+	/** While a call executes, a previous job sharing its ID may also finish.
+	 * Only the return value tells us which early frame belongs to the new call. */
+	#earlyJobFrames = new Map<string, ToolExecutionUpdateEvent[]>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
 	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
@@ -5360,21 +5366,56 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
-		if (event.type === "tool_execution_update") {
-			// Returned background calls have no later tool result to persist their
-			// terminal frame. Keep the latest update for future focus rebuilds;
-			// logical session transitions clear the cache.
-			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
-			if (isSettledJobFrame(event.partialResult.details) && this.#runningJobCalls.delete(event.toolCallId)) {
+		if (event.type === "tool_execution_start") {
+			this.#activeToolExecutionUpdates.delete(event.toolCallId);
+			this.#earlyJobFrames.set(event.toolCallId, []);
+			for (const job of this.#runningJobCalls.get(event.toolCallId) ?? []) job.current = false;
+		} else if (event.type === "tool_execution_update") {
+			const { toolCallId, toolName, partialResult } = event;
+			const jobs = this.#runningJobCalls.get(toolCallId);
+			const owner = jobs?.findLast(job => job.name === toolName && matchesJobFrame(job.ids, partialResult.details));
+			const previous = this.#activeToolExecutionUpdates.get(toolCallId);
+			// Record both completions when a provider has reused a call ID, but
+			// keep only the newest invocation's frame for the live view.
+			const current = jobs?.find(job => job.current);
+			if (owner?.current ?? (!current && acceptsJobUpdate(previous?.partialResult.details, partialResult.details))) {
+				this.#activeToolExecutionUpdates.set(toolCallId, event);
+			}
+			if (!owner && isSettledJobFrame(partialResult.details)) this.#earlyJobFrames.get(toolCallId)?.push(event);
+			if (jobs && owner && isSettledJobFrame(partialResult.details)) {
+				jobs.splice(jobs.indexOf(owner), 1);
+				if (!jobs.length) this.#runningJobCalls.delete(toolCallId);
 				this.#recordJobResult(event);
 			}
 		} else if (event.type === "tool_execution_end") {
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
+			const early = this.#earlyJobFrames.get(event.toolCallId);
+			this.#earlyJobFrames.delete(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
+			const jobs = this.#runningJobCalls.get(event.toolCallId) ?? [];
+			for (const job of jobs) job.current = false;
 			if (asyncJobState(event.result.details) === "running") {
+				const ids = backgroundJobIds(event.result.details);
 				// A job that settled before its call returned already sent its last frame.
-				if (frame && isSettledJobFrame(frame.partialResult.details)) this.#recordJobResult(frame);
-				else this.#runningJobCalls.add(event.toolCallId);
+				const settled =
+					early?.findLast(
+						update => update.toolName === event.toolName && matchesJobFrame(ids, update.partialResult.details),
+					) ??
+					(frame &&
+					frame.toolName === event.toolName &&
+					isSettledJobFrame(frame.partialResult.details) &&
+					matchesJobFrame(ids, frame.partialResult.details)
+						? frame
+						: undefined);
+				if (settled) this.#recordJobResult(settled);
+				else {
+					const existing = jobs.find(
+						job => job.name === event.toolName && matchesJobFrame(job.ids, event.result.details),
+					);
+					if (existing) existing.current = true;
+					else jobs.push({ name: event.toolName, ids, current: true });
+					this.#runningJobCalls.set(event.toolCallId, jobs);
+				}
 			}
 		}
 		if (event.type === "message_update") {
@@ -7611,6 +7652,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	activeToolExecutionUpdates(): readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] {
 		return [...this.#activeToolExecutionUpdates.values()];
+	}
+
+	/** The worker and a resubscribed mirror must agree on which invocation owns the live card. */
+	isCurrentToolUpdate(event: ToolExecutionUpdateEvent): boolean {
+		return this.#activeToolExecutionUpdates.get(event.toolCallId) === event;
 	}
 
 	/**
@@ -10520,6 +10566,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
 		this.#runningJobCalls.clear();
+		this.#earlyJobFrames.clear();
 	}
 
 	/**

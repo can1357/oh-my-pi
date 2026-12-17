@@ -338,6 +338,8 @@ export interface ToolCallSpec {
  * `toolCallId` address one read of a group; cards ignore it.
  */
 export interface PendingTool {
+	/** Job identities captured when this particular call returned in the background. */
+	backgroundJobIds?: readonly string[];
 	readonly block: TranscriptBlock;
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;

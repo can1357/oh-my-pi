@@ -406,6 +406,9 @@ export class SessionPublisher {
 			return;
 		}
 		if (!tick || this.#scheduled) this.flush();
+		// The journal still includes completions from older jobs, but forwarding
+		// their progress would overwrite the worker's current card on the mirror.
+		if (event.type === "tool_execution_update" && !this.session.isCurrentToolUpdate(event)) return;
 		if (event.type === "message_update") {
 			try {
 				const frame: SessionEventFrame = [this.#wireEvent(event), this.#tokenRateUpdate(event)];

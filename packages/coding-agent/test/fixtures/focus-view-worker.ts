@@ -8,7 +8,15 @@
  */
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	SimpleStreamOptions,
+	TextContent,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
@@ -41,6 +49,8 @@ export interface FocusSessionReport {
 
 /** Operations the test drives on the worker. */
 export interface FocusProbe {
+	compactTool(id: string): Promise<void>;
+	reusedTask(id: string, action: "start" | "progress" | "late" | "late-progress" | "complete"): Promise<void>;
 	/** Build, register, and return the key of a session homed here, over main's `registry`. */
 	open(id: string, registry: ModelRegistry, settings: Record<string, unknown>): Promise<string>;
 	/** Prompt the session on its home thread; resolves when the run settles. */
@@ -142,6 +152,69 @@ function textOf(content: unknown): string {
 }
 
 const probe: FocusProbe = {
+	reusedTask: async (id, action) => {
+		const session = local(id);
+		const call = { toolCallId: "reused", toolName: "task" };
+		const frame = (jobId: string, state: "running" | "completed") => ({
+			content: [{ type: "text" as const, text: jobId + " " + state }],
+			details: { async: { jobId, state, type: "task" } },
+		});
+		if (action === "start") {
+			for (const job of ["older", "newer"]) {
+				session.agent.emitExternalEvent({ type: "tool_execution_start", ...call, args: {} });
+				session.agent.emitExternalEvent({ type: "tool_execution_end", ...call, result: frame(job, "running") });
+			}
+			return;
+		}
+		session.agent.emitExternalEvent({
+			type: "tool_execution_update",
+			...call,
+			args: {},
+			partialResult: frame(
+				action.startsWith("late") ? "older" : "newer",
+				action.endsWith("progress") ? "running" : "completed",
+			),
+		});
+		await session.settleInFlightMessagePersistence();
+	},
+	compactTool: async id => {
+		const session = local(id);
+		const first = session.sessionManager.appendMessage({ role: "user", content: "RETAINED_PROMPT", timestamp: 1000 });
+		const toolCallId = "hidden-call";
+		const toolName = "grep";
+		const args = { pattern: "HIDDEN_PATTERN" };
+		const step: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: args }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: zeroUsage(),
+			stopReason: "toolUse",
+			timestamp: 1100,
+		};
+		const message: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId,
+			toolName,
+			content: [{ type: "text", text: "HIDDEN_OUTPUT" }],
+			isError: false,
+			timestamp: 1150,
+		};
+		session.agent.emitExternalEvent({ type: "message_end", message: step });
+		session.agent.emitExternalEvent({ type: "tool_execution_start", toolCallId, toolName, args });
+		session.agent.emitExternalEvent({
+			type: "tool_execution_end",
+			toolCallId,
+			toolName,
+			result: { content: message.content, details: {} },
+			isError: false,
+		});
+		session.agent.emitExternalEvent({ type: "message_start", message });
+		session.agent.emitExternalEvent({ type: "message_end", message });
+		await session.settleInFlightMessagePersistence();
+		session.sessionManager.appendCompaction("summary", undefined, first, 9000);
+	},
 	open: async (id, registry, overrides) => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("bundled model missing");

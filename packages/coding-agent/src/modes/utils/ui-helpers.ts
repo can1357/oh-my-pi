@@ -30,8 +30,12 @@ import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../sessio
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
+	asyncJobState,
 	followsViewportOnly,
 	isSettledJobFrame,
+	matchesJobFrame,
+	matchingJobResult,
+	backgroundJobIds,
 	jobResultOf,
 	jobResults,
 	parksAsBackground,
@@ -348,18 +352,8 @@ export function imageLinksForMessage(
 	});
 }
 
-/** A detached tool may start one job, several jobs, or report IDs per child. */
 function hasRunningJob(details: unknown, running: ReadonlySet<string>): boolean {
-	if (!running.size || !isRecord(details)) return false;
-	const job = details.async;
-	if (isRecord(job)) {
-		if (typeof job.jobId === "string" && running.has(job.jobId)) return true;
-		if (Array.isArray(job.jobIds) && job.jobIds.some(id => typeof id === "string" && running.has(id))) return true;
-	}
-	return (
-		Array.isArray(details.progress) &&
-		details.progress.some(row => isRecord(row) && typeof row.jobId === "string" && running.has(row.jobId))
-	);
+	return running.size > 0 && backgroundJobIds(details).some(id => running.has(id));
 }
 
 export class UiHelpers {
@@ -713,10 +707,12 @@ export class UiHelpers {
 		const backgroundCallIds = resume?.backgroundCallIds ?? new Set<string>();
 		if (resume) {
 			// A returned call's final job frame is a journal entry, not a second tool-result message.
-			for (const frame of settledJobs.values()) {
-				if (!backgroundCallIds.delete(frame.toolCallId)) continue;
-				const card = ctx.pendingTools.get(frame.toolCallId);
+			for (const latest of settledJobs.values()) {
+				const card = ctx.pendingTools.get(latest.toolCallId);
 				if (!card) continue;
+				const frame = matchingJobResult(latest, card.backgroundJobIds);
+				if (!frame) continue;
+				if (!backgroundCallIds.delete(frame.toolCallId)) continue;
 				settleWithJobFrame(card, frame.result, frame.toolCallId);
 				ctx.pendingTools.delete(frame.toolCallId);
 				ctx.presentFileChanges(frame.toolCallId, frame.toolName, frame.result.details);
@@ -979,11 +975,15 @@ export class UiHelpers {
 					continue;
 				}
 
-				const recorded = settledJobs.get(message.toolCallId)?.result;
+				const saved =
+					asyncJobState(message.details) === "running" ? settledJobs.get(message.toolCallId) : undefined;
+				const ids = backgroundJobIds(message.details);
+				const recorded = matchingJobResult(saved, ids, message.toolName)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
 					// The job's latest frame in this process, else the last one the session recorded (a resume).
-					const frame = activeFrames.get(message.toolCallId) ?? recorded;
+					const active = activeFrames.get(message.toolCallId);
+					const frame = active && matchesJobFrame(ids, active.details) ? active : recorded;
 					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
 					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
@@ -1007,6 +1007,7 @@ export class UiHelpers {
 						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
 					if (isBackground && !settled) {
+						pending.backgroundJobIds = ids;
 						pending.parkAsBackground();
 						// The call has returned; only the job is still running.
 						transcript.settle(pending.block);
@@ -1221,7 +1222,9 @@ export class UiHelpers {
 			keepBackgroundResult: message => {
 				if (!parksAsBackground(message.toolName, message.details, native)) return false;
 				const frame = frames.get(message.toolCallId);
-				return frame ? !isSettledJobFrame(frame.details) : hasRunningJob(message.details, jobs);
+				return frame && matchesJobFrame(backgroundJobIds(message.details), frame.details)
+					? !isSettledJobFrame(frame.details)
+					: hasRunningJob(message.details, jobs);
 			},
 		});
 	}

@@ -5,14 +5,15 @@
  */
 import { expect, it } from "bun:test";
 import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
+import { backgroundJobIds, jobResultOf } from "../src/session/transcript/tool-execution";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 type State = "running" | "completed" | "failed";
 const h = useSessionHarness();
 
-const result = (state: State) => ({
+const result = (state: State, jobId = "job-1") => ({
 	content: [{ type: "text" as const, text: `Task ${state}` }],
-	details: { async: { state, jobId: "job-1", type: "task" } },
+	details: { async: { state, jobId, type: "task" } },
 });
 const taskUpdate = (state: State, toolCallId = "task-1"): AgentEvent => ({
 	type: "tool_execution_update",
@@ -51,6 +52,33 @@ it("retains a terminal background snapshot after the original task call returned
 	expect(cachedIds()).toEqual(["task-1"]);
 });
 
+it.each(["old", "new"])("records both jobs on a reused call ID when %s finishes first", first => {
+	const { session, emit } = setup();
+	const start = (id: string) =>
+		emit({ type: "tool_execution_end", toolCallId: "shared", toolName: "task", result: result("running", id) });
+	const update = (id: string, state: State) =>
+		emit({
+			type: "tool_execution_update",
+			toolCallId: "shared",
+			toolName: "task",
+			args: {},
+			partialResult: result(state, id),
+		});
+	start("old");
+	start("new");
+	update("new", "running");
+	const second = first === "old" ? "new" : "old";
+	update(first, "completed");
+	update(second, "completed");
+	const recorded = session.sessionManager
+		.getEntries()
+		.flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details));
+	expect(recorded).toEqual([first, second]);
+	expect(session.activeToolExecutionUpdates().flatMap(event => backgroundJobIds(event.partialResult.details))).toEqual(
+		["new"],
+	);
+});
+
 it("clears snapshots across a new session", async () => {
 	const { session, emit, cachedIds } = setup();
 	emit(taskUpdate("running", "cached-call"), taskEnd("running", "returned-call"));
@@ -61,4 +89,92 @@ it("clears snapshots across a new session", async () => {
 
 	emit(taskUpdate("completed", "returned-call"));
 	expect(cachedIds()).toEqual(["returned-call"]);
+});
+
+it("keeps a wake on its original call and records the last frame only once", () => {
+	const { session, emit } = setup();
+	const frame = (state: State): AgentEvent => ({
+		type: "tool_execution_update",
+		toolCallId: "task-1",
+		toolName: "task",
+		args: {},
+		partialResult: { ...result(state), details: { async: { state, jobId: "wake", jobIds: ["job-1"] } } },
+	});
+	emit(taskEnd("running"), frame("running"), frame("completed"), frame("completed"));
+	const recorded = session.sessionManager
+		.getEntries()
+		.flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details));
+	expect(recorded).toEqual(["wake", "job-1"]);
+});
+
+it("does not settle the next invocation with a terminal frame delivered before it returned", () => {
+	const { session, emit } = setup();
+	const start: AgentEvent = { type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} };
+	emit(
+		taskEnd("running"),
+		start,
+		taskUpdate("completed"),
+		{ type: "tool_execution_end", toolCallId: "task-1", toolName: "task", result: result("running", "next") },
+		{
+			type: "tool_execution_update",
+			toolCallId: "task-1",
+			toolName: "task",
+			args: {},
+			partialResult: result("completed", "next"),
+		},
+	);
+	const recorded = session.sessionManager
+		.getEntries()
+		.flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details));
+	expect(recorded).toEqual(["job-1", "next"]);
+});
+
+it("keeps an early final frame when the previous job repeats its completion on the reused ID", () => {
+	const { session, emit } = setup();
+	emit(
+		taskEnd("running"),
+		{ type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} },
+		taskUpdate("completed"),
+		taskUpdate("completed"),
+		{
+			type: "tool_execution_update",
+			toolCallId: "task-1",
+			toolName: "task",
+			args: {},
+			partialResult: result("completed", "next"),
+		},
+		{ type: "tool_execution_end", toolCallId: "task-1", toolName: "task", result: result("running", "next") },
+	);
+	expect(
+		session.sessionManager.getEntries().flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details)),
+	).toEqual(["job-1", "next"]);
+});
+
+it("does not replace the current job's progress with an earlier agent's wake", () => {
+	const { session, emit } = setup();
+	emit(
+		taskEnd("running"),
+		{ type: "tool_execution_end", toolCallId: "task-1", toolName: "task", result: result("running", "next") },
+		{
+			type: "tool_execution_update",
+			toolCallId: "task-1",
+			toolName: "task",
+			args: {},
+			partialResult: result("running", "next"),
+		},
+		taskUpdate("completed"),
+		{
+			type: "tool_execution_update",
+			toolCallId: "task-1",
+			toolName: "task",
+			args: {},
+			partialResult: {
+				...result("running"),
+				details: { async: { state: "running", jobId: "wake", jobIds: ["job-1"] } },
+			},
+		},
+	);
+	expect(session.activeToolExecutionUpdates().flatMap(event => backgroundJobIds(event.partialResult.details))).toEqual(
+		["next"],
+	);
 });

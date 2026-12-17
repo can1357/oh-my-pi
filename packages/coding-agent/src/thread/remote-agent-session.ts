@@ -1183,6 +1183,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			case "tool_execution_update":
 				this.#activeUpdates.set(event.toolCallId, event);
 				return;
+			case "tool_execution_start":
 			case "tool_execution_end":
 				this.#activeUpdates.delete(event.toolCallId);
 				return;

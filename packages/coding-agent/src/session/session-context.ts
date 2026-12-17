@@ -7,7 +7,7 @@ import {
 	transcriptEntryMessage,
 } from "./transcript/transcript-entry";
 import { TurnUsageTally, type TurnUsageState } from "../modes/view-model/overlays/usage-row";
-import { jobResultOf } from "./transcript/tool-execution";
+import { backgroundJobIds, jobResultOf, matchesJobFrame } from "./transcript/tool-execution";
 import { LIVE_DELEGATION_MESSAGE_TYPE, LIVE_TRANSCRIPT_ENTRY_TYPE } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
@@ -210,7 +210,7 @@ interface ReplayUsage {
 
 export interface SessionContext {
 	messages: AgentMessage[];
-	/** Canonical assistant events consumed by a focus replay but absent from its displayed rows. */
+	/** Canonical events consumed by a focus replay but absent from its displayed rows. */
 	replaySources?: {
 		readonly original: ReadonlyMap<number, AgentMessage>;
 		readonly hidden: readonly AgentMessage[];
@@ -525,7 +525,16 @@ function activeBackgroundResults(
 			}
 		} else if (active.size && entry.type === "custom") {
 			const job = jobResultOf(entry);
-			if (job) active.delete(job.toolCallId);
+			if (!job) continue;
+			const index = active.get(job.toolCallId);
+			const call = index === undefined ? undefined : path[index];
+			if (
+				call?.type === "message" &&
+				call.message.role === "toolResult" &&
+				matchesJobFrame(backgroundJobIds(call.message.details), job.result.details)
+			) {
+				active.delete(job.toolCallId);
+			}
 		}
 	}
 	return active;
@@ -926,7 +935,10 @@ export function buildBranchContext(
 					const { usage } = message;
 					if (usage && usage.cacheRead + usage.cacheWrite + usage.input > 0) previous = usage;
 					if (!pin) gap = true;
-				} else if (message && tally.observe(message) && !pin) gap = true;
+				} else if (message) {
+					if (!pin && message.role === "toolResult") replaySources?.hidden.push(message);
+					if (tally.observe(message) && !pin) gap = true;
+				}
 			}
 			if (pin) {
 				appendMessage(pin);

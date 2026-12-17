@@ -12,6 +12,35 @@ export function asyncJobState(details: unknown): string | undefined {
 	return typeof details.async.state === "string" ? details.async.state : undefined;
 }
 
+/** Detached tools report a single job, a batch or IDs on individual progress rows. */
+export function backgroundJobIds(details: unknown): string[] {
+	if (!isRecord(details)) return [];
+	const ids: string[] = [];
+	if (isRecord(details.async)) {
+		const { jobId, jobIds } = details.async;
+		if (typeof jobId === "string") ids.push(jobId);
+		if (Array.isArray(jobIds)) for (const id of jobIds) if (typeof id === "string") ids.push(id);
+	}
+	if (!ids.length && Array.isArray(details.progress)) {
+		for (const row of details.progress) if (isRecord(row) && typeof row.jobId === "string") ids.push(row.jobId);
+	}
+	return ids;
+}
+
+/** Older frames may have only a call ID. When both sides identify jobs, reject
+ * frames belonging to a previous use of the same call ID. */
+export function matchesJobFrame(expected: readonly string[] | undefined, frame: unknown): boolean {
+	if (!expected?.length) return true;
+	const actual = backgroundJobIds(frame);
+	return !actual.length || actual.some(id => expected.includes(id));
+}
+
+/** A late terminal update must not replace the progress of a different job.
+ * A fresh running update can also be the next wake of a returned task. */
+export function acceptsJobUpdate(previous: unknown, next: unknown): boolean {
+	return !isSettledJobFrame(next) || matchesJobFrame(backgroundJobIds(previous), next);
+}
+
 /** Whether a frame is a background job's last one: it completed, failed or was cancelled. */
 export function isSettledJobFrame(details: unknown): boolean {
 	const state = asyncJobState(details);
@@ -127,14 +156,33 @@ export function jobResultOf(entry: {
 	};
 }
 
+/** A reused call ID can have several final frames in the journal. Keep the
+ * collision chain in the replay index only, never on a persisted entry. */
+interface IndexedJobResult extends JobResultData {
+	readonly earlier?: IndexedJobResult;
+}
+
+export function matchingJobResult(
+	latest: IndexedJobResult | undefined,
+	ids: readonly string[] | undefined,
+	toolName?: string,
+): JobResultData | undefined {
+	for (let job = latest; job; job = job.earlier) {
+		if ((!toolName || job.toolName === toolName) && matchesJobFrame(ids, job.result.details)) return job;
+	}
+	return undefined;
+}
+
 /** The last frames of jobs that settled after their calls returned, by call id, as `entries` recorded them. */
 export function jobResults(
 	entries: readonly { readonly type: string; readonly customType?: string; readonly data?: unknown }[],
-): Map<string, JobResultData> {
-	const recorded = new Map<string, JobResultData>();
+): Map<string, IndexedJobResult> {
+	const recorded = new Map<string, IndexedJobResult>();
 	for (const entry of entries) {
 		const data = jobResultOf(entry);
-		if (data) recorded.set(data.toolCallId, data);
+		if (!data) continue;
+		const earlier = recorded.get(data.toolCallId);
+		recorded.set(data.toolCallId, earlier ? { ...data, earlier } : data);
 	}
 	return recorded;
 }

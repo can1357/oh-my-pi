@@ -1386,7 +1386,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				async: {
 					state: asyncCallState(spawns, progress),
 					jobId,
-					...(started.length > 1 ? { jobIds: started.map(entry => entry.jobId) } : {}),
+					// A wake has a fresh job ID but still updates the original task card.
+					...(started.length > 1 || (started.length === 1 && jobId !== started[0].jobId)
+						? { jobIds: started.map(entry => entry.jobId) }
+						: {}),
 					type: "task",
 				},
 			};
