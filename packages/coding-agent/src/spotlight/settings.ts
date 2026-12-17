@@ -2,9 +2,13 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { STENCIL_SPOTLIGHT_URL_ENV, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import {
+	STENCIL_SPOTLIGHT_MODELS,
+	STENCIL_SPOTLIGHT_URL_ENV,
+	stencilCloudUrl,
+} from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { register } from "../config/registry";
-import { ALL_TOOLS, DEFAULT_SPOTLIGHT_MODEL } from "./types";
+import { ALL_TOOLS } from "./types";
 
 export const cfgSpotlightExperimentEnabled = register({
 	id: "spotlight.experiment.enabled",
@@ -88,7 +92,14 @@ export const cfgSpotlightUrl = register({
 export const cfgSpotlightModel = register({
 	id: "spotlight.model",
 	type: "string",
-	default: DEFAULT_SPOTLIGHT_MODEL,
+	default: STENCIL_SPOTLIGHT_MODELS[0],
+	ui: {
+		tab: "tools",
+		group: "Developer",
+		label: "Spotlight Model",
+		description: "Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model.",
+		options: STENCIL_SPOTLIGHT_MODELS.map(id => ({ value: id, label: id })),
+	},
 });
 
 export const cfgSpotlightThinking = register({

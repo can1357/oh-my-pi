@@ -165,6 +165,8 @@ behavior {
 
 	// Provider-default wire model for model-less hosted search operations.
 	hosted-default provider="kimi-search" model="kimi-for-coding"
+	// Bare wire ids for Stencil Cloud's /v1/spotlight, default first. Not chat or /v1/rerank models.
+	spotlight-models "whiskers-latest" "whiskers-1.0.0"
 	// LiteLLM publishes task-specific endpoint models beside conversational
 	// models. Exact mode metadata avoids brittle model-name heuristics while
 	// unknown and malformed future values remain selectable.

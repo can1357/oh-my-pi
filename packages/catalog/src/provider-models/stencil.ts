@@ -1,14 +1,25 @@
 import { apiRouteFor } from "../compat/behavior";
-import { seedModels } from "../compat/providers";
+import { providerBaseUrl, seedModels } from "../compat/providers";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
 import type { ModelManagerOptions } from "../model-manager";
-import type { Api, ModelSpec } from "../types";
+import { getBundledModels } from "../models";
+import type { Api, Model, ModelSpec } from "../types";
 import { normalizeStencilCloudOrigin, STENCIL_PROVIDER } from "../wire/stencil-cloud";
-import { createReferenceResolver } from "./bundled-references";
+import { createReferenceResolver, toModelSpec } from "./bundled-references";
 import { resolveModelCacheProviderId } from "./cache-provider-id";
 import type { ModelManagerConfig } from "./descriptor-types";
 
 const bundledReferences = createReferenceResolver<Api>(new Map());
+
+function modelBaseUrl(api: Api, origin: string): string {
+	return api === "openai-responses" || api === "openai-completions" ? `${origin}/v1` : origin;
+}
+
+function bundledAtOrigin(model: Model, origin: string): ModelSpec {
+	const spec = toModelSpec(model);
+	spec.baseUrl = modelBaseUrl(model.api, origin);
+	return spec;
+}
 
 /**
  * One `GET /v1/models` row on the wire `api-routes provider="stencil"` assigns it. Cloud reports the
@@ -39,8 +50,7 @@ export function mapStencilModel(
 		...defaults,
 		name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : defaults.name,
 		api,
-		// The Anthropic client appends `/v1/messages`; the OpenAI clients append their route to `/v1`.
-		baseUrl: api === "anthropic-messages" ? origin : `${origin}/v1`,
+		baseUrl: modelBaseUrl(api, origin),
 		reasoning,
 		...(reasoning && reference?.thinking && { thinking: reference.thinking }),
 		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],
@@ -53,10 +63,11 @@ export function mapStencilModel(
 /** Stencil Cloud (omp pass): the `/v1/models` roster plus the authored `/v1/systemone` judges, on one origin. */
 export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<Api> {
 	const origin = normalizeStencilCloudOrigin(config?.baseUrl);
-	const judges = seedModels(STENCIL_PROVIDER).map(seed => ({ ...seed, baseUrl: origin }));
 	return {
 		providerId: STENCIL_PROVIDER,
-		staticModels: judges,
+		...(origin !== providerBaseUrl(STENCIL_PROVIDER) && {
+			staticModels: getBundledModels(STENCIL_PROVIDER).map(model => bundledAtOrigin(model, origin)),
+		}),
 		cacheProviderId: resolveModelCacheProviderId(STENCIL_PROVIDER, { baseUrl: origin }),
 		dynamicModelsAuthoritative: true,
 		dynamicInputAuthoritative: true,
@@ -70,8 +81,12 @@ export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelMa
 				fetch: config?.fetch,
 				mapModel: (entry, defaults) => mapStencilModel(entry, defaults, origin),
 			});
-			// The authoritative snapshot would prune the judges, so they ride along.
-			return discovered && [...discovered, ...judges];
+			if (discovered === null) return null;
+			// /v1/models is authoritative for chat only, not for System One.
+			for (const seed of seedModels(STENCIL_PROVIDER)) {
+				if (seed.api === "stencil-systemone") discovered.push({ ...seed, baseUrl: origin });
+			}
+			return discovered;
 		},
 	};
 }

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { stencilModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/stencil";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -99,6 +101,22 @@ describe("Stencil Cloud model discovery", () => {
 		],
 	};
 
+	test("resolves the pass default, native chat wires and System One offline on an alternate deployment", async () => {
+		const origin = "https://pass.example.test";
+		const options = stencilModelManagerOptions({ baseUrl: `${origin}/v1` });
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "offline", new Map());
+		const byId = new Map(models.map(model => [model.id, model]));
+		const defaultModel = providerEntry("stencil")?.defaultModel;
+		expect(defaultModel && byId.get(defaultModel)).toMatchObject({
+			id: "google/gemini-4-neon",
+			api: "openai-completions",
+			baseUrl: `${origin}/v1`,
+		});
+		expect(byId.get("anthropic/claude-opus-5-5")).toMatchObject({ api: "anthropic-messages", baseUrl: origin });
+		expect(byId.get("openai/gpt-6.2-sol")).toMatchObject({ api: "openai-responses", baseUrl: `${origin}/v1` });
+		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
+	});
+
 	test("routes each vendor to its native wire under the configured origin and keeps the judges", async () => {
 		setEnv({ STENCIL_CLOUD_URL: "https://cloud.example.test" });
 		const requests: { url: string; authorization: string | null }[] = [];
@@ -106,10 +124,11 @@ describe("Stencil Cloud model discovery", () => {
 			requests.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
 			return Response.json(roster);
 		};
-		const models = await stencilModelManagerOptions({ apiKey: "sk-omp-test", fetch }).fetchDynamicModels?.();
+		const options = stencilModelManagerOptions({ apiKey: "sk-omp-test", fetch });
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
 
 		expect(requests).toEqual([{ url: "https://cloud.example.test/v1/models", authorization: "Bearer sk-omp-test" }]);
-		const byId = new Map(models?.map(model => [model.id, model]));
+		const byId = new Map(models.map(model => [model.id, model]));
 		expect([...byId.keys()].filter(id => !id.startsWith("jev-")).sort()).toEqual([
 			"anthropic/claude-sonnet-5-5",
 			"deepseek/deepseek-v4.1-flash",

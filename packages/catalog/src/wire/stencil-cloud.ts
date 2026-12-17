@@ -5,12 +5,16 @@
  */
 import { $env } from "@oh-my-pi/pi-utils";
 import { providerBaseUrl, providerBaseUrlEnv } from "../compat/providers";
+import rules from "../compat/rules.json";
 
 /** Provider id of Stencil Cloud: the `stencil` auth credential and the omp pass model provider. */
 export const STENCIL_PROVIDER = "stencil";
 
 /** Env var overriding the Spotlight ranking endpoint (`POST /v1/spotlight`). */
 export const STENCIL_SPOTLIGHT_URL_ENV = "STENCIL_SPOTLIGHT_URL";
+
+/** Models accepted by Cloud's `/v1/spotlight`, default first. Custom endpoints can accept other wire ids. */
+export const STENCIL_SPOTLIGHT_MODELS: readonly string[] = rules.behavior.spotlightModels;
 
 /** Env var overriding the web search endpoint (`POST /v1/search`). */
 export const STENCIL_SEARCH_URL_ENV = "STENCIL_SEARCH_URL";

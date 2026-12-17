@@ -11,12 +11,14 @@
 // vendor's wire: OpenAI reasoning models refuse tools with reasoning on chat
 // completions, and Claude is served best by Messages.
 provider "stencil" {
-	default-model "anthropic/claude-sonnet-5-5"
+	default-model "google/gemini-4-neon"
 	env "STENCIL_API_KEY"
 	base-url "https://cloud.stencil.so" {
 		env "STENCIL_CLOUD_URL"
 	}
 	dynamic-models-authoritative #true
+	// A vendor's pay-as-you-go prices are not prices for the pass.
+	skip-cross-provider-reference-fills #true
 	use-model-names-in-picker #true
 	// The roster's `contextWindow` is what Cloud admits for the pass.
 	context-window-authoritative #true
@@ -24,31 +26,130 @@ provider "stencil" {
 	// and Chat Completions; `beta.deltaTunnel` decides whether omp uses it.
 	supports-delta-tunnel #true
 
-	// `/v1/systemone` forwards hosted Jev through OpenRouter Decisions; its
-	// allowlist is not part of `/v1/models`, so the judges are authored here.
-	seed api="stencil-systemone" base-url="https://cloud.stencil.so" bundle="never" {
-		model "jev-latest" name="Jev Latest" {
+	// Public fallback for cold starts. Cloud reports pass usage in pool windows,
+	// not per-token prices. Live /v1/models replaces the chat roster.
+	seed api="openai-responses" base-url="https://cloud.stencil.so/v1" {
+		model "google/gemini-4-neon" name="Gemini 4 Neon" api="openai-completions" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "google/gemini-4-carbon" name="Gemini 4 Carbon" api="openai-completions" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "google/gemini-4-hydrogen" name="Gemini 4 Hydrogen" api="openai-completions" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
+		model "deepseek/deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" api="openai-completions" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=131072 max-tokens=131072
+			supports-tools #true
+		}
+		model "anthropic/claude-opus-5-5" name="Claude Opus 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "anthropic/claude-fable-5-2" name="Claude Fable 5.2" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "anthropic/claude-sonnet-5-5" name="Claude Sonnet 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "anthropic/claude-haiku-5-5" name="Claude Haiku 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "openai/gpt-6.3-astra" name="GPT-6.3 Astra" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1050000 max-tokens=128000
+			supports-tools #true
+		}
+		model "openai/gpt-6.2-astra" name="GPT-6.2 Astra" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1050000 max-tokens=128000
+			supports-tools #true
+		}
+		model "openai/gpt-6-astra" name="GPT-6 Astra" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1050000 max-tokens=128000
+			supports-tools #true
+		}
+		model "openai/gpt-6.2-sol" name="GPT-6.2 Sol" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1050000 max-tokens=128000
+			supports-tools #true
+		}
+		model "openai/gpt-6.1-terra" name="GPT-6.1 Terra" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1050000 max-tokens=128000
+			supports-tools #true
+		}
+		model "openai/gpt-6-luna" name="GPT-6 Luna" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1050000 max-tokens=128000
+			supports-tools #true
+		}
+		// `/v1/systemone` judges are not listed by chat discovery.
+		model "jev-latest" name="Jev Latest" api="stencil-systemone" base-url="https://cloud.stencil.so" {
 			reasoning #false
 			input "text" "image"
 			cost input=0.042 output=0 cache-read=0 cache-write=0
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
-		model "jev-1.16.0" name="Jev 1.16" {
+		model "jev-1.16.0" name="Jev 1.16" api="stencil-systemone" base-url="https://cloud.stencil.so" {
 			reasoning #false
 			input "text" "image"
 			cost input=0.042 output=0 cache-read=0 cache-write=0
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
-		model "jev-1.14.0" name="Jev 1.14" {
+		model "jev-1.14.0" name="Jev 1.14" api="stencil-systemone" base-url="https://cloud.stencil.so" {
 			reasoning #false
 			input "text" "image"
 			cost input=0.042 output=0 cache-read=0 cache-write=0
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
-		model "jev-1.13.0" name="Jev 1.13" {
+		model "jev-1.13.0" name="Jev 1.13" api="stencil-systemone" base-url="https://cloud.stencil.so" {
 			reasoning #false
 			input "text" "image"
 			cost input=0.042 output=0 cache-read=0 cache-write=0
