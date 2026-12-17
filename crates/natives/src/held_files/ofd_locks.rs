@@ -24,14 +24,26 @@
 //! - SQLite's closes are counted per inode; the private descriptor closes with
 //!   the last descriptor SQLite took a lock through, releasing what that close
 //!   would have released under POSIX (the WAL-index `DMS` lock, notably).
-//! - An inode the process already holds POSIX locks on (a connection opened
-//!   before [`install`]) keeps using POSIX locks, since its own OFD requests
-//!   would conflict with them.
+//! - An inode the process held POSIX locks on when [`install`] ran (a
+//!   connection opened before it) keeps using POSIX locks, since its own OFD
+//!   requests would conflict with them, until SQLite closes a descriptor of it,
+//!   which releases them. [`install`] reads those inodes once, from
+//!   `/proc/self/fdinfo`, and never from `/proc/locks`: each `read` of
+//!   `/proc/locks` takes the kernel's global file-lock rwsem for writing, so
+//!   every lock, unlock and close of a locked file on the machine waits for it.
+//!   A descriptor whose `fdinfo` cannot be read keeps its inode on POSIX locks,
+//!   and a descriptor table that cannot be read keeps every inode on them, as
+//!   without the shim. A lock call already on its way through the old table
+//!   when [`install`] swaps it can land after that read, so [`install`] must
+//!   run while no SQLite call is in flight, as its callers do: before the first
+//!   database opens.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	ffi::{CStr, c_char, c_int, c_void},
+	io::ErrorKind,
 	mem::MaybeUninit,
+	path::Path,
 	sync::{
 		LazyLock,
 		atomic::{AtomicPtr, Ordering},
@@ -77,6 +89,39 @@ struct Locks {
 
 static INODES: LazyLock<Mutex<HashMap<Inode, Locks>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Which inodes keep POSIX locks.
+enum PosixHeld {
+	/// [`install`] could not read this process's descriptors, so any inode may
+	/// hold POSIX locks: every one keeps them, as without the shim.
+	All,
+	/// The inodes this process held POSIX locks on when [`install`] ran. Each
+	/// keeps them until SQLite closes a descriptor of it, which releases them.
+	Inodes(HashSet<Inode>),
+}
+
+impl PosixHeld {
+	fn contains(&self, inode: &Inode) -> bool {
+		match self {
+			Self::All => true,
+			Self::Inodes(inodes) => inodes.contains(inode),
+		}
+	}
+
+	/// Whether a close can give an inode back to OFD locks.
+	fn releasable(&self) -> bool {
+		matches!(self, Self::Inodes(inodes) if !inodes.is_empty())
+	}
+
+	fn release(&mut self, inode: &Inode) {
+		if let Self::Inodes(inodes) = self {
+			inodes.remove(inode);
+		}
+	}
+}
+
+static POSIX_HELD: LazyLock<Mutex<PosixHeld>> =
+	LazyLock::new(|| Mutex::new(PosixHeld::Inodes(HashSet::new())));
 
 /// A readable loaded segment of the executable.
 struct Segment {
@@ -207,20 +252,61 @@ fn inode_of(fd: c_int) -> Option<Inode> {
 	Some(Inode { dev: stat.st_dev, ino: stat.st_ino })
 }
 
-/// Whether this process holds a POSIX lock on `inode` (`/proc/locks`).
-fn holds_posix_lock(inode: Inode) -> bool {
-	let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
-		return false;
+/// The inodes this process holds POSIX locks on, read from `proc_self`
+/// (`/proc/self`). A descriptor's `fdinfo` entry lists the locks the process
+/// took through its open file description, and every POSIX lock was taken
+/// through a descriptor that is still open, since closing one releases them
+/// all. A descriptor whose `fdinfo` cannot be read (`EMFILE`, a policy on
+/// `/proc`) keeps its inode on POSIX locks; a descriptor table that cannot be
+/// read keeps every inode on them.
+fn posix_locked_inodes(proc_self: &Path) -> PosixHeld {
+	let Ok(fds) = std::fs::read_dir(proc_self.join("fd")) else {
+		return PosixHeld::All;
 	};
-	let pid = std::process::id().to_string();
-	let (major, minor) = (libc::major(inode.dev), libc::minor(inode.dev));
-	let device = format!("{major:02x}:{minor:02x}:{}", inode.ino);
-	locks.lines().any(|line| {
-		let fields: Vec<&str> = line.split_whitespace().filter(|f| *f != "->").collect();
-		fields.get(1) == Some(&"POSIX")
-			&& fields.get(4) == Some(&pid.as_str())
-			&& fields.get(5) == Some(&device.as_str())
-	})
+	let mut held = HashSet::new();
+	for entry in fds {
+		let Ok(entry) = entry else {
+			return PosixHeld::All;
+		};
+		let Some(fd) = entry
+			.file_name()
+			.to_str()
+			.and_then(|name| name.parse::<c_int>().ok())
+		else {
+			continue;
+		};
+		let info = match std::fs::read_to_string(proc_self.join("fdinfo").join(fd.to_string())) {
+			Ok(info) => Some(info),
+			// The descriptor closed, which released its POSIX locks.
+			Err(error) if error.kind() == ErrorKind::NotFound => continue,
+			Err(_) => None,
+		};
+		// `lock:\t1: POSIX  ADVISORY  WRITE <pid> <dev>:<ino> <start> <end>`
+		let posix = |info: &str| {
+			info.lines().any(|line| {
+				line.starts_with("lock:") && line.split_whitespace().nth(2) == Some("POSIX")
+			})
+		};
+		if info.as_deref().is_some_and(|info| !posix(info)) {
+			continue;
+		}
+		let Some(inode) = inode_of(fd) else {
+			// A descriptor that closed since released its POSIX locks.
+			if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
+				continue;
+			}
+			return PosixHeld::All;
+		};
+		// A descriptor number closed and reused since its fdinfo was read
+		// names another file. An older kernel prints no `ino:` line.
+		let ino = info
+			.as_deref()
+			.and_then(|info| info.lines().find_map(|line| line.strip_prefix("ino:")));
+		if ino.is_none_or(|ino| ino.trim().parse() == Ok(inode.ino)) {
+			held.insert(inode);
+		}
+	}
+	PosixHeld::Inodes(held)
 }
 
 /// A private descriptor of `fd`'s inode: its own open file description.
@@ -251,7 +337,7 @@ extern "C" fn ofd_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 	let lock_fd = {
 		let mut inodes = INODES.lock();
 		let locks = inodes.entry(inode).or_insert_with(|| Locks {
-			lock_fd: if holds_posix_lock(inode) {
+			lock_fd: if POSIX_HELD.lock().contains(&inode) {
 				-1
 			} else {
 				reopen(fd)
@@ -282,8 +368,15 @@ extern "C" fn ofd_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 /// SQLite's `close`: the inode's private descriptor closes with the last
 /// descriptor SQLite locked through, releasing its locks as POSIX would.
 extern "C" fn ofd_close(fd: c_int) -> c_int {
-	let released = {
+	let (released, posix_inode) = {
 		let mut inodes = INODES.lock();
+		// Read while `fd` still names the inode. This close releases the
+		// process's POSIX locks on it, so the set gives it up after the close.
+		let posix_inode = if POSIX_HELD.lock().releasable() {
+			inode_of(fd)
+		} else {
+			None
+		};
 		let mut released = None;
 		inodes.retain(|_, locks| {
 			let Some(position) = locks.users.iter().position(|&user| user == fd) else {
@@ -296,9 +389,14 @@ extern "C" fn ofd_close(fd: c_int) -> c_int {
 			}
 			true
 		});
-		released
+		(released, posix_inode)
 	};
 	let result = real_close(fd);
+	if let Some(inode) = posix_inode {
+		// Only now are the locks gone: a first lock on the inode before this
+		// stays on POSIX locks instead of conflicting with them.
+		POSIX_HELD.lock().release(&inode);
+	}
 	if let Some(lock_fd) = released.filter(|&lock_fd| lock_fd >= 0) {
 		real_close(lock_fd);
 	}
@@ -306,7 +404,8 @@ extern "C" fn ofd_close(fd: c_int) -> c_int {
 }
 
 /// Points SQLite's `fcntl` and `close` at the OFD shims; `false` when Bun's
-/// SQLite table is not found (the process keeps POSIX locks). Idempotent.
+/// SQLite table is not found or this process's descriptors cannot be read (the
+/// process keeps POSIX locks). Idempotent.
 pub fn install() -> bool {
 	static INSTALLED: LazyLock<bool> = LazyLock::new(|| {
 		let Some(table) = find_table() else {
@@ -329,20 +428,34 @@ pub fn install() -> bool {
 				Ordering::Acquire,
 			);
 		}
+		// Connections opened before now hold POSIX locks, and their inodes stay
+		// on them. The set is read after the swap, so it has each lock taken
+		// through the old table before it, and under its own lock, so no first
+		// lock through the shim looks it up before it is read.
+		let mut held = POSIX_HELD.lock();
 		fcntl
 			.current
 			.store(ofd_fcntl as *mut c_void, Ordering::Release);
 		close
 			.current
 			.store(ofd_close as *mut c_void, Ordering::Release);
-		true
+		*held = posix_locked_inodes(Path::new("/proc/self"));
+		!matches!(*held, PosixHeld::All)
 	});
 	*INSTALLED
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{AtomicPtr, CStr, SyscallEntry, TABLE_NAMES, find_table};
+	use std::{
+		fs::File,
+		io::Read,
+		os::fd::{AsRawFd, IntoRawFd},
+		path::PathBuf,
+		sync::atomic::AtomicI32,
+	};
+
+	use super::*;
 
 	/// Shaped like SQLite's `aSyscall`; the test binary links no SQLite, so
 	/// this is the only table [`find_table`] can find. Unlike Bun (non-PIE, no
@@ -375,5 +488,239 @@ mod tests {
 	fn finds_syscall_table_in_main_executable_segments() {
 		let found = find_table().expect("table in a writable segment of the executable");
 		assert_eq!(found.as_ptr(), TABLE.0.as_ptr());
+	}
+
+	/// SQLite's syscalls, as they are before [`install`] replaces them.
+	fn use_libc_syscalls() {
+		REAL_FCNTL.store(libc::fcntl as *mut c_void, Ordering::Release);
+		REAL_CLOSE.store(libc::close as *mut c_void, Ordering::Release);
+	}
+
+	fn temp_files(test: &str, count: usize) -> (PathBuf, Vec<File>) {
+		let dir = std::env::temp_dir().join(format!("pi-natives-ofd-{test}-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let files = (0..count)
+			.map(|index| File::create_new(dir.join(index.to_string())).unwrap())
+			.collect();
+		(dir, files)
+	}
+
+	/// A request for a write lock on SQLite's `PENDING` byte.
+	fn write_lock() -> libc::flock {
+		// SAFETY: `flock` is plain data; all-zero is a valid value.
+		let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+		lock.l_type = libc::F_WRLCK as libc::c_short;
+		lock.l_whence = libc::SEEK_SET as libc::c_short;
+		lock.l_start = 0x4000_0000;
+		lock.l_len = 1;
+		lock
+	}
+
+	/// The `read` calls this thread has made (`syscr`); the call reading it is
+	/// counted from the next one on.
+	fn thread_reads() -> u64 {
+		let mut io = [0_u8; 4096];
+		let read = File::open("/proc/thread-self/io")
+			.unwrap()
+			.read(&mut io)
+			.unwrap();
+		let io = std::str::from_utf8(&io[..read]).unwrap();
+		let line = io.lines().find(|line| line.starts_with("syscr:")).unwrap();
+		line["syscr:".len()..].trim().parse().unwrap()
+	}
+
+	/// Serializes the tests that set [`POSIX_HELD`] or the real syscalls: a scan
+	/// in one could read another's lock just before that test's close releases
+	/// it.
+	static SERIAL: Mutex<()> = Mutex::new(());
+
+	#[test]
+	fn first_lock_on_an_inode_reads_nothing() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, files) = temp_files("reads", 32);
+		let one_probe = {
+			let before = thread_reads();
+			thread_reads() - before
+		};
+		let before = thread_reads();
+		for file in &files {
+			let mut lock = write_lock();
+			assert_eq!(
+				ofd_fcntl(file.as_raw_fd(), libc::F_SETLK, std::ptr::from_mut(&mut lock) as usize),
+				0
+			);
+		}
+		let reads = thread_reads() - before;
+		for file in files {
+			ofd_close(file.into_raw_fd());
+		}
+		std::fs::remove_dir_all(dir).unwrap();
+		// Reading `/proc/locks` per inode stalled every file lock on the machine.
+		assert_eq!(reads, one_probe);
+	}
+
+	fn proc_self() -> &'static Path {
+		Path::new("/proc/self")
+	}
+
+	/// A descriptor as SQLite opens one: read-write.
+	fn read_write(path: &std::path::Path) -> File {
+		std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(path)
+			.unwrap()
+	}
+
+	/// A write lock through `file` as SQLite takes it without the shim.
+	fn posix_lock(file: &File) -> c_int {
+		let mut lock = write_lock();
+		// SAFETY: `lock` is a valid `flock` for the call.
+		unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) }
+	}
+
+	/// A write lock through `file` and the shim.
+	fn shim_lock(file: &File) -> c_int {
+		let mut lock = write_lock();
+		ofd_fcntl(file.as_raw_fd(), libc::F_SETLK, std::ptr::from_mut(&mut lock) as usize)
+	}
+
+	#[test]
+	fn an_inode_locked_before_install_stays_on_posix_locks_until_sqlite_closes_it() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, files) = temp_files("posix", 1);
+		let path = dir.join("0");
+		assert_eq!(posix_lock(&files[0]), 0);
+		*POSIX_HELD.lock() = posix_locked_inodes(proc_self());
+
+		// An OFD request through another descriptor would conflict with the
+		// process's own POSIX lock; on POSIX it does not.
+		let second = read_write(&path);
+		assert_eq!(shim_lock(&second), 0);
+		// SQLite's close releases the process's POSIX locks on the inode, so the
+		// next connection gets an OFD lock, which the process's POSIX requests
+		// conflict with.
+		ofd_close(second.into_raw_fd());
+		let third = read_write(&path);
+		assert_eq!(shim_lock(&third), 0);
+		assert_eq!(posix_lock(&files[0]), -1);
+
+		ofd_close(third.into_raw_fd());
+		drop(files);
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn a_close_without_a_shim_lock_also_returns_the_inode_to_ofd_locks() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, files) = temp_files("stray", 1);
+		let path = dir.join("0");
+		assert_eq!(posix_lock(&files[0]), 0);
+		*POSIX_HELD.lock() = posix_locked_inodes(proc_self());
+
+		// A connection opened before install closes without having locked
+		// through the shim; its close still releases the POSIX locks.
+		ofd_close(read_write(&path).into_raw_fd());
+		let next = read_write(&path);
+		assert_eq!(shim_lock(&next), 0);
+		assert_eq!(posix_lock(&files[0]), -1);
+
+		ofd_close(next.into_raw_fd());
+		drop(files);
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn an_unreadable_fdinfo_keeps_its_inode_on_posix_locks() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, files) = temp_files("unreadable", 2);
+		assert_eq!(posix_lock(&files[0]), 0);
+		let (locked, unlocked) = (files[0].as_raw_fd(), files[1].as_raw_fd());
+		// A `/proc/self` whose `fdinfo` for the locked descriptor cannot be read
+		// (a directory, `EISDIR`) and has none for the other (`ENOENT`, as for a
+		// descriptor that closed).
+		let fake = dir.join("proc-self");
+		std::fs::create_dir_all(fake.join("fd")).unwrap();
+		std::fs::create_dir_all(fake.join("fdinfo").join(locked.to_string())).unwrap();
+		for fd in [locked, unlocked] {
+			File::create(fake.join("fd").join(fd.to_string())).unwrap();
+		}
+		let held = posix_locked_inodes(&fake);
+		assert!(held.contains(&inode_of(locked).unwrap()));
+		assert!(!held.contains(&inode_of(unlocked).unwrap()));
+
+		drop(files);
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn an_unreadable_descriptor_table_keeps_every_inode_on_posix_locks() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, files) = temp_files("no-table", 1);
+		let path = dir.join("0");
+		assert_eq!(posix_lock(&files[0]), 0);
+		*POSIX_HELD.lock() = posix_locked_inodes(&dir.join("no-proc-self"));
+
+		let second = read_write(&path);
+		assert_eq!(shim_lock(&second), 0);
+		// A close gives nothing back: the next lock is a POSIX lock too, which
+		// the process's own POSIX requests never conflict with.
+		ofd_close(second.into_raw_fd());
+		let third = read_write(&path);
+		assert_eq!(shim_lock(&third), 0);
+		assert_eq!(posix_lock(&files[0]), 0);
+
+		ofd_close(third.into_raw_fd());
+		*POSIX_HELD.lock() = PosixHeld::Inodes(HashSet::new());
+		drop(files);
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	/// The descriptor [`close_after_a_racing_lock`] locks through the shim.
+	static RACING: AtomicI32 = AtomicI32::new(-1);
+	/// What that lock returned.
+	static RACING_RESULT: AtomicI32 = AtomicI32::new(i32::MIN);
+
+	/// `close`, with another thread's first lock on the inode in between the
+	/// shim's bookkeeping and the close itself.
+	extern "C" fn close_after_a_racing_lock(fd: c_int) -> c_int {
+		let racing = RACING.swap(-1, Ordering::AcqRel);
+		if racing >= 0 {
+			let mut lock = write_lock();
+			let result = ofd_fcntl(racing, libc::F_SETLK, std::ptr::from_mut(&mut lock) as usize);
+			RACING_RESULT.store(result, Ordering::Release);
+		}
+		// SAFETY: closing a descriptor number has no memory-safety requirement.
+		unsafe { libc::close(fd) }
+	}
+
+	#[test]
+	fn a_first_lock_while_sqlite_closes_a_descriptor_stays_on_posix_locks() {
+		let _serial = SERIAL.lock();
+		use_libc_syscalls();
+		let (dir, files) = temp_files("closing", 1);
+		let path = dir.join("0");
+		assert_eq!(posix_lock(&files[0]), 0);
+		*POSIX_HELD.lock() = posix_locked_inodes(proc_self());
+
+		// Until the close returns, the process still holds its POSIX lock, so a
+		// first lock on the inode must not be an OFD lock, which conflicts with
+		// it.
+		let racing = read_write(&path);
+		RACING.store(racing.as_raw_fd(), Ordering::Release);
+		REAL_CLOSE.store(close_after_a_racing_lock as *mut c_void, Ordering::Release);
+		ofd_close(read_write(&path).into_raw_fd());
+		use_libc_syscalls();
+		assert_eq!(RACING_RESULT.load(Ordering::Acquire), 0);
+
+		ofd_close(racing.into_raw_fd());
+		drop(files);
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 }
