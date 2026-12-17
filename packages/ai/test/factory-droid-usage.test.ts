@@ -260,6 +260,14 @@ describe("parseFactoryDroidSubscriptionUsage", () => {
 			"factory-droid:standard:monthly",
 		]);
 		expect(strategy.scopeLimits?.(report, core)).toEqual([]);
+		expect(strategy.findWindowLimits(report, standard)).toMatchObject({
+			primary: undefined,
+			secondary: { id: "factory-droid:standard:monthly", amount: { usedFraction: 0.1 } },
+		});
+		expect(strategy.findWindowLimits(report, core)).toEqual({ primary: undefined, secondary: undefined });
+		expect(strategy.findWindowLimits(report, { modelId: "unknown-model" }).secondary?.id).toBe(
+			"factory-droid:standard:monthly",
+		);
 		const healable = strategy.healableBlockScopes?.(report);
 		expect(healable?.find(entry => entry.blockScope === "pool:standard")?.limits.map(entry => entry.id)).toEqual([
 			"factory-droid:standard:monthly",

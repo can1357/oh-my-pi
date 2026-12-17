@@ -165,6 +165,8 @@ export function parseFactoryDroidSubscriptionUsage(payload: unknown, fetchedAt =
 
 		let amount: UsageAmount | undefined;
 		if (userLimit !== undefined && userLimit >= 0 && userLimit < UNLIMITED_ALLOWANCE) {
+			// Factory uses null/omitted for "no per-user cap"; 0 explicitly blocks usage
+			// (see docs.factory.com/enterprise/shared-usage-limits and /api-reference/organization).
 			const used = userTokens !== undefined ? Math.max(0, userTokens) : 0;
 			const remaining = Math.max(0, userLimit - used);
 			amount = buildUsageAmount({
@@ -307,7 +309,9 @@ export const factoryDroidRankingStrategy: CredentialRankingStrategy = {
 		const limits = scopeFactoryDroidLimits(report, context);
 		return {
 			primary: limits.find(limit => limit.window?.id.endsWith("-5h")),
-			secondary: limits.find(limit => limit.window?.id.endsWith("-weekly")),
+			secondary:
+				limits.find(limit => limit.window?.id.endsWith("-weekly")) ??
+				limits.find(limit => limit.window?.id.endsWith("-monthly")),
 		};
 	},
 	scopeLimits: scopeFactoryDroidLimits,
