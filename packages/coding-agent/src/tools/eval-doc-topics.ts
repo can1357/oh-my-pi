@@ -4,6 +4,7 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import evalAgentsTopic from "../prompts/tools/eval-agents.md" with { type: "text" };
 import evalHelpersTopic from "../prompts/tools/eval-helpers.md" with { type: "text" };
 import evalJudgeTopic from "../prompts/tools/eval-judge.md" with { type: "text" };
+import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { resolveSpawnPolicy } from "../task/spawn-policy";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 
@@ -33,6 +34,8 @@ export interface EvalToolDescriptionOptions {
 	autoProvision?: boolean;
 	/** `task.perCallModel` accepts `model` for eval: advertise it on `agent()`/`workpool()`. Default: false. */
 	perCallModel?: boolean;
+	/** Operator-owned role selectors and narrowing allowlist; bare values use the current model registry. */
+	perCallModelAdvertisement?: PerCallModelAdvertisement;
 	/** Canonical and wire names currently accepted by the session tool bridge. */
 	toolNames?: readonly string[];
 	/** Session `tools.maxTimeout`; the advertised default deadline is the one it actually caps to. */
@@ -54,6 +57,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		spawnAllowedAgentsText: spawnPolicy.allowedPromptText,
 		autoProvision: options.autoProvision ?? true,
 		perCallModel: options.perCallModel ?? false,
+		perCallModelAdvertisement: options.perCallModelAdvertisement,
 		timeoutDefault,
 		timeoutRaisable: clampTimeout("eval", TOOL_TIMEOUTS.eval.max, options.maxTimeout) > timeoutDefault,
 	};

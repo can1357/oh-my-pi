@@ -8,7 +8,7 @@
 - Added `task.capEffortAtParent` (default on): turn it off to let subagents think at their own configured level, above the agent that spawned them, so a lead at `medium` can run a worker whose role is set to `:xhigh` ([#23614](https://github.com/can1357/oh-my-pi/pull/23614) by [@turgaybulut](https://github.com/turgaybulut)).
 - Set `modelRoleStorage: session` to keep `/models` role edits and preset switches local to the current session (resuming it brings them back) without changing config or what new sessions start on ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
 - Extension link schemes (`pi.registerLinkScheme`) now work in Tern's native view: when Tern lists its `links` feature, clicking a claimed link raises `link_activate` as in a plain terminal ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias))
-- The `list_models` tool lists the models and role presets (such as `smol`) a subagent can be spawned on right now.
+- The `list_models` tool shows the model each subagent and model role runs on, and the exact models a per-call `model` may name.
 
 ### Changed
 
@@ -16,13 +16,12 @@
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
-- A subagent's `model` (task items, eval `agent()` and `workpool()`) accepts any model whose provider has credentials, or a role preset such as `smol`, with no config edit; `task.perCallModelAllow`, `enabledModels`, `disabledProviders` and `models.offline` still narrow the choice, and a project config can narrow these lists but not widen them.
-- `task.perCallModel` now defaults to `on`; set it to `eval` or `off` to restrict per-call subagent models.
 
 ### Fixed
 
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - A subagent spawned with an explicit `model` that is unknown or unavailable fails with an error naming that model instead of running on the parent's model.
+- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`, and a `before_subagent_spawn` extension can no longer silently move a per-call subagent to another model.
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.

@@ -50,6 +50,7 @@ import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
+import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
@@ -151,6 +152,7 @@ interface TaskDescriptionOptions {
 	batchEnabled: boolean;
 	effortEnabled: boolean;
 	perCallModelEnabled: boolean;
+	perCallModelAdvertisement?: PerCallModelAdvertisement;
 	evalToolsEnabled: boolean;
 	structured: boolean;
 	steps: boolean;
@@ -162,26 +164,34 @@ interface TaskDescriptionOptions {
 	settings: Settings;
 }
 
+/**
+ * The agents a session may spawn, in advertised order: `agents` minus `task.disabledAgents`
+ * and every agent the session's spawn policy (`parentSpawns`) does not allow.
+ */
+export function listSpawnableAgents(
+	agents: readonly AgentDefinition[],
+	disabledAgents: readonly string[],
+	parentSpawns: string,
+): readonly AgentDefinition[] {
+	const spawnPolicy = resolveSpawnPolicy(parentSpawns);
+	if (!spawnPolicy.enabled) return [];
+	const enabled = disabledAgents.length > 0 ? agents.filter(agent => !disabledAgents.includes(agent.name)) : agents;
+	if (spawnPolicy.allowedAgents === null) return enabled;
+	const allowed = new Set(spawnPolicy.allowedAgents);
+	return enabled.filter(agent => allowed.has(agent.name));
+}
+
 /** Render the tool description from a cached agent list and current settings. */
 function renderDescription(options: TaskDescriptionOptions): string {
 	const spawnPolicy = resolveSpawnPolicy(options.parentSpawns);
 	const spawningDisabled = !spawnPolicy.enabled;
-	const agents = [...options.agents, ...options.sessionAgents];
-	let filteredAgents =
-		options.disabledAgents.length > 0 ? agents.filter(agent => !options.disabledAgents.includes(agent.name)) : agents;
-	if (spawningDisabled) {
-		filteredAgents = [];
-	} else if (spawnPolicy.allowedAgents !== null) {
-		const allowed = new Set(spawnPolicy.allowedAgents);
-		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
-	}
-	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
+	const filteredAgents = listSpawnableAgents(
+		[...options.agents, ...options.sessionAgents],
+		options.disabledAgents,
+		options.parentSpawns,
+	);
 	const renderedAgents = filteredAgents.map(agent => {
-		const configured = configuredAgentModels(
-			agent,
-			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
-			options.settings,
-		);
+		const configured = configuredAgentModels(agent, options.settings);
 		return {
 			name: agent.name,
 			description: agent.description,
@@ -211,6 +221,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		batchEnabled: options.batchEnabled,
 		effortEnabled: options.effortEnabled,
 		perCallModelEnabled: options.perCallModelEnabled,
+		perCallModelAdvertisement: options.perCallModelAdvertisement,
 		evalToolsEnabled: options.evalToolsEnabled,
 		structured: options.structured,
 		steps: options.steps,
@@ -230,13 +241,13 @@ function renderDescription(options: TaskDescriptionOptions): string {
  * the description stays prompt-cache stable; which candidate is available is decided at spawn.
  * Empty when the agent follows the caller's model.
  */
-function configuredAgentModels(
+export function configuredAgentModels(
 	agent: AgentDefinition,
-	override: string | string[] | undefined,
 	settings: Settings,
 ): { models?: string[]; modelRole?: string } {
+	const overrides = cfgTaskAgentModelOverrides.get(settings);
 	const { source, patterns } = resolveEffectiveAgentModelSelection({
-		settingsOverride: override,
+		settingsOverride: Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
 		agentModel: agent.model,
 		settings,
 	});
@@ -935,6 +946,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
+		const perCallModel = perCallModelEnabled(this.session.settings, "task");
+		const perCallModelAdvertisement =
+			this.session.advertisedPerCallModel?.() ??
+			(perCallModel
+				? getPerCallModelAdvertisement(
+						this.session.settings,
+						this.session.getActiveModel?.(),
+						this.session.modelRegistry,
+					)
+				: undefined);
 		return renderDescription({
 			agents,
 			sessionAgents,
@@ -943,7 +964,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			disabledAgents,
 			batchEnabled: this.#isBatchEnabled(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
-			perCallModelEnabled: perCallModelEnabled(this.session.settings, "task"),
+			perCallModelEnabled: perCallModel,
+			perCallModelAdvertisement,
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),

@@ -10,11 +10,18 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
     `.send(message)`, `.cancel()`, `.output()`.
   - Unwaited results auto-deliver like async jobs.
 {% if perCallModel %}
-  - `model`: a role preset (e.g. `smol`) or one exact `provider/model-id[@upstream][:level]` from `list_models`, for this call only.
-    - `@upstream` pins an aggregator route and is part of the model identity; no arrays, globs or partial IDs.
+  - `model`: one exact `provider/model-id[@upstream][:level]` string for this call only.
+    - `@upstream` pins an aggregator route and is part of the model identity.
+    - Only operator-approved models; no roles, arrays, globs or partial IDs.
+    - Approved: {% for role in perCallModelAdvertisement.roles %}{{ ", " if not loop.first }}{% for pattern in role.patterns %}{{ ", " if not loop.first }}`{{ pattern }}`{% endfor %} ({{ role.role }}){% endfor %}{% if perCallModelAdvertisement.roles %}; {% endif %}{% if not perCallModelAdvertisement.parentModelWithheld %}your own current model; {% endif %}the selected bundled/user agent's own configured model.
+    - Call `list_models` for the exact models you may pass.
+    - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
+{% if perCallModelAdvertisement.allowlist %}
+    - Allowlist: {% for item in perCallModelAdvertisement.allowlist %}{{ ", " if not loop.first }}`{{ item }}`{% endfor %} (must also be approved).
+{% endif %}
     - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with it.
-    - Unavailable → the spawn fails; stop and report, NEVER substitute another.
-    - Retry fallback, context promotion and prewalk are off for it.
+    - Unavailable → stop and report; NEVER substitute another.
+    - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
 {% endif %}
   - `schema` overrides agent/session schemas.
   - `{% if py %}schema_mode{% else %}schemaMode{% endif %}`: "permissive" warns after retries, "strict" fails; omitted → session setting, else "permissive".
@@ -47,7 +54,7 @@ await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% 
   - The first full drain closes the pool: push the whole batch while it is active; next wave → new pool.
   - {% if waitTool %}Completely blocked? Leave `eval` and call the `wait` tool (not kernel `wait()`); {% endif %}NEVER poll.
 {% if perCallModel %}
-  - `model` (as for `agent()`) selects each worker on its first turn; follow-ups reuse that session.
+  - `model` selects each worker on its first turn; follow-ups reuse that session.
 {% endif %}
 {% if py and js %}
   - JS: `pool = await workpool(agent, { name, context{% if evalTools %}, tools{% endif %}{% if perCallModel %}, model{% endif %}, freshAgents })`; `await` each pool method.

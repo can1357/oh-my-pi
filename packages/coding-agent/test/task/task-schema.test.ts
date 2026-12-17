@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -112,9 +114,8 @@ describe("task schema per-call model field", () => {
 		["off", false],
 		["eval", false],
 		["on", true],
-		[undefined, true],
 	] as const)("advertises model only when task.perCallModel allows task calls (%s)", async (mode, advertised) => {
-		const tool = await toolFor(mode === undefined ? {} : { "task.perCallModel": mode });
+		const tool = await toolFor({ "task.perCallModel": mode });
 		expect(JSON.stringify(tool.parameters.toJsonSchema()).includes('"model"')).toBe(advertised);
 	});
 
@@ -141,13 +142,9 @@ describe("task spawn validation", () => {
 		vi.restoreAllMocks();
 	});
 
-	async function executeText(
-		params: unknown,
-		agents: AgentDefinition[] = [],
-		settings?: Record<string, unknown>,
-	): Promise<string> {
+	async function executeText(params: unknown, agents: AgentDefinition[] = []): Promise<string> {
 		mockDiscovery(agents);
-		const tool = await TaskTool.create(createSession(settings));
+		const tool = await TaskTool.create(createSession());
 		const result = await tool.execute("tool-call", params);
 		return result.content.find(part => part.type === "text")?.text ?? "";
 	}
@@ -189,42 +186,124 @@ describe("task spawn validation", () => {
 		expect(schema(params) instanceof type.errors).toBe(false);
 		const scout = loadBundledAgents().find(agent => agent.name === "scout");
 		if (!scout) throw new Error("Expected the bundled scout agent");
-		expect(await executeText(params, [scout], { "task.perCallModel": "off" })).toContain("task.perCallModel: off");
+		expect(await executeText(params, [scout])).toContain("task.perCallModel: off");
 	});
 
-	it("documents role presets and list_models while task.perCallModel allows task calls, never a model list", async () => {
-		const config = (mode?: string) => ({
-			...(mode === undefined ? {} : { "task.perCallModel": mode }),
-			modelRoles: { smol: "anthropic/claude-haiku-4-5", slow: "openai/gpt-5.5" },
-			"task.perCallModelAllow": ["openai/gpt-5.5"],
-		});
+	it("advertises approved selectors only while task.perCallModel is on", async () => {
+		const description = async (mode: string) =>
+			(
+				await toolFor({
+					"task.perCallModel": mode,
+					modelRoles: { smol: "anthropic/claude-haiku-4-5", slow: "openai/gpt-5.5" },
+					"task.perCallModelAllow": ["openai/gpt-5.5"],
+				})
+			).description;
 		for (const mode of ["off", "eval"]) {
-			const text = (await toolFor(config(mode))).description;
-			expect(text).not.toContain("`model`: a role preset");
-			expect(text).not.toContain("list_models");
+			const text = await description(mode);
+			for (const guidance of ["`model`: one exact", "anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) {
+				expect(text).not.toContain(guidance);
+			}
 		}
-		// Default (`on`) and explicit `on` render the same guidance.
-		for (const mode of [undefined, "on"]) {
-			const text = (await toolFor(config(mode))).description;
-			expect(text).toContain("`model`: a role preset (e.g. `smol`)");
-			expect(text).toContain("`list_models`");
-			expect(text).toContain("NEVER substitute another");
-			// Usable models come from list_models, so configured values never reach the description.
-			expect(text).not.toContain("anthropic/claude-haiku-4-5");
-			expect(text).not.toContain("openai/gpt-5.5");
+		const text = await description("on");
+		expect(text).toContain("`model`: one exact");
+		// The allowlist admits only slow's model; smol's would be refused at dispatch.
+		expect(text).toContain("`openai/gpt-5.5` (slow)");
+		expect(text).not.toContain("anthropic/claude-haiku-4-5");
+	});
+
+	it("omits kind roles, role aliases, and default/inherit selectors from approved models", async () => {
+		const tool = await toolFor({
+			"task.perCallModel": "on",
+			modelRoles: {
+				smol: "anthropic/claude-haiku-4-5",
+				image: "hidden/image",
+				judge: "hidden/judge",
+				alias: "@smol",
+				legacyAlias: "pi/slow",
+				wildcardAlias: "*",
+				useDefault: "default",
+				inherited: "inherit",
+				slow: "openai/gpt-5.5",
+			},
+		});
+		const text = tool.description;
+		for (const advertised of ["anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) expect(text).toContain(advertised);
+		for (const omitted of ["hidden/image", "hidden/judge", "`@smol`", "`pi/slow`", "`*`", "`default`", "`inherit`"]) {
+			expect(text).not.toContain(omitted);
 		}
 	});
 
-	it("keeps the description stable across role and allowlist edits and drops model when turned off", async () => {
+	it("advertises provider-qualified role values as written and omits globs, without consulting the model registry", async () => {
 		mockDiscovery([]);
-		const session = createSession({ modelRoles: { smol: "mock/original-role" } });
+		const session = createSession({
+			"task.perCallModel": "on",
+			modelRoles: { review: " mock/second:high, mock/*, mock/first, mock/* " },
+		});
+		const catalogLookup = vi.fn(() => [{ provider: "mock", id: "registry-expanded" }]);
+		Object.assign(session, { modelRegistry: { getAll: catalogLookup, getAvailable: catalogLookup } });
+		const text = (await TaskTool.create(session)).description;
+		expect(text).toContain("`mock/second:high`, `mock/first` (review)");
+		expect(text).not.toContain("mock/*");
+		expect(catalogLookup).not.toHaveBeenCalled();
+	});
+
+	it("advertises a bare role's resolved exact model selector", async () => {
+		mockDiscovery([]);
+		const model = createMockModel({ id: "target" });
+		const session = createSession({ "task.perCallModel": "on", modelRoles: { review: "target" } });
+		Object.assign(session, { modelRegistry: { getAll: () => [model], getAvailable: () => [model] } });
+		const text = (await TaskTool.create(session)).description;
+		expect(text).toContain("`mock/target` (review)");
+		expect(text).not.toContain("`target` (review)");
+	});
+
+	it("offers the caller's own model only when one selector can name it", async () => {
+		mockDiscovery([]);
+		const ownModel = createMockModel({ id: "own" });
+		// Several `only` upstreams: no single selector names this route.
+		const multiRouteModel = {
+			...ownModel,
+			compat: { openRouterRouting: { only: ["anthropic", "google-vertex"] } },
+		} as unknown as Model;
+		const description = async (activeModel: Model) => {
+			// No roles grant a model; the allowlist entry shows the advertisement still renders when the clause is withheld.
+			const session = createSession({
+				"task.perCallModel": "on",
+				modelRoles: {},
+				"task.perCallModelAllow": ["mock/own"],
+			});
+			Object.assign(session, { getActiveModel: () => activeModel });
+			return (await TaskTool.create(session)).description;
+		};
+		const offered = await description(ownModel);
+		expect(offered).toContain("your own current model");
+		expect(offered).toContain("mock/own");
+		const withheld = await description(multiRouteModel);
+		expect(withheld).not.toContain("your own current model");
+		expect(withheld).toContain("mock/own");
+	});
+
+	it("refreshes approved selectors and their allowlist from current settings", async () => {
+		mockDiscovery([]);
+		// Distinct role and allowlist text, so each check proves its own refresh.
+		const session = createSession({
+			"task.perCallModel": "on",
+			modelRoles: { smol: "mock/original-role" },
+			"task.perCallModelAllow": ["mock/original-role", "mock/original-allowed"],
+		});
 		const tool = await TaskTool.create(session);
-		const before = tool.description;
+		expect(tool.description).toContain("`mock/original-role` (smol)");
+		expect(tool.description).toContain("mock/original-allowed");
+
 		session.settings.overrideModelRoles({ smol: "mock/replacement-role" });
-		cfgTaskPerCallModelAllow.override(session.settings, ["mock/replacement-role"]);
-		expect(tool.description).toBe(before);
+		cfgTaskPerCallModelAllow.override(session.settings, ["mock/replacement-role", "mock/replacement-allowed"]);
+		const refreshed = tool.description;
+		expect(refreshed).toContain("`mock/replacement-role` (smol)");
+		expect(refreshed).toContain("mock/replacement-allowed");
+		expect(refreshed).not.toContain("mock/original");
+
 		cfgTaskPerCallModel.override(session.settings, "off");
-		expect(tool.description).not.toContain("`model`: a role preset");
+		expect(tool.description).not.toContain("mock/replacement");
 	});
 
 	it.each([

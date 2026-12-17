@@ -1,7 +1,6 @@
-Lists the models a subagent can run on right now and the role presets you can name instead.
+Lists the agents you can spawn with the model each runs on now, the model roles (`@smol`, `@slow`, …) with the model each resolves to, and whether `task` items and eval `agent()`/`workpool()` accept a per-call `model`, with exactly which values are approved.
 
-Output:
-- Role presets: each chat role (`smol`, `slow`, …) and the exact model it resolves to now.
-- Models: one exact `provider/model-id` per line: credentialed chat models inside this session's model scope and `task.perCallModelAllow`.
-
-Pass a role preset or one listed model as `model` on `task` items, eval `agent()` or `workpool()`; append `:level` for a thinking level. A model not listed here fails the spawn: pick a listed one, never substitute.
+- Prefer an existing agent whose model fits, or an agent whose model is the role you want.
+- Pass a per-call `model` only for a one-off, and only a listed approved value; append `:level` for a thinking level.
+- `your model` means the spawn runs on your own model.
+- Wanted model not listed? Stop and tell the user; NEVER substitute another model.

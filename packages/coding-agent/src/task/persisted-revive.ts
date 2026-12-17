@@ -9,6 +9,7 @@ import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../t
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
+	getModelMatchPreferences,
 	resolveAgentAdvisorRolePattern,
 	resolveExactModelIdentity,
 } from "../config/model-resolver";
@@ -52,8 +53,14 @@ import {
 	usesYield,
 } from "./executor";
 import { isCompletionProbeEnabled } from "./completion-probe";
-import { assertPerCallModelApproved, type PerCallModelGrants } from "./model-approval";
-import { PerCallModelError } from "./spawnable-models";
+import { discoverAgents, getAgent } from "./discovery";
+import {
+	assertPerCallModelApproved,
+	parentModelGrantPattern,
+	PerCallModelError,
+	PerCallModelUnavailableError,
+	type PerCallModelGrants,
+} from "./model-approval";
 import { cfgTaskAgentAccountPools, cfgTaskCapEffortAtParent, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
@@ -302,6 +309,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
 	}
+	const resolveParentSession = () =>
+		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
+	const parentSession = resolveParentSession();
 	let perCallModel: Model | undefined;
 	let assertApprovedModel: ((model: Model) => void) | undefined;
 	if (init.perCallModel) {
@@ -318,9 +328,67 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 				);
 			}
-			// The saved model must still be spawnable under the live settings and credentials.
-			const grants: PerCallModelGrants = { settings: spec.settings, agentName: init.agent ?? ref.displayName };
-			assertApprovedModel = model => assertPerCallModelApproved(model, grants, spec.modelRegistry);
+			// File definitions follow the live parent's discovery scope; a missing parent
+			// can use current root file discovery, never unrelated root-local pseudonyms.
+			const discoverySession = parentSession ?? spec.root;
+			const configuredAgent = init.agent
+				? getAgent(
+						[
+							...(
+								await discoverAgents(
+									discoverySession.sessionManager.getCwd(),
+									undefined,
+									discoverySession.effectiveExtensionRoots,
+								)
+							).agents,
+							...(parentSession?.getSessionAgents() ?? []),
+						],
+						init.agent,
+					)
+				: undefined;
+			const matchPreferences = structuredClone(getModelMatchPreferences(spec.settings.grantAuthority()));
+			// One grants object per live parent model keeps approval decisions cached across requests.
+			const grantsByParentModel = new Map<string | undefined, PerCallModelGrants>();
+			const grantsFor = (parentModelPattern: string | undefined): PerCallModelGrants => {
+				let grants = grantsByParentModel.get(parentModelPattern);
+				if (!grants) {
+					grants = {
+						settings: spec.settings,
+						agentName: init.agent ?? ref.displayName,
+						agentModel: configuredAgent?.model,
+						agentSource: configuredAgent?.source,
+						agentRemoved: configuredAgent === undefined,
+						parentModelPattern,
+						matchPreferences,
+					};
+					grantsByParentModel.set(parentModelPattern, grants);
+				}
+				return grants;
+			};
+			assertApprovedModel = model => {
+				// Parent models grant only while the real parent is live, including
+				// after this revival; transcript metadata never substitutes for it.
+				const liveParentSession = resolveParentSession();
+				const parentModel = liveParentSession?.model;
+				try {
+					assertPerCallModelApproved(
+						model,
+						grantsFor(parentModel ? parentModelGrantPattern(parentModel) : undefined),
+						spec.modelRegistry,
+					);
+				} catch (error) {
+					// Only an approval denial depends on the parent; an unavailable model is refused either way.
+					if (
+						liveParentSession ||
+						!(error instanceof PerCallModelError) ||
+						error instanceof PerCallModelUnavailableError
+					)
+						throw error;
+					throw new PerCallModelError(
+						`${error.message} Parent agent "${ref.parentId ?? "unknown"}" of revived subagent "${ref.id}" is not live; its model grants nothing and its parent-local agent grants are unavailable until the parent is revived.`,
+					);
+				}
+			};
 			assertApprovedModel(perCallModel);
 			assertModelFitsTaskEffortCeiling(perCallModel, taskEffortCeiling(spec.settings));
 		} catch (error) {

@@ -7,9 +7,19 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
-import { resolveAgentModelSelection, resolveConfiguredModelPatterns } from "../config/model-resolver";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import { LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "../config/model-roles";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix, splitUpstreamRouting } from "../config/model-selector";
+import {
+	resolveAgentModelSelection,
+	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
+	getModelMatchPreferences,
+	resolveModelOverride,
+} from "../config/model-resolver";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
@@ -85,12 +95,18 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
+	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
-	perCallModelSetting,
 } from "./settings";
-import type { PerCallModelGrants } from "./model-approval";
-import { offlineSpawnProvider, PerCallModelError, resolvePerCallModel } from "./spawnable-models";
+import {
+	assertPerCallModelApproved,
+	LIST_MODELS_POINTER,
+	parentModelGrantPattern,
+	PerCallModelError,
+	type PerCallModelGrants,
+	perCallModelUnavailableReason,
+} from "./model-approval";
 
 /** A selected schema paired with its source and enforcement mode. */
 export interface StructuredSubagentSchemaResolution {
@@ -134,8 +150,8 @@ export interface StructuredSubagentRequest {
 	model?: string | string[];
 	/**
 	 * Per-call `model` from the model-facing surfaces (task items, eval `agent()`
-	 * and `workpool()`): gated by `task.perCallModel`; a chat role preset or one exact
-	 * selector, resolved at preflight to one spawnable model (see `list_models`).
+	 * and `workpool()`): gated by `task.perCallModel`, exact-only, and limited to
+	 * operator-approved models.
 	 */
 	perCallModel?: string;
 
@@ -215,10 +231,8 @@ export interface EffectiveSubagentPolicy {
 	parentActiveModelPattern?: string;
 	/** Whether the child gets the `yield` tool: exactly when {@link schema} resolved one (see {@link usesYield}). */
 	structured: boolean;
-	/** Present for a per-call `model`: every model the child sends to must stay spawnable. */
+	/** Present for a per-call `model`: every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
-	/** The exact selector a per-call `model` resolved to at preflight; a role preset resolves to one model. */
-	perCallModelSelector?: string;
 	/** The selector the user tagged this `m<N>` agent with; absent for every other agent. */
 	taggedModel?: string;
 	schema: StructuredSubagentSchemaResolution;
@@ -348,10 +362,22 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 	}
 }
 
-/** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
-function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
+/**
+ * The per-call gate's refusal of `selector` for `invocationKind` calls, or `undefined` when
+ * `task.perCallModel` allows them. Dropping `model` would run another model, so the refusal never
+ * suggests it.
+ */
+function perCallModelDisabledReason(
+	settings: Settings,
+	invocationKind: "task" | "eval",
+	selector: unknown,
+): string | undefined {
 	if (perCallModelEnabled(settings, invocationKind)) return undefined;
-	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${perCallModelSetting(settings)}). Omit model to use the agent's configured model.`;
+	const mode = cfgTaskPerCallModel.get(settings);
+	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
+	// Project settings can turn the gate off but never on, so name both values when they differ.
+	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
+	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). The requested model ${JSON.stringify(selector)} cannot be passed as \`model\`: call list_models for an agent or model role that runs it; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`;
 }
 
 /**
@@ -363,16 +389,10 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 	return Array.isArray(model) && model.length === 0 ? undefined : model;
 }
 
-/** A role preset: `smol`, `@smol`, legacy `pi/smol` or the default preset `*`, optionally followed by `:level`. */
-const ROLE_PRESET_SELECTOR = /^(?:(?:@|pi\/)?[^\s/@,*?[\]{}:]+|\*)(?::[^\s/@,*?[\]{}:]+)?$/;
-/** One exact `provider/model-id[@upstream][:level]` selector. */
-const EXACT_MODEL_SELECTOR = /^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/;
-
 /**
  * Why a per-call `model` cannot be used before dispatch: the `task.perCallModel` gate first, so a
- * caller is never told to fix a selector it may not send, then anything but one role preset or one
- * exact `provider/model-id[@upstream][:level]` selector. Whether it names a usable model is decided
- * at preflight. `undefined` when there is no problem.
+ * caller is never told to fix a selector it may not send, then anything but one exact
+ * `provider/model-id[:level]` selector. `undefined` when there is no problem.
  */
 export function invalidModelSelectorReason(
 	model: unknown,
@@ -380,33 +400,61 @@ export function invalidModelSelectorReason(
 	gate: { settings: Settings; invocationKind: "task" | "eval" },
 ): string | undefined {
 	if (normalizeModelSelector(model) === undefined) return undefined;
-	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
+	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind, model);
 	if (disabled) return disabled;
 	if (
-		typeof model === "string" &&
-		(ROLE_PRESET_SELECTOR.test(model.trim()) || EXACT_MODEL_SELECTOR.test(model.trim()))
-	)
-		return undefined;
-	return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use a role preset (e.g. \`smol\`) or one exact provider/model-id[@upstream][:level] selector; call list_models for the models and role presets you can use. Patterns, comma lists and candidate arrays are not accepted.`;
+		typeof model !== "string" ||
+		!/^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/.test(model.trim()) ||
+		// Settings make a legacy `pi/<custom role>` alias read as the role it names.
+		resolveExplicitModelRole(model.trim(), gate.settings) !== undefined
+	) {
+		return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use one exact provider/model-id selector, optionally followed by a supported :level. Role aliases, patterns, and candidate arrays are not accepted.`;
+	}
+	return undefined;
 }
 
 /**
- * Gate, validate and resolve a per-call `model` to the one exact selector the child dispatches on;
- * a model that cannot run fails here instead of falling back to the parent's.
+ * Why no available model matches a per-call selector, naming a catalog model's missing credentials,
+ * a pin the base model cannot take, or a role alias.
  */
-async function preflightPerCallModel(
+function unmatchedPerCallModelMessage(
+	perCallModel: string,
+	available: Model[],
+	catalog: Model[],
+	settings: Settings,
+): string {
+	const requested = JSON.stringify(perCallModel);
+	let reason = "no available model has this exact provider/model-id and thinking level";
+	const exact = (selector: string, models: Model[]) =>
+		resolveModelOverride([selector], { getAvailable: () => models }, settings, { exactOnly: true }).model;
+	const known = exact(perCallModel.trim(), catalog);
+	const routing = splitUpstreamRouting(perCallModel.trim());
+	const base = routing && exact(routing.base, available);
+	if (known) {
+		reason = perCallModelUnavailableReason(known, settings);
+	} else if (routing && base) {
+		reason = `provider "${base.provider}" does not support @upstream routing, so it cannot pin upstream "${routing.upstream}"`;
+	} else if (perCallModel.trim().startsWith(LEGACY_MODEL_ROLE_ALIAS_PREFIX)) {
+		reason = "per-call `model` takes no role aliases; pass the role's model shown by list_models";
+	}
+	return `No available model matches \`model\` ${requested}: ${reason}. Stop and report an unavailable model instead of substituting another or dropping \`model\`. ${LIST_MODELS_POINTER}`;
+}
+
+/** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
+function preflightPerCallModel(
 	request: StructuredSubagentRequest,
 	selector: unknown,
 	agent: AgentDefinition,
 	hasModelOverride: boolean,
 	userTaggedEffort: boolean,
-): Promise<{ grants: PerCallModelGrants; selector: string }> {
+	parentModelPattern: string | undefined,
+): PerCallModelGrants {
 	const { settings, modelRegistry } = request.session;
 	const fail = (message: string): never => {
 		throw new StructuredSubagentError("preflight", message);
 	};
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
-	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
+	const disabled = perCallModelDisabledReason(settings, request.invocationKind, selector);
 	if (disabled) fail(disabled);
 	if (hasModelOverride) {
 		fail(
@@ -423,26 +471,42 @@ async function preflightPerCallModel(
 		invocationKind: request.invocationKind,
 	});
 	if (selectorProblem) fail(selectorProblem);
-	const requested = (selector as string).trim();
-	if (!modelRegistry) {
+	const perCallModel = selector as string;
+	const grants: PerCallModelGrants = {
+		settings,
+		agentName: agent.name,
+		agentModel: agent.model,
+		agentSource: agent.source,
+		parentModelPattern,
+		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
+	};
+	// A cold registry is checked again in the executor once models are loaded.
+	const available = modelRegistry?.getAvailable("all");
+	if (!modelRegistry || !available?.length) return grants;
+	const model = resolveModelOverride([perCallModel], { getAvailable: () => available }, settings, {
+		exactOnly: true,
+	}).model;
+	// Discovery still running may add it; the executor checks again once the refresh settles.
+	if (!model && modelRegistry.isBackgroundRefreshPending()) return grants;
+	if (!model) {
 		throw new StructuredSubagentError(
 			"preflight",
-			`Per-call model ${JSON.stringify(requested)} cannot be resolved: this session has no model registry.`,
+			unmatchedPerCallModelMessage(perCallModel, available, modelRegistry.getAll(), settings),
 		);
 	}
-	// Discovery still running may add the model; resolve against the settled catalog.
-	if (modelRegistry.isBackgroundRefreshPending()) await modelRegistry.awaitBackgroundRefresh();
+	if (modelKind(model) !== "chat") {
+		throw new StructuredSubagentError(
+			"preflight",
+			`\`model\` ${JSON.stringify(perCallModel)} is a ${modelKind(model)} model; a subagent needs a chat model. ${LIST_MODELS_POINTER}`,
+		);
+	}
 	try {
-		// `default` (and an unset `task`) stand for the caller's model, as in agent frontmatter.
-		const { session } = request;
-		const sessionModel = session.getActiveModelString?.() ?? session.getModelString?.();
-		const offlineProvider = offlineSpawnProvider(settings, session.getActiveModel?.()?.provider);
-		const resolution = resolvePerCallModel(requested, settings, modelRegistry, sessionModel, offlineProvider);
-		return { grants: { settings, agentName: agent.name }, selector: resolution.selector };
+		assertPerCallModelApproved(model, grants, modelRegistry);
 	} catch (error) {
 		if (error instanceof PerCallModelError) fail(error.message);
 		throw error;
 	}
+	return grants;
 }
 
 /**
@@ -552,26 +616,28 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
 	const perCallSelector: unknown = request.perCallModel;
+	const parentActiveModel = request.session.getActiveModel?.();
 	const userTagged = sessionAgents.includes(agent);
 	const userTaggedEffort =
 		userTagged &&
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	const perCall =
+	const perCallModelGrants =
 		perCallSelector === undefined
 			? undefined
-			: await preflightPerCallModel(
+			: preflightPerCallModel(
 					request,
 					perCallSelector,
 					agent,
 					Object.hasOwn(agentModelOverrides, agentName),
 					userTaggedEffort,
+					// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
+					parentActiveModel
+						? parentModelGrantPattern(parentActiveModel)
+						: request.session.getActiveModelString?.(),
 				);
-	// An explicitly requested model (per-call or host) that cannot run fails instead of falling
-	// back to the parent's.
-	const parentActiveModelPattern =
-		perCall || request.model !== undefined ? undefined : request.session.getActiveModelString?.();
+	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
 	const modelResolution = {
 		requestModel: request.model,
 		settingsOverride: agentModelOverrides[agentName],
@@ -583,10 +649,9 @@ export async function resolveEffectiveSubagentPolicy(
 	// Role identity and patterns come from one call so they cannot be derived
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
-	// model (role presets included) resolved to one exact selector above and
-	// stays literal, with no role and so no retry-fallback chain.
-	const { patterns: modelOverride, role: modelRole } = perCall
-		? { patterns: [perCall.selector], role: undefined }
+	// model is already one exact selector and stays literal, never a role alias.
+	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
+		? { patterns: [(perCallSelector as string).trim()], role: undefined }
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
@@ -608,8 +673,7 @@ export async function resolveEffectiveSubagentPolicy(
 		cacheRetentionOverride,
 		oauthAccountPools,
 		parentActiveModelPattern,
-		perCallModelGrants: perCall?.grants,
-		perCallModelSelector: perCall?.selector,
+		perCallModelGrants,
 		taggedModel: userTagged ? agent.model?.[0] : undefined,
 		structured,
 		schema,
@@ -664,7 +728,23 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
+	if (policy.perCallModelGrants && !samePerCallModel(policy.modelOverride, replacement)) {
+		const requested = (policy.modelOverride ?? []).join(", ");
+		throw new StructuredSubagentError(
+			"preflight",
+			`Per-call model ${requested} cannot be rerouted: a before_subagent_spawn extension replaced it with ${replacement.join(", ")}, but a per-call model runs as requested or not at all. ${LIST_MODELS_POINTER}`,
+		);
+	}
 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+}
+
+/** Whether a spawn hook's `replacement` names the per-call `requested` model, ignoring a thinking-level suffix. */
+function samePerCallModel(requested: string[] | undefined, replacement: string[]): boolean {
+	if (requested?.length !== 1 || replacement.length !== 1) return false;
+	const [want, got] = [...requested, ...replacement].map(
+		pattern => splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base,
+	);
+	return want === got;
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -811,11 +891,10 @@ function buildExecutorOptions(
 		parentActiveProvider: session.getActiveModel?.()?.provider,
 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
 		perCallModelGrants: policy.perCallModelGrants,
-		requireRequestedModel: request.model !== undefined,
 		callerSelectedModel:
-			policy.perCallModelSelector !== undefined &&
+			request.perCallModel !== undefined &&
 			policy.modelOverride?.length === 1 &&
-			policy.modelOverride[0] === policy.perCallModelSelector,
+			policy.modelOverride[0] === request.perCallModel.trim(),
 		// An operator override, a per-call model or a spawn-hook reroute replaces the tag's selector and lifts the pin.
 		pinnedModel:
 			policy.taggedModel !== undefined &&
