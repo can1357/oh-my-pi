@@ -2676,6 +2676,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const selectorFreeRaw =
 			programmatic && /:raw$/i.test(normalizedPath) && schemeSpec !== undefined && schemeSpec.selectors !== "lines";
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
+		// A video question on a file-backed URL (`local://clip.mp4:1m-2m?q=`) carries a clip or frame
+		// selector the line-selector peel does not know; it goes to the video reader of the located file.
+		const videoTarget =
+			question !== undefined && schemeSpec?.backing === "file" ? splitVideoReadTarget(normalizedPath) : null;
+		if (videoTarget) normalizedPath = videoTarget.path;
 		if (internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
 			const peeled = internalRouter.split(normalizedPath);
@@ -2746,7 +2751,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					located = {
 						url,
 						path: target.path,
-						sel: target.sel,
+						sel: videoTarget?.sel ?? target.sel,
 						spec: target.spec,
 						jsonSelector: selector ?? undefined,
 					};
