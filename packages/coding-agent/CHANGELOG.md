@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Clarified the Bash tool guidance for named services: embedded utilities remain available, session commands do not, and service management uses a separate call ([#22038](https://github.com/can1357/oh-my-pi/issues/22038)).
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
 ## [19.7.1] - 2026-12-17
