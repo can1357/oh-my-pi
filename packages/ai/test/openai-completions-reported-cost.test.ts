@@ -61,6 +61,20 @@ it.each([
 	expect(result.usage.cost.cacheWrite).toBe(expected.cacheWrite);
 });
 
+it("keeps LiteLLM cost components finite and proportional for a large reported total", async () => {
+	const model = completionsModel({ id: "priced-model", provider: "litellm", baseUrl, cost: rates });
+	const usage = { ...promptUsage, prompt_tokens_details: { cached_tokens: 2 }, cost: 1e308 };
+	const { result } = await runStream(model, userContext(), [
+		[text, deltaChunk({}, "stop"), chunk({ choices: [], usage })],
+	]);
+	const { cost } = result.usage;
+	expect(cost.total).toBe(1e308);
+	expect(cost.input / cost.total).toBeCloseTo(16 / 41, 12);
+	expect(cost.output / cost.total).toBeCloseTo(24 / 41, 12);
+	expect(cost.cacheRead / cost.total).toBeCloseTo(1 / 41, 12);
+	expect(cost.cacheWrite).toBe(0);
+});
+
 it.each([
 	["openrouter", 0.75],
 	["cline-pass", 0.75],
