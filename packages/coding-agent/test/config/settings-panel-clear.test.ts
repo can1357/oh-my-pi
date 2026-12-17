@@ -1,9 +1,7 @@
 import { afterAll, expect, it } from "bun:test";
-import * as path from "node:path";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
-import { cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -48,21 +46,4 @@ it("clearing a settings-panel text field removes the key from config.yml so its 
 	expect(cfgSearxngEndpoint.get(settings)).toBe("https://env.example");
 	await settings.flush();
 	expect(await readYaml(box.configPath)).toEqual({ temperature: 0.4 });
-});
-
-// A project-supplied list must not be promoted to global through the editor.
-it.each([
-	{ layer: "project", shown: false },
-	{ layer: "default", shown: true },
-])("shows the per-call allowlist editor = $shown when the $layer layer supplies it", async ({ layer, shown }) => {
-	if (layer === "project") {
-		await Bun.write(
-			path.join(box.cwd, ".omp", "settings.json"),
-			JSON.stringify({ task: { perCallModelAllow: ["mock/target"] } }),
-		);
-	}
-	const current = await Settings.init({ cwd: box.cwd, agentDir: box.agentDir });
-	expect(cfgTaskPerCallModelAllow.provenance(current)).toBe(layer);
-	const entry = createSettingsHost().entries.find(candidate => candidate.path === "task.perCallModelAllow");
-	expect(entry?.condition?.()).toBe(shown);
 });

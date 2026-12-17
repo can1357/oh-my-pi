@@ -1,8 +1,9 @@
 /**
- * The /models hub's state: a sidebar of scopes (Roles, All models, one entry
- * per provider — signed-out providers too, dimmed) beside either a model list
- * ({@link ModelBrowserState}) or the Roles view, which manages assignments,
- * retry fallback chains, the ctrl+p cycle and presets.
+ * The /models hub's state: a sidebar of scopes (Roles, All models, Task
+ * models, one entry per provider — signed-out providers too, dimmed) beside
+ * either a model list ({@link ModelBrowserState}), the Roles view, which
+ * manages assignments, retry fallback chains, the ctrl+p cycle and presets,
+ * or the Task models view, which edits the per-call task model settings.
  *
  * Arrow keys belong to one pane (`focus`): the sidebar hops scopes, the list
  * moves rows; Tab flips, ←/→ move between them, typing searches the catalog
@@ -18,6 +19,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
@@ -51,7 +53,7 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, parseEffort } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -59,25 +61,78 @@ import { editLine, type LineState } from "../settings/line-edit";
 import { glyph, ModelBrowserState, thinkingGlyph } from "./model-browser-state";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 
-/** A Roles-view row: a role, a model/wildcard chain header, a chain entry, or a "+ New …" row. */
+/**
+ * A rows-view row: a role, a model/wildcard chain header, a chain entry, or a "+ New …" row (Roles);
+ * a `task.perCallModelAllow` entry with its model-keyed chain entries, or "+ Add task model…" (Task models).
+ */
 export type RolesRow =
 	| { kind: "role"; role: string }
 	| { kind: "chainKey"; role: string }
 	| { kind: "fallback"; role: string; chainIndex: number; selector: string }
+	| { kind: "taskModel"; entry: string }
 	| { kind: "separator" }
 	| { kind: "newFallback" }
-	| { kind: "newRole" };
+	| { kind: "newRole" }
+	| { kind: "newTaskModel" };
 
-/** What the model list is picking for: a role's model, a fallback slot, or a new chain's protected model. */
+/** What the model list is picking for: a role's model, a fallback slot, a new chain's protected model, or a task model. */
 type AssignTarget =
 	| { kind: "role"; role: string }
 	| { kind: "fallback"; role: string; index: number | null }
-	| { kind: "fallbackKey" };
+	| { kind: "fallbackKey" }
+	| { kind: "taskModel" };
+
+/** A Task models row's entry as the view shows it. */
+export interface TaskModelInfo {
+	/** An exact model, a configured `@role`, or a scoped glob. */
+	readonly kind: "exact" | "role" | "glob";
+	/** The model an exact entry names; undefined when the catalog lacks it. */
+	readonly model: Model | undefined;
+	/** `modelRoles.task` names this model. */
+	readonly isDefault: boolean;
+	/** Chat roles whose values grant it; empty means a per-call pick is refused. Globs aren't resolved. */
+	readonly grantedBy: readonly string[];
+	/**
+	 * Whether dispatch can admit a per-call pick through this entry. The allowlist matches entries
+	 * literally against the model's canonical `provider/id[@upstream]`, so a `@role`, a glob or any
+	 * other spelling (case, `:level`, alias) is `notExact` and admits nothing; an entry the live
+	 * (project) list leaves out is `excluded`; otherwise `notGranted` when no chat role names the model.
+	 */
+	readonly status: "granted" | "notGranted" | "notExact" | "missing" | "excluded";
+	/**
+	 * The task effort ceiling dispatch applies to this model: `task.maxEffort` lowered by the matching
+	 * `task.maxEffortByModel` entry. `own` when that map spells its {@link taskCapKey} in any case; `t`
+	 * edits that configured value, which a lower `task.maxEffort` overrides here.
+	 */
+	readonly cap: { readonly effort: Effort; readonly own: boolean } | undefined;
+	/**
+	 * The layer above Global whose entry under this model's {@link taskCapKey} overrides the Global one
+	 * `t` writes; the cap is read-only here while it is set.
+	 */
+	readonly capShadowedBy: "project" | "overlay" | "runtime" | undefined;
+}
+
+/** How the task tab names a settings layer that overrides the Global entry it edits. */
+export const TASK_CAP_LAYER_LABELS: Readonly<Record<NonNullable<TaskModelInfo["capShadowedBy"]>, string>> = {
+	project: "the project",
+	overlay: "--config",
+	runtime: "a runtime override",
+};
+
+/** Warning text for a task model that admits no per-call pick: short for a row's detail column, long for full rows and the preview. */
+export const TASK_MODEL_STATUS_NOTES: Readonly<
+	Record<Exclude<TaskModelInfo["status"], "granted">, { readonly short: string; readonly long: string }>
+> = {
+	notGranted: { short: "not granted", long: "not granted: add it to a chat role" },
+	notExact: { short: "not an exact id", long: "not an exact provider/id: the allowlist matches entries literally" },
+	missing: { short: "not in catalog", long: "not in catalog" },
+	excluded: { short: "excluded by project", long: "excluded by the project's task.perCallModelAllow" },
+};
 
 /** A sidebar scope. */
 export interface SidebarEntry {
 	readonly id: string;
-	readonly kind: "recent" | "roles" | "all" | "separator" | "provider";
+	readonly kind: "recent" | "roles" | "task" | "all" | "separator" | "provider";
 	readonly label: string;
 	readonly annotation?: string;
 	readonly providerId?: string;
@@ -89,10 +144,20 @@ export interface SidebarEntry {
 /** A chip of the footer strip. */
 export interface StripChip {
 	readonly label: string;
-	readonly action: "assign" | "unassign" | "fallback" | "fallbackModel" | "fallbackProvider" | "scope" | "thinking";
+	readonly action:
+		| "assign"
+		| "unassign"
+		| "fallback"
+		| "fallbackModel"
+		| "fallbackProvider"
+		| "scope"
+		| "thinking"
+		| "cap";
 	readonly role?: string;
 	readonly thinkingLevel?: ConfiguredThinkingLevel;
 	readonly scope?: ModelRoleSelectionScope;
+	/** A `cap` chip's ceiling; undefined removes the cap. */
+	readonly effort?: Effort;
 }
 
 /** The footer strip: chips to pick from, or a name field. */
@@ -110,6 +175,18 @@ export type StripState =
 			returnToRoles: boolean;
 			/** The thinking level already committed. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
+	  }
+	| {
+			kind: "cap";
+			/** The `task.maxEffortByModel` key the strip writes: the model's {@link TaskCapEntry} key. */
+			key: string;
+			item: ModelBrowserItem;
+			chips: StripChip[];
+			index: number;
+			/** The cap already set under `key`. */
+			initial: Effort | undefined;
+			/** Other catalog models' `provider/id`s whose ceiling `key` sets too (keys match as substrings). */
+			alsoCaps: readonly string[];
 	  }
 	| {
 			kind: "name";
@@ -197,7 +274,10 @@ export function rolesRowKey(row: RolesRow, index: number): string {
 			return `sep:${index}`;
 		case "newRole":
 		case "newFallback":
+		case "newTaskModel":
 			return row.kind;
+		case "taskModel":
+			return `task:${row.entry}`;
 	}
 }
 
@@ -243,6 +323,8 @@ export class ModelHubState {
 	#frontier: { items: readonly ModelBrowserItem[]; roles: RoleAssignments; chart: FrontierChart } | undefined;
 	#modelKindTab: "all" | ModelKind = "all";
 	#roleTab: RoleTab = "all";
+	/** The rows view `#rolesRows` holds, and the one an assignment returns to: Roles or Task models. */
+	#rowsEntryId: "roles" | "task" = "roles";
 	#configError: string | undefined;
 
 	#entries: SidebarEntry[] = [];
@@ -263,6 +345,8 @@ export class ModelHubState {
 	#roleIndex = 0;
 	#roleHover: number | null = null;
 	#roleScrollStart = 0;
+	/** Chat roles granting per-call picks, read once per sync. */
+	#grantingRoles: ReadonlyArray<{ readonly role: string; readonly patterns: readonly string[] }> = [];
 
 	#assigning: AssignTarget | null = null;
 	#strip: StripState | null = null;
@@ -449,9 +533,15 @@ export class ModelHubState {
 		return this.#entries.find(entry => entry.id === this.#activeEntryId) ?? this.#entries[0]!;
 	}
 
-	/** The Roles view is showing (not picking a model for it). */
+	/** A rows view (Roles or Task models) is showing (not picking a model for it). */
 	rolesView(): boolean {
-		return this.activeEntry().kind === "roles" && this.#assigning === null;
+		const kind = this.activeEntry().kind;
+		return (kind === "roles" || kind === "task") && this.#assigning === null;
+	}
+
+	/** The Task models view is showing. */
+	taskView(): boolean {
+		return this.activeEntry().kind === "task" && this.#assigning === null;
 	}
 
 	/** A signed-out provider's pane is showing. */
@@ -542,6 +632,7 @@ export class ModelHubState {
 
 	/** Rows the Roles view lists on the All tab (separators aside): the picker's `total`. */
 	allRolesRowCount(): number {
+		if (this.#rowsEntryId === "task") return this.#rolesRows.length;
 		const chains = this.fallbackChains();
 		let count = 2;
 		for (const role of this.visibleRoleIds()) count += 1 + (chains[role]?.length ?? 0);
@@ -572,7 +663,106 @@ export class ModelHubState {
 		const row = this.#rolesRows[this.#roleIndex];
 		if (row?.kind === "role") return this.#roles[row.role]?.model;
 		if (row?.kind === "fallback") return this.resolveFallbackEntry(row.role, row.chainIndex)?.item.model;
+		if (row?.kind === "taskModel") return this.taskModelInfo(row.entry).model;
 		return undefined;
+	}
+
+	/** How the Task models view reads `entry`: its model, default and grant status, and effort cap. */
+	taskModelInfo(entry: string): TaskModelInfo {
+		const kind = entry.startsWith("@") ? "role" : /[*?]/.test(entry) ? "glob" : "exact";
+		const taskModels = this.source.taskModels;
+		const parsed = kind === "exact" ? this.#parseFallbackEntry(entry) : undefined;
+		const model = parsed ? this.#findFallbackModel(parsed.provider, parsed.id)?.model : undefined;
+		const identity = kind === "exact" ? this.#grantIdentity(entry) : undefined;
+		let grantedBy: string[] = [];
+		if (kind === "role") {
+			const role = entry.slice(1);
+			if (this.#grantingRoles.some(grant => grant.role === role)) grantedBy = [role];
+		} else if (identity !== undefined) {
+			// Operator-owned roles only (project roles never grant), compared by resolved identity as
+			// dispatch does: a literal `provider/id:level` catalog id is its own model, not an effort suffix.
+			grantedBy = this.#grantingRoles
+				.filter(grant => grant.patterns.some(pattern => this.#grantIdentity(pattern) === identity))
+				.map(grant => grant.role);
+		}
+		const own = model ? this.#taskCapEntry(model).effort : undefined;
+		const ceiling = model && taskModels ? taskModels.effortCeiling(model) : undefined;
+		const cap =
+			ceiling !== undefined && (own !== undefined || ceiling !== taskModels?.maxEffort)
+				? { effort: ceiling, own: own !== undefined }
+				: undefined;
+		const task = this.#roles.task;
+		const taskValue = task && !task.autoSelected ? this.source.getModelRole("task") : undefined;
+		const isDefault =
+			identity !== undefined && taskValue !== undefined && this.#grantIdentity(taskValue) === identity;
+		const liveAllow = taskModels?.liveAllow ?? [];
+		// Dispatch compares each trimmed entry to the model's canonical `provider/id[@upstream]`
+		// literally, so an entry naming its model any other way (case, `:level`, alias) admits nothing.
+		const status =
+			kind !== "exact"
+				? "notExact"
+				: !model
+					? "missing"
+					: identity !== entry.trim()
+						? "notExact"
+						: liveAllow.length > 0 && !liveAllow.some(allowed => allowed.trim() === entry.trim())
+							? "excluded"
+							: grantedBy.length === 0
+								? "notGranted"
+								: "granted";
+		const capShadowedBy = model ? taskModels?.capShadowedBy(taskCapKey(model)) : undefined;
+		return { kind, model, isDefault, grantedBy, status, cap, capShadowedBy };
+	}
+
+	/**
+	 * A selector's model identity: the catalog's `provider/id` (a literal id wins over an effort
+	 * suffix) plus any `@upstream` routing. Undefined for an unparsable selector.
+	 */
+	#grantIdentity(selector: string): string | undefined {
+		// A full-catalog literal wins, as in dispatch, so `:high` in `test/worker:high` stays part of the id.
+		const slash = selector.indexOf("/");
+		const literal =
+			slash > 0 ? this.#findFallbackModel(selector.slice(0, slash), selector.slice(slash + 1)) : undefined;
+		if (literal) return literal.selector;
+		const parsed = this.#parseFallbackEntry(selector);
+		if (!parsed) return undefined;
+		const model = this.#findFallbackModel(parsed.provider, parsed.id)?.model;
+		const base = model ? `${model.provider}/${model.id}` : `${parsed.provider}/${parsed.id}`;
+		return parsed.upstream ? `${base}@${parsed.upstream}` : base;
+	}
+
+	/** The Task models view's mode line: whether per-call picks are on, and where edits save. */
+	taskSummary(): string {
+		const mode = this.source.taskModels?.perCallModel ?? "off";
+		const picks =
+			mode === "on"
+				? "Per-call picks for task items and eval"
+				: mode === "eval"
+					? "Per-call picks for eval only"
+					: "Per-call picks off";
+		const shadowedBy = this.source.taskModels?.allowShadowedBy;
+		// Short like the Roles subtitle: the native picker shares the title row with it.
+		return shadowedBy
+			? `${picks} · ${shadowedBy === "overlay" ? "--config" : "override"} list, read-only here`
+			: picks;
+	}
+
+	/** Whether `x`/`n` may edit `task.perCallModelAllow`: Global holds the list the view shows. */
+	taskAllowEditable(): boolean {
+		return this.source.taskModels !== undefined && this.source.taskModels.allowShadowedBy === undefined;
+	}
+
+	/**
+	 * The Task models view's bottom line: what an empty list means, else how a listed model gets picked.
+	 * An empty operator list still leaves the live (project) list narrowing dispatch.
+	 * Each line fits the list pane of an 80-column terminal; the terminal view does not wrap it.
+	 */
+	taskFootnote(): string {
+		const taskModels = this.source.taskModels;
+		if ((taskModels?.allow.length ?? 0) > 0) return "Per-call picks need a listed model a role grants";
+		return (taskModels?.liveAllow.length ?? 0) > 0
+			? "Empty here; the project's list still narrows picks"
+			: "Empty: picks may use any model a chat role grants";
 	}
 
 	/** A fallback entry's model, explicit effort and routing; undefined for wildcards and unknown models. */
@@ -707,6 +897,7 @@ export class ModelHubState {
 		);
 		this.#configError = scope.error;
 		this.#roles = scope.roles;
+		this.#grantingRoles = this.source.taskModels?.grantingRoles(this.registry) ?? [];
 		this.#buildRolesRows();
 
 		const { mruOrder } = scope;
@@ -790,10 +981,15 @@ export class ModelHubState {
 			const assignment = this.#roles[role];
 			if (assignment && !assignment.autoSelected) assigned++;
 		}
+		const taskModels = this.source.taskModels;
 		// Roles leads, so downward hops head into model scopes.
 		this.#fixedEntries = [
 			{ id: "roles", kind: "roles", label: "Roles", annotation: `${assigned}/${visibleRoles.length}` },
 			{ id: "all", kind: "all", label: "All models", annotation: String(availableItems.length) },
+			// Task models: the per-call allowlist, while the per-call model settings exist.
+			...(taskModels
+				? [{ id: "task", kind: "task" as const, label: "Task models", annotation: String(taskModels.allow.length) }]
+				: []),
 		];
 		this.#unlockedProviders = [...unlocked].sort((a, b) => a.localeCompare(b)).map(id => providerEntryOf(id, false));
 		this.#lockedProviders = [...locked].sort((a, b) => a.localeCompare(b)).map(id => providerEntryOf(id, true));
@@ -853,8 +1049,14 @@ export class ModelHubState {
 		this.#activeEntryId = id;
 		this.#committed = null;
 		this.#followSidebar();
-		this.#applyScope();
 		const entry = this.activeEntry();
+		if ((entry.kind === "roles" || entry.kind === "task") && entry.kind !== this.#rowsEntryId) {
+			this.#rowsEntryId = entry.kind;
+			this.#roleIndex = 0;
+			this.#roleScrollStart = 0;
+			this.#buildRolesRows();
+		}
+		this.#applyScope();
 		// Hops never steal arrow focus; diving into rows is explicit.
 		this.#focus = "scope";
 		if (entry.kind === "provider" && !entry.locked) this.#scheduleProviderRefresh(entry.providerId ?? "");
@@ -877,6 +1079,7 @@ export class ModelHubState {
 				this.#setCandidateItems(this.#availableItems.filter(item => item.provider === entry.providerId));
 				break;
 			case "roles":
+			case "task":
 				this.#roleIndex = Math.min(this.#roleIndex, Math.max(0, this.#rolesRows.length - 1));
 				break;
 			default:
@@ -898,7 +1101,9 @@ export class ModelHubState {
 		const role =
 			assigning?.kind === "role" || (assigning?.kind === "fallback" && !assigning.role.includes("/"))
 				? assigning.role
-				: undefined;
+				: assigning?.kind === "taskModel"
+					? "task"
+					: undefined;
 		const chatFallback = assigning?.kind === "fallback" || assigning?.kind === "fallbackKey";
 		this.#candidateItems =
 			role !== undefined
@@ -923,8 +1128,13 @@ export class ModelHubState {
 		this.browser.setItems(this.#listedItems);
 	}
 
-	/** The Roles rows: each visible role with its chain entries, then model-keyed chains. */
+	/** The rows of the showing rows view: the Roles tab's roles, or the per-call task models. */
 	#buildRolesRows(): void {
+		if (this.#rowsEntryId === "task" && !this.source.taskModels) this.#rowsEntryId = "roles";
+		if (this.#rowsEntryId === "task") {
+			this.#buildTaskRows();
+			return;
+		}
 		const rows: RolesRow[] = [];
 		const chains = this.fallbackChains();
 		const appendRoles = (roles: ReadonlyArray<string>): void => {
@@ -953,6 +1163,22 @@ export class ModelHubState {
 				rows.push({ kind: "fallback", role: key, chainIndex: i, selector: chain[i]! });
 		}
 		rows.push({ kind: "newFallback" });
+		this.#rolesRows = rows;
+	}
+
+	/**
+	 * The `task` tab: the `task` role as in Roles (its model, thinking and `retry.fallbackChains.task`),
+	 * then the `task.perCallModelAllow` entries. Per-call picks never retry on a fallback chain, so
+	 * those rows carry none.
+	 */
+	#buildTaskRows(): void {
+		const rows: RolesRow[] = [{ kind: "role", role: "task" }];
+		const chain = this.fallbackChains().task ?? [];
+		for (let i = 0; i < chain.length; i++)
+			rows.push({ kind: "fallback", role: "task", chainIndex: i, selector: chain[i]! });
+		rows.push({ kind: "separator" });
+		for (const entry of this.source.taskModels?.allow ?? []) rows.push({ kind: "taskModel", entry });
+		if (this.taskAllowEditable()) rows.push({ kind: "newTaskModel" });
 		this.#rolesRows = rows;
 	}
 
@@ -1007,7 +1233,7 @@ export class ModelHubState {
 		if (entry.kind === "separator") return true;
 		const counts = this.#searchCounts;
 		if (!counts) return false;
-		if (entry.kind === "roles") return true;
+		if (entry.kind === "roles" || entry.kind === "task") return true;
 		if (entry.kind === "recent") return this.#recentSearchCount === 0;
 		if (entry.kind === "provider") return entry.locked === true || (counts.get(entry.providerId ?? "") ?? 0) === 0;
 		return false;
@@ -1096,6 +1322,7 @@ export class ModelHubState {
 				this.#assigning = null;
 				if (target.kind === "role") this.#assignRole(item, target.role, true);
 				else if (target.kind === "fallbackKey") this.#openFallbackKeyStrip(item);
+				else if (target.kind === "taskModel") this.#addTaskModel(item);
 				else this.#commitFallback(item, target);
 			} else this.#openRoleStrip(item);
 			this.#bump();
@@ -1175,7 +1402,7 @@ export class ModelHubState {
 			this.#sync();
 			if (supported.length === 0) {
 				if (returnToRoles) {
-					this.#setActiveEntry("roles");
+					this.#setActiveEntry(this.#rowsEntryId);
 					this.#focus = "list";
 				}
 				return;
@@ -1333,7 +1560,7 @@ export class ModelHubState {
 		const strip = this.#strip;
 		this.#strip = null;
 		if ((strip?.kind === "scope" || strip?.kind === "thinking") && strip.returnToRoles) {
-			this.#setActiveEntry("roles");
+			this.#setActiveEntry(this.#rowsEntryId);
 			this.#focus = "list";
 		}
 	}
@@ -1344,6 +1571,13 @@ export class ModelHubState {
 		if (!strip || strip.kind === "name") return;
 		const chip = strip.chips[strip.index];
 		if (!chip) return;
+		if (strip.kind === "cap") {
+			// The preselected cap is confirmation; only a changed cap writes.
+			if (chip.effort !== strip.initial) this.callbacks.onTaskEffortCeilingChange?.(strip.key, chip.effort);
+			this.#strip = null;
+			this.#sync();
+			return;
+		}
 		switch (chip.action) {
 			case "assign":
 				if (chip.role) {
@@ -1465,7 +1699,7 @@ export class ModelHubState {
 		} else if (!chain.includes(selector)) chain.push(selector);
 		this.#setFallbackChain(target.role, chain);
 		this.browser.setQuery("");
-		this.#setActiveEntry("roles");
+		this.#setActiveEntry(this.#rowsEntryId);
 		this.#focus = "list";
 		const at = this.#rolesRows.findIndex(
 			row => row.kind === "fallback" && row.role === target.role && row.selector === selector,
@@ -1478,10 +1712,92 @@ export class ModelHubState {
 		this.#sync();
 	}
 
+	/** Add the picked model to the task models and land on its row. */
+	#addTaskModel(item: ModelBrowserItem): void {
+		this.callbacks.onTaskModelChange?.(item.selector, true);
+		this.browser.setQuery("");
+		this.#sync();
+		this.#setActiveEntry(this.#rowsEntryId);
+		this.#focus = "list";
+		const at = this.#rolesRows.findIndex(row => row.kind === "taskModel" && row.entry === item.selector);
+		if (at >= 0) this.#selectRole(at);
+	}
+
+	/** Enter on a task model: make it the `task` role's model, keeping an effort it supports. */
+	#markTaskDefault(entry: string): void {
+		const model = this.taskModelInfo(entry).model;
+		if (!model) return;
+		// A routed entry keeps its `@upstream` pin in the role value.
+		const item = itemOf(model);
+		const upstream = this.#parseFallbackEntry(entry)?.upstream;
+		this.#assignRole(upstream ? { ...item, selector: `${item.selector}@${upstream}` } : item, "task", true);
+	}
+
+	/** `t` on a task model: pick its `task.maxEffortByModel` cap among the efforts it supports. */
+	#openCapStrip(entry: string): void {
+		const { model, capShadowedBy } = this.taskModelInfo(entry);
+		// A cap set above Global wins over the Global entry this strip writes, so it is not editable here.
+		if (!model || capShadowedBy) return;
+		const efforts = getSupportedEfforts(model);
+		if (efforts.length === 0) return;
+		const { key, effort: initial } = this.#taskCapEntry(model);
+		const chips: StripChip[] = [
+			{ label: "no cap", action: "cap" },
+			...efforts.map(effort => ({
+				label: getConfiguredThinkingLevelMetadata(effort).label,
+				action: "cap" as const,
+				effort,
+			})),
+		];
+		const index = chips.findIndex(chip => chip.effort === initial);
+		this.#strip = {
+			kind: "cap",
+			key,
+			item: itemOf(model),
+			chips,
+			index: Math.max(0, index),
+			initial,
+			alsoCaps: this.#alsoCapped(key),
+		};
+	}
+
+	/**
+	 * The `task.maxEffortByModel` entry dispatch applies under `model`'s {@link taskCapKey}. Keys match
+	 * case-insensitively and equal lengths keep key order, so the first spelling naming a known effort
+	 * wins; `t` writes that spelling, since a new key in another case would rank behind it.
+	 */
+	#taskCapEntry(model: Model): TaskCapEntry {
+		const key = taskCapKey(model);
+		const needle = key.toLowerCase();
+		const ceilings = this.source.taskModels?.maxEffortByModel ?? {};
+		for (const candidate of Object.keys(ceilings)) {
+			if (candidate.toLowerCase() !== needle) continue;
+			const effort = parseEffort(ceilings[candidate]);
+			if (effort !== undefined) return { key: candidate, effort };
+		}
+		return { key, effort: undefined };
+	}
+
+	/** Catalog chat models besides `key`'s own whose ceiling `key` sets: it occurs in their `provider/id` and no longer key does. */
+	#alsoCapped(key: string): string[] {
+		const needle = key.toLowerCase();
+		const ceilings = this.source.taskModels?.maxEffortByModel ?? {};
+		const longer = Object.keys(ceilings)
+			.filter(other => other.length > key.length && parseEffort(ceilings[other]) !== undefined)
+			.map(other => other.toLowerCase());
+		const ids: string[] = [];
+		for (const model of this.registry.getAll("chat")) {
+			const id = `${model.provider}/${model.id}`;
+			const lower = id.toLowerCase();
+			if (lower !== needle && lower.includes(needle) && !longer.some(other => lower.includes(other))) ids.push(id);
+		}
+		return ids.sort();
+	}
+
 	#cancelAssign(): void {
 		this.#assigning = null;
 		this.browser.setQuery("");
-		this.#setActiveEntry("roles");
+		this.#setActiveEntry(this.#rowsEntryId);
 		this.#focus = "list";
 	}
 
@@ -1596,15 +1912,15 @@ export class ModelHubState {
 			this.#pickProviderIcon();
 			return;
 		}
-		if (rolesView && (id === "ctrl+left" || id === "ctrl+right")) {
+		if (rolesView && !this.taskView() && (id === "ctrl+left" || id === "ctrl+right")) {
 			this.#switchPreset(id === "ctrl+left" ? -1 : 1);
 			return;
 		}
 		// Option+←/→ (ESC b / ESC f on macOS) step the tab strip on screen.
 		if (id === "alt+left" || id === "alt+b" || id === "alt+right" || id === "alt+f") {
 			const delta = id === "alt+left" || id === "alt+b" ? -1 : 1;
-			if (rolesView) this.#moveRoleTab(delta);
-			else this.#moveModelKind(delta);
+			if (!rolesView) this.#moveModelKind(delta);
+			else if (!this.taskView()) this.#moveRoleTab(delta);
 			return;
 		}
 		// ←/→ switch panes; they never reach the query caret.
@@ -1716,8 +2032,8 @@ export class ModelHubState {
 			index = (index + delta + count) % count;
 			const entry = this.#entries[index];
 			if (entry && !this.#isHopSkipped(entry)) {
-				// Landing on Roles cancels an assignment; other scopes keep it (scoping helps find the model).
-				if (entry.kind === "roles") this.#assigning = null;
+				// Landing on a rows view (Roles, Task models) cancels an assignment; other scopes keep it (scoping helps find the model).
+				if (entry.kind === "roles" || entry.kind === "task") this.#assigning = null;
 				this.#setActiveEntry(entry.id);
 				return;
 			}
@@ -1829,12 +2145,19 @@ export class ModelHubState {
 			case "newRole":
 				this.#strip = { kind: "name", purpose: "role", field: { text: "", cursor: 0 } };
 				return;
+			case "taskModel":
+				this.#markTaskDefault(row.entry);
+				return;
+			case "newTaskModel":
+				this.#assigning = { kind: "taskModel" };
+				this.#startBrowsing();
+				return;
 			case "separator":
 				return;
 		}
 	}
 
-	/** One Roles-view command on the selected row. */
+	/** One rows-view command (Roles or Task models) on the selected row. */
 	runRolesAction(action: RolesAction): void {
 		const row = this.#rolesRows[this.#roleIndex];
 		const role = row?.kind === "role" ? row.role : undefined;
@@ -1851,10 +2174,15 @@ export class ModelHubState {
 					this.#setFallbackChain(row.role, chain);
 					this.#roleIndex = Math.min(this.#roleIndex, Math.max(0, this.#rolesRows.length - 1));
 				} else if (row?.kind === "chainKey") this.#setFallbackChain(row.role, []);
+				else if (row?.kind === "taskModel" && this.taskAllowEditable()) {
+					this.callbacks.onTaskModelChange?.(row.entry, false);
+					this.#sync();
+					this.#roleIndex = Math.min(this.#roleIndex, Math.max(0, this.#rolesRows.length - 1));
+				}
 				return;
 			case "fallback":
 				if (row?.kind === "newFallback") this.#activateRolesRow(row);
-				else if (row && row.kind !== "newRole" && row.kind !== "separator")
+				else if (row && (row.kind === "role" || row.kind === "chainKey" || row.kind === "fallback"))
 					this.#startAssignFallback(row.role, null);
 				return;
 			case "cycle":
@@ -1887,15 +2215,17 @@ export class ModelHubState {
 				return;
 			}
 			case "new":
-				this.#strip = { kind: "name", purpose: "role", field: { text: "", cursor: 0 } };
+				if (this.#rowsEntryId === "task") {
+					if (this.taskAllowEditable()) this.#activateRolesRow({ kind: "newTaskModel" });
+				} else this.#strip = { kind: "name", purpose: "role", field: { text: "", cursor: 0 } };
 				return;
 			case "save":
-				if (this.callbacks.onSavePreset)
+				if (this.callbacks.onSavePreset && this.#rowsEntryId !== "task")
 					this.#strip = { kind: "name", purpose: "preset", field: { text: "", cursor: 0 } };
 				return;
 			case "nextPreset":
 			case "prevPreset":
-				this.#switchPreset(action === "nextPreset" ? 1 : -1);
+				if (this.#rowsEntryId !== "task") this.#switchPreset(action === "nextPreset" ? 1 : -1);
 				return;
 			case "compaction": {
 				if (!this.callbacks.onCompactionPointChange) return;
@@ -1910,6 +2240,7 @@ export class ModelHubState {
 					const target = this.roleThinkingTarget(role);
 					if (target) this.#openThinkingStrip(target.item, role, true, target.scope);
 				} else if (row?.kind === "fallback") this.#openFallbackThinkingStrip(row);
+				else if (row?.kind === "taskModel") this.#openCapStrip(row.entry);
 				return;
 		}
 	}
@@ -1948,9 +2279,10 @@ export class ModelHubState {
 		if (!clicked || clicked.kind === "separator") return;
 		batch(() => {
 			const already = clicked.id === this.#activeEntryId;
-			if (clicked.kind === "roles") this.#assigning = null;
+			const rowsScope = clicked.kind === "roles" || clicked.kind === "task";
+			if (rowsScope) this.#assigning = null;
 			this.#setActiveEntry(clicked.id);
-			if (clicked.kind === "roles") this.#focus = "list";
+			if (rowsScope) this.#focus = "list";
 			if (already && clicked.kind === "provider" && clicked.locked) this.#requestLogin(clicked);
 			this.#bump();
 		});
@@ -2102,8 +2434,9 @@ export class ModelHubState {
 				this.clickSidebarEntry(event.value);
 				return;
 			case "tab":
-				if (rolesView) this.setRoleTab(event.value);
-				else this.setModelKind(event.value);
+				if (rolesView) {
+					this.setRoleTab(event.value);
+				} else this.setModelKind(event.value);
 				return;
 			case "strip": {
 				const strip = this.#strip;
@@ -2166,6 +2499,25 @@ function nameError(name: string, taken: readonly string[]): string | undefined {
 /** A browser row for `model`. */
 function itemOf(model: Model): ModelBrowserItem {
 	return { provider: model.provider, id: model.id, model, selector: `${model.provider}/${model.id}` };
+}
+
+/** A `task.maxEffortByModel` key naming `model`: its `provider/id`, the string a spawn's ceiling is matched against. */
+function taskCapKey(model: Model): string {
+	return `${model.provider}/${model.id}`;
+}
+
+/** A model's own `task.maxEffortByModel` entry: the key `t` writes and the effort set there. */
+interface TaskCapEntry {
+	/** The configured spelling of the model's {@link taskCapKey}, or that key when none is set. */
+	readonly key: string;
+	/** The cap dispatch applies under `key`; undefined when no spelling names a known effort. */
+	readonly effort: Effort | undefined;
+}
+
+/** A cap strip's note counting the other catalog models its key also caps (the preview names them); empty when none. */
+export function capStripReach(alsoCaps: readonly string[]): string {
+	if (alsoCaps.length === 0) return "";
+	return `also caps ${alsoCaps.length} other model${alsoCaps.length === 1 ? "" : "s"}`;
 }
 
 /** Thinking strip chips for `options`. */

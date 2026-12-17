@@ -17,6 +17,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Moved the per-call model allowlist (`task.perCallModelAllow`) from the Settings panel to the Task models entry of `/models` ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
@@ -26,6 +27,7 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Added a Task models entry to the `/models` sidebar: the `task` role with its fallback chain, then the `task.perCallModelAllow` models, where you can add or remove a model, make it the task role's model, set its `task.maxEffortByModel` cap, and see when no chat role grants it ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
