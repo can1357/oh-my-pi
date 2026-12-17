@@ -848,7 +848,7 @@ export class Reconciler {
 			raw = rest;
 		}
 		if (node.kind === "canvas") {
-			const { paint, onMouse: _onMouse, ...common } = raw as Readonly<CanvasProps>;
+			const { paint, ...common } = raw as Readonly<CanvasProps>;
 			const cols = this.#env.cols();
 			// A record described inside a settling block has no canvas watcher: paint once.
 			return { ...common, cols, lines: rec.canvas ? rec.canvas() : paint(cols) };

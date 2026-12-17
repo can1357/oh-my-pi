@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Routed terminal mouse input on `<image onMouse>` to the fitted picture cells and preserved hit targets when fullscreen scrolling clips an image ([#22185](https://github.com/can1357/oh-my-pi/issues/22185), [#23144](https://github.com/can1357/oh-my-pi/pull/23144) by [@Yahiro025](https://github.com/Yahiro025)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

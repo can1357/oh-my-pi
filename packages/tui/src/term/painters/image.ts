@@ -116,6 +116,7 @@ export function paintImage(node: UiNode, cx: PaintContext, label = imageLabel(no
 	if (cx.height === 0) return EMPTY_BLOCK;
 	const picture = imageRows(node, cx, label);
 	const rows = picture?.rows ?? [truncate(label, cx.width)];
+	// Only drawn pictures receive hits; pending rows and text fallbacks stay inert.
 	if (!node.handlers.onMouse || picture?.state !== "image") return { rows };
 	return { rows, hits: [{ node, row: 0, col: 0, width: picture.columns, height: rows.length }] };
 }

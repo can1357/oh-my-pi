@@ -28,8 +28,6 @@ export type UiKind = TspKind | "canvas";
 export interface CanvasProps extends TspCommonProps {
 	/** Rows at `width`; no row may exceed it. */
 	paint: (width: number) => readonly string[];
-	/** Terminal pointer input in zero-based cells relative to the painted content. True consumes it. */
-	onMouse?: (event: MouseEvent) => boolean;
 }
 
 /** Props of a node of kind `K`. */
@@ -59,6 +57,8 @@ export interface UiHandlers {
 	onKey?: (key: KeyEvent) => boolean;
 	/** Bracketed paste into the focused node or a descendant; return true to stop it here. */
 	onPaste?: (paste: PasteEvent) => boolean;
+	/** Terminal pointer input in zero-based cells relative to the painted content (`canvas` and `image`; terminal backend only). True consumes it. */
+	onMouse?: (event: MouseEvent) => boolean;
 }
 
 const HANDLER_NAMES: Readonly<Record<string, true>> = {
@@ -76,6 +76,7 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onEvent: true,
 	onKey: true,
 	onPaste: true,
+	onMouse: true,
 };
 
 /** Props that configure the node rather than its kind. */
@@ -178,7 +179,7 @@ export class UiNode<K extends UiKind = UiKind> {
 	/** Unique per instance; backends derive cache keys and default ids from it. */
 	readonly id = nextNodeId++;
 	readonly kind: K;
-	readonly handlers: UiHandlers & Pick<CanvasProps, "onMouse">;
+	readonly handlers: UiHandlers;
 	/** Raw-key selection of an editor/input; exposed as its ordinary `anchor` prop on both backends. */
 	readonly fieldSelection?: FieldSelection;
 	/** Resolved props: the same object while nothing they read changed. */
@@ -199,7 +200,7 @@ export class UiNode<K extends UiKind = UiKind> {
 		const raw: Record<string, unknown> = {};
 		for (const name in attributes) {
 			if (NODE_FIELDS[name]) continue;
-			if (HANDLER_NAMES[name] || (kind === "image" && name === "onMouse")) handlers[name] = attributes[name];
+			if (HANDLER_NAMES[name]) handlers[name] = attributes[name];
 			// JSX reserves `key` (node identity), `ref` (node callback) and `reveal` (the reveal op);
 			// `propKey`/`propRef`/`propReveal` set those wire props.
 			else if (name === "propKey") raw.key = attributes[name];
@@ -308,7 +309,7 @@ export function derivedNode<K extends UiKind>(
 }
 
 /** Canvas props whose function value is the prop itself, not an accessor. */
-const CANVAS_FN_PROPS: Readonly<Record<string, true>> = { paint: true, onMouse: true };
+const CANVAS_FN_PROPS: Readonly<Record<string, true>> = { paint: true };
 
 /** Whether `value` is a {@link UiNode}. */
 export function isUiNode(value: unknown): value is UiNode {

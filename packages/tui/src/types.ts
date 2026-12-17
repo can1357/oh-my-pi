@@ -86,7 +86,6 @@ export declare namespace JSX {
 	type IntrinsicElements = { [K in Exclude<TspKind, "overlay">]: KindAttributes<TspProps<K>> } & {
 		overlay: KindAttributes<Omit<TspProps<"overlay">, "anchor">> & OverlayAttributes;
 		md: KindAttributes<TspProps<"md">> & MdAttributes;
-		image: KindAttributes<TspProps<"image">> & Pick<CanvasProps, "onMouse">;
-		canvas: Omit<KindAttributes<CanvasProps>, "paint" | "onMouse"> & Pick<CanvasProps, "paint" | "onMouse">;
+		canvas: Omit<KindAttributes<CanvasProps>, "paint"> & Pick<CanvasProps, "paint">;
 	};
 }

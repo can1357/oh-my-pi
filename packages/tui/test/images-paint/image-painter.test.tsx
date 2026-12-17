@@ -190,6 +190,43 @@ test("an image receives mouse input only within its fitted cells, relative to th
 	}
 });
 
+test("a fullscreen image clipped by the viewport still routes hits on its visible rows", async () => {
+	const term = await startProcessDriver();
+	const events: MouseEvent[] = [];
+	const onMouse = (event: MouseEvent) => {
+		events.push(event);
+		return true;
+	};
+	const tail = Array.from({ length: term.driver.rows - 4 }, (_, i) => `tail ${i}`);
+	const surface = createSurface(() => ({
+		main: [<image blob={BLOB} w={100} h={100} max={{ w: "10ch" }} onMouse={onMouse} />, <rows lines={tail} />],
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver: term.driver,
+		theme: () => theme,
+		images: store().seam,
+		screen: () => "fullscreen",
+		separator: () => 0,
+	});
+	try {
+		backend.start();
+		// 10x5 image + (rows - 4) tail rows = rows + 1 total: image row 0 scrolls above the viewport,
+		// image rows 1..4 occupy terminal rows 1..4, and tail starts at terminal row 5.
+		term.feed("\x1b[<0;1;1M");
+		term.feed("\x1b[<32;10;4M");
+		term.feed("\x1b[<0;1;5M");
+		expect(events).toMatchObject([
+			{ action: "press", row: 1, col: 0 },
+			{ action: "drag", row: 4, col: 9 },
+		]);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
 test("a settled block waits for its kitty PNG conversion before going to in-place history (#21150)", async () => {
 	const term = await startProcessDriver({
 		env: { PI_FORCE_IMAGE_PROTOCOL: "kitty", PI_KITTY_PLACEHOLDERS: "1" },

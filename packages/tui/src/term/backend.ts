@@ -551,7 +551,13 @@ export class TermBackend {
 	/** The owed replay releases a dock held at the bottom instead of keeping it there. */
 	#unpin = false;
 	#nextHistoryId = 1;
-	#hits: { readonly hit: Hit; readonly top: number; readonly left: number }[] = [];
+	#hits: {
+		readonly hit: Hit;
+		readonly top: number;
+		readonly left: number;
+		readonly minRow?: number;
+		readonly maxRow?: number;
+	}[] = [];
 	/** Layer stack these hits were painted for; queued reports cannot click through a newly opened modal. */
 	#hitLayer: readonly UiNode[] | undefined;
 	/** The driver lost history: the next frame replays the committed ledger. */
@@ -1099,7 +1105,7 @@ export class TermBackend {
 		const width = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
 		const flush = this.#flushing;
-		const hits: { hit: Hit; top: number; left: number }[] = [];
+		const hits: { hit: Hit; top: number; left: number; minRow?: number; maxRow?: number }[] = [];
 		let cursor: Cell | null = null;
 
 		// The shutdown flush writes the transcript inline: transient layers are no part of it.
@@ -1655,7 +1661,7 @@ export class TermBackend {
 	#composeSession(
 		screenWidth: number,
 		height: number,
-		hits: { hit: Hit; top: number; left: number }[],
+		hits: { hit: Hit; top: number; left: number; minRow?: number; maxRow?: number }[],
 		wheel: boolean,
 	): { rows: string[]; cursor: Cell | null } {
 		let cursor: Cell | null = null;
@@ -1731,7 +1737,9 @@ export class TermBackend {
 				if (row >= 0 && row < window.length) cursor = { row, col: block.cursor.col };
 			}
 			for (const hit of block.hits ?? []) {
-				if (top + hit.row >= 0 && top + hit.row + hit.height <= window.length) hits.push({ hit, top, left: 0 });
+				const minRow = Math.max(0, top + hit.row);
+				const maxRow = Math.min(window.length, top + hit.row + hit.height);
+				if (minRow < maxRow) hits.push({ hit, top, left: 0, minRow, maxRow });
 			}
 		}
 		dropCutImages(window, 0);
@@ -1871,7 +1879,9 @@ export class TermBackend {
 		const firstHit = cover ? cover.firstHit : 0;
 		this.#trackHover(viewportRow, mouse.col, firstHit);
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
-			const { hit, top, left } = this.#hits[i]!;
+			const { hit, top, left, minRow, maxRow } = this.#hits[i]!;
+			if ((minRow !== undefined && viewportRow < minRow) || (maxRow !== undefined && viewportRow >= maxRow))
+				continue;
 			const row = viewportRow - top - hit.row;
 			const col = mouse.col - left - hit.col;
 			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
@@ -1902,7 +1912,9 @@ export class TermBackend {
 	#trackHover(viewportRow: number, column: number, firstHit: number): void {
 		let next: PointerHover | null = null;
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
-			const { hit, top, left } = this.#hits[i]!;
+			const { hit, top, left, minRow, maxRow } = this.#hits[i]!;
+			if ((minRow !== undefined && viewportRow < minRow) || (maxRow !== undefined && viewportRow >= maxRow))
+				continue;
 			const row = viewportRow - top - hit.row;
 			const col = column - left - hit.col;
 			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
