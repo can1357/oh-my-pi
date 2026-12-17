@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- An `<overlay>` can anchor to a node itself (`anchor={{ node, side }}`), so an overlay opened on the layer can sit above a node in another region.
+- An `<overlay>`'s child keyed `end` is drawn at its title row's end in Tern.
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
