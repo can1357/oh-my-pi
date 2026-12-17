@@ -23,6 +23,9 @@ BLOCKING agents return inline.
   - Prefer one agent to investigate + edit.
 {% if batchEnabled %}
 - `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+{% if asyncEnabled %}
+- `wake`: `"each"` (default) delivers each result as it lands; `"all"` batches the call's results: each one that lands waits briefly for the others (a slow one does not hold the rest back), then they deliver as one follow-up, and `wait` returns with the batch. Use `"all"` for a fan-out you only act on jointly. Top level sets the call default; a `tasks[]` item's `wake` overrides it.
+{% endif %}
 {% endif %}
 {% if steps %}
 - `steps`: ordered stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned.
