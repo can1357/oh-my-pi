@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Added support for Xiaomi MiMo text-to-speech (`mimo-v2.5-tts`) through the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
