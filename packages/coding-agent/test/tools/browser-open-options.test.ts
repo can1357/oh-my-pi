@@ -707,8 +707,9 @@ await Promise.withResolvers().promise;`;
 		const second = await tempDir();
 		try {
 			const { invoke, run, open } = browserHost();
+			// A wait keeps running through `beforeClick`, where the second tab opens. Its timeout covers that open.
 			const download = async (name: string, beforeClick = "") =>
-				(await run(name, clickDownload(5000, beforeClick))) as { path: string };
+				(await run(name, clickDownload(beforeClick ? 15_000 : 5000, beforeClick))) as { path: string };
 			const expectSaved = async (name: string, dir: string, content: string, beforeClick?: string) => {
 				expect((await download(name, beforeClick)).path).toBe(path.join(dir, "fixture.bin"));
 				expect(await Bun.file(path.join(dir, "fixture.bin")).text()).toBe(content);
