@@ -96,8 +96,8 @@ export interface OpenRequest {
 	/** Stop a live unit with this identity and start a new one. */
 	replace?: boolean;
 	/**
-	 * Replace a live unit only while it is still this exact generation, kept, and idle (no leases or work in flight);
-	 * otherwise adopt the live unit. Checked atomically with the replacement in the daemon.
+	 * Replace a live unit only while it is still this exact generation, unleased, and idle (no leases or work in
+	 * flight); otherwise adopt the live unit. Checked atomically with the replacement in the daemon.
 	 */
 	replaceIf?: { id: string; generation: string };
 	/** `false` answers once the unit launches; follow with `wait`. Default true. */

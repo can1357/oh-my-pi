@@ -132,8 +132,8 @@ export class ModelWorkerHost<
 	#connectionKey: string | undefined;
 	/** The keep choice of the session using this host (`stt.keepLoaded`), set explicitly by the client. */
 	#keepLoaded: boolean | undefined;
-	/** The last unit this host opened and the daemon connection it talks to: a policy change reaches it without a tunnel. */
-	#lastUnit: { daemon: DaemonClient; unitId: string } | undefined;
+	/** The last unit this host opened, its key, and the daemon connection it talks to: a policy change reaches it without a tunnel. */
+	#lastUnit: { daemon: DaemonClient; unitId: string; key: string } | undefined;
 	/** The daemon client whose reconnect this host watches; survives worker-tunnel teardown until the host terminates. */
 	#daemonWatched: DaemonClient | undefined;
 	#daemonReconnectOff: (() => void) | undefined;
@@ -376,8 +376,12 @@ export class ModelWorkerHost<
 	 * has leased it by the time the call arrives.
 	 */
 	async #unkeepReplacedUnit(open: Connection): Promise<void> {
-		if (open.capability < SPEECH_MODULE_VERSION || !open.kept) return;
-		if (await this.#callKeep(open.daemon, open.unitId, false, open.lease ? 1 : 0)) open.kept = false;
+		if (open.capability < SPEECH_MODULE_VERSION) return;
+		// Drain any in-flight keep alignment on this connection first: it may have made the unit persistent.
+		await open.serial.run(async () => {
+			if (!open.kept) return;
+			if (await this.#callKeep(open.daemon, open.unitId, false, open.lease ? 1 : 0)) open.kept = false;
+		});
 	}
 
 	async #dispose(open: Connection): Promise<void> {
@@ -453,8 +457,13 @@ export class ModelWorkerHost<
 			throw new Error(`${this.#options.name} worker connection superseded`);
 		}
 		// Remember the unit before attaching: if attach fails, a later keep change (or daemon reconnect) can still
-		// unpin a unit this host opened but never tunneled to.
-		this.#lastUnit = { daemon, unitId: unit.id };
+		// unpin a unit this host opened but never tunneled to. A retained unit from a failed attach under another
+		// key has no connection left to trigger rollover teardown, so unkeep it when moving to this key.
+		const previous = this.#lastUnit;
+		this.#lastUnit = { daemon, unitId: unit.id, key };
+		if (previous && previous.key !== key && previous.unitId !== unit.id) {
+			await this.#callKeep(previous.daemon, previous.unitId, false, 0);
+		}
 		let tunnel: DaemonTunnel;
 		try {
 			tunnel = await daemon.attach(unit.id);
@@ -497,12 +506,12 @@ export class ModelWorkerHost<
 	}
 
 	/**
-	 * A newer client opening an idle kept worker spawned by an older build returns a conditional replacement for
-	 * it: the worker runs the spawning client's code and may not know the models or messages this build uses. The
-	 * daemon rechecks the unit generation and idle state atomically, so a unit that became leased or replaced in
-	 * the meantime is adopted as it is. An absent spawn build is legacy too: an idle worker from a pre-feature
-	 * client is replaced instead of remaining pinned without warm support. Answers undefined when the daemon
-	 * speaks an older speech protocol or the worker is not stale.
+	 * A keep-loaded client opening an idle worker spawned by an older build — already kept, or lease-held and about
+	 * to become persistent — returns a conditional replacement for it: the worker runs the spawning client's code
+	 * and may drop the `warm` message this build sends. The daemon rechecks the unit generation and idle state
+	 * atomically, so a unit that became leased or replaced in the meantime is adopted as it is. An absent spawn
+	 * build is legacy too: a pre-feature worker is replaced instead of remaining pinned without warm support.
+	 * Answers undefined when the daemon speaks an older speech protocol or the worker is not stale.
 	 */
 	async #shouldReplace(daemon: DaemonClient, key: string, capability: number): Promise<OpenRequest["replaceIf"]> {
 		if (this.#options.smoke || capability < SPEECH_MODULE_VERSION) return undefined;
@@ -516,7 +525,7 @@ export class ModelWorkerHost<
 					unit.state !== "failed" &&
 					unit.state !== "stopping" &&
 					unit.state !== "starting" &&
-					unit.policy.hold === "persist" &&
+					(unit.policy.hold === "persist" || this.#keepLoaded === true) &&
 					unit.leases === 0,
 			);
 			if (!existing) return undefined;

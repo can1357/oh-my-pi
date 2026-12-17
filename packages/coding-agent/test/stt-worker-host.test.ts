@@ -68,9 +68,11 @@ function fakeDaemon(
 		build?: string;
 		units?: UnitSnapshot[];
 		keepGate?: Promise<void>;
+		keepReplyGate?: Promise<void>;
 		openGate?: Promise<void>;
 		attachGate?: Promise<void>;
 		attachError?: Error;
+		attachFailures?: number;
 		unknownBuild?: boolean;
 	} = {},
 ): FakeDaemon {
@@ -80,6 +82,7 @@ function fakeDaemon(
 	const units = new Map<string, UnitSnapshot>();
 	const leaseUnits = new Map<string, string>();
 	const tunnels: FakeTunnel[] = [];
+	let attachFailures = options.attachFailures ?? 0;
 	const welcome: DaemonWelcome = {
 		v: 1,
 		daemon: { pid: 1, build: daemonBuildId(), startedAt: 0 },
@@ -182,12 +185,17 @@ function fakeDaemon(
 				if (current && typeof keepLoaded === "boolean") {
 					current.policy = { ...current.policy, hold: keepLoaded ? "persist" : "leases" };
 				}
+				await options.keepReplyGate;
 				return { applied: true };
 			}
 			throw new Error(`unexpected speech method ${module}/${method}`);
 		},
 		attach: async (unitId: string) => {
 			await options.attachGate;
+			if (attachFailures > 0) {
+				attachFailures--;
+				throw new Error("attach failed");
+			}
 			if (options.attachError) throw options.attachError;
 			return tunnelFor(snapshot({ id: unitId }));
 		},
@@ -233,9 +241,11 @@ function startClient(options?: {
 	build?: string;
 	units?: UnitSnapshot[];
 	keepGate?: Promise<void>;
+	keepReplyGate?: Promise<void>;
 	openGate?: Promise<void>;
 	attachGate?: Promise<void>;
 	attachError?: Error;
+	attachFailures?: number;
 	unknownBuild?: boolean;
 }): SttClient {
 	if (options) fake = fakeDaemon(options);
@@ -553,6 +563,81 @@ describe("speech worker host", () => {
 		} finally {
 			envSpy.mockRestore();
 		}
+	}, 30_000);
+
+	it("drains a pending keep(true) alignment before rollover unkeeps the old unit", async () => {
+		const replyGate = Promise.withResolvers<void>();
+		const client = startClient({ keepReplyGate: replyGate.promise });
+		let env: Record<string, string> = { PI_TINY_DTYPE: "q8" };
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			client.syncKeepLoaded(false);
+			await client.ping(5_000);
+			expect(fake.units.get("u1")?.policy.hold).toBe("leases");
+
+			// The daemon applied keep(true), but its reply is still in flight when rollover starts.
+			client.syncKeepLoaded(true);
+			for (let i = 0; i < 4 && fake.keepCalls.length === 0; i++) await yieldMacrotask();
+			expect(fake.units.get("u1")?.policy.hold).toBe("persist");
+
+			env = { PI_TINY_DTYPE: "fp32" };
+			const ping = client.ping(5_000);
+			await yieldMacrotask();
+			expect(fake.keepCalls).not.toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
+
+			replyGate.resolve();
+			await ping;
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
+			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
+			expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
+			await client.terminate();
+		} finally {
+			envSpy.mockRestore();
+		}
+	}, 30_000);
+
+	it("unkeeps a retained unit from a failed attach when retrying under a different key", async () => {
+		const client = startClient({ attachFailures: 1 });
+		let env: Record<string, string> = { PI_TINY_DTYPE: "q8" };
+		const envSpy = vi.spyOn(titleClientModule, "tinyWorkerEnv").mockImplementation(() => env);
+		try {
+			client.syncKeepLoaded(true);
+			await expect(client.ping(5_000)).rejects.toThrow("attach failed");
+			await yieldMacrotask();
+			expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "persist" } });
+
+			env = { PI_TINY_DTYPE: "fp32" };
+			await client.ping(5_000);
+			expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 0 });
+			expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
+
+			client.syncKeepLoaded(false);
+			for (let i = 0; i < 4; i++) await yieldMacrotask();
+			expect(fake.units.get("u2")?.policy.hold).toBe("leases");
+			await client.terminate();
+		} finally {
+			envSpy.mockRestore();
+		}
+	}, 30_000);
+
+	it("replaces an idle lease-held worker from an unknown build only when about to keep it", async () => {
+		const stale = snapshot({
+			id: "u1",
+			generation: "g1",
+			leases: 0,
+			policy: { hold: "leases", idleMs: 15 * 60_000, onIdle: "stop", restart: "no", survive: "none" },
+		});
+		const transient = startClient({ units: [stale], unknownBuild: true });
+		transient.syncKeepLoaded(false);
+		await transient.ping(5_000);
+		expect(fake.openRequests[0]?.replaceIf).toBeUndefined();
+		await transient.terminate();
+
+		const client = startClient({ units: [stale], unknownBuild: true });
+		client.syncKeepLoaded(true);
+		await client.ping(5_000);
+		expect(fake.openRequests[0]?.replaceIf).toEqual({ id: "u1", generation: "g1" });
+		await client.terminate();
 	}, 30_000);
 
 	it("does not send a queued warm request aborted while its open is pending", async () => {

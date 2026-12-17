@@ -299,6 +299,52 @@ describe("daemon speech keepLoaded", () => {
 		expect(() => process.kill(pid, 0)).not.toThrow();
 	}, 30_000);
 
+	it("replaces an idle lease-held unit when the generation matches and adopts it once leased", async () => {
+		const { table, client } = await startTable();
+		const opened = await open(table, client, false, SHORT_IDLE_MS);
+		const pid = opened.unit.pids[0]!;
+		await table.release(client, opened.lease!);
+		const inspected = unitById(table, opened.unit.id);
+		expect(inspected).toMatchObject({ leases: 0, policy: { hold: "leases" } });
+
+		const replacing = connection();
+		const result = await table.open(replacing, {
+			kind: "speech",
+			scope: GLOBAL_SCOPE,
+			key: KEY,
+			params: params(true),
+			policy: { idleMs: SHORT_IDLE_MS },
+			replaceIf: { id: inspected.id, generation: inspected.generation },
+		});
+
+		expect(result.created).toBe(true);
+		expect(result.unit.id).not.toBe(inspected.id);
+		expect(result.unit.policy.hold).toBe("persist");
+		expect(() => process.kill(pid, 0)).toThrow();
+		const replacementPid = result.unit.pids[0]!;
+		await table.release(replacing, result.lease!);
+
+		// Once another client holds a lease on an idle lease-held unit, the same condition adopts it.
+		const other = connection();
+		const leased = await table.open(other, {
+			kind: "speech",
+			scope: GLOBAL_SCOPE,
+			key: KEY,
+			params: params(false),
+		});
+		const busyInspected = unitById(table, leased.unit.id);
+		const late = await table.open(connection(), {
+			kind: "speech",
+			scope: GLOBAL_SCOPE,
+			key: KEY,
+			params: params(true),
+			replaceIf: { id: busyInspected.id, generation: busyInspected.generation },
+		});
+		expect(late.created).toBe(false);
+		expect(late.unit.id).toBe(busyInspected.id);
+		expect(() => process.kill(replacementPid, 0)).not.toThrow();
+	}, 30_000);
+
 	it("blocks conditional keep(false) when another client holds more leases than maxLeases", async () => {
 		const { table, client } = await startTable();
 		const opened = await open(table, client, true, SHORT_IDLE_MS);

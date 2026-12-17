@@ -1390,7 +1390,7 @@ export class UnitTable {
 		};
 	}
 
-	/** Whether a conditional replacement still targets the same live, kept, idle unit generation. */
+	/** Whether a conditional replacement still targets the same live, unleased, idle unit generation. */
 	#matchesReplaceIf(entry: UnitEntry, condition: OpenRequest["replaceIf"]): boolean {
 		if (!condition) return false;
 		const snapshot = entry.snapshot;
@@ -1400,7 +1400,6 @@ export class UnitTable {
 			!isTerminal(snapshot.state) &&
 			snapshot.state !== "stopping" &&
 			snapshot.state !== "starting" &&
-			snapshot.policy.hold === "persist" &&
 			entry.leases.size === 0 &&
 			!this.#busy(entry)
 		);
