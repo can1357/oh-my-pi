@@ -29,6 +29,8 @@ export function spotlightAllowed(
 export interface CreateSpotlightClientOptions {
 	/** Provider of the session's model, read per request; omitted outside a session. */
 	sessionProvider?: () => string | undefined;
+	/** The agent session id, read per request; omitted outside a session. */
+	sessionId?: () => string | undefined;
 	/** Defaults to a {@link StencilCredential} on the stored stencil.so login. */
 	credential?: StencilCredential;
 	/** Defaults to `spotlight.timeoutMs`. */
@@ -47,6 +49,7 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		timeoutMs: options.timeoutMs ?? cfgSpotlightTimeoutMs.get(settings),
 		credential: options.credential,
 		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
+		sessionId: options.sessionId,
 		storage: settings.getStorage(),
 	});
 }
