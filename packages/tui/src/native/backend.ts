@@ -156,6 +156,8 @@ function toUiEvent(
 			return { type: "undo", key };
 		case "send":
 			return { type: "send", key, text: event.text };
+		case "hold":
+			return { type: "hold", key, held: event.key, on: event.on };
 		case "focus":
 			return { type: "focus", key };
 		default:

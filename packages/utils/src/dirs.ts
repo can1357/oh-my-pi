@@ -38,6 +38,12 @@ export const VERSION: string = packageJson.version;
 /** Default User-Agent header string (e.g. "omp/17.2.12") */
 export const USER_AGENT = `omp/${VERSION}`;
 
+/**
+ * omp's identity with its platform in release-asset naming, `omp/<version> (<os>-<arch>)`
+ * (e.g. "omp/17.2.12 (darwin-arm64)", "omp/17.2.12 (windows-x64)").
+ */
+export const CLIENT_IDENTITY = `${USER_AGENT} (${process.platform === "win32" ? "windows" : process.platform}-${process.arch})`;
+
 /** Minimum Bun version */
 export const MIN_BUN_VERSION: string = packageJson.engines.bun.replace(/[^0-9.]/g, "");
 

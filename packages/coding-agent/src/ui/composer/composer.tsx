@@ -551,7 +551,11 @@ export class Composer {
 	#typedRichText: ParseTypedRichTextOptions | undefined;
 	#autocomplete: AutocompleteProvider | undefined;
 	readonly #actionHandlers: ComposerActionHandler[] = [];
-	#spaceHold: SpaceHoldGesture | undefined;
+	readonly #spaceHold = signal<SpaceHoldGesture | undefined>(undefined);
+	/** What the last key typed as a push-to-talk candidate, while the draft and caret stay as it left them. */
+	#holdTyped:
+		| { readonly key: string; readonly length: number; readonly revision: number; readonly cursor: number }
+		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
 	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
@@ -1674,21 +1678,31 @@ export class Composer {
 	}
 
 	/**
-	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held by their auto-repeat
-	 * cadence start `handler`; `undefined` turns it off.
+	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held start `handler`, by their
+	 * auto-repeat cadence or, where the terminal reports holds (Tern), by its `hold` events;
+	 * `undefined` turns it off.
 	 */
 	setSpaceHold(keys: readonly string[], handler: SpaceHoldHandler | undefined): void {
+		this.#spaceHold.peek()?.dispose();
 		if (!handler) {
-			this.#spaceHold?.dispose();
-			this.#spaceHold = undefined;
+			this.#spaceHold.set(undefined);
 			return;
 		}
-		this.#spaceHold ??= new SpaceHoldGesture(
+		const hold = new SpaceHoldGesture(
 			count => this.deleteBeforeCursor(count),
 			() => !this.#jump && !this.completing() && (this.vimMode() === null || this.vimMode() === "insert"),
 		);
-		this.#spaceHold.keys = keys;
-		this.#spaceHold.handler = handler;
+		hold.keys = keys;
+		hold.handler = handler;
+		this.#spaceHold.set(hold);
+	}
+
+	/** A terminal-reported hold of `key` starts: take back what its press typed, if nothing changed since. */
+	#untypeHeld(key: string): void {
+		const typed = this.#holdTyped;
+		this.#holdTyped = undefined;
+		if (typed?.key === key && typed.revision === this.#revision && typed.cursor === this.#cursor())
+			this.deleteBeforeCursor(typed.length);
 	}
 
 	// ─── Dictation target ───────────────────────────────────────────────────
@@ -2567,7 +2581,8 @@ export class Composer {
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
-		const hold = this.#spaceHold;
+		this.#holdTyped = undefined;
+		const hold = this.#spaceHold.peek();
 		if (hold) {
 			const typed = holdText(key);
 			const step = hold.process(key.id, typed?.length ?? 0);
@@ -2580,6 +2595,13 @@ export class Composer {
 				const len = this.#text().length;
 				const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
 				hold.recordTyped(took ? typed.length : 0);
+				if (took)
+					this.#holdTyped = {
+						key: key.id,
+						length: typed.length,
+						revision: this.#revision,
+						cursor: this.#cursor(),
+					};
 				return true;
 			}
 		}
@@ -3467,12 +3489,14 @@ export class Composer {
 					return kind === "btw" ? undefined : kind;
 				}}
 				sendable={() => this.#nativeSendable()}
+				hold={() => this.#spaceHold()?.holdKeys()}
 				term={fieldTerm}
 				onEdit={event => this.#onEdit(event)}
 				onUndo={() => this.undo()}
 				onKey={key => this.#onKey(key)}
 				onPaste={paste => this.#onPaste(paste)}
 				onSend={text => this.#send(text)}
+				onHold={event => this.#spaceHold.peek()?.hold(event.held, event.on, key => this.#untypeHeld(key))}
 			/>
 		);
 
