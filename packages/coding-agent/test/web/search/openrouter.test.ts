@@ -90,6 +90,31 @@ describe("OpenRouter grounded search", () => {
 		expect(providers).toEqual([openRouterRouting, pin]);
 	});
 
+	it("ignores non-provider chat overrides without losing search routing or grounding", async () => {
+		const openRouterRouting = { only: ["host-a"] };
+		const extraBody = {
+			model: "other/model",
+			models: ["fallback/model"],
+			temperature: 0.5,
+			messages: [{ role: "user", content: "other query" }],
+			plugins: [{ id: "response-healing" }],
+			stream: true,
+			stream_options: { include_usage: true },
+		};
+		await search(
+			async (_, init) => {
+				expect(JSON.parse(String(init?.body))).toEqual({
+					model: "vendor/selected-grounding-model",
+					messages: [{ role: "user", content: "ground this answer" }],
+					plugins: [{ id: "web", max_results: 7 }],
+					provider: openRouterRouting,
+				});
+				return Response.json({ choices: [{ message: { content: "Grounded answer" } }] });
+			},
+			{ openRouterRouting, extraBody },
+		);
+	});
+
 	it("honors case-insensitive app header overrides and explicit cache opt-in", async () => {
 		const headers = {
 			"x-openrouter-title": "Custom App",
