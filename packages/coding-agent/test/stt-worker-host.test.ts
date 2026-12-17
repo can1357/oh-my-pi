@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, withTimeout } from "@oh-my-pi/pi-utils";
 import * as daemonClientModule from "../src/daemon/client";
 import { daemonBuildId } from "../src/daemon/build";
 import {
@@ -32,15 +32,16 @@ import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
 
 type ChildProcess = Bun.Subprocess<"ignore", "ignore", "pipe">;
 
+const stillRunning = new Error("child still running");
+
 /** The child's exit code, or null if it is still running after `ms`. */
 async function exitedWithin(proc: ChildProcess, ms: number): Promise<number | null> {
 	// Observing that a live process stays alive has no event to await; only a real clock window can prove it.
-	const { promise, resolve } = Promise.withResolvers<null>();
-	const timer = setTimeout(() => resolve(null), ms);
 	try {
-		return await Promise.race([proc.exited, promise]);
-	} finally {
-		clearTimeout(timer);
+		return await withTimeout(proc.exited, ms, stillRunning);
+	} catch (error) {
+		if (error === stillRunning) return null;
+		throw error;
 	}
 }
 
@@ -758,6 +759,43 @@ describe("speech worker host", () => {
 		for (let i = 0; i < 4; i++) await yieldMacrotask();
 		expect(fake.keepCalls).toEqual([]);
 		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "persist" } });
+	}, 30_000);
+
+	it("unkeeps a pending open invalidated by a daemon reconnect after keep was disabled, keeping it when still enabled", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ openGate: gate.promise });
+		client.syncKeepLoaded(true);
+		const lost = vi.fn();
+		client.onWorkerLost(lost);
+		const warm = client.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
+		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await yieldMacrotask();
+		expect(fake.openRequests).toHaveLength(1);
+
+		// Keep is disabled while the daemon restarts under the pending open; the open then lands on the successor.
+		client.syncKeepLoaded(false);
+		fake.reconnect();
+		expect(await warm).toBe(false);
+		expect(lost).toHaveBeenCalledTimes(1);
+
+		gate.resolve();
+		for (let i = 0; i < 6; i++) await yieldMacrotask();
+		expect(fake.keepCalls).toContainEqual({ keepLoaded: false, unitId: "u1", maxLeases: 1 });
+		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
+		await client.terminate();
+
+		// With keep still enabled across the reconnect, the late open stays persisted for the reconnect warm.
+		const keepGate = Promise.withResolvers<void>();
+		const keptClient = startClient({ openGate: keepGate.promise });
+		keptClient.syncKeepLoaded(true);
+		const keptWarm = keptClient.warmModel("gigaam-multilingual-v2", { keepLoaded: true }).catch(() => false);
+		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await yieldMacrotask();
+		fake.reconnect();
+		expect(await keptWarm).toBe(false);
+		keepGate.resolve();
+		for (let i = 0; i < 6; i++) await yieldMacrotask();
+		expect(fake.keepCalls).toEqual([]);
+		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "persist" } });
+		await keptClient.terminate();
 	}, 30_000);
 
 	it("does not send a queued warm request aborted while its open is pending", async () => {

@@ -600,9 +600,13 @@ export class ModelWorkerHost<
 	/** The tunnel failed or closed under live work: settle everything and reconnect on next use. */
 	#lost(error: Error): void {
 		const connection = this.#connection;
+		const superseded = this.#generation;
 		this.#connection = null;
 		this.#connectionKey = undefined;
 		this.#generation++;
+		// An open that retries on the successor daemon after keep was disabled must still unkeep when it lands;
+		// with keep still enabled, the late open stays persisted for the reconnect warm.
+		if (connection && this.#keepLoaded === false) this.#releaseKeepGenerations.add(superseded);
 		this.#failAll(error, false);
 		void connection?.then(open => this.#dispose(open)).catch(() => {});
 	}
