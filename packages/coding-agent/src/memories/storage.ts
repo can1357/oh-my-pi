@@ -6,6 +6,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	initializeSqliteSchema,
 	isEnotdir,
+	isSqliteBusyError,
 	logger,
 	resolveEquivalentPath,
 	standardizeProjectPath,
@@ -277,17 +278,27 @@ export function openMemoryDb(dbPath: string): Database {
 	try {
 		// Install the busy handler BEFORE any lock-taking statement. See #2421.
 		db.exec("PRAGMA busy_timeout = 5000");
-		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-		initializeSqliteSchema(db, () => {
-			db.exec(MEMORY_SCHEMA);
-			const columns = db.prepare<{ name: string }, []>("PRAGMA table_info(threads)").all();
-			if (!columns.some(column => column.name === "source_cwd")) {
-				db.run("ALTER TABLE threads ADD COLUMN source_cwd TEXT");
+		for (let attempt = 0; ; attempt++) {
+			try {
+				db.run("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+				initializeSqliteSchema(db, () => {
+					db.exec(MEMORY_SCHEMA);
+					const columns = db.prepare<{ name: string }, []>("PRAGMA table_info(threads)").all();
+					if (!columns.some(column => column.name === "source_cwd")) {
+						db.run("ALTER TABLE threads ADD COLUMN source_cwd TEXT");
+					}
+					if (!columns.some(column => column.name === "source_common_dir")) {
+						db.run("ALTER TABLE threads ADD COLUMN source_common_dir TEXT");
+					}
+				});
+				break;
+			} catch (error) {
+				// Journal-mode changes can report BUSY immediately while another process
+				// initializes the same file, despite the connection's busy timeout.
+				if (!isSqliteBusyError(error) || attempt >= 50) throw error;
+				Bun.sleepSync(100);
 			}
-			if (!columns.some(column => column.name === "source_common_dir")) {
-				db.run("ALTER TABLE threads ADD COLUMN source_common_dir TEXT");
-			}
-		});
+		}
 	} catch (error) {
 		db.close();
 		throw error;
@@ -424,13 +435,14 @@ export function registerCurrentSessionScope(db: Database, cwd: string): MemorySc
 	const scope = normalizeScopeCwd(cwd);
 	if (scope === cwd) return [];
 	const move: MemoryScopeMove = { from: cwd, to: scope, source: cwd, fromSyntheticScope: true };
+	recordLearnedCapture(db, cwd);
 	return finishScopeMoves(db, [move], new Map([[move, commonDirOf(cwd) ?? null]]));
 }
 
 /** Remember where a captured lesson was filed even when its originating session is not indexed as a thread. */
-export function recordLearnedCapture(db: Database, cwd: string): void {
+export function recordLearnedCapture(db: Database, cwd: string, scope = normalizeScopeCwd(cwd)): void {
 	db.prepare("INSERT OR IGNORE INTO learned_captures (cwd, source_cwd, source_common_dir) VALUES (?, ?, ?)").run(
-		normalizeScopeCwd(cwd),
+		scope,
 		cwd,
 		commonDirOf(cwd) ?? null,
 	);

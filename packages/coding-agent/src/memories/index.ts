@@ -1668,27 +1668,31 @@ export async function saveLearnedLesson(
 		// own processes, so the write also holds a lock across processes.
 		const run = (learnedWriteChains.get(initialFilePath) ?? Promise.resolve()).then(async () => {
 			let filePath = initialFilePath;
+			let writtenScope = scope;
 			let appended = false;
 			while (!appended) {
 				await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
 				await withFileLock(filePath, async () => {
 					// A startup may finish evacuating this scope while the writer waits. Never
 					// recreate the old file; retry against the capture's current memory root.
-					const currentFilePath = path.join(getMemoryRoot(agentDir, cwd), LEARNED_LESSONS_FILE);
+					const currentScope = normalizeScopeCwd(cwd);
+					const currentFilePath = path.join(getMemoryRootForScope(agentDir, currentScope), LEARNED_LESSONS_FILE);
 					if (currentFilePath !== filePath) {
 						filePath = currentFilePath;
+						writtenScope = currentScope;
 						return;
 					}
 					await appendLearnedLine(filePath, line);
 					appended = true;
 				});
 			}
+			return writtenScope;
 		});
 		const guarded = run.catch(() => {});
 		learnedWriteChains.set(initialFilePath, guarded);
 		try {
-			await run;
-			recordLearnedCapture(db, cwd);
+			const writtenScope = await run;
+			recordLearnedCapture(db, cwd, writtenScope);
 		} finally {
 			// Drop the entry once this write is the chain tail, so the map does not
 			// retain one promise per distinct memory root for the process lifetime.
@@ -1792,17 +1796,40 @@ function mergeLearnedSections(targetText: string, sourceText: string): string {
 			target.splice(insertion, 0, inserted);
 			continue;
 		}
-		// Prepending oldest-to-newest preserves each source section's chronology while
-		// keeping its bullets under the heading that qualifies them.
-		for (const line of source.lines.toReversed()) {
+		// Prepending oldest-to-newest preserves chronology. Contiguous prose directly
+		// above a bullet qualifies that lesson and travels with it, ahead of the
+		// qualifier attached to the target's first bullet.
+		const proseWithLessons = new Set<number>();
+		for (let sourceIndex = source.lines.length - 1; sourceIndex >= 0; sourceIndex--) {
+			const line = source.lines[sourceIndex];
 			if (!isLesson(line)) continue;
+			let qualifierStart = sourceIndex;
+			while (
+				qualifierStart > 0 &&
+				!isLesson(source.lines[qualifierStart - 1]) &&
+				source.lines[qualifierStart - 1].trim()
+			) {
+				qualifierStart--;
+			}
+			for (let index = qualifierStart; index < sourceIndex; index++) proseWithLessons.add(index);
 			const duplicate = existing.lines.findIndex(candidate => isLesson(candidate) && candidate.trim() === line);
 			if (duplicate >= 0) existing.lines.splice(duplicate, 1);
+			const qualifiers = source.lines
+				.slice(qualifierStart, sourceIndex)
+				.filter(item => !existing.lines.includes(item));
 			const firstBullet = existing.lines.findIndex(isLesson);
-			if (firstBullet === -1) existing.lines.push(line);
-			else existing.lines.splice(firstBullet, 0, line);
+			if (firstBullet === -1) {
+				existing.lines.push(...qualifiers, line);
+				continue;
+			}
+			let insertion = firstBullet;
+			while (insertion > 0 && !isLesson(existing.lines[insertion - 1]) && existing.lines[insertion - 1].trim()) {
+				insertion--;
+			}
+			existing.lines.splice(insertion, 0, ...qualifiers, line);
 		}
-		for (const line of source.lines) {
+		for (const [index, line] of source.lines.entries()) {
+			if (proseWithLessons.has(index)) continue;
 			if (!isLesson(line) && line.trim() && !existing.lines.includes(line)) existing.lines.push(line);
 		}
 	}
