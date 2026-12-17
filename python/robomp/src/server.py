@@ -401,9 +401,7 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             repo_full = str((payload.get("repository") or {}).get("full_name") or "")
             if repo_full and repo_full in cfg.repo_allowlist:
                 try:
-                    await asyncio.to_thread(
-                        issue_index.ingest_webhook_payload, db, repo_full, x_github_event, payload
-                    )
+                    await asyncio.to_thread(issue_index.ingest_webhook_payload, db, repo_full, x_github_event, payload)
                 except Exception:
                     log.exception("issue index webhook ingest failed", extra={"repo": repo_full})
 
@@ -411,7 +409,12 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             row = db.find_issue_by_pr(repo_full, pr_number)
             return row.key if row else None
 
-        decision = github_events.route(
+        # `route()` may invoke `resolve_issue_from_pr`, which reads the shared
+        # SQLite connection (`find_issue_by_pr`) behind the blocking
+        # `Database._lock`. Run the whole routing pass in a worker thread so a
+        # lock held by a reconcile worker cannot stall the event loop.
+        decision = await asyncio.to_thread(
+            github_events.route,
             x_github_event,
             payload,
             allowlist=cfg.repo_allowlist,
@@ -441,7 +444,9 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
             elif x_github_event == "issues" and str(payload.get("action") or "") == "closed":
                 cancel_reason = "externally_closed"
             if cancel_reason is not None:
-                cancelled = db.cancel_pending_closure(decision.issue_key, reason=cancel_reason)
+                # Same reasoning as above: the DAO takes `Database._lock`, so
+                # keep it off the event loop.
+                cancelled = await asyncio.to_thread(db.cancel_pending_closure, decision.issue_key, reason=cancel_reason)
                 if cancelled:
                     log.info(
                         "autoclose cancelled",
@@ -490,7 +495,10 @@ def create_app(settings: Settings | None = None, *, pool_factory: _PoolFactory =
                 contributor=cfg.rate_limit_contributor,
             )
             since = iso_seconds_ago(cfg.rate_limit_window_seconds)
-            admission = db.admit_submission(
+            # `admit_submission` takes `Database._lock`; offload like the other
+            # webhook DB calls so a contended lock cannot stall the loop.
+            admission = await asyncio.to_thread(
+                db.admit_submission,
                 delivery_id=x_github_delivery,
                 login=submitter,
                 repo=decision.repo,
