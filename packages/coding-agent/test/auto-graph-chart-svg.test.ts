@@ -2118,6 +2118,65 @@ describe("chart width", () => {
 		}
 	});
 
+	it("keeps distinguishing endings in share-chart legend labels", () => {
+		const names = [1, 2, 3, 4].map(pool => `PRODUCTION SUCCESSFUL REQUESTS FOR WORKER POOL 0${pool}`);
+		const table = analyzeTable(
+			["Category", "Count"],
+			[...names.map((name, at) => [name, String((at + 1) * 100_000)]), ["Total", "1,000,000"]],
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec);
+		for (const name of names) expect(wide).toContain(`>${name}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const labels = [...svg.matchAll(/<text ([^>]*)>(PRODUCTION[^<]*)<\/text>/g)].map(([, attrs, content]) => ({
+			x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
+			content: content!,
+		}));
+		expect(labels).toHaveLength(4);
+		expect(new Set(labels.map(label => label.content)).size).toBe(4);
+		for (const [at, label] of labels.entries()) {
+			const width = [...label.content].reduce((sum, char) => sum + (char === "…" ? 1 : 0.64), 0) * 13;
+			expect(label.x + width).toBeLessThanOrEqual(320);
+			expect(label.content.endsWith(`0${at + 1}`)).toBe(true);
+		}
+	});
+
+	it("aligns status-matrix headings with their dots on caller-supplied heatmaps", () => {
+		const services = Array.from({ length: 6 }, (_, row) => `A very long service name for worker ${row}`);
+		const table = analyzeTable(
+			["Service", ...Array.from({ length: 8 }, (_, at) => `M${at + 1}`)],
+			services.map((service, row) => [
+				service,
+				...Array.from({ length: 8 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			matrix: [
+				{ name: "Layout", statuses: services.map((_, row) => (row % 2 === 0 ? "good" : "bad")) },
+				{ name: "ABI", statuses: services.map((_, row) => (row % 2 === 0 ? "bad" : "good")) },
+			],
+		};
+		for (const width of [400, 720]) {
+			const svg = renderChartSvg(spec, { width });
+			const headings = [...svg.matchAll(/<text ([^>]*)>(Layout|ABI)<\/text>/g)].map(([, attrs, content]) => ({
+				x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
+				content: content!,
+			}));
+			const dots = [
+				...svg.matchAll(/<circle cx="([\d.]+)" cy="[\d.]+" r="4.5" fill="var\(--(?:success|error)\)"/g),
+			].map(([, cx]) => Number(cx));
+			expect(dots.length).toBeGreaterThanOrEqual(2);
+			expect(Math.abs(headings.find(heading => heading.content === "Layout")!.x - dots[0]!)).toBeLessThan(0.2);
+			expect(Math.abs(headings.find(heading => heading.content === "ABI")!.x - dots[services.length]!)).toBeLessThan(
+				0.2,
+			);
+		}
+	});
+
 	it("fits an interior line peak callout to the narrow plot", () => {
 		const table = analyzeTable(
 			["Date", "Buffer retained", "Heap retained"],

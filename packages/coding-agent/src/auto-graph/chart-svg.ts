@@ -3223,7 +3223,12 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		// Factors name what they are factors of, where every group compares with a row of one name (`vs bash`).
 		const bases = new Set((spec.reference ?? []).map(at => clip(memberName(spec, at), 24)));
 		const versus = factorNoted && bases.size === 1 ? [`vs ${[...bases][0]}`] : [];
-		return { height: bottom + 4, body: parts.join(""), notes: ["scaled per column", ...versus] };
+		return {
+			height: bottom + 4,
+			body: parts.join(""),
+			notes: ["scaled per column", ...versus],
+			labelWidth: layout.width,
+		};
 	}
 	const logShade = logShaded(all);
 	const outlined =
@@ -3247,7 +3252,7 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 					),
 					high: formatValue(Math.max(...all), series[0]!.dim, series[0]!.unit),
 				};
-	return { height: bottom + 4, body: parts.join(""), notes, ramp };
+	return { height: bottom + 4, body: parts.join(""), notes, ramp, labelWidth: layout.width };
 }
 
 /** A table of rivals, with written figures above bars that compare within each measure. */
@@ -4251,7 +4256,9 @@ function drawShare(spec: RenderSpec): Layer {
 		const ly = 42 + (at % perColumn) * 20;
 		const point = entry.points[at];
 		parts.push(dot(lx + 5, ly, 4.5, partColor(spec, at), partOpacity(spec, at)));
-		parts.push(text(lx + 16, ly, fitText(name, columnWidth - 36 - figureWidths[at]!, LABEL_SIZE), { fill: "fg" }));
+		parts.push(
+			text(lx + 16, ly, fitMiddleText(name, columnWidth - 36 - figureWidths[at]!, LABEL_SIZE), { fill: "fg" }),
+		);
 		parts.push(
 			text(lx + columnWidth - 12, ly, legendFigures[at]!, {
 				size: TICK_SIZE,
