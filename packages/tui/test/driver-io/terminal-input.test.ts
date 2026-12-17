@@ -535,13 +535,42 @@ describe("ProcessTerminalInput input, resize, title and mouse", () => {
 		expect(h.ids()).toEqual(["a", "enter", "b", "enter", "c"]);
 	});
 
-	it("fires resize on SIGWINCH/resize only when the size changed", () => {
+	it("fires resize once per size change, and again for a SIGWINCH that changed nothing", () => {
 		const h = begin();
 		h.stdout.columns = 120;
 		h.stdout.emit("resize");
 		h.events.emit("SIGWINCH");
 		expect(h.resizes).toEqual([[120, 30]]);
 		expect([h.input.columns, h.input.rows]).toEqual([120, 30]);
+		// A resize away and back whose signals find the old size, or dtach's `-r winch` reattach: a client may have
+		// lost the screen, so the size it already has is reported again.
+		h.events.emit("SIGWINCH");
+		expect(h.resizes).toEqual([
+			[120, 30],
+			[120, 30],
+		]);
+	});
+
+	it("repaints at an in-band size on a SIGWINCH that left the pty size as it was", () => {
+		const h = begin();
+		h.feed("\x1b[?2048;2$y");
+		h.bytes("\x1b[48;40;120;800;1200t");
+		h.events.emit("SIGWINCH");
+		expect(h.resizes).toEqual([
+			[120, 40],
+			[120, 40],
+		]);
+		expect([h.input.columns, h.input.rows]).toEqual([120, 40]);
+	});
+
+	it("repaints on a SIGWINCH after a restart at the size the pty took while stopped", async () => {
+		const h = begin();
+		await h.input.stop();
+		h.stdout.columns = 120;
+		void h.input.start();
+		h.resizes.length = 0;
+		h.events.emit("SIGWINCH");
+		expect(h.resizes).toEqual([[120, 30]]);
 	});
 
 	it("saves the title once, sanitizes it, and restores it on stop", async () => {
@@ -686,6 +715,16 @@ describe("ProcessTerminalInput terminal quirks", () => {
 			h.clock.advance(600);
 			expect(h.input.columns).toBe(140);
 			expect(h.resizes).toEqual([[140, 30]]);
+		});
+
+		it("returns to the pty size at once when a SIGWINCH at the pty size follows a peek report", async () => {
+			const h = await inBand(HERDR);
+			h.feed("\x1b[48;20;80;400;800t");
+			h.events.emit("SIGWINCH");
+			expect(h.resizes).toEqual([
+				[80, 20],
+				[100, 30],
+			]);
 		});
 	});
 

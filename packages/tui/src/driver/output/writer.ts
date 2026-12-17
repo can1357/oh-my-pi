@@ -216,7 +216,12 @@ interface Transaction {
 	grew: boolean;
 	readonly inPlace: boolean;
 	/** Frames wait for the settle (in place, or no borrow). */
-	readonly quiet: boolean;
+	quiet: boolean;
+	/**
+	 * Opened by a repaint request at an unchanged size, and no step since changed the size: nothing reflowed,
+	 * so frames wait for the settle instead of borrowing the alternate screen, and Warp's echo is still its own.
+	 */
+	repaint: boolean;
 	/** The viewport reached the bottom row before the resize. */
 	readonly full: boolean;
 	/**
@@ -324,11 +329,15 @@ export class FrameWriter {
 	/** The normal screen reflowed under the writer: recover the anchor before painting it. */
 	#stale = false;
 	#anchoring = false;
+	/** A recovery asked the host for a frame that is not painted yet: that frame answers a repaint request. */
+	#repaintOwed = false;
 	/** The running anchor recovery, if any. */
 	#recovery: Promise<void> = Promise.resolve();
 	#resize: Transaction | undefined;
-	/** The last settled resize (a Warp echo re-runs its anchor recovery). */
-	#lastResize: Transaction | undefined;
+	/** The transaction the running anchor recovery settles: asking for the cursor again runs it again. */
+	#recoveryTx: Transaction | undefined;
+	/** A repaint request already asked the running recovery for the cursor again. */
+	#reasked = false;
 	#expectEcho = false;
 	/** Bumped by stop/start: async anchor probes from an older epoch are ignored. */
 	#epoch = 0;
@@ -418,6 +427,7 @@ export class FrameWriter {
 		this.#altNormalizedEpoch = widthEpoch();
 		this.#stale = false;
 		this.#anchoring = false;
+		this.#repaintOwed = false;
 		this.#pendingClear = false;
 		this.#inlineWritten = false;
 		this.#replayAppends = false;
@@ -450,7 +460,10 @@ export class FrameWriter {
 		if (!this.#started) return undefined;
 		if (frame.fullscreen) {
 			this.#deferred = undefined;
-			if (!this.#anchoring) this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
+			if (!this.#anchoring) {
+				this.#repaintOwed = false;
+				this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
+			}
 			return undefined;
 		}
 		this.#deferred = frame;
@@ -475,6 +488,7 @@ export class FrameWriter {
 			return undefined;
 		}
 		this.#deferred = undefined;
+		this.#repaintOwed = false;
 		return this.#paintInline(frame, prefix);
 	}
 
@@ -518,31 +532,55 @@ export class FrameWriter {
 		this.#options.onInvalidate?.("replay");
 	}
 
-	/** The terminal's size changed (raw, unsettled; called once per change). */
+	/**
+	 * The terminal's size changed (raw, unsettled; called once per change), or a repaint was asked for at the
+	 * size it has (a SIGWINCH that changed nothing): a client that just attached shows nothing until then.
+	 */
 	resize(columns: number, rows: number): void {
 		columns = Math.max(1, columns);
 		rows = Math.max(1, rows);
-		if (columns === this.#columns && rows === this.#rows) return;
+		const repaint = columns === this.#columns && rows === this.#rows;
+		if (repaint) {
+			if (this.#anchoring && !this.#alt) {
+				// A cursor report already in flight may predate a resize away and back that this request hides.
+				// Asking once per recovery keeps a burst of requests from holding the frame.
+				if (!this.#reasked) {
+					this.#reasked = true;
+					this.#reanchor();
+				}
+				return;
+			}
+			// An open transaction repaints at this size when it settles, a finished recovery's frame paints it when
+			// the host renders, and a pending clear replays everything: a new transaction per request would hold the
+			// frame while requests keep coming. A fullscreen frame compares against what it painted, so forget that.
+			if (this.#resize || this.#repaintOwed || this.#pendingClear) {
+				if (this.#alt) this.#altShown = null;
+				return;
+			}
+		}
 		const before = { columns: this.#columns, rows: this.#rows };
 		this.#columns = columns;
 		this.#rows = rows;
 		if (!this.#started) return;
 		if (this.#alt) this.#altShown = null;
-		if (this.#expectEcho && !this.#resize && columns === before.columns && Math.abs(rows - before.rows) === 1) {
+		if (
+			this.#expectEcho &&
+			(!this.#resize || this.#resize.repaint) &&
+			columns === before.columns &&
+			Math.abs(rows - before.rows) === 1
+		) {
 			// Warp's echo of our own alternate-screen toggle: nothing reflowed.
 			this.#expectEcho = false;
 			if (this.#anchoring && !this.#alt) {
-				// The terminal adopted the echoed size, so a cursor report already in flight may
-				// predate it: retire that probe and ask again at the new size (no toggle: terminates).
-				this.#epoch++;
-				this.#recovery = this.#recover(this.#lastResize, true);
+				// The terminal adopted the echoed size, so a cursor report already in flight may predate it.
+				this.#reanchor();
 				return;
 			}
 			this.#options.onInvalidate?.("repaint");
 			return;
 		}
-		this.#expectEcho = false;
-		if (this.#fill) {
+		if (!repaint) this.#expectEcho = false;
+		if (this.#fill && !repaint) {
 			// Scrollback holds part of the replay: the settle replays it again (see #settle).
 			this.#refill = this.#fill.kind;
 			this.#fill = undefined;
@@ -557,25 +595,38 @@ export class FrameWriter {
 				shrank: false,
 				grew: false,
 				inPlace,
-				quiet: inPlace || (!this.#alt && (this.#options.resizeAvoidsAlternate?.() ?? false)),
+				quiet: repaint || inPlace || (!this.#alt && (this.#options.resizeAvoidsAlternate?.() ?? false)),
+				repaint,
 				full,
 				top: known && !full ? this.#topLo : undefined,
 				cancel: undefined,
 			};
 		}
 		const tx = this.#resize;
+		if (tx.repaint && !repaint) {
+			// The size changed after all: borrow as a resize would have.
+			tx.repaint = false;
+			tx.quiet = tx.inPlace || (!this.#alt && (this.#options.resizeAvoidsAlternate?.() ?? false));
+		}
 		// Rows pushed by an earlier step of this burst are not checked yet: another step makes them a guess.
 		if (this.#pushedCursor !== undefined) this.#dropPushed();
 		else if (rows < before.rows && columns === before.columns && !this.#alt) this.#pushedBy(before.rows - rows);
 		if (rows < before.rows) tx.shrank = true;
 		if (rows > before.rows) tx.grew = true;
 		if (!this.#pendingClear) this.#stale = true;
-		if (tx.inPlace && !this.#alt && !this.#options.multiplexer()) {
+		// The erase keeps a reflow from pushing live rows into scrollback; a repaint request reflows nothing.
+		if (tx.inPlace && !repaint && !this.#alt && !this.#options.multiplexer()) {
 			const erase = this.#preErase();
 			if (erase) this.#send(erase);
 		}
 		tx.cancel?.();
 		tx.cancel = (this.#options.schedule ?? schedule)(() => this.#settle(), this.#options.settleMs ?? 100);
+	}
+
+	/** Retire the cursor report in flight and ask again at the current size (no toggle: terminates). */
+	#reanchor(): void {
+		this.#epoch++;
+		this.#recovery = this.#recover(this.#recoveryTx, true);
 	}
 
 	/**
@@ -620,6 +671,7 @@ export class FrameWriter {
 		this.#epoch++;
 		this.#started = false;
 		this.#anchoring = false;
+		this.#repaintOwed = false;
 		this.#resize?.cancel?.();
 		this.#resize = undefined;
 		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
@@ -716,6 +768,7 @@ export class FrameWriter {
 			this.#epoch++;
 			this.#started = false;
 			this.#anchoring = false;
+			this.#repaintOwed = false;
 			this.#deferred = undefined;
 			this.#fill = undefined;
 			this.#resize?.cancel?.();
@@ -1404,7 +1457,6 @@ export class FrameWriter {
 		const tx = this.#resize;
 		if (!tx || !this.#started) return;
 		this.#resize = undefined;
-		this.#lastResize = tx;
 		const widthChanged = tx.columns !== this.#columns;
 		const ownsGrid = this.#options.hostOwnsGrid?.() ?? false;
 		const canReplay = this.#options.canReplay?.() ?? false;
@@ -1454,6 +1506,8 @@ export class FrameWriter {
 	async #recover(tx?: Transaction, fresh = false): Promise<void> {
 		const epoch = this.#epoch;
 		this.#anchoring = true;
+		this.#recoveryTx = tx;
+		if (!fresh) this.#reasked = false;
 		const query = async (): Promise<{ readonly row: number; readonly col: number } | null> => {
 			if (!this.#options.queryCursor) return null;
 			try {
@@ -1495,9 +1549,12 @@ export class FrameWriter {
 		// What remains of the old viewport is unknown text: the next frame rewrites or erases it.
 		const stale = Math.min(total, this.#topKnown() ? height - this.#topLo : total);
 		this.#shown = Array.from({ length: stale }, () => UNKNOWN_ROW);
+		// A replay fill compares against its own screen model; that is unknown too.
+		if (this.#fill) this.#fill.screen = [];
 		this.#shownGraphics = false;
 		this.#extent = Math.max(stale, this.#cursorRow + 1);
 		this.#stale = false;
+		this.#repaintOwed = true;
 		if (
 			reply &&
 			tx?.grew &&

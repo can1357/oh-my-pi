@@ -9,6 +9,7 @@
 ### Fixed
 
 - `code` nodes drop escape sequences and control characters in their source text instead of writing them to the terminal.
+- Fixed a blank screen after reattaching to omp at the same size (dtach `-r winch`, `kubectl attach`) or resizing away and back while omp was busy ([#23360](https://github.com/can1357/oh-my-pi/pull/23360) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.7.1] - 2026-12-17
 
