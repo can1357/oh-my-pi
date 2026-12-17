@@ -364,6 +364,7 @@ interface GatewayTurn {
 	stream: boolean;
 	modelId: string;
 	apiKey: ResolvedApiKey;
+	sessionId: string;
 	lease: AuthGatewaySessionStateLease;
 	controller: AbortController;
 	requestId: string;
@@ -380,6 +381,33 @@ interface GatewayTurn {
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
 	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
+	let current = turn.apiKey;
+	streamOpts.apiKey = buildGatewayApiKeyResolver(
+		bootOpts,
+		model,
+		turn.sessionId,
+		current,
+		controller.signal,
+		wire.label,
+		peer,
+		resolved => {
+			current = resolved;
+			lease.updateAccount(resolveGatewayAccount(resolved));
+		},
+	);
+	if (model.provider === "anthropic" && bootOpts.client && current.oauthAccess) {
+		const sessionId = bootOpts.client.credentialSessionId(model.provider, turn.sessionId);
+		streamOpts.onResponse = response => {
+			// A concurrent retry may have moved this conversation to another credential.
+			const { sessions, usage } = bootOpts.storage;
+			if (
+				!current.oauthAccess ||
+				sessions.sticky?.(model.provider, sessionId)?.credentialId !== current.credentialId
+			)
+				return;
+			usage.ingestHeaders(model.provider, response.headers, { sessionId, responseStatus: response.status });
+		};
+	}
 
 	logger.info("auth-gateway request", {
 		requestId,
@@ -602,16 +630,6 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
-	streamOpts.apiKey = buildGatewayApiKeyResolver(
-		bootOpts,
-		model,
-		sessionId,
-		apiKey,
-		controller.signal,
-		route.label,
-		peer,
-		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
-	);
 
 	return runGatewayTurn({
 		bootOpts,
@@ -622,6 +640,7 @@ async function handleFormatEndpoint(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		sessionId,
 		lease,
 		controller,
 		requestId,
@@ -721,16 +740,6 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
-	streamOpts.apiKey = buildGatewayApiKeyResolver(
-		bootOpts,
-		model,
-		sessionId,
-		apiKey,
-		controller.signal,
-		"pi-native",
-		peer,
-		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
-	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;
 		delete streamOpts.topP;
@@ -753,6 +762,7 @@ async function handlePiNative(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		sessionId,
 		lease,
 		controller,
 		requestId,

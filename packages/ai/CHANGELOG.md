@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Scoped gateway clients can use multiple Claude accounts across conversations and select by five-hour and weekly limits from inference replies.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
