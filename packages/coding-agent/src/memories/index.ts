@@ -389,9 +389,9 @@ export async function buildMemoryToolDeveloperInstructions(
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
-	const moves = clearMemoryDataInDb(db, cwd);
-	const migrated = await migrateLearnedLessons(agentDir, db, moves);
-	if (!migrated) throw new Error("Memory clear could not migrate captured lessons; artifact removal skipped");
+		const moves = clearMemoryDataInDb(db, cwd);
+		const migrated = await migrateLearnedLessons(agentDir, db, moves);
+		if (!migrated) throw new Error("Memory clear could not migrate captured lessons; artifact removal skipped");
 	} finally {
 		closeMemoryDb(db);
 	}
