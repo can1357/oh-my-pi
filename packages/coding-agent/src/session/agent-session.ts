@@ -2844,7 +2844,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getMountedToolCommandNames: () => this.getMountedToolCommandNames(),
 			hasBuiltInTool: name => this.hasBuiltInTool(name),
 			getPlanModeState: () => this.getPlanModeState(),
-			setPlanModeState: state => this.setPlanModeState(state),
+			// PlanYolo journals no plan mode, so a resume could not undo a recorded PLAN tier: keep it unrecorded.
+			setPlanModeState: state => this.setPlanModeState(state, { persistServiceTier: false }),
 			getPlanReferencePath: () => this.getPlanReferencePath(),
 			setPlanProposalHandler: handler => this.setPlanProposalHandler(handler),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
@@ -10250,9 +10251,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * `options.prePlanServiceTiers`: the pre-plan tiers a resumed plan session journaled, returned when plan mode
-	 * ends in place of the tiers the resume restored (PLAN's).
+	 * ends in place of the tiers the resume restored (PLAN's). `options.persistServiceTier: false` keeps PLAN's
+	 * tier out of the transcript, for a caller that journals no plan mode a resume could leave.
 	 */
-	setPlanModeState(state: PlanModeState | undefined, options?: { prePlanServiceTiers?: ServiceTierByFamily }): void {
+	setPlanModeState(
+		state: PlanModeState | undefined,
+		options?: { prePlanServiceTiers?: ServiceTierByFamily; persistServiceTier?: boolean },
+	): void {
 		const entering = state?.enabled === true && this.#planModeState?.enabled !== true;
 		const leaving = state?.enabled !== true && this.#planModeState?.enabled === true;
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
@@ -10267,7 +10272,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const planModel = this.#models.resolveRoleModelWithThinking("plan").model;
 			if (planModel && this.settings.getRoleSwitchFast("plan") !== undefined) {
 				this.#prePlanServiceTiers ??= this.#models.serviceTierByFamily;
-				this.#models.applyRoleFastMode("plan", planModel);
+				this.#models.applyRoleFastMode("plan", planModel, { persist: options?.persistServiceTier });
 			}
 		} else if (leaving) {
 			const tiers = this.#prePlanServiceTiers;

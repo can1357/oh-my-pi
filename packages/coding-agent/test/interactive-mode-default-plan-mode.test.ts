@@ -229,6 +229,51 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		}
 	});
 
+	it("returns the journaled pre-plan service tiers when a plan session resumes with plan.enabled off", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+				modelRoleFast: { default: false, plan: true },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		const planFile = session.sessionFile!;
+		cfgPlanEnabled.set(session.settings, false);
+
+		const resumedSession = new AgentSession({
+			agent: new Agent({
+				initialState: { model: harness!.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.create(harness!.dir, harness!.dir),
+			settings: session.settings,
+			modelRegistry: harness!.modelRegistry,
+		});
+		const resumed = new InteractiveMode(
+			resumedSession,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+		try {
+			await resumed.init({ suppressWelcomeIntro: true });
+			expect(await resumedSession.switchSession(planFile)).toBe(true);
+			expect(resumed.planModeEnabled).toBe(false);
+			expect(resumedSession.serviceTierByFamily).toEqual({});
+		} finally {
+			resumed.stop();
+			await resumed.shell.stop();
+			await resumedSession.dispose();
+		}
+	});
+
 	it("restores the pre-plan model and thinking level when /new leaves plan mode on a plan-role model", async () => {
 		await createHarness({ settings: { "compaction.enabled": false } });
 		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5:high");

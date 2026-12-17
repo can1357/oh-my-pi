@@ -49,12 +49,16 @@ interface PlanOptions {
 	yolo?: { write?: boolean; toolCommands?: boolean };
 	rebuildGate?: { fail: boolean };
 	advisorResponses?: MockResponse[];
+	settings?: Record<string, unknown>;
 }
 
 const BUILT_INS = ["ask", "write", "read", "bash"];
 
 /** A plan-mode session; turns past the scripted `responses` answer "planning". */
-function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, advisorResponses }: PlanOptions = {}) {
+function createPlanSession(
+	responses: MockResponse[] = [],
+	{ yolo, rebuildGate, advisorResponses, settings }: PlanOptions = {},
+) {
 	const toolCommands = yolo?.toolCommands ?? false;
 	const toolRegistry = new Map<string, AgentTool>(BUILT_INS.map(name => [name, fakeTool(name)]));
 	// The plan-submission tool leaves plan details on its result, so a submission is observable
@@ -73,6 +77,7 @@ function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, 
 	const advisorMock = advisorResponses ? createMockModel({ responses: advisorResponses }) : undefined;
 	const harness: TestSession = createTestSession({
 		mock: { responses, handler: say("planning") },
+		settings,
 		tools: initial.map(name => toolRegistry.get(name)!),
 		agent: { convertToLlm },
 		config: {
@@ -186,6 +191,21 @@ describe("AgentSession plan-mode convergence", () => {
 		expect(developer.filter(m => JSON.stringify(m.content).includes(REMINDER_FRAGMENT))).toHaveLength(reminders);
 		expect(mock.calls.length).toBe(calls);
 		expect(session.getPlanModeState()?.enabled).toBe(true);
+	});
+
+	it("keeps PlanYolo's PLAN fast tier out of the transcript, so a resume before approval does not restore it", async () => {
+		const { session } = createPlanSession([], {
+			yolo: {},
+			settings: {
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+				modelRoleFast: { default: false, plan: true },
+			},
+		});
+		await run(session, "make a plan");
+
+		expect(session.getPlanModeState()?.enabled).toBe(true);
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		expect(session.sessionManager.buildSessionContext().serviceTier).toBeUndefined();
 	});
 
 	it("rolls back a failed PlanYolo entry, keeps a failed exit retryable, then restores the pre-plan tools", async () => {

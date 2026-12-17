@@ -4817,6 +4817,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!cfgPlanEnabled.get(this.session.settings)) {
 			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
 			if (sessionContext.mode === "plan") {
+				// The resume restored PLAN's tiers: return the ones planning replaced.
+				const prePlanTiers = readPrePlanServiceTierJournalData(sessionContext.modeData);
+				if (prePlanTiers) this.session.setServiceTiers(prePlanTiers);
 				this.sessionManager.appendModeChange("none");
 			}
 			return;

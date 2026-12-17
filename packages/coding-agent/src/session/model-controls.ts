@@ -951,34 +951,38 @@ export class ModelControls {
 	/**
 	 * Set the fast tier of `model`'s family (`undefined` clears it), re-arming `model`'s recorded
 	 * credential refusal of the tier first as `/fast` and `/ultrafast` do. `model` need not be the
-	 * active model (the /models hub steps any row's family).
+	 * active model (the /models hub steps any row's family). `persist: false` keeps it out of the transcript.
 	 */
-	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined): void {
+	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined, options?: { persist?: boolean }): void {
 		const family = serviceTierFamily(model);
 		if (!family) return;
 		if (tier) this.#rearmServiceTier(model, tier);
-		this.setServiceTierFamily(family, tier);
+		this.setServiceTierFamily(family, tier, options);
 	}
 
-	/** Set one family's tier (or clear it with `undefined`); persists the change. */
-	setServiceTierFamily(family: ServiceTierFamily, tier: ServiceTier | undefined): void {
+	/** Set one family's tier (or clear it with `undefined`); persists the change unless `persist` is false. */
+	setServiceTierFamily(
+		family: ServiceTierFamily,
+		tier: ServiceTier | undefined,
+		options?: { persist?: boolean },
+	): void {
 		this.#withheldTierFamilies.delete(family);
 		if (this.#serviceTierByFamily[family] === tier) return;
 		const next: ServiceTierByFamily = { ...this.#serviceTierByFamily };
 		if (tier) next[family] = tier;
 		else delete next[family];
-		this.#applyServiceTierByFamily(next);
+		this.#applyServiceTierByFamily(next, options?.persist !== false);
 	}
 
-	/** Replace the whole per-family tier map; persists + re-arms Anthropic fast mode. */
-	#applyServiceTierByFamily(next: ServiceTierByFamily): void {
+	/** Replace the whole per-family tier map; persists (unless `persist` is false) + re-arms Anthropic fast mode. */
+	#applyServiceTierByFamily(next: ServiceTierByFamily, persist = true): void {
 		// Re-arming Anthropic priority clears the per-session fast-mode auto-disable
 		// so the next request actually carries `speed: "fast"` again.
 		if (next.anthropic === "priority" && this.#serviceTierByFamily.anthropic !== "priority") {
 			clearAnthropicFastModeFallback(this.#host.providerSessionState);
 		}
 		this.#serviceTierByFamily = next;
-		this.#host.sessionManager.appendServiceTierChange(this.serviceTierEntry());
+		if (persist) this.#host.sessionManager.appendServiceTierChange(this.serviceTierEntry());
 	}
 
 	/**
@@ -1052,7 +1056,7 @@ export class ModelControls {
 	 * default), as a role-driven switch does (see {@link Settings.getRoleSwitchFast}). A later `/fast`
 	 * still wins until the next role switch. Returns whether the tier changed (and was recorded).
 	 */
-	applyRoleFastMode(role: string, model: Model | undefined = this.#model): boolean {
+	applyRoleFastMode(role: string, model: Model | undefined = this.#model, options?: { persist?: boolean }): boolean {
 		if (!model) return false;
 		const fast = this.#host.settings.getRoleSwitchFast(role);
 		if (fast === undefined) return false;
@@ -1060,7 +1064,7 @@ export class ModelControls {
 		if (next !== this.#serviceTierByFamily) {
 			const family = serviceTierFamily(model);
 			if (!family) return false;
-			this.setFamilyFastTier(model, next[family] === "priority" ? "priority" : undefined);
+			this.setFamilyFastTier(model, next[family] === "priority" ? "priority" : undefined, options);
 			return true;
 		}
 		// The family already runs a fast tier the model takes: turn it back on as `/fast` does, so a
