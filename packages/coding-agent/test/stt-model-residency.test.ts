@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as natives from "@oh-my-pi/pi-natives";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import * as workerRuntime from "../src/subprocess/worker-runtime";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
@@ -368,6 +369,22 @@ describe("STT worker model residency", () => {
 		expect(await h.warm("wb2", keyB)).toBe(true);
 		await Bun.sleep(0);
 		expect(h.unloaded()).toContain(keyA);
+	}, 30_000);
+
+	it("hands freed model pages to the native idle trimmer once the model is unloaded", async () => {
+		const releasePages = spyOn(natives, "releaseUnusedPages").mockImplementation(() => {});
+		const keyA = keyFor(FLUID);
+		const keyB = keyFor(GIGAAM);
+		const h = harness();
+		currentKey = keyA;
+		expect(await h.warm("wa", keyA)).toBe(true);
+		expect(releasePages).not.toHaveBeenCalled();
+
+		clock += 20 * 60_000;
+		currentKey = keyB;
+		expect(await h.warm("wb", keyB)).toBe(true);
+		expect(h.unloaded()).toContain(keyA);
+		expect(releasePages).toHaveBeenCalledTimes(1);
 	}, 30_000);
 
 	it("disposes a Whisper pipeline whose model became unused", async () => {

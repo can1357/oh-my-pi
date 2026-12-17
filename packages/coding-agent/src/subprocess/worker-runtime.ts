@@ -1,4 +1,3 @@
-import { dlopen, FFIType } from "bun:ffi";
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
@@ -151,27 +150,6 @@ export function replayCachedReady<K, M>(
 		})
 		.catch(() => undefined);
 	return cached;
-}
-
-// ── Native heap ─────────────────────────────────────────────────────
-
-/**
- * Hand the pages the allocator still holds after native frees back to the OS (glibc `malloc_trim`). Freeing an
- * ONNX model leaves its weights in the allocator's free lists, so without this the worker stays as large as the
- * largest model it ever held. A no-op where there is no such call (not Linux, or a libc other than glibc); never throws.
- */
-export function trimNativeHeap(): void {
-	if (process.platform !== "linux") return;
-	try {
-		const libc = dlopen("libc.so.6", { malloc_trim: { args: [FFIType.u64], returns: FFIType.i32 } });
-		try {
-			libc.symbols.malloc_trim(0);
-		} finally {
-			libc.close();
-		}
-	} catch {
-		// No glibc soname (musl) or bun:ffi unavailable: the allocator keeps the pages.
-	}
 }
 
 // ── Side-runtime install scaffolding ────────────────────────────────
