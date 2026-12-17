@@ -98,6 +98,29 @@ describe("ModelRegistry default custom models config", () => {
 		}
 	});
 
+	test("cold Stencil rows follow the deployment without flattening native wire paths", async () => {
+		const previous = Bun.env.STENCIL_CLOUD_URL;
+		try {
+			Bun.env.STENCIL_CLOUD_URL = "http://localhost:9876/gateway/v1/";
+			for (const configured of [false, true]) {
+				const origin = configured ? "https://explicit.example" : "http://localhost:9876/gateway";
+				const path = await writeProviders(fx.dir.join("models.yml"), configured ? { stencil: { baseUrl: origin } } : {});
+				const registry = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+				for (const [id, suffix] of [
+					["deepseek/deepseek-v4.1-flash", "/v1"],
+					["openai/gpt-6.2-sol", "/v1"],
+					["anthropic/claude-opus-5-5", ""],
+					["jev-latest", ""],
+				] as const) {
+					expect(registry.find("stencil", id)?.baseUrl).toBe(origin + suffix);
+				}
+			}
+		} finally {
+			if (previous === undefined) delete Bun.env.STENCIL_CLOUD_URL;
+			else Bun.env.STENCIL_CLOUD_URL = previous;
+		}
+	});
+
 	test("retains STB decoder metadata on a renamed custom provider and loads Bedrock cache capabilities from an override", async () => {
 		const compat = {
 			promptCacheMode: "explicit",

@@ -4,20 +4,16 @@ import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from ".
 import type { ModelManagerOptions } from "../model-manager";
 import { getBundledModels } from "../models";
 import type { Api, Model, ModelSpec } from "../types";
-import { normalizeStencilCloudOrigin, STENCIL_PROVIDER } from "../wire/stencil-cloud";
+import { normalizeStencilCloudOrigin, STENCIL_PROVIDER, stencilModelBaseUrl } from "../wire/stencil-cloud";
 import { createReferenceResolver, toModelSpec } from "./bundled-references";
 import { resolveModelCacheProviderId } from "./cache-provider-id";
 import type { ModelManagerConfig } from "./descriptor-types";
 
 const bundledReferences = createReferenceResolver<Api>(new Map());
 
-function modelBaseUrl(api: Api, origin: string): string {
-	return api === "openai-responses" || api === "openai-completions" ? `${origin}/v1` : origin;
-}
-
 function bundledAtOrigin(model: Model, origin: string): ModelSpec {
 	const spec = toModelSpec(model);
-	spec.baseUrl = modelBaseUrl(model.api, origin);
+	spec.baseUrl = stencilModelBaseUrl(model.api, origin);
 	return spec;
 }
 
@@ -50,7 +46,7 @@ export function mapStencilModel(
 		...defaults,
 		name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : defaults.name,
 		api,
-		baseUrl: modelBaseUrl(api, origin),
+		baseUrl: stencilModelBaseUrl(api, origin),
 		reasoning,
 		...(reasoning && reference?.thinking && { thinking: reference.thinking }),
 		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],

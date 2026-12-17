@@ -6,6 +6,7 @@
 import { $env } from "@oh-my-pi/pi-utils";
 import { providerBaseUrl, providerBaseUrlEnv } from "../compat/providers";
 import rules from "../compat/rules.json";
+import type { Api } from "../types";
 
 /** Provider id of Stencil Cloud: the `stencil` auth credential and the omp pass model provider. */
 export const STENCIL_PROVIDER = "stencil";
@@ -24,11 +25,22 @@ function toOrigin(url: string): string {
 	return url.replace(/\/+$/, "").replace(/\/v1$/, "");
 }
 
+/** Deployment override shared by discovery and the registry's pre-discovery model rows. */
+export function stencilCloudOriginOverride(): string | undefined {
+	const envName = providerBaseUrlEnv(STENCIL_PROVIDER);
+	const configured = envName && $env[envName]?.trim();
+	return configured ? toOrigin(configured) : undefined;
+}
+
 /** The Cloud origin: `STENCIL_CLOUD_URL` when set, else the production default. */
 export function stencilCloudOrigin(): string {
-	const envName = providerBaseUrlEnv(STENCIL_PROVIDER);
-	const configured = envName ? $env[envName]?.trim() : undefined;
-	return toOrigin(configured || (providerBaseUrl(STENCIL_PROVIDER) as string));
+	return stencilCloudOriginOverride() ?? (providerBaseUrl(STENCIL_PROVIDER) as string);
+}
+
+/** OpenAI clients append their route to `/v1`; Messages and System One append it to the deployment root. */
+export function stencilModelBaseUrl(api: Api, baseUrl: string): string {
+	const origin = toOrigin(baseUrl);
+	return api === "openai-responses" || api === "openai-completions" ? `${origin}/v1` : origin;
 }
 
 /**
