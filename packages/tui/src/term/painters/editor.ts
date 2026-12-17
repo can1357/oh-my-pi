@@ -628,12 +628,14 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			width += 1;
 		}
 		if (hasCaret && !caretOnText && caretEnd !== "none" && !(selection && selected(row.end))) {
+			const glyph = term?.caretGlyph ?? BAR;
+			const glyphWidth = term?.caretGlyph === undefined ? 1 : visibleWidth(glyph);
 			if (caretEnd === "block") {
 				tail += `${INVERSE_ON} ${INVERSE_OFF}`;
 				width += 1;
-			} else if (width + 1 <= room || options?.wrap === false) {
-				tail += term?.caretGlyph ?? BAR;
-				width += 1;
+			} else if (width + glyphWidth <= room || options?.wrap === false) {
+				tail += glyph;
+				width += glyphWidth;
 			} else {
 				// No cell left for the bar: the last grapheme carries the caret.
 				const lastAt = graphemes(text, row.start, row.textEnd).at(-1)?.at;
@@ -683,7 +685,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 							const hideCursor = !cursor;
 							cursor ??= { row: r - top, col: promptWidth + width };
 							const offset = promptWidth + width - cursor.col;
-							cursor = { ...cursor, ghost: { offset, cells, hideCursor, painted: () => notify(text) } };
+							cursor = { ...cursor, ghost: { offset, cells, shown, hideCursor, painted: () => notify(text) } };
 						}
 					}
 				}

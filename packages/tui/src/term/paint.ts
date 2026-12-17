@@ -26,8 +26,10 @@ export interface Cell {
 	readonly ghost?: {
 		readonly offset: number;
 		readonly cells: number;
+		readonly shown: string;
 		readonly hideCursor: boolean;
-		readonly painted: () => void;
+		readonly covers?: readonly { start: number; end: number }[];
+		readonly painted: (cells: number) => void;
 	};
 }
 

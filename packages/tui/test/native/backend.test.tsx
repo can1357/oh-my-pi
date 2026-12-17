@@ -271,6 +271,40 @@ describe("native handshake", () => {
 });
 
 describe("native reconciler", () => {
+	it("ignores terminal caret changes but checks live focus before the next reconciliation", async () => {
+		const painted: string[] = [];
+		const ghost = signal("first");
+		const mic = signal("M");
+		let field!: UiNode;
+		let other!: UiNode;
+		const h = await mount(
+			() => ({
+				dock: (
+					<col>
+						<editor
+							ref={node => (field = node)}
+							ghost={ghost}
+							term={() => ({ caretGlyph: mic() })}
+							onGhostPaint={text => painted.push(text)}
+						/>
+						<editor ref={node => (other = node)} />
+					</col>
+				),
+			}),
+			{ credits: 3, autoAck: false },
+		);
+		h.run(() => h.surface.focus(field));
+		mic.set("MIC");
+		h.tern.ackAll();
+		h.tern.pump();
+		expect(painted).toEqual(["first"]);
+		h.run(() => ghost.set("second"));
+		h.surface.focus(other);
+		h.tern.ackAll();
+		h.tern.pump();
+		expect(painted).toEqual(["first"]);
+	});
+
 	it("reports the current focused ghost only when Tern acknowledges drawing it", async () => {
 		const painted: unknown[][] = [];
 		const ghost = signal("old");

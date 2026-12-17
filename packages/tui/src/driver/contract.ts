@@ -98,6 +98,8 @@ export interface HistoryBatch {
 
 /** A frame the terminal backend asks the writer to show. */
 export interface FramePlan {
+	/** Called after drawing the viewport or fullscreen layer, independently of any history write. */
+	readonly onPresented?: () => void;
 	readonly history?: HistoryBatch;
 	/** The complete mutable screen image anchored below history (no row wider than the screen). */
 	readonly viewport: readonly string[];

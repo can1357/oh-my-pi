@@ -407,10 +407,19 @@ export class Reconciler {
 		const ghost = field?.props?.ghost;
 		if (!field || !node || !notify || typeof ghost !== "string" || !ghost.trim() || !visibleWidth(ghost)) return;
 		for (let r: Rec | null = field; r; r = r.parent) if (r.props?.hidden || r.props?.folded) return;
-		const props = field.rawProps;
+		const draft = field.rawProps as Props;
 		return () => {
-			// A newer draft or a replacement node can take this wire id before the ack arrives.
-			if (!field.released && field.node === node && field.id === this.#sentFocus && node.props() === props)
+			if (field.released || field.node !== node || field.id !== this.#sentFocus) return;
+			const focused = this.#surface.focused();
+			if (!focused || firstField(focused, 0) !== node) return;
+			// Terminal-only changes such as an animated caret do not produce another native frame.
+			const current = node.props() as Props;
+			if (
+				current.ghost === ghost &&
+				current.text === draft.text &&
+				current.cursor === draft.cursor &&
+				current.anchor === draft.anchor
+			)
 				notify(ghost);
 		};
 	}

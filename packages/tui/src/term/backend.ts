@@ -332,6 +332,24 @@ function layerAnchor(node: UiNode): string {
 	return typeof props.anchor === "string" ? props.anchor : "center";
 }
 
+/** Count whole graphemes left between overlapping sheets. A blank alone is not a preview. */
+function exposedCells(ghost: NonNullable<Cell["ghost"]>): number {
+	if (!ghost.covers) return ghost.cells;
+	let start = 0;
+	let cells = 0;
+	let nonblank = false;
+	for (const { segment } of segmentGraphemes(ghost.shown)) {
+		const width = visibleWidth(segment);
+		const end = start + width;
+		if (width && !ghost.covers.some(cover => start < cover.end && end > cover.start)) {
+			cells += width;
+			if (segment.trim()) nonblank = true;
+		}
+		start = end;
+	}
+	return nonblank ? cells : 0;
+}
+
 /** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath. */
 function composite(
 	rows: string[],
@@ -857,22 +875,25 @@ export class TermBackend {
 		// An image budget change after painting means the rows it painted are stale.
 		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
 		const cursor: Cell | null = plan.cursor;
-		const written = this.#driver.present(cursor?.ghost?.hideCursor ? { ...plan, cursor: null } : plan);
-		// A frame whose history the driver did not write was not drawn inline either: the screen is as it was.
-		if (!plan.history || written === plan.history.id) {
-			this.#pin = this.#nextPin;
-			if (!this.#flushing && cursor?.ghost) {
-				const rows = plan.fullscreen ?? plan.viewport;
-				const start = cursor.col + cursor.ghost.offset;
-				if (
-					cursor.row >= Math.max(0, rows.length - this.#driver.rows) &&
-					cursor.row < rows.length &&
-					start >= 0 &&
-					start + cursor.ghost.cells <= this.#driver.columns
-				)
-					cursor.ghost.painted();
+		if (cursor?.ghost) {
+			const ghost = cursor.ghost;
+			const rows = plan.fullscreen ?? plan.viewport;
+			const first = plan.fullscreen ? 0 : Math.max(0, rows.length - this.#driver.rows);
+			const start = cursor.col + ghost.offset;
+			if (
+				!this.#flushing &&
+				cursor.row >= first &&
+				cursor.row < Math.min(rows.length, first + this.#driver.rows) &&
+				start >= 0 &&
+				start + ghost.cells <= this.#driver.columns
+			) {
+				const cells = exposedCells(ghost);
+				if (cells) plan = { ...plan, onPresented: () => ghost.painted(cells) };
 			}
+			if (ghost.hideCursor) plan = { ...plan, cursor: null };
 		}
+		const written = this.#driver.present(plan);
+		if (!plan.history || written === plan.history.id) this.#pin = this.#nextPin;
 		const pending = this.#pending;
 		if (pending && written === pending.history.id) {
 			const replay = pending.history.kind === "replay";
@@ -1128,7 +1149,11 @@ export class TermBackend {
 			const overlayCols = node.kind === "overlay" ? overlayWidth(node, width) : width;
 			const block = this.#paint(node, overlayCols);
 			const anchor = layerAnchor(node);
-			while (rows.length < Math.min(height, block.rows.length)) rows.unshift("");
+			const padding = Math.min(height, block.rows.length) - rows.length;
+			if (padding > 0) {
+				rows.unshift(...Array<string>(padding).fill(""));
+				if (cursor) cursor = { ...cursor, row: cursor.row + padding };
+			}
 			const top =
 				anchor === "top"
 					? 0
@@ -1153,9 +1178,13 @@ export class TermBackend {
 			restore?.();
 			if (block.cursor) cursor = { ...block.cursor, row: top + block.cursor.row, col: left + block.cursor.col };
 			else if (cursor?.ghost && cursor.row >= top && cursor.row < top + block.rows.length) {
-				const start = cursor.col + cursor.ghost.offset;
-				if (start < left + overlayCols && start + cursor.ghost.cells > left)
-					cursor = cursor.ghost.hideCursor ? null : { row: cursor.row, col: cursor.col };
+				const ghost = cursor.ghost;
+				const start = left - cursor.col - ghost.offset;
+				const end = start + visibleWidth(block.rows[cursor.row - top]!);
+				if (start < ghost.cells && end > 0 && end > start) {
+					const covers = [...(ghost.covers ?? []), { start, end }];
+					cursor = { ...cursor, ghost: { ...ghost, covers } };
+				}
 			}
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
