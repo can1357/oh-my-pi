@@ -5624,8 +5624,21 @@ function groupedLabelMinimum(spec: RenderSpec): number {
 		0,
 		...spec.groups.map(group => measure(clip(group.name, MAX_GROUP_CHARS), LABEL_SIZE * SEMIBOLD_WIDTH)),
 	);
-	const member = Math.max(0, ...spec.groups.flatMap(group => group.members).map(name => measure(name, LABEL_SIZE)));
+	const strong = strongCategories(spec);
+	const member = Math.max(
+		0,
+		...categoryLines(spec).flatMap((name, at) =>
+			name.map(line =>
+				measure(line, (name.length > 1 ? WRAP_SIZE : LABEL_SIZE) * (strong.has(at) ? SEMIBOLD_WIDTH : 1)),
+			),
+		),
+	);
 	return head + LABEL_GAP + member;
+}
+
+/** Whether a fitted label has no identifier left (empty or an ellipsis alone). */
+function isBlankLabel(content: string): boolean {
+	return content === "" || content === "…";
 }
 
 /** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
@@ -5714,7 +5727,7 @@ function refitValueLabels(
 ): CategoryLayout {
 	if (spec.matrix?.length) {
 		const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
-		if (names.length > 0 && column.lines.every(line => line.every(content => !content))) {
+		if (names.length > 0 && column.lines.every(line => line.every(isBlankLabel))) {
 			const fixed = categoryFixedParts(spec);
 			const room = Math.max(0, column.width - fixed.badges - fixed.matrix);
 			requireChartWidth(
@@ -5748,7 +5761,7 @@ function refitValueLabels(
 		}
 		return [fitRowName(name, width, LABEL_SIZE * weight)];
 	});
-	if (names.length > 0 && lines.every(line => line.every(content => !content))) {
+	if (names.length > 0 && lines.every(line => line.every(isBlankLabel))) {
 		const room = Math.max(0, ...names.map((_, at) => Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x));
 		requireChartWidth(
 			spec.width,

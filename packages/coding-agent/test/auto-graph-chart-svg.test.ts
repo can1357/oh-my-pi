@@ -1241,7 +1241,8 @@ describe("chart width", () => {
 		const wide = renderChartSvg(spec);
 		for (const name of ["Alpha", "Bravo", "Charlie", "Delta"]) expect(wide).toContain(`>${name}</text>`);
 		expect(() => renderChartSvg(spec, { width: 380 })).toThrow(RangeError);
-		const svg = renderChartSvg(spec, { width: 400 });
+		expect(() => renderChartSvg(spec, { width: 400 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec, { width: 411 });
 		const heading = [...svg.matchAll(/<text ([^>]*)>(MAXIMUM NUMBER[^<]*)<\/text>/g)]
 			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
 			.at(0);
@@ -1268,7 +1269,7 @@ describe("chart width", () => {
 			"…": 0.7,
 		};
 		const width = [...heading!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
-		expect(heading!.x + width).toBeLessThanOrEqual(400);
+		expect(heading!.x + width).toBeLessThanOrEqual(411);
 		expect(heading!.content.endsWith("…")).toBe(true);
 	});
 
@@ -1539,6 +1540,51 @@ describe("chart width", () => {
 		expect(() => renderChartSvg(spec, { width: 411 })).toThrow(RangeError);
 		const svg = renderChartSvg(spec);
 		for (const member of members) expect(svg).toContain(`>${member}</text>`);
+	});
+
+	it("fits long grouped member names at the default width and rejects narrow viewports", () => {
+		const groups = ["Production", "Staging"];
+		const longName = "Bravo service executing the fallback implementation with diagnostics and extra logging enabled";
+		const members = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"];
+		const table = analyzeTable(
+			["Category", "Process", "M1", "M2", "M3", "M4"],
+			members.map((member, row) => [
+				groups[row < 3 ? 0 : 1],
+				member,
+				...Array.from({ length: 4 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			categories: base.categories.map(name => (name === "Bravo" ? longName : name)),
+			groups: base.groups!.map(group => ({
+				...group,
+				members: group.members.map(name => (name === "Bravo" ? longName : name)),
+			})),
+		};
+		const svg = renderChartSvg(spec);
+		expect(svg).toContain("Bravo service");
+		for (const member of members.filter(member => member !== "Bravo")) expect(svg).toContain(`>${member}</text>`);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("rejects a grouped value layout that retains only ellipses", () => {
+		const groups = ["Production", "Staging"];
+		const members = ["Alpha", "Bravo", "Charlie"];
+		const table = analyzeTable(
+			["Category", "Process", "Latency"],
+			groups.flatMap((group, groupIndex) =>
+				members.map((member, row) => [group, member, `${100 + (groupIndex * 3 + row) * 100} ms`]),
+			),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec);
+		for (const member of members) expect(wide).toContain(`>${member}</text>`);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		expect(renderChartSvg(spec, { width: 366 })).toContain(">Alpha</text>");
 	});
 
 	it("renders an unbounded missing-value note without quadratic prefix rescanning", () => {
