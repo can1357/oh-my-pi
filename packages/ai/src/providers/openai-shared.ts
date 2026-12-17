@@ -513,7 +513,7 @@ export function applyOpenAIResponsesServiceTierCost(
  */
 export function applyProviderReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
 	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass") ||
+		(model.provider !== "openrouter" && model.provider !== "cline-pass" && model.provider !== "litellm") ||
 		typeof rawUsage !== "object" ||
 		rawUsage === null
 	)
@@ -525,7 +525,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	// carries the provider spend. Both are real charges, so add them (verified
 	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
 	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
-	if (Reflect.get(rawUsage, "is_byok") === true) {
+	if (model.provider !== "litellm" && Reflect.get(rawUsage, "is_byok") === true) {
 		const details = Reflect.get(rawUsage, "cost_details");
 		const upstreamCost =
 			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
