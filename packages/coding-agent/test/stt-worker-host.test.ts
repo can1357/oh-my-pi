@@ -69,6 +69,7 @@ function fakeDaemon(
 		units?: UnitSnapshot[];
 		keepGate?: Promise<void>;
 		openGate?: Promise<void>;
+		attachGate?: Promise<void>;
 		attachError?: Error;
 		unknownBuild?: boolean;
 	} = {},
@@ -186,6 +187,7 @@ function fakeDaemon(
 			throw new Error(`unexpected speech method ${module}/${method}`);
 		},
 		attach: async (unitId: string) => {
+			await options.attachGate;
 			if (options.attachError) throw options.attachError;
 			return tunnelFor(snapshot({ id: unitId }));
 		},
@@ -232,6 +234,7 @@ function startClient(options?: {
 	units?: UnitSnapshot[];
 	keepGate?: Promise<void>;
 	openGate?: Promise<void>;
+	attachGate?: Promise<void>;
 	attachError?: Error;
 	unknownBuild?: boolean;
 }): SttClient {
@@ -497,6 +500,25 @@ describe("speech worker host", () => {
 		for (let i = 0; i < 4; i++) await yieldMacrotask();
 		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u1", maxLeases: 0 });
 		expect(fake.units.get("u1")?.policy.hold).toBe("leases");
+	}, 30_000);
+
+	it("applies a keepLoaded change made while attach was pending when attach then rejects", async () => {
+		const gate = Promise.withResolvers<void>();
+		const client = startClient({ attachGate: gate.promise, attachError: new Error("attach failed") });
+		client.syncKeepLoaded(true);
+		const ping = client.ping(5_000).catch(() => {});
+		for (let i = 0; i < 4 && fake.openRequests.length === 0; i++) await yieldMacrotask();
+		expect(fake.openRequests).toHaveLength(1);
+
+		// Attach is still pending when persistence is turned off; the sync waits on the same open.
+		client.syncKeepLoaded(false);
+		await yieldMacrotask();
+		gate.resolve();
+		await ping;
+		for (let i = 0; i < 4; i++) await yieldMacrotask();
+		expect(fake.keepCalls.at(-1)).toEqual({ keepLoaded: false, unitId: "u1", maxLeases: 0 });
+		expect(fake.units.get("u1")).toMatchObject({ leases: 0, policy: { hold: "leases" } });
+		await client.terminate();
 	}, 30_000);
 
 	it("does not send a queued warm request aborted while its open is pending", async () => {

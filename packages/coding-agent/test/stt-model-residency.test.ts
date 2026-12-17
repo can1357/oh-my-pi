@@ -12,6 +12,7 @@ import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import * as workerRuntime from "../src/subprocess/worker-runtime";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
 import { startSttWorker } from "../src/stt/asr-worker";
+import { yieldMacrotask } from "../src/utils/sliced-work";
 import type { DetectedSpeech, SpeechDetector } from "../src/stt/endpointer";
 import * as modelCache from "../src/stt/model-cache";
 import * as registry from "../src/stt/models";
@@ -370,6 +371,54 @@ describe("STT worker model residency", () => {
 		expect(await h.warm("wb2", keyB)).toBe(true);
 		await Bun.sleep(0);
 		expect(h.unloaded()).toContain(keyA);
+	}, 30_000);
+
+	it("waits for an in-flight retirement before a concurrent request allocates its replacement", async () => {
+		const disposeGate = Promise.withResolvers<void>();
+		let disposeStarted = false;
+		let disposePending = false;
+		const pipeline = Object.assign(async () => ({ text: "" }), {
+			dispose: async () => {
+				disposeStarted = true;
+				disposePending = true;
+				await disposeGate.promise;
+				disposePending = false;
+				disposedPipelines++;
+			},
+			model: { generation_config: null },
+		});
+		const transformers = {
+			env: {},
+			LogLevel: { ERROR: 0 },
+			pipeline: async () => {
+				if (disposePending) throw new Error("replacement allocated while the expired model was still disposing");
+				pipelineCreations++;
+				return pipeline;
+			},
+		};
+		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
+		const keyW = keyFor(WHISPER);
+		const keyB = keyFor(WHISPER);
+		const h = harness();
+		expect(await h.warm("ww", keyW)).toBe(true);
+		expect(pipelineCreations).toBe(1);
+
+		clock += 20 * 60_000;
+		const first = h.warm("wb", keyB);
+		for (let i = 0; i < 6 && !disposeStarted; i++) await yieldMacrotask();
+		expect(disposeStarted).toBe(true);
+
+		// Model A already left `models`; a second request must still wait for its disposal before loading B.
+		const second = h.warm("wb2", keyB);
+		for (let i = 0; i < 6; i++) await yieldMacrotask();
+		expect(pipelineCreations).toBe(1);
+		expect(disposedPipelines).toBe(0);
+
+		disposeGate.resolve();
+		expect(await first).toBe(true);
+		expect(await second).toBe(true);
+		expect(disposedPipelines).toBe(1);
+		expect(pipelineCreations).toBe(2);
 	}, 30_000);
 
 	it("hands freed model pages to the native idle trimmer once the model is unloaded", async () => {
