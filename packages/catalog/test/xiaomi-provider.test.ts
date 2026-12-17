@@ -124,6 +124,8 @@ describe("Xiaomi MiMo standard provider discovery", () => {
 		expect(calls[0]?.url).toContain("api.xiaomimimo.com");
 		expect(calls[0]?.url).not.toContain("token-plan-sgp.xiaomimimo.com");
 		expect(models?.map(model => model.id)).toEqual(["mimo-v2.6-flash"]);
-		expect(getBundledModels("xiaomi").map(model => model.id)).not.toContain("mimo-v2.5-asr");
+		const bundled = getBundledModels("xiaomi").map(model => model.id);
+		expect(bundled).toContain("mimo-v2.5-asr");
+		expect(bundled).not.toContain("mimo-v2.6-asr");
 	});
 });
