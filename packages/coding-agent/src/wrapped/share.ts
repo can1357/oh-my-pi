@@ -2,10 +2,12 @@
  * omp Wrapped's share GIF: the cards the user starred (or the one shown), drawn from a copy of the report with
  * everything private taken out, animated like the deck and saved as a looping GIF.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { buildWrappedCards, WRAPPED_TRANSITION_MS, type WrappedCard } from "../modes/view-model/overlays/wrapped";
+import { replaceFileAtomically } from "../utils/atomic-file";
 import { readRgba } from "../utils/image-resize";
 import {
 	WRAPPED_ENTRANCE_MS,
@@ -26,25 +28,34 @@ const HOLD_STEP_MS = 250;
 /** Frames rasterized at once. */
 const RENDER_BATCH = 8;
 
+/** A model id that is a local file path (`/models/x.gguf`, `~/x`, `C:\x`): drawn as its file name only. */
+const MODEL_PATH = /^(?:[/~.]|[A-Za-z]:[\\/])|\\/;
+
 /**
- * `report` with what the user wrote taken out: prompt text, session titles and project names. Project names
- * become `Project A`, `Project B`… (one letter per project, the comeback's included), so the cards keep their shape.
+ * `report` with what the user wrote taken out: prompt text, session titles, project names and the folders of
+ * models loaded from a path. Projects become `Project A`, `Project B`… by rank, so the cards keep their shape.
  */
 export function shareableReport(report: WrappedReport): WrappedReport {
-	const { voice, agent, projects } = report;
-	const letters = new Map<string, string>();
-	const label = (name: string) => {
-		let shown = letters.get(name);
-		if (!shown) {
-			shown = `Project ${letterName(letters.size)}`;
-			letters.set(name, shown);
-		}
-		return shown;
-	};
-	const top = projects.top.map(p => ({ ...p, name: label(p.name) }));
+	const { voice, models, agent, projects } = report;
+	const letter = (rank: number) => `Project ${String.fromCharCode(65 + rank)}`;
+	const model = (id: string) => (MODEL_PATH.test(id) ? (id.split(/[\\/]/).pop() ?? "") : id);
+	const back = projects.comeback;
+	// Projects are told apart by folder but named by its last segment; a name shared by two can't say which came back.
+	const backRanks = back ? projects.top.flatMap((p, rank) => (p.name === back.project ? [rank] : [])) : [];
+	const backName =
+		backRanks.length === 1
+			? letter(backRanks[0]!)
+			: backRanks.length === 0
+				? letter(projects.top.length)
+				: "one of your projects";
 	return {
 		...report,
 		voice: { ...voice, first: voice.first && { ...voice.first, text: null } },
+		models: {
+			...models,
+			top: models.top && { ...models.top, model: model(models.top.model) },
+			eras: models.eras.map(era => ({ ...era, model: model(era.model) })),
+		},
 		agent: {
 			...agent,
 			swarm: agent.swarm && { ...agent.swarm, title: null },
@@ -53,17 +64,11 @@ export function shareableReport(report: WrappedReport): WrappedReport {
 		projects: {
 			...projects,
 			milestones: projects.milestones.map(m => ({ ...m, text: null })),
-			top,
+			top: projects.top.map((p, rank) => ({ ...p, name: letter(rank) })),
 			titles: projects.titles.map(() => null),
-			comeback: projects.comeback && { ...projects.comeback, project: label(projects.comeback.project) },
+			comeback: back && { ...back, project: backName },
 		},
 	};
-}
-
-/** `A`…`Z`, then `AA`, `AB`… */
-function letterName(n: number): string {
-	const letter = String.fromCharCode(65 + (n % 26));
-	return n < 26 ? letter : `${letterName(Math.floor(n / 26) - 1)}${letter}`;
 }
 
 /** One frame of the GIF and how long it shows. */
@@ -122,19 +127,38 @@ export async function renderWrappedGif(cards: readonly WrappedCard[], year: numb
 	return gif.finish();
 }
 
+/** The last save asked for, per file: a save waits for the one before it, so the newest request lands last. */
+const lastSave = new Map<string, Promise<unknown>>();
+
 /**
  * Save the share cards `ids` (in deck order; ids of {@link buildWrappedCards}`(shareableReport(report))`) as
- * `omp-wrapped-<year>.gif` in `dir`; the path written.
+ * `omp-wrapped-<year>.gif` in `dir`; the path written. The file is replaced whole, or left as it was on failure.
  */
-export async function saveWrappedGif(
-	report: WrappedReport,
-	ids: readonly string[],
-	dir = process.cwd(),
-): Promise<string> {
-	const chosen = new Set(ids);
-	const cards = buildWrappedCards(shareableReport(report)).filter(card => chosen.has(card.id));
-	if (cards.length === 0) throw new Error("none of the chosen cards can be shared");
+export function saveWrappedGif(report: WrappedReport, ids: readonly string[], dir = process.cwd()): Promise<string> {
 	const file = path.join(dir, `omp-wrapped-${report.year}.gif`);
-	await Bun.write(file, await renderWrappedGif(cards, report.year));
-	return file;
+	const save = async () => {
+		const chosen = new Set(ids);
+		const cards = buildWrappedCards(shareableReport(report)).filter(card => chosen.has(card.id));
+		if (cards.length === 0) throw new Error("none of the chosen cards can be shared");
+		const gif = await renderWrappedGif(cards, report.year);
+		const staged = `${file}.${crypto.randomUUID()}.tmp`;
+		try {
+			await Bun.write(staged, gif);
+			await replaceFileAtomically(staged, file);
+		} catch (error) {
+			await fs.promises.rm(staged, { force: true });
+			throw error;
+		}
+		return file;
+	};
+	const saved = (lastSave.get(file) ?? Promise.resolve()).then(save, save);
+	const settled = saved.then(
+		() => undefined,
+		() => undefined,
+	);
+	lastSave.set(file, settled);
+	void settled.then(() => {
+		if (lastSave.get(file) === settled) lastSave.delete(file);
+	});
+	return saved;
 }

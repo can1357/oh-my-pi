@@ -7,7 +7,8 @@
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { type JSXNode, type KeyEvent, nativeFeature, nativeSupports } from "@oh-my-pi/pi-tui";
 import { buildWrappedCards, WrappedDeck, wrappedTeaser } from "../../../../modes/view-model/overlays/wrapped";
-import { shortenPath } from "../../../../utils/render-utils";
+import * as path from "node:path";
+import { sanitizeErrorLine } from "../../../../modes/view-model/chrome/error-block";
 import type { MusicHandle } from "../../../../wrapped/music";
 import { saveWrappedGif, shareableReport } from "../../../../wrapped/share";
 import type { OverlayHandle } from "../../../shell/overlays";
@@ -68,24 +69,23 @@ export function showWrapped(
 	report: WrappedReport,
 	options: ShowWrappedOptions = {},
 ): OverlayHandle {
-	let saving = false;
+	// Saves run in order, so the newest selection is the one left on disk; only its outcome is announced.
+	let latestSave = 0;
 	const deck = new WrappedDeck(buildWrappedCards(report), {
 		music: options.music,
 		onClose: () => handle.close(),
 		shareable: new Set(buildWrappedCards(shareableReport(report)).map(card => card.id)),
 		onShare: ids => {
-			if (saving) return;
-			saving = true;
+			const save = ++latestSave;
 			deck.say(`Saving ${ids.length === 1 ? "1 card" : `${ids.length} cards`} as a GIF…`, true);
-			saveWrappedGif(report, ids)
-				.then(
-					file => deck.say(`Saved ${shortenPath(file)} · prompts and project names hidden`),
-					(error: unknown) =>
-						deck.say(`Could not save the GIF: ${error instanceof Error ? error.message : String(error)}`),
-				)
-				.finally(() => {
-					saving = false;
-				});
+			saveWrappedGif(report, ids).then(
+				file => {
+					if (save === latestSave) deck.say(`Saved ${path.basename(file)} · prompts and project names hidden`);
+				},
+				(error: unknown) => {
+					if (save === latestSave) deck.say(`Could not save the GIF: ${sanitizeErrorLine(error, 100)}`);
+				},
+			);
 		},
 	});
 	const onKey = (key: KeyEvent) => key.kind !== "release" && deck.key(key.id);

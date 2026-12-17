@@ -1,9 +1,12 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { buildWrappedCards } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/wrapped";
 import { WRAPPED_SCENE_HEIGHT, WRAPPED_SCENE_WIDTH } from "@oh-my-pi/pi-coding-agent/wrapped/card-svg";
 import { GifWriter } from "@oh-my-pi/pi-coding-agent/wrapped/gif";
-import { renderWrappedGif, shareableReport } from "@oh-my-pi/pi-coding-agent/wrapped/share";
+import { renderWrappedGif, saveWrappedGif, shareableReport } from "@oh-my-pi/pi-coding-agent/wrapped/share";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { casualReport, day, start } from "./helpers/wrapped-report";
 
 /** A GIF's frames as composited palette indices, each with its delay (ms). */
@@ -195,6 +198,70 @@ describe("shareableReport", () => {
 		expect(shared.map(c => c.id)).toEqual(original.map(c => c.id).filter(id => id !== "titles"));
 		expect(shared.find(c => c.id === "project")!.unit).toBe("in Project A");
 		expect(shared.find(c => c.id === "comeback")!.unit).toBe("away from Project C");
+	});
+
+	it("shows a model loaded from a path by its file name and leaves catalog models alone", () => {
+		const report = privateReport();
+		report.models.top = {
+			model: "/Users/me/private-repo-alpha/llama-custom.gguf",
+			prompts: 70,
+			share: 1,
+			met: "2026-01-03",
+			shareSince: 1,
+			daysSince: 5,
+			daysWith: 5,
+		};
+		report.models.eras = [
+			{ model: "C:\\private-repo-beta\\qwen.gguf", from: 1, to: 2, share: 0.5 },
+			{ model: "claude-opus-4-5", from: 3, to: 12, share: 0.5 },
+		];
+		const shared = shareableReport(report);
+		expect(JSON.stringify(buildWrappedCards(shared))).not.toMatch(SECRETS);
+		expect(shared.models.top!.model).toBe("llama-custom.gguf");
+		expect(shared.models.eras.map(era => era.model)).toEqual(["qwen.gguf", "claude-opus-4-5"]);
+	});
+
+	it("tells apart two projects with the same folder name and won't guess which one came back", () => {
+		const report = privateReport();
+		report.projects.top = [
+			{ name: "app", days: 5, prompts: 60 },
+			{ name: "app", days: 2, prompts: 15 },
+			{ name: "site", days: 1, prompts: 5 },
+		];
+		report.projects.comeback = { project: "app", from: "2026-01-03", to: "2026-02-01", days: 29 };
+		const shared = shareableReport(report).projects;
+		expect(shared.top.map(p => p.name)).toEqual(["Project A", "Project B", "Project C"]);
+		expect(shared.comeback!.project).toBe("one of your projects");
+		report.projects.comeback = { ...report.projects.comeback, project: "site" };
+		expect(shareableReport(report).projects.comeback!.project).toBe("Project C");
+	});
+});
+
+describe("saveWrappedGif", () => {
+	it("leaves the newest selection on disk when an earlier, longer save finishes last", async () => {
+		using dir = TempDir.createSync("omp-wrapped-share-");
+		const report = privateReport();
+		const many = buildWrappedCards(shareableReport(report)).map(card => card.id);
+		const longer = saveWrappedGif(report, many.slice(0, 4), dir.path());
+		const newest = saveWrappedGif(report, ["hours"], dir.path());
+		const [file] = await Promise.all([longer, newest]);
+		const expected = await renderWrappedGif(
+			buildWrappedCards(shareableReport(report)).filter(card => card.id === "hours"),
+			report.year,
+		);
+		expect(Buffer.from(await Bun.file(file).arrayBuffer()).equals(expected)).toBe(true);
+		expect(fs.readdirSync(dir.path())).toEqual([path.basename(file)]);
+	});
+
+	it("keeps what was at the path and leaves no staging file when publishing fails", async () => {
+		using dir = TempDir.createSync("omp-wrapped-share-");
+		const report = privateReport();
+		const target = path.join(dir.path(), `omp-wrapped-${report.year}.gif`);
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, "keep"), "x");
+		await expect(saveWrappedGif(report, ["hours"], dir.path())).rejects.toThrow();
+		expect(fs.readdirSync(dir.path())).toEqual([path.basename(target)]);
+		expect(fs.readFileSync(path.join(target, "keep"), "utf8")).toBe("x");
 	});
 });
 
