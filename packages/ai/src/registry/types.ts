@@ -81,6 +81,8 @@ export interface ProviderDefinition {
 	readonly mapSimpleOptions?: ProviderSimpleOptionsMapper;
 	/** Provider-owned authentication and endpoint setup for model discovery. */
 	readonly prepareModelDiscovery?: ProviderModelDiscoveryPreparer;
+	/** Whether a stored API key is this provider's keyless marker (an empty optional-key login), not a credential. */
+	readonly isKeylessApiKey?: (apiKey: string) => boolean;
 	// --- interactive login (OAuthProviderInterface-compatible) ---
 	/** Interactive login; flows that need `onPrompt`/`onAuth` reject a bare controller at runtime. */
 	readonly login?: (callbacks: OAuthController) => Promise<OAuthCredentials | string>;

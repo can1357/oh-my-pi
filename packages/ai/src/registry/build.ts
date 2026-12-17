@@ -19,7 +19,7 @@ import type { KeyResolver, ProviderDefinition } from "./types";
 /** Request/model shaping a provider implements in TypeScript beside its KDL auth policy. */
 export type ProviderTransport = Pick<
 	ProviderDefinition,
-	"prepareModel" | "prepareRequest" | "mapSimpleOptions" | "prepareModelDiscovery" | "getApiKey"
+	"prepareModel" | "prepareRequest" | "mapSimpleOptions" | "prepareModelDiscovery" | "getApiKey" | "isKeylessApiKey"
 >;
 
 function envResolver(env: CompiledAuthProvider["env"]): KeyResolver | undefined {

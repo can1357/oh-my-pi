@@ -37,6 +37,7 @@ import type {
 	StoredAuthCredential,
 	StoredCredentialBlock,
 } from "./types";
+import { parseVllmCredential } from "../registry/vllm";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type {
@@ -340,6 +341,11 @@ export function matchesReplacementCredential(
 			const existingToken = parseCloudflareCredential(existing.key)?.token;
 			const incomingToken = parseCloudflareCredential(incoming.key)?.token;
 			return existingToken !== undefined && existingToken === incomingToken;
+		}
+		if (provider === "vllm") {
+			const existingToken = parseVllmCredential(existing.key)?.token ?? existing.key;
+			const incomingToken = parseVllmCredential(incoming.key)?.token ?? incoming.key;
+			return existingToken === incomingToken;
 		}
 		return false;
 	}
