@@ -301,8 +301,6 @@
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
-### Fixed
-
 - An offline session lease stays enrollable after the daemon connection drops. A daemon re-exec no longer fences the profile and stops every session in it from saving ([#23052](https://github.com/can1357/oh-my-pi/pull/23052) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.7.1] - 2026-12-17
