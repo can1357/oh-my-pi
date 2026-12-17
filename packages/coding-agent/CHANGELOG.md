@@ -17,6 +17,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Reworded the requirement-word conventions in the bundled compression prompt and the prompt-authoring skills to describe uppercase requirement words without citing RFC 2119 ([#21763](https://github.com/can1357/oh-my-pi/pull/21763) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
