@@ -18,7 +18,7 @@ import { isMainThread } from "node:worker_threads";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
-import { isBunTestRuntime } from "./test-runtime";
+import { isBunTestRunner, isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
 export const APP_NAME: string = "omp";
@@ -866,6 +866,54 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
 }
 
 /**
+ * The roots holding the plugin state (plugins directory, marketplaces registry) that omp uses
+ * with the environment this process started with: the home config root and, when set,
+ * `$XDG_DATA_HOME/omp`. Captured at module load, like {@link RESOLVER_HOME}, so a home or XDG
+ * directory a test makes for itself afterwards is not taken for the developer's.
+ */
+const DEVELOPER_PLUGIN_STATE_ROOTS = [path.join(RESOLVER_HOME, getConfigDirName())];
+if (process.env.XDG_DATA_HOME) DEVELOPER_PLUGIN_STATE_ROOTS.push(path.join(process.env.XDG_DATA_HOME, APP_NAME));
+
+let testPluginStateRoot: string | undefined;
+
+/**
+ * Whether a plugin path names the developer's plugin state: it lies inside one of
+ * {@link DEVELOPER_PLUGIN_STATE_ROOTS} as spelled, or its directory lies inside one of them
+ * under another spelling (`getPluginsDir(home)` with a symlink to the home). Only the
+ * directory is resolved, not the path itself, because `~/.omp/plugins` may be a symlink out of
+ * the config root (into a dotfiles checkout) that is still the developer's.
+ */
+function isDeveloperPluginState(resolved: string): boolean {
+	if (DEVELOPER_PLUGIN_STATE_ROOTS.some(root => pathIsWithinLexical(root, resolved))) return true;
+	const realDir = comparablePath(path.dirname(resolved), { throughMissing: true });
+	return DEVELOPER_PLUGIN_STATE_ROOTS.some(root =>
+		pathIsWithinLexical(comparablePath(root, { throughMissing: true }), realDir),
+	);
+}
+
+/**
+ * Keeps `bun test` processes out of the developer's plugin state. Plugin tests point
+ * PluginManager at a temp directory by spying on the getters below; a test body that outlives
+ * its test (a timeout) runs on after `afterEach` restored the spies, and its next install wrote
+ * the developer's `~/.omp/plugins`. So in a process Bun's test runner runs test files in
+ * ({@link isBunTestRunner}), a plugin path that names the developer's state
+ * ({@link isDeveloperPluginState}) becomes `subpath` in a directory of the process's own under
+ * the OS temp dir. Nothing creates that directory unless something writes plugin state there
+ * unmocked; the process removes it on `exit`, which a `bun test` process itself does not emit.
+ * Paths under a home or XDG directory the test made itself are left as they are, and so are a
+ * spawned child's: a test that marks a child with `PI_TEST_RUNTIME` chooses that child's HOME.
+ */
+function testPluginStatePath(resolved: string, subpath: string): string {
+	if (!isBunTestRunner() || !isDeveloperPluginState(resolved)) return resolved;
+	if (testPluginStateRoot === undefined) {
+		const root = path.join(os.tmpdir(), `omp-test-plugins-${process.pid}-${crypto.randomUUID()}`);
+		process.once("exit", () => fs.rmSync(root, { recursive: true, force: true }));
+		testPluginStateRoot = root;
+	}
+	return path.join(testPluginStateRoot, subpath);
+}
+
+/**
  * Get the plugins directory (~/.omp/plugins or its XDG equivalent).
  *
  * No-arg form (production callers) goes through the XDG-aware DirResolver so
@@ -873,13 +921,15 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
  * isolation: when it differs from `os.homedir()` it short-circuits the resolver
  * and returns `<home>/<configDir>/plugins` so tests with a temp HOME get a
  * deterministic path. Passing `os.homedir()` explicitly is identical to the
- * no-arg form — XDG semantics are preserved.
+ * no-arg form — XDG semantics are preserved. A `bun test` process gets a
+ * directory of its own in place of the developer's (see testPluginStatePath).
  */
 export function getPluginsDir(home?: string): string {
-	if (home !== undefined && home !== RESOLVER_HOME) {
-		return path.join(home, getConfigDirName(), "plugins");
-	}
-	return dirs.rootSubdir("plugins", "data");
+	const resolved =
+		home !== undefined && home !== RESOLVER_HOME
+			? path.join(home, getConfigDirName(), "plugins")
+			: dirs.rootSubdir("plugins", "data");
+	return testPluginStatePath(resolved, "plugins");
 }
 
 /** Where npm installs packages (~/.omp/plugins/node_modules). */
@@ -1377,10 +1427,15 @@ export function getDaemonRuntimeDir(projectDir: string): string {
 	return path.join(dirs.rootSubdir(path.join("run", "daemons"), "state"), key);
 }
 
-/** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */
+/**
+ * Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json).
+ * Adopts a legacy registry on first XDG resolution. A `bun test` process gets a registry of its
+ * own in place of the developer's (see testPluginStatePath).
+ */
 export function getMarketplacesRegistryPath(): string {
-	const registryPath = dirs.rootSubdir("marketplaces.json", "data");
-	adoptLegacyFile(path.join(dirs.configRoot, "marketplaces.json"), registryPath);
+	const resolved = dirs.rootSubdir("marketplaces.json", "data");
+	const registryPath = testPluginStatePath(resolved, "marketplaces.json");
+	if (registryPath === resolved) adoptLegacyFile(path.join(dirs.configRoot, "marketplaces.json"), registryPath);
 	return registryPath;
 }
 
