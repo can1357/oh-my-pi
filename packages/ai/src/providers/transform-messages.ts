@@ -980,96 +980,106 @@ export function redactSensitiveInObject(val: unknown): { result: unknown; change
 	return { result: val, changed: false };
 }
 
-function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
-	if (!isCredentialRedactionActive()) return messages;
-	return messages.map((msg): Message => {
-		if (msg.role === "user" || msg.role === "developer") {
-			const userMsg = msg as UserMessage | DeveloperMessage;
-			if (typeof userMsg.content === "string") {
-				const redacted = redactCredentialText(userMsg.content, userMsg);
-				if (redacted === userMsg.content) return msg;
-				return { ...userMsg, content: redacted } as Message;
+function redactSensitiveCredentialsInMessage(msg: Message): Message {
+	if (msg.role === "user" || msg.role === "developer") {
+		const userMsg = msg as UserMessage | DeveloperMessage;
+		if (typeof userMsg.content === "string") {
+			const redacted = redactCredentialText(userMsg.content, userMsg);
+			if (redacted === userMsg.content) return msg;
+			return { ...userMsg, content: redacted } as Message;
+		}
+		const contentArray = userMsg.content;
+		let changed = false;
+		const content = contentArray.map((block): UserMessage["content"][number] => {
+			if (block.type === "text") {
+				const redacted = redactCredentialText(block.text, block);
+				if (redacted !== block.text) {
+					changed = true;
+					return { ...block, text: redacted };
+				}
 			}
-			const contentArray = userMsg.content;
-			let changed = false;
-			const content = contentArray.map((block): UserMessage["content"][number] => {
-				if (block.type === "text") {
-					const redacted = redactCredentialText(block.text, block);
-					if (redacted !== block.text) {
-						changed = true;
-						return { ...block, text: redacted };
-					}
-				}
-				return block;
-			});
-			return (changed ? { ...userMsg, content } : userMsg) as Message;
-		}
+			return block;
+		});
+		return (changed ? { ...userMsg, content } : userMsg) as Message;
+	}
 
-		if (msg.role === "toolResult") {
-			const toolResultMsg = msg as ToolResultMessage;
-			let changed = false;
-			const content = toolResultMsg.content.map((block): ToolResultMessage["content"][number] => {
-				if (block.type === "text") {
-					const redacted = redactCredentialText(block.text, block);
-					if (redacted !== block.text) {
-						changed = true;
-						return { ...block, text: redacted };
-					}
+	if (msg.role === "toolResult") {
+		const toolResultMsg = msg as ToolResultMessage;
+		let changed = false;
+		const content = toolResultMsg.content.map((block): ToolResultMessage["content"][number] => {
+			if (block.type === "text") {
+				const redacted = redactCredentialText(block.text, block);
+				if (redacted !== block.text) {
+					changed = true;
+					return { ...block, text: redacted };
 				}
-				return block;
-			});
-			return (changed ? { ...toolResultMsg, content } : toolResultMsg) as Message;
-		}
+			}
+			return block;
+		});
+		return (changed ? { ...toolResultMsg, content } : toolResultMsg) as Message;
+	}
 
-		if (msg.role === "assistant") {
-			const assistantMsg = msg as AssistantMessage;
-			let changed = false;
-			// Rewritten thinking or arguments invalidate the turn's `reasoning_details`
-			// envelope, which still holds the original text and call signatures.
-			let replayStateChanged = false;
-			const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
-				if (block.type === "text") {
-					const redacted = redactCredentialText(block.text, block);
-					if (redacted !== block.text) {
-						changed = true;
-						return { ...block, text: redacted };
-					}
-				} else if (block.type === "thinking") {
-					const redacted = redactCredentialText(block.thinking, block);
-					if (redacted !== block.thinking) {
+	if (msg.role === "assistant") {
+		const assistantMsg = msg as AssistantMessage;
+		let changed = false;
+		// Rewritten thinking or arguments invalidate the turn's `reasoning_details`
+		// envelope, which still holds the original text and call signatures.
+		let replayStateChanged = false;
+		const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
+			if (block.type === "text") {
+				const redacted = redactCredentialText(block.text, block);
+				if (redacted !== block.text) {
+					changed = true;
+					return { ...block, text: redacted };
+				}
+			} else if (block.type === "thinking") {
+				const redacted = redactCredentialText(block.thinking, block);
+				if (redacted !== block.thinking) {
+					changed = true;
+					replayStateChanged = true;
+					return { ...block, thinking: redacted, thinkingSignature: undefined };
+				}
+			} else if (block.type === "toolCall") {
+				if (block.arguments) {
+					const { result: redactedArgs, changed: argsChanged } = redactSensitiveInObject(block.arguments);
+					if (argsChanged) {
 						changed = true;
 						replayStateChanged = true;
-						return { ...block, thinking: redacted, thinkingSignature: undefined };
-					}
-				} else if (block.type === "toolCall") {
-					if (block.arguments) {
-						const { result: redactedArgs, changed: argsChanged } = redactSensitiveInObject(block.arguments);
-						if (argsChanged) {
-							changed = true;
-							replayStateChanged = true;
-							const castArgs =
-								redactedArgs && typeof redactedArgs === "object" && !Array.isArray(redactedArgs)
-									? (redactedArgs as Record<string, unknown>)
-									: undefined;
-							return {
-								...block,
-								arguments: castArgs,
-								thoughtSignature: undefined,
-							} as AssistantMessage["content"][number];
-						}
+						const castArgs =
+							redactedArgs && typeof redactedArgs === "object" && !Array.isArray(redactedArgs)
+								? (redactedArgs as Record<string, unknown>)
+								: undefined;
+						return {
+							...block,
+							arguments: castArgs,
+							thoughtSignature: undefined,
+						} as AssistantMessage["content"][number];
 					}
 				}
-				return block;
-			});
-			if (!changed) return assistantMsg as Message;
-			return {
-				...assistantMsg,
-				content: replayStateChanged ? dropReasoningDetailsEnvelopes(content) : content,
-			} as Message;
-		}
+			}
+			return block;
+		});
+		if (!changed) return assistantMsg as Message;
+		return {
+			...assistantMsg,
+			content: replayStateChanged ? dropReasoningDetailsEnvelopes(content) : content,
+		} as Message;
+	}
 
-		return msg;
-	});
+	return msg;
+}
+
+export function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
+	if (!isCredentialRedactionActive()) return messages;
+	let result: Message[] | undefined;
+	for (let i = 0; i < messages.length; i++) {
+		const msg = messages[i]!;
+		const next = redactSensitiveCredentialsInMessage(msg);
+		if (next === msg) continue;
+		result ??= messages.slice();
+		result[i] = next;
+	}
+	return result ?? messages;
 }
 
 export interface TransformMessagesOptions<TApi extends Api = Api> {
