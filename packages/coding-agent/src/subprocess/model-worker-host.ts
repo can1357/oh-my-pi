@@ -229,7 +229,8 @@ export class ModelWorkerHost<
 			return;
 		}
 		const last = this.#lastUnit;
-		if (last) await this.#callKeep(last.daemon, last.unitId, keepLoaded);
+		// Without a tunnel this host holds no lease on the unit; unkeep only when nobody else leases it either.
+		if (last) await this.#callKeep(last.daemon, last.unitId, keepLoaded, keepLoaded ? undefined : 0);
 	}
 
 	/** Register a pending request. */
@@ -365,22 +366,13 @@ export class ModelWorkerHost<
 
 	/**
 	 * A device/dtype replacement abandons this unit key: release this host's keep before dropping its lease so
-	 * an idle old worker gets its normal deadline instead of staying pinned forever. Another client's lease
-	 * leaves it alone.
+	 * an idle old worker gets its normal deadline instead of staying pinned forever. `maxLeases` counts this
+	 * host's own lease (still held until `#dispose`), so the daemon leaves the worker alone when another client
+	 * has leased it by the time the call arrives.
 	 */
 	async #unkeepReplacedUnit(open: Connection): Promise<void> {
 		if (open.capability < SPEECH_MODULE_VERSION || !open.kept) return;
-		let unit;
-		try {
-			({ unit } = await open.daemon.request({ op: "describe", unit: open.unitId }));
-		} catch (error) {
-			logger.debug(`${this.#options.name}: could not inspect the replaced worker`, {
-				error: errorMessage(error),
-			});
-			return;
-		}
-		if (unit.policy.hold !== "persist" || unit.leases > (open.lease ? 1 : 0)) return;
-		if (await this.#callKeep(open.daemon, open.unitId, false)) open.kept = false;
+		if (await this.#callKeep(open.daemon, open.unitId, false, open.lease ? 1 : 0)) open.kept = false;
 	}
 
 	async #dispose(open: Connection): Promise<void> {
@@ -445,6 +437,9 @@ export class ModelWorkerHost<
 			if (lease) void daemon.release(lease).catch(() => {});
 			throw new Error(`${this.#options.name} worker connection superseded`);
 		}
+		// Remember the unit before attaching: if attach fails, a later keep change (or daemon reconnect) can still
+		// unpin a unit this host opened but never tunneled to.
+		this.#lastUnit = { daemon, unitId: unit.id };
 		let tunnel: DaemonTunnel;
 		try {
 			tunnel = await daemon.attach(unit.id);
@@ -482,7 +477,6 @@ export class ModelWorkerHost<
 			writer: new FrameWriter(tunnel),
 			serial: new Serial(),
 		};
-		this.#lastUnit = { daemon, unitId: unit.id };
 		await this.#alignKeep(open);
 		return open;
 	}
@@ -536,15 +530,21 @@ export class ModelWorkerHost<
 		if (applied) open.kept = keepLoaded;
 	}
 
-	/** Send the `keep` call for `unitId`; false when the daemon is too old or the unit is gone. */
-	async #callKeep(daemon: DaemonClient, unitId: string, keepLoaded: boolean): Promise<boolean> {
+	/** Send the `keep` call for `unitId`; false when the daemon is too old, the unit is gone, or `maxLeases` blocked it. */
+	async #callKeep(daemon: DaemonClient, unitId: string, keepLoaded: boolean, maxLeases?: number): Promise<boolean> {
 		if (this.#speechVersion(daemon) < SPEECH_MODULE_VERSION) return false;
 		try {
-			await daemon.call(SPEECH_MODULE_KIND, SPEECH_KEEP_METHOD, { keepLoaded }, { unit: unitId });
-			return true;
+			const result = await daemon.call<{ applied?: boolean } | null>(
+				SPEECH_MODULE_KIND,
+				SPEECH_KEEP_METHOD,
+				maxLeases === undefined ? { keepLoaded } : { keepLoaded, maxLeases },
+				{ unit: unitId },
+			);
+			return result?.applied ?? true;
 		} catch (error) {
 			logger.debug(`${this.#options.name}: could not set keepLoaded on the worker`, {
 				keepLoaded,
+				maxLeases,
 				error: errorMessage(error),
 			});
 			return false;

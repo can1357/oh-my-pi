@@ -299,6 +299,45 @@ describe("daemon speech keepLoaded", () => {
 		expect(() => process.kill(pid, 0)).not.toThrow();
 	}, 30_000);
 
+	it("blocks conditional keep(false) when another client holds more leases than maxLeases", async () => {
+		const { table, client } = await startTable();
+		const opened = await open(table, client, true, SHORT_IDLE_MS);
+		await table.release(client, opened.lease!);
+		const other = connection();
+		const leased = await table.open(other, {
+			kind: "speech",
+			scope: GLOBAL_SCOPE,
+			key: KEY,
+			params: params(true),
+		});
+		expect(unitById(table, opened.unit.id).leases).toBe(1);
+
+		// A rollover client that already released its own lease sends maxLeases: 0: the live lease blocks it.
+		const blocked = await table.call(client, {
+			op: "call",
+			module: "speech",
+			method: SPEECH_KEEP_METHOD,
+			params: { keepLoaded: false, maxLeases: 0 },
+			unit: opened.unit.id,
+		});
+		expect(blocked.result).toEqual({ applied: false });
+		expect(unitById(table, opened.unit.id)).toMatchObject({ leases: 1, policy: { hold: "persist" } });
+		expect(unitById(table, opened.unit.id).idleAt).toBeUndefined();
+
+		// The same client releasing its last lease (leases: 1, its own) is allowed to unkeep.
+		const applied = await table.call(client, {
+			op: "call",
+			module: "speech",
+			method: SPEECH_KEEP_METHOD,
+			params: { keepLoaded: false, maxLeases: 1 },
+			unit: opened.unit.id,
+		});
+		expect(applied.result).toEqual({ applied: true });
+		expect(unitById(table, opened.unit.id)).toMatchObject({ leases: 1, policy: { hold: "leases" } });
+		await table.release(other, leased.lease!);
+		expect(unitById(table, opened.unit.id).idleAt).toBe(Date.now() + SHORT_IDLE_MS);
+	}, 30_000);
+
 	it("refuses a keep call with a non-boolean choice and leaves the unit as it was", async () => {
 		const { table, client } = await startTable();
 		const opened = await open(table, client, true, SHORT_IDLE_MS);
@@ -311,6 +350,16 @@ describe("daemon speech keepLoaded", () => {
 				unit: opened.unit.id,
 			}),
 		).rejects.toThrow("keep requires { keepLoaded: boolean }");
+		expect(unitById(table, opened.unit.id).policy.hold).toBe("persist");
+		await expect(
+			table.call(client, {
+				op: "call",
+				module: "speech",
+				method: SPEECH_KEEP_METHOD,
+				params: { keepLoaded: false, maxLeases: -1 },
+				unit: opened.unit.id,
+			}),
+		).rejects.toThrow("maxLeases to be a non-negative integer");
 		expect(unitById(table, opened.unit.id).policy.hold).toBe("persist");
 	}, 30_000);
 });
