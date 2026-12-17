@@ -205,7 +205,7 @@ async function handleSet(key: string | undefined, value: string | undefined, jso
 	if (shadow) console.log(chalk.yellow(`${symbols.symbol("status.warning")} ${shadow.message}`));
 }
 
-/** Where the effective value comes from when it is not the global config (or the default), if anywhere. */
+/** The environment variable or the layer above the global config (a `null` there included) that decides the value, if any. */
 function shadowingSource(setting: AnySetting): { json: Record<string, string>; message: string } | undefined {
 	const provenance = setting.provenance(settings);
 	if (provenance === "env") {
@@ -218,8 +218,9 @@ function shadowingSource(setting: AnySetting): { json: Record<string, string>; m
 					message: `$${name} overrides this value; unset it for the saved value to apply.`,
 				};
 	}
-	const message = LAYER_OVERRIDES[provenance];
-	return message ? { json: { overriddenBy: provenance }, message } : undefined;
+	const layer = settings.globalShadowedBy(setting);
+	const message = layer ? LAYER_OVERRIDES[layer] : undefined;
+	return layer && message ? { json: { overriddenBy: layer }, message } : undefined;
 }
 
 async function handleReset(key: string | undefined, json: boolean | undefined): Promise<void> {

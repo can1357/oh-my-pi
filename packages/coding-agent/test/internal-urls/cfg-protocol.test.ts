@@ -14,7 +14,11 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 import { cfgAdvisorEnabled, cfgAdvisorSyncBacklog } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { cfgEditFuzzyMatch } from "@oh-my-pi/pi-coding-agent/edit/settings";
-import { cfgBashPatterns } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import {
+	cfgBashInterceptorPatterns,
+	cfgBashPatterns,
+	DEFAULT_BASH_INTERCEPTOR_RULES,
+} from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import type { InternalWriteResult } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
@@ -232,6 +236,85 @@ describe("CfgProtocolHandler", () => {
 		expect(asked[2]?.shadowedBy).toBeUndefined();
 		expect(cfgModelRoles.get(settings)).toMatchObject({ default: "anthropic/project", smol: "anthropic/next" });
 	});
+
+	it.each([
+		{
+			name: "value",
+			layer: "--config overlay",
+			setting: cfgAdvisorEnabled,
+			overlay: { advisor: { enabled: null } },
+			url: "cfg://advisor/enabled/save",
+			content: "true",
+		},
+		// A `null` on the group unsets every setting in it, above a project value.
+		{
+			name: "value under a null group",
+			layer: "--config overlay",
+			setting: cfgAdvisorEnabled,
+			overlay: { advisor: null },
+			project: { advisor: { enabled: true } },
+			url: "cfg://advisor/enabled/save",
+			content: "true",
+		},
+		// The saved rule equals the default list's last entry, so the default's suffix must not read as a merge.
+		{
+			name: "prepending list",
+			layer: "--config overlay",
+			setting: cfgBashInterceptorPatterns,
+			overlay: { bashInterceptor: { patterns: null } },
+			url: "cfg://bashInterceptor/patterns/save",
+			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
+		},
+		{
+			name: "prepending list under a null group",
+			layer: "--config overlay",
+			setting: cfgBashInterceptorPatterns,
+			overlay: { bashInterceptor: null },
+			url: "cfg://bashInterceptor/patterns/save",
+			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
+		},
+		// The project `null` drops the global entries the overlay's rule would otherwise go in front of, so the
+		// project keeps the save from taking effect, not the overlay.
+		{
+			name: "prepending list over a project null",
+			layer: "project config",
+			setting: cfgBashInterceptorPatterns,
+			overlay: {
+				bashInterceptor: { patterns: [{ pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." }] },
+			},
+			project: { bashInterceptor: { patterns: null } },
+			url: "cfg://bashInterceptor/patterns/save",
+			content: JSON.stringify([DEFAULT_BASH_INTERCEPTOR_RULES.at(-1)]),
+		},
+	])(
+		"names the $layer that keeps a saved $name from taking effect",
+		async ({ layer, setting, overlay, project, url, content }) => {
+			await using dir = TempDir.createSync("omp-cfg-null-overlay-");
+			const cwd = path.join(dir.path(), "project");
+			const overlayPath = path.join(dir.path(), "overlay.yml");
+			await Bun.write(overlayPath, YAML.stringify(overlay));
+			if (project) await Bun.write(path.join(cwd, ".omp", "config.yml"), YAML.stringify(project));
+			// Ambient overlays would join the layers under test.
+			const previousConfigFiles = process.env.PI_CONFIG_FILES;
+			delete process.env.PI_CONFIG_FILES;
+			const settings = await Settings.loadIsolated({
+				cwd,
+				agentDir: path.join(dir.path(), "agent"),
+				configFiles: [overlayPath],
+			}).finally(() => {
+				if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+				else process.env.PI_CONFIG_FILES = previousConfigFiles;
+			});
+			const asked = captureApproval(settings);
+			// The save does not change what this process sees.
+			const before = setting.get(settings);
+
+			const shadowed = await write(url, content, settings);
+			expect(asked[0]?.shadowedBy).toContain(layer);
+			expect(shadowed.details?.cfg?.effective).toBeDefined();
+			expect(setting.get(settings)).toEqual(before);
+		},
+	);
 
 	it("reports a saved bash.patterns list as applied under project rules that prepend to it", async () => {
 		await using dir = TempDir.createSync("omp-cfg-merged-list-");

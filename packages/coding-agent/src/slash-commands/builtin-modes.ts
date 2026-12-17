@@ -18,7 +18,7 @@ import {
 	modelSpeedError,
 	realizesServiceTierSetting,
 } from "../config/service-tier";
-import type { Settings } from "../config/settings";
+import { PROVENANCE_LABELS, type Settings } from "../config/settings";
 import {
 	applyModelPreset,
 	deleteModelPreset,
@@ -594,6 +594,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const enabled = toggleTarget(arg === "toggle" ? "" : arg, current);
 			if (enabled === undefined) return undefined;
 			cfgExtendedContext.set(settings, enabled);
+			const layer = settings.globalShadowedBy(cfgExtendedContext);
+			if (layer && cfgExtendedContext.get(settings) !== enabled) {
+				return `Set extended context ${enabled ? "on" : "off"}, but the ${PROVENANCE_LABELS[layer]} keeps it ${enabled ? "off" : "on"} here.`;
+			}
 			return `Extended context ${enabled ? "enabled" : "disabled"}.`;
 		}),
 	},

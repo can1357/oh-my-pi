@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { PROVENANCE_LABELS, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
@@ -342,6 +342,47 @@ describe("ACP builtin slash commands", () => {
 			"Extended context disabled.",
 			"Extended context is off.",
 		]);
+	});
+
+	it.each([
+		{ name: "an overlay value", layer: "overlay", overlay: "extendedContext: true\n", cmd: "off", effective: true },
+		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the global write.
+		{ name: "an overlay null", layer: "overlay", overlay: "extendedContext: null\n", cmd: "on", effective: false },
+		{ name: "a project value", layer: "project", project: "extendedContext: true\n", cmd: "off", effective: true },
+		{
+			name: "an overlay over a project value",
+			layer: "overlay",
+			overlay: "extendedContext: true\n",
+			project: "extendedContext: false\n",
+			cmd: "off",
+			effective: true,
+		},
+	] as const)("names the layer that keeps extended context: $name", async row => {
+		using tempDir = TempDir.createSync("pi-extended-context-shadowed-");
+		const cwd = tempDir.join("project");
+		const overlay = tempDir.join("overlay.yml");
+		if (row.overlay) await Bun.write(overlay, row.overlay);
+		if (row.project) await Bun.write(path.join(cwd, ".omp", "config.yml"), row.project);
+		// Ambient overlays would join the layers under test.
+		const previousConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
+		try {
+			const { output, runtime } = createRuntime();
+			runtime.settings = await Settings.loadReadOnly({
+				agentDir: tempDir.join("agent"),
+				cwd,
+				configFiles: row.overlay ? [overlay] : [],
+			});
+			expect(await run(`/extended-context ${row.cmd}`, runtime)).toEqual(CONSUMED);
+			expect(cfgExtendedContext.get(runtime.settings)).toBe(row.effective);
+			// The reply says it set the requested value and names the layer that keeps the old state here.
+			expect(output).toHaveLength(1);
+			expect(output[0]).toMatch(new RegExp(`\\bset\\b.*\\b${row.cmd}\\b`, "i"));
+			expect(output[0]).toContain(`${PROVENANCE_LABELS[row.layer]} keeps it ${row.effective ? "on" : "off"}`);
+		} finally {
+			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+			else process.env.PI_CONFIG_FILES = previousConfigFiles;
+		}
 	});
 
 	it("forces a tool and returns remaining prompt text", async () => {
