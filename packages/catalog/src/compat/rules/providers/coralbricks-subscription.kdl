@@ -1,12 +1,11 @@
-// CoralBricks subscription deployment contract
-// (https://www.coralbricks.ai/subscriptions, catalog snapshot 2026-11-30).
+// CoralBricks subscription contract
+// (https://www.coralbricks.ai/subscriptions; `/v1/models` snapshot 2026-12-16).
 //
-// The subscription is the same OpenAI-compatible gateway
-// (https://inference.coralbricks.ai/v1) and the same `cb_...` key format as
-// the metered API, but the plan serves DeepSeek V4.1 Flash Value, DeepSeek
-// V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, and accepts one
-// request at a time. It is a separate provider id so its roster and its
-// slot limit do not apply to metered traffic.
+// The subscription uses the same Responses gateway
+// (https://inference.coralbricks.ai/v1) and `cb_...` key format as the metered
+// API. It serves only `-value` models and accepts one request at a time. It
+// has a separate provider id, so its roster and slot limit do not apply to
+// metered traffic.
 provider "coralbricks-subscription" {
 	default-model "deepseek-v4.1-flash-value"
 	// OMP gives the subscription lane its own variables: reusing the metered
@@ -15,46 +14,84 @@ provider "coralbricks-subscription" {
 	env "CORAL_SUBSCRIPTION_KEY" "CORALBRICKS_SUBSCRIPTION_KEY"
 	dynamic-models-authoritative #true
 	skip-cross-provider-reference-fills #true
-	// No build-time `discovery`: `/v1/models` requires a subscription credential,
-	// so the authored seed is the complete bundled roster. Runtime discovery for
-	// the configured credential remains authoritative and replaces this seed.
+	// No build-time `discovery`: `/v1/models` needs a subscription key. The seed
+	// is the bundled fallback roster. Runtime discovery is authoritative.
 
-	// The public catalog lists each slug at 1M context with these rates
-	// (https://www.coralbricks.ai/api/public/models). The subscription is
-	// flat-rate, so these are API-equivalent metadata for offline estimates.
-	// The live `/v1/models` row is authoritative for capabilities and reasoning
-	// metadata.
-	seed api="openai-completions" base-url="https://inference.coralbricks.ai/v1" bundle="always" {
+	// Reference rates from the public catalog
+	// (https://www.coralbricks.ai/api/public/models). The subscription is flat-rate,
+	// so these values are API-equivalent metadata for offline estimates. Live
+	// `/v1/models` rows are authoritative for capabilities and reasoning metadata.
+	seed api="openai-responses" base-url="https://inference.coralbricks.ai/v1" bundle="always" {
 		model "deepseek-v4.1-flash-value" name="DeepSeek V4.1 Flash Value" {
 			reasoning #true
 			input "text" "image"
 			cost input=0.005 output=0.57 cache-read=0.003 cache-write=0
 			limits context=1048576 max-tokens=131072
 		}
-		model "deepseek-v4.1-flash-abliterated" name="DeepSeek V4.1 Flash Abliterated" {
+		model "deepseek-v4.1-flash-abliterated-value" name="DeepSeek V4.1 Flash Abliterated Value" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.29 output=0.99 cache-read=0.029 cache-write=0
+			cost input=0.1 output=0.4 cache-read=0.013 cache-write=0
 			limits context=1048576 max-tokens=131072
 		}
 		model "amazon-ergo-1.0-value" name="Amazon Ergo 1.0 Value" {
-			reasoning #false
+			reasoning #true
 			input "text"
-			cost input=0.6 output=1.8 cache-read=0.018 cache-write=0
-			limits context=1048576
+			cost input=0.3 output=0.9 cache-read=0.009 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "qwen4-35b-a3b-abliterated-value" name="Qwen4 35B A3B Abliterated Value" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.03 output=0.1125 cache-read=0.00375 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "qwen4-35b-a3b-value" name="Qwen4 35B A3B Value" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.03 output=0.18 cache-read=0.0015 cache-write=0
+			limits context=1048576 max-tokens=131072
 		}
 	}
 
-	// The Value tier is the same DeepSeek V4.1 Flash reasoning surface as the
-	// Fast tier: `none` is a real off value, not an effort tier.
+	// `/v1/models` publishes these effort ladders. The generator bakes them into
+	// bundled thinking metadata.
 	models "deepseek-v4.1-flash-value" {
-		reasoning-disable-mode "none-effort"
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+		thinking-requires-effort #false
 	}
-	models "deepseek-v4.1-flash-abliterated" {
-		reasoning-disable-mode "none-effort"
+	models "deepseek-v4.1-flash-abliterated-value" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+		thinking-default-level "low"
+		thinking-requires-effort #false
 	}
-	// Same plain Chat Completions dialect as the metered Coral provider.
+	models "amazon-ergo-1.0-value" {
+		thinking-mode "effort"
+		thinking-efforts "high"
+		thinking-default-level "high"
+		thinking-requires-effort #false
+	}
+	models "qwen4-35b-a3b-value" "qwen4-35b-a3b-abliterated-value" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+		thinking-default-level "high"
+		thinking-requires-effort #false
+	}
+	// Every row accepts `reasoning.effort: "none"` for off
+	// (https://www.coralbricks.ai/docs.md#reasoning).
+	reasoning-disable-mode "none-effort"
+	// Same Responses contract as the metered provider. Statefulness depends on
+	// the organization ZDR policy. Storage and chaining stay off to replay full
+	// history.
 	supports-developer-role #false
-	supports-store #false
-	max-tokens-field "max_tokens"
+	on-api "openai-responses" {
+		store-responses #false
+		stateful-responses #false
+		// CoralBricks Responses accepts tool-call and assistant history without reasoning
+		// items; do not synthesize DeepSeek reasoning replay.
+		requires-reasoning-content-for-all-assistant-turns #false
+		requires-reasoning-content-for-tool-calls #false
+	}
 }

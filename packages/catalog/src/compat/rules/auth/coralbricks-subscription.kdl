@@ -1,10 +1,6 @@
-// CoralBricks subscription: same OpenAI-compatible gateway and `cb_...` key
-// format as the metered API, but the plan serves DeepSeek V4.1 Flash Value,
-// DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, and allows one
-// request in flight at a time
-// (https://www.coralbricks.ai/subscriptions, verified 2026-11-30). The
-// subscription provider is separate from `coralbricks` so its slot limit and
-// roster never leak into metered traffic.
+// CoralBricks subscription uses the metered Responses gateway and `cb_...` key
+// format. It serves five `-value` rows with one request in flight
+// (https://www.coralbricks.ai/subscriptions, verified 2026-11-30).
 auth "coralbricks-subscription" {
 	name "CoralBricks Subscription"
 	logo "coralbricks"
@@ -12,9 +8,8 @@ auth "coralbricks-subscription" {
 		auth-url "https://www.coralbricks.ai/api-keys"
 		instructions "Copy the API key from your CoralBricks subscription (keys look like cb_...)"
 		prompt "Paste your CoralBricks subscription key" placeholder="cb_..."
-		// `/v1/models` is key-protected on the same gateway, so the probe
-		// rejects a bad key and bills nothing. Requiring the subscription-only
-		// -value row rejects a metered key, whose roster lists -fast instead.
+		// `/v1/models` requires a key; the metered roster also lists `-value` rows, so
+		// this check accepts metered keys.
 		validate "models-endpoint" label="CoralBricks" url="https://inference.coralbricks.ai/v1/models" model="deepseek-v4.1-flash-value"
 	}
 	login-subscription #true

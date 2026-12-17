@@ -49,6 +49,7 @@ import {
 } from "../types";
 import { discoveryFetch, isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
 import { ALIBABA_TOKEN_PLAN_BASE_URL, parseAlibabaTokenPlanCredential } from "../wire/alibaba-token-plan";
+import { CORALBRICKS_BASE_URL } from "../wire/coralbricks";
 import { parseOtariCredential } from "../wire/otari";
 import { normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CLINEPASS_API_BASE_URL, clinePassClientHeaders } from "../wire/cline-pass";
@@ -1282,8 +1283,6 @@ export function deepinfraModelManagerOptions(config?: ProviderConfig): ModelMana
 	};
 }
 
-export const CORALBRICKS_BASE_URL = "https://inference.coralbricks.ai/v1";
-
 /** A live per-million price; missing or negative falls back to the reference, an explicit `0` is a real price. */
 function coralRate(value: unknown, fallback: number): number {
 	const parsed = toNumber(value);
@@ -1293,9 +1292,9 @@ function coralRate(value: unknown, fallback: number): number {
 /** Non-chat rows are dropped; live capability flags and reasoning controls override the reference. */
 function mapCoralbricksModel(
 	entry: OpenAICompatibleModelRecord,
-	defaults: ModelSpec<"openai-completions">,
-	reference: ModelSpec<"openai-completions"> | undefined,
-): ModelSpec<"openai-completions"> | null {
+	defaults: ModelSpec<"openai-responses">,
+	reference: ModelSpec<"openai-responses"> | undefined,
+): ModelSpec<"openai-responses"> | null {
 	if (entry.supports_chat === false) return null;
 	const pricing = isRecord(entry.pricing) ? entry.pricing : {};
 	const { kind: _inheritedKind, ...chatReference } = reference ?? {};
@@ -1368,12 +1367,14 @@ function mapCoralbricksModel(
 export function coralbricksModelManagerOptions(
 	config?: ProviderConfig,
 	providerId: "coralbricks" | "coralbricks-subscription" = "coralbricks",
-): ModelManagerOptions<"openai-completions"> {
+): ModelManagerOptions<"openai-responses"> {
+	const baseUrl = config?.baseUrl ?? CORALBRICKS_BASE_URL;
 	return createOpenAICompatibleModelManagerOptions({
-		api: "openai-completions",
+		api: "openai-responses",
 		providerId,
 		defaultBaseUrl: CORALBRICKS_BASE_URL,
 		config,
+		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey: config?.apiKey, baseUrl }),
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		dynamicModelsAuthoritative: true,
