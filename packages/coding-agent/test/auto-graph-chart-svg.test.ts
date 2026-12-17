@@ -2007,13 +2007,15 @@ describe("chart width", () => {
 		expect(spec.categories).toHaveLength(14);
 		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
 		expect(() => renderChartSvg(spec, { width: 382 })).toThrow(RangeError);
-		const svg = renderChartSvg(spec, { width: 411 });
-		expect(svg).toContain('viewBox="0 0 411 ');
+		expect(() => renderChartSvg(spec, { width: 411 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec);
+		expect(svg).toContain('viewBox="0 0 720 ');
 		expect(svg).not.toMatch(/NaN|Infinity|undefined/);
 		expect(outside(svg)).toEqual([]);
 		const rowLabels = labels(svg).filter(label => label.size === 13 && !label.bold);
 		expect(rowLabels).toHaveLength(14);
 		expect(rowLabels.every(label => label.content.length > 0)).toBe(true);
+		expect(new Set(rowLabels.map(label => label.content)).size).toBe(14);
 	});
 
 	it("fits bar-grid missing-value notes inside their measured columns", () => {
@@ -2043,13 +2045,16 @@ describe("chart width", () => {
 					: entry,
 			),
 		};
-		const svg = renderChartSvg(spec, { width: 411 });
+		expect(() => renderChartSvg(spec, { width: 411 })).toThrow(RangeError);
+		const svg = renderChartSvg(spec);
 		const note = [...svg.matchAll(/<text ([^>]*)>(U[^<]*)<\/text>/g)]
 			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
 			.at(0);
 		expect(note).toBeDefined();
 		const width = [...note!.content].reduce((sum, char) => sum + (char === "…" ? 0.7 : 0.64), 0) * 11;
-		expect(note!.x + width).toBeLessThanOrEqual(226.8);
+		expect(note!.content).not.toBe("UNSUPPORTED");
+		expect(note!.content.endsWith("…")).toBe(true);
+		expect(note!.x + width).toBeLessThanOrEqual(720 - 12 + 0.2);
 	});
 
 	it("thins histogram bin labels to fit narrow bin spacing", () => {
@@ -2257,7 +2262,8 @@ describe("chart width", () => {
 				{ name: "ABI", statuses: services.map((_, row) => (row % 2 === 0 ? "bad" : "good")) },
 			],
 		};
-		for (const width of [400, 720]) {
+		expect(() => renderChartSvg(spec, { width: 400 })).toThrow(RangeError);
+		for (const width of [411, 720]) {
 			const svg = renderChartSvg(spec, { width });
 			const headings = [...svg.matchAll(/<text ([^>]*)>(Layout|ABI)<\/text>/g)].map(([, attrs, content]) => ({
 				x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
@@ -2557,6 +2563,100 @@ describe("chart width", () => {
 		);
 		const collidingSpec = buildChart(colliding, planChart(colliding)!)!;
 		expect(() => renderChartSvg(collidingSpec, { width: 366 })).toThrow(RangeError);
+	});
+
+	it("rejects grid rows whose middle-fitted labels still collide", () => {
+		const services = ["alpha", "beta"].flatMap(pool =>
+			[1, 2, 3].map(index => `West coast database ${pool} 0${index} workers runtime diagnostics`),
+		);
+		const table = analyzeTable(
+			["Service", "M1", "M2", "M3", "M4"],
+			services.map((service, row) => [
+				service,
+				...Array.from({ length: 4 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		const wide = renderChartSvg(spec);
+		for (let at = 0; at < services.length; at++)
+			expect(wide).toContain(`>West coast database ${at < 3 ? "alpha" : "beta"} 0${(at % 3) + 1}</text>`);
+		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+	});
+
+	it("disambiguates matrix value-chart labels before the matrix early return", () => {
+		const services = Array.from({ length: 6 }, (_, row) => `Production worker pool 0${row + 1}`);
+		const table = analyzeTable(
+			["Service", "Layout", "ABI", "Latency"],
+			services.map((service, row) => [
+				service,
+				row % 2 === 0 ? "ok" : "FAIL",
+				row % 2 === 0 ? "FAIL" : "ok",
+				`${(row + 1) * 100} ms`,
+			]),
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		expect(spec.matrix).toHaveLength(2);
+		expect(() => renderChartSvg(spec, { width: 400 })).toThrow(RangeError);
+		const narrow = renderChartSvg(spec, { width: 440 });
+		const labels = [...narrow.matchAll(/<text x="12" y="([\d.]+)" fill="var\(--fg\)"[^>]*>([^<]*)<\/text>/g)]
+			.map(([, y, content]) => ({ y: Number(y), content: content! }))
+			.filter(label => label.y > 15);
+		expect(labels).toHaveLength(6);
+		expect(new Set(labels.map(label => label.content)).size).toBe(6);
+		for (const [at, label] of labels.entries()) expect(label.content.endsWith(`0${at + 1}`)).toBe(true);
+		const wide = renderChartSvg(spec);
+		for (const service of services) expect(wide).toContain(`>${service}</text>`);
+	});
+
+	it("fits dot-chart missing-value notes to the viewport", () => {
+		const services = Array.from({ length: 5 }, (_, row) => `A very long service name for dot worker ${row}`);
+		const table = analyzeTable(
+			["Service", "M1", "M2", "M3"],
+			services.map((service, row) => [service, `${100 + row * 10} ms`, `${20 + row * 2} ms`, `${5 + row} ms`]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("dots");
+		const base = buildChart(table, plan)!;
+		const full = "UNSUPPORTED MEMORY LAYOUT ON THIS PLATFORM";
+		const spec = {
+			...base,
+			series: base.series.map((entry, index) => ({
+				...entry,
+				points: entry.points.map((point, row) => (row === 2 ? null : point)),
+				notes: entry.notes.map((note, row) => (row === 2 && index === 0 ? full : note)),
+			})),
+		};
+		expect(renderChartSvg(spec)).toContain(`>${full}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const note = /<text ([^>]*)>(UNSUPPORTED[^<]*)<\/text>/.exec(svg);
+		expect(note).not.toBeNull();
+		const x = Number(/x="([\d.]+)"/.exec(note![1]!)![1]);
+		const content = note![2]!;
+		const advances: Record<string, number> = {
+			U: 0.74,
+			N: 0.75,
+			S: 0.64,
+			P: 0.61,
+			O: 0.79,
+			R: 0.7,
+			T: 0.62,
+			E: 0.64,
+			D: 0.78,
+			" ": 0.32,
+			M: 0.87,
+			L: 0.56,
+			A: 0.69,
+			Y: 0.62,
+			H: 0.76,
+			I: 0.3,
+			F: 0.58,
+			C: 0.7,
+			"…": 1,
+		};
+		const width = [...content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(content).not.toBe(full);
+		expect(content.endsWith("…")).toBe(true);
+		expect(x + width).toBeLessThanOrEqual(320 - 12 + 0.2);
 	});
 
 	it("keeps fitted group headings distinguishable at narrow widths", () => {

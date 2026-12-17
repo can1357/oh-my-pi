@@ -1134,7 +1134,7 @@ function drawDots(spec: RenderSpec): Layer {
 		// Dots sit low in a labelled row: their figures take the space above first.
 		const y = tops[at]! + rowHeight / 2 + (labelled ? 2 : 0);
 		if (present.length === 0) {
-			if (note) parts.push(noteText(left + 4, y, clip(note, 24)));
+			if (note) parts.push(noteText(left + 4, y, fitText(note, spec.width - PAD - (left + 4), TICK_SIZE)));
 			return;
 		}
 		const xs = present.flatMap(({ point }) => [scale.at(point.value), scale.at(point.upper ?? point.value)]);
@@ -3086,27 +3086,7 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		spec.width - labelLimit + fixed.badges + fixed.matrix + Math.max(MIN_LABEL_COLUMN, groupedLabelMinimum(spec)),
 		heat ? "this heatmap's row labels and series columns" : "this bar-grid chart's row labels, bars and figures",
 	);
-	const layout = categoryLayout(spec, strong, labelLimit);
-	const memberNames = spec.groups?.flatMap(group => group.members) ?? spec.categories;
-	const groupAt: number[] = [];
-	spec.groups?.forEach((group, index) => {
-		for (let member = 0; member < group.members.length; member++) groupAt.push(index);
-	});
-	const rowKey = (lines: readonly string[], at: number) => `${groupAt[at] ?? -1}\n${lines.join("\n")}`;
-	const duplicates = new Map<string, number>();
-	layout.lines.forEach((lines, at) => {
-		const key = rowKey(lines, at);
-		duplicates.set(key, (duplicates.get(key) ?? 0) + 1);
-	});
-	const room = layout.width - layout.memberOffset - layout.badges - fixed.matrix;
-	const gridLayout: CategoryLayout = {
-		...layout,
-		lines: layout.lines.map((lines, at) => {
-			if (!lines.some(line => line.includes("…")) || duplicates.get(rowKey(lines, at)) === 1) return lines;
-			const size = LABEL_SIZE * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
-			return [fitMiddleText(memberNames[at]!, room, size)];
-		}),
-	};
+	const gridLayout = categoryLayout(spec, strong, labelLimit);
 	const left = PAD + gridLayout.width + 10;
 	const count = spec.categories.length;
 	const rowHeight = labelRow(spec, heat ? (count <= 8 ? 26 : count <= 16 ? 22 : 20) : count <= 8 ? 24 : 20);
@@ -5749,7 +5729,9 @@ function categoryLayout(spec: RenderSpec, strong: ReadonlySet<number>, maxWidth 
 					lines.map(line => measure(line, (lines.length > 1 ? WRAP_SIZE : LABEL_SIZE) * SEMIBOLD_WIDTH)),
 				),
 			);
-		const memberRoom = budget - gap - headWidth;
+	}
+	const memberRoom = budget - gap - headWidth;
+	if (headWidth + gap + widest > budget) {
 		if (widest > memberRoom) {
 			widest = 0;
 			for (const [at, name] of lines.entries()) {
@@ -5767,6 +5749,21 @@ function categoryLayout(spec: RenderSpec, strong: ReadonlySet<number>, maxWidth 
 					}
 				}
 			}
+		}
+	}
+	if (!scorecard) {
+		disambiguateClippedRows(
+			spec,
+			spec.groups?.flatMap(group => group.members) ?? spec.categories,
+			lines,
+			() => memberRoom,
+			strong,
+			"this chart's category gutter and value rails",
+		);
+		widest = 0;
+		for (const [at, name] of lines.entries()) {
+			const size = sizeAt(at);
+			for (const line of name) widest = Math.max(widest, measure(line, size));
 		}
 	}
 	const memberOffset = headWidth + gap;
@@ -5796,19 +5793,18 @@ function refitValueLabels(
 ): CategoryLayout {
 	if (spec.matrix?.length) {
 		const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
+		const fixed = categoryFixedParts(spec);
+		const room = Math.max(0, column.width - column.memberOffset - column.badges - fixed.matrix);
 		const missingMembers = names.some((name, at) => name.trim() !== "" && column.lines[at]!.every(isBlankLabel));
 		const missingHeads =
 			spec.groups?.some((group, index) => group.name.trim() !== "" && column.heads[index]!.every(isBlankLabel)) ??
 			false;
-		if (missingMembers || missingHeads) {
-			const fixed = categoryFixedParts(spec);
-			const room = Math.max(0, column.width - fixed.badges - fixed.matrix);
+		if (missingMembers || missingHeads)
 			requireChartWidth(
 				spec.width,
 				spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
 				"this chart's row labels and status matrix",
 			);
-		}
 		return column;
 	}
 	const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
@@ -5835,6 +5831,41 @@ function refitValueLabels(
 		}
 		return [fitRowName(name, width, LABEL_SIZE * weight)];
 	});
+	disambiguateClippedRows(
+		spec,
+		names,
+		lines,
+		at => widths[at]!,
+		strong,
+		"this chart's category gutter and value rails",
+	);
+	const missingMembers = names.some((name, at) => name.trim() !== "" && lines[at]!.every(isBlankLabel));
+	const missingHeads =
+		spec.groups?.some((group, index) => group.name.trim() !== "" && column.heads[index]!.every(isBlankLabel)) ??
+		false;
+	if (missingMembers || missingHeads) {
+		const room = Math.max(0, ...names.map((_, at) => Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x));
+		requireChartWidth(
+			spec.width,
+			spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
+			"this chart's category gutter and value rails",
+		);
+	}
+	return { ...column, lines, compact };
+}
+
+/**
+ * Re-fit row labels whose clipped blocks collide within the same group with a middle clip of the original
+ * name, and reject the viewport when distinct source identifiers still collapse to identical text.
+ */
+function disambiguateClippedRows(
+	spec: RenderSpec,
+	names: readonly string[],
+	lines: string[][],
+	widthAt: (at: number) => number,
+	strong: ReadonlySet<number>,
+	what: string,
+): void {
 	const groupAt: number[] = [];
 	spec.groups?.forEach((group, index) => {
 		for (let member = 0; member < group.members.length; member++) groupAt.push(index);
@@ -5849,35 +5880,25 @@ function refitValueLabels(
 	for (const [at, fitted] of lines.entries()) {
 		const name = names[at]!;
 		const key = rowKey(fitted, at);
-		if (fitted.some(line => line.includes("…")) && duplicates.get(key)! > 1) {
-			const width = Math.max(0, widths[at]!);
-			const size = LABEL_SIZE * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
-			const refitted = [fitMiddleText(name, width, size)];
-			lines[at] = refitted;
-			const refittedKey = rowKey(refitted, at);
-			const previous = seen.get(refittedKey);
-			if (previous !== undefined && previous !== name)
-				requireChartWidth(
-					spec.width,
-					spec.width + Math.max(1, MIN_LABEL_COLUMN - width),
-					"this chart's category gutter and value rails",
-				);
-			seen.set(refittedKey, name);
-		} else seen.set(key, name);
+		if (!fitted.some(line => line.includes("…")) || duplicates.get(key) === 1) {
+			seen.set(key, name);
+			continue;
+		}
+		const width = Math.max(0, widthAt(at));
+		const size = LABEL_SIZE * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
+		let refitted = [fitMiddleText(name, width, size)];
+		let previous = seen.get(rowKey(refitted, at));
+		if (previous !== undefined && previous !== name) {
+			const prefix = fitCategoryText(name, width, size);
+			if (prefix !== refitted[0]) refitted = [prefix];
+		}
+		lines[at] = refitted;
+		const refittedKey = rowKey(refitted, at);
+		previous = seen.get(refittedKey);
+		if (previous !== undefined && previous !== name)
+			requireChartWidth(spec.width, spec.width + Math.max(1, MIN_LABEL_COLUMN - width), what);
+		seen.set(refittedKey, name);
 	}
-	const missingMembers = names.some((name, at) => name.trim() !== "" && lines[at]!.every(isBlankLabel));
-	const missingHeads =
-		spec.groups?.some((group, index) => group.name.trim() !== "" && column.heads[index]!.every(isBlankLabel)) ??
-		false;
-	if (missingMembers || missingHeads) {
-		const room = Math.max(0, ...names.map((_, at) => Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x));
-		requireChartWidth(
-			spec.width,
-			spec.width + Math.max(1, MIN_LABEL_COLUMN - room),
-			"this chart's category gutter and value rails",
-		);
-	}
-	return { ...column, lines, compact };
 }
 
 /** Keep the distinguishing end of a path or identifier, but elide prose at its end. */
