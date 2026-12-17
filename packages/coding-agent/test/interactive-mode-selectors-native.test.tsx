@@ -252,7 +252,11 @@ describe("inline selectors in a Tern terminal", () => {
 		];
 		const history = h.mode.showEditorAreaDialog(() => (
 			<HistorySearch
-				source={{ search: () => entries, getRecent: () => entries, delete: () => {} }}
+				source={{
+					searchSteps: () => ({ next: () => ({ done: true, value: entries }) }),
+					getRecent: () => entries,
+					delete: () => {},
+				}}
 				onSelect={() => {}}
 				onCancel={() => {}}
 			/>
