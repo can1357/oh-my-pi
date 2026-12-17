@@ -318,6 +318,21 @@ describe("openai-responses stateful chaining", () => {
 		expect(JSON.stringify(sent[2]?.input)).toContain("Second question");
 	});
 
+	it("does not replay the full transcript after a usage-policy refusal of the chained request", async () => {
+		const refusal =
+			"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt.";
+		const { sent, converse, run } = harness({
+			reasoning: "low",
+			respond: rejectChained(400, "invalid_prompt", refusal),
+		});
+		const messages = await converse(["First question"]);
+		messages.push({ role: "user", content: "Second question", timestamp: 2000 });
+		const result = await run({ systemPrompt: [...systemPrompt], messages });
+
+		expect(sent.map(request => request.previous_response_id)).toEqual([undefined, "resp_1"]);
+		expect(result.stopReason).toBe("error");
+	});
+
 	it("disables chaining for the session after repeated stale failures and stops forcing store", async () => {
 		const { sent, converse } = harness({
 			reasoning: "low",

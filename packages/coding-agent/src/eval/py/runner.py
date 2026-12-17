@@ -246,6 +246,11 @@ _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS: contextvars.ContextVar[set[int] | None
 _CURRENT_VIEW_SITES: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
     "omp_view_sites", default=None
 )
+# Per run: values prelude helpers printed themselves or were told to keep quiet; the
+# trailing-expression echo leaves them out (matched by identity).
+_CURRENT_ECHO_SKIPS: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "omp_echo_skips", default=None
+)
 
 
 _STATE = _RunnerState()
@@ -1799,8 +1804,18 @@ def _rich_print(
 builtins.print = _rich_print
 
 
+def _skip_echo(value: Any) -> Any:
+    """Return ``value``, kept out of this run's trailing-expression echo."""
+    skips = _CURRENT_ECHO_SKIPS.get()
+    if skips is not None:
+        skips.append(value)
+    return value
+
+
 def _echo_value(value: Any) -> None:
-    """Echo a cell's trailing value like printing its repr."""
+    """Echo a cell's trailing value like printing its repr, unless a helper kept it out."""
+    if any(value is skipped for skipped in _CURRENT_ECHO_SKIPS.get() or ()):
+        return
     text, parts = _rich_value(value, repr)
     stream = sys.stdout
     stream.write(f"{text}\n")
@@ -1869,6 +1884,7 @@ def _install_builtins(ns: dict) -> None:
     # Plain threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back
     # to the request currently executing, the same target fd-1 capture uses.
     ns["__omp_current_run_id__"] = lambda: _CURRENT_RID.get() or _STATE.capture_rid
+    ns["__omp_skip_echo__"] = _skip_echo
 
 
 _install_builtins(_STATE.user_ns)
@@ -2848,6 +2864,7 @@ async def _handle_request_async(req: dict) -> None:
     token = _CURRENT_RID.set(rid)
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
     view_sites_token = _CURRENT_VIEW_SITES.set({})
+    echo_skips_token = _CURRENT_ECHO_SKIPS.set([])
     _STATE.capture_rid = rid
     _STATE.user_ns["__omp_run_id__"] = rid
     _STATE.cancel_requested = False
@@ -2957,6 +2974,7 @@ async def _handle_request_async(req: dict) -> None:
         _CURRENT_RID.reset(token)
         _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.reset(displayed_matplotlib_token)
         _CURRENT_VIEW_SITES.reset(view_sites_token)
+        _CURRENT_ECHO_SKIPS.reset(echo_skips_token)
 
 
 def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:
