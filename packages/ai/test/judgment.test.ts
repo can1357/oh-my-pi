@@ -783,7 +783,7 @@ describe("NativeJudge", () => {
 		await native({
 			api: "stencil-systemone",
 			provider: "stencil",
-			baseUrl: "https://cloud.example.test",
+			baseUrl: "https://cloud.example.test/v1",
 			model: "jev-latest",
 			supportsImages: true,
 			fetch,

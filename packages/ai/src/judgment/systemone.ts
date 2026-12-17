@@ -30,6 +30,7 @@
  *   `criteria` is replaced by a description (see {@link describeMediaDataUrls}).
  */
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+import { normalizeStencilCloudOrigin } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
@@ -195,7 +196,7 @@ export const openrouterDecisionsWire: JudgmentWire = {
 /** Stencil Cloud's System One route: the OpenRouter Decisions dialect posted to `/v1/systemone`. */
 export const stencilSystemOneWire: JudgmentWire = {
 	...openrouterDecisionsWire,
-	target: systemOneWire("/v1/systemone").target,
+	target: (baseUrl, _model, key) => ({ url: `${normalizeStencilCloudOrigin(baseUrl)}/v1/systemone`, token: key }),
 };
 
 /** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */
