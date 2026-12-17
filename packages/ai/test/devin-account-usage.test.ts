@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchParams, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
@@ -294,6 +295,157 @@ describe("Devin account usage", () => {
 
 		expect(report).toBeNull();
 		expect(warnings).toEqual(["Devin user status fetch failed"]);
+	});
+
+	test("maps ACU consumption and limit for ACU-billed enterprise plans while preserving teamId org attribution", async () => {
+		// Real enterprise GetUserStatus responses omit devinInfo on the top-level planInfo,
+		// populating it only on userStatus.planStatus.planInfo while reporting -1 prompt credits.
+		const payload = toBinary(
+			GetUserStatusResponseSchema,
+			create(GetUserStatusResponseSchema, {
+				planInfo: create(PlanInfoSchema, {
+					teamsTier: TeamsTier.DEVIN_ENTERPRISE,
+					planName: "Cognition Platform (Enterprise)",
+					monthlyPromptCredits: -1,
+					isDevin: true,
+					billingStrategy: BillingStrategy.ACU,
+				}),
+				userStatus: create(UserStatusSchema, {
+					email: "eng@acme.com",
+					userId: "user-ent-1",
+					teamId: "devin-team$account-fallback",
+					teamsTier: TeamsTier.DEVIN_ENTERPRISE,
+					planStatus: create(PlanStatusSchema, {
+						planInfo: create(PlanInfoSchema, {
+							teamsTier: TeamsTier.DEVIN_ENTERPRISE,
+							planName: "Cognition Platform (Enterprise)",
+							monthlyPromptCredits: -1,
+							isDevin: true,
+							billingStrategy: BillingStrategy.ACU,
+							devinInfo: create(DevinPlanInfoSchema, {
+								orgId: "org-ent-42",
+								accountDisplayName: "Acme Corp",
+							}),
+						}),
+						planStart: timestampFromMs(PLAN_START_MS),
+						planEnd: timestampFromMs(PLAN_END_MS),
+						availablePromptCredits: -1,
+						acuConsumed: 456.3322495,
+						acuLimit: 6667,
+						primaryAcuLimit: 6667,
+					}),
+				}),
+			}),
+		);
+
+		const report = await devinUsageProvider.fetchUsage(params("header.payload.signature"), {
+			fetch: mockFetch(payload, {}),
+		});
+
+		if (!report) throw new Error("expected a usage report");
+		expect(report.limits.map(limit => limit.id)).toEqual(["devin:acu"]);
+		const acu = limitById(report, "devin:acu");
+		expect(acu.label).toBe("ACU");
+		expect(acu.amount.used).toBeCloseTo(456.3322495, 6);
+		expect(acu.amount.limit).toBe(6667);
+		expect(acu.amount.remaining).toBeCloseTo(6667 - 456.3322495, 6);
+		expect(acu.amount.usedFraction).toBeCloseTo(456.3322495 / 6667, 6);
+		expect(acu.amount.remainingFraction).toBeCloseTo(1 - 456.3322495 / 6667, 6);
+		expect(acu.amount.unit).toBe("credits");
+		expect(acu.status).toBe("ok");
+		expect(acu.window).toEqual({
+			id: "monthly",
+			label: "Plan Period",
+			durationMs: PLAN_END_MS - PLAN_START_MS,
+			resetsAt: PLAN_END_MS,
+		});
+		expect(acu.scope).toEqual({
+			provider: "devin",
+			accountId: "user-ent-1",
+			orgId: "devin-team$account-fallback",
+			tier: "Cognition Platform (Enterprise)",
+			windowId: "monthly",
+		});
+		expect(report.metadata).toEqual({
+			source: "seat-management",
+			email: "eng@acme.com",
+			accountId: "user-ent-1",
+			orgId: "devin-team$account-fallback",
+			orgName: "Acme Corp",
+			planType: "Cognition Platform (Enterprise)",
+			planEnd: PLAN_END_MS,
+		});
+		// Existing OAuth logins saved under userStatus.teamId must stay attributable.
+		expect(
+			matchesUsageAccount(report, {
+				provider: "devin",
+				email: "eng@acme.com",
+				accountId: "user-ent-1",
+				orgId: "devin-team$account-fallback",
+			}),
+		).toBe(true);
+	});
+
+	test("falls back to primaryAcuLimit, caps over-limit ACU, and respects overage funding", async () => {
+		const primaryOnly = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{ userId: "user-primary", acuConsumed: 0, acuLimit: 0, primaryAcuLimit: 1000 },
+				),
+				{},
+			),
+		});
+		if (!primaryOnly) throw new Error("expected primaryAcuLimit report");
+		expect(limitById(primaryOnly, "devin:acu").amount).toEqual({
+			used: 0,
+			limit: 1000,
+			remaining: 1000,
+			usedFraction: 0,
+			remainingFraction: 1,
+			unit: "credits",
+		});
+
+		const exhausted = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{ userId: "user-spent", acuConsumed: 700, acuLimit: 500 },
+				),
+				{},
+			),
+		});
+		if (!exhausted) throw new Error("expected exhausted ACU report");
+		const exhaustedLimit = limitById(exhausted, "devin:acu");
+		expect(exhaustedLimit.amount.remaining).toBe(0);
+		expect(exhaustedLimit.amount.usedFraction).toBe(1);
+		expect(exhaustedLimit.status).toBe("exhausted");
+
+		const funded = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{ userId: "user-funded", acuConsumed: 500, acuLimit: 500, overageBalanceMicros: 5_000_000n },
+				),
+				{},
+			),
+		});
+		if (!funded) throw new Error("expected funded ACU report");
+		expect(limitById(funded, "devin:acu").status).toBe("warning");
+
+		const uncapped = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{ userId: "user-uncapped", acuConsumed: 42.5, acuLimit: 0, primaryAcuLimit: 0 },
+				),
+				{},
+			),
+		});
+		if (!uncapped) throw new Error("expected uncapped ACU report");
+		const uncappedLimit = limitById(uncapped, "devin:acu");
+		expect(uncappedLimit.amount).toEqual({ used: 42.5, unit: "credits" });
+		expect(uncappedLimit.status).toBe("unknown");
 	});
 
 	test("supports only devin credentials that carry a session token", () => {
