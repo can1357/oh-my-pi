@@ -917,7 +917,7 @@ describe("chart width", () => {
 
 	describe.each([320, 366, 1300])("at a viewport of %i units", width => {
 		it.each(Object.keys(charts))("lays out %s inside it with finite geometry", kind => {
-			if ((kind === "heatmap" && width < 720) || (kind === "grouped bars" && width === 320)) {
+			if (kind === "grouped bars" && width === 320) {
 				expect(() => charts[kind]!({ width })).toThrow(RangeError);
 				return;
 			}
@@ -1500,7 +1500,10 @@ describe("chart width", () => {
 		const spec = buildChart(table, plan)!;
 		const svg = renderChartSvg(spec);
 		for (const member of members) expect(svg).toContain(`>${member}</text>`);
-		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		const narrow = renderChartSvg(spec, { width: 320 });
+		expect(narrow).toContain("Productio…");
+		expect(narrow).toContain("Staging Li…");
+		for (const member of members) expect(narrow).toContain(`>${member}</text>`);
 	});
 
 	it("rejects a grouped bar-grid viewport that leaves no room for both label columns", () => {
@@ -1542,7 +1545,56 @@ describe("chart width", () => {
 		for (const member of members) expect(svg).toContain(`>${member}</text>`);
 	});
 
-	it("fits long grouped member names at the default width and rejects narrow viewports", () => {
+	it("fits a grouped six-measure bar-grid within the usable label budget at the default width", () => {
+		const groups = ["Memory management workers", "Production management workers"];
+		const members = [
+			"Maximum memory utilization worker",
+			"Buffer reservation watcher",
+			"Packet routing performance worker",
+			"Background compaction coordinator",
+			"Write ahead log flusher",
+			"Connection pool reaper",
+			"Index rebuild scheduler",
+			"Snapshot retention cleaner",
+			"Replica lag monitor",
+			"Deadlock detection worker",
+			"Query planner cache",
+			"Statistics refresh agent",
+			"Vacuum maintenance runner",
+			"Checkpoint sync worker",
+		];
+		const table = analyzeTable(
+			["Category", "Process", "Startup", "Memory", "Compile", "Peak", "Requests", "Disk"],
+			members.map((member, row) => [
+				groups[row < 7 ? 0 : 1],
+				member,
+				`${100 + row} ms`,
+				`${200 + row} MiB`,
+				`${300 + row} ms`,
+				`${400 + row} MiB`,
+				`${500 + row} ms`,
+				`${600 + row} MiB`,
+			]),
+		);
+		const plan = planChart(table)!;
+		expect(plan).toMatchObject({ kind: "multiples", transpose: false });
+		const spec = buildChart(table, plan)!;
+		const svg = renderChartSvg(spec);
+		expect(svg).toContain('width="720"');
+		expect(svg).toContain("Memory manage");
+		expect(svg).toContain("Production mana");
+		for (const prefix of ["Maximum memory", "Buffer reservation", "Packet routing"]) expect(svg).toContain(prefix);
+		const bars = [
+			...svg.matchAll(/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="[\d.]+"[^>]*fill="var\(--c\d\)"/g),
+		];
+		expect(bars.length).toBeGreaterThanOrEqual(14 * 6);
+		for (const [, x, width] of bars) {
+			expect(Number(x)).toBeGreaterThanOrEqual(0);
+			expect(Number(x) + Number(width)).toBeLessThanOrEqual(720);
+		}
+	});
+
+	it("fits long grouped member names at the default and narrow widths", () => {
 		const groups = ["Production", "Staging"];
 		const longName = "Bravo service executing the fallback implementation with diagnostics and extra logging enabled";
 		const members = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"];
@@ -1567,7 +1619,10 @@ describe("chart width", () => {
 		const svg = renderChartSvg(spec);
 		expect(svg).toContain("Bravo service");
 		for (const member of members.filter(member => member !== "Bravo")) expect(svg).toContain(`>${member}</text>`);
-		expect(() => renderChartSvg(spec, { width: 320 })).toThrow(RangeError);
+		const narrow = renderChartSvg(spec, { width: 320 });
+		expect(narrow).toContain("Produc…");
+		expect(narrow).toContain("Bravo ser");
+		for (const member of members.filter(member => member !== "Bravo")) expect(narrow).toContain(`>${member}</text>`);
 	});
 
 	it("rejects a grouped value layout that retains only ellipses", () => {
@@ -2466,6 +2521,42 @@ describe("chart width", () => {
 		expect(content).not.toBe(full);
 		expect(content.endsWith("…")).toBe(true);
 		expect(x + width).toBeLessThanOrEqual(320 - 12 + 0.2);
+	});
+
+	it("disambiguates narrowed value-chart row labels that clip identically", () => {
+		const services = Array.from({ length: 6 }, (_, row) => `Production worker pool 0${row + 1}`);
+		const table = analyzeTable(
+			["Service", "Latency"],
+			services.map((service, row) => [service, `${(row + 1) * 100} ms`]),
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("bar");
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec);
+		for (const service of services) expect(wide).toContain(`>${service}</text>`);
+		const svg = renderChartSvg(spec, { width: 366 });
+		const firstBar = Number(/<rect x="([\d.]+)"[^>]*fill="var\(--c1\)"/.exec(svg)![1]);
+		const labels = [...svg.matchAll(/<text x="([\d.]+)" y="([\d.]+)" fill="var\(--fg\)"[^>]*>([^<]*)<\/text>/g)]
+			.map(([, x, y, content]) => ({ x: Number(x), y: Number(y), content: content! }))
+			.filter(label => label.y > 15);
+		expect(labels).toHaveLength(6);
+		expect(new Set(labels.map(label => label.content)).size).toBe(6);
+		const advances: Record<string, number> = { P: 0.69, r: 0.41, o: 0.64, d: 0.78, " ": 0.32, "…": 1 };
+		for (const [at, label] of labels.entries()) {
+			const width = [...label.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 13;
+			expect(label.x + width).toBeLessThan(firstBar - 10 + 0.5);
+			expect(label.content.endsWith(`0${at + 1}`)).toBe(true);
+		}
+
+		const middleNames = ["alpha", "beta"].flatMap((pool, group) =>
+			[1, 2, 3].map(index => `Production worker pool ${pool} 0${group * 3 + index}`),
+		);
+		const colliding = analyzeTable(
+			["Service", "Latency"],
+			middleNames.map((name, row) => [name, `${99_999_990 + row}.99 ms`]),
+		);
+		const collidingSpec = buildChart(colliding, planChart(colliding)!)!;
+		expect(() => renderChartSvg(collidingSpec, { width: 366 })).toThrow(RangeError);
 	});
 
 	it("aligns status-matrix headings with their dots on caller-supplied stacked charts", () => {

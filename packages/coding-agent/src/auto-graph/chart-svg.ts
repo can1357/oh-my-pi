@@ -5664,7 +5664,10 @@ function groupedLabelMinimum(spec: RenderSpec): number {
 			),
 		),
 	);
-	return Math.min(spec.width * LABEL_COLUMN_SHARE, head + LABEL_GAP + member);
+	// Beyond this floor categoryLayout() splits the remaining budget between both columns with room for a
+	// leading character and an ellipsis on each side; demanding the unfitted sum discards renderable charts.
+	const floor = LABEL_GAP + 4 * LABEL_SIZE * SEMIBOLD_WIDTH;
+	return Math.min(head + LABEL_GAP + member, floor);
 }
 
 /** Whether a fitted label has no identifier left (empty or an ellipsis alone). */
@@ -5777,9 +5780,10 @@ function refitValueLabels(
 	const x = PAD + column.memberOffset + column.badges;
 	const wrap = spec.categories.length <= MAX_WRAP_ROWS;
 	let compact: Set<number> | undefined;
+	const widths = names.map((_, at) => Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x - 0.1);
 	const lines = names.map((name, at) => {
 		// Coordinates in the SVG are rounded to tenths; leave enough room for both rounded edges.
-		const width = Math.min(spec.width - PAD, ink(at) - LABEL_GAP) - x - 0.1;
+		const width = widths[at]!;
 		if (width <= 0) return [""];
 		const weight = strong.has(at) ? SEMIBOLD_WIDTH : 1;
 		const whole = measure(name, weight);
@@ -5796,6 +5800,36 @@ function refitValueLabels(
 		}
 		return [fitRowName(name, width, LABEL_SIZE * weight)];
 	});
+	const groupAt: number[] = [];
+	spec.groups?.forEach((group, index) => {
+		for (let member = 0; member < group.members.length; member++) groupAt.push(index);
+	});
+	const rowKey = (fitted: readonly string[], at: number) => `${groupAt[at] ?? -1}\n${fitted.join("\n")}`;
+	const duplicates = new Map<string, number>();
+	lines.forEach((fitted, at) => {
+		const key = rowKey(fitted, at);
+		duplicates.set(key, (duplicates.get(key) ?? 0) + 1);
+	});
+	const seen = new Map<string, string>();
+	for (const [at, fitted] of lines.entries()) {
+		const name = names[at]!;
+		const key = rowKey(fitted, at);
+		if (fitted.some(line => line.includes("…")) && duplicates.get(key)! > 1) {
+			const width = Math.max(0, widths[at]!);
+			const size = LABEL_SIZE * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
+			const refitted = [fitMiddleText(name, width, size)];
+			lines[at] = refitted;
+			const refittedKey = rowKey(refitted, at);
+			const previous = seen.get(refittedKey);
+			if (previous !== undefined && previous !== name)
+				requireChartWidth(
+					spec.width,
+					spec.width + Math.max(1, MIN_LABEL_COLUMN - width),
+					"this chart's category gutter and value rails",
+				);
+			seen.set(refittedKey, name);
+		} else seen.set(key, name);
+	}
 	const missingMembers = names.some((name, at) => name.trim() !== "" && lines[at]!.every(isBlankLabel));
 	const missingHeads =
 		spec.groups?.some((group, index) => group.name.trim() !== "" && column.heads[index]!.every(isBlankLabel)) ??
