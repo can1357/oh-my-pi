@@ -71,24 +71,59 @@ function progressRow(theme: Theme, width: number, count: number, index: number, 
 	return row;
 }
 
-/** The keys line: hints on the left; pause, mute and the card's number on the right. */
+/** The keys line: hints (or the deck's notice) on the left; star, pause, mute and the card's number on the right. */
 function hintsRow(theme: Theme, width: number, deck: WrappedDeck, index: number): string {
+	const starred = deck.starred();
+	const shown = starred.has(deck.cards[index]!.id);
+	const notice = deck.notice();
+	const state = [
+		shown ? "★" : "",
+		deck.paused() ? "❚❚ paused" : "",
+		deck.muted() ? "♪ muted" : "",
+		`${index + 1}/${deck.cards.length}`,
+	]
+		.filter(Boolean)
+		.join("  ");
+	const right = theme.fg("muted", state);
+	const room = Math.max(0, width - 4 - visibleWidth(right) - 2);
+	const shownLeft = notice
+		? truncate(theme.fg("warning", cleanText(notice)), room, "…")
+		: keyHints(theme, room, deck, shown, starred.size);
+	const gap = Math.max(1, width - 4 - visibleWidth(shownLeft) - visibleWidth(right));
+	return `  ${shownLeft}${" ".repeat(gap)}${right}`;
+}
+
+/**
+ * The deck's key hints within `room` columns: the full list, else short labels, else short labels without the
+ * stepping, pause and mute keys (the sharing and close keys go last). Whole hints only, never one cut through.
+ */
+function keyHints(theme: Theme, room: number, deck: WrappedDeck, shown: boolean, starredCount: number): string {
 	const key = (k: string, what: string) => `${theme.fg("accent", keyLabel(theme, k))} ${theme.fg("dim", what)}`;
-	const left = [
+	const full = [
 		key("left", "back"),
 		key("right", "next"),
 		key("p", deck.paused() ? "play" : "pause"),
 		key("m", deck.muted() ? "unmute" : "mute"),
+		key("s", shown ? "unstar" : "star"),
+		key("g", starredCount > 0 ? `save ${starredCount} as gif` : "save gif"),
 		key("escape", "close"),
-	].join(theme.fg("dim", "  ·  "));
-	const state = [deck.paused() ? "❚❚ paused" : "", deck.muted() ? "♪ muted" : "", `${index + 1}/${deck.cards.length}`]
-		.filter(Boolean)
-		.join("  ");
-	const right = theme.fg("muted", state);
-	const room = width - 4 - visibleWidth(right) - 2;
-	const shownLeft = truncate(left, Math.max(0, room), "");
-	const gap = Math.max(1, width - 4 - visibleWidth(shownLeft) - visibleWidth(right));
-	return `  ${shownLeft}${" ".repeat(gap)}${right}`;
+	];
+	const fullRow = full.join(theme.fg("dim", "  ·  "));
+	if (visibleWidth(fullRow) <= room) return fullRow;
+	const short = [
+		`${theme.fg("accent", `${keyLabel(theme, "left")}${keyLabel(theme, "right")}`)} ${theme.fg("dim", "step")}`,
+		key("p", deck.paused() ? "play" : "pause"),
+		key("m", deck.muted() ? "unmute" : "mute"),
+		key("s", shown ? "unstar" : "star"),
+		key("g", "gif"),
+		key("escape", "close"),
+	];
+	const sep = theme.fg("dim", " · ");
+	for (let drop = 0; drop < short.length; drop++) {
+		const row = short.slice(drop).join(sep);
+		if (visibleWidth(row) <= room) return row;
+	}
+	return "";
 }
 
 /** The card's surface in its category's colours. */
