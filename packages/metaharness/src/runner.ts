@@ -1266,8 +1266,14 @@ export function prepareSourceDeps(cfg: Config): SourceMount {
  * `CAP_SYS_RESOURCE`). When a killed child leaves the task list before its memory
  * is uncharged, the kernel picks a second victim, and omp is then the largest
  * process left. At -1000, inherited by `docker exec`, the kernel never picks it.
+ *
+ * A resumed job keeps the overlay it started with: harbor's job lock pins its
+ * digest, and on a mismatch harbor refuses the resume only after deleting the
+ * trials `--filter-error-type` selected.
  */
 function writeComposeOverlay(benchDir: string, cfg: Config, source: SourceMount | null): string | null {
+	const file = path.join(benchDir, "omp-compose-overlay.yaml");
+	if (cfg.resume && fs.existsSync(file)) return file;
 	const lines: string[] = [];
 	if (cfg.hostNetwork) lines.push('    network_mode: "host"');
 	if (cfg.agent === "omp") lines.push("    oom_score_adj: -1000");
@@ -1280,7 +1286,6 @@ function writeComposeOverlay(benchDir: string, cfg: Config, source: SourceMount 
 		lines.push(`      - ${path.join(source.depsDir, "bin")}:${SOURCE_BIN_MOUNT}:ro`);
 	}
 	if (lines.length === 0) return null;
-	const file = path.join(benchDir, "omp-compose-overlay.yaml");
 	fs.writeFileSync(file, `${["services:", "  main:", ...lines].join("\n")}\n`);
 	return file;
 }
