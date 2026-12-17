@@ -17,6 +17,7 @@
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- A `task.perCallModelAllow` entry in your global settings (or `--config`) now approves that exact model for per-call picks on its own, without also naming it in a chat role; a project's list still only narrows ([#21713](https://github.com/can1357/oh-my-pi/pull/21713) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
