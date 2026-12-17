@@ -12,6 +12,7 @@
 ### Fixed
 
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
+- In the terminal, Ctrl+O on an approval prompt that already shows every detail (such as an edit's file name) expands the transcript's tool output, so a pending edit's diff preview grows, instead of toggling the prompt's details ([#22375](https://github.com/can1357/oh-my-pi/pull/22375) by [@itsvedantkumar](https://github.com/itsvedantkumar)).
 
 ## [19.7.1] - 2026-12-17
 
