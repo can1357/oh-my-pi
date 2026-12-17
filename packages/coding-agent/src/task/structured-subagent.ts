@@ -46,6 +46,7 @@ import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
+import { listedHostTools } from "./host-tools";
 import { renderStepPrompts } from "./steps";
 import {
 	type ExecutorOptions,
@@ -880,6 +881,7 @@ function buildExecutorOptions(
 		mcpServers: session.mcpServers,
 		enableMCP,
 		customTools: request.customTools,
+		hostTools: listedHostTools(session, policy.effectiveAgent.tools),
 		workPoolYieldItems: request.workPoolYieldItems,
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,

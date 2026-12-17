@@ -9,7 +9,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig, AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
@@ -608,6 +608,11 @@ export interface ExecutorOptions {
 	enableMCP?: boolean;
 	/** Kernel-defined tools explicitly exposed by the parent eval session. */
 	customTools?: CustomTool[];
+	/**
+	 * The parent's own `set_host_tools` adapters for tools the agent names in `tools`, registered
+	 * on the child so those calls run with the parent's authority (see `listedHostTools`).
+	 */
+	hostTools?: AgentTool[];
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	/**
@@ -4976,6 +4981,8 @@ interface SubagentSessionSpec {
 		| "onFirstChatDispatch"
 	>;
 	prompt: SubagentPromptInputs;
+	/** Host tools the spawn forwarded from the parent's registry; a warm revive re-registers them. */
+	hostTools?: AgentTool[];
 }
 
 /** Launch-only session inputs: a revived session restores these from its transcript or goes without. */
@@ -5358,6 +5365,12 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				throw error;
 			}
 			mcpFollower?.bind(revived);
+			// The adapters a spawn captured are the ones the rebuilt child gets: a later host
+			// `set_host_tools` belongs to the parent's next spawns, not to this agent.
+			const hostTools = capture.spec.hostTools;
+			if (hostTools?.length) {
+				await revived.refreshRpcHostTools(hostTools);
+			}
 			trackSubagentSettings(revived, capture);
 			trackSubagentPendingCandidate(revived, capture);
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
@@ -6157,6 +6170,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					ircRenders: new Map(),
 					reviving: false,
 				},
+				...(options.hostTools?.length ? { hostTools: options.hostTools } : {}),
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
@@ -6219,6 +6233,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				throw err;
 			}
 			mcpFollower?.bind(session);
+			// A host tool the agent lists is registered after creation, so it joins the active set
+			// before the first prompt folds the child's tool surface (see `listedHostTools`).
+			if (options.hostTools?.length) {
+				await awaitAbortable(session.refreshRpcHostTools(options.hostTools));
+			}
 			// The SDK records a new session's initial model as the default role.
 			// Pin the child's own chain so a parent default sharing that model
 			// cannot steal its fallback routing. Resumed history keeps its role.

@@ -399,6 +399,8 @@ export interface ToolSession {
 	hasWakeAfterTurn?: () => boolean;
 	/** Look up a registered tool by name (used by the eval js backend's tool bridge). */
 	getToolByName?: (name: string) => AgentTool | undefined;
+	/** Whether the live registry entry came from the RPC host's `set_host_tools`. */
+	hasRpcHostTool?: (name: string) => boolean;
 	/** Look up an enabled tool through the eval bridge's normal permission pipeline. */
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
 	/** Current session context for eval-bridged tool execution. */
