@@ -1587,6 +1587,49 @@ describe("chart width", () => {
 		expect(renderChartSvg(spec, { width: 366 })).toContain(">Alpha</text>");
 	});
 
+	it("fits bullet-chart missing-value notes to the viewport while keeping them full at 720", () => {
+		const note = "UNSUPPORTED MEMORY LAYOUT ON THIS PLATFORM";
+		const table = analyzeTable(
+			["Service", "Latency", "Target"],
+			[
+				["Alpha", "20 ms", "100 ms"],
+				["Bravo", "60 ms", "100 ms"],
+				["Charlie", "110 ms", "100 ms"],
+				["Delta", note, "100 ms"],
+				["Echo", "80 ms", "100 ms"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("bullet");
+		const spec = buildChart(table, plan)!;
+		expect(renderChartSvg(spec)).toContain(`>${note}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const shown = [...svg.matchAll(/<text ([^>]*)>(UNSUPPORTED[^<]*)<\/text>/g)]
+			.map(([, attrs, content]) => ({ x: Number(/x="([\d.]+)"/.exec(attrs!)![1]), content: content! }))
+			.at(0);
+		expect(shown).toBeDefined();
+		const advances: Record<string, number> = {
+			U: 0.74,
+			N: 0.75,
+			S: 0.64,
+			P: 0.61,
+			O: 0.79,
+			R: 0.7,
+			T: 0.62,
+			E: 0.64,
+			D: 0.78,
+			" ": 0.32,
+			M: 0.87,
+			L: 0.56,
+			A: 0.69,
+			Y: 0.62,
+			"…": 0.7,
+		};
+		const width = [...shown!.content].reduce((sum, char) => sum + (advances[char] ?? 0.64), 0) * 11;
+		expect(shown!.x + width).toBeLessThanOrEqual(320);
+		expect(shown!.content.endsWith("…")).toBe(true);
+	});
+
 	it("renders an unbounded missing-value note without quadratic prefix rescanning", () => {
 		const table = analyzeTable(
 			["Service", "M1", "M2", "M3", "M4"],

@@ -2169,7 +2169,7 @@ function drawBullet(spec: RenderSpec): Layer {
 		const target = targets[at];
 		if (!point || !target) {
 			const note = entry.notes[at];
-			if (note) parts.push(noteText(left + 4, middle, clip(note, 40)));
+			if (note) parts.push(noteText(left + 4, middle, fitText(note, spec.width - PAD - (left + 4), TICK_SIZE)));
 			return;
 		}
 		const scaleOf = target.upper ?? target.value;
