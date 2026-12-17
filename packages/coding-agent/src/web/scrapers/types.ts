@@ -16,12 +16,55 @@ export interface RenderResult {
 /** Network read bound for a fetched body; the only size limit on rendered URL content. */
 export const MAX_BYTES = 50 * 1024 * 1024;
 
+const INDENTED_CODE = /^(?: {4}| {0,3}\t)/;
+const BLANK_LINE = /^[ \t\r]*$/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const PRE_OPEN = /^ {0,3}<pre(?=[\s>])/i;
+const PRE_CLOSE = /<\/pre\s*>/i;
+
 /**
- * Collapse blank-line runs and trim. Never shortens content: URL reads page the preview
- * themselves, and selectors, artifacts, and URL search must see the whole body.
+ * Compact blank lines outside source blocks and trim the document edges.
+ * URL reads page their own previews; the whole body remains searchable.
  */
 export function finalizeOutput(content: string): string {
-	return content.replace(/\n{3,}/g, "\n\n").trim();
+	const first = content.search(/\S/);
+	if (first < 0) return "";
+	const lineStart = first === 0 ? 0 : content.lastIndexOf("\n", first - 1) + 1;
+	const body = content.slice(INDENTED_CODE.test(content.slice(lineStart, first)) ? lineStart : first).trimEnd();
+	if (!body.includes("\n\n\n")) return body;
+
+	let fence: string | undefined;
+	let pre = false;
+	let indented = false;
+	let afterBlank = true;
+	let copied = 0;
+	let parts: string[] | undefined;
+	for (const match of body.matchAll(/([^\n]+)(\n*)/g)) {
+		const line = match[1]!;
+		const gap = match[2]!.length;
+		const blank = BLANK_LINE.test(line);
+		const end = match.index! + match[0].length;
+		const marker = pre ? undefined : FENCE.exec(line);
+		if (fence) {
+			if (marker && marker[1]![0] === fence[0] && marker[1]!.length >= fence.length && !marker[2]!.trim()) {
+				fence = undefined;
+			}
+		} else if (pre || PRE_OPEN.test(line)) {
+			pre = !PRE_CLOSE.test(line);
+			indented = false;
+		} else if (marker && (marker[1]![0] === "~" || !marker[2]!.includes("`"))) {
+			fence = marker[1];
+			indented = false;
+		} else {
+			indented = ((indented || afterBlank) && INDENTED_CODE.test(line)) || (indented && blank);
+		}
+		afterBlank = gap > 1 || blank;
+		if (gap > 2 && !fence && !pre && !(indented && INDENTED_CODE.test(body.slice(end, end + 4)))) {
+			(parts ??= []).push(body.slice(copied, end - gap + 2));
+			copied = end;
+		}
+	}
+	return parts ? parts.join("") + body.slice(copied) : body;
 }
 
 export interface LoadPageOptions {

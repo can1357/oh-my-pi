@@ -47,6 +47,44 @@ describe("nested project roots", () => {
 		expect(describeMissingServers(config, loose)).toContain("xyz-ls: no xyz.project");
 	});
 
+	test("finds a marker created in the cwd after the config loaded, for a relative path", async () => {
+		const root = await project();
+		const config = loadConfig(root);
+		const loose = path.join("scripts", "loose.xyz");
+		expect(getServersForFile(config, loose)).toEqual([]);
+
+		await Bun.write(path.join(root, "xyz.project"), "");
+		expect(getServersForFile(config, loose).map(([name]) => name)).toEqual(["xyz-ls"]);
+	});
+
+	test("finds a marker above a cwd that is a project subdirectory", async () => {
+		const root = await project();
+		await Bun.write(path.join(root, "xyz.project"), "");
+		const cwd = path.join(root, "scripts");
+		await Bun.write(path.join(cwd, ".omp", "lsp.json"), JSON.stringify({ servers: { "xyz-ls": SERVER } }));
+		const config = loadConfig(cwd);
+
+		expect(getServersForFile(config, path.join(cwd, "loose.xyz")).map(([name]) => name)).toEqual(["xyz-ls"]);
+	});
+
+	test("serves a file outside the cwd once its project gains the server's marker", async () => {
+		tempDir = TempDir.createSync("omp-lsp-external-later-");
+		const root = tempDir.path();
+		const other = { command: process.execPath, fileTypes: [".abc"], rootMarkers: ["abc.project"] };
+		await Bun.write(
+			path.join(root, "session", ".omp", "lsp.json"),
+			JSON.stringify({ servers: { "xyz-ls": SERVER, "abc-ls": other } }),
+		);
+		await Bun.write(path.join(root, "checkout", "abc.project"), "");
+		const config = loadConfig(path.join(root, "session"));
+		expect(getServersForFile(config, path.join(root, "checkout", "a.abc")).map(([name]) => name)).toEqual(["abc-ls"]);
+
+		const external = path.join(root, "checkout", "src", "main.xyz");
+		expect(describeMissingServers(config, external)).toContain("xyz-ls: no xyz.project");
+		await Bun.write(path.join(root, "checkout", "xyz.project"), "");
+		expect(getServersForFile(config, external).map(([name]) => name)).toEqual(["xyz-ls"]);
+	});
+
 	test("finds the marker above a file outside the cwd but never runs that project's local binary", async () => {
 		tempDir = TempDir.createSync("omp-lsp-external-root-");
 		const root = tempDir.path();

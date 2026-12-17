@@ -12,9 +12,6 @@ function session(asyncJobManager: AsyncJobManager): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
-			"async.enabled": true,
-			"bash.autoBackground.enabled": true,
-			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
 			"astGrep.enabled": false,
 			"astEdit.enabled": false,

@@ -11,10 +11,12 @@
  *
  * Terminal look: `omp.divider` / `omp.marker.*` (`src/ui/styles/messages/divider.ts`).
  */
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
+import { formatIdleCompactionLabel, type IdleCompactionMarkerInfo } from "../../../session/compaction/labels";
 
 /** What a divider shows and how the terminal draws it. */
 export interface DividerProps {
@@ -91,6 +93,12 @@ export function CacheMissMarker(props: { info: CacheInvalidation }): JSXNode {
 	);
 }
 
+/** A display-only divider for a shake or idle compaction. */
+export function IdleCompactionMarker(props: { info: IdleCompactionMarkerInfo }): JSXNode {
+	const label = () => formatIdleCompactionLabel(props.info, currentTheme().symbols);
+	return <section role="omp.compaction" head={() => [{ t: label(), s: "muted" }]} term={() => ({ label: label() })} />;
+}
+
 /** The provider served `served` where `requested` was asked for. */
 export interface ServedModelMismatch {
 	readonly requested: string;
@@ -101,17 +109,18 @@ export interface ServedModelMismatch {
 /** The served-model marker. */
 export function ServedModelMarker(props: { info: ServedModelMismatch }): JSXNode {
 	const { requested, served, provider } = props.info;
+	const providerName = providerDisplayName(provider);
 	return (
 		<MessageDivider
 			glyph="status.warning"
-			label={`served ${served} · requested ${requested} · via ${provider}`}
+			label={`served ${served} · requested ${requested} · via ${providerName}`}
 			labelColor="warning"
 			ruleColor="dim"
 			ruleWidth={10}
 			role="omp.marker.served-model"
 			native={{
 				icon: "warn",
-				label: `Served ${served} · requested ${requested} · via ${provider}`,
+				label: `Served ${served} · requested ${requested} · via ${providerName}`,
 			}}
 		/>
 	);

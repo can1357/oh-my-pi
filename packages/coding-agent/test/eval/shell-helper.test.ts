@@ -29,10 +29,9 @@ const CELLS = {
 	].join("\n"),
 };
 
-/** Runs the cell in a session whose `bash` tool would auto-background anything slower than 10 ms; `sh` must not. */
 async function runCell(language: "js" | "py"): Promise<Record<string, unknown>> {
 	await fs.mkdir(path.join(sandbox.dir(), "sub"));
-	const session = sandbox.session({ "bash.autoBackground.enabled": true, "bash.autoBackground.thresholdMs": 10 });
+	const session = sandbox.session({});
 	const result = await new EvalTool(session).execute("call", { language, code: CELLS[language], timeout: 60 });
 	const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 	const line = text.split("\n").find(entry => entry.startsWith("RESULT "));

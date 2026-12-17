@@ -28,9 +28,6 @@ function makeSession(bridge: ClientBridge): ToolSession {
 		// A fixed bash shell keeps the wrap assertions cross-platform: ACP must reuse the
 		// resolved shell instead of collapsing to `cmd.exe`.
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
 			"astGrep.enabled": false,
 			"astEdit.enabled": false,

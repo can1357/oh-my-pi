@@ -1,8 +1,7 @@
 /**
  * Contract: while an ask waits above the composer and sending the draft would skip it, the
- * composer says so natively: a `skips ask` chip leads the input and Send reads Skip & send
- * (`omp.composer.skip`). Tern styles both as a warning; without them the user skips the
- * questions with a plain-looking Send.
+ * composer says so natively: Send reads Skip & send (`omp.composer.skip`). Tern styles it as a
+ * warning; without it the user skips the questions with a plain-looking Send.
  */
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -46,7 +45,7 @@ describe("composer under a waiting ask", () => {
 	}
 	const shows = (role: string) => composerRoles().has(role);
 
-	it("reads Skip & send behind a `skips ask` chip only while the draft would skip the ask", async () => {
+	it("reads Skip & send only while the draft would skip the ask", async () => {
 		const abort = new AbortController();
 		const form = h.mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
 		if (!form) throw new Error("the interactive mode offers no form dialog");
@@ -58,11 +57,10 @@ describe("composer under a waiting ask", () => {
 		const skipping = composerRoles();
 		expect(skipping.get("omp.composer.skip")?.p).toMatchObject({ text: "Skip & send", actions: { click: "submit" } });
 		expect(skipping.has("omp.composer.send")).toBe(false);
-		expect(skipping.get("omp.composer.mode")?.c?.[0]?.p).toMatchObject({ spans: [{ t: "skips ask" }] });
 
 		// A command is not a message to the agent: it skips nothing.
 		h.mode.composer.setText("/model");
-		expect([shows("omp.composer.skip"), shows("omp.composer.mode")]).toEqual([false, false]);
+		expect(shows("omp.composer.skip")).toBe(false);
 
 		// The ask gone, a draft is a plain message again.
 		h.mode.composer.setText("ship it");

@@ -170,13 +170,13 @@ describe("print mode async-result wake with a real session", () => {
 		AsyncJobManager.resetForTests();
 	});
 
-	async function realSession(printWake: boolean) {
+	async function realSession(printWake: boolean, holdsRun?: boolean, settleBeforeAnswer = false) {
 		const manager = new AsyncJobManager({});
 		AsyncJobManager.setInstance(manager);
 		// The job finishes only once print mode waits for the run's end, so only that wait can deliver it.
 		const firstRunIdle = Promise.withResolvers<void>();
 		const mock = createMockModel({
-			handler: context => {
+			handler: async context => {
 				const resultDelivered = context.messages.some(message =>
 					typeof message.content === "string"
 						? message.content.includes("JOB_DONE_42")
@@ -190,8 +190,17 @@ describe("print mode async-result wake with a real session", () => {
 						await firstRunIdle.promise;
 						return "JOB_DONE_42";
 					},
-					{ id: "print-job", ownerId: "Main" },
+					{
+						id: "print-job",
+						ownerId: "Main",
+						origin: holdsRun === undefined ? "command" : "shellChild",
+						holdsRun,
+					},
 				);
+				if (settleBeforeAnswer) {
+					firstRunIdle.resolve();
+					await manager.getJob("print-job")!.promise;
+				}
 				return { content: ["STARTED"] };
 			},
 		});
@@ -215,15 +224,47 @@ describe("print mode async-result wake with a real session", () => {
 			asyncJobManager: manager,
 		});
 		// Without the wake the job must still be running at dispose: keep its gate shut.
-		if (printWake) {
+		if (printWake && holdsRun !== false) {
 			const waitForRunEnd = session.waitForRunEnd.bind(session);
 			vi.spyOn(session, "waitForRunEnd").mockImplementation(async () => {
 				firstRunIdle.resolve();
 				await waitForRunEnd();
 			});
 		}
-		return { session, mock, manager };
+		return { session, mock, manager, finish: firstRunIdle.resolve };
 	}
+
+	test("a passive result racing the final answer cannot start another print turn", async () => {
+		const { lines } = captureOutput();
+		const { session, manager, mock } = await realSession(true, false, true);
+		try {
+			expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
+			expect(lines.join("")).toBe("STARTED\n");
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	test.each([false, true])("drains only a shell child that holds the run (holdsRun=%s)", async holds => {
+		const { lines } = captureOutput();
+		const { session, manager, mock, finish } = await realSession(true, holds);
+		let aborted = false;
+		const off = manager.onJobsChanged(() => {
+			const row = manager.getJob("print-job");
+			if (row?.abortController.signal.aborted) aborted = true;
+		});
+		try {
+			expect(await runPrintMode(session, { mode: "text", messages: ["go"], deadline: Date.now() + 3000 })).toBe(0);
+			expect(lines.join("")).toBe(holds ? "JOB_DONE_42\n" : "STARTED\n");
+			expect(mock.calls).toHaveLength(holds ? 2 : 1);
+			expect(aborted).toBe(false);
+		} finally {
+			finish();
+			off();
+			await manager.dispose();
+		}
+	});
 
 	test.each([false, true])("delivers job answers only when the wake is enabled (%s)", async wake => {
 		const { lines } = captureOutput();

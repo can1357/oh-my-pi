@@ -26,9 +26,11 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
+import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
 
 const baseModel = createMockModel({ responses: [] }).model;
@@ -741,6 +743,49 @@ describe("Agent", () => {
 		});
 	});
 
+	it("marks a throw nothing classifies as internal and logs it with its stack; a provider failure stays one", async () => {
+		const logged: unknown[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message === "Agent run threw") logged.push(event.context?.error);
+		});
+		try {
+			const crash = new TypeError("request.instrument is not a function");
+			const { agent: crashed } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw crash;
+					},
+				},
+			);
+			await crashed.prompt("go");
+			expect(lastAssistant(crashed)).toMatchObject({
+				stopReason: "error",
+				errorMessage: crash.message,
+				errorInternal: true,
+			});
+
+			const unavailable = Object.assign(new Error("Service Unavailable"), { status: 503 });
+			const { agent: rejected } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw unavailable;
+					},
+				},
+			);
+			await rejected.prompt("go");
+			expect(lastAssistant(rejected)).toMatchObject({ stopReason: "error", errorStatus: 503 });
+			expect(lastAssistant(rejected).errorInternal).toBeUndefined();
+
+			expect(logged).toEqual([crash]);
+		} finally {
+			unregister();
+		}
+	});
+
 	it("on a failed partial stream, pairs completed tool calls with synthetic results and drops incomplete ones", async () => {
 		const errorText = "connection reset during tool arguments";
 		const complete = toolCall("tool-1", "alpha", { value: "hello" });
@@ -1305,5 +1350,38 @@ describe("Agent — F3 in-place state mutation", () => {
 		agent.replaceMessages(messages);
 		messages.push({ role: "user", content: "leaked", timestamp: 3 });
 		expect(agent.state.messages.length).toBe(1);
+	});
+});
+
+describe("Agent late tool results", () => {
+	it("keeps a request sent without a call's result a prefix when the result arrives later", async () => {
+		const contexts: Context[] = [];
+		const agent = scriptedAgent((stream, _options, context) => {
+			contexts.push(structuredClone(context));
+			finish(stream, createAssistantMessage([{ type: "text", text: "ok" }]));
+		});
+		agent.replaceMessages([
+			createUserMessage("run it"),
+			createAssistantMessage([toolCall("call-late", "bash", {})], "toolUse"),
+		]);
+		await agent.prompt("steer while it runs");
+
+		const real: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-late",
+			toolName: "bash",
+			content: [{ type: "text", text: "real output" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		agent.emitExternalEvent({ type: "message_start", message: real });
+		agent.emitExternalEvent({ type: "message_end", message: real });
+		await agent.prompt("next");
+
+		const encode = (context: Context) =>
+			transformMessages(context.messages, baseModel).map(message => JSON.stringify(message));
+		const [first, second] = contexts.map(encode);
+		expect(second.slice(0, first.length)).toEqual(first);
+		expect(second.slice(first.length).join("\n")).toContain("real output");
 	});
 });

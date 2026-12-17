@@ -16,6 +16,7 @@ import type {
 	RegistryListener,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import type { ProjectPathMove } from "../../session/move-control";
 import type { RpcMethod } from "../rpc";
 
 /** Remote-object kind of the main `AgentRegistry`. */
@@ -37,6 +38,7 @@ export type AgentRegistryProtocol = {
 	reserveLaunch: RpcMethod<[id: string, token?: string], string | undefined>;
 	releaseLaunch: RpcMethod<[id: string, token: string], void>;
 	setHistory: RpcMethod<[id: string, history: AgentHistorySummary, expectedSessionFile?: string], boolean>;
+	adoptProjectPaths: RpcMethod<[token: string, paths: readonly ProjectPathMove[]], void>;
 	setStatus: RpcMethod<[id: string, status: AgentStatus, expected?: AgentRefExpectation], boolean>;
 	markResultAccepted: RpcMethod<[id: string, expected?: AgentRefExpectation, responseAt?: number], boolean>;
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;

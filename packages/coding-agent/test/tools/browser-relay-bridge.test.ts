@@ -2481,6 +2481,13 @@ describe("RelayBridge page overlay", () => {
 			await drive("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 }, true, registryId, registrySession),
 		).toEqual([]);
 		expect(await mouse({ type: "mouseMoved", x: 10, y: 20 })).toEqual([[1, { kind: "move", x: 10, y: 20 }]]);
+		// The pressed-buttons mask tells the overlay whether a move is held, zero included.
+		expect(await mouse({ type: "mouseMoved", x: 10, y: 20, buttons: 1 })).toEqual([
+			[1, { kind: "move", x: 10, y: 20, buttons: 1 }],
+		]);
+		expect(await mouse({ type: "mouseMoved", x: 10, y: 20, buttons: 0 })).toEqual([
+			[1, { kind: "move", x: 10, y: 20, buttons: 0 }],
+		]);
 		// Chrome refused it: nothing happened on the page, so nothing is drawn.
 		const press = { type: "mousePressed", x: 10, y: 20, button: "right", clickCount: 2 };
 		expect(await mouse(press, false)).toEqual([]);

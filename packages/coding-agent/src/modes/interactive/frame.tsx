@@ -17,21 +17,28 @@ import {
 	effect,
 	type JSXNode,
 	nativeRendering,
+	nativeSupports,
 	type Signal,
 	signal,
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
+import { setBlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
+import { floats } from "@oh-my-pi/pi-tui/native/reconcile";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { getBlobsDir } from "@oh-my-pi/pi-utils";
+import { BlobStore, terminalBlobFiles } from "../../session/blob-store";
 import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
 import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
+import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
+import { editInEditorLive, getTernEditorCommand } from "../../utils/external-editor";
 import {
 	DeferredCommand,
 	DeferredCommandModel,
@@ -40,6 +47,8 @@ import {
 	HookWidgetsModel,
 	HudPills,
 	HudPillsModel,
+	JobLines,
+	JobLinesModel,
 	ModelCycleModel,
 	ModelCycleTrack,
 	PendingShellRuns,
@@ -51,6 +60,8 @@ import {
 	StatusHudModel,
 	SubagentHud,
 	SubagentHudModel,
+	Tangents,
+	TangentsModel,
 	TodoHud,
 	TodoHudModel,
 	Tray,
@@ -128,9 +139,12 @@ export interface AppFrameOptions {
 /** What the live session adds to the bar ({@link AppFrame.setStatusLine}): its controls' routes and its own inputs. */
 interface LiveBar {
 	readonly actions: ComposerBarRoutes;
+	readonly effortLevels?: Accessor<readonly string[]>;
 	readonly rate?: Accessor<number | undefined>;
 	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
 	readonly providerIcon?: Accessor<boolean>;
+	/** `composer.bar`: what the bar shows, in order. */
+	readonly bar?: Accessor<readonly ComposerBarItem[]>;
 }
 
 /** How {@link AppFrame.start} starts the shell. */
@@ -156,8 +170,22 @@ export class AppFrame {
 	readonly pendingShellRuns = new ViewList();
 	/** The welcome card's block, while shown. */
 	welcomeBlock: TranscriptBlock | undefined;
-	/** A dialog shown in the composer's place (extension prompts, approvals); the composer while undefined. */
+	/**
+	 * A dialog shown in the composer's place (extension prompts, selectors); the composer while undefined.
+	 * The terminal swaps the composer out for it; Tern keeps the composer and draws the dialog over it
+	 * (see {@link dialogInPlace}).
+	 */
 	readonly editorArea: Signal<UiNode | undefined> = signal(undefined);
+	/**
+	 * In Tern, whether a dialog is drawn in the dock (`omp.dock.dialog`, the card rising out of the composer,
+	 * which folds under it while it holds the keys): the dialog in {@link editorArea} unless it is a sheet
+	 * hoisted over the pane (a picker, an overlay), or a waiting tool approval.
+	 */
+	readonly dialogInPlace: Accessor<boolean> = computed(() => {
+		if (!this.shell.native()) return false;
+		const dialog = this.editorArea();
+		return (dialog !== undefined && !floats(dialog)) || this.shell.dock.slot("approval").occupied();
+	});
 	/** The line the drawn bar shows (its nodes read through it); undefined while no bar is drawn. */
 	#barLine: Signal<StatusLineView> | undefined;
 	/** The session's part of the bar; undefined while the bar is a startup prediction. */
@@ -202,6 +230,8 @@ export class AppFrame {
 				const state = this.dictation();
 				return state === "recording" || state === "transcribing";
 			},
+			// Folded under a dialog drawn over it until a click on the folded row gives it the keys back.
+			held: () => this.dialogInPlace() && this.shell.focused() !== this.composer.field,
 			...(options.autocompleteMaxVisible !== undefined
 				? { autocompleteMaxVisible: options.autocompleteMaxVisible }
 				: {}),
@@ -238,6 +268,9 @@ export class AppFrame {
 		const status = new StatusHudModel(todo);
 		this.hud = {
 			status,
+			jobs: new JobLinesModel(() =>
+				status.current()?.kind === "working" ? "working" : status.occupied() ? "other" : "none",
+			),
 			todo,
 			subagents: new SubagentHudModel(),
 			queue: new QueueModel(),
@@ -247,6 +280,7 @@ export class AppFrame {
 			deferred: new DeferredCommandModel(),
 			pills: new HudPillsModel(),
 			tray: new TrayModel(),
+			tangents: new TangentsModel(),
 		};
 		this.#mountDock();
 		if (!options.quiet) this.showWelcome();
@@ -260,6 +294,8 @@ export class AppFrame {
 	async start(options: AppFrameStartOptions): Promise<void> {
 		// Before the host starts: keys typed while it probes the terminal are delivered to the focused node.
 		this.shell.setHome(this.composer.field);
+		// Terminals that read our files (kitty `t=f`) get images as paths into the blob store.
+		setBlobFiles(terminalBlobFiles(new BlobStore(getBlobsDir())));
 		await this.shell.start({
 			theme: currentTheme,
 			// Tern draws omp's session (its composer, omp roles) for this role.
@@ -331,13 +367,29 @@ export class AppFrame {
 			return;
 		}
 		const shown = (this.#barLine = signal(statusLine));
-		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
+		const view: StatusLineView = {
+			settings: () => shown().settings(),
+			// The context line marks the compaction the composer queued for the next send; the terminal
+			// bar names the draft's mode.
+			facts: computed(() => {
+				const facts = shown().facts();
+				const pendingCompaction = this.composer.pendingCompaction();
+				const draft = this.composer.draftMode();
+				if (!pendingCompaction && !draft) return facts;
+				return { ...facts, ...(pendingCompaction ? { pendingCompaction } : {}), ...(draft ? { draft } : {}) };
+			}),
+		};
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
 		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
-		const facts = composerFacts({ settings: view.settings, facts: view.facts });
+		const facts = composerFacts({
+			settings: view.settings,
+			facts: view.facts,
+			items: () => this.#barLive()?.bar?.(),
+		});
+		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(
 			(): { provider: string; icon?: string; blob?: string } | undefined => {
@@ -351,12 +403,22 @@ export class AppFrame {
 				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
 			},
 		);
+		// A paste's pen button edits it in a Tern file block beside this pane, each save updating the chip.
+		const ternEditor = getTernEditorCommand();
 		this.composer.setSlots({
 			context: facts.context,
 			chips: (
 				<ComposerChips
 					composer={this.composer}
 					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
+					preview={() => this.shell.native()}
+					overlays={this.shell.overlays}
+					supports={nativeSupports}
+					openEditor={
+						ternEditor === undefined
+							? undefined
+							: (text, extension, onSave) => editInEditorLive(ternEditor, text, onSave, { extension })
+					}
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
@@ -379,6 +441,7 @@ export class AppFrame {
 							<effort
 								key="effort"
 								level={level}
+								levels={effortLevels()}
 								role="omp.composer.model.effort"
 								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 								actions={{ click: "thinking.cycle" }}
@@ -417,11 +480,11 @@ export class AppFrame {
 						role="omp.composer.effort"
 						align="center"
 						gap="xs"
-						title={keyedTitle("Thinking effort", "app.thinking.cycle")}
+						title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
 						actions={{ click: "thinking.cycle" }}
 					>
-						<effort key="glyph" level={level} />
-						<text key="level" text={level} wrap="none" />
+						<effort key="glyph" level={level} levels={effortLevels()} />
+						{level !== "persistent" && <text key="level" text={level} wrap="none" />}
 					</row>
 				);
 			},
@@ -433,6 +496,7 @@ export class AppFrame {
 			},
 			extras: facts.extras,
 			usage: facts.usage,
+			hostChips: facts.hostChips,
 			dictation: () => {
 				const state = this.dictation();
 				if (state === undefined) return undefined;
@@ -592,6 +656,7 @@ export class AppFrame {
 	#mountDock(): void {
 		const { dock } = this.shell;
 		const hud = this.hud;
+		dock.held = () => hud.status.current()?.kind === "working";
 		dock.slot("pendingShell").set(() => <PendingShellRuns runs={this.pendingShellRuns} />);
 		dock.slot("pendingMessages").set(() => <QueuedMessages model={hud.queue} />);
 		dock.slot("todo").set(() => <TodoHud model={hud.todo} />);
@@ -600,6 +665,7 @@ export class AppFrame {
 		dock.slot("deferredCommand").set(() => <DeferredCommand model={hud.deferred} />);
 		dock.slot("progress").set(() => <ProgressHud model={hud.progress} />);
 		dock.slot("status").set(() => <StatusHud model={hud.status} />);
+		dock.slot("jobs").set(() => <JobLines model={hud.jobs} />);
 		dock
 			.slot("attachments")
 			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
@@ -608,23 +674,56 @@ export class AppFrame {
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={hud.status.occupied}
+					statusOccupied={() => hud.status.occupied() || hud.jobs.occupied()}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));
 		dock.slot("widgetsAbove").set(() => <HookWidgets model={hud.widgets} placement="aboveEditor" />);
 		dock.slot("widgetsBelow").set(() => <HookWidgets model={hud.widgets} placement="belowEditor" />);
 		dock.slot("composer").set(() => (
-			<col key="composer">
+			<col key="composer" transition="layout">
 				{/* A waiting tool approval shares the composer's column, over the editor that takes its typing. */}
-				{dock.slot("approval").view}
-				{() => this.editorArea() ?? this.composer.node}
+				{() => this.#approvalView()}
+				{() => this.#dialogView()}
+				{() => (this.shell.native() ? this.composer.node : (this.editorArea() ?? this.composer.node))}
 				{/* Tern draws omp's composer with its own bar: the terminal status bar is the terminal's. */}
 				{() => (this.shell.native() ? undefined : this.#statusPanel())}
 			</col>
 		));
 		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
+		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
+	}
+
+	/**
+	 * Tern's dialog over the composer, which stays: a sheet as it is (hoisted over the pane), anything else
+	 * in `omp.dock.dialog`, keyed for the composer column's layout transition so it fades in and out over its
+	 * place. The terminal draws the dialog in the composer's place instead.
+	 */
+	#dialogView(): JSXNode {
+		const dialog = this.editorArea();
+		if (!dialog || !this.shell.native()) return undefined;
+		if (floats(dialog)) return dialog;
+		return (
+			<col key="dialog" role="omp.dock.dialog" motionKey="dialog">
+				{dialog}
+			</col>
+		);
+	}
+
+	/**
+	 * A waiting tool approval over the composer: in Tern it rises out of the composer as the other dialogs do
+	 * (`omp.dock.dialog`, the composer folded to its draft row under it); the terminal draws it as it is.
+	 */
+	#approvalView(): JSXNode {
+		const approval = this.shell.dock.slot("approval");
+		if (!this.shell.native()) return approval.view();
+		if (!approval.occupied()) return undefined;
+		return (
+			<col key="approval" role="omp.dock.dialog" motionKey="dialog">
+				{approval.view()}
+			</col>
+		);
 	}
 }
 

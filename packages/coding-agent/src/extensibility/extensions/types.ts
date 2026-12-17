@@ -112,7 +112,7 @@ import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
-import type { CompactMode } from "../../session/compact-modes";
+import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
@@ -182,9 +182,16 @@ export type { AgentToolResult, AgentToolUpdateCallback };
 export interface ExtensionUISelectOption {
 	label: string;
 	description?: string;
+	/**
+	 * Icon before the label (`file`, `lock`, `eye`): Tern draws its icon of that name, the terminal the
+	 * symbol preset's `icon.<name>` glyph. A name either lacks is left out there.
+	 */
+	icon?: string;
 }
 
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
+
+import type { ExtensionUISearchSource } from "./search-select";
 
 import type {
 	ExtensionAskDialogQuestion,
@@ -289,6 +296,18 @@ export interface ExtensionUIDialogOptions {
 	markableCount?: number;
 	/** Allow image pastes in rich ask-dialog custom-answer prompts and in `formDialog` notes and free-text answers (text fields, Other). */
 	acceptImages?: boolean;
+	/**
+	 * Select dialogs: the prompt asks for permission (such as a tool approval) rather than a plain
+	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
+	 */
+	approval?: boolean;
+	/**
+	 * Approval dialogs: the tool call the prompt gates, so hosts can show it on that call.
+	 * Forwarded on RPC `select` requests.
+	 */
+	toolCallId?: string;
+	/** Approval dialogs: the eval or `bash` call that dispatched the gated call, when there is one. Forwarded on RPC `select` requests. */
+	parentToolCallId?: string;
 }
 
 /** Raw terminal input listener for extensions. */
@@ -376,6 +395,8 @@ export type AutocompleteProviderFactory = (current: AutocompleteProvider) => Aut
 export interface ExtensionApprovalPrompt {
 	full: string;
 	compact: string;
+	/** A `bash` call's command, untruncated (redacted as the prompts are), for a host that draws it as shell. */
+	shellCommand?: string;
 	/** Label of the "approve for this session" choice; absent when the call must be approved each time. */
 	session?: string;
 	/**
@@ -425,6 +446,18 @@ export interface ExtensionUIContext {
 		options: ExtensionUISelectItem[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<string | undefined>;
+
+	/**
+	 * Show a selector over options `source` fetches as the user types, with paging, and resolve the picked
+	 * item's value. Absent on hosts that cannot redraw an open list; call {@link searchSelect} from
+	 * `./search-select`, which falls back to `select` and `input` there. A countdown (`timeout`) is not honored:
+	 * the selector waits for the user.
+	 */
+	searchSelect?<T>(
+		title: string,
+		source: ExtensionUISearchSource<T>,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<T | undefined>;
 
 	/** Show a confirmation dialog. */
 	confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean>;
@@ -966,8 +999,8 @@ export interface ExtensionLiveStartOptions {
 export interface ExtensionLiveSession {
 	/** SDP answer to apply to the extension's peer. */
 	sdpAnswer: string;
-	/** Voice in use. */
-	voice: string;
+	/** Voice requested (`live.voice` or the start option); absent uses the account's selected voice. */
+	voice?: string;
 	/**
 	 * Ends the session; resolves once it has stopped. Safe to call repeatedly. The host has no media
 	 * peer, so it never sees the extension's peer go away: call this when that peer disconnects
@@ -1791,7 +1824,7 @@ export interface PlanReviewResolvedEvent {
  * loop it replaces that text, and on a paused loop `enter` resumes it.
  */
 export type SessionModeRequest =
-	| { mode: "plan" | "vibe"; action: "enter" | "exit" }
+	| { mode: "plan" | "vibe" | "precise"; action: "enter" | "exit" }
 	| { mode: "goal"; action: "enter"; objective: string; tokenBudget?: number }
 	| { mode: "goal"; action: "pause" | "resume" | "drop" }
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
@@ -1801,6 +1834,7 @@ export type SessionModeRequest =
 export interface SessionModeState {
 	plan: { status: "inactive" | "active"; planFilePath?: string };
 	vibe: { status: "inactive" | "active" };
+	precise: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
 }
@@ -2684,7 +2718,7 @@ export interface ProviderModelConfig {
 	/** Optional canonical thinking capability metadata for per-model effort support. */
 	thinking?: Model["thinking"];
 	/** Supported input types. */
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
 	/** Cost per million tokens. */

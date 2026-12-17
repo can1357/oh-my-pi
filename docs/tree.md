@@ -28,7 +28,7 @@ Any of the following opens the same selector:
 - `/tree`
 - configured keybinding for the `app.session.tree` action
 
-Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) is the same move as `/tree` through a linear picker: both stop running work, call `navigateTree`, keep the path they leave as a branch of this session file, offer the summary prompt below, and reopen a past `ask` form. A turn's Edit and Retry actions rewind the same way without the summary prompt. The status toast offers an **Undo** action that moves the leaf back (also restoring the pre-rewind editor draft for user-request targets).
+Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) is the same move as `/tree` through a linear picker: both stop running work, call `navigateTree`, keep the path they leave as a branch of this session file, offer the summary prompt below, and reopen a past `ask` form. A turn's Edit and Retry actions rewind the same way without the summary prompt.
 
 Rewind opens on the latest ~600 entries, keeping whole user turns (which may exceed the limit). Press `a` for all earlier history without changing the selected point or branch.
 Press `f` to filter the replayed transcript (loading the whole branch); Left/Right navigate the rewind selector's sibling-branch strip within the current session tree when available. These controls belong to transcript rewind, not the tree selector below.
@@ -38,7 +38,7 @@ Press `f` to filter the replayed transcript (loading the whole branch); Left/Rig
 The tree is rendered from session-entry parent pointers (`id` / `parentId`).
 
 - Children are sorted by timestamp ascending
-- The branch containing the active leaf is ordered first in the selector; other history remains reachable
+- At each fork the line goes on at the fork's depth along the branch holding the active leaf (off the active path: the largest branch, the newest of equals); the other branches nest one level deeper above it, each closing with `└─` before the line continues, so a conversation rewound at every turn stays at one depth
 - Active branch (root-to-leaf path) is marked with a bullet
 - Labels render as `[label]` before node text
 - Missing parents, self-parent entries, and explicit null parents become roots; multiple roots share a virtual branching root
@@ -46,13 +46,13 @@ The tree is rendered from session-entry parent pointers (`id` / `parentId`).
 ```text
 Example tree view (active path marked with •):
 
-├─ user: "Start task"
-│  └─ assistant: "Plan"
-│     ├─ • user: "Try approach A"
-│     │  └─ • assistant: "A result"
-│     │     └─ • [milestone] user: "Continue A"
-│     └─ user: "Try approach B"
-│        └─ assistant: "B result"
+• user: "Start task"
+• assistant: "Plan"
+└─ user: "Try approach B"
+   assistant: "B result"
+• user: "Try approach A"
+• assistant: "A result"
+• [milestone] user: "Continue A"
 ```
 
 The selector recenters around current selection and shows up to:
@@ -63,7 +63,7 @@ The selector recenters around current selection and shows up to:
 
 - `Up` / `Down`: move selection (wraps)
 - `Alt+Up` / `Alt+Down`: jump to previous/next user or assistant turn
-- `app.tree.previousBranch` / `app.tree.nextBranch` (unbound by default; bind them in [`keybindings.yml`](./keybindings.md), e.g. to `Shift+Left` / `Shift+Right`): jump to the previous/next visible branch in rendered order (wraps), across nested forks. A branch whose head is filtered out lands on its first visible descendant.
+- `app.tree.previousBranch` / `app.tree.nextBranch` (unbound by default; bind them in [`keybindings.yml`](./keybindings.md), e.g. to `Shift+Left` / `Shift+Right`): jump to the previous/next visible branch in rendered order (wraps), across nested forks. A branch whose head is filtered out lands on the first visible row under it.
 - `Page Up` / `Page Down`, or `Left` / `Right`: page
 - `Home` / `End`: first/last visible item
 - `Enter`: select node
@@ -152,7 +152,7 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 - New leaf becomes the selected entry’s `parentId`
 - Root user message resets leaf to root
 - Text and image attachments are reconstructed as an editable draft
-- The draft replaces the editor text; the rewind's Undo brings the previous draft back
+- The draft replaces the editor text
 
 ### Selecting `custom_message`
 
@@ -169,7 +169,7 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 
 ### Selecting other nodes
 
-- New leaf becomes the selected node, extended through the recorded tool results of the assistant tool-call batch it sits in, so the branch never ends on tool calls that were already answered
+- New leaf becomes the selected node, extended through the batch's recorded tool results on the active branch (up to the active leaf), or through the newest recorded results when off the active branch, without crossing reset, compaction, or branch-summary boundaries
 - Editor is not prefilled
 
 ### Selecting current leaf

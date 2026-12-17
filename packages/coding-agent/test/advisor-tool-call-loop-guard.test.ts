@@ -759,6 +759,7 @@ describe("advisor tool-call loop guard", () => {
 			keepAlive: false,
 			isolated: false,
 			agentIdleTtlMs: 0,
+			maxIdleAgents: 0,
 			reviveSession: null,
 			cleanupDeadlineAt: Date.now() + 200,
 		});

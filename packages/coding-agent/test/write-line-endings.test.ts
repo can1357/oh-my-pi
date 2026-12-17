@@ -39,7 +39,7 @@ describe("write tool keeps the replaced file's line endings and BOM", () => {
 	it("keeps both CRLF and the BOM, and the returned tag edits the file", async () => {
 		const filePath = path.join(tmpDir, "Program.cs");
 		await fs.writeFile(filePath, "\uFEFFclass A {}\r\n");
-		const session = fileToolSession(tmpDir);
+		const session = fileToolSession(tmpDir, { settings: Settings.isolated({ "edit.mode": "hashline" }) });
 
 		const writeResult = await new WriteTool(session).execute("call-1", {
 			path: filePath,

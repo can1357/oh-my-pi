@@ -17,9 +17,9 @@
 {% endif %}
 {% if handedOffJobs %}
 <handed-off-jobs>
-Still running when the agent finished; now yours: results arrive as your follow-ups. Not needed? Write `proc://<id>/kill` with empty `content`.
+These jobs are now yours. Need a result? Use `wait`. To cancel, write empty `content` to `proc://<id>/kill`.
 {% for job in handedOffJobs %}
-- `{{job.id}}`: {{job.label}}
+- `{{job.id}}`: {{job.label}}; {% if job.observeOnly %}observe-only; {% endif %}{% if job.deadline %}deadline {{job.deadline}}{% else %}no deadline{% endif %}
 {% endfor %}
 </handed-off-jobs>
 {% endif %}

@@ -25,7 +25,7 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
-import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
 import {
@@ -35,6 +35,7 @@ import {
 } from "../session/exit-diagnostics";
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import { extractSessionInit } from "../session/session-manager";
+import { customSessionStorage } from "../session/session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
@@ -42,6 +43,7 @@ import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
+import { buildWorkPoolOutputSchema } from "./workpool-yield";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
@@ -96,7 +98,6 @@ export interface RestoreOutcome {
  * a resumed turn waiting on such a job finds it), then its own interrupted turn.
  */
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
-	// Without background jobs (the `async.enabled` setting off) no result could be delivered.
 	const manager = session.asyncJobManager;
 	let revivals: Revival[] = [];
 	if (manager) {
@@ -140,8 +141,10 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 		return [];
 	}
 	const registry = AgentRegistry.global();
-	await ensurePersistedRoster(registry, sessionFile);
+	const storage = customSessionStorage(session.sessionManager.getStorage?.());
+	await ensurePersistedRoster(registry, sessionFile, storage);
 	const subSessions = await collectSubSessions(sessionFile, {
+		storage,
 		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
 	});
 	// Parents first: a child's result is delivered to its parent's session.
@@ -157,7 +160,15 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 		const id = sub.agentId;
 		const ref = registry.get(id);
 		const init = extractSessionInit(sub.entries);
-		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
+		const expectedFile = path.resolve(sessionFile.slice(0, -6), `${key}.jsonl`);
+		if (
+			!ref?.sessionFile ||
+			ref.kind !== "sub" ||
+			agentTranscriptStorage(ref) !== storage ||
+			path.resolve(ref.sessionFile) !== expectedFile ||
+			!init ||
+			init.isolated
+		) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
@@ -197,7 +208,11 @@ async function startRevival(
 				continuing,
 				steps,
 				workPoolYieldItems: init.workPoolYieldItems,
-				outputSchema: init.outputSchema,
+				// A workpool worker's `session_init` keeps its first batch's keyed schema; the batch
+				// it was cut off in is the one its items name, and its yields are keyed to those.
+				outputSchema: init.workPoolYieldItems
+					? buildWorkPoolOutputSchema(init.workPoolYieldItems)
+					: init.outputSchema,
 				outputSchemaMode: init.outputSchemaMode,
 				signal,
 				eventBus: options.eventBus,
