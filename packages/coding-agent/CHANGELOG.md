@@ -12,7 +12,7 @@
 
 ### Fixed
 
-- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`, and a `before_subagent_spawn` extension can no longer silently move a per-call subagent to another model.
+- A per-call subagent `model` that cannot be used fails with an error naming the model, the reason and `list_models`.
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
 ## [19.7.1] - 2026-12-17

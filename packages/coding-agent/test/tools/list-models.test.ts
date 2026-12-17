@@ -179,6 +179,18 @@ describe("list_models", () => {
 		});
 	});
 
+	it("keeps the explicit thinking level a role's selector sets", async () => {
+		discover();
+		const settings = Settings.isolated({ modelRoles: { slow: "mock/fast:high" } });
+		const { text, details } = await listModels(settings);
+		expect(text.split("\n")).toContain("  @slow: mock/fast:high (configured)");
+		expect(details.roles.find(role => role.role === "slow")).toEqual({
+			role: "slow",
+			model: "mock/fast:high",
+			configured: true,
+		});
+	});
+
 	it("lists exactly the approved per-call selectors and nothing merely available", async () => {
 		discover();
 		const settings = Settings.isolated({
@@ -481,6 +493,30 @@ describe("list_models", () => {
 		);
 		expect(text).not.toContain("Approved per-call");
 		expect(details.perCallModel).toEqual({ task: false, eval: false, setting: "off" });
+	});
+
+	it("lists the user config as edited on disk after the session started", async () => {
+		discover();
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-list-models-"));
+		const agentDir = path.join(root, "agent");
+		const configFile = path.join(agentDir, "config.yml");
+		await Bun.write(configFile, "modelRoles:\n  slow: mock/strong\n");
+		const persisted = await Settings.loadIsolated({ cwd: path.join(root, "project"), agentDir });
+		try {
+			// A host's overlay reads through to the persisted settings, whose operator layers grant per-call models.
+			const settings = persisted.overlay();
+			expect((await listModels(settings)).text.split("\n")).toContain("  @slow: mock/strong (configured)");
+			await Bun.write(configFile, 'modelRoles:\n  slow: mock/fast\ntask:\n  perCallModel: "on"\n');
+			const { text, details } = await listModels(settings);
+			expect(text.split("\n")).toContain("  @slow: mock/fast (configured)");
+			expect(details.perCallModel).toEqual({ task: true, eval: true, setting: "on" });
+			expect(details.approved).toContainEqual({ role: "slow", patterns: ["mock/fast"] });
+		} finally {
+			persisted.cancelPendingSaves();
+			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
+			AgentStorage.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 
 	it("ignores a project that turns task.perCallModel on", async () => {

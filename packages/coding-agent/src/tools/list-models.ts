@@ -4,7 +4,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { formatNumber, prompt } from "@oh-my-pi/pi-utils";
+import { formatCostLeg, formatNumber, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "../config/model-registry";
 import {
@@ -17,6 +17,7 @@ import {
 	subagentModelFilter,
 } from "../config/model-resolver";
 import { CHAT_MODEL_ROLE_IDS, isKindRole, roleCandidatePool } from "../config/model-roles";
+import { formatModelSelectorValue } from "../config/model-selector";
 import type { Settings } from "../config/settings";
 import listModelsDescription from "../prompts/tools/list-models.md" with { type: "text" };
 import listModelsResultTemplate from "../prompts/tools/list-models-result.md" with { type: "text" };
@@ -67,7 +68,10 @@ export interface ListModelsAgent {
 /** A chat model role and the model it resolves to now. */
 export interface ListModelsRole {
 	role: string;
-	/** Resolved `provider/model-id[@upstream]`; absent when nothing resolves. */
+	/**
+	 * Resolved `provider/model-id[@upstream][:level]`, the `:level` only when the role's selector sets one;
+	 * absent when nothing resolves.
+	 */
 	model?: string;
 	/**
 	 * Whether the role's own configured value (or its configured fallback chain) resolved the model;
@@ -176,16 +180,6 @@ function catalogFacts(model: Model): ListModelsModelFacts {
 	return facts;
 }
 
-/**
- * One per-million price leg (`3`, `0.25`, `12.5`), as the model browser's `formatCostLeg` writes it;
- * that module imports provider icons, which pull in TUI code a tool must not load.
- */
-function formatCostLeg(n: number): string {
-	if (n > 0 && n < 0.01) return n.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 20 });
-	const s = n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(1) : n.toFixed(2);
-	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
-}
-
 /** `facts` formatted as the model browser shows them: whole scores, speed with one decimal below 10. */
 function factTexts(facts: ListModelsModelFacts): ModelFactText[] {
 	const texts: ModelFactText[] = [];
@@ -252,6 +246,10 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 		const session = this.#session;
 		const registry = session.modelRegistry;
 		if (!registry) throw new ToolError("No model registry is available in this session.");
+		// As spawn preflight does: per-call grants are judged against the operator settings behind any overlay,
+		// so reload those too before reading any setting.
+		await session.settings.reloadFromDisk({ includeParents: true });
+		throwIfAborted(signal);
 		if (registry.isBackgroundRefreshPending()) await registry.awaitBackgroundRefresh();
 		// Fresh, as spawn preflight discovers: an agent file edited mid-session takes effect on the next spawn.
 		const discovery = await discoverAgentsShared(session.cwd, session.effectiveExtensionRoots?.());
@@ -338,7 +336,9 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			const [first] = resolveRoleChain(role, settings, usable ? pool.filter(usable) : pool);
 			if (!first) return { role, configured: false };
 			roleModels.push(first.model);
-			return { role, model: formatModelStringWithRouting(first.model), configured: first.explicit };
+			// The level a role's selector sets explicitly (`mock/fast:high`), as approved selectors print it.
+			const model = formatModelSelectorValue(formatModelStringWithRouting(first.model), first.thinkingLevel);
+			return { role, model, configured: first.explicit };
 		});
 
 		const mode = cfgTaskPerCallModel.get(settings);
