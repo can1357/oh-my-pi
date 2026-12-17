@@ -127,6 +127,21 @@ describe("raw field selection", () => {
 		type("!");
 		expect(composer.text()).toBe("draft!");
 	});
+	test("Tab preserves selected text and Right collapses the selection before a ghost can complete it", () => {
+		const { composer, type } = make({ text: "test" });
+		composer.setPredictions({ choices: () => ["testing now"], shown() {}, accepted() {} });
+		composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "ing", wordCompletionFeedback() {} });
+
+		type(SELECT_ALL, "\t");
+		expect(composer.text()).toBe("test");
+		expect(rows(composer).join("")).not.toContain("ing");
+		composer.setPredictions(undefined);
+		type("\t", "\x1b[C");
+		expect(composer.text()).toBe("test");
+		expect(rows(composer).join("")).toContain("ing");
+		type("\t");
+		expect(composer.text()).toBe("testing ");
+	});
 });
 
 describe("extension hooks", () => {
