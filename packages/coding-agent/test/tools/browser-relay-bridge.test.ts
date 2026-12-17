@@ -2225,6 +2225,56 @@ describe("RelayBridge downloads", () => {
 			params: { targetId: pageId(tabId), armed: true, frames: [], ...params },
 		});
 
+	it.each(["observer", "connecting"])(
+		"hands a PDF to the replacement worker once during the %s phase",
+		async phase => {
+			const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
+			// Chrome detaches the worker for the PDF viewer. An observer still has
+			// a page session, but has no download listener for this tab.
+			await openPage(bridge, ext, 1);
+			const [, old] = await driveTab(bridge, ext, 1);
+			await arm(bridge, old, 1);
+			bridge.cdpClosed(old);
+			const starting = phase === "connecting" ? await driveTab(bridge, ext, 1) : undefined;
+			const pdf = item(11, {
+				mimeType: "application/pdf",
+				state: "complete",
+				filename: "/d/statement.pdf",
+			});
+			await fromExt(bridge, ext, { t: "download", download: pdf, tabId: 1 });
+			const [other, otherId] = await driveTab(bridge, ext, 2);
+			await arm(bridge, otherId, 2);
+			expect(events(other, "OMP.download")).toHaveLength(0);
+			const [worker, id] = starting ?? (await driveTab(bridge, ext, 1));
+			const prior = events(worker, "OMP.download").length;
+			// start() registers the listener before its first (idle) arm call.
+			await arm(bridge, id, 1, { armed: false });
+			await arm(bridge, id, 1);
+			const delivered = events(worker, "OMP.download").slice(prior);
+			expect(delivered).toHaveLength(1);
+			expect(delivered[0].params).toMatchObject({
+				targetId: pageId(1),
+				download: { id: 11, state: "complete" },
+			});
+		},
+	);
+
+	it("does not replay a download already handled by an idle listener to a later worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [worker, id] = await driveTab(bridge, ext, 1);
+		await arm(bridge, id, 1, { armed: false });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(12, { state: "complete" }),
+			tabId: 1,
+		});
+		expect(events(worker, "OMP.download")).toHaveLength(1);
+		bridge.cdpClosed(id);
+		const [next, nextId] = client(bridge, pageId(1));
+		await arm(bridge, nextId, 1);
+		expect(events(next, "OMP.download")).toHaveLength(0);
+	});
+
 	it("hands a page's reported download to its tab, and every change of it after", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
 		const [one] = await driveTab(bridge, ext, 1);

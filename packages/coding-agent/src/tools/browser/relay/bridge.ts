@@ -118,6 +118,8 @@ class CdpConnection {
 	readonly sessions = new Map<string, SessionRef>();
 	/** Tabs this connection claimed as drive targets (`/cdp?claim=` / `Target.createTarget`). */
 	readonly claims = new Set<string>();
+	/** Tabs whose worker installed a download listener on this connection, even while idle. */
+	readonly downloadListeners = new Set<string>();
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
@@ -591,7 +593,7 @@ export class RelayBridge {
 	readonly #namingInstances = new Set<string>();
 	/** When the last connection driving each tab went away: its downloads stay its own a while (a worker swap). */
 	readonly #tabsLetGo = new Map<string, number>();
-	/** Download events for tabs no connection drives right now, for the next worker that arms the tab. */
+	/** Downloads awaiting a worker with a listener for this tab. */
 	readonly #heldTabEvents = new Map<string, Array<{ method: string; params: Record<string, unknown>; at: number }>>();
 	/** HTTP methods of root-session document requests, by request id, until their response. */
 	readonly #documentRequests = new Map<string, string>();
@@ -2333,13 +2335,17 @@ export class RelayBridge {
 		const tab = this.#tabs.get(tabKey);
 		if (!tab) return;
 		this.#downloadOwners.tabClosed(tabKey);
+		this.#heldTabEvents.delete(tabKey);
 		this.#tabPdfs.delete(tabKey);
 		if (this.#downloadNames.delete(tabKey)) void this.#syncDownloadNaming(tab.instanceId);
 		// The overlay went with the tab: a capture still in flight must not try to show it.
 		tab.overlayMounted = false;
 		this.#retractTab(tab);
 		this.#tabs.delete(tabKey);
-		for (const conn of this.#conns.values()) conn.claims.delete(tabKey);
+		for (const conn of this.#conns.values()) {
+			conn.claims.delete(tabKey);
+			conn.downloadListeners.delete(tabKey);
+		}
 	}
 
 	#onTabUpsert(snap: TabSnapshot, instanceId: string, opts: { silent?: boolean } = {}): void {
@@ -2925,11 +2931,15 @@ export class RelayBridge {
 			? params.frames.filter((frame): frame is string => typeof frame === "string")
 			: [];
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
-		// A worker arming the tab listens: what came while no worker drove it is its now.
+		// The first arm announces the listener even if there is no active wait.
+		conn.downloadListeners.add(tab.tabKey);
 		const held = this.#heldTabEvents.get(tab.tabKey);
 		if (held) {
 			this.#heldTabEvents.delete(tab.tabKey);
-			for (const event of held) this.#emit(conn, event.method, event.params);
+			const now = Date.now();
+			for (const event of held) {
+				if (now - event.at < HELD_TAB_EVENT_MS) this.#emit(conn, event.method, event.params);
+			}
 		}
 		const filename = wait && typeof params.filename === "string" && params.filename ? params.filename : undefined;
 		const named = filename === undefined ? this.#downloadNames.delete(tab.tabKey) : true;
@@ -3136,7 +3146,9 @@ export class RelayBridge {
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
 		const drivers = this.#tabDrivers(tabKey);
 		for (const conn of drivers) this.#emit(conn, method, event);
-		if (drivers.length > 0 || method !== "OMP.download") return;
+		// An observer may stay attached while the PDF viewer replaces the worker.
+		// A page session or a claim alone does not mean a worker heard the event.
+		if (method !== "OMP.download" || drivers.some(conn => conn.downloadListeners.has(tabKey))) return;
 		// Between workers (Chrome detached the tab for its PDF viewer): the next one that arms the tab gets it.
 		const now = Date.now();
 		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
