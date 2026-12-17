@@ -1,6 +1,7 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
+import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
@@ -25,6 +26,7 @@ import {
 	acquireModelRoleMutation,
 	applyModelPreset,
 	editSessionModelRole,
+	editSessionModelRoleFast,
 	formatModelPresetSwitch,
 	roleModelCandidates,
 	saveSessionModelPreset,
@@ -1169,6 +1171,7 @@ export class SelectorController {
 								selector,
 								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
 								persist: false,
+								applyRoleFast: true,
 							});
 							if (!switched) return false;
 							this.#applyPickedThinking(isAuto, concreteThinking, false);
@@ -1220,6 +1223,7 @@ export class SelectorController {
 								selector,
 								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
 								persist: targetScope === "global",
+								applyRoleFast: true,
 							});
 							if (!switched) return false;
 							if (targetScope === "project") {
@@ -1319,6 +1323,7 @@ export class SelectorController {
 									thinkingLevel: effectiveIsAuto
 										? ThinkingLevel.Inherit
 										: (concreteThinking ?? ThinkingLevel.Inherit),
+									applyRoleFast: true,
 								});
 								if (!switched) return;
 								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
@@ -1334,6 +1339,69 @@ export class SelectorController {
 				} finally {
 					releaseDefaultMutation?.();
 					hub?.refreshAfterExternalMutation();
+				}
+			},
+			onServiceTierChange: (model, tier) => {
+				// The row's model, not the active one: enabling re-arms the tier for it as `/fast` does.
+				this.ctx.session.setFamilyFastTier(model, tier);
+				this.ctx.statusLine.refresh();
+				const label = tier === "ultrafast" ? "Ultrafast" : tier === "priority" ? "Fast" : "standard";
+				this.ctx.showStatus(`Session ${serviceTierFamily(model)} tier: ${label}`);
+			},
+			onRoleFastChange: (role, fast, scope) => {
+				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
+				// The row steps the effective preference: a project entry shadowing the global one takes the edit.
+				const targetScope =
+					(configuredStorage === "project" && scope === "project") ||
+					this.ctx.settings.getModelRoleFastProvenance(role) === "project"
+						? "project"
+						: "global";
+				try {
+					// A session on a model preset keeps the edit to itself until `/modelpreset save` writes it back.
+					const onPreset = editSessionModelRoleFast(this.ctx.settings, this.ctx.session, role, fast);
+					if (!onPreset) {
+						if (targetScope === "global") this.ctx.settings.setModelRoleFast(role, fast);
+						else if (fast !== undefined) this.ctx.settings.setProjectModelRoleFast(role, fast);
+						// A cleared project entry falls back to the global preference: mask it so the role reads unset.
+						else if (this.ctx.settings.getGlobalModelRoleFast(role) !== undefined)
+							this.ctx.settings.unsetProjectModelRoleFast(role);
+						else this.ctx.settings.clearProjectModelRoleFast(role);
+					}
+					// The active role's switch already happened: its new preference takes effect now. While plan mode
+					// runs the plan model (a temporary switch, or none when PLAN is the current model), `plan` is the
+					// active role.
+					const activeRole =
+						this.ctx.planModeEnabled &&
+						routedModelsAreEqual(
+							this.ctx.session.model,
+							this.ctx.session.resolveRoleModelWithThinking("plan").model,
+						)
+							? "plan"
+							: (this.ctx.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default");
+					if (activeRole === role) {
+						this.ctx.session.applyRoleFastMode(role);
+						this.ctx.statusLine.refresh();
+					}
+					const roleInfo = getRoleInfo(role, this.ctx.settings);
+					const scopeLabel = onPreset
+						? ""
+						: targetScope === "project"
+							? "Project "
+							: configuredStorage === "project"
+								? "Global "
+								: "";
+					const message = `${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} fast mode: ${fast === undefined ? "unset" : fast ? "on" : "off"}${onPreset ? " (this session)" : ""}`;
+					// A `--config` or session override above the edited layer keeps deciding role switches.
+					const applied = this.ctx.settings.getModelRoleFast(role);
+					if (applied === fast) this.ctx.showStatus(message);
+					else {
+						const owner = this.ctx.settings.getModelRoleFastProvenance(role);
+						this.ctx.showWarning(
+							`${message}; ${owner === "overlay" ? "--config" : `${owner} settings`} keep it ${applied === undefined ? "unset" : applied ? "on" : "off"}`,
+						);
+					}
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				}
 			},
 			onFallbackChainChange: (role, chain) => {
@@ -1442,8 +1510,13 @@ export class SelectorController {
 			menu,
 			() =>
 				ModelHub({
-					source: createModelBrowserSource(this.ctx.settings, model =>
-						this.ctx.session.effectiveServiceTier(model),
+					source: createModelBrowserSource(
+						this.ctx.settings,
+						model => this.ctx.session.effectiveServiceTier(model),
+						{
+							byFamily: () => this.ctx.session.serviceTierByFamily,
+							realized: model => this.ctx.session.realizedFastTier(model),
+						},
 					),
 					registry: this.ctx.session.modelRegistry,
 					scopedModels: this.ctx.session.scopedModels,

@@ -1,16 +1,17 @@
 /**
- * Model presets: named sets of role assignments (`modelRoles`) and a
- * `defaultThinkingLevel`, saved and switched to by name.
+ * Model presets: named sets of role assignments (`modelRoles`), per-role fast-mode
+ * preferences (`modelRoleFast`) and a `defaultThinkingLevel`, saved and switched to by name.
  *
  * Presets persist to the global config (`modelPresets.<name>`); a project config
  * may also define presets, which are listed and applied but never copied into
  * the global file.
  *
  * A session is on a preset by name, recorded in its session file
- * (`SessionModelPreset`): the preset's roles, as it is defined now, override
- * `modelRoles` from config, so a preset edit reaches the session while a switch
- * in another session does not. A role or `defaultThinkingLevel` edit made while
- * on it (the model hub, `/settings`, `cfg://`) stays the session's own until
+ * (`SessionModelPreset`): the preset's roles and fast-mode preferences, as it is
+ * defined now, override `modelRoles` and `modelRoleFast` from config, so a preset
+ * edit reaches the session while a switch in another session does not. A role,
+ * fast-mode or `defaultThinkingLevel` edit made while on it (the model hub,
+ * `/settings`, `cfg://`) stays the session's own until
  * `/modelpreset save` writes it back. `modelPreset` in config names the preset
  * new sessions start on: the last one switched to, until `/modelpreset clear`.
  */
@@ -27,6 +28,7 @@ import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from
 import {
 	cfgModelPreset,
 	cfgModelPresets,
+	cfgModelRoleFast,
 	cfgModelRoles,
 	hasSessionModelPresetEdits,
 	type ModelPreset,
@@ -57,13 +59,26 @@ function parseModelPreset(raw: unknown): ModelPreset | string {
 		}
 		modelRoles[role] = value;
 	}
+	const rawFast = raw.modelRoleFast;
+	let modelRoleFast: Record<string, boolean | null> | undefined;
+	if (rawFast !== undefined) {
+		if (!isRecord(rawFast)) return "`modelRoleFast` is not a mapping";
+		modelRoleFast = {};
+		for (const role of Object.keys(rawFast)) {
+			const value = rawFast[role];
+			// `null` unsets the preference for sessions on the preset, even where config sets one.
+			if (value !== null && typeof value !== "boolean") return `role \`${role}\` fast mode is not a boolean`;
+			modelRoleFast[role] = value;
+		}
+	}
+	const fast = modelRoleFast ? { modelRoleFast } : {};
 	const level = raw.defaultThinkingLevel;
-	if (level === undefined) return { modelRoles };
+	if (level === undefined) return { modelRoles, ...fast };
 	const thinking = typeof level === "string" ? parseConfiguredThinkingLevel(level) : undefined;
 	if (thinking === undefined || !isDefaultThinkingLevel(thinking)) {
 		return "`defaultThinkingLevel` is not a thinking level";
 	}
-	return { modelRoles, defaultThinkingLevel: thinking };
+	return { modelRoles, defaultThinkingLevel: thinking, ...fast };
 }
 
 function isDefaultThinkingLevel(
@@ -125,8 +140,8 @@ export function sessionModelPresetThinkingLevel(settings: Settings): ConfiguredT
 }
 
 /**
- * Whether two session model presets put a session on the same roles and thinking level; `null`
- * (recorded as left) and undefined (none) both mean no preset.
+ * Whether two session model presets put a session on the same roles, fast-mode preferences and
+ * thinking level; `null` (recorded as left) and undefined (none) both mean no preset.
  */
 export function sameSessionModelPreset(
 	a: SessionModelPreset | null | undefined,
@@ -134,12 +149,13 @@ export function sameSessionModelPreset(
 ): boolean {
 	if (!a || !b) return !a && !b;
 	if (a.preset !== b.preset || a.defaultThinkingLevel !== b.defaultThinkingLevel) return false;
+	return sameRecord(a.roles, b.roles) && sameRecord(a.roleFast, b.roleFast);
+}
 
-	const aRoles = a.roles;
-	const bRoles = b.roles;
-	if (aRoles === undefined || bRoles === undefined) return aRoles === bRoles;
-	const roles = Object.keys(aRoles);
-	return roles.length === Object.keys(bRoles).length && roles.every(role => aRoles[role] === bRoles[role]);
+function sameRecord<T>(a: Record<string, T> | undefined, b: Record<string, T> | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b;
+	const keys = Object.keys(a);
+	return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 /**
@@ -161,6 +177,24 @@ export function editSessionModelRole(
 	return true;
 }
 
+/**
+ * {@link editSessionModelRole} for `role`'s fast-mode preference (`F` on a model hub role row): `fast`
+ * applies to this session alone (unset when undefined, even where the preset or config sets one) until
+ * `/modelpreset save` writes it back. False when no preset is in effect: the edit then goes to config.
+ */
+export function editSessionModelRoleFast(
+	settings: Settings,
+	session: Pick<AgentSession, "setModelPreset">,
+	role: string,
+	fast: boolean | undefined,
+): boolean {
+	const current = sessionModelPresetInEffect(settings);
+	if (!current) return false;
+	settings.clearModelRoleFastOverride(role);
+	session.setModelPreset({ ...current, roleFast: { ...current.roleFast, [role]: fast ?? null } });
+	return true;
+}
+
 /** Saved preset names, sorted; names a `--config`/runtime `null` tombstone hides are left out. */
 export function getModelPresetNames(settings: Settings): string[] {
 	return Object.keys(cfgModelPresets.get(settings))
@@ -177,8 +211,9 @@ export function findActiveModelPreset(settings: Settings): string | undefined {
 
 /**
  * Save `name` in the global config, overwriting a preset of the same name. A session on a preset
- * saves that preset's roles under its own role edits (an unset role as `null`) and the preset's
- * `defaultThinkingLevel`; a session on none saves its effective roles and `defaultThinkingLevel`.
+ * saves that preset's roles and fast-mode preferences under its own edits (an unset entry as `null`)
+ * and the preset's `defaultThinkingLevel`; a session on none saves its effective roles, fast-mode
+ * preferences and `defaultThinkingLevel`.
  * Only this entry is written, so presets defined by a project config are never copied globally.
  *
  * @throws Error when `name` is not a valid preset name.
@@ -217,14 +252,22 @@ function sessionModelPresetToSave(settings: Settings): ModelPreset {
 		for (const [role, selector] of Object.entries(settings.getModelRoles())) {
 			if (selector) modelRoles[role] = selector;
 		}
-		return { modelRoles, defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings) };
+		const fast = settings.getModelRolesFast();
+		return {
+			modelRoles,
+			defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings),
+			...(Object.keys(fast).length > 0 ? { modelRoleFast: fast } : {}),
+		};
 	}
 
 	const lookup = getModelPreset(settings, current.preset);
 	const base = lookup.kind === "found" ? lookup.preset : undefined;
-	const modelRoles = { ...base?.modelRoles, ...current.roles };
+	const preset: ModelPreset = { modelRoles: { ...base?.modelRoles, ...current.roles } };
 	const defaultThinkingLevel = current.defaultThinkingLevel ?? base?.defaultThinkingLevel;
-	return defaultThinkingLevel === undefined ? { modelRoles } : { modelRoles, defaultThinkingLevel };
+	if (defaultThinkingLevel !== undefined) preset.defaultThinkingLevel = defaultThinkingLevel;
+	const modelRoleFast = { ...base?.modelRoleFast, ...current.roleFast };
+	if (Object.keys(modelRoleFast).length > 0) preset.modelRoleFast = modelRoleFast;
+	return preset;
 }
 
 export type ModelPresetDeleteResult = "deleted" | "missing" | "project";
@@ -368,8 +411,9 @@ function resolvePresetDefault(
 
 /**
  * Switch the session to preset `name`: record it as the session's preset (dropping
- * `--model`/`--smol` role overrides and the session's own edits), make it the preset
- * new sessions start on, then switch the live model and thinking level to its default.
+ * `--model`/`--smol` role overrides, runtime fast-mode overrides and the session's own
+ * edits), make it the preset new sessions start on, then switch the live model and
+ * thinking level to its default, applying the `default` role's fast-mode preference.
  * With `name` undefined (`/modelpreset clear`), the session leaves its preset for config
  * `modelRoles` alone and new sessions start on none.
  *
@@ -407,12 +451,13 @@ async function applyModelPresetLocked(
 	if (typeof live === "string") return { kind: "unavailable", reason: live };
 
 	cfgModelRoles.clearOverride(settings);
+	cfgModelRoleFast.clearOverride(settings);
 	session.setModelPreset(target);
 	if (name === undefined) cfgModelPreset.unset(settings);
 	else cfgModelPreset.set(settings, name);
 	if (session.scopedModelsFromSettings) await session.refreshScopedModels();
 	try {
-		await session.setModel(live.model, "default", { persist: false });
+		await session.setModel(live.model, "default", { persist: false, applyRoleFast: true });
 	} catch (error) {
 		return { kind: "failed", reason: errorMessage(error) };
 	}

@@ -1051,6 +1051,8 @@ When several config layers define a preset of the same name, the highest layer (
 
 On a session with no preset, saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
 
+Presets also carry the per-role fast-mode preferences (`modelRoleFast`) when any role has one. A session on a preset takes them over `modelRoleFast` from config, as it does roles: roles the preset leaves out keep their configured preference, and a `null` entry unsets it. Switching applies the `default` role's preference to the live model. `F` on a `/models` role row while on a preset changes only that session until `/modelpreset save`.
+
 Related settings:
 
 - `modelRoles` (record)

@@ -1316,6 +1316,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
+	/** Whether `/new` re-applies the session role's `modelRoleFast` preference ({@link AgentSessionConfig.seedRoleFast}). */
+	readonly #seedRoleFast: boolean;
+	/** Families an explicit tier option pins ({@link AgentSessionConfig.explicitServiceTierFamilies}). */
+	readonly #explicitServiceTierFamilies: readonly ServiceTierFamily[];
+	/** The service tiers plan mode's PLAN fast preference replaced, returned when it ends ({@link setPlanModeState}). */
+	#prePlanServiceTiers: ServiceTierByFamily | undefined;
 	readonly #tools: SessionTools;
 	readonly #sessionToolsHost: SessionToolsHost;
 	readonly #prewalk: PrewalkCoordinator;
@@ -2850,7 +2856,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getMountedToolCommandNames: () => this.getMountedToolCommandNames(),
 			hasBuiltInTool: name => this.hasBuiltInTool(name),
 			getPlanModeState: () => this.getPlanModeState(),
-			setPlanModeState: state => this.setPlanModeState(state),
+			// PlanYolo journals no plan mode, so a resume could not undo a recorded PLAN tier: keep it unrecorded.
+			setPlanModeState: state => this.setPlanModeState(state, { persistServiceTier: false }),
 			getPlanReferencePath: () => this.getPlanReferencePath(),
 			setPlanProposalHandler: handler => this.setPlanProposalHandler(handler),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
@@ -2960,6 +2967,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
+		this.#seedRoleFast = config.seedRoleFast === true;
+		this.#explicitServiceTierFamilies = config.explicitServiceTierFamilies ?? [];
 
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
@@ -10366,10 +10375,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.state;
 	}
 
-	setPlanModeState(state: PlanModeState | undefined): void {
+	/** The service tiers plan mode's PLAN fast preference replaced, which leaving it returns; none outside plan mode. */
+	get prePlanServiceTiers(): ServiceTierByFamily | undefined {
+		return this.#prePlanServiceTiers;
+	}
+
+	/**
+	 * `options.prePlanServiceTiers`: the pre-plan tiers a resumed plan session journaled, returned when plan mode
+	 * ends in place of the tiers the resume restored (PLAN's). `options.persistServiceTier: false` keeps PLAN's
+	 * tier out of the transcript, for a caller that journals no plan mode a resume could leave.
+	 */
+	setPlanModeState(
+		state: PlanModeState | undefined,
+		options?: { prePlanServiceTiers?: ServiceTierByFamily; persistServiceTier?: boolean },
+	): void {
+		const entering = state?.enabled === true && this.#planModeState?.enabled !== true;
+		const leaving = state?.enabled !== true && this.#planModeState?.enabled === true;
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
-		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) this.#forceHeadEvent();
+		if (entering || leaving) this.#forceHeadEvent();
 		this.#planModeState = state;
+		// Plan mode runs the PLAN role (its model switch is temporary, or none when PLAN is the current model):
+		// its fast preference applies while it is on, and leaving returns the tiers it replaced, as leaving
+		// returns the pre-plan model. Without a role-fast policy nothing is replaced, so a manual tier change
+		// made while planning stays.
+		if (entering) {
+			this.#prePlanServiceTiers = options?.prePlanServiceTiers;
+			const planModel = this.#models.resolveRoleModelWithThinking("plan").model;
+			if (planModel && this.settings.getRoleSwitchFast("plan") !== undefined) {
+				this.#prePlanServiceTiers ??= this.#models.serviceTierByFamily;
+				this.#models.applyRoleFastMode("plan", planModel, { persist: options?.persistServiceTier });
+			}
+		} else if (leaving) {
+			const tiers = this.#prePlanServiceTiers;
+			this.#prePlanServiceTiers = undefined;
+			if (tiers) this.#models.setServiceTiers(tiers);
+		}
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
 			this.#planReferencePath = state.planFilePath;
@@ -15187,6 +15227,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
 		const previousSessionFile = this.sessionFile;
+		// The role the carried model was switched to (see the fresh transcript's model change below).
+		const newSessionRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default";
+		// A retry fallback still serving: the thinking level its hop applied is as ephemeral as the hop, so carry the
+		// level a resume of this transcript restores with the primary (the pre-fallback level, unless a later
+		// change superseded the hop's), not the hop's.
+		const fallbackThinking = this.#recovery.retryFallbackPrimary()
+			? this.sessionManager.buildSessionContext()
+			: undefined;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -15284,8 +15332,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
-			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			// The model carries into the fresh transcript, and with it the role it was switched to: record both,
+			// as launch records the initial model, so the next `/new`, a live role-fast edit, retry-role lookup,
+			// role cycling and a later resume read the same role instead of falling back to `default`. A retry
+			// fallback is still serving: record the primary it stands in for, which resume goes back to, with the
+			// thinking level captured above, while the live fallback keeps reverting by its own policy.
+			const fallbackPrimary = this.#recovery.retryFallbackPrimary();
+			// Plan mode's model is transient: a transcript recording no model makes the mode reconciliation below
+			// restore the pre-plan selection, so it is neither recorded nor seeded.
+			const carriedModel = this.#planModeState?.enabled ? undefined : (fallbackPrimary ?? this.model);
+			if (carriedModel)
+				this.sessionManager.appendModelChange(formatModelStringWithRouting(carriedModel), newSessionRole);
+			if (fallbackPrimary && fallbackThinking)
+				this.sessionManager.appendThinkingLevelChange(
+					fallbackThinking.thinkingLevel,
+					fallbackThinking.configuredThinkingLevel,
+				);
+			else this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
+			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
+			// explicit tier option pins the carried model's family. The preference goes to the carried model's
+			// family: a fallback still serving may run another family, which resume does not go back to.
+			const family = carriedModel ? serviceTierFamily(carriedModel) : undefined;
+			const seedRoleFast =
+				this.#seedRoleFast && family !== undefined && !this.#explicitServiceTierFamilies.includes(family);
+			if (!seedRoleFast || !this.#models.applyRoleFastMode(newSessionRole, carriedModel)) {
+				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			}
 			this.#recordModelPreset();
 
 			this.#todo.resetCycle();
@@ -15697,6 +15769,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			/** A role-driven switch: apply `role`'s `modelRoleFast` preference. */
+			applyRoleFast?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		return this.#models.setModel(model, role, options);
@@ -15798,6 +15872,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.configuredFastTier(model);
 	}
 
+	/** The fast tier a request to `model` realizes now, as the statusline marks it. */
+	realizedFastTier(model: Model): FastServiceTier | undefined {
+		return this.#models.realizedFastTier(model);
+	}
+
 	/** Effective wire service tier for a request to `model` under the live per-family tiers. */
 	effectiveServiceTier(model: Model): ServiceTier | undefined {
 		return this.#models.effectiveServiceTier(model);
@@ -15870,6 +15949,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#models.setServiceTierFamily(family, tier);
 	}
 
+	/** Replaces the per-family service tiers, persisted when they change. */
+	setServiceTiers(tiers: ServiceTierByFamily): void {
+		this.#models.setServiceTiers(tiers);
+	}
+
 	/** Enables or disables priority service for the active model family. */
 	setFastMode(enabled: boolean): boolean {
 		return this.#models.setFastMode(enabled);
@@ -15878,6 +15962,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Toggles priority service for the active model family. */
 	toggleFastMode(): boolean {
 		return this.#models.toggleFastMode();
+	}
+
+	/**
+	 * Applies `role`'s `modelRoleFast` preference to the active model family, as a role switch does. While a
+	 * retry fallback serves, the primary it stands in for gets it too, since recovery returns to it.
+	 */
+	applyRoleFastMode(role: string): void {
+		// The first PLAN preference can be set while planning, after entry took no snapshot.
+		if (
+			role === "plan" &&
+			this.#planModeState?.enabled &&
+			!this.#prePlanServiceTiers &&
+			this.settings.getRoleSwitchFast(role) !== undefined
+		) {
+			this.#prePlanServiceTiers = this.serviceTierByFamily;
+			const entry = this.sessionManager.getBranchView().findLast(item => item.type === "mode_change");
+			if (entry?.type === "mode_change" && entry.mode === "plan") {
+				this.sessionManager.appendModeChange("plan", {
+					...entry.data,
+					prePlanServiceTier: this.#prePlanServiceTiers,
+				});
+			}
+		}
+		this.#models.applyRoleFastMode(role);
+		const primary = this.#recovery.retryFallbackPrimary();
+		if (primary) this.#models.applyRoleFastMode(role, primary);
+	}
+
+	/** Sets (or clears) the fast tier of `model`'s family, re-arming the tier for `model` as `/fast` does. */
+	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined): void {
+		this.#models.setFamilyFastTier(model, tier);
 	}
 
 	/**
@@ -17433,6 +17548,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousAutoThinking = this.isAutoThinking;
 		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
 		const previousServiceTierByFamily = this.serviceTierByFamily;
+		const previousPrePlanServiceTiers = this.#prePlanServiceTiers;
 		const previousModelPreset = this.settings.sessionModelPreset;
 		const previousTools = [...this.agent.state.tools];
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
@@ -17661,6 +17777,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#models.restoreServiceTiers(
 				hasServiceTierEntry ? (sessionContext.serviceTier ?? {}) : configuredServiceTierByFamily,
 			);
+			// The outgoing transcript's pre-plan tiers are not this one's: leaving its plan mode must not write them here.
+			this.#prePlanServiceTiers = undefined;
 			this.#restoreSamplingOverrides();
 
 			if (switchingToDifferentSession) {
@@ -17792,6 +17910,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
+			this.#prePlanServiceTiers = previousPrePlanServiceTiers;
 			if (this.settings.sessionModelPreset !== previousModelPreset) {
 				this.settings.setSessionModelPreset(previousModelPreset);
 			}

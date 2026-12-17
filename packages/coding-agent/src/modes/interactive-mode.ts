@@ -6,7 +6,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Model,
+	ServiceTierByFamily,
+	Usage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
@@ -105,7 +113,12 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
+import {
+	prePlanJournalData,
+	prePlanServiceTierJournalData,
+	readPrePlanJournalData,
+	readPrePlanServiceTierJournalData,
+} from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -4650,20 +4663,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else if (transition.kind === "apply") {
 			try {
 				await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
+				this.#applyLandedPlanFastMode(transition.model);
 			} catch (error) {
 				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
 		}
 	}
 
+	#applyLandedPlanFastMode(model: Model): void {
+		if (this.planModeEnabled && routedModelsAreEqual(this.session.model, model)) {
+			this.session.applyRoleFastMode("plan");
+		}
+	}
+
 	/** Apply any deferred model switch after the current stream ends. */
 	async flushPendingModelSwitch(): Promise<void> {
 		const pending = this.#pendingModelSwitch;
+		const planSwitch = this.#pendingPlanModelSwitch;
 		this.#pendingModelSwitch = undefined;
 		this.#pendingPlanModelSwitch = false;
 		if (!pending) return;
 		try {
 			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
+			if (planSwitch) this.#applyLandedPlanFastMode(pending.model);
 		} catch (error) {
 			this.showWarning(`Failed to switch model after streaming: ${errorMessage(error)}`);
 		}
@@ -4795,6 +4817,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!cfgPlanEnabled.get(this.session.settings)) {
 			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
 			if (sessionContext.mode === "plan") {
+				// The resume restored PLAN's tiers: return the ones planning replaced.
+				const prePlanTiers = readPrePlanServiceTierJournalData(sessionContext.modeData);
+				if (prePlanTiers) this.session.setServiceTiers(prePlanTiers);
 				this.sessionManager.appendModeChange("none");
 			}
 			return;
@@ -4808,6 +4833,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#enterPlanMode({
 				planFilePath,
 				preserveRestoredModel: true,
+				prePlanServiceTiers: readPrePlanServiceTierJournalData(sessionContext.modeData),
 				previousModelState: prePlan
 					? {
 							...(previousModel ? { model: previousModel } : {}),
@@ -4831,6 +4857,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		workflow?: "parallel" | "iterative";
 		preserveRestoredModel?: boolean;
 		previousModelState?: PlanPreModelState;
+		/** The pre-plan service tiers a resumed plan session journaled (the resume restored PLAN's). */
+		prePlanServiceTiers?: ServiceTierByFamily;
 	}): Promise<void> {
 		if (this.planModeEnabled) return;
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
@@ -4866,12 +4894,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Plan mode state lands before the tool partition (it decides how `propose` is presented).
 		const previousPlanModeState = this.session.getPlanModeState();
-		this.session.setPlanModeState({
-			enabled: true,
-			planFilePath,
-			workflow: options?.workflow ?? "parallel",
-			reentry: this.#planModeHasEntered,
-		});
+		this.session.setPlanModeState(
+			{
+				enabled: true,
+				planFilePath,
+				workflow: options?.workflow ?? "parallel",
+				reentry: this.#planModeHasEntered,
+			},
+			{ prePlanServiceTiers: options?.prePlanServiceTiers },
+		);
 		try {
 			await this.session.setActiveToolsByName(uniquePlanTools);
 		} catch (error) {
@@ -4897,6 +4928,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return {
 			planFilePath,
 			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
+			...prePlanServiceTierJournalData(this.session.prePlanServiceTiers),
 		};
 	}
 

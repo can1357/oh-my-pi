@@ -26,6 +26,8 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Per-role fast mode (`modelRoleFast`): switching to a role turns fast mode on (`true`) or off (`false`) for its model, and model presets keep the preferences ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix), [#15033](https://github.com/can1357/oh-my-pi/pull/15033) by [@tuandinh0801](https://github.com/tuandinh0801))
+- `/models` marks models and roles running Fast or Ultrafast; `F` steps a model's session tier and sets a role's fast preference ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

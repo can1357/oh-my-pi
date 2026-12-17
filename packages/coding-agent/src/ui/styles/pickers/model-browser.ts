@@ -159,6 +159,10 @@ function modelRow(
 			? theme.style("accent", label)
 			: label;
 	const current = row.current ? ` ${theme.style("success", symbols.symbol("status.enabled"))}` : "";
+	// The session's fast tier for the model, with the statusline's icons.
+	const fast = row.fastTier
+		? ` ${theme.style("accent", symbols.icon(row.fastTier === "ultrafast" ? "rocket" : "fast"))}`
+		: "";
 	const over = row.overContext ? ` ${symbols.symbol("status.disabled")} context>${row.overContext}` : "";
 	const cells: string[] = [];
 	if (columns.intelligence > 0)
@@ -173,12 +177,17 @@ function modelRow(
 	if (view.providerPlacement === "suffix") {
 		const provider = `  ${providerDisplayName(row.provider)}`;
 		const nameWidth =
-			available - visibleWidth(prefix) - visibleWidth(provider) - visibleWidth(current) - visibleWidth(over);
+			available -
+			visibleWidth(prefix) -
+			visibleWidth(provider) -
+			visibleWidth(current) -
+			visibleWidth(fast) -
+			visibleWidth(over);
 		if (nameWidth >= MIN_NAME_WIDTH || nameWidth >= visibleWidth(label)) {
 			title = `${truncate(name, nameWidth, symbols.ellipsis)}${theme.style("dim", provider)}`;
 		}
 	}
-	const left = truncate(`${prefix}${providerPrefix}${title}${current}${over}`, available, symbols.ellipsis);
+	const left = truncate(`${prefix}${providerPrefix}${title}${current}${fast}${over}`, available, symbols.ellipsis);
 	const gap = " ".repeat(Math.max(0, available - visibleWidth(left)));
 	let line = cells.length > 0 ? `${left}${gap} ${cells.join("  ")}` : `${left}${gap}`;
 	if (row.overContext) {

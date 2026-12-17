@@ -6,7 +6,7 @@ import { Effort } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveExactModelIdentity } from "../src/config/model-resolver";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
@@ -75,6 +75,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			setup: ({ authStorage }) => {
 				cfgStartupQuiet.set(Settings.instance, true);
 				authStorage.keys.setRuntime("anthropic", "test-key");
+				authStorage.keys.setRuntime("openai", "test-key");
 			},
 			session: ({ modelRegistry }) => ({
 				agent: new Agent({
@@ -178,6 +179,116 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 	});
 
+	it("returns the journaled pre-plan service tiers when a resumed plan session leaves plan mode", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+				modelRoleFast: { default: false, plan: true },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		const planFile = session.sessionFile!;
+
+		// Another process resumes the transcript: the resume restores PLAN's tiers, its last recorded change.
+		const resumedSession = new AgentSession({
+			agent: new Agent({
+				initialState: { model: harness!.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.create(harness!.dir, harness!.dir),
+			settings: session.settings,
+			modelRegistry: harness!.modelRegistry,
+		});
+		const resumed = new InteractiveMode(
+			resumedSession,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+		try {
+			await resumed.init({ suppressWelcomeIntro: true });
+			expect(await resumedSession.switchSession(planFile)).toBe(true);
+			expect(resumed.planModeEnabled).toBe(true);
+			expect(resumedSession.serviceTierByFamily).toEqual({ anthropic: "priority" });
+
+			await resumed.handlePlanModeCommand();
+			expect(resumed.planModeEnabled).toBe(false);
+			expect(resumedSession.serviceTierByFamily).toEqual({});
+		} finally {
+			resumed.stop();
+			await resumed.shell.stop();
+			await resumedSession.dispose();
+		}
+	});
+
+	it("returns the journaled pre-plan service tiers when a plan session resumes with plan.enabled off", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-sonnet-4-5" },
+				modelRoleFast: { default: false, plan: true },
+			},
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		const planFile = session.sessionFile!;
+		cfgPlanEnabled.set(session.settings, false);
+
+		const resumedSession = new AgentSession({
+			agent: new Agent({
+				initialState: { model: harness!.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.create(harness!.dir, harness!.dir),
+			settings: session.settings,
+			modelRegistry: harness!.modelRegistry,
+		});
+		const resumed = new InteractiveMode(
+			resumedSession,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+		try {
+			await resumed.init({ suppressWelcomeIntro: true });
+			expect(await resumedSession.switchSession(planFile)).toBe(true);
+			expect(resumed.planModeEnabled).toBe(false);
+			expect(resumedSession.serviceTierByFamily).toEqual({});
+		} finally {
+			resumed.stop();
+			await resumed.shell.stop();
+			await resumedSession.dispose();
+		}
+	});
+
+	it("restores the pre-plan model and thinking level when /new leaves plan mode on a plan-role model", async () => {
+		await createHarness({ settings: { "compaction.enabled": false } });
+		session.settings.setModelRole("plan", "anthropic/claude-opus-4-5:high");
+		await init();
+		session.setThinkingLevel(Effort.Low);
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe("claude-opus-4-5");
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+
+		expect(await session.newSession()).toBe(true);
+		expect(mode.planModeEnabled).toBe(false);
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+	});
+
 	it("keeps a mid-plan model change when no plan role is configured", async () => {
 		await createHarness({ settings: { "compaction.enabled": false } });
 		await mode.handlePlanModeCommand();
@@ -233,6 +344,28 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		streaming = false;
 		await mode.flushPendingModelSwitch();
 		expect(setModel).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])("applies PLAN fast on a cross-family reassignment (deferred: %p)", async deferred => {
+		await createHarness({
+			settings: { modelRoles: { plan: "anthropic/claude-sonnet-4-5" }, modelRoleFast: { plan: true } },
+		});
+		await init();
+		await mode.handlePlanModeCommand();
+		let streaming = deferred;
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+		const switchModel = vi.spyOn(session, "setModelTemporary");
+		session.settings.setModelRole("plan", "openai/gpt-5.5");
+		await Promise.resolve();
+		if (deferred) {
+			expect(session.serviceTierByFamily.openai).toBeUndefined();
+			streaming = false;
+			await mode.flushPendingModelSwitch();
+		} else {
+			await switchModel.mock.results[0]!.value;
+		}
+		expect(session.model?.id).toBe("gpt-5.5");
+		expect(session.serviceTierByFamily.openai).toBe("priority");
 	});
 
 	it("does not enter plan mode when plan.enabled is false", async () => {

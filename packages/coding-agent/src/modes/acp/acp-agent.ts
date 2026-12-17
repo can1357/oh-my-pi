@@ -69,7 +69,12 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
-import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
+import {
+	prePlanJournalData,
+	prePlanServiceTierJournalData,
+	readPrePlanJournalData,
+	readPrePlanServiceTierJournalData,
+} from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
@@ -2814,7 +2819,11 @@ export class AcpAgent implements Agent {
 
 	/** The plan journal entry: the plan path plus the pre-plan selection once the plan switch has captured it. */
 	#planJournalData(record: ManagedSessionRecord, planFilePath: string): Record<string, unknown> {
-		return { planFilePath, ...this.#prePlanJournalData(record) };
+		return {
+			planFilePath,
+			...this.#prePlanJournalData(record),
+			...prePlanServiceTierJournalData(record.session.prePlanServiceTiers),
+		};
 	}
 
 	#prePlanJournalData(record: ManagedSessionRecord): Record<string, unknown> {
@@ -2848,6 +2857,9 @@ export class AcpAgent implements Agent {
 				logger.warn("ACP could not restore the pre-plan model of a reopened session", { identity, error });
 			}
 		}
+		// The reopen restored the tiers PLAN's fast preference set: return the ones planning replaced.
+		const prePlanTiers = readPrePlanServiceTierJournalData(entry.data);
+		if (prePlanTiers) session.setServiceTiers(prePlanTiers);
 		session.sessionManager.appendModeChange("none");
 	}
 
