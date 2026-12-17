@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp -p --mode json --output-schema` now reports its result as an `output_schema_result` event, the same JSON text mode prints, including a result the model sent in sections ([#22602](https://github.com/can1357/oh-my-pi/pull/22602) by [@Dangerboi](https://github.com/Dangerboi)).
+
 ### Fixed
 
 - Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
