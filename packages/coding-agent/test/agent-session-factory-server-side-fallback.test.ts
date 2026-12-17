@@ -30,8 +30,8 @@ it.each([
 			return JSON.stringify(frame);
 		});
 		const captured: CapturedRequest[] = [];
-		// The harness registry carries no Factory rows; the scoped child needs its model available.
-		if (scoped) vi.spyOn(h.registry, "getAvailable").mockReturnValue([model]);
+		// The harness registry carries no Factory rows; the scoped child needs its model in the catalog.
+		if (scoped) vi.spyOn(h.registry, "getAll").mockReturnValue([model]);
 		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(captureFetch(captured, chunks)));
 		const { session } = await createAgentSession({
 			cwd: h.dir.path(),

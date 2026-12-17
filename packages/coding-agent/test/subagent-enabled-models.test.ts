@@ -617,6 +617,33 @@ test("an unmatched enabledModels scope cannot recover through the global catalog
 	expect(result.model).toBeUndefined();
 });
 
+test("an offline child does not substitute its parent for a selector the scope excludes", async () => {
+	const result = await resolveModelOverrideWithAuthFallback(
+		["forbidden"],
+		"scope-test/allowed",
+		registry,
+		settings,
+		undefined,
+		{
+			allowedProvider: "scope-test",
+		},
+	);
+	expect(result.model).toBeUndefined();
+	expect(result.authFallbackUsed).toBe(false);
+	const missing = await resolveModelOverrideWithAuthFallback(
+		["missing"],
+		"scope-test/allowed",
+		registry,
+		settings,
+		undefined,
+		{
+			allowedProvider: "scope-test",
+		},
+	);
+	expect(missing.model?.id).toBe("allowed");
+	expect(missing.authFallbackUsed).toBe(true);
+});
+
 test("an empty enabledModels list keeps unrestricted selection", async () => {
 	cfgEnabledModels.override(settings, []);
 	const policy = await resolveEffectiveSubagentPolicy({

@@ -517,6 +517,30 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await expect(revive(["openai/gpt-4o-mini"])).rejects.toThrow(`Could not restore model ${SONNET}`);
 	});
 
+	test("revives a child on an allowed model whose provider authenticates only through a cross-provider env alias", async () => {
+		const id = `xai-oauth/${DEFAULT_MODEL_PER_PROVIDER["xai-oauth"]}`;
+		const model = getBundledModel("xai-oauth", DEFAULT_MODEL_PER_PROVIDER["xai-oauth"]);
+		if (!model) throw new Error("Expected bundled xai-oauth model");
+		const saved = { XAI_API_KEY: Bun.env.XAI_API_KEY, XAI_OAUTH_TOKEN: Bun.env.XAI_OAUTH_TOKEN };
+		Bun.env.XAI_API_KEY = "xai-env-key";
+		delete Bun.env.XAI_OAUTH_TOKEN;
+		try {
+			const { session } = await start({
+				...authed(),
+				model,
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: ["xai-oauth/*"] }),
+			});
+			expect(modelKey(session.model)).toBe(id);
+		} finally {
+			for (const key in saved) {
+				const value = saved[key as keyof typeof saved];
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+		}
+	});
+
 	test("disarms a revived child's prewalk target that enabledModels no longer allows", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const target = getBundledModel("anthropic", "claude-opus-4-5");

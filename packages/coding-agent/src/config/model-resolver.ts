@@ -2094,6 +2094,16 @@ export async function resolveModelOverrideWithAuthFallback(
 		return { explicitThinkingLevel: false, authFallbackUsed: false };
 	}
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
+		// A selector the scope removed from the allowed provider is a rejection, not a missing model:
+		// substituting the parent here would hand the child a model it never asked for.
+		if (inEnabledScope) {
+			const unscoped = modelRegistry
+				.getAvailable()
+				.filter(model => model.provider === options.allowedProvider && !disabledProviders.has(model.provider));
+			if (resolveModelOverride(modelPatterns, { getAvailable: () => unscoped }, settings, options).model) {
+				return { explicitThinkingLevel: false, authFallbackUsed: false };
+			}
+		}
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}

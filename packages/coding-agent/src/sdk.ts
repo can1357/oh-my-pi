@@ -2587,12 +2587,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			: [];
 	// A child reopening its transcript restores a saved model without a fresh selector;
 	// enabledModels may have narrowed since, so a subagent restores only in-scope models.
-	// The scope resolves against the full available pool: judged against the saved model
-	// alone, a bare or fuzzy pattern would accept any id that merely contains it.
+	// The scope resolves against every explicitly usable model: judged against the saved model
+	// alone, a bare or fuzzy pattern would accept any id that merely contains it, and the
+	// default-selection pool (`getAvailable`) omits providers authenticated only through a
+	// cross-provider alias (`xai-oauth` via `XAI_API_KEY`) that an explicit model may use.
+	const subagentModelScope = () => {
+		const disabledProviders = disabledProviderIds(settings);
+		const usableProviders = new Map<string, boolean>();
+		return enabledModelScope(
+			settings,
+			modelRegistry.getAll().filter(candidate => {
+				let usable = usableProviders.get(candidate.provider);
+				if (usable === undefined) {
+					usable = !disabledProviders.has(candidate.provider) && hasModelAuth(candidate);
+					usableProviders.set(candidate.provider, usable);
+				}
+				return usable;
+			}),
+		);
+	};
 	const restoreSessionModelSelector = (selector: string) => {
 		const restored = resolveSessionModelSelector(modelRegistry, selector);
 		if (!restored || !isSubagentSession) return restored;
-		const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
+		const inScope = subagentModelScope();
 		return !inScope || inScope(restored.model) ? restored : undefined;
 	};
 	const modelMatchPreferences = getModelMatchPreferences(settings);
@@ -3762,7 +3779,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A revived child passes its captured model explicitly, which skips the restore check above;
 		// enabledModels may have narrowed since, so judge it now that extension models are registered.
 		if (isSubagentSession && options.model) {
-			const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
+			const inScope = subagentModelScope();
 			if (inScope && !inScope(options.model)) throw new SessionModelRestoreError(formatModelString(options.model));
 		}
 		// Resolve deferred --model/subagent patterns now that extension models are
@@ -4332,11 +4349,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// A revived child carries the prewalk target captured at spawn; enabledModels may have narrowed
 		// since, and the handoff switches models without a scope check, so disarm a target now outside it.
-		if (
-			isSubagentSession &&
-			prewalk &&
-			enabledModelScope(settings, modelRegistry.getAvailable())?.(prewalk.target) === false
-		) {
+		if (isSubagentSession && prewalk && subagentModelScope()?.(prewalk.target) === false) {
 			logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
 				target: formatModelStringWithRouting(prewalk.target),
 			});
