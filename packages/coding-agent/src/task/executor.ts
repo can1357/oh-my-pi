@@ -197,6 +197,7 @@ import {
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
 	taskEffortCeiling,
+	perCallModelFallbacksEnabled,
 } from "./settings";
 import {
 	cfgTierSubagent,
@@ -211,7 +212,12 @@ import { type AutoPrewalkDecision, classifyAutoPrewalk } from "../auto-prewalk/c
 import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } from "../judgment";
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { getRetryFallbackRole, installRetryFallbackRole } from "../session/retry-fallback-chains";
+import {
+	getRetryFallbackRole,
+	installRetryFallbackRole,
+	type RetryFallbackChains,
+	resolveRetryFallbackChainKey,
+} from "../session/retry-fallback-chains";
 import {
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionThresholdPercent,
@@ -343,9 +349,11 @@ function normalizeModelPatterns(value: string | string[] | undefined): string[] 
 		.filter(Boolean);
 }
 
+const SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX = "subagent:";
+
 /** Session-scoped role owning subagent `id`'s retry fallback chain; cold revival reinstalls it under this name. */
 export function subagentRetryFallbackRole(id: string): string {
-	return `subagent:${id}`;
+	return `${SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX}${id}`;
 }
 
 interface SubagentRetryFallbackCandidate {
@@ -405,6 +413,43 @@ function resolveSubagentInheritedRetryFallbackChain(
 	}
 	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
 	return fallbackChain.filter(entry => {
+		const resolved = resolveModelOverride([entry], modelRegistry, settings);
+		return !resolved.model || !disabledProviders.has(resolved.model.provider);
+	});
+}
+
+/**
+ * The chain a per-call `model` worker owns: the `retry.fallbackChains` entry the operator keyed
+ * to its exact model (a model key, a provider wildcard, or a role assigned that model). The
+ * catch-all `default` chain belongs to the main loop and is never adopted for another model.
+ * Every entry is still held to the per-call grants when the worker walks it.
+ */
+function resolvePerCallRetryFallbackChain(
+	settings: Settings,
+	modelRegistry: ModelRegistry,
+	model: Model,
+): string[] | undefined {
+	// A nested worker inherits its parent's synthetic `subagent:<id>` role; that chain is the parent's
+	// (possibly the expanded `default`), never one the operator keyed to this model.
+	const chains: RetryFallbackChains = {};
+	for (const [key, chain] of Object.entries(cfgRetryFallbackChains.get(settings))) {
+		if (!key.startsWith(SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX)) chains[key] = chain;
+	}
+	const key = resolveRetryFallbackChainKey(
+		{ chains, getModelRole: role => settings.getModelRole(role), modelLookup: modelRegistry },
+		formatModelStringWithRouting(model),
+		model,
+	);
+	if (key === undefined) return undefined;
+	if (key === "default") {
+		const primary = settings.getModelRole("default");
+		const resolved = primary ? resolveModelOverride([primary], modelRegistry, settings).model : undefined;
+		if (!resolved || formatModelStringWithRouting(resolved) !== formatModelStringWithRouting(model)) return undefined;
+	}
+	const chain = chains[key];
+	if (!Array.isArray(chain)) return undefined;
+	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+	return chain.filter(entry => {
 		const resolved = resolveModelOverride([entry], modelRegistry, settings);
 		return !resolved.model || !disabledProviders.has(resolved.model.provider);
 	});
@@ -5319,19 +5364,25 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
 		// transcript restores the effort, and the spawn selection only backs the model up when it is
 		// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
-		// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
+		// A per-call worker never prepends a session-local switch: it revives on its spawn model, and a
+		// runtime fallback, like the main loop's, lasts only for the session that took it.
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
 		try {
 			try {
+				const settings = restoreSubagentSettings(capture.settings);
 				const options = buildSubagentSessionOptions(
 					capture.spec,
-					restoreSubagentSettings(capture.settings),
+					settings,
 					reopened,
 					expectedAgentRef,
 					mcpFollower,
 				);
 				({ session: revived } = await createAgentSession({
 					...options,
+					// The live operator setting decides, as on cold revival; a worker-local opt-out still holds.
+					...(capture.perCallModel
+						? { disableModelFallback: !perCallModelFallbacksEnabled(settings) }
+						: undefined),
 					initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
 					...(sessionLocalModel
 						? {
@@ -5827,6 +5878,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
+			// A per-call worker owns only the chain keyed to its exact model, never the parent's or the
+			// default chain; it walks it only under `task.perCallModelFallbacks: runtime`.
+			const ownFallbackChain =
+				options.perCallModelGrants && model
+					? resolvePerCallRetryFallbackChain(subagentSettings, modelRegistry, model)
+					: inheritedRetryFallbackChain;
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
@@ -5835,8 +5892,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				),
 				inheritedFallbackChain:
 					allowedProvider === undefined
-						? inheritedRetryFallbackChain
-						: inheritedRetryFallbackChain?.filter(entry => {
+						? ownFallbackChain
+						: ownFallbackChain?.filter(entry => {
 								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
 								return candidate?.provider === allowedProvider;
 							}),
@@ -5952,7 +6009,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// session-level --prewalk. The bundled generic `task` agent has no
 			// frontmatter default; the `task.prewalk` toggle (default off) arms it.
 			// Resolution failures skip prewalk instead of failing the spawn. A per-call
-			// worker never switches models, so it never prewalks.
+			// worker only switches models through its own approved runtime fallbacks, so it never prewalks.
 			// `task.agentPrewalkAuto` (same "on"/"off"/pattern grammar; "on" targets
 			// `prewalk.autoTarget`) asks the judge per assignment when nothing arms
 			// unconditionally. The judgment runs only after the target is known to be
@@ -6083,7 +6140,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 									modelRegistry,
 									effortCeiling: spawnEffortCeiling,
 								}),
-								...(perCallModelGrants ? { disableModelFallback: true } : {}),
+								// A per-call worker never switches models unless the operator opts into runtime
+								// fallbacks; even then it walks only its own chain, every hop held to the grants
+								// above, and never promotes to a larger-context model.
+								...(perCallModelGrants
+									? {
+											disableModelFallback: !perCallModelFallbacksEnabled(settings),
+											disableContextPromotion: true,
+											exclusiveRetryFallbackRole: subagentRetryFallbackRole(id),
+										}
+									: {}),
 								disableServerSideFallback: true,
 							}
 						: {}),
@@ -6343,6 +6409,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							// Display selectors can conflate literal :level ids with effort, so revival records each separately.
 							perCallModelIdentity: formatModelStringWithRouting(session.model!),
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
+							perCallOwnFallbackChain: true,
 						}
 					: {}),
 				// An `effort` hint's ceiling must survive a cold revive; a per-call worker's revival applies its own.

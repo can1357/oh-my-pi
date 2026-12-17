@@ -443,6 +443,38 @@ export const cfgTaskPerCallModelAllow = register({
 	},
 });
 
+export const cfgTaskPerCallModelFallbacks = register({
+	id: "task.perCallModelFallbacks",
+	type: "enum",
+	values: ["off", "runtime"] as const,
+	default: "off",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Per-Call Model Fallbacks",
+		description:
+			"Whether a per-call `model` subagent may switch models after a failed request. Project settings can turn it off but not on.",
+		options: [
+			{ value: "off", label: "Off", description: "The subagent fails instead of switching models" },
+			{
+				value: "runtime",
+				label: "Runtime",
+				description:
+					"After a failed request, the subagent may retry on later entries of its own retry fallback chain that are approved per-call models. Usage forecasts and missing credentials never switch it",
+			},
+		],
+	},
+});
+
+/**
+ * Whether a per-call `model` worker may use retry fallback. The operator's layers
+ * ({@link Settings.grantAuthority}) must opt in; project and subagent-injected settings,
+ * which the live merged value includes, can only turn it off.
+ */
+export function perCallModelFallbacksEnabled(settings: Settings): boolean {
+	return [settings.grantAuthority(), settings].every(layers => cfgTaskPerCallModelFallbacks.get(layers) === "runtime");
+}
+
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],

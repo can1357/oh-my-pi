@@ -88,6 +88,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"version",
 		"resolvedModelIsFallback",
 		"perCallModel",
+		"perCallOwnFallbackChain",
 		"taskEffortCeiling",
 		"display",
 		"synthetic",
