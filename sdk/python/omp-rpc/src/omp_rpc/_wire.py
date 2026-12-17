@@ -686,7 +686,7 @@ class SessionState:
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
     fast_mode_supported: bool | None = None
-    """Fast can be turned on for the active model and reaches its requests: an Anthropic-compatible host receives it when its resolved compat marks it first-party (`firstPartyProvider`) or forces Fast (`fastMode`), otherwise `set_fast_mode` refuses to enable it. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."""
+    """Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False

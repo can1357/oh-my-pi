@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fast support for Anthropic-compatible models follows their resolved compat: a first-party alias supports Fast, while an explicit `firstPartyProvider: false` or a model that always sends Fast does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
@@ -12,9 +16,6 @@
 
 ### Fixed
 
-- Fast/priority support now follows the model's resolved Anthropic compat, so first-party aliases count as Fast and an explicit opt-out does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
-- Antigravity CLI sessions now continue their saved agy conversation after an account rotation or a restart instead of replaying the whole transcript, which failed once it passed agy's ~150 KB replay limit
-- OpenAI "your prompt was flagged as potentially violating our usage policy" refusals now end the request instead of being resent, including when a gateway relays them as a 5xx ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix))
 - Antigravity CLI now resumes saved conversations after an account rotation or restart, even when the conversation exceeds agy's roughly 150 KB replay limit.
 - Fixed Antigravity CLI turns failing when tool call notifications arrive late.
 - OpenAI usage-policy refusals now end the request without retrying, even when a gateway reports them as a 5xx error ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix)).

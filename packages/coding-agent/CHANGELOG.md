@@ -4,7 +4,12 @@
 
 ### Added
 
+- RPC `get_state` reports `fastModeSupported`: whether turning Fast on for the active model changes its requests ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
+
+### Changed
+
+- `/fast` and `set_fast_mode` refuse to turn Fast on where it changes nothing: hosts that never receive it, such as Claude through OpenRouter, and models that always send it, which now report Fast active even with `/fast` off. An Anthropic-compatible host supports Fast when its resolved compat marks it first-party ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 
 ## [19.7.1] - 2026-12-17
 
@@ -15,21 +20,6 @@
 
 ### Added
 
-- RPC `get_state` reports `fastModeSupported`: whether Fast can be turned on for the active model and reaches its requests ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
-- In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
-
-### Changed
-
-- `/fast` and `set_fast_mode` refuse to enable Fast on hosts that never receive it: an Anthropic-compatible host gets Fast when its resolved compat marks it first-party (`firstPartyProvider`) or forces Fast (`fastMode`) ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
-
-### Added
-
-- RPC tool-approval `select` requests now carry the gated call's `toolCallId` (plus `parentToolCallId` for calls made from eval or a `bash` tool command), so hosts can show each prompt on the tool call it gates ([#22870](https://github.com/can1357/oh-my-pi/pull/22870) by [@pasquale95](https://github.com/pasquale95))
-- `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
-- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
-- The `/reload` completion shows whether context changes are held for the warm prompt cache.
-- `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - Click a Tern composer attachment to edit text in place or open it in an editor, annotate images, or play audio and video.
 - Review your year in omp with omp Wrapped, a card-by-card recap with a soundtrack. omp offers it once at startup during the December 1–January 15 window; `/wrapped [year]` and `omp wrapped [year]` open it anytime.
 - RPC tool approval requests include `toolCallId` and, for calls from Eval or a `bash` tool command, `parentToolCallId`, so hosts can display each approval on the call it controls ([#22870](https://github.com/can1357/oh-my-pi/pull/22870) by [@pasquale95](https://github.com/pasquale95)).

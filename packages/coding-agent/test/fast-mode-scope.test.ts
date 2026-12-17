@@ -239,6 +239,34 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.setModelSpeed("fast")).toBe(true);
 		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
 		expect(session.isFastModeActive()).toBe(true);
+
+		// The alias shares the direct provider's fallback latch once the endpoint rejects Fast.
+		const latch = { strictToolsDisabled: false, fastModeDisabled: true, close: () => {} };
+		session.providerSessionState.set(`anthropic-messages:${aliased.baseUrl}\u0000${aliased.id}`, latch);
+		expect(session.isFastModeActive()).toBe(false);
+	});
+
+	it("refuses Fast on a model whose compat sends it on every request", () => {
+		const forced = tierModel({
+			id: "claude-sonnet-4-5",
+			api: "anthropic-messages",
+			provider: "claude-proxy",
+			baseUrl: "https://claude-proxy.example/v1",
+			compat: { fastMode: true },
+		});
+		const session = createSession(forced);
+		expect(supportedModelSpeeds(forced)).not.toContain("fast");
+		expect(session.isFastModeSupported()).toBe(false);
+		expect(session.setFastMode(true)).toBe(false);
+		expect(session.serviceTierByFamily).toEqual({});
+
+		// Fast still reaches every request, so turning it off reports it active until the endpoint rejects it.
+		expect(session.isFastModeActive()).toBe(true);
+		expect(session.setFastMode(false)).toBe(true);
+		expect(session.isFastModeActive()).toBe(true);
+		const latch = { strictToolsDisabled: false, fastModeDisabled: true, close: () => {} };
+		session.providerSessionState.set(`anthropic-messages:https://claude-proxy.example\u0000${forced.id}`, latch);
+		expect(session.isFastModeActive()).toBe(false);
 	});
 
 	it("keeps /fast on a Codex model whose discovered tier list is empty", async () => {

@@ -91,12 +91,12 @@ export function resetAnthropicAccountState(providerSessionState: Map<string, Pro
 	}
 }
 
-/** Inspect the direct model's fast-mode fallback without materializing state. */
+/** Inspect a first-party model's fast-mode fallback (direct provider or alias) without materializing state. */
 export function isAnthropicFastModeFallbackDisabled(
 	providerSessionState: Map<string, ProviderSessionState> | undefined,
 	model: Model<Api>,
 ): boolean {
-	if (!providerSessionState || model.provider !== "anthropic" || model.api !== "anthropic-messages") return false;
+	if (!providerSessionState || model.api !== "anthropic-messages") return false;
 	const baseUrl = resolveDirectAnthropicBaseUrl(model);
 	const key = anthropicProviderSessionStateKey(baseUrl, model.id);
 	const state = providerSessionState.get(key);

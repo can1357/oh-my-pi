@@ -2,6 +2,7 @@ import { type Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, ProviderSessionState, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from "@oh-my-pi/pi-ai";
 import {
 	Effort,
+	anthropicForcesFastMode,
 	realizesPriorityServiceTier,
 	resolveModelServiceTier,
 	serviceTierFamily,
@@ -874,12 +875,14 @@ export class ModelControls {
 	 */
 	isFastModeActive(): boolean {
 		const model = this.#model;
-		if (!model || !this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
-		const family = serviceTierFamily(model);
-		if (family && this.#withheldTierFamilies.has(family)) return false;
-		return (
-			model.provider !== "anthropic" || !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model)
-		);
+		if (!model) return false;
+		// A fast-mode SKU sends Fast whatever the tier, so only the endpoint's fallback latch turns it off.
+		if (!anthropicForcesFastMode(model)) {
+			if (!this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
+			const family = serviceTierFamily(model);
+			if (family && this.#withheldTierFamilies.has(family)) return false;
+		}
+		return !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model);
 	}
 
 	/**

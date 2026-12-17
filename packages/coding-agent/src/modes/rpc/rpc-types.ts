@@ -218,7 +218,7 @@ export interface RpcSessionState {
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
-	/** Fast can be turned on for the active model and reaches its requests: an Anthropic-compatible host receives it when its resolved compat marks it first-party (`firstPartyProvider`) or forces Fast (`fastMode`), otherwise `set_fast_mode` refuses to enable it. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
+	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
 	fastModeSupported?: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;

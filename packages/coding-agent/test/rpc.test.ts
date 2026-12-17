@@ -113,6 +113,54 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	}, 90_000);
 });
 
+describe.each([
+	{ provider: "anthropic", model: "claude-sonnet-4-5", key: "ANTHROPIC_API_KEY", supported: true },
+	{ provider: "openrouter", model: "anthropic/claude-sonnet-4.5", key: "OPENROUTER_API_KEY", supported: false },
+])("RPC Fast support for $provider Claude", ({ provider, model, key, supported }) => {
+	let client: RpcClient;
+	let sessionDir: string;
+
+	beforeEach(async () => {
+		sessionDir = path.join(os.tmpdir(), `omp-rpc-fast-support-test-${Snowflake.next()}`);
+		await fs.promises.mkdir(sessionDir, { recursive: true });
+		client = new RpcClient({
+			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
+			cwd: sessionDir,
+			env: {
+				HOME: path.join(sessionDir, "home"),
+				XDG_CONFIG_HOME: path.join(sessionDir, "config"),
+				XDG_DATA_HOME: path.join(sessionDir, "data"),
+				XDG_CACHE_HOME: path.join(sessionDir, "cache"),
+				PI_CODING_AGENT_DIR: sessionDir,
+				[key]: "test-key",
+			},
+			provider,
+			model,
+		});
+	});
+
+	afterEach(async () => {
+		await client.stop();
+		if (sessionDir && fs.existsSync(sessionDir)) {
+			removeSyncWithRetries(sessionDir);
+		}
+	});
+
+	test(`reports fastModeSupported ${supported} and ${supported ? "turns Fast on" : "refuses to turn Fast on"}`, async () => {
+		await client.start();
+		expect((await client.getState()).fastModeSupported).toBe(supported);
+
+		if (supported) {
+			expect(await client.setFastMode(true)).toEqual({ enabled: true, active: true });
+		} else {
+			expect(await rejectionOf(client.setFastMode(true))).toMatchObject({
+				message: "Fast mode is unavailable for the current model.",
+			});
+			expect((await client.getState()).fastModeEnabled).toBe(false);
+		}
+	}, 30000);
+});
+
 describe("RPC fast mode with unsupported Fireworks model and priority tier", () => {
 	let client: RpcClient;
 	let sessionDir: string;
