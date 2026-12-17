@@ -103,7 +103,10 @@ export interface ShapeInput {
 	 * `rule://`, and a `read` of Markdown or of line ranges that all end).
 	 */
 	path?: string;
-	/** `read` with `:raw`: the text is the selected bytes, which paste back into tools, and is left whole. */
+	/**
+	 * `read` with `:raw`: the text is the selected bytes, which paste back into tools: shown exactly as read, or when
+	 * too wide its first lines exactly, with the range that reads on (`truncateRaw` in `shape/shape.ts`).
+	 */
 	raw?: boolean;
 	/**
 	 * `eval` whose cell called the `archive` prelude: it printed session text the agent asked to read, left whole up
@@ -135,7 +138,10 @@ export interface ShapeInput {
 /** A shaped result and what shaping did, for the session journal. */
 export interface ShapeOutcome {
 	text: string;
-	/** Which step rewrote the result: `outline`, `docs`, `tests`, `dump`, `window`, `seen`, `lines`, or `none`. */
+	/**
+	 * Which step rewrote the result: `outline`, `docs`, `tests`, `dump`, `window`, `seen`, `lines`, `raw-truncated`, or
+	 * `none`.
+	 */
 	steps: string[];
 	/** Counters (chars in/out, hidden lines, Spotlight calls/failures/ms, …). */
 	stats: Record<string, number>;
