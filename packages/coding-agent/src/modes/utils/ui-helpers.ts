@@ -12,7 +12,11 @@ import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	isLocalAgentSession,
+	type ToolExecutionUpdateEvent,
+} from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
@@ -33,7 +37,6 @@ import {
 	asyncJobState,
 	followsViewportOnly,
 	isSettledJobFrame,
-	matchesJobFrame,
 	matchingJobResult,
 	backgroundJobIds,
 	jobResultOf,
@@ -356,6 +359,14 @@ function hasRunningJob(details: unknown, running: ReadonlySet<string>): boolean 
 	return running.size > 0 && backgroundJobIds(details).some(id => running.has(id));
 }
 
+/** A new foreground call can have the same call ID as a detached job.
+ * Its ordinary progress must never replace that job's recorded result. */
+function liveJobFrame(message: ToolResultMessage, ids: readonly string[], event: ToolExecutionUpdateEvent | undefined) {
+	if (!event || event.toolName !== message.toolName) return;
+	if (ids.length && !backgroundJobIds(event.partialResult.details).some(id => ids.includes(id))) return;
+	return event.partialResult;
+}
+
 export class UiHelpers {
 	/**
 	 * Tail of the transcript-replay chain. A replay stages the transcript and swaps the live block
@@ -581,7 +592,7 @@ export class UiHelpers {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
 		const activeFrames = new Map(
-			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
+			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event]),
 		);
 		const runningAsyncJobs = new Set(ctx.viewSession.getAsyncJobSnapshot?.()?.running.map(job => job.id));
 		// Reseed the cache-invalidation baseline: this rebuild re-derives every
@@ -975,20 +986,25 @@ export class UiHelpers {
 					continue;
 				}
 
-				const saved =
-					asyncJobState(message.details) === "running" ? settledJobs.get(message.toolCallId) : undefined;
 				const ids = backgroundJobIds(message.details);
+				// A detached task may have finished by the time its mixed call
+				// returned, then woken again without a second tool result.
+				const wakeable = message.toolName === "task" && ids.length > 0 && isSettledJobFrame(message.details);
+				const saved =
+					asyncJobState(message.details) === "running" || wakeable
+						? settledJobs.get(message.toolCallId)
+						: undefined;
 				const recorded = matchingJobResult(saved, ids, message.toolName)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
 					// The job's latest frame in this process, else the last one the session recorded (a resume).
-					const active = activeFrames.get(message.toolCallId);
-					const frame = active && matchesJobFrame(ids, active.details) ? active : recorded;
+					const frame = liveJobFrame(message, ids, activeFrames.get(message.toolCallId)) ?? recorded;
 					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
 					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
-						parksAsBackground(message.toolName, message.details, native) &&
-						(frame !== undefined || hasRunningJob(message.details, runningAsyncJobs));
+						(wakeable && frame !== undefined) ||
+						(parksAsBackground(message.toolName, message.details, native) &&
+							(frame !== undefined || hasRunningJob(message.details, runningAsyncJobs)));
 					const settled = isBackground && isSettledJobFrame(frame?.details);
 					const partial = isBackground && !followsViewportOnly(message.toolName, native);
 					// A background job call's persisted result is only its "still running"
@@ -1212,19 +1228,20 @@ export class UiHelpers {
 		};
 		if (collapseCompactedHistory || !compactionHistoryLimit) return session.buildTranscriptSessionContext(options);
 		const jobs = new Set(session.getAsyncJobSnapshot?.({ recentLimit: 0 })?.running.map(job => job.id));
-		const frames = new Map(
-			session.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
-		);
+		const frames = new Map(session.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event]));
 		if (!jobs.size && !frames.size) return session.buildTranscriptSessionContext(options);
 		const native = this.ctx.shell.native();
 		return session.buildTranscriptSessionContext({
 			...options,
-			keepBackgroundResult: message => {
-				if (!parksAsBackground(message.toolName, message.details, native)) return false;
-				const frame = frames.get(message.toolCallId);
-				return frame && matchesJobFrame(backgroundJobIds(message.details), frame.details)
-					? !isSettledJobFrame(frame.details)
-					: hasRunningJob(message.details, jobs);
+			keepBackgroundResult: (message, recorded) => {
+				const parked = parksAsBackground(message.toolName, message.details, native);
+				if (!parked && !(message.toolName === "task" && isSettledJobFrame(message.details))) return false;
+				const ids = backgroundJobIds(message.details);
+				const live = liveJobFrame(message, ids, frames.get(message.toolCallId));
+				if (asyncJobState(live?.details) === "running")
+					return (parked && !recorded) || (message.toolName === "task" && ids.length > 0);
+				if (isSettledJobFrame(live?.details)) return false;
+				return parked && !recorded && hasRunningJob(message.details, jobs);
 			},
 		});
 	}
@@ -1451,7 +1468,18 @@ export class UiHelpers {
 			if (parked?.cursor) {
 				const cursor = parked.cursor;
 				const key = viewKey(ctx.session);
-				if (canExtendView(cursor.key, key) && cursor.prefix.matches(context)) {
+				// A wake can change a settled card without appending a message. Rebuild
+				// its routing instead of reusing a prefix with no live card or
+				// applying an earlier completion from the appended journal entries.
+				const revived = session
+					.activeToolExecutionUpdates?.()
+					.some(
+						event =>
+							event.toolName === "task" &&
+							asyncJobState(event.partialResult.details) === "running" &&
+							(!cursor.pendingTools.has(event.toolCallId) || cursor.key.entries !== key.entries),
+					);
+				if (!revived && canExtendView(cursor.key, key) && cursor.prefix.matches(context)) {
 					this.#restoreMaps(cursor);
 					resumed = !sameViewKey(cursor.key, key) || cursor.prefix.length !== context.messages.length;
 					const ready = resumed

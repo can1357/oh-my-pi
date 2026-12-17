@@ -28,6 +28,14 @@ export function backgroundJobIds(details: unknown): string[] {
 	return ids;
 }
 
+/** A single revived child reports its new jobId with the original ID in
+ * jobIds. Multiple siblings can report an aggregate through any sibling. */
+export function runningTaskWakeId(frame: ToolExecutionUpdateEvent | undefined): string | undefined {
+	if (frame?.toolName !== "task" || asyncJobState(frame.partialResult.details) !== "running") return;
+	const ids = backgroundJobIds(frame.partialResult.details);
+	if (ids.length === 2 && ids[0] !== ids[1]) return ids[0];
+}
+
 /** Older frames may have only a call ID. When both sides identify jobs, reject
  * frames belonging to a previous use of the same call ID. */
 export function matchesJobFrame(expected: readonly string[] | undefined, frame: unknown): boolean {

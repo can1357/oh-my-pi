@@ -79,7 +79,7 @@ it.each(["old", "new"])("records both jobs on a reused call ID when %s finishes 
 	);
 });
 
-it.each(["before", "after", "twice", "unrelated"])("journals the last mixed task outcome (%s)", order => {
+it.each(["before", "after", "twice", "unrelated", "revived"])("journals the last mixed task outcome (%s)", order => {
 	const { session, emit } = setup();
 	const frame = (state: State, id: string): AgentEvent => ({
 		type: "tool_execution_update",
@@ -104,7 +104,18 @@ it.each(["before", "after", "twice", "unrelated"])("journals the last mixed task
 	if (order === "twice") emit(frame("cancelled", "wake"), frame("running", "second"));
 	const id = order === "twice" ? "second" : "wake";
 	if (order === "before") emit(frame("failed", id));
-	emit(taskEnd("running"));
+	if (order === "revived") {
+		emit({
+			type: "tool_execution_end",
+			toolCallId: "task-1",
+			toolName: "task",
+			result: {
+				...result("running"),
+				details: { async: { state: "running", jobId: "job-1", jobIds: ["job-1", "wake"] } },
+			},
+		});
+		emit(taskUpdate("completed"));
+	} else emit(taskEnd("running"));
 	if (order === "unrelated") {
 		expect(recorded()).toEqual([{ ...result("completed"), isError: false }]);
 		return;
@@ -117,6 +128,71 @@ it.each(["before", "after", "twice", "unrelated"])("journals the last mixed task
 	expect(recorded()).toHaveLength(1);
 	expect(recorded()[0]).toMatchObject({ details: { async: { state: "failed", jobId: id } } });
 });
+
+it.each(["before start", "during", "after"])(
+	"keeps foreground progress when an old job ends %s the replacement",
+	order => {
+		const { session, emit, cachedIds } = setup();
+		const call = { toolCallId: "reuse", toolName: "bash" };
+		const output = { content: [{ type: "text" as const, text: "foreground" }], details: {} };
+		const complete: AgentEvent = {
+			type: "tool_execution_update",
+			...call,
+			args: {},
+			partialResult: result("completed"),
+		};
+		emit({ type: "tool_execution_end", ...call, result: result("running") });
+		if (order === "before start") emit(complete);
+		emit(
+			{ type: "tool_execution_start", ...call, args: {} },
+			{ type: "tool_execution_update", ...call, args: {}, partialResult: output },
+		);
+		if (order !== "after") emit(complete, complete);
+		expect(session.activeToolExecutionUpdates().map(e => e.partialResult)).toEqual([output]);
+		emit({ type: "tool_execution_end", ...call, result: output });
+		if (order === "after") emit(complete);
+		emit(complete);
+		expect(cachedIds()).toEqual([]);
+		expect(
+			session.sessionManager.getEntries().flatMap(e => backgroundJobIds(jobResultOf(e)?.result.details)),
+		).toEqual(["job-1"]);
+	},
+);
+
+it.each(["early", "late", "returned", "reset"])(
+	"records each revived task outcome only in its owning session (%s)",
+	async order => {
+		const { session, emit } = setup();
+		emit({ type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} });
+		if (order === "early") emit(taskUpdate("completed"));
+		emit(taskEnd(order === "returned" ? "completed" : "running"));
+		if (order === "reset") expect(await session.newSession()).toBe(true);
+		if (order === "late" || order === "reset") emit(taskUpdate("completed"));
+		const observed: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "tool_execution_update" && event.partialResult.details.async.state !== "running")
+				observed.push(event.partialResult.details.async.jobId);
+		});
+		for (const jobId of ["wake-1", "wake-2"]) {
+			const update = (state: State): AgentEvent => ({
+				type: "tool_execution_update",
+				toolName: "task",
+				toolCallId: "task-1",
+				args: {},
+				partialResult: { ...result(state), details: { async: { state, jobId, jobIds: ["job-1"], type: "task" } } },
+			});
+			emit(update("running"), update("running"), taskUpdate("completed"), update("failed"), update("failed"));
+		}
+		const jobs = session.sessionManager.getEntries().flatMap(entry => {
+			const job = jobResultOf(entry);
+			return job ? [backgroundJobIds(job.result.details)[0]] : [];
+		});
+		expect(jobs).toEqual(
+			order === "reset" ? [] : order === "returned" ? ["wake-1", "wake-2"] : ["job-1", "wake-1", "wake-2"],
+		);
+		if (order !== "reset") expect(observed).toEqual(["wake-1", "wake-2"]);
+	},
+);
 
 it("clears snapshots across a new session", async () => {
 	const { session, emit, cachedIds } = setup();

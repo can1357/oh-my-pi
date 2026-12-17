@@ -967,6 +967,90 @@ describe("bounded inline history", () => {
 		expect(count(ctx, "current-job")).toBe(1);
 	});
 
+	it.each(["before", "after", "repeated", "same-id", "unlimited", "returned", "no-append"])(
+		"keeps a running wake above an older recorded completion (%s)",
+		async order => {
+			const { journal, main, ctx, focus } = bounded(false, ["wake"]);
+			if (order === "unlimited") cfgDisplayCompactionHistoryLimit.set(Settings.instance, 0);
+			main.session.sessionManager.getEntries = () => journal.getEntries();
+			main.session.sessionManager.getEntriesView = () => journal.getEntries();
+			const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });
+			journal.appendMessage(backgroundTaskCall);
+			journal.appendMessage(
+				order === "returned"
+					? {
+							...backgroundTaskRunningResult,
+							details: { async: { state: "completed", jobId: "job-bg", type: "task" } },
+						}
+					: backgroundTaskRunningResult,
+			);
+			const finish = (jobId: string) => {
+				const done = backgroundProgressUpdate("finished", "completed");
+				done.partialResult.details = { async: { state: "completed", jobId, jobIds: ["job-bg"], type: "task" } };
+				journal.appendCustomEntry("job_result", {
+					toolCallId: "task-bg",
+					toolName: "task",
+					result: done.partialResult,
+				});
+			};
+			if (order !== "before" && order !== "returned") finish("job-bg");
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			if (order === "before") finish("job-bg");
+			if (order === "repeated") finish("wake-1");
+			if (order !== "no-append") {
+				journal.appendCompaction("cut", undefined, first, 9000);
+				journal.appendMessage({ role: "user", content: "current", timestamp: 2 });
+			}
+			const jobId = order === "same-id" ? "job-bg" : "wake";
+			const wake = (marker: string) => {
+				const event = backgroundProgressUpdate(marker);
+				event.partialResult.details = {
+					...event.partialResult.details,
+					async: {
+						state: "running",
+						jobId,
+						jobIds: ["job-bg"],
+						type: "task",
+					},
+				};
+				return event;
+			};
+			await main.emitToolUpdate(wake("WAKE_ACTIVE"));
+			await focus.unfocus();
+			expect(ctx.pendingTools.has("task-bg")).toBe(true);
+			expect(count(ctx, "WAKE_ACTIVE")).toBe(1);
+			await main.emitToolUpdate(wake("WAKE_PROGRESS"));
+			expect(count(ctx, "WAKE_PROGRESS")).toBe(1);
+			const done = backgroundProgressUpdate("done", "completed");
+			done.partialResult.content = [text("FINAL_WAKE_OUTPUT")];
+			done.partialResult.details = {
+				projectAgentsDir: null,
+				results: [],
+				totalDurationMs: 500,
+				async: { type: "task", state: "completed", jobId, jobIds: ["job-bg"] },
+			};
+			journal.appendCustomEntry("job_result", {
+				toolCallId: "task-bg",
+				toolName: "task",
+				result: done.partialResult,
+			});
+			await main.emitToolUpdate(done);
+			expect(ctx.pendingTools.has("task-bg")).toBe(false);
+			// A fresh view has no live updates and must restore the latest outcome from the journal.
+			const replay = makeSession([], false);
+			replay.session.sessionManager.getEntries = () => journal.getEntries();
+			replay.session.buildTranscriptSessionContext = options =>
+				journal.buildSessionContext({ ...options, transcript: true });
+			cfgDisplayCompactionHistoryLimit.set(Settings.instance, 0);
+			const reopened = createFixture(replay).ctx;
+			reopened.toolOutputExpanded = true;
+			await reopened.renderInitialMessages();
+			expect(rendered(reopened)).toContain("FINAL_WAKE_OUTPUT");
+			expect(reopened.pendingTools.has("task-bg")).toBe(false);
+		},
+	);
+
 	it("does not revive a job whose final frame was persisted while focus was away", async () => {
 		const { journal, ctx, focus } = bounded(false, ["job-bg"]);
 		const first = journal.appendMessage({ role: "user", content: "old", timestamp: 1 });

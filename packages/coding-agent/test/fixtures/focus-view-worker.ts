@@ -51,6 +51,7 @@ export interface FocusSessionReport {
 export interface FocusProbe {
 	compactTool(id: string): Promise<void>;
 	reusedTask(id: string, action: "start" | "progress" | "late" | "late-progress" | "complete"): Promise<void>;
+	reusedBash(id: string, action: "start" | "late" | "end"): Promise<void>;
 	/** Build, register, and return the key of a session homed here, over main's `registry`. */
 	open(id: string, registry: ModelRegistry, settings: Record<string, unknown>): Promise<string>;
 	/** Prompt the session on its home thread; resolves when the run settles. */
@@ -152,6 +153,36 @@ function textOf(content: unknown): string {
 }
 
 const probe: FocusProbe = {
+	reusedBash: async (id, action) => {
+		const { agent } = local(id);
+		const call = { toolCallId: "shared-bash", toolName: "bash" };
+		const frame = (state: "running" | "completed") => ({
+			content: [{ type: "text" as const, text: state }],
+			details: { async: { state, jobId: "older", type: "bash" } },
+		});
+		const output = {
+			content: [{ type: "text" as const, text: "foreground output" }],
+			details: { terminalId: "terminal-2" },
+		};
+		if (action === "start") {
+			agent.emitExternalEvent({ type: "tool_execution_start", ...call, args: { command: "first" } });
+			agent.emitExternalEvent({ type: "tool_execution_end", ...call, result: frame("running") });
+			agent.emitExternalEvent({ type: "tool_execution_start", ...call, args: { command: "second" } });
+			agent.emitExternalEvent({
+				type: "tool_execution_update",
+				...call,
+				args: { command: "second" },
+				partialResult: output,
+			});
+		} else if (action === "late") {
+			agent.emitExternalEvent({
+				type: "tool_execution_update",
+				...call,
+				args: { command: "first" },
+				partialResult: frame("completed"),
+			});
+		} else agent.emitExternalEvent({ type: "tool_execution_end", ...call, result: output });
+	},
 	reusedTask: async (id, action) => {
 		const session = local(id);
 		const call = { toolCallId: "reused", toolName: "task" };

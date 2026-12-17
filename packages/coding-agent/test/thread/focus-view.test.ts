@@ -249,6 +249,41 @@ describe("focused view of a worker-homed agent session", () => {
 		).toEqual(["older", "newer"]);
 	}, 60000);
 
+	it.each(["before", "after"])(
+		"streams foreground bash output when the older job ends %s it",
+		async order => {
+			const probe = await startWorker();
+			await probe.open("W1", await mainRegistry(), {});
+			const remote = mirrorOf("W1");
+			const updates: unknown[] = [];
+			let off = remote.subscribe(event => {
+				if (event.type === "tool_execution_update") updates.push(event.partialResult);
+			});
+			cleanups.push(() => off());
+			await remote.settleInFlightMessagePersistence();
+			await probe.reusedBash("W1", "start");
+			if (order === "before") await probe.reusedBash("W1", "late");
+			await remote.settleInFlightMessagePersistence();
+			expect(updates).toEqual([
+				{ content: [{ type: "text", text: "foreground output" }], details: { terminalId: "terminal-2" } },
+			]);
+			off();
+			await remote.settleInFlightMessagePersistence();
+			off = remote.subscribe(() => {});
+			await remote.settleInFlightMessagePersistence();
+			expect(remote.activeToolExecutionUpdates().map(event => event.partialResult)).toEqual(updates);
+			await probe.reusedBash("W1", "end");
+			await probe.reusedBash("W1", "late");
+			await probe.reusedBash("W1", "late");
+			await remote.settleInFlightMessagePersistence();
+			expect(remote.activeToolExecutionUpdates()).toHaveLength(0);
+			expect(
+				remote.sessionManager.getEntries().flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details)),
+			).toEqual(["older"]);
+		},
+		60000,
+	);
+
 	it("keeps a quick completion without a progress frame after a late end on the same ID", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});

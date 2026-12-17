@@ -292,8 +292,8 @@ export interface BuildSessionContextOptions {
 	compactionHistoryLimit?: number;
 	/** Only a focus handoff needs to reconcile live events against the original rows. */
 	collectReplaySources?: boolean;
-	/** True when a returned call still owns a live background card in this view. */
-	keepBackgroundResult?: (result: ToolResultMessage) => boolean;
+	/** A matching completion rules out a stale job snapshot, but not a live task wake. */
+	keepBackgroundResult?: (result: ToolResultMessage, recorded?: boolean) => boolean;
 	/**
 	 * IDs emitted by the current run. They can include completed calls. A live
 	 * rebuild keeps unpaired calls from this set until their results arrive.
@@ -531,7 +531,9 @@ function activeBackgroundResults(
 			if (
 				call?.type === "message" &&
 				call.message.role === "toolResult" &&
-				matchesJobFrame(backgroundJobIds(call.message.details), job.result.details)
+				call.message.toolName === job.toolName &&
+				matchesJobFrame(backgroundJobIds(call.message.details), job.result.details) &&
+				!keep(call.message, true)
 			) {
 				active.delete(job.toolCallId);
 			}

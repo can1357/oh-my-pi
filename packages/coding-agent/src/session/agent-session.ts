@@ -148,6 +148,7 @@ import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import {
 	acceptsJobUpdate,
+	runningTaskWakeId,
 	trackEarlyJobFrame,
 	asyncJobState,
 	backgroundJobIds,
@@ -1365,10 +1366,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
 	/**
-	 * Calls of this logical session that returned while their background job runs. The job's settled frame
-	 * is the call's final state, which {@link #recordJobResult} persists.
+	 * Only a returned call in this session can own a journalled job result.
+	 * Retain its IDs across a completion so a task can wake and finish again.
 	 */
-	#runningJobCalls = new Map<string, { name: string; ids: string[]; current: boolean }[]>();
+	#returnedJobCalls = new Map<
+		string,
+		{ name: string; ids: string[]; current: boolean; settled: boolean; wakeId?: string }[]
+	>();
 	/** While a call executes, a previous job sharing its ID may also finish.
 	 * Only the return value tells us which early frame belongs to the new call. */
 	#earlyJobFrames = new Map<string, ToolExecutionUpdateEvent[]>();
@@ -5370,33 +5374,68 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "tool_execution_start") {
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
 			this.#earlyJobFrames.set(event.toolCallId, []);
-			for (const job of this.#runningJobCalls.get(event.toolCallId) ?? []) job.current = false;
+			const jobs = this.#returnedJobCalls.get(event.toolCallId);
+			if (jobs) {
+				// Forget older completions on reuse. A still-running sibling
+				// retains its journal route but no longer owns the visible card.
+				const retained = jobs.filter(job => job.current || !job.settled);
+				for (const job of retained) job.current = false;
+				if (retained.length) this.#returnedJobCalls.set(event.toolCallId, retained);
+				else this.#returnedJobCalls.delete(event.toolCallId);
+			}
 		} else if (event.type === "tool_execution_update") {
 			const { toolCallId, toolName, partialResult } = event;
-			const jobs = this.#runningJobCalls.get(toolCallId);
-			const owner = jobs?.findLast(job => job.name === toolName && matchesJobFrame(job.ids, partialResult.details));
+			const early = this.#earlyJobFrames.get(toolCallId);
+			const jobs = this.#returnedJobCalls.get(toolCallId);
+			// While the new invocation is executing, plain progress (including a
+			// bash terminal attachment) belongs to it. The call ID alone cannot
+			// assign such a frame to an older detached job.
+			const state = asyncJobState(partialResult.details);
+			const foreground = jobs && early && !state && !backgroundJobIds(partialResult.details).length;
+			const owner = foreground
+				? undefined
+				: jobs?.findLast(job => job.name === toolName && matchesJobFrame(job.ids, partialResult.details));
 			const previous = this.#activeToolExecutionUpdates.get(toolCallId);
 			// Record both completions when a provider has reused a call ID, but
 			// keep only the newest invocation's frame for the live view.
 			const current = jobs?.find(job => job.current);
-			if (owner?.current ?? (!current && acceptsJobUpdate(previous?.partialResult.details, partialResult.details))) {
-				this.#activeToolExecutionUpdates.set(toolCallId, event);
-			}
-			const early = this.#earlyJobFrames.get(toolCallId);
-			if (!owner && early) trackEarlyJobFrame(early, event);
-			if (jobs && owner && isSettledJobFrame(partialResult.details)) {
-				jobs.splice(jobs.indexOf(owner), 1);
-				if (!jobs.length) this.#runningJobCalls.delete(toolCallId);
-				this.#recordJobResult(event);
+			if (owner) {
+				if (
+					toolName === "task" &&
+					state === "running" &&
+					owner.ids.length &&
+					backgroundJobIds(partialResult.details).length
+				) {
+					owner.settled = false;
+					owner.wakeId = runningTaskWakeId(event);
+				}
+				const terminal = isSettledJobFrame(partialResult.details);
+				// Reject duplicate completions before local listeners too. Otherwise
+				// they would close the live card even though the mirror ignores them.
+				if (
+					terminal &&
+					(owner.settled || (owner.wakeId && !backgroundJobIds(partialResult.details).includes(owner.wakeId)))
+				)
+					return;
+				if (!owner.settled && owner.current) this.#activeToolExecutionUpdates.set(toolCallId, event);
+				if (terminal) {
+					owner.settled = true;
+					this.#recordJobResult(event);
+				}
+			} else {
+				if (!current && acceptsJobUpdate(previous?.partialResult.details, partialResult.details))
+					this.#activeToolExecutionUpdates.set(toolCallId, event);
+				if (early) trackEarlyJobFrame(early, event);
 			}
 		} else if (event.type === "tool_execution_end") {
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			const early = this.#earlyJobFrames.get(event.toolCallId);
 			this.#earlyJobFrames.delete(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
-			const jobs = this.#runningJobCalls.get(event.toolCallId) ?? [];
+			const jobs = this.#returnedJobCalls.get(event.toolCallId) ?? [];
 			for (const job of jobs) job.current = false;
-			if (asyncJobState(event.result.details) === "running") {
+			const running = asyncJobState(event.result.details) === "running";
+			if (running || (event.toolName === "task" && isSettledJobFrame(event.result.details))) {
 				const ids = backgroundJobIds(event.result.details);
 				// A job that settled before its call returned already sent its last frame.
 				const settled =
@@ -5409,15 +5448,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					matchesJobFrame(ids, frame.partialResult.details)
 						? frame
 						: undefined);
-				if (settled) this.#recordJobResult(settled);
-				else {
-					const existing = jobs.find(
-						job => job.name === event.toolName && matchesJobFrame(job.ids, event.result.details),
-					);
-					if (existing) existing.current = true;
-					else jobs.push({ name: event.toolName, ids, current: true });
-					this.#runningJobCalls.set(event.toolCallId, jobs);
-				}
+				if (running && settled) this.#recordJobResult(settled);
+				const existing = jobs.findIndex(
+					job => job.name === event.toolName && matchesJobFrame(job.ids, event.result.details),
+				);
+				if (existing >= 0) jobs.splice(existing, 1);
+				const wakeId =
+					frame && matchesJobFrame(ids, frame.partialResult.details) ? runningTaskWakeId(frame) : undefined;
+				jobs.push({ name: event.toolName, ids, current: true, settled: !running || !!settled, wakeId });
+				this.#returnedJobCalls.set(event.toolCallId, jobs);
 			}
 		}
 		if (event.type === "message_update") {
@@ -10567,7 +10606,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
-		this.#runningJobCalls.clear();
+		this.#returnedJobCalls.clear();
 		this.#earlyJobFrames.clear();
 	}
 

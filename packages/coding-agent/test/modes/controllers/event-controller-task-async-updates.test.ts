@@ -146,6 +146,22 @@ describe("EventController async update finalization", () => {
 		expect(isSettled(card.block.node)).toBe(true);
 	});
 
+	it("does not settle a new foreground command when an older bash on the same ID completes", async () => {
+		const fixture = setup(true);
+		const old = await fixture.start("tc-bash", "bash", { command: "first" });
+		await fixture.feed(bashEnd());
+		const next = await fixture.start("tc-bash", "bash", { command: "second" });
+		const result = { content: [{ type: "text", text: "Foreground output" }], details: {} };
+		await fixture.feed(update("tc-bash", "bash", result), jobFrame("Old command finished", "completed", 0));
+		expect(fixture.pending.get("tc-bash")).toBe(next);
+		expect(next).not.toBe(old);
+		expect(blockText(next.block)).not.toContain("Old command finished");
+		expect(blockText(next.block)).toContain("Foreground output");
+		await fixture.feed(end("tc-bash", "bash", result));
+		expect(blockText(next.block)).toContain("Foreground output");
+		expect(fixture.pending.has("tc-bash")).toBe(false);
+	});
+
 	it("keeps a mixed task parked if a wake supersedes its first completion", async () => {
 		const fixture = setup(true);
 		const card = await startTask(fixture);

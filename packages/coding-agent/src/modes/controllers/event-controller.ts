@@ -385,6 +385,8 @@ export class EventController {
 	#workingIntent: string | undefined;
 	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
 	#backgroundCallIds = new Set<string>();
+	/** Detached jobs displaced by a new execution using the same call ID. */
+	#displacedJobIds = new Map<string, readonly string[]>();
 	/**
 	 * A job's settled frame ({@link isSettledJobFrame}) that landed while its
 	 * call was still executing, keyed by call id: a fast job can settle before
@@ -788,6 +790,7 @@ export class EventController {
 	#sealAbandonedForegroundTools(keepExecuting = false): void {
 		const keptIds = new Set(this.#backgroundCallIds);
 		if (keepExecuting) for (const toolCallId of this.#executionStartedCallIds) keptIds.add(toolCallId);
+		for (const id of this.#displacedJobIds.keys()) if (!keptIds.has(id)) this.#displacedJobIds.delete(id);
 		const kept = new Set<PendingTool>();
 		for (const toolCallId of keptIds) {
 			const tool = this.ctx.pendingTools.get(toolCallId);
@@ -1728,6 +1731,7 @@ export class EventController {
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
+		this.#displacedJobIds.clear();
 		this.#settledBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -2894,6 +2898,13 @@ export class EventController {
 
 	async #handleToolExecutionStart(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): Promise<void> {
 		if (this.#retractedToolCallIds.has(event.toolCallId)) return;
+		if (this.#backgroundCallIds.delete(event.toolCallId)) {
+			const prior = this.ctx.pendingTools.get(event.toolCallId);
+			if (prior?.backgroundJobIds?.length) this.#displacedJobIds.set(event.toolCallId, prior.backgroundJobIds);
+			prior?.seal();
+			this.#releasePendingTool(event.toolCallId, prior);
+			this.#toolTimelineComponents.delete(event.toolCallId);
+		}
 		if (this.ctx.streaming || this.#pendingReply) {
 			const prior =
 				this.ctx.pendingTools.get(event.toolCallId) ?? this.#toolTimelineComponents.get(event.toolCallId);
@@ -2982,6 +2993,8 @@ export class EventController {
 	async #handleToolExecutionUpdate(
 		event: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
 	): Promise<void> {
+		const displaced = this.#displacedJobIds.get(event.toolCallId);
+		if (displaced && backgroundJobIds(event.partialResult.details).some(id => displaced.includes(id))) return;
 		const component = this.ctx.pendingTools.get(event.toolCallId);
 		if (!matchesJobFrame(component?.backgroundJobIds, event.partialResult.details)) return;
 		this.#ensureWorkingLoaderWhileStreaming();
@@ -3143,6 +3156,7 @@ export class EventController {
 	}
 
 	async #handleToolExecutionEnd(event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>): Promise<void> {
+		this.#displacedJobIds.delete(event.toolCallId);
 		// `createAbortedToolResult` emits start/end after an error/aborted
 		// assistant message. The matching card was deliberately retracted at
 		// message_end; consume the completion instead of recreating/updating UI.
