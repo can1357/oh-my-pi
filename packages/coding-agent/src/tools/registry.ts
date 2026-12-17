@@ -1,6 +1,20 @@
-import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentOptions,
+	AgentTelemetryConfig,
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+} from "@oh-my-pi/pi-agent-core";
 import type { ToolConversationState } from "./tool-state";
-import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
+import type {
+	FetchImpl,
+	ImageContent,
+	Message,
+	Model,
+	ServiceTierByFamily,
+	ToolCall,
+	ToolChoice,
+} from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -514,6 +528,13 @@ export interface ToolSession {
 	 * use this so branch rehydration agrees with the in-memory list.
 	 */
 	commitTodoPhases?: (phases: TodoPhase[]) => void;
+	/** Counts a tool call a cell made through the eval bridge in the tool-call loop guard. `modelStarted`: the model started the cell. `unresolved`: the call named no tool. */
+	recordCellToolCall?: (
+		call: ToolCall,
+		result: AgentToolResult | undefined,
+		modelStarted: boolean,
+		unresolved: boolean,
+	) => void;
 	/** Put a `todo` call's change to the selected backend, committing it when the backend accepts or when no backend decides. */
 	applyTodoChange?: (
 		change: TodoBackendChange,

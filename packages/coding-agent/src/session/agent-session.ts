@@ -6164,7 +6164,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.clearHeadInFlight();
 			this.#inFlightFold = undefined;
 		}
+		if (event.type === "turn_end") this.#loopGuards.endTurn();
 		if (event.type === "turn_start") {
+			this.#loopGuards.startTurn();
 			this.#advisors.onPrimaryTurnStart();
 			this.#goalRuntime.onTurnStart(`turn-${++this.#goalTurnCounter}`, this.#goalUsage());
 		}
@@ -14351,6 +14353,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+	}
+
+	/** Counts a tool call a cell made through the eval bridge in the tool-call loop guard. */
+	recordCellToolCall(
+		call: ToolCall,
+		result: AgentToolResult | undefined,
+		modelStarted: boolean,
+		unresolved: boolean,
+	): void {
+		this.#loopGuards.recordCellCall(call, result, modelStarted, unresolved);
 	}
 
 	/** `todo.backend` when this main session mirrors its list to an extension backend. */

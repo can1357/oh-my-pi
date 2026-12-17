@@ -3158,6 +3158,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
 			commitTodoPhases: phases => session.commitTodoPhases(phases),
+			recordCellToolCall: (call, result, modelStarted, unresolved) =>
+				session.recordCellToolCall(call, result, modelStarted, unresolved),
 			applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			workPoolWorker:
@@ -5925,6 +5927,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			registerDisposeCallback: undefined,
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
+			// An advisor's cell calls are its own: the primary's tool-call loop guard does not count them.
+			recordCellToolCall: undefined,
 			get cwd() {
 				return sessionManager.getCwd();
 			},

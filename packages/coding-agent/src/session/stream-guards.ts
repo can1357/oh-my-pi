@@ -2,9 +2,11 @@ import {
 	type Agent,
 	type AgentEvent,
 	type AgentMessage,
+	type AgentToolResult,
 	type AgentTurnEndContext,
 	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
+import type { ToolCall } from "@oh-my-pi/pi-ai";
 import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
@@ -187,18 +189,79 @@ export class StreamingEditGuard {
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
 	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
+	/**
+	 * The calls the cells made, across turns: a loop of cell calls spread over several turns is one loop.
+	 * Its settings are read at each call, so a change made mid-turn applies to the next call.
+	 */
+	readonly #cellCallLoopGuard = new SettingsToolCallLoopGuard();
+	/** Whether a model turn is running, between `startTurn` and `recordTurn`. */
+	#turnActive = false;
+	/** A cell-call repetition found while a turn runs; redirected when that turn ends. */
+	#cellCallDetection: RepeatedToolCallDetection | undefined;
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
 	}
 
+	/** Marks a model turn as running; a repetition left queued by an earlier turn that never recorded is dropped. */
+	startTurn(): void {
+		this.#turnActive = true;
+		this.#cellCallDetection = undefined;
+	}
+
+	/**
+	 * Marks the turn as over. Called on `turn_end`, which an aborted or errored turn reaches without `recordTurn`.
+	 */
+	endTurn(): void {
+		this.#turnActive = false;
+	}
+
 	/** Records a completed turn and injects a redirect when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
-		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
+		this.#turnActive = false;
+		const cellDetection = this.#cellCallDetection;
+		this.#cellCallDetection = undefined;
+		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context) ?? cellDetection;
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
+	/**
+	 * Counts a tool call a cell made through the eval bridge, as the model's own call would count. Only a cell the model
+	 * started is counted, even when it makes calls after its turn ended; a user `$` command is not, including one run
+	 * while a turn streams. A repetition found during a turn is redirected when the turn ends; one found after it is
+	 * redirected at once. `unresolved`: the call named no tool.
+	 */
+	recordCellCall(
+		call: ToolCall,
+		result: AgentToolResult | undefined,
+		modelStarted: boolean,
+		unresolved: boolean,
+	): void {
+		if (!modelStarted) return;
+		const detection = this.#cellCallLoopGuard.recordCall(
+			this.#host.settings,
+			call,
+			result && { toolCallId: call.id, content: result.content, useless: result.useless, noop: result.noop },
+			unresolved,
+		);
+		if (!detection) return;
+		if (this.#turnActive) {
+			this.#cellCallDetection ??= detection;
+			return;
+		}
+		// Reset so the streak must build to the threshold again: one redirect per streak, not one per call past it.
+		this.#cellCallLoopGuard.reset();
+		this.#host.agent.appendMessage(this.#toolCallLoopRedirectMessage(detection));
+	}
+
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
+		const redirectMessage = this.#toolCallLoopRedirectMessage(detection);
+		messages.push(redirectMessage);
+		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
+	}
+
+	/** Builds the redirect for a repetition and writes it to the session log. */
+	#toolCallLoopRedirectMessage(detection: RepeatedToolCallDetection): CustomMessage {
 		logger.warn("cross-turn tool-call loop detected", {
 			kind: detection.kind,
 			toolName: detection.toolName,
@@ -215,8 +278,6 @@ export class LoopGuards {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
-		messages.push(redirectMessage);
-		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
 		this.#host.sessionManager.appendCustomMessageEntry(
 			TOOL_CALL_LOOP_REDIRECT_TYPE,
 			content,
@@ -224,5 +285,6 @@ export class LoopGuards {
 			details,
 			"agent",
 		);
+		return redirectMessage;
 	}
 }
