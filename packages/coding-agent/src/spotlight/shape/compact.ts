@@ -474,10 +474,11 @@ function tokenStarts(line: string, layout: LineLayout): number[] {
 
 /**
  * The rows of a fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told apart without
- * moving a value out of its column. A boundary is a run of 2+ display columns blank on every row between printed text,
- * so each row gets one separator per boundary and an empty cell stays in its column (`02||bb|cc`). Every value in a
- * row after its first must start at a cell edge, and one row must fill every cell: a row that overflows its column, or
- * padding that only some rows share, would otherwise put values in the wrong cells.
+ * moving a value out of its column. A boundary is a run of 2+ display columns blank on every row, so each row gets one
+ * separator per boundary and an empty cell stays in its column (`02||bb|cc`); padding blank on every row before the
+ * first value is every row's empty first cell (`|aa|bb|cc`). Every value in a row after its first must start at a cell
+ * edge, and one row must fill every cell but a leading empty one: a row that overflows its column, or padding that only
+ * some rows share, would otherwise put values in the wrong cells.
  */
 function alignedCells(block: readonly string[]): string[] | undefined {
 	const layouts: LineLayout[] = [];
@@ -495,9 +496,11 @@ function alignedCells(block: readonly string[]): string[] | undefined {
 		if (!blank[c]) continue;
 		const start = c;
 		while (c < width && blank[c]) c++;
-		if (start > 0 && c < width && c - start >= 2) boundaries.push([start, c]);
+		if (c < width && c - start >= 2) boundaries.push([start, c]);
 	}
 	if (!boundaries.length) return undefined;
+	// Leading padding is every row's empty first cell, so no row can have a value in that cell.
+	const leading = boundaries[0][0] === 0;
 	const edges = new Set(boundaries.map(([, end]) => end));
 	let fullest = 0;
 	for (let i = 0; i < block.length; i++) {
@@ -505,7 +508,7 @@ function alignedCells(block: readonly string[]): string[] | undefined {
 		for (let k = 1; k < starts.length; k++) if (!edges.has(starts[k])) return undefined;
 		fullest = Math.max(fullest, starts.length);
 	}
-	if (fullest !== boundaries.length + 1) return undefined;
+	if (fullest !== boundaries.length + (leading ? 0 : 1)) return undefined;
 	const rows: string[] = [];
 	for (let i = 0; i < block.length; i++) {
 		const line = block[i];

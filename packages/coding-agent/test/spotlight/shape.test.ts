@@ -1174,6 +1174,17 @@ describe("spotlight shaping", () => {
 		expect(shown).toContain("42|aa|bb|cc");
 	});
 
+	it("keeps a leading empty cell when every row's first field is blank", async () => {
+		// 42 rows of four 24-character fields whose first cell is blank on every row.
+		const row = " ".repeat(24) + "aa".padEnd(24) + "bb".padEnd(24) + "cc";
+		const table = Array.from({ length: 42 }, () => row);
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("|aa|bb|cc");
+		expect(shown).not.toContain("aa|bb|cc");
+	});
+
 	it("does not shift cells when one row overflows its fixed-width column", async () => {
 		// 41 aligned rows plus one name longer than its 26-column field, which pushes the rest of that row right.
 		const aligned = "file0.txt".padEnd(26) + "aa".padEnd(12) + "bb".padEnd(12) + "cc";
