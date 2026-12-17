@@ -78,6 +78,8 @@ export class GoalController {
 	readonly #scheduledStartWaiters = new Set<(started: boolean) => void>();
 	/** Waiters for a pending continuation turn to reach its `agent_end`. */
 	readonly #turnEndWaiters = new Set<() => void>();
+	/** Rejection from the latest scheduled continuation dispatch, forwarded to waiters. */
+	#scheduledDispatchError: unknown;
 	/**
 	 * ACP hosts drive continuation inside their own open client turn instead of letting
 	 * this controller schedule hidden autonomous turns.
@@ -178,15 +180,29 @@ export class GoalController {
 			const gate = Promise.withResolvers<boolean>();
 			this.#scheduledStartWaiters.add(gate.resolve);
 			const started = await gate.promise;
-			if (!started) return false;
+			if (!started) {
+				this.#throwScheduledDispatchError();
+				return false;
+			}
 		}
-		if (this.#pendingContinuationTurns === 0) return false;
+		if (this.#pendingContinuationTurns === 0) {
+			this.#throwScheduledDispatchError();
+			return false;
+		}
 		while (this.#pendingContinuationTurns > 0) {
 			const gate = Promise.withResolvers<void>();
 			this.#turnEndWaiters.add(gate.resolve);
 			await gate.promise;
 		}
+		this.#throwScheduledDispatchError();
 		return true;
+	}
+
+	#throwScheduledDispatchError(): void {
+		if (this.#scheduledDispatchError === undefined) return;
+		const error = this.#scheduledDispatchError;
+		this.#scheduledDispatchError = undefined;
+		throw error;
 	}
 
 	get #state(): GoalResult {
@@ -430,39 +446,69 @@ export class GoalController {
 		}
 		await this.settled();
 		if (!this.#continuationWanted()) return false;
+		let dispatched: boolean;
+		try {
+			dispatched = await this.#dispatchContinuation({ clientOwned: true });
+		} catch (error) {
+			// This turn runs under an open client request: surface dispatch failures
+			// (for example a preflight failure before any agent_end) to that caller
+			// instead of reporting a successful end_turn with no explanation.
+			reportControllerError(error);
+			throw error;
+		}
+		if (dispatched) await this.waitForContinuationTurn();
+		return dispatched;
+	}
+
+	/** Release one claimed continuation turn after a refused or rejected dispatch. */
+	#releasePendingContinuation(onUnclaimed?: () => void): void {
+		this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
+		if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
+		onUnclaimed?.();
+	}
+
+	/**
+	 * Shared continuation admission and dispatch core: waits for idle, applies the
+	 * caller's scheduling gate, checks idleness/goal gates, claims a pending turn,
+	 * and dispatches with the caller's ownership and cleanup hooks.
+	 */
+	async #dispatchContinuation(options: {
+		clientOwned?: boolean;
+		beforePrompt?: () => boolean;
+		onClaimed?: () => void;
+		onUnclaimed?: () => void;
+		onDispatchError?: (error: unknown) => void;
+	}): Promise<boolean> {
 		const session = this.#session;
 		await session.waitForIdle();
-		if (!this.#continuationWanted()) return false;
+		if (options.beforePrompt && !options.beforePrompt()) return false;
+		// An open run counts even while it is paused on background jobs or subagents and nothing streams: it still
+		// ends with its own agent_end, which counts the turn off and schedules the next continuation.
 		const idle =
 			!session.isStreaming &&
 			!session.isRunActive &&
 			!session.hasAdmittedSubmission &&
 			session.queuedMessageCount === 0 &&
 			!session.isSessionTransitioning;
-		const prompt = idle ? session.goalRuntime.buildContinuationPrompt() : undefined;
+		const prompt = idle && this.#continuationWanted() ? session.goalRuntime.buildContinuationPrompt() : undefined;
 		if (!prompt) return false;
 		this.#pendingContinuationTurns++;
+		options.onClaimed?.();
+		// promptCustomMessage counts the submission as admitted synchronously, so every
+		// settle report sees it from here on. A continuation that is refused or bails
+		// before its run starts must neither stay counted nor withhold settlement.
 		let dispatched = false;
 		try {
 			dispatched = await session.promptCustomMessage(
 				{ customType: "goal-continuation", content: prompt, display: false },
-				{ clientOwned: true },
+				options.clientOwned ? { clientOwned: true } : undefined,
 			);
 		} catch (error) {
-			// This turn runs under an open client request: surface dispatch failures
-			// (for example a preflight failure before any agent_end) to that caller
-			// instead of reporting a successful end_turn with no explanation.
-			if (!dispatched) {
-				this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
-				if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
-			}
-			reportControllerError(error);
+			options.onDispatchError?.(error);
+			this.#releasePendingContinuation(options.onUnclaimed);
 			throw error;
 		}
-		if (!dispatched) {
-			this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
-			if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
-		}
+		if (!dispatched) this.#releasePendingContinuation(options.onUnclaimed);
 		return dispatched;
 	}
 
@@ -498,6 +544,7 @@ export class GoalController {
 		this.#previousContinuationActivity = undefined;
 		this.#suppressContinuation = false;
 		this.#hostStopped = false;
+		this.#scheduledDispatchError = undefined;
 		if (hadPendingTurn) this.#resolveTurnEndWaiters();
 	}
 
@@ -622,57 +669,40 @@ export class GoalController {
 		}
 		if (this.#continuationScheduled || !this.#continuationWanted()) return;
 		this.#continuationScheduled = true;
+		this.#scheduledDispatchError = undefined;
 		const generation = this.#continuationGeneration;
+		let claimed = false;
 		void (async () => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			setImmediate(resolve);
 			await promise;
-			await this.#session.waitForIdle();
-			if (!this.#continuationScheduled || generation !== this.#continuationGeneration) {
-				this.#resolveScheduledStartWaiters(false);
-				this.#onContinuationDropped?.();
-				return;
-			}
-			this.#continuationScheduled = false;
-			const session = this.#session;
-			// An open run counts even while it is paused on background jobs or subagents and nothing streams: it still
-			// ends with its own agent_end, which counts the turn off and schedules the next continuation.
-			const idle =
-				!session.isStreaming &&
-				!session.isRunActive &&
-				!session.hasAdmittedSubmission &&
-				session.queuedMessageCount === 0 &&
-				!session.isSessionTransitioning;
-			const prompt = idle && this.#continuationWanted() ? session.goalRuntime.buildContinuationPrompt() : undefined;
-			if (!prompt) {
-				this.#resolveScheduledStartWaiters(false);
-				this.#onContinuationDropped?.();
-				return;
-			}
-			this.#pendingContinuationTurns++;
-			this.#resolveScheduledStartWaiters(true);
-			const unclaim = () => {
-				this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
-				if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
+			const dispatched = await this.#dispatchContinuation({
+				beforePrompt: () => {
+					if (!this.#continuationScheduled || generation !== this.#continuationGeneration) return false;
+					this.#continuationScheduled = false;
+					return true;
+				},
+				onClaimed: () => {
+					claimed = true;
+					this.#resolveScheduledStartWaiters(true);
+				},
 				// No run follows, so nothing else will end this activity stretch.
+				onUnclaimed: () => this.#onContinuationDropped?.(),
+				onDispatchError: error => {
+					this.#scheduledDispatchError = error;
+				},
+			});
+			if (!dispatched && !claimed) {
+				this.#resolveScheduledStartWaiters(false);
 				this.#onContinuationDropped?.();
-			};
-			// promptCustomMessage counts the submission as admitted synchronously, so every
-			// settle report sees it from here on. A continuation that is refused or bails
-			// before its run starts must neither stay counted nor withhold settlement.
-			session.promptCustomMessage({ customType: "goal-continuation", content: prompt, display: false }).then(
-				dispatched => {
-					if (!dispatched) unclaim();
-				},
-				error => {
-					unclaim();
-					reportControllerError(error);
-				},
-			);
+			}
 		})().catch(error => {
-			this.#continuationScheduled = false;
-			this.#resolveScheduledStartWaiters(false);
-			this.#onContinuationDropped?.();
+			if (!claimed) {
+				this.#continuationScheduled = false;
+				this.#scheduledDispatchError = error;
+				this.#resolveScheduledStartWaiters(false);
+				this.#onContinuationDropped?.();
+			}
 			reportControllerError(error);
 		});
 	}

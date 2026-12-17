@@ -685,6 +685,60 @@ describe("GoalController continuation gate", () => {
 		};
 	}
 
+	test("host-driven continuation waits for the logical run end", async () => {
+		const state = goalState("o");
+		const session = {
+			settings: Settings.isolated({ "goal.continuationModes": ["acp"] }),
+			sessionId: "s1",
+			sessionManager: {
+				getSessionId: () => "t1",
+				buildSessionContext: () => ({ mode: "goal", modeData: { goal: state.goal } }),
+				appendModeChange: () => {},
+				appendCustomEntry: () => {},
+			},
+			isDisposed: false,
+			isSessionTransitioning: false,
+			isStreaming: false,
+			isRunActive: false,
+			hasAdmittedSubmission: false,
+			queuedMessageCount: 0,
+			getPlanModeState: () => undefined,
+			getGoalModeState: () => state,
+			setGoalModeState: () => {},
+			getEnabledToolNames: () => ["goal"],
+			setActiveToolsByName: async () => {},
+			getTodoPhases: () => [],
+			goalRuntime: {
+				buildContinuationPrompt: () => "continue",
+				clearAccounting: () => {},
+				onThreadResumed: async () => state,
+			},
+			// Simulates a turn that pauses on background work: dispatch resolves while the run is still open.
+			promptCustomMessage: async () => true,
+			waitForIdle: async () => {},
+		};
+		const controller = new GoalController(session as unknown as GoalSession, undefined, "acp", {
+			hostDrivenContinuation: true,
+		});
+		let settled = false;
+		const running = controller.runHostContinuation().then(ran => {
+			settled = true;
+			return ran;
+		});
+		await nextMacrotask();
+		expect(settled).toBe(false);
+		controller.observe(agentEnd);
+		expect(await running).toBe(true);
+	});
+
+	test("waitForContinuationTurn propagates scheduled dispatch failure", async () => {
+		const { controller, yields } = fakeSession(async () => {
+			throw new Error("No API key found for anthropic.");
+		});
+		await yields(agentEnd);
+		await expect(controller.waitForContinuationTurn()).rejects.toThrow("No API key found for anthropic.");
+	});
+
 	test("host-driven continuation propagates dispatch failure", async () => {
 		const state = goalState("o");
 		const session = {
