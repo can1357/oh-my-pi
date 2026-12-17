@@ -27,9 +27,9 @@ export interface RpcLiveStartOptions {
 	sdpOffer?: string;
 }
 
-/** A started live session: the voice in use, plus the SDP answer for an `sdpOffer` session. */
+/** A started live session: the voice requested (absent: the account's), plus the SDP answer for an `sdpOffer` session. */
 export interface RpcLiveStartResult {
-	voice: string;
+	voice?: string;
 	sdpAnswer?: string;
 }
 

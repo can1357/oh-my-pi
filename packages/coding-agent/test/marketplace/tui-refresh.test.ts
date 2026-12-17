@@ -128,7 +128,7 @@ describe("interactive marketplace changes", () => {
 			}
 			expectLive([]);
 
-			await run("/reload-plugins");
+			await run("/reload keep");
 			await h.term.waitFor(() => {
 				const reconnected = mcp.getConnection("fixture");
 				return reconnected !== undefined && reconnected !== connection;
@@ -158,13 +158,13 @@ describe("interactive marketplace changes", () => {
 			await status(
 				"Installed sample from live-market",
 				"Plugin refresh failed: commands unavailable",
-				"/reload-plugins to retry",
+				"/reload keep to retry",
 			);
 			expect(h.session.skills.some(skill => skill.name === "market-retired")).toBe(true);
 			expect(commands()).not.toContain("sample:market-retired");
 			await run("/marketplace installed");
 			await status("Installed plugins:", PLUGIN);
-			await run("/reload-plugins");
+			await run("/reload keep");
 			expect(commands()).toContain("sample:market-retired");
 
 			refresh.mockRejectedValueOnce(new Error("commands unavailable after uninstall"));
@@ -173,7 +173,7 @@ describe("interactive marketplace changes", () => {
 			await status(`Uninstalled ${PLUGIN}`, "Plugin refresh failed: commands unavailable after uninstall");
 			await run("/marketplace installed");
 			await status("No marketplace plugins installed");
-			await run("/reload-plugins");
+			await run("/reload keep");
 			expect(commands()).not.toContain("sample:market-retired");
 		} finally {
 			await dispose();

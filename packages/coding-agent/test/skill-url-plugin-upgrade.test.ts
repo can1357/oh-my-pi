@@ -354,11 +354,11 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		expect(refreshes).not.toHaveBeenCalled();
 
 		writePlugins(userRegistryPath(), {});
-		// A tool can reload the registry before the next turn. It deliberately leaves
-		// the prompt alone, so that reload must not consume the pending change.
+		// A reload that reads the registry proposes the new skill list for the head: with a cold cache
+		// it folds at once, so the prompt drops the skill the registry no longer has.
 		discoveryHelpers.clearPluginRootsAndCaches();
-		await session.reloadSkills();
-		expect(session.systemPrompt.join("\n")).toContain("renamed-skill");
+		await session.refreshSkills();
+		expect(session.systemPrompt.join("\n")).not.toContain("renamed-skill");
 		await session.prompt("finish");
 		expect(mock.calls[2].context.systemPrompt?.join("\n")).not.toContain("renamed-skill");
 		expect(skillEntry(session, "renamed-skill")).toBeUndefined();

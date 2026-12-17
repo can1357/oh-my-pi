@@ -76,7 +76,7 @@ omp plugin disable [--scope user|project] name@marketplace
 omp plugin list
 ```
 
-Installing, upgrading, or uninstalling a marketplace plugin from a TUI command or the plugin browser refreshes skills, slash commands, and task agents without reconnecting MCP servers. If another process changes the user or project plugin registry, the session refreshes its skills before the next turn. Use `/reload-plugins` to pick up MCP changes as well. Restart the session for newly installed non-MCP tools, hooks, or extension modules.
+Installing, upgrading, or uninstalling a marketplace plugin from a TUI command or the plugin browser refreshes skills, slash commands, and task agents without reconnecting MCP servers. If another process changes the user or project plugin registry, the session refreshes its skills before the next turn. Use `/reload keep` to pick up MCP changes as well. While the model's prompt cache is warm, the model itself is told about skill changes but its system prompt and tool list update at the next refresh (cold cache or compaction) or `/reload`. Restart the session for newly installed non-MCP tools, hooks, or extension modules.
 
 TUI `/plugins enable` and `/plugins disable` refresh skills, slash commands, task agents, and MCP servers immediately; `--scope` selects a marketplace install when needed and npm/link toggles are global. ACP/RPC marketplace handlers refresh skills and slash commands automatically; ACP also refreshes task-agent discovery. Neither remote handler reconnects MCP servers or rebuilds every initialized capability set.
 

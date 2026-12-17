@@ -24,7 +24,7 @@ fn main() {
 			"src/desktop/macos/capture/helper.m",
 			"omp-capture-helper",
 			"OMP_CAPTURE_DARWIN_HELPER",
-			&["AppKit", "ScreenCaptureKit", "CoreGraphics"],
+			&["AppKit", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "CoreVideo"],
 			"14.0",
 		);
 		build_darwin_native_helper(
@@ -33,6 +33,27 @@ fn main() {
 			"OMP_KEYMAP_DARWIN_HELPER",
 			&["Carbon"],
 			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/presenter/helper.m",
+			"omp-presenter-helper",
+			"OMP_PRESENTER_DARWIN_HELPER",
+			&["AppKit", "CoreGraphics"],
+			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/cursor/helper.m",
+			"omp-agent-cursor",
+			"OMP_AGENT_CURSOR_DARWIN_HELPER",
+			&["AppKit", "CoreGraphics"],
+			"12.0",
+		);
+		build_darwin_native_helper(
+			"src/desktop/system_audio/helper.m",
+			"omp-system-audio-helper",
+			"OMP_SYSTEM_AUDIO_HELPER",
+			&["Foundation", "ScreenCaptureKit", "CoreGraphics", "CoreMedia", "AudioToolbox"],
+			"13.0",
 		);
 		build_rust_helper(
 			"src/desktop/macos/release_helper.rs",
