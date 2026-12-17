@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
-import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
-import { startSttWorker } from "../src/stt/asr-worker";
+import type { SttWorkerOutbound } from "../src/stt/asr-protocol";
 import type { DetectedSpeech, SpeechDetector } from "../src/stt/endpointer";
 import * as registry from "../src/stt/models";
 import * as device from "../src/tiny/device";
 import * as runtime from "../src/stt/sherpa-runtime";
 import * as workerRuntime from "../src/subprocess/worker-runtime";
+import { createSttWorkerHarness } from "./helpers/stt-worker-transport";
 
 // A stateful native-API double: each positive sample introduces a token, -1
 // ends an utterance, and token 3 needs inputFinished before it becomes ready.
@@ -142,38 +142,10 @@ let limitedKey: registry.SttModelKey;
 const presentFile = await fs.stat(import.meta.path);
 
 function harness() {
-	const events: SttWorkerOutbound[] = [];
-	const listeners = new Set<() => void>();
-	let receive!: (message: SttWorkerInbound) => void;
-	const transport: SttTransport = {
-		send: event => {
-			events.push(event);
-			for (const listener of listeners) listener();
-		},
-		onMessage: handler => {
-			receive = handler;
-			return () => {};
-		},
-	};
-	startSttWorker(transport);
-	const send = (message: SttWorkerInbound) => receive(message);
-	const waitFor = (type: SttWorkerOutbound["type"], id: string) => {
-		const { promise, resolve } = Promise.withResolvers<SttWorkerOutbound>();
-		const check = () => {
-			const event = events.find(item => item.type === type && "id" in item && item.id === id);
-			if (event) {
-				listeners.delete(check);
-				resolve(event);
-			}
-		};
-		listeners.add(check);
-		check();
-		return promise;
-	};
+	const worker = createSttWorkerHarness();
+	const { events, send, waitFor } = worker;
 	return {
-		events,
-		send,
-		waitFor,
+		...worker,
 		start: (id: string, modelKey = key) => send({ type: "stream_start", id, modelKey }),
 		audio: (id: string, ...samples: number[]) =>
 			send({ type: "stream_audio", id, audio: Float32Array.of(...samples) }),
