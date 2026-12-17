@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getLeanToolchainDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
-import { type ByteSource, fileByteSource, openArchive } from "@oh-my-pi/pi-utils/ar";
+import { type ByteSource, extractArchive, fileByteSource } from "@oh-my-pi/pi-utils/ar";
 import { withDownload } from "./downloads/activity";
 import { downloadFile } from "./downloads/file";
 import { sha256File } from "./utils/file-hash";
@@ -85,23 +85,23 @@ async function extractToolchain(
 	dest: string,
 	signal: AbortSignal | undefined,
 ): Promise<void> {
+	const prefix = `${name}/`;
 	try {
-		const reader = await openArchive(
+		await extractArchive(
 			{ source: abortableSource(fileByteSource(archive), signal), format: "tar.zst", path: archive },
-			{ limits: ARCHIVE_LIMITS },
+			dest,
+			{
+				limits: ARCHIVE_LIMITS,
+				signal,
+				select: entry => {
+					if (entry.isDirectory || !entry.path.startsWith(prefix)) return undefined;
+					const relative = entry.path.slice(prefix.length);
+					if (!KEEP.test(relative)) return undefined;
+					if (entry.storage?.type !== "member") throw new Error(`Lean toolchain archive links ${relative}`);
+					return { path: relative, mode: relative === "bin/lean" ? 0o555 : 0o444 };
+				},
+			},
 		);
-		const prefix = `${name}/`;
-		// Index order is archive order, so members stream out in a single forward pass.
-		for (const entry of reader.indexEntries()) {
-			signal?.throwIfAborted();
-			if (entry.isDirectory || !entry.path.startsWith(prefix)) continue;
-			const relative = entry.path.slice(prefix.length);
-			if (!KEEP.test(relative)) continue;
-			if (entry.storage?.type !== "member") throw new Error(`Lean toolchain archive links ${relative}`);
-			const output = path.join(dest, relative);
-			await Bun.write(output, (await reader.readFile(entry.path)).bytes);
-			await fs.chmod(output, relative === "bin/lean" ? 0o555 : 0o444);
-		}
 	} catch (error) {
 		// The archive reader rewraps source errors; surface the cancellation itself.
 		signal?.throwIfAborted();
