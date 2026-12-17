@@ -53,25 +53,12 @@ BLOCKING agents return inline.
 - `effort`: `"lo"`|`"med"`|`"hi"` by how open-ended the problem is.
 {% endif %}
 {% if perCallModelEnabled %}
-- `model`: one exact `provider/model-id[@upstream][:level]` string for this spawn only{% if batchEnabled %}; per `tasks[]` item{% endif %}.
-  - `@upstream` pins an aggregator route and is part of the model identity.
-  - Only operator-approved models; no roles, arrays, globs or partial IDs.
-  - Approved:
-{% for modelRole in perCallModelAdvertisement.roles %}
-    - {{ modelRole.patterns | join("`, `") | wrap("`", "`") }} ({{ modelRole.role }})
-{% endfor %}
-{% if not perCallModelAdvertisement.parentModelWithheld %}
-    - your own current model
-{% endif %}
-    - the selected bundled/user agent's own configured model
-  - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
-{% if perCallModelAdvertisement.allowlist %}
-  - Allowlist: {{ perCallModelAdvertisement.allowlist | join("`, `") | wrap("`", "`") }} (must also be approved).
-{% endif %}
+- `model`: a role preset (e.g. `smol`) or one exact `provider/model-id[@upstream][:level]` from `list_models`, for this spawn only{% if batchEnabled %}; per `tasks[]` item{% endif %}.
+  - `@upstream` pins an aggregator route and is part of the model identity; no arrays, globs or partial IDs.
   - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with `model`.
   - Omit unless needed.
-  - Requested model unavailable → stop and report; NEVER substitute another.
-  - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
+  - Requested model unavailable → the spawn fails; stop and report, NEVER substitute another.
+  - Retry fallback, context promotion and prewalk are off for it.
 {% endif %}
 {% if structured %}
 - `schemaMode`: default {% if strictSchemaDefault %}strict fails after retries; permissive warns{% else %}permissive warns after retries; strict fails{% endif %}.

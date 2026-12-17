@@ -777,24 +777,33 @@ describe("structured subagent artifacts and results", () => {
 
 describe("per-call model preflight", () => {
 	const target = createMockModel({ id: "target" });
+	// Credentialed, but no role, agent frontmatter or parent model names it.
+	const other = createMockModel({ id: "other" });
+	const small = createMockModel({ id: "small" });
+	// In the catalog, but its provider has no credentials.
+	const offline = createMockModel({ id: "offline" });
+	const late = createMockModel({ id: "late" });
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
 	interface PerCallCase {
 		config?: Config;
 		agent?: AgentDefinition;
 		sessionAgents?: AgentDefinition[];
-		/** Registry has no available models yet. */
-		cold?: boolean;
-		/** Background model discovery is still running. */
+		/** Background model discovery is still running; `mock/late` appears once it settles. */
 		refreshing?: boolean;
 		call: Request;
 	}
-	function perCallSession({ config, sessionAgents = [], cold, refreshing }: Omit<PerCallCase, "call">): ToolSession {
-		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
+	function perCallSession({ config, sessionAgents = [], refreshing }: Omit<PerCallCase, "call">): ToolSession {
+		let pending = refreshing === true;
+		const chat = () => (pending ? [target, other, small] : [target, other, small, ...(refreshing ? [late] : [])]);
+		return Object.assign(session({ config, sessionAgents }), {
 			getActiveModelString: () => "mock/parent",
 			modelRegistry: {
-				getAll: () => [target, painter],
-				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
-				isBackgroundRefreshPending: () => refreshing === true,
+				getAll: () => [...chat(), offline, painter],
+				getAvailable: (kind?: string) => (kind === "chat" ? chat() : [...chat(), painter]),
+				isBackgroundRefreshPending: () => pending,
+				awaitBackgroundRefresh: async () => {
+					pending = false;
+				},
 			},
 		});
 	}
@@ -803,46 +812,56 @@ describe("per-call model preflight", () => {
 		return resolveEffectiveSubagentPolicy(request({ session: perCallSession(rest), ...call }));
 	};
 	const OWN = { ...AGENT, model: ["mock/agent-own"] };
-	const REVIEW = { modelRoles: { review: "mock/target" } };
+	const SMOL = { modelRoles: { smol: "mock/small" } };
 	const TAGGED: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/target:high"], thinkingLevel: Effort.High };
-	/** A call requesting `perCallModel`; `mock/target` is an approved review role unless `extra.config` replaces it. */
+	/** A call requesting `perCallModel` under default settings unless `extra.config` adds some. */
 	const pick = (perCallModel: string, extra: Partial<PerCallCase> = {}): PerCallCase => ({
-		config: REVIEW,
 		...extra,
 		call: { perCallModel, ...extra.call },
 	});
-	const mode = (perCallModel: string) => ({ ...REVIEW, "task.perCallModel": perCallModel });
-	const ROUTED = { modelOverride: ["mock/target:high"], parentActiveModelPattern: undefined };
-	const deferred = (model: string) => ({ modelOverride: [model], perCallModelGrants: expect.anything() });
+	const mode = (perCallModel: string) => ({ "task.perCallModel": perCallModel });
+	/** Dispatched exactly on `model`: held to per-call checks, never falling back to the parent's model. */
+	const exact = (model: string) => ({
+		modelOverride: [model],
+		modelRole: undefined,
+		perCallModelGrants: expect.anything(),
+		perCallModelSelector: model,
+		parentActiveModelPattern: undefined,
+	});
 	const LOW = { modelOverride: ["mock/target:low"] };
 	const discoveredM1 = { ...AGENT, name: "m1", source: "project" as const, thinkingLevel: Effort.High };
 	const untaggedM1 = { ...AGENT, name: "m1", model: ["mock/target"], thinkingLevel: "auto" as const };
 
 	it.each<[string, PerCallCase, object]>([
-		["routes an approved model above the agent's own (on, task)", pick("mock/target:high", { agent: OWN }), ROUTED],
+		["routes any credentialed chat model by default", pick("mock/other", { agent: OWN }), exact("mock/other")],
+		["keeps an explicit level", pick("mock/target:high", { agent: OWN }), exact("mock/target:high")],
 		[
-			"routes an approved model above the agent's own (eval, eval)",
-			pick("mock/target:high", { agent: OWN, config: mode("eval"), call: { invocationKind: "eval" } }),
-			ROUTED,
+			"routes eval calls under eval",
+			pick("mock/other:high", { agent: OWN, config: mode("eval"), call: { invocationKind: "eval" } }),
+			exact("mock/other:high"),
 		],
-		[
-			"defers an unloaded model while discovery runs",
-			pick("mock/missing", { refreshing: true }),
-			deferred("mock/missing"),
-		],
-		[
-			"defers approval while the registry is cold",
-			pick("mock/target", { cold: true, config: {} }),
-			deferred("mock/target"),
-		],
+		["resolves a bare role preset", pick("smol", { config: SMOL }), exact("mock/small")],
+		["resolves an @role preset with a level", pick("@smol:low", { config: SMOL }), exact("mock/small:low")],
+		["resolves a legacy pi/role preset", pick("pi/smol", { config: SMOL }), exact("mock/small")],
+		["waits for running discovery before resolving", pick("mock/late", { refreshing: true }), exact("mock/late")],
 		[
 			"leaves calls without model on their configured routing",
 			{ agent: OWN, call: {} },
 			{ modelOverride: ["mock/agent-own"], perCallModelGrants: undefined, parentActiveModelPattern: "mock/parent" },
 		],
 		[
-			"routes an untagged mention through its own grant",
-			pick("mock/target:low", { sessionAgents: [untaggedM1], config: {}, call: { agent: "m1" } }),
+			"resolves agent frontmatter @smol without a per-call model as before",
+			{ agent: { ...AGENT, model: ["@smol"] }, config: SMOL, call: {} },
+			{
+				modelOverride: ["mock/small"],
+				modelRole: "smol",
+				perCallModelGrants: undefined,
+				parentActiveModelPattern: "mock/parent",
+			},
+		],
+		[
+			"routes an untagged mention's own model",
+			pick("mock/target:low", { sessionAgents: [untaggedM1], call: { agent: "m1" } }),
 			LOW,
 		],
 		[
@@ -854,25 +873,38 @@ describe("per-call model preflight", () => {
 		expect(await resolvePerCall(perCallCase)).toMatchObject(expected);
 	});
 
-	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
+	// `off` refuses every kind and `eval` refuses task calls; `mock/*` is invalid on purpose: the disabled
 	// gate is reported first, so a caller is never told to fix a selector it may not send.
 	it.each<[string, PerCallCase, RegExp]>([
 		[
 			"eval calls under off",
-			pick("@smol", { config: mode("off"), call: { invocationKind: "eval" } }),
+			pick("mock/*", { config: mode("off"), call: { invocationKind: "eval" } }),
 			/task\.perCallModel: off/,
 		],
-		["task calls under eval", pick("@smol", { config: mode("eval") }), /task\.perCallModel: eval/],
-		["a selector that is not provider/model-id", pick("@smol"), /invalid `model`/],
-		// Shaped like provider/model-id, but names the configured custom role `review`.
-		["a legacy alias of a custom role", pick("pi/review"), /invalid `model`/],
-		["an unavailable model", pick("mock/missing"), /No available model matches/],
+		["task calls under eval", pick("mock/*", { config: mode("eval") }), /task\.perCallModel: eval/],
+		["a glob", pick("mock/*"), /invalid `model`[\s\S]*list_models/],
+		["a comma list", pick("mock/target,mock/other"), /invalid `model`/],
+		["an unknown role preset", pick("nonsense"), /"nonsense" is an unknown role preset[\s\S]*list_models/],
+		["a kind role", pick("image"), /"image" names the image role/],
+		[
+			"a role resolving to no usable model",
+			pick("smol", { config: { modelRoles: { smol: "mock/offline" } } }),
+			/"smol" names role preset "smol", which resolves to no model/,
+		],
 		["a non-chat model", pick("mock/painter"), /image model; a subagent needs a chat model/],
-		["a non-chat model while discovery is running", pick("mock/painter", { refreshing: true }), /image model/],
-		["an unapproved model", pick("mock/target", { config: { modelRoles: {} } }), /not approved/],
+		[
+			"a model outside enabledModels",
+			pick("mock/other", { config: { enabledModels: ["mock/target"] } }),
+			/enabledModels/,
+		],
+		[
+			"a model the allowlist omits",
+			pick("mock/other", { config: { "task.perCallModelAllow": ["mock/target"] } }),
+			/task\.perCallModelAllow/,
+		],
 		[
 			"a model for an agent with an override",
-			pick("mock/target", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
+			pick("mock/target", { config: { "task.agentModelOverrides": { worker: "mock/target" } } }),
 			/conflicts with task\.agentModelOverrides/,
 		],
 		[
@@ -890,11 +922,52 @@ describe("per-call model preflight", () => {
 		expect(error).toMatchObject({ kind: "preflight", message: expect.stringMatching(message) });
 	});
 
-	it.each(["SDK overlay", "nested subagent"])("reloads removed on-disk role grants through an %s", async kind => {
-		const taskConfig = 'task:\n  perCallModel: "on"\n  isolation:\n    enabled: false\n';
-		await using live = await liveSettings(`${taskConfig}modelRoles:\n  review: mock/target\n`);
+	it.each([
+		["an unknown model", "mock/missing", /"mock\/missing" is an unknown model/],
+		["an uncredentialed model", "mock/offline", /"mock\/offline" has no credentials/],
+	])("fails %s before dispatch, never on the parent's model", async (_name, model, reason) => {
+		mockDiscovery();
+		const dispatched = captureDispatch();
+		const error = await runStructuredSubagent(request({ session: perCallSession({}), perCallModel: model })).catch(
+			(cause: unknown) => cause,
+		);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as Error).message).toMatch(reason);
+		expect((error as Error).message).toEndWith(
+			"Call list_models for the models and role presets you can use; do not substitute another model.",
+		);
+		expect(dispatched).toEqual([]);
+	});
+
+	it("dispatches a role preset exactly as its resolved model, with the caller's level winning", async () => {
+		mockDiscovery();
+		const dispatched = captureDispatch();
+		await settle({ session: perCallSession({ config: SMOL }), perCallModel: "@smol:high" });
+		expect(dispatched).toHaveLength(1);
+		expect(dispatched[0]).toMatchObject({
+			modelOverride: ["mock/small:high"],
+			perCallModelGrants: expect.anything(),
+			callerSelectedModel: true,
+			parentActiveModelPattern: undefined,
+		});
+	});
+
+	it("never lets a host-chosen model fall back to the parent's", async () => {
+		mockDiscovery();
+		const dispatched = captureDispatch();
+		await settle({ session: perCallSession({}), model: "mock/other" });
+		expect(dispatched[0]).toMatchObject({
+			modelOverride: ["mock/other"],
+			parentActiveModelPattern: undefined,
+			requireRequestedModel: true,
+		});
+	});
+
+	it.each(["SDK overlay", "nested subagent"])("reloads an on-disk allowlist edit through an %s", async kind => {
+		const taskConfig = "task:\n  isolation:\n    enabled: false\n";
+		await using live = await liveSettings(`${taskConfig}  perCallModelAllow:\n    - mock/target\n`);
 		const child = executorModule.createSubagentSettings(live.settings, {
-			modelRoles: { ...live.settings.getModelRoles(), advisor: "mock/other" },
+			"task.perCallModelAllow": ["mock/target", "mock/other"],
 		});
 		const settings =
 			kind === "SDK overlay" ? live.settings.overlay({}) : executorModule.createSubagentSettings(child);
@@ -903,9 +976,9 @@ describe("per-call model preflight", () => {
 		mockDiscovery();
 
 		expect((await resolveEffectiveSubagentPolicy(call)).modelOverride).toEqual(["mock/target:high"]);
-		await Bun.write(live.configPath, taskConfig);
+		await Bun.write(live.configPath, `${taskConfig}  perCallModelAllow:\n    - mock/other\n`);
 		await expect(resolveEffectiveSubagentPolicy(call)).rejects.toThrow(
-			'Per-call model mock/target is not approved for agent "worker"',
+			'Per-call model "mock/target:high" (mock/target) is not listed in task.perCallModelAllow',
 		);
 	});
 });

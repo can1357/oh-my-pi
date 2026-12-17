@@ -357,6 +357,7 @@ describe("task.batch validation", () => {
 				"task.batch": options.batch,
 				"task.structured": options.structured,
 				"task.isolation.enabled": options.isolation,
+				"task.perCallModel": "off",
 			});
 			const item = { name: "Alpha", agent: "task", task: "Do A.", solutionSpace: "c", model: "stub/model-b" };
 

@@ -97,14 +97,13 @@ describe("eval tool description", () => {
 		expect(disabled.agents).not.toContain("tools?=None");
 	});
 
-	// Advertisement content is covered through the task tool (task-schema.test.ts); this pins the eval gate.
-	it("advertises approved agent()/workpool() selectors only while task.perCallModel is not off", () => {
-		for (const mode of ["off", "on", "eval"] as const) {
+	it("documents agent()/workpool() model presets and list_models only while task.perCallModel is not off", () => {
+		for (const mode of ["off", "on", "eval", undefined] as const) {
 			const tool = new EvalTool(
 				makeSession({
 					readActive: false,
 					settings: {
-						"task.perCallModel": mode,
+						...(mode === undefined ? {} : { "task.perCallModel": mode }),
 						modelRoles: { smol: "anthropic/claude-haiku-4-5", slow: "openai/gpt-5.5" },
 						"task.perCallModelAllow": ["openai/gpt-5.5"],
 					},
@@ -113,17 +112,17 @@ describe("eval tool description", () => {
 			const texts = [tool.docTopics().agents ?? "", tool.description];
 			if (mode === "off") {
 				for (const text of texts) {
-					for (const guidance of ["model?=None", "anthropic/claude-haiku-4-5", "openai/gpt-5.5"]) {
-						expect(text).not.toContain(guidance);
-					}
+					for (const guidance of ["model?=None", "list_models"]) expect(text).not.toContain(guidance);
 				}
 				continue;
 			}
 			expect(texts[0].match(/model\?=None/g)).toHaveLength(2);
+			expect(texts[0]).toContain("`model`: a role preset (e.g. `smol`)");
+			expect(texts[0]).toContain("`list_models`");
 			for (const text of texts) {
-				// The allowlist admits only slow's model; smol's would be refused at dispatch.
-				expect(text).toContain("`openai/gpt-5.5` (slow)");
+				// Usable models come from list_models, so configured values never reach the description.
 				expect(text).not.toContain("anthropic/claude-haiku-4-5");
+				expect(text).not.toContain("openai/gpt-5.5");
 			}
 		}
 	});

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A subagent spawned with an explicit `model` that is unknown or unavailable fails with an error naming that model instead of running on the parent's model.
 - Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 ### Breaking Changes
 
@@ -13,10 +14,13 @@
 ### Added
 
 - In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
+- The `list_models` tool lists the models and role presets (such as `smol`) a subagent can be spawned on right now.
 
 ### Changed
 
 - `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- A subagent's `model` (task items, eval `agent()` and `workpool()`) accepts any model whose provider has credentials, or a role preset such as `smol`, with no config edit; `task.perCallModelAllow` and `enabledModels` still narrow the choice.
+- `task.perCallModel` now defaults to `on`; set it to `eval` or `off` to restrict per-call subagent models.
 
 ### Added
 

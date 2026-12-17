@@ -85,34 +85,41 @@ describe("runEvalWorkpool", () => {
 });
 
 describe("workpool model validation", () => {
-	it("eval mode admits an approved pinned worker and rejects an unapproved model before creating a pool", async () => {
-		const approved = createMockModel();
-		const unapproved = createMockModel({ id: "unapproved" });
-		// A project agent's frontmatter never grants its own model.
-		const agent: AgentDefinition = { ...SCOUT, source: "project", model: ["mock/unapproved"] };
+	const credentialed = createMockModel({ id: "credentialed" });
+	const small = createMockModel({ id: "small" });
+	// In the catalog, but its provider has no credentials.
+	const offline = createMockModel({ id: "offline", provider: "offline" });
+	const modelRegistry = {
+		getAll: () => [credentialed, small, offline],
+		getAvailable: () => [credentialed, small],
+		isBackgroundRefreshPending: () => false,
+	};
+	const sessionWithModels = (settings: Record<string, unknown> = {}) =>
+		Object.assign(makeSession(settings), { modelRegistry });
+
+	it("admits any credentialed chat model and rejects an uncredentialed one before creating a pool", async () => {
+		// No role, agent frontmatter or parent model names `mock/credentialed`.
+		const agent: AgentDefinition = { ...SCOUT, source: "project", model: ["mock/small"] };
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
-		const session = Object.assign(
-			makeSession({ "task.perCallModel": "eval", modelRoles: { review: "mock/mock-model" } }),
-			{ modelRegistry: { getAll: () => [approved, unapproved], getAvailable: () => [approved, unapproved] } },
-		);
+		const session = sessionWithModels();
 		await expect(
-			runEvalWorkpool({ op: "create", name: "denied", agent: "scout", model: "mock/unapproved" }, { session }),
-		).rejects.toThrow(/not approved/);
+			runEvalWorkpool({ op: "create", name: "denied", agent: "scout", model: "offline/offline" }, { session }),
+		).rejects.toThrow(/"offline\/offline" has no credentials[\s\S]*list_models/);
 		expect(WorkPoolRegistry.global().get("Main", "denied")).toBeUndefined();
 		await expect(
-			runEvalWorkpool({ op: "create", name: "approved", agent: "scout", model: "mock/mock-model" }, { session }),
-		).resolves.toEqual({ name: "approved", agent: "scout", limit: 2 });
+			runEvalWorkpool({ op: "create", name: "picked", agent: "scout", model: "mock/credentialed" }, { session }),
+		).resolves.toEqual({ name: "picked", agent: "scout", limit: 2 });
 	});
 
 	it.each([
 		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
 		{ mode: "off", reason: /task\.perCallModel: off/ },
 		{ mode: "on", reason: /invalid `model` value/ },
-	])("rejects @smol under $mode before registering a pool", async ({ mode, reason }) => {
+	])("rejects a glob under $mode before registering a pool", async ({ mode, reason }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
-		const session = makeSession({ "task.perCallModel": mode });
+		const session = sessionWithModels({ "task.perCallModel": mode });
 		await expect(
-			runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model: "@smol" }, { session }),
+			runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model: "mock/*" }, { session }),
 		).rejects.toThrow(reason);
 		expect(WorkPoolRegistry.global().get("Main", "invalid")).toBeUndefined();
 	});
@@ -124,9 +131,15 @@ describe("workpool model validation", () => {
 		{ name: "drops a whitespace model", settings: { "task.perCallModel": "off" }, model: "   ", expected: undefined },
 		{
 			name: "hands the pool selector to workers",
-			settings: { "task.perCallModel": "eval", modelRoles: { smol: "p/small" } },
-			model: "p/small",
-			expected: "p/small",
+			settings: { "task.perCallModel": "eval" },
+			model: "mock/credentialed",
+			expected: "mock/credentialed",
+		},
+		{
+			name: "pins a role preset to the model it resolved to at create",
+			settings: { modelRoles: { smol: "mock/small" } },
+			model: "smol",
+			expected: "mock/small",
 		},
 	])("$name", async ({ settings, model, expected }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
@@ -135,7 +148,7 @@ describe("workpool model validation", () => {
 			requested.resolve(request.perCallModel);
 			throw new Error("stop after dispatch");
 		});
-		const session = makeSession(settings);
+		const session = sessionWithModels(settings);
 		await runEvalWorkpool({ op: "create", name: "picked", agent: "scout", model }, { session });
 		await runEvalWorkpool({ op: "push", name: "picked", items: ["one"] }, { session });
 		expect(await requested.promise).toEqual(expected);

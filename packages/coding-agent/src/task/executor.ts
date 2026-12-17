@@ -177,7 +177,8 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+import { assertPerCallModelApproved, type PerCallModelGrants } from "./model-approval";
+import { PerCallModelError, resolvePerCallModel } from "./spawnable-models";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -559,8 +560,13 @@ export interface ExecutorOptions {
 	 * session's ledger: a function still reaches the parent when the run is placed in a worker.
 	 */
 	journalTaskLabel?: CompletionJournal;
-	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
+	/** Set for a per-call `model`; every model the child sends to must stay spawnable. */
 	perCallModelGrants?: PerCallModelGrants;
+	/**
+	 * The host named the model (`StructuredSubagentRequest.model`): a request no available model
+	 * matches fails the spawn instead of starting on another model.
+	 */
+	requireRequestedModel?: boolean;
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
 	callerSelectedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -5234,6 +5240,22 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
 	await session.extensionRunner?.emitBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
 }
 
+/**
+ * Why a per-call child's patterns resolved to no model: the per-call resolver's reason for a single
+ * selector (the preflight-resolved one, unless a spawn hook replaced it), else a generic refusal.
+ */
+function unresolvedPerCallModelMessage(patterns: string[], settings: Settings, registry: ModelRegistry): string {
+	if (patterns.length === 1) {
+		try {
+			resolvePerCallModel(patterns[0], settings, registry);
+		} catch (error) {
+			if (error instanceof PerCallModelError) return error.message;
+			throw error;
+		}
+	}
+	return `Requested model ${patterns.map(pattern => JSON.stringify(pattern)).join(", ")} is unavailable. Call list_models for the models and role presets you can use; do not substitute another model.`;
+}
+
 /** Inputs of a spawn's {@link createDispatchModelGuard}; each field is plain data or process-wide state. */
 interface DispatchModelGuardInputs {
 	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
@@ -5764,8 +5786,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
 			if (options.perCallModelGrants && !model) {
-				throw new PerCallModelError(
-					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
+				throw new PerCallModelError(unresolvedPerCallModelMessage(modelPatterns, settings, modelRegistry));
+			}
+			if (options.requireRequestedModel && !model) {
+				throw new Error(
+					`Requested model ${modelPatterns.map(pattern => JSON.stringify(pattern)).join(", ")} is unavailable: no available model with credentials matches it. The subagent was not started on another model.`,
 				);
 			}
 			if (modelResolutionWarning) {
@@ -5782,8 +5807,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					resolvedModel: model.id,
 				});
 			}
-			// Preflight skips these checks while the registry is cold, so hold the model
-			// a per-call child actually starts on to them before its session exists.
+			// Settings or credentials may have changed since preflight (or a spawn hook replaced the
+			// model), so hold the model a per-call child actually starts on before its session exists.
 			if (options.perCallModelGrants && model) {
 				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
 			}

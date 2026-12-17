@@ -33,7 +33,6 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import {
 	findRetryFallbackCandidates,
 	getRetryFallbackChains,
@@ -46,7 +45,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
+import { PerCallModelError } from "@oh-my-pi/pi-coding-agent/task/spawnable-models";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -202,7 +201,7 @@ interface ReviveOwnerOptions {
 	settings?: Settings;
 	sessionAgents?: readonly AgentDefinition[];
 	eventBus?: EventBus;
-	/** Root session model; it grants per-call models only to the root's direct children. */
+	/** Root session model. */
 	model?: Model;
 }
 
@@ -613,17 +612,11 @@ describe("persisted subagent revival", () => {
 	const discoverAgents = (agents: AgentDefinition[] = []) =>
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents, projectAgentsDir: null });
 
-	it("re-checks a revived per-call worker against current grants and keeps it off fallbacks", async () => {
+	it("re-checks a revived per-call worker against the live settings and keeps it off fallbacks", async () => {
+		// No role, frontmatter or parent model names it: credentials are enough.
 		const own = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const ownId = `${own.provider}/${own.id}`;
-		const reviewer: AgentDefinition = {
-			name: "reviewer",
-			description: "reviewer",
-			systemPrompt: "review",
-			source: "user",
-			model: [ownId],
-		};
-		const discover = discoverAgents([reviewer]);
+		discoverAgents();
 		const created = stubCreate(() => ({ model: own }));
 		const revive = async (settings = Settings.isolated()) => {
 			await revivePersisted(perCall(ownId, Effort.Low, { agent: "reviewer", resolvedModel: ownId }), {
@@ -634,14 +627,12 @@ describe("persisted subagent revival", () => {
 			return dispatchCheck(created);
 		};
 
-		// The spawn approved the model through the agent's frontmatter; revival keeps that grant.
 		expect((await revive())(own)).toBeUndefined();
-		// A disabled, removed or project-sourced agent no longer grants its model.
-		await expect(revive(Settings.isolated({ "task.disabledAgents": ["reviewer"] }))).rejects.toThrow(/not approved/);
-		discover.mockResolvedValue({ agents: [{ ...reviewer, source: "project" }], projectAgentsDir: null });
-		await expect(revive()).rejects.toThrow(/not approved/);
-		discover.mockResolvedValue({ agents: [], projectAgentsDir: null });
-		await expect(revive()).rejects.toThrow(/not approved/);
+		// Settings that no longer admit the model refuse the revival.
+		await expect(revive(Settings.isolated({ "task.perCallModelAllow": ["mock/other"] }))).rejects.toThrow(
+			/not listed in task\.perCallModelAllow[\s\S]*list_models/,
+		);
+		await expect(revive(Settings.isolated({ enabledModels: ["mock/other"] }))).rejects.toThrow(/enabledModels/);
 	});
 
 	it("refuses before session creation when a per-call model cannot run at or below task.maxEffort", async () => {
@@ -759,31 +750,6 @@ describe("persisted subagent revival", () => {
 		expect(awaitBackgroundRefresh).toHaveBeenCalledTimes(1);
 	});
 
-	/** Session agents a parent gains by mentioning `^mock/mentioned`. */
-	function mentionAgents(cwd: string, models: Model[], modelRegistry: ModelRegistry): AgentDefinition[] {
-		const mentions = new ModelMentionRegistry({
-			sessionManager: SessionManager.inMemory(cwd),
-			modelRegistry,
-			scopedModels: () => models,
-		});
-		mentions.syncFromBranch();
-		mentions.register("mock/mentioned");
-		return mentions.sessionAgents();
-	}
-
-	const liveParent = (model: Model, cwd: string, agents: AgentDefinition[] = [], roots = MERGE_ROOTS) => ({
-		model,
-		sessionManager: { getCwd: () => cwd },
-		effectiveExtensionRoots: roots,
-		getSessionAgents: () => agents,
-	});
-
-	const mentionedWorker = perCall("mock/mentioned", Effort.Low, { agent: "m1" });
-
-	/** A fake whose dispose releases the revived writer, as lifecycle disposal expects. */
-	const stubClosingCreate = () =>
-		stubCreate(options => ({ model: options?.model, dispose: async () => options?.sessionManager?.close() }));
-
 	/** A lifecycle over the global registry, disposed after the test. */
 	function lifecycleWith(factory: PersistedSubagentReviverFactory) {
 		const lifecycle = new AgentLifecycleManager(AgentRegistry.global());
@@ -792,138 +758,41 @@ describe("persisted subagent revival", () => {
 		return lifecycle;
 	}
 
-	it("revives a killed per-call worker with its live parent's local mention and discovery scope", async () => {
-		const cwd = makeTempDir();
-		const parentCwd = makeTempDir();
-		const [target, parentModel, rootMentionModel] = ["mentioned", "parent", "root-mention"].map(id => mockModel(id));
-		const models = [target, parentModel, rootMentionModel];
-		const modelRegistry = stubRegistry(models);
-		const parentAgents = mentionAgents(parentCwd, models, modelRegistry);
-		const parentRoots: EffectiveExtensionRoots = { ...MERGE_ROOTS, explicit: [parentCwd], mode: "explicit-only" };
-		const discover = discoverAgents();
-		const created = stubClosingCreate();
-		const sessionFile = await createPersistedSession(cwd, mentionedWorker);
-		registerAgent("parent", { session: liveParent(parentModel, parentCwd, parentAgents, parentRoots) });
-		registerAgent("child", { ...createRef(sessionFile), parentId: "parent", status: "aborted" });
-		const rootAgents = [{ ...parentAgents[0]!, model: ["mock/root-mention"] }];
-		const lifecycle = lifecycleWith(createFactory(cwd, { modelRegistry, sessionAgents: rootAgents }));
-
-		expect((await lifecycle.ensureLive("child")).model).toBe(target);
-		expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots);
-		expect(dispatchCheck(created)(target)).toBeUndefined();
-		expect(() => dispatchCheck(created)(rootMentionModel)).toThrow(/not approved/);
-	});
-
-	it.each(["parked", "missing"] as const)(
-		"refuses a nested %s parent's local grant at revival rather than borrowing a root mention",
+	// Spawnability depends on the live settings and credentials only, so a parked or missing parent
+	// neither blocks a revival nor lends it a model.
+	it.each(["live", "parked", "missing"] as const)(
+		"revives a killed per-call worker whose parent is %s on its saved model only",
 		async parentStatus => {
-			const cwd = makeTempDir();
-			const target = mockModel("mentioned");
-			const parentModel = mockModel("parent");
-			const modelRegistry = stubRegistry([target, parentModel]);
-			const agents = mentionAgents(cwd, [target, parentModel], modelRegistry);
 			discoverAgents();
-			const created = stubClosingCreate();
-			const sessionFile = await createPersistedSession(cwd, mentionedWorker);
-			if (parentStatus === "parked") {
+			const cwd = makeTempDir();
+			const target = mockModel("independent");
+			const parentModel = mockModel("parent");
+			const created = stubCreate(options => ({
+				model: options?.model,
+				dispose: async () => options?.sessionManager?.close(),
+			}));
+			const sessionFile = await createPersistedSession(
+				cwd,
+				perCall("mock/independent", Effort.Low, { agent: "task" }),
+			);
+			if (parentStatus === "live") {
+				registerAgent("parent", { session: { model: parentModel, getSessionAgents: () => [] } });
+			} else if (parentStatus === "parked") {
 				registerAgent("parent", { status: "parked", sessionFile: path.join(cwd, "parent.jsonl") });
 			}
-			registerAgent("child", { ...createRef(sessionFile), parentId: "parent" });
-			const factory = createFactory(cwd, { modelRegistry, sessionAgents: agents });
-			const probes: string[] = [];
-			const lifecycle = lifecycleWith(ref => {
-				probes.push(ref.id);
-				return factory(ref);
-			});
+			registerAgent("child", { ...createRef(sessionFile), parentId: "parent", status: "aborted" });
+			const lifecycle = lifecycleWith(createFactory(cwd, { modelRegistry: stubRegistry([target, parentModel]) }));
 
-			await expect(lifecycle.ensureLive("child")).rejects.toThrow(
-				"parent-local agent grants are unavailable until the parent is revived",
+			expect((await lifecycle.ensureLive("child")).model).toBe(target);
+			const check = dispatchCheck(created);
+			expect(check(target)).toBeUndefined();
+			// Another credentialed model passes the same check; an uncredentialed one never does.
+			expect(check(parentModel)).toBeUndefined();
+			expect(() => check(mockModel("missing-model"))).toThrow(
+				/Model mock\/missing-model has no credentials[\s\S]*list_models/,
 			);
-			expect(created.spy).not.toHaveBeenCalled();
-			expect(probes).toEqual(["child"]);
-			expect(AgentRegistry.global().get("parent")?.status).toBe(parentStatus === "parked" ? "parked" : undefined);
-			// The failed approval releases the writer and cold adoption, so an explicit
-			// parent revival can restore its own authorization before retrying the child.
-			await (await SessionManager.open(sessionFile)).close();
-			registerAgent("parent", { session: liveParent(parentModel, cwd, agents) });
-			await lifecycle.ensureLive("child");
-			expect(dispatchCheck(created)(target)).toBeUndefined();
 		},
 	);
-
-	// Bundled and user frontmatter share one trust branch; bundled stands for both. Mention agents
-	// of the root session grant its direct children.
-	it.each(["bundled", "role", "root mention"] as const)(
-		"keeps current %s grants for a per-call worker without a live parent",
-		async grant => {
-			const target = mockModel(grant === "root mention" ? "mentioned" : "independent");
-			const modelRegistry = stubRegistry([target]);
-			const selected: AgentDefinition = {
-				name: "selected",
-				description: "selected",
-				systemPrompt: "work",
-				source: "bundled",
-				model: grant === "bundled" ? ["mock/independent"] : undefined,
-			};
-			discoverAgents(grant === "root mention" ? [] : [selected]);
-			const created = stubCreate(() => ({ model: target }));
-			cleanups.unshift(() => created.options?.sessionManager?.close());
-			const cwd = makeTempDir();
-			const init =
-				grant === "root mention" ? mentionedWorker : perCall("mock/independent", Effort.Low, { agent: "selected" });
-			const ref = createRef(await createPersistedSession(cwd, init));
-			const reviver = await reviverFor(
-				cwd,
-				grant === "root mention" ? ref : { ...ref, parentId: "unavailable-parent" },
-				{
-					settings: Settings.isolated(grant === "role" ? { modelRoles: { review: "mock/independent" } } : {}),
-					modelRegistry,
-					sessionAgents: grant === "root mention" ? mentionAgents(cwd, [target], modelRegistry) : [],
-				},
-			);
-
-			expect((await reviver(ref)).model).toBe(target);
-			expect(dispatchCheck(created)(target)).toBeUndefined();
-		},
-	);
-
-	it("grants a revived per-call worker its real live parent's model, never the root session's", async () => {
-		discoverAgents();
-		const parentModel = mockModel("parent-model");
-		const rootModel = mockModel("root-model");
-		const created = stubCreate(options => ({ model: options?.model }));
-		const childOf = async (parentId: string, model = parentModel) => {
-			const cwd = makeTempDir();
-			const identity = `mock/${model.id}`;
-			const init = perCall(identity, Effort.Low, { agent: "task", resolvedModel: identity });
-			const ref = { ...createRef(await createPersistedSession(cwd, init)), parentId };
-			const owner = { model: rootModel, modelRegistry: stubRegistry([parentModel, rootModel]) };
-			await (
-				await reviverFor(cwd, ref, owner)
-			)(ref);
-			return dispatchCheck(created);
-		};
-
-		registerAgent("parent", { session: liveParent(parentModel, "/tmp"), status: "running" });
-		const nested = await childOf("parent");
-		expect(nested(parentModel)).toBeUndefined();
-		expect(() => nested(rootModel)).toThrow(/not approved/);
-
-		// A parked parent grants nothing; the root's model is not substituted.
-		AgentRegistry.global().unregister("parent");
-		expect(() => nested(parentModel)).toThrow(`Parent agent "parent"`);
-		// An unavailable model is not an approval denial, so the parked parent is not blamed for it.
-		const missing = mockModel("missing-model");
-		expect(() => nested(missing)).toThrow(PerCallModelUnavailableError);
-		expect(() => nested(missing)).not.toThrow(`Parent agent "parent"`);
-		await expect(childOf("parent")).rejects.toThrow(`Parent agent "parent"`);
-		await expect(childOf("parent", rootModel)).rejects.toThrow(/not approved/);
-
-		// The root session is the real parent of its direct children.
-		const direct = await childOf("Main", rootModel);
-		expect(direct(rootModel)).toBeUndefined();
-		expect(() => direct(parentModel)).toThrow(/not approved/);
-	});
 
 	it("restores the persisted per-agent advisor opt-in on cold revival", async () => {
 		const created = stubCreate();

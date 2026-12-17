@@ -44,7 +44,6 @@ import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
-import type { PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentOutputManager } from "../task/output-manager";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -78,6 +77,7 @@ import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
+import { ListModelsTool } from "./list-models";
 import { TodoTool } from "./todo";
 import { supportsVideoRead, VideoReadTool } from "./video-read";
 import { WriteTool } from "./write";
@@ -438,13 +438,6 @@ export interface ToolSession {
 	 * hidden notice. Absent when the embedder has no base-prompt surface.
 	 */
 	advertisedSessionAgents?: () => readonly AgentDefinition[];
-	/**
-	 * Per-call model roles baked into the current base prompt surface. The task
-	 * and eval descriptions list these instead of live settings so another
-	 * instance's role edit does not mutate the provider tool prefix; a real
-	 * rebuild absorbs the delta. Absent when the embedder has no surface.
-	 */
-	advertisedPerCallModel?: () => PerCallModelAdvertisement | undefined;
 	/** Get resolved model string if explicitly set for this session */
 	getModelString?: () => string | undefined;
 	/** Get the current session model string, regardless of how it was chosen */
@@ -657,6 +650,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	context_notes: ContextNotesTool.createIf,
 	new_context: NewContextTool.createIf,
 	task: s => TaskTool.create(s),
+	list_models: s => new ListModelsTool(s),
 	wait: s => new WaitTool(s),
 	todo: s => new TodoTool(s),
 	web_search: s => new WebSearchTool(s),
@@ -895,7 +889,8 @@ async function buildBuiltinToolPlan(
 				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
 			);
 		}
-		if (name === "task") return canUseTaskTool(session);
+		// Only a session that can spawn subagents has use for their model list.
+		if (name === "task" || name === "list_models") return canUseTaskTool(session);
 		return true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {

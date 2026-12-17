@@ -224,7 +224,8 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						invocationKind: "eval",
 						assignment: parsed.prompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
-						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
+						// The model preflight resolved (a role preset pins to one model), not a re-resolution.
+						...(policy.perCallModelSelector !== undefined ? { perCallModel: policy.perCallModelSelector } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 						identity: { id, label: parsed.label },
