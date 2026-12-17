@@ -140,6 +140,10 @@ export const STREAM_CLOSE_FORBIDDEN = 4403;
 /** Provider id under which `/login` stores the stencil.so credential; `STENCIL_API_KEY` overrides it. */
 export const STREAM_AUTH_PROVIDER = "stencil";
 export const STREAM_AUTH_ENV = "STENCIL_API_KEY";
+/** Header naming the client on every Stencil Cloud `/v1/*` request: `<name>/<version> (<os>-<arch>)`. */
+export const STENCIL_CLIENT_HEADER = "X-Stencil-Client";
+/** Header carrying the agent session id on Stencil Cloud `/v1/*` requests when a session exists. */
+export const STENCIL_SESSION_HEADER = "X-Session-ID";
 
 /** Longest accepted clip description (runes). Titles share `STREAM_TITLE_MAX`. */
 export const CLIP_DESCRIPTION_MAX = 5000;
