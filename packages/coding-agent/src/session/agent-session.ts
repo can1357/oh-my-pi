@@ -625,8 +625,8 @@ import {
 	type SessionForkTrigger,
 } from "./session-entries";
 import {
+	type ColdCompactionPreview,
 	type CompactionMethod,
-	type PendingColdCompaction,
 	SessionHandoff,
 	type SessionHandoffHost,
 	type ShakeMode,
@@ -9933,9 +9933,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#maintenance.abortCompaction(reason);
 	}
 
-	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
-	getPendingColdCompaction(): PendingColdCompaction | undefined {
-		return this.#maintenance.getPendingColdCompaction();
+	/** Preview pre-prompt idle compaction or its upcoming idle deadline. */
+	previewColdCompaction(): ColdCompactionPreview | undefined {
+		return this.#maintenance.previewColdCompaction();
 	}
 
 	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
@@ -9943,7 +9943,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.cancelPendingColdCompaction();
 	}
 
-	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
+	/** The Spotlight access probe in flight, if any: its answer can change {@link previewColdCompaction}. */
 	spotlightAccessProbe(): Promise<void> | undefined {
 		return this.#maintenance.spotlightAccessProbe;
 	}

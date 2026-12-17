@@ -1751,6 +1751,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #composerHintRevision = signal(0);
 	/** The Spotlight access probe whose answer re-syncs the composer's pending-compaction chip. */
 	#watchedSpotlightProbe: Promise<void> | undefined;
+	#coldCompactionWake?: { at: number; timer: NodeJS.Timeout };
 	/** Agents the hub can show, running or not. */
 	#inspectableSubagentCount = 0;
 	#agentRegistryUnsubscribe?: () => void;
@@ -2116,7 +2117,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			untrack(() => this.syncComposerState());
 		});
 		// Idle, the status row keeps the working row's trailer; the status facts follow renames, pins and events.
-		// Also tracks cache-expiry / idle-timeout edges so a pending cold-resume compaction chip appears on time.
+		// Cache-expiry changes can arm the compaction chip once the idle delay has passed.
 		this.#effect(() => {
 			this.statusLine.facts();
 			const working = this.hud.status.row()?.kind === "working";
@@ -4180,7 +4181,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
-		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
+		const preview = this.viewSession.previewColdCompaction?.();
+		const pendingCompaction = preview?.pending;
+		const idleUntil = preview?.idleUntil;
+		if (idleUntil !== this.#coldCompactionWake?.at) {
+			clearTimeout(this.#coldCompactionWake?.timer);
+			this.#coldCompactionWake = undefined;
+			if (idleUntil !== undefined) {
+				const timer = setTimeout(
+					() => {
+						this.#coldCompactionWake = undefined;
+						this.syncComposerState();
+					},
+					Math.max(0, idleUntil - Date.now()),
+				);
+				timer.unref?.();
+				this.#coldCompactionWake = { at: idleUntil, timer };
+			}
+		}
 		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
 		const probe = this.viewSession.spotlightAccessProbe?.();
 		if (probe && probe !== this.#watchedSpotlightProbe) {
@@ -6760,6 +6778,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#extensionUiController.disposeComposerShapes();
 		for (const unsubscribe of this.#eventBusUnsubscribers) unsubscribe();
 		this.#eventBusUnsubscribers = [];
+		clearTimeout(this.#coldCompactionWake?.timer);
+		this.#coldCompactionWake = undefined;
 		this.#observerRegistry.dispose();
 		this.#agentRegistryUnsubscribe?.();
 		this.#agentRegistryUnsubscribe = undefined;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cold-resume compaction no longer rewrites conversation history when you follow up before the idle delay has elapsed after a long reply ([#23263](https://github.com/can1357/oh-my-pi/issues/23263)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

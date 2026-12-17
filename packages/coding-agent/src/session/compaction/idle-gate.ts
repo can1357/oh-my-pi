@@ -34,7 +34,8 @@ export type IdleCompactionGateInput = {
 			 */
 			compactionTriggerTokens?: number;
 			promptCacheStatus?: PromptCacheStatus;
-			lastAssistantTimestamp?: number;
+			/** Reply completion time, or its timestamp for transcripts that predate completion stamps. */
+			lastAssistantActivityAt?: number;
 	  }
 );
 
@@ -53,7 +54,8 @@ type ColdReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch"
 
 /** The ordered methods to try at this trigger point, or why it was skipped. */
 export type IdleCompactionGateDecision =
-	| { shouldRun: false; reason: IdleCompactionGateSkipReason }
+	| { shouldRun: false; reason: Exclude<IdleCompactionGateSkipReason, "below-timeout"> }
+	| { shouldRun: false; reason: "below-timeout"; idleUntil?: number }
 	| ({ shouldRun: true; methods: CompactionMethod[]; contextTokens: number; thresholdTokens: number } & (
 			| { mode: "idle-timer"; delayMs: number }
 			| { mode: "cold-resume"; coldReason: ColdReason }
@@ -112,16 +114,22 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	// confirmed destination entry can veto a one-shot switch; ordinary resumes trust either.
 	if (input.promptCacheStatus?.state === "warm" && (!switched || !input.promptCacheStatus.inferred))
 		return { shouldRun: false, reason: "cache-warm" };
+	// A send-time cache expiry can fall inside a long reply. It says nothing about how long
+	// the user has been idle; only a deliberate model switch bypasses that delay.
+	const idleUntil =
+		input.lastAssistantActivityAt === undefined
+			? undefined
+			: input.lastAssistantActivityAt + idleTimeoutMs(settings.idleTimeoutSeconds);
+	if (!switched && idleUntil !== undefined && (input.nowMs ?? Date.now()) < idleUntil) {
+		return { shouldRun: false, reason: "below-timeout", idleUntil };
+	}
 	const kind = input.promptCacheStatus?.reason?.kind;
 	let coldReason: ColdReason;
 	if (switched) {
 		coldReason = "model-switch";
 	} else if (kind === "expired" || kind === "refresh-missed") {
 		coldReason = kind;
-	} else if (
-		input.lastAssistantTimestamp !== undefined &&
-		(input.nowMs ?? Date.now()) - input.lastAssistantTimestamp >= idleTimeoutMs(settings.idleTimeoutSeconds)
-	) {
+	} else if (idleUntil !== undefined) {
 		coldReason = "idle-timeout";
 	} else {
 		return { shouldRun: false, reason: "below-timeout" };

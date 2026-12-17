@@ -48,7 +48,7 @@ import type {
 	SteerOptions,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
-import type { PendingColdCompaction } from "./compaction/types";
+import type { ColdCompactionPreview } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
@@ -429,11 +429,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	abortRetry(): void;
 	/** Cancel an in-progress compaction. */
 	abortCompaction(reason?: unknown): void;
-	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
-	getPendingColdCompaction?(): PendingColdCompaction | undefined;
+	/** Preview pre-prompt idle compaction or its upcoming idle deadline. */
+	previewColdCompaction?(): ColdCompactionPreview | undefined;
 	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
 	cancelPendingColdCompaction?(): boolean;
-	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
+	/** The Spotlight access probe in flight, if any: its answer can change {@link previewColdCompaction}. */
 	spotlightAccessProbe?(): Promise<void> | undefined;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;

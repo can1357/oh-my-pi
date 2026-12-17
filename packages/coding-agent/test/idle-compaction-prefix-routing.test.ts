@@ -185,12 +185,12 @@ describe("prefix-aware idle compaction routing", () => {
 
 		const original = session.model!;
 		const other = getBundledModel("openai", "gpt-4o-mini")!;
-		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.previewColdCompaction()?.pending).toBeUndefined();
 		expect(session.cancelPendingColdCompaction()).toBe(false);
 
 		// Switching to another model exposes spotlight with the configured target.
 		await session.setModel(other);
-		expect(session.getPendingColdCompaction()).toMatchObject({
+		expect(session.previewColdCompaction()?.pending).toMatchObject({
 			method: "spotlight",
 			methods: ["spotlight", "shake"],
 			reason: "model-switch",
@@ -199,12 +199,12 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Switching back to the original model clears the pending preview.
 		await session.setModel(original);
-		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.previewColdCompaction()?.pending).toBeUndefined();
 
 		// Without Spotlight access, the preview falls back to shake.
 		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(false);
 		await session.setModel(other);
-		expect(session.getPendingColdCompaction()).toMatchObject({
+		expect(session.previewColdCompaction()?.pending).toMatchObject({
 			method: "shake",
 			methods: ["shake"],
 			reason: "model-switch",
@@ -213,21 +213,21 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Cancelling clears the pending preview and prevents the next user turn from compacting.
 		expect(session.cancelPendingColdCompaction()).toBe(true);
-		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.previewColdCompaction()?.pending).toBeUndefined();
 		expect(session.cancelPendingColdCompaction()).toBe(false);
 		await session.prompt("send without shaking");
 		expect(shake).not.toHaveBeenCalled();
 
 		// A fresh switch afterwards arms it again and runs when left uncancelled.
 		await session.setModel(original);
-		expect(session.getPendingColdCompaction()).toMatchObject({
+		expect(session.previewColdCompaction()?.pending).toMatchObject({
 			method: "shake",
 			reason: "model-switch",
 			targetTokens: 80_000,
 		});
 		await session.prompt("run shake on this switch");
 		expect(shake).toHaveBeenCalledTimes(1);
-		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.previewColdCompaction()?.pending).toBeUndefined();
 	});
 
 	describe("a submission queued after a model switch", () => {
@@ -271,7 +271,7 @@ describe("prefix-aware idle compaction routing", () => {
 				if (event.type === "agent_end") ended.resolve();
 			});
 			await session.setModel(other);
-			expect(session.getPendingColdCompaction()?.method).toBe("shake");
+			expect(session.previewColdCompaction()?.pending?.method).toBe("shake");
 
 			await session.steer("queued after the switch");
 			await withTimeout(ended.promise, 2_000, "the queued submission never ran");
@@ -281,7 +281,7 @@ describe("prefix-aware idle compaction routing", () => {
 			expect(shake).toHaveBeenCalledWith("elide", switchShake);
 			expect(mock.calls).toHaveLength(1);
 			expect(sentText(mock.calls[0]!.context.messages)).toContain("queued after the switch");
-			expect(session.getPendingColdCompaction()).toBeUndefined();
+			expect(session.previewColdCompaction()?.pending).toBeUndefined();
 		});
 
 		it("runs the model-switch pass before a running turn delivers a steer", async () => {
@@ -350,7 +350,7 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 
 		// Immediately pending on the resumed old session before switching models.
-		expect(session.getPendingColdCompaction()).toMatchObject({
+		expect(session.previewColdCompaction()?.pending).toMatchObject({
 			method: "spotlight",
 			methods: ["spotlight", "shake"],
 			reason: "idle-timeout",
@@ -359,7 +359,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Cancelling suppresses the cold-resume pass on the next user turn.
 		expect(session.cancelPendingColdCompaction()).toBe(true);
-		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.previewColdCompaction()?.pending).toBeUndefined();
 		await session.prompt("continue without compacting");
 		expect(shake).not.toHaveBeenCalled();
 	});
@@ -412,12 +412,12 @@ describe("prefix-aware idle compaction routing", () => {
 		it("previews the next method while probing, then Spotlight once the probe grants access", async () => {
 			const { session, probeSpy, answer, restore } = resumedSession();
 			try {
-				expect(session.getPendingColdCompaction()).toMatchObject({ method: "shake", methods: ["shake"] });
+				expect(session.previewColdCompaction()?.pending).toMatchObject({ method: "shake", methods: ["shake"] });
 				const probe = session.spotlightAccessProbe();
 				expect(probe).toBeDefined();
 				answer("granted");
 				await probe;
-				expect(session.getPendingColdCompaction()).toMatchObject({
+				expect(session.previewColdCompaction()?.pending).toMatchObject({
 					method: "spotlight",
 					methods: ["spotlight", "shake"],
 				});
@@ -520,7 +520,7 @@ describe("prefix-aware idle compaction routing", () => {
 		};
 
 		// 1) Warm cache: cold-resumption compaction MUST NOT fire.
-		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+		const cache = vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
 			state: "warm",
 			inferred: false,
 			tier: "long",
@@ -532,8 +532,8 @@ describe("prefix-aware idle compaction routing", () => {
 		await runUntilNetwork("warm followup");
 		expect(shakeSpy).not.toHaveBeenCalled();
 
-		// 2) Cold (expired) cache with Stencil auth: runs Spotlight with the user's followup query and emits a display-only marker.
-		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+		// Expiry alone cannot run Spotlight while the last attempt has only just settled.
+		cache.mockReturnValue({
 			state: "cold",
 			reason: { kind: "expired", at: Date.now() - 60_000 },
 			inferred: false,
@@ -543,14 +543,19 @@ describe("prefix-aware idle compaction routing", () => {
 			cachedTokens: 250_000,
 			nextTokens: 250_000,
 		});
-		await runUntilNetwork("cold followup after 2h");
+		await runUntilNetwork("too soon for cold-resume compaction");
+		expect(shakeSpy).not.toHaveBeenCalled();
+
+		// After a full idle interval, Spotlight uses the returning prompt as its query.
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 300_000);
+		await runUntilNetwork("cold followup");
 		expect(shakeSpy).toHaveBeenCalledTimes(1);
 		expect(shakeSpy).toHaveBeenCalledWith(
 			"elide",
 			expect.objectContaining({
 				useSpotlight: true,
 				requireSpotlight: true,
-				query: "cold followup after 2h",
+				query: "cold followup",
 			}),
 		);
 

@@ -98,6 +98,14 @@ export interface PendingColdCompaction {
 	readonly thresholdTokens: number;
 }
 
+/** What the composer can show now, or when to recheck after the idle delay. */
+export interface ColdCompactionPreview {
+	/** Compaction that a submission right now would run. */
+	pending?: PendingColdCompaction;
+	/** When the idle delay ends, if it is still blocking compaction. */
+	idleUntil?: number;
+}
+
 /** Mode selector for `AgentSession.shake`. */
 export type ShakeMode = "elide" | "images" | "thinking";
 

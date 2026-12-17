@@ -128,7 +128,7 @@ compaction:
 | `compaction.autoContinue` | `true` | Continues automatically after post-turn threshold maintenance. |
 | `compaction.idleEnabled` | `false` | Compacts while idle once context exceeds `idleThresholdTokens`. |
 | `compaction.idleThresholdTokens` | `200000` | Minimum context size for idle compaction. |
-| `compaction.idleTimeoutSeconds` | `300` | Idle delay before compacting (for a 1-hour prompt cache, compacts just before cache expiry instead). |
+| `compaction.idleTimeoutSeconds` | `300` | Minimum time after the last reply before cold-resume compaction. Also the idle-timer delay, unless a confirmed 1-hour cache sets the timing. |
 | `compaction.supersedeReads` | `true` | Prunes older copies of a file after it is read again. |
 | `compaction.dropUseless` | `true` | Elides consumed tool results flagged as uneventful (empty searches, timed-out waits). |
 | `compaction.handoffSaveToDisk` | `false` | Saves Markdown handoff files to session artifacts for *automatic* handoffs. |

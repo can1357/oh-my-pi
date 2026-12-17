@@ -127,7 +127,7 @@ describe("switch after an OpenAI remote compaction", () => {
 		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 		expect(latest?.type === "compaction" && latest.method).toBe("remote");
 		expect(countFacts(JSON.stringify(session.agent.state.messages))).toBe(160);
-		const pending = session.getPendingColdCompaction();
+		const pending = session.previewColdCompaction()?.pending;
 		expect(pending?.reason).toBe("model-switch");
 		expect(pending?.methods).toContain("shake");
 	});

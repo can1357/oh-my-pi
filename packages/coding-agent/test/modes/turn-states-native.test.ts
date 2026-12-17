@@ -223,9 +223,6 @@ describe("turn states", () => {
 
 	it("marks a cancellable compaction on the context meter on cold resume and model switch, cancelled by Backspace at offset 0 or a click", async () => {
 		const { mode, session } = harness;
-		session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: 1 });
-		session.sessionManager.appendMessage(message);
-		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		cfgCompactionIdleEnabled.set(session.settings, true);
 		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
 		cfgCompactionIdleThresholdTokens.set(session.settings, 1);
@@ -233,36 +230,40 @@ describe("turn states", () => {
 		session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
 		mode.eventController.subscribeToAgent();
 		new InputController(mode).setupKeyHandlers();
-		mode.syncComposerState();
 		await using ui = await nativeShell(mode.shell);
 
 		const meter = () => ui.node("meter", "context");
 		const cancelling = expect.objectContaining({ act: "compaction.cancel" });
-		// Old resumed session (timestamp: 10) is already marked before any model switch; the draft's line holds no chip.
-		expect(session.getPendingColdCompaction()).toMatchObject({
-			method: "shake",
-			reason: "idle-timeout",
-			targetTokens: 80_000,
-		});
-		expect(meter().p.marks).toContainEqual({
-			at: expect.any(Number),
-			icon: "context.shrink",
-			tone: "accent",
-			title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
-			act: "compaction.cancel",
-		});
-		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
+		vi.useFakeTimers();
+		try {
+			const now = Date.now();
+			session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: now - 312_600 });
+			session.sessionManager.appendMessage({ ...message, timestamp: now - 312_600, completedAt: now - 34_600 });
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			mode.syncComposerState();
+			expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
 
-		// Pressing Backspace at offset 0 cancels the pending cold-resume compaction and clears the mark.
-		mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
-		expect(session.getPendingColdCompaction()).toBeUndefined();
-		expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
+			vi.advanceTimersByTime(265_400);
+			expect(meter().p.marks).toContainEqual({
+				at: expect.any(Number),
+				icon: "context.shrink",
+				tone: "accent",
+				title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
+				act: "compaction.cancel",
+			});
+			expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
+
+			mode.composer.field.handlers.onKey?.({ id: "backspace", kind: "press", raw: "\x7f" });
+			expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
+		} finally {
+			vi.useRealTimers();
+		}
 
 		// Switching models afterwards re-arms it as a model-switch compaction; a click on the mark cancels that.
 		const other = getBundledModel("openai", "gpt-4o-mini")!;
 		await session.setModel(other);
 		await Promise.resolve();
-		expect(session.getPendingColdCompaction()).toMatchObject({
+		expect(session.previewColdCompaction()?.pending).toMatchObject({
 			method: "shake",
 			reason: "model-switch",
 			targetTokens: 80_000,
@@ -274,7 +275,7 @@ describe("turn states", () => {
 			}),
 		);
 		ui.send({ ev: "action", sf: ui.sf, id: meter().id, act: "compaction.cancel" });
-		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.previewColdCompaction()?.pending).toBeUndefined();
 		expect(meter().p.marks ?? []).not.toContainEqual(cancelling);
 	});
 });

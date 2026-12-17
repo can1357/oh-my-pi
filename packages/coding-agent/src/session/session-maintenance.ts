@@ -105,6 +105,7 @@ import type { ContextUsageBreakdown } from "./agent-session-types";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import {
 	canUseRemoteCompaction,
+	type ColdCompactionPreview,
 	type CompactionAvailabilityContext,
 	type CompactionMethod,
 	countShakenItems,
@@ -116,7 +117,6 @@ import {
 	type HandoffGenerationOptions,
 	type IdleCompactionGateDecision,
 	isCompactionMethodUsable,
-	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
@@ -3599,7 +3599,7 @@ export class SessionMaintenance {
 
 	/** Cancel any pending cold-resume or model-switch compaction for the next user turn. */
 	cancelPendingColdCompaction(): boolean {
-		const pending = this.getPendingColdCompaction();
+		const pending = this.previewColdCompaction()?.pending;
 		const hadSwitch = this.#modelBeforeSwitch !== undefined;
 		this.#modelBeforeSwitch = undefined;
 		if (!pending) return hadSwitch;
@@ -3635,7 +3635,7 @@ export class SessionMaintenance {
 
 	/**
 	 * The cold-resume idle gate for a user submission on `model`, shared by the composer preview
-	 * ({@link getPendingColdCompaction}) and the pre-prompt run so both decide alike. Passes the
+	 * ({@link previewColdCompaction}) and the pre-prompt run so both decide alike. Passes the
 	 * model's own compaction trigger when its threshold pass would compact this context, so a
 	 * switched submission runs the prefix-free methods first even below the idle threshold.
 	 */
@@ -3647,11 +3647,14 @@ export class SessionMaintenance {
 	): IdleCompactionGateDecision {
 		const storedTokens = this.#estimateStoredContextTokens();
 		const contextTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		const lastAssistant = this.#host.findLastAssistantMessage();
+		const nowMs = Date.now();
 		return evaluateIdleCompactionGate({
 			mode: "cold-resume",
 			model,
 			settings,
 			contextTokens,
+			nowMs,
 			// Only an account Spotlight is known to serve: a login alone would show (and start) an Auto-spotlight
 			// that a refused account then abandons for the next method. No probe when the order has no Spotlight.
 			spotlightAvailable:
@@ -3662,13 +3665,13 @@ export class SessionMaintenance {
 			...(shouldCompact(contextTokens, contextWindow, settings)
 				? { compactionTriggerTokens: resolveThresholdTokens(contextWindow, settings) }
 				: {}),
-			promptCacheStatus: this.#host.getPromptCacheStatus(),
-			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+			promptCacheStatus: this.#host.getPromptCacheStatus(nowMs),
+			lastAssistantActivityAt: lastAssistant?.completedAt ?? lastAssistant?.timestamp,
 		});
 	}
 
-	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
-	getPendingColdCompaction(): PendingColdCompaction | undefined {
+	/** Preview pre-prompt idle compaction or its upcoming idle deadline. */
+	previewColdCompaction(): ColdCompactionPreview | undefined {
 		const model = this.#model;
 		if (!model) return undefined;
 		const contextWindow = model.contextWindow ?? 0;
@@ -3682,9 +3685,13 @@ export class SessionMaintenance {
 			compactionSettings,
 			this.#hasOutstandingModelSwitch(model),
 		);
-		if (!decision.shouldRun || decision.mode !== "cold-resume") {
+		if (!decision.shouldRun) {
+			if (decision.reason === "below-timeout" && decision.idleUntil !== undefined) {
+				return { idleUntil: decision.idleUntil };
+			}
 			return undefined;
 		}
+		if (decision.mode !== "cold-resume") return undefined;
 		const method = decision.methods[0];
 		if (!method) return undefined;
 		const targetTokens =
@@ -3692,12 +3699,14 @@ export class SessionMaintenance {
 				? (compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS)
 				: undefined;
 		return {
-			method,
-			methods: decision.methods,
-			reason: decision.coldReason,
-			...(targetTokens !== undefined ? { targetTokens } : {}),
-			contextTokens: decision.contextTokens,
-			thresholdTokens: decision.thresholdTokens,
+			pending: {
+				method,
+				methods: decision.methods,
+				reason: decision.coldReason,
+				...(targetTokens !== undefined ? { targetTokens } : {}),
+				contextTokens: decision.contextTokens,
+				thresholdTokens: decision.thresholdTokens,
+			},
 		};
 	}
 
@@ -3795,7 +3804,7 @@ export class SessionMaintenance {
 
 	/**
 	 * Run the deferred prefix-free pass (`spotlight`, `shake`, `smolscan`, `snapcompact`) a user submission owes on
-	 * cold resumption or a model switch — what {@link getPendingColdCompaction} previews — with the submission's
+	 * cold resumption or a model switch — what {@link previewColdCompaction} previews — with the submission's
 	 * text as the query, under the idle timer's trigger and threshold gate. `midRun` runs it at a live run's turn
 	 * boundary: the finished turn is persisted first and the compacted history spliced into the loop's array.
 	 * Returns whether the pass ran.

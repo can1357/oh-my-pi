@@ -27,7 +27,7 @@ const settings: CompactionSettings = {
 };
 const base = { model: undefined, settings, contextTokens: 100, nowMs };
 const timer = { ...base, mode: "idle-timer" } as const;
-const resume = { ...base, mode: "cold-resume", isUserTurn: true, lastAssistantTimestamp: nowMs - 300_000 } as const;
+const resume = { ...base, mode: "cold-resume", isUserTurn: true, lastAssistantActivityAt: nowMs - 300_000 } as const;
 const warm: PromptCacheStatus = {
 	state: "warm",
 	tier: "long",
@@ -141,10 +141,27 @@ describe("idle compaction gate", () => {
 			expect(
 				evaluateIdleCompactionGate({
 					...resume,
-					lastAssistantTimestamp: undefined,
+					lastAssistantActivityAt: undefined,
 					promptCacheStatus: { ...warm, state: "cold", reason },
 				}),
 			).toMatchObject({ shouldRun: true, coldReason: reason.kind });
+		});
+	}
+
+	for (const reason of [{ kind: "expired", at: nowMs }, { kind: "refresh-missed" }] as const) {
+		it(`waits for a full idle interval after a reply even when the cache is ${reason.kind}`, () => {
+			const completedAt = nowMs - 34_600;
+			const idleUntil = completedAt + 300_000;
+			const input = {
+				...resume,
+				lastAssistantActivityAt: completedAt,
+				promptCacheStatus: { ...warm, state: "cold", reason } satisfies PromptCacheStatus,
+			};
+			expect(evaluateIdleCompactionGate(input)).toEqual({ shouldRun: false, reason: "below-timeout", idleUntil });
+			expect(evaluateIdleCompactionGate({ ...input, nowMs: idleUntil })).toMatchObject({
+				shouldRun: true,
+				coldReason: reason.kind,
+			});
 		});
 	}
 
@@ -160,7 +177,7 @@ describe("idle compaction gate", () => {
 	});
 
 	it("runs only prefix-free methods on a switched user submission, even before a persistent target has cached anything", () => {
-		const switched = { ...resume, model: persistent, lastAssistantTimestamp: nowMs, modelSwitched: true };
+		const switched = { ...resume, model: persistent, lastAssistantActivityAt: nowMs, modelSwitched: true };
 		expect(evaluateIdleCompactionGate(switched)).toMatchObject({
 			shouldRun: true,
 			methods: ["shake"],
@@ -193,13 +210,14 @@ describe("idle compaction gate", () => {
 	for (const promptCacheStatus of [modelSwitch, undefined]) {
 		it(`${promptCacheStatus ? "a stale model cache mismatch" : "an unknown cache status"} alone requires a full idle interval`, () => {
 			const input = { ...resume, promptCacheStatus };
-			expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: undefined })).toEqual({
+			expect(evaluateIdleCompactionGate({ ...input, lastAssistantActivityAt: undefined })).toEqual({
 				shouldRun: false,
 				reason: "below-timeout",
 			});
-			expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: nowMs - 299_999 })).toEqual({
+			expect(evaluateIdleCompactionGate({ ...input, lastAssistantActivityAt: nowMs - 299_999 })).toEqual({
 				shouldRun: false,
 				reason: "below-timeout",
+				idleUntil: nowMs + 1,
 			});
 			expect(evaluateIdleCompactionGate(input)).toMatchObject({ shouldRun: true, coldReason: "idle-timeout" });
 		});

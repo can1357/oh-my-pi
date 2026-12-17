@@ -158,6 +158,7 @@ The automatic paths are intentionally different:
    - While the pass rewrites history, prompts, turn-starting custom messages, IRC wakes and background-result deliveries wait for it to finish and then run on the compacted context.
    - Uses `reason: "idle"` and does not auto-continue afterward.
    - Methods that do not need a warm prefix (`spotlight`, `shake`, `smolscan`, `snapcompact`) run before a returning user's next submission, not on the timer. Switching models also checks these methods at the next user submission without waiting for the idle timeout, so a switch onto a model whose window cannot hold the context lands at once and compacts there, then falls through to the threshold pass if the context still does not fit. The idle threshold still applies, except that a switched submission the target's own threshold pass would compact runs from that lower trigger: that pass compacts anyway, and prefix-free methods suit the cold target better. Switching back before submitting cancels the switch trigger. A submission sent while the agent is still running counts too: the pass runs before the queued message goes out, at the next turn boundary or after an interrupt.
+   - On cold resumption, `compaction.idleTimeoutSeconds` counts from the end of the last assistant reply. Estimated cache expiry alone cannot trigger compaction during that idle delay.
 
 ### Payload-rejection guard
 
@@ -565,7 +566,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `task.agentCompactionThresholdOverrides` = `{}`; exact-name task/eval agent → token count (`90000`) or percentage (`"80%"`) replacing both thresholds for that agent only. See [Settings](./settings.md#context-compaction-and-memory).
 - `compaction.idleEnabled` = `true`
 - `compaction.idleThresholdTokens` = `200000`
-- `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
+- `compaction.idleTimeoutSeconds` = `300` (minimum quiet time before cold-resume compaction; also the idle-timer delay unless a confirmed 1h prompt-cache entry sets the timing)
 - `compaction.supersedeReads` = `true`
 - `compaction.dropUseless` = `true`
 - `snapcompact.systemPrompt` = `"none"` (`"agents-md"` and `"all"` opt into transient system-prompt imaging)
