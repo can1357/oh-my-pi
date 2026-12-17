@@ -310,7 +310,7 @@ impl Drop for Overlay {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::desktop::cursor) mod tests {
 	use super::*;
 	use crate::desktop::cursor::Registered;
 

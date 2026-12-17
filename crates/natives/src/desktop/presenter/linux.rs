@@ -27,12 +27,8 @@ pub(super) fn abilities(server: Option<&str>) -> Abilities {
 	}
 }
 
-pub(super) fn raster(a: &Anchor) -> (u32, u32) {
-	if use_wayland(None) {
-		wayland::raster(a)
-	} else {
-		x11::raster(a)
-	}
+pub(super) const fn raster(a: &Anchor) -> (u32, u32) {
+	(a.bounds.width, a.bounds.height)
 }
 
 pub(super) enum Native {

@@ -120,34 +120,6 @@ struct Anchor {
 	bounds:         Rect, // actual observed region, not necessarily the whole window
 }
 
-fn wayland_output_for_rect(part: Rect) -> (u32, Rect, f64) {
-	#[cfg(target_os = "linux")]
-	{
-		let outputs = crate::desktop::linux::wayland::layer::outputs();
-		let to_rect = |o: &crate::desktop::linux::wayland::layer::OutputInfo| Rect {
-			x:      o.x,
-			y:      o.y,
-			width:  o.width,
-			height: o.height,
-		};
-		let overlap = |a: Rect, b: Rect| {
-			let x1 = i64::from(a.x).max(i64::from(b.x));
-			let y1 = i64::from(a.y).max(i64::from(b.y));
-			let x2 = (i64::from(a.x) + i64::from(a.width)).min(i64::from(b.x) + i64::from(b.width));
-			let y2 = (i64::from(a.y) + i64::from(a.height)).min(i64::from(b.y) + i64::from(b.height));
-			x1 < x2 && y1 < y2
-		};
-		if let Some(out) = outputs
-			.iter()
-			.find(|o| to_rect(o).contains(part))
-			.or_else(|| outputs.iter().find(|o| overlap(to_rect(o), part)))
-		{
-			return (out.id, to_rect(out), f64::from(out.scale.max(1)));
-		}
-	}
-	(0, part, 1.0)
-}
-
 impl Anchor {
 	fn resolve(
 		target: &Target,
@@ -163,13 +135,6 @@ impl Anchor {
 			id.parse().map_err(|_| {
 				DesktopError::unsupported("target does not have a native presenter identity")
 			})
-		};
-		let wayland_numeric = |id: &str| -> CoreResult<u32> {
-			if wayland {
-				Ok(id.parse().unwrap_or(0))
-			} else {
-				numeric(id)
-			}
 		};
 		let (window, bounds, display_id, display_bounds, scale) = match target {
 			Target::Window(id) => {
@@ -188,17 +153,21 @@ impl Anchor {
 					));
 				}
 				let mut matches = displays.iter().filter(|d| display_rect(d).contains(part));
-				let matched = matches.next().filter(|_| matches.next().is_none());
-				let (disp_id, disp_bounds, scale) = if let Some(d) = matched {
-					(wayland_numeric(&d.id)?, display_rect(d), d.scale)
-				} else if wayland {
-					wayland_output_for_rect(part)
-				} else {
-					return Err(DesktopError::unsupported(
-						"presenter needs an observed region on one unambiguous display",
-					));
-				};
-				(Some((wayland_numeric(id)?, pid, full)), part, disp_id, disp_bounds, scale)
+				let display = matches
+					.next()
+					.filter(|_| matches.next().is_none())
+					.ok_or_else(|| {
+						DesktopError::unsupported(
+							"presenter needs an observed region on one unambiguous display",
+						)
+					})?;
+				(
+					Some((numeric(id)?, pid, full)),
+					part,
+					numeric(&display.id)?,
+					display_rect(display),
+					display.scale,
+				)
 			},
 			Target::Display(key) => {
 				let id = key.strip_prefix("display:").unwrap_or("");
@@ -215,13 +184,11 @@ impl Anchor {
 							"presenter display is no longer in the observation",
 						)
 					})?;
-				(
-					None,
-					display_rect(display),
-					wayland_numeric(&display.id)?,
-					display_rect(display),
-					display.scale,
-				)
+				// Wayland portal displays use non-numeric ids (e.g.
+				// `wayland-portal-0`) and Wayland's presenter matches outputs by
+				// logical bounds, not `Anchor.display`.
+				let disp_id = if wayland { 0 } else { numeric(&display.id)? };
+				(None, display_rect(display), disp_id, display_rect(display), display.scale)
 			},
 			Target::Desktop => {
 				return Err(DesktopError::unsupported(
@@ -667,25 +634,6 @@ mod tests {
 		);
 		let full = FrameGeometry::for_window(&window, 150, 100);
 		assert!(Anchor::resolve(&target, &full, Some(&window), &[display], None).is_err());
-	}
-	#[test]
-	fn wayland_atspi_window_resolves_without_displays() {
-		let window = DesktopWindow {
-			id:      "atspi::1.2:/org/a11y/atspi/accessible/1".into(),
-			app:     "demo".into(),
-			title:   "Demo".into(),
-			pid:     Some(42),
-			x:       100,
-			y:       200,
-			width:   640,
-			height:  480,
-			focused: true,
-		};
-		let frame = FrameGeometry::for_window(&window, 640, 480);
-		let target = Target::Window(window.id.clone());
-		let anchor = Anchor::resolve(&target, &frame, Some(&window), &[], Some("wayland")).unwrap();
-		assert_eq!(anchor.bounds, Rect { x: 100, y: 200, width: 640, height: 480 });
-		assert_eq!(anchor.window.map(|(id, pid, _)| (id, pid)), Some((0, 42)));
 	}
 	#[test]
 	fn presentation_cannot_begin_until_last_capture_finishes() {

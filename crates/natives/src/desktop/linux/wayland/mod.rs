@@ -433,15 +433,8 @@ impl Backend for WaylandBackend {
 		Ok(windows.into_iter().map(|entry| entry.window).collect())
 	}
 
-	/// AT-SPI window PIDs are resolved via `GetConnectionUnixProcessID` on the
-	/// local session a11y bus (server-attested by the bus daemon). Remote viewer
-	/// inspection itself remains disabled on Wayland.
-	fn viewer_owner_pid(&mut self, id: &str) -> CoreResult<u32> {
-		let window = self.canvas_window(id)?;
-		window
-			.pid
-			.filter(|pid| *pid != 0)
-			.ok_or_else(|| DesktopError::unsupported("no server-attested viewer owner"))
+	fn is_wayland(&self) -> bool {
+		true
 	}
 
 	fn missing_window(&self, target: &Target) -> Option<DesktopError> {

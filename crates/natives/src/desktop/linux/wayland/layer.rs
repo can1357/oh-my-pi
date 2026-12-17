@@ -5,12 +5,9 @@
 //! `libwayland-client` system linkage (pure-Rust socket backend).
 
 use std::{
-	fs::{File, OpenOptions},
+	fs::File,
 	os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-	sync::{
-		LazyLock,
-		atomic::{AtomicU64, Ordering},
-	},
+	sync::LazyLock,
 	time::Duration,
 };
 
@@ -43,29 +40,22 @@ use crate::desktop::{CoreResult, DesktopError};
 /// the screen.
 const REPAINT: Duration = Duration::from_millis(20);
 
-static SHM_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 fn werr(e: impl std::fmt::Display) -> DesktopError {
 	DesktopError::window_unavailable(format!("Wayland layer overlay: {e}"))
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct OutputInfo {
-	pub id:     u32,
-	#[allow(dead_code, reason = "Wayland output name is part of OutputInfo")]
-	pub name:   String,
 	pub x:      i32,
 	pub y:      i32,
 	pub width:  u32,
 	pub height: u32,
-	pub scale:  i32,
 }
 
 struct OutputEntry {
 	id:           u32,
 	wl_output:    WlOutput,
 	xdg_output:   Option<ZxdgOutputV1>,
-	name:         String,
 	wl_x:         i32,
 	wl_y:         i32,
 	wl_width:     u32,
@@ -75,7 +65,17 @@ struct OutputEntry {
 	logical_size: Option<(u32, u32)>,
 }
 
-impl OutputEntry {
+struct OutputMetrics {
+	wl_x:         i32,
+	wl_y:         i32,
+	wl_width:     u32,
+	wl_height:    u32,
+	scale:        i32,
+	logical_pos:  Option<(i32, i32)>,
+	logical_size: Option<(u32, u32)>,
+}
+
+impl OutputMetrics {
 	fn to_info(&self) -> OutputInfo {
 		let scale = self.scale.max(1);
 		let (x, y) = self.logical_pos.unwrap_or((self.wl_x, self.wl_y));
@@ -83,7 +83,22 @@ impl OutputEntry {
 			let s = scale as u32;
 			(self.wl_width / s, self.wl_height / s)
 		});
-		OutputInfo { id: self.id, name: self.name.clone(), x, y, width, height, scale }
+		OutputInfo { x, y, width, height }
+	}
+}
+
+impl OutputEntry {
+	fn to_info(&self) -> OutputInfo {
+		OutputMetrics {
+			wl_x:         self.wl_x,
+			wl_y:         self.wl_y,
+			wl_width:     self.wl_width,
+			wl_height:    self.wl_height,
+			scale:        self.scale,
+			logical_pos:  self.logical_pos,
+			logical_size: self.logical_size,
+		}
+		.to_info()
 	}
 }
 
@@ -96,6 +111,7 @@ struct State {
 	configured:         bool,
 	closed:             bool,
 	buffer_busy:        [bool; 2],
+	outputs_changed:    bool,
 }
 
 impl State {
@@ -109,6 +125,7 @@ impl State {
 			configured:         false,
 			closed:             false,
 			buffer_busy:        [false; 2],
+			outputs_changed:    false,
 		}
 	}
 
@@ -165,7 +182,6 @@ impl Dispatch<WlRegistry, ()> for State {
 						id: name,
 						wl_output,
 						xdg_output: None,
-						name: String::new(),
 						wl_x: 0,
 						wl_y: 0,
 						wl_width: 0,
@@ -297,9 +313,6 @@ impl Dispatch<WlOutput, u32> for State {
 			wl_output::Event::Scale { factor } => {
 				entry.scale = factor.max(1);
 			},
-			wl_output::Event::Name { name } if entry.name.is_empty() => {
-				entry.name = name;
-			},
 			_ => {},
 		}
 	}
@@ -332,12 +345,11 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
 		match event {
 			zxdg_output_v1::Event::LogicalPosition { x, y } => {
 				entry.logical_pos = Some((x, y));
+				state.outputs_changed = true;
 			},
 			zxdg_output_v1::Event::LogicalSize { width, height } => {
 				entry.logical_size = Some((width.max(0) as u32, height.max(0) as u32));
-			},
-			zxdg_output_v1::Event::Name { name } => {
-				entry.name = name;
+				state.outputs_changed = true;
 			},
 			_ => {},
 		}
@@ -434,39 +446,35 @@ pub(crate) fn outputs() -> Vec<OutputInfo> {
 	state.outputs.iter().map(OutputEntry::to_info).collect()
 }
 
-/// True when a portal display geometry maps unambiguously to a single Wayland
-/// output (either the compositor has exactly one output, or exactly one
-/// `xdg-output` matches the display's logical rect).
-pub(crate) fn has_unambiguous_output(x: i32, y: i32, width: u32, height: u32) -> bool {
-	let outs = outputs();
-	if outs.len() == 1 {
-		return true;
-	}
+fn matches_unambiguous_output(
+	outs: &[OutputInfo],
+	x: i32,
+	y: i32,
+	width: u32,
+	height: u32,
+) -> bool {
 	let mut matches = outs
 		.iter()
 		.filter(|o| o.x == x && o.y == y && o.width == width && o.height == height);
 	matches.next().is_some() && matches.next().is_none()
 }
 
+/// True when a portal display geometry matches exactly one Wayland output's
+/// logical rect.
+pub(crate) fn has_unambiguous_output(x: i32, y: i32, width: u32, height: u32) -> bool {
+	let outs = outputs();
+	matches_unambiguous_output(&outs, x, y, width, height)
+}
+
 fn create_shm_file(len: usize) -> CoreResult<File> {
 	// SAFETY: static NUL-terminated name and valid flags for `memfd_create`.
 	let fd = unsafe { libc::memfd_create(c"omp-wayland-shm".as_ptr(), libc::MFD_CLOEXEC) };
-	let file = if fd >= 0 {
-		// SAFETY: `memfd_create` returned a fresh owned file descriptor.
-		let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-		File::from(owned)
-	} else {
-		let seq = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-		let path = std::env::temp_dir().join(format!("omp-wayland-shm-{}-{seq}", std::process::id()));
-		let file = OpenOptions::new()
-			.read(true)
-			.write(true)
-			.create_new(true)
-			.open(&path)
-			.map_err(werr)?;
-		let _ = std::fs::remove_file(&path);
-		file
-	};
+	if fd < 0 {
+		return Err(werr(std::io::Error::last_os_error()));
+	}
+	// SAFETY: `memfd_create` returned a fresh owned file descriptor.
+	let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+	let file = File::from(owned);
 	file.set_len(len as u64).map_err(werr)?;
 	Ok(file)
 }
@@ -519,12 +527,16 @@ pub(crate) struct LayerWindow {
 	surface:         WlSurface,
 	layer_surface:   ZwlrLayerSurfaceV1,
 	buffers:         [ShmBuffer; 2],
-	canvas:          Vec<u8>,
+	last_slot:       Option<usize>,
+	prev_damage:     Vec<(u32, u32, u32, u32)>,
 	width:           u32,
 	height:          u32,
 	x:               i32,
 	y:               i32,
+	top:             i32,
+	left:            i32,
 	output_id:       Option<u32>,
+	expected_output: Option<OutputInfo>,
 	namespace:       String,
 	visible:         bool,
 	needs_configure: bool,
@@ -561,9 +573,9 @@ impl LayerWindow {
 		surface.set_input_region(Some(&empty_region));
 		empty_region.destroy();
 
-		let (output_id, wl_output, top, left) = match state.find_output(x, y) {
-			Some((id, info, out)) => (Some(id), Some(out), y - info.y, x - info.x),
-			None => (None, None, y, x),
+		let (output_id, expected_output, wl_output, top, left) = match state.find_output(x, y) {
+			Some((id, info, out)) => (Some(id), Some(info.clone()), Some(out), y - info.y, x - info.x),
+			None => (None, None, None, y, x),
 		};
 
 		let layer_surface = Self::create_layer_surface(
@@ -579,11 +591,8 @@ impl LayerWindow {
 			&mut event_queue,
 			&mut state,
 		)?;
-
 		let buf0 = ShmBuffer::new(&shm, &qh, width, height, 0)?;
 		let buf1 = ShmBuffer::new(&shm, &qh, width, height, 1)?;
-		let canvas = vec![0u8; width as usize * height as usize * 4];
-
 		Ok(Self {
 			conn,
 			event_queue,
@@ -592,12 +601,16 @@ impl LayerWindow {
 			surface,
 			layer_surface,
 			buffers: [buf0, buf1],
-			canvas,
+			last_slot: None,
+			prev_damage: Vec::new(),
 			width,
 			height,
 			x,
 			y,
+			top,
+			left,
 			output_id,
+			expected_output,
 			namespace: namespace.to_owned(),
 			visible: false,
 			needs_configure: false,
@@ -696,9 +709,12 @@ impl LayerWindow {
 		if self.x == x && self.y == y {
 			return Ok(());
 		}
-		let (target_output_id, wl_output, top, left) = match self.state.find_output(x, y) {
-			Some((id, info, out)) => (Some(id), Some(out), y - info.y, x - info.x),
-			None => (None, None, y, x),
+		let (target_output_id, expected_output, wl_output, top, left) = match self
+			.state
+			.find_output(x, y)
+		{
+			Some((id, info, out)) => (Some(id), Some(info.clone()), Some(out), y - info.y, x - info.x),
+			None => (None, None, None, y, x),
 		};
 		if target_output_id == self.output_id {
 			self.layer_surface.set_margin(top, 0, 0, left);
@@ -740,37 +756,65 @@ impl LayerWindow {
 			self.surface = surface;
 			self.layer_surface = layer_surface;
 			self.output_id = target_output_id;
+			self.expected_output = expected_output;
 			self.visible = false;
 			self.needs_configure = false;
 		}
 		self.x = x;
 		self.y = y;
+		self.top = top;
+		self.left = left;
 		Ok(())
 	}
 
-	fn pick_buffer(&mut self) -> usize {
+	fn pick_buffer(&mut self) -> Option<usize> {
 		if !self.state.buffer_busy[0] {
-			return 0;
+			return Some(0);
 		}
 		if !self.state.buffer_busy[1] {
-			return 1;
+			return Some(1);
 		}
 		let _ = self.pump();
-		if self.state.buffer_busy[0] {
-			usize::from(!self.state.buffer_busy[1])
+		if !self.state.buffer_busy[0] {
+			Some(0)
+		} else if !self.state.buffer_busy[1] {
+			Some(1)
 		} else {
-			0
+			None
+		}
+	}
+
+	fn wait_for_buffer(&mut self) -> CoreResult<usize> {
+		loop {
+			if let Some(slot) = self.pick_buffer() {
+				return Ok(slot);
+			}
+			if self.state.closed {
+				return Err(werr("compositor closed layer surface"));
+			}
+			self
+				.event_queue
+				.blocking_dispatch(&mut self.state)
+				.map_err(werr)?;
 		}
 	}
 
 	/// Re-run the `zwlr_layer_surface_v1` configure handshake after a
 	/// null-buffer unmap (`hide`) so strict compositors (`KWin`, newer wlroots)
-	/// accept the next buffer attach without a protocol error.
+	/// accept the next buffer attach without a protocol error. Restores the
+	/// full layer role state that layer-shell resets to defaults after unmap.
 	fn ensure_configured(&mut self) -> CoreResult<()> {
 		if !self.needs_configure {
 			return Ok(());
 		}
 		self.state.configured = false;
+		self.layer_surface.set_size(self.width, self.height);
+		self.layer_surface.set_anchor(Anchor::Top | Anchor::Left);
+		self.layer_surface.set_exclusive_zone(-1);
+		self
+			.layer_surface
+			.set_keyboard_interactivity(KeyboardInteractivity::None);
+		self.layer_surface.set_margin(self.top, 0, 0, self.left);
 		self.surface.commit();
 		self.event_queue.roundtrip(&mut self.state).map_err(werr)?;
 		if self.state.closed {
@@ -792,9 +836,15 @@ impl LayerWindow {
 			return Err(werr("pixel buffer size does not match surface dimensions"));
 		}
 		self.ensure_configured()?;
-		let slot = self.pick_buffer();
+		// Skip intermediate frames when the compositor still holds both buffers
+		// so we never write into an unreleased `wl_buffer`.
+		let Some(slot) = self.pick_buffer() else {
+			return Ok(());
+		};
 		self.buffers[slot].mmap[..expected].copy_from_slice(bgra_pixels);
 		self.state.buffer_busy[slot] = true;
+		self.last_slot = Some(slot);
+		self.prev_damage.clear();
 		self.surface.attach(Some(&self.buffers[slot].buffer), 0, 0);
 		self
 			.surface
@@ -813,7 +863,30 @@ impl LayerWindow {
 			return Ok(());
 		}
 		self.ensure_configured()?;
+		let slot = self.wait_for_buffer()?;
 		let stride = self.width as usize * 4;
+		// When switching to the alternate double-buffer slot, replay only the
+		// previous frame's damaged rects from the last committed buffer so we
+		// avoid a shadow buffer and full-surface copies.
+		if let Some(prev) = self.last_slot
+			&& prev != slot
+		{
+			let (first, second) = self.buffers.split_at_mut(1);
+			let (src_buf, dst_buf) = if prev == 0 {
+				(&first[0].mmap, &mut second[0].mmap)
+			} else {
+				(&second[0].mmap, &mut first[0].mmap)
+			};
+			for &(px, py, pw, ph) in &self.prev_damage {
+				let row_bytes = pw as usize * 4;
+				for row in 0..ph as usize {
+					let offset = (py as usize + row) * stride + px as usize * 4;
+					dst_buf[offset..offset + row_bytes]
+						.copy_from_slice(&src_buf[offset..offset + row_bytes]);
+				}
+			}
+		}
+		self.prev_damage.clear();
 		for &(px, py, pw, ph, data) in patches {
 			if px + pw > self.width
 				|| py + ph > self.height
@@ -824,17 +897,17 @@ impl LayerWindow {
 				));
 			}
 			let row_bytes = pw as usize * 4;
+			let dst = &mut self.buffers[slot].mmap;
 			for row in 0..ph as usize {
 				let src_start = row * row_bytes;
 				let dst_start = (py as usize + row) * stride + px as usize * 4;
-				self.canvas[dst_start..dst_start + row_bytes]
+				dst[dst_start..dst_start + row_bytes]
 					.copy_from_slice(&data[src_start..src_start + row_bytes]);
 			}
+			self.prev_damage.push((px, py, pw, ph));
 		}
-		let slot = self.pick_buffer();
-		let expected = self.canvas.len();
-		self.buffers[slot].mmap[..expected].copy_from_slice(&self.canvas);
 		self.state.buffer_busy[slot] = true;
+		self.last_slot = Some(slot);
 		self.surface.attach(Some(&self.buffers[slot].buffer), 0, 0);
 		if self.visible {
 			for &(px, py, pw, ph, _) in patches {
@@ -853,6 +926,22 @@ impl LayerWindow {
 		Ok(())
 	}
 
+	pub(crate) fn output_changed(&self) -> bool {
+		if self.state.outputs_changed {
+			return true;
+		}
+		let Some(expected) = &self.expected_output else {
+			return false;
+		};
+		let Some((_, current, _)) = self.state.find_output(self.x, self.y) else {
+			return true;
+		};
+		current.x != expected.x
+			|| current.y != expected.y
+			|| current.width != expected.width
+			|| current.height != expected.height
+	}
+
 	pub(crate) fn hide(&mut self) {
 		if !self.visible {
 			return;
@@ -868,6 +957,14 @@ impl LayerWindow {
 
 impl Drop for LayerWindow {
 	fn drop(&mut self) {
+		if self.visible {
+			self.surface.attach(None, 0, 0);
+			self.surface.commit();
+			let _ = self.conn.flush();
+			let _ = self.event_queue.roundtrip(&mut self.state);
+			std::thread::sleep(REPAINT);
+			self.visible = false;
+		}
 		self.layer_surface.destroy();
 		self.surface.destroy();
 		for buf in &self.buffers {
@@ -875,5 +972,59 @@ impl Drop for LayerWindow {
 			buf.pool.destroy();
 		}
 		let _ = self.conn.flush();
+		let _ = self.event_queue.roundtrip(&mut self.state);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{OutputInfo, OutputMetrics, matches_unambiguous_output};
+
+	#[test]
+	fn output_metrics_prefers_xdg_logical_geometry() {
+		let info = OutputMetrics {
+			wl_x:         0,
+			wl_y:         0,
+			wl_width:     3840,
+			wl_height:    2160,
+			scale:        2,
+			logical_pos:  Some((1920, 0)),
+			logical_size: Some((1742, 980)),
+		}
+		.to_info();
+		assert_eq!((info.x, info.y, info.width, info.height), (1920, 0, 1742, 980));
+	}
+
+	#[test]
+	fn output_metrics_falls_back_to_wl_output_mode_divided_by_scale() {
+		let info = OutputMetrics {
+			wl_x:         100,
+			wl_y:         200,
+			wl_width:     2560,
+			wl_height:    1440,
+			scale:        2,
+			logical_pos:  None,
+			logical_size: None,
+		}
+		.to_info();
+		assert_eq!((info.x, info.y, info.width, info.height), (100, 200, 1280, 720));
+	}
+
+	#[test]
+	fn unambiguous_output_requires_exact_rect_match_even_on_single_output() {
+		let single = [OutputInfo { x: 0, y: 0, width: 1742, height: 980 }];
+		assert!(matches_unambiguous_output(&single, 0, 0, 1742, 980));
+		// Region or virtual-monitor share on a single-output host must not pass.
+		assert!(!matches_unambiguous_output(&single, 100, 100, 800, 600));
+		assert!(!matches_unambiguous_output(&single, 0, 0, 1920, 1080));
+
+		let dual = [OutputInfo { x: 0, y: 0, width: 1920, height: 1080 }, OutputInfo {
+			x:      1920,
+			y:      0,
+			width:  1920,
+			height: 1080,
+		}];
+		assert!(matches_unambiguous_output(&dual, 1920, 0, 1920, 1080));
+		assert!(!matches_unambiguous_output(&dual, 0, 1080, 1920, 1080));
 	}
 }

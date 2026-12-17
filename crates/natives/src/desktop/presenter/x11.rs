@@ -409,10 +409,6 @@ impl Drop for Shown {
 	}
 }
 
-pub(super) const fn raster(a: &Anchor) -> (u32, u32) {
-	(a.bounds.width, a.bounds.height)
-}
-
 pub(in crate::desktop::presenter) struct Native(UiThread);
 impl Native {
 	pub(super) fn open(

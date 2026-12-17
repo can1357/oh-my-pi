@@ -10,10 +10,6 @@ pub(super) fn available(server: Option<&str>) -> bool {
 	server.is_none_or(|s| s == "wayland") && layer::available()
 }
 
-pub(super) const fn raster(a: &Anchor) -> (u32, u32) {
-	(a.bounds.width, a.bounds.height)
-}
-
 struct Shown {
 	window: LayerWindow,
 	_lease: std::fs::File,
@@ -51,7 +47,7 @@ impl Native {
 					LayerWindow::open(a.bounds.x, a.bounds.y, raster.0, raster.1, "omp-overlay")?;
 				Ok(Shown { window, _lease: lease })
 			},
-			|s| s.window.pump() && !s.window.is_closed(),
+			|s| s.window.pump() && !s.window.is_closed() && !s.window.output_changed(),
 			|s, frame| s.apply(frame).is_ok(),
 			None,
 		)

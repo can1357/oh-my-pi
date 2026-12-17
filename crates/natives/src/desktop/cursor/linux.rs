@@ -7,6 +7,8 @@ mod wayland;
 #[path = "x11.rs"]
 mod x11;
 pub(super) use x11::WindowId;
+#[cfg(test)]
+pub(super) use x11::tests;
 pub(in crate::desktop) use x11::{ServerId, owns_window};
 
 fn use_wayland(backend: Option<&str>) -> bool {
