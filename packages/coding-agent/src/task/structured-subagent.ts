@@ -85,12 +85,12 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
-	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
+	perCallModelSetting,
 } from "./settings";
 import type { PerCallModelGrants } from "./model-approval";
-import { PerCallModelError, resolvePerCallModel } from "./spawnable-models";
+import { offlineSpawnProvider, PerCallModelError, resolvePerCallModel } from "./spawnable-models";
 
 /** A selected schema paired with its source and enforcement mode. */
 export interface StructuredSubagentSchemaResolution {
@@ -351,11 +351,7 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 /** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
 function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
 	if (perCallModelEnabled(settings, invocationKind)) return undefined;
-	const mode = cfgTaskPerCallModel.get(settings);
-	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
-	// Project settings can turn the gate off but never on, so name both values when they differ.
-	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
-	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). Omit model to use the agent's configured model.`;
+	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${perCallModelSetting(settings)}). Omit model to use the agent's configured model.`;
 }
 
 /**
@@ -367,8 +363,8 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 	return Array.isArray(model) && model.length === 0 ? undefined : model;
 }
 
-/** A role preset: `smol`, `@smol` or legacy `pi/smol`, optionally followed by `:level`. */
-const ROLE_PRESET_SELECTOR = /^(?:@|pi\/)?[^\s/@,*?[\]{}:]+(?::[^\s/@,*?[\]{}:]+)?$/;
+/** A role preset: `smol`, `@smol`, legacy `pi/smol` or the default preset `*`, optionally followed by `:level`. */
+const ROLE_PRESET_SELECTOR = /^(?:(?:@|pi\/)?[^\s/@,*?[\]{}:]+|\*)(?::[^\s/@,*?[\]{}:]+)?$/;
 /** One exact `provider/model-id[@upstream][:level]` selector. */
 const EXACT_MODEL_SELECTOR = /^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/;
 
@@ -438,8 +434,10 @@ async function preflightPerCallModel(
 	if (modelRegistry.isBackgroundRefreshPending()) await modelRegistry.awaitBackgroundRefresh();
 	try {
 		// `default` (and an unset `task`) stand for the caller's model, as in agent frontmatter.
-		const sessionModel = request.session.getActiveModelString?.() ?? request.session.getModelString?.();
-		const resolution = resolvePerCallModel(requested, settings, modelRegistry, sessionModel);
+		const { session } = request;
+		const sessionModel = session.getActiveModelString?.() ?? session.getModelString?.();
+		const offlineProvider = offlineSpawnProvider(settings, session.getActiveModel?.()?.provider);
+		const resolution = resolvePerCallModel(requested, settings, modelRegistry, sessionModel, offlineProvider);
 		return { grants: { settings, agentName: agent.name }, selector: resolution.selector };
 	} catch (error) {
 		if (error instanceof PerCallModelError) fail(error.message);

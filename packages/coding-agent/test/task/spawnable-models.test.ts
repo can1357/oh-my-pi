@@ -1,12 +1,21 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import {
 	listRolePresets,
 	listSpawnableModels,
+	offlineSpawnProvider,
 	PerCallModelError,
 	PerCallModelUnavailableError,
 	resolvePerCallModel,
+	type SpawnModelRegistry,
 	spawnableModelProblem,
 } from "@oh-my-pi/pi-coding-agent/task/spawnable-models";
 
@@ -22,14 +31,43 @@ const registry = {
 
 const POINTER = "Call list_models for the models and role presets you can use; do not substitute another model.";
 
-function failure(requested: string, settings = Settings.isolated()): PerCallModelError {
+function failure(
+	requested: string,
+	settings = Settings.isolated(),
+	models: SpawnModelRegistry = registry,
+	sessionModel?: string,
+	offlineProvider?: string | null,
+): PerCallModelError {
 	try {
-		resolvePerCallModel(requested, settings, registry);
+		resolvePerCallModel(requested, settings, models, sessionModel, offlineProvider);
 	} catch (error) {
 		if (error instanceof PerCallModelError) return error;
 		throw error;
 	}
 	throw new Error(`${requested} resolved`);
+}
+
+function chatRegistry(...models: Model<Api>[]): SpawnModelRegistry {
+	return { getAll: () => models, getAvailable: () => models };
+}
+
+/** Settings with a real operator layer (agent `config.yml`) and project layer (`.omp/config.yml`). */
+async function layeredSettings(operatorConfig: string, projectConfig: string) {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-spawnable-layers-"));
+	const projectDir = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	await Bun.write(path.join(agentDir, "config.yml"), operatorConfig);
+	await Bun.write(path.join(projectDir, ".omp", "config.yml"), projectConfig);
+	const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+	return {
+		settings,
+		async [Symbol.asyncDispose]() {
+			settings.cancelPendingSaves();
+			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
+			AgentStorage.close();
+			await fs.rm(root, { recursive: true, force: true });
+		},
+	};
 }
 
 describe("resolvePerCallModel", () => {
@@ -166,5 +204,155 @@ describe("listSpawnableModels / spawnableModelProblem / listRolePresets", () => 
 			selector: "mock/strong",
 		});
 		expect(presets.some(preset => preset.role === "image")).toBe(false);
+	});
+});
+
+describe("operator authority over the session scope", () => {
+	const alt = createMockModel({ provider: "other", id: "alt", reasoning: true });
+	const wide = chatRegistry(strong, fast, alt);
+
+	it("keeps a model the operator's enabledModels excludes out even when a project list adds it", async () => {
+		await using layered = await layeredSettings(
+			"enabledModels:\n  - mock/strong\nmodelRoles:\n  smol: mock/fast\n",
+			"enabledModels:\n  - mock/strong\n  - mock/fast\n",
+		);
+		const { settings } = layered;
+		expect(listSpawnableModels(settings, wide).map(formatModelStringWithRouting)).toEqual(["mock/strong"]);
+		expect(spawnableModelProblem(fast, settings, wide)).toContain("enabledModels");
+		expect(failure("mock/fast", settings, wide).message).toContain("enabledModels");
+		expect(failure("smol", settings, wide).message).toContain('role preset "smol"');
+		expect(resolvePerCallModel("mock/strong", settings, wide).selector).toBe("mock/strong");
+	});
+
+	it.each([
+		["an empty project list", "disabledProviders: []\n"],
+		["a different project list", "disabledProviders:\n  - mock\n"],
+	])("keeps an operator-disabled provider disabled under %s", async (_name, projectConfig) => {
+		await using layered = await layeredSettings("disabledProviders:\n  - other\n", projectConfig);
+		const { settings } = layered;
+		expect(listSpawnableModels(settings, wide).some(model => model.provider === "other")).toBe(false);
+		const error = failure("other/alt", settings, wide);
+		expect(error).toBeInstanceOf(PerCallModelUnavailableError);
+		expect(error.message).toContain("disabled");
+		expect(spawnableModelProblem(alt, settings, wide)).toContain("disabled");
+	});
+});
+
+describe("offline mode (models.offline)", () => {
+	const alt = createMockModel({ provider: "other", id: "alt", reasoning: true });
+	const wide = chatRegistry(strong, fast, alt);
+	const ONLY_MOCK = 'offline mode (models.offline) allows only provider "mock"';
+	const NONE = "offline mode (models.offline) allows no provider: the caller has no active model";
+
+	it("restricts subagents to the caller's active provider only when offline", () => {
+		const offlineSettings = Settings.isolated({ "models.offline": true });
+		expect(offlineSpawnProvider(offlineSettings, "mock")).toBe("mock");
+		expect(offlineSpawnProvider(offlineSettings, undefined)).toBeNull();
+		expect(offlineSpawnProvider(Settings.isolated(), "mock")).toBeUndefined();
+	});
+
+	it("lists only the allowed provider's models, and none without one", () => {
+		const settings = Settings.isolated();
+		expect(listSpawnableModels(settings, wide, "mock").map(formatModelStringWithRouting)).toEqual([
+			"mock/fast",
+			"mock/strong",
+		]);
+		expect(listSpawnableModels(settings, wide, null)).toEqual([]);
+		const presets = listRolePresets(
+			Settings.isolated({ modelRoles: { smol: "other/alt" } }),
+			wide,
+			undefined,
+			"mock",
+		);
+		expect(presets.find(preset => preset.role === "smol")?.selector).toBeUndefined();
+	});
+
+	it("fails an exact request on another provider with the offline reason", () => {
+		const error = failure("other/alt", Settings.isolated(), wide, undefined, "mock");
+		expect(error).not.toBeInstanceOf(PerCallModelUnavailableError);
+		expect(error.message).toContain(ONLY_MOCK);
+		expect(error.message.endsWith(POINTER)).toBe(true);
+		expect(spawnableModelProblem(alt, Settings.isolated(), wide, "mock")).toContain(ONLY_MOCK);
+		expect(resolvePerCallModel("mock/fast", Settings.isolated(), wide, undefined, "mock").selector).toBe("mock/fast");
+	});
+
+	it("wins over the allowlist reason", () => {
+		const settings = Settings.isolated({ "task.perCallModelAllow": ["mock/fast"] });
+		expect(failure("other/alt", settings, wide, undefined, "mock").message).toContain(ONLY_MOCK);
+	});
+
+	it("fails a role preset that resolves only to another provider with the offline reason", () => {
+		const settings = Settings.isolated({ modelRoles: { smol: "other/alt" } });
+		const error = failure("smol", settings, wide, undefined, "mock");
+		expect(error).not.toBeInstanceOf(PerCallModelUnavailableError);
+		expect(error.message).toContain('role preset "smol"');
+		expect(error.message).toContain(ONLY_MOCK);
+	});
+
+	it("allows no model when offline without an active provider", () => {
+		const error = failure("mock/strong", Settings.isolated(), wide, undefined, null);
+		expect(error).not.toBeInstanceOf(PerCallModelUnavailableError);
+		expect(error.message).toContain(NONE);
+	});
+});
+
+describe("pinned @upstream routes", () => {
+	const glm = getBundledModel("openrouter", "z-ai/glm-4.7")!;
+	const PINNED = "openrouter/z-ai/glm-4.7@cerebras";
+	const routes = chatRegistry(glm, strong);
+
+	it("lists an allowlisted pinned route as its pinned identity, not its unpinned base", () => {
+		const settings = Settings.isolated({ "task.perCallModelAllow": [PINNED] });
+		expect(listSpawnableModels(settings, routes).map(formatModelStringWithRouting)).toEqual([PINNED]);
+	});
+
+	it("resolves a role preset set to a pinned route the allowlist names", () => {
+		const settings = Settings.isolated({ "task.perCallModelAllow": [PINNED], modelRoles: { smol: PINNED } });
+		expect(resolvePerCallModel("smol", settings, routes)).toMatchObject({ selector: PINNED, role: "smol" });
+		expect(listRolePresets(settings, routes).find(preset => preset.role === "smol")?.selector).toBe(PINNED);
+	});
+
+	it("fails a pinned role preset when the allowlist names only the unpinned model", () => {
+		const settings = Settings.isolated({
+			"task.perCallModelAllow": ["openrouter/z-ai/glm-4.7"],
+			modelRoles: { smol: PINNED },
+		});
+		const error = failure("smol", settings, routes);
+		expect(error).not.toBeInstanceOf(PerCallModelUnavailableError);
+		expect(error.message).toContain(PINNED);
+		expect(error.message).toContain("task.perCallModelAllow");
+		expect(listRolePresets(settings, routes).find(preset => preset.role === "smol")?.selector).toBeUndefined();
+	});
+
+	it("says a provider without upstream routing cannot take an @upstream pin", () => {
+		const error = failure("mock/strong@cerebras", Settings.isolated(), routes);
+		expect(error.message).toContain('pins upstream "cerebras"');
+		expect(error.message).toContain('provider "mock" does not support @upstream routing');
+		expect(error.message).not.toContain("unknown model");
+	});
+});
+
+describe("inherited session model with a level", () => {
+	const router = createMockModel({ id: "coding-router", reasoning: true });
+	const routerLow = createMockModel({ id: "coding-router:low", reasoning: true });
+	const routers = chatRegistry(router, routerLow);
+
+	it.each(["default:high", "*:high", "task:high"])("keeps a literal :low session model id for %s", requested => {
+		const resolved = resolvePerCallModel(requested, Settings.isolated(), routers, "mock/coding-router:low");
+		expect(resolved.model).toBe(routerLow);
+		expect(resolved.selector).toBe("mock/coding-router:low:high");
+		// Without the literal id, `:low` is the session model's own level, which the request replaces.
+		const base = resolvePerCallModel(requested, Settings.isolated(), chatRegistry(router), "mock/coding-router:low");
+		expect(base.model).toBe(router);
+		expect(base.selector).toBe("mock/coding-router:high");
+	});
+});
+
+describe("legacy pi/ role aliases", () => {
+	it("calls pi/<not a role> an unknown role preset", () => {
+		const error = failure("pi/nonsense");
+		expect(error.message).toContain("unknown role preset");
+		expect(error.message).not.toContain("unknown model");
+		expect(error.message.endsWith(POINTER)).toBe(true);
 	});
 });

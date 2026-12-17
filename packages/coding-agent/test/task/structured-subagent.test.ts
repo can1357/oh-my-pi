@@ -997,6 +997,40 @@ describe("per-call model preflight", () => {
 	});
 
 	it.each([
+		["*", "mock/target"],
+		["*:low", "mock/target:low"],
+	])("resolves the %s default preset to the caller's model", async (perCallModel, selector) => {
+		mockDiscovery();
+		const callerSession = Object.assign(perCallSession({}), { getActiveModelString: () => "mock/target" });
+		expect(await resolveEffectiveSubagentPolicy(request({ session: callerSession, perCallModel }))).toMatchObject(
+			exact(selector),
+		);
+	});
+
+	it("rejects a model off the caller's provider in offline mode", async () => {
+		mockDiscovery();
+		const foreign = createMockModel({ provider: "foreign", id: "remote" });
+		const offlineSession = Object.assign(perCallSession({ config: { "models.offline": true } }), {
+			getActiveModel: () => target,
+			modelRegistry: {
+				getAll: () => [target, foreign],
+				getAvailable: () => [target, foreign],
+				isBackgroundRefreshPending: () => false,
+				awaitBackgroundRefresh: async () => {},
+			},
+		});
+		const error = await resolveEffectiveSubagentPolicy(
+			request({ session: offlineSession, perCallModel: "foreign/remote" }),
+		).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as Error).message).toContain('offline mode (models.offline) allows only provider "mock"');
+		expect(
+			(await resolveEffectiveSubagentPolicy(request({ session: offlineSession, perCallModel: "mock/target" })))
+				.modelOverride,
+		).toEqual(["mock/target"]);
+	});
+
+	it.each([
 		["an unknown model", "mock/missing", /"mock\/missing" is an unknown model/],
 		["an uncredentialed model", "mock/offline", /"mock\/offline" has no credentials/],
 	])("fails %s before dispatch, never on the parent's model", async (_name, model, reason) => {

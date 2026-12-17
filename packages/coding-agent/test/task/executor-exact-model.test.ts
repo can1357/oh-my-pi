@@ -37,6 +37,8 @@ async function runWorker(options: {
 	settings?: Settings;
 	assignment?: string;
 	setup?: (modelRegistry: ModelRegistry) => void;
+	/** The caller's active model, which `models.offline` confines children to. */
+	activeModel?: Model;
 }) {
 	const { model } = options;
 	const run = ++runs;
@@ -73,6 +75,7 @@ async function runWorker(options: {
 		enableLsp: false,
 		enableIrc: false,
 		getSessionAgents: () => [],
+		getActiveModel: options.activeModel ? () => options.activeModel : undefined,
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
 	});
 	const execution = await runStructuredSubagent({
@@ -142,6 +145,30 @@ describe("per-call exact selection after background discovery", () => {
 			expect(options).toBeUndefined();
 			expect(model.calls).toHaveLength(0);
 		}
+	});
+
+	it("reports the per-call offline reason when a spawn hook moves a per-call child off the active provider", async () => {
+		const model = createMockModel({ id: "local", handler: () => ({ content: ["Local answer."] }) });
+		const remote = createMockModel({ provider: "remote", id: "far", handler: () => ({ content: ["Remote."] }) });
+		const result = await runWorker({
+			model,
+			settings: perCallSettings({ "models.offline": true }),
+			perCallModel: `mock/${model.id}`,
+			spawnHookModel: "remote/far",
+			activeModel: model,
+			setup: modelRegistry => {
+				modelRegistry.authStorage.keys.setRuntime("remote", "test-key");
+				vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model, remote]);
+				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, remote]);
+			},
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(failure(result)).toContain(
+			'"remote/far" uses provider "remote", but offline mode (models.offline) allows only provider "mock"',
+		);
+		expect(failure(result)).not.toContain("Offline mode: no subagent model");
+		expect(model.calls).toHaveLength(0);
+		expect(remote.calls).toHaveLength(0);
 	});
 
 	it("refuses the next request once the operator's allowlist drops the model mid-run", async () => {

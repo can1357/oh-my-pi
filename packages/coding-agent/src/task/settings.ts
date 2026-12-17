@@ -408,6 +408,16 @@ export function perCallModelEnabled(settings: Settings, invocationKind: "task" |
 }
 
 /**
+ * `task.perCallModel` as the gate applies it, for messages: the live value, prefixed by the
+ * operator's when they differ, since project settings can turn the gate off but never on.
+ */
+export function perCallModelSetting(settings: Settings): string {
+	const mode = cfgTaskPerCallModel.get(settings);
+	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
+	return mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
+}
+
+/**
  * Validates `task.perCallModelAllow`: a list of exact `provider/model-id` strings. A non-string
  * entry fails load and writes instead of reaching approval as an entry that matches nothing.
  */
