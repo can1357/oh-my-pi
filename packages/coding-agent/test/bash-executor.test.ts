@@ -16,6 +16,7 @@ import {
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
+import { cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
 	defaultShellVizPreferences,
 	persistedShellTrace,
@@ -324,6 +325,30 @@ describe("executeBash", () => {
 			env: { PI_TEST_ENV: "hello" },
 		});
 		expect(result).toMatchObject({ exitCode: 7, cancelled: false, output: `${tempDir}\n1:0:hello\n` });
+	});
+
+	it("tells each command the cap its output lines are cut at, following the setting within one shell", async () => {
+		const sessionKey = crypto.randomUUID();
+		const probe = 'printf "%s|%s\\n" "$OMP_OUTPUT_MAX_COLUMNS" "$PI_CAP_SHELL"';
+		const lines = async (command = probe) => (await run(command, { sessionKey })).output.split("\n");
+		try {
+			// A value already in the shell (a parent omp's, the user's own export) is replaced, not kept.
+			await run("export OMP_OUTPUT_MAX_COLUMNS=5 PI_CAP_SHELL=kept", { sessionKey });
+			expect((await lines())[0]).toBe(`${cfgToolsOutputMaxColumns.default}|kept`);
+			cfgToolsOutputMaxColumns.set(Settings.instance, 0);
+			expect((await lines())[0]).toBe("0|kept");
+			cfgToolsOutputMaxColumns.set(Settings.instance, 16);
+			// Still the first shell (its variable survives), and the reported cap is where the output is cut.
+			expect((await lines(`${probe}; printf '%040d\\n' 0`)).slice(0, 2)).toEqual(["16|kept", `${"0".repeat(13)}…`]);
+		} finally {
+			releaseShellSessions(sessionKey);
+		}
+	});
+
+	it("reports a cap below one byte as off, and cuts nothing then", async () => {
+		cfgToolsOutputMaxColumns.set(Settings.instance, 0.5);
+		const result = await run("printf '%s\\n' \"$OMP_OUTPUT_MAX_COLUMNS\"; printf '%040d\\n' 0");
+		expect(result.output).toBe(`0\n${"0".repeat(40)}\n`);
 	});
 
 	it("extracts terminal graphics before sanitization on failed and truncated output", async () => {

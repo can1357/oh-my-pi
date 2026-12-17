@@ -34,6 +34,7 @@ import {
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkHeadBytes,
 } from "../tools/output-meta";
+import { OUTPUT_MAX_COLUMNS_ENV } from "../utils/output-cap-env";
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
@@ -867,12 +868,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);
 	}
 	// Fold the repo's direnv/devenv env into the command + env so devenv tools
-	// land on PATH; the caller's explicit `env` still wins. Thread the caller's
-	// signal + timeout so an aborted / short-timeout call can't hang on a cold
-	// `.envrc` load before the abort listener is installed. The helper applies
-	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
-	// has no `.envrc` on the host. The rc snapshot is independent, so both load
-	// concurrently.
+	// land on PATH; the caller's explicit `env` still wins, except for the output
+	// cap set below. Thread the caller's signal + timeout so an aborted /
+	// short-timeout call can't hang on a cold `.envrc` load before the abort
+	// listener is installed. The helper applies the configured shell `prefix`
+	// after any `unset -v` it prepends. A URL cwd has no `.envrc` on the host.
+	// The rc snapshot is independent, so both load concurrently.
 	const [snapshotPath, preflight] = await Promise.all([
 		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
 		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
@@ -885,6 +886,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}),
 	]);
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	// Where the sink below cuts each line of this command's output, for a program that wraps to fit
+	// (whole bytes, `0` = no cap). Per command, not in the session env: that env keys the persistent
+	// shell, and a changed setting has to reach the next command without starting a new one. Assigned
+	// last, so it replaces a value inherited from a parent omp or loaded by direnv.
+	const maxColumns = resolveOutputMaxColumns(settings);
+	commandEnv[OUTPUT_MAX_COLUMNS_ENV] = String(maxColumns);
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
@@ -909,7 +916,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
-		maxColumns: resolveOutputMaxColumns(settings),
+		maxColumns,
 		chunkThrottleMs: onChunk || onPreview ? (options?.chunkThrottleMs ?? 50) : 0,
 	});
 
