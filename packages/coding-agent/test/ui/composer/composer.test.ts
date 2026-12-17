@@ -2,7 +2,7 @@
  * Composer behaviour beyond the corpus: submission (atoms expanded, the
  * submit transform), extension hooks, the shape registry, undo and Vim.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
@@ -707,5 +707,77 @@ describe("push-to-talk mic glyph", () => {
 		expect(cursor()).toBeUndefined();
 		composer.setCaretGlyph(undefined);
 		expect(cursor()).toBeDefined();
+	});
+});
+
+describe("push-to-talk where Tern reports holds", () => {
+	function hosted(options: ComposerOptions = {}, keys: readonly string[] = ["space"]) {
+		const made = make(options);
+		const feature = signal(true);
+		const enabled = signal(true);
+		const events: string[] = [];
+		made.composer.setSpaceHold(keys, {
+			enabled: () => enabled(),
+			hosted: () => feature(),
+			onStart: () => events.push("start"),
+			onEnd: () => events.push("end"),
+		});
+		const hold = (on: boolean, key = "space") =>
+			made.composer.field.handlers.onHold?.({ type: "hold", key: "input", held: key, on });
+		const listed = () => (made.composer.field.props() as { hold?: readonly string[] }).hold;
+		return { ...made, feature, enabled, events, hold, listed };
+	}
+
+	test("a held Space takes back the space its press typed and starts; its end stops", () => {
+		const { composer, type, events, hold } = hosted({ text: "hi" });
+		type(" ");
+		expect(composer.text()).toBe("hi ");
+		hold(true);
+		expect(composer.text()).toBe("hi");
+		expect(events).toEqual(["start"]);
+		hold(false);
+		hold(false);
+		expect(events).toEqual(["start", "end"]);
+	});
+
+	test("a hold keeps the space when the draft changed after it was typed", () => {
+		const { composer, type, events, hold } = hosted({ text: "hi" });
+		type(" ", "x");
+		hold(true);
+		expect(composer.text()).toBe("hi x");
+		expect(events).toEqual(["start"]);
+	});
+
+	test("Space presses at auto-repeat cadence keep typing and start nothing; without the feature the cadence does", () => {
+		const now = vi.spyOn(performance, "now").mockReturnValue(1000);
+		const { composer, type, events, feature } = hosted();
+		try {
+			type(" ", " ", " ", " ");
+			expect(composer.text()).toBe("    ");
+			expect(events).toEqual([]);
+			feature.set(false);
+			type(" ", " ", " ", " ");
+			expect(composer.text()).toBe("    ");
+			expect(events).toEqual(["start"]);
+		} finally {
+			composer.setSpaceHold([], undefined);
+			now.mockRestore();
+		}
+	});
+
+	test("the field lists the keys, in Tern's names, exactly while push-to-talk applies", () => {
+		const { type, feature, enabled, listed } = hosted({ vim: true }, ["space", "ctrl+super+pageUp"]);
+		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
+		type("\x1b");
+		expect(listed()).toBeUndefined();
+		type("i");
+		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
+		enabled.set(false);
+		expect(listed()).toBeUndefined();
+		enabled.set(true);
+		feature.set(false);
+		expect(listed()).toBeUndefined();
+		const off = hosted({}, []);
+		expect(off.listed()).toBeUndefined();
 	});
 });
