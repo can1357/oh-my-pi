@@ -201,7 +201,7 @@ describe("task description under a worker report", () => {
 	it.each([
 		[
 			"a worker report session",
-			{ outputSchema: workerResultSchema("status"), outputSchemaMode: "strict" },
+			{ outputSchema: workerResultSchema(STATUS), outputSchemaMode: "strict" },
 			"permissive warns after retries",
 		],
 		[

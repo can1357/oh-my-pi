@@ -4253,6 +4253,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
+	// Each turn finalizes after the one before it: a slow proof check of an older turn must not
+	// publish over the result of a newer turn that settled in the meantime.
+	let finalizing: Promise<void> = Promise.resolve();
 	session.setIrcWakeTurnObserver(records => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
@@ -4442,6 +4445,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const abortReason = aborted ? turnMonitor.resolveAbortReasonText() : undefined;
 			let result: SingleResult | undefined;
 			let finalizeError: unknown;
+			const previous = finalizing;
+			const finalized = Promise.withResolvers<void>();
+			finalizing = finalized.promise;
+			await previous;
 			try {
 				result = await finalizeRunResult({
 					monitor: turnMonitor,
@@ -4585,6 +4592,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					});
 				} finally {
 					relay.resolve();
+					finalized.resolve();
 				}
 			}
 		};
