@@ -1002,7 +1002,14 @@ jobs:
               set -euo pipefail
               chmod +x "$BINARY"
               if [ "$RUNNER_OS" = macOS ]; then codesign --verify --strict --verbose=2 "$BINARY"; fi
-              runtime_dir="$(mktemp -d)"
+              # macOS: pin the smoke home under RUNNER_TEMP so the next step
+              # can inspect the addon the binary extracts and loads there.
+              if [ "$RUNNER_OS" = macOS ]; then
+                runtime_dir="$RUNNER_TEMP/omp-smoke"
+                mkdir -p "$runtime_dir"
+              else
+                runtime_dir="$(mktemp -d)"
+              fi
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --version
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --smoke-test
          # ci-macos-sign.sh signs ad hoc whenever its step lacks the APPLE_*
@@ -1023,6 +1030,39 @@ jobs:
               # notarization ticket lookup, so surface the Gatekeeper result
               # without gating the release on it.
               spctl -a -t exec -vv "$BINARY" || echo "spctl non-zero (expected for unstapled bare binary; ticket served online)"
+         # The addon the binary wrote under the smoke HOME and loaded: verify it
+         # like the binary above (mirrors the Windows addon check). A broken or
+         # ad-hoc (while Developer ID secrets exist) addon signature fails.
+         - name: Assert macOS native addon signature
+           if: runner.os == 'macOS'
+           env:
+              MACOS_SIGNING: ${{ env.MACOS_SIGNING }}
+              SIGNING: ${{ needs.release_metadata.outputs.signing }}
+           run: |
+              set -euo pipefail
+              runtime_dir="$RUNNER_TEMP/omp-smoke"
+              mapfile -t addons < <(find "$runtime_dir" -type f -name 'pi_natives.*.node')
+              if ((${#addons[@]} == 0)); then
+                if [ "$SIGNING" = required ]; then
+                  echo "::error::--smoke-test left no native addon under $runtime_dir to check"
+                  exit 1
+                fi
+                echo "::warning::--smoke-test left no native addon under $runtime_dir to check"
+                exit 0
+              fi
+              for addon in "${addons[@]}"; do
+                echo "checking $addon"
+                codesign --verify --strict --verbose=2 "$addon"
+                info="$(codesign -dvvv "$addon" 2>&1)"
+                echo "$info"
+                if [ "$MACOS_SIGNING" = true ] && grep -qE "flags=.*adhoc|Signature=adhoc" <<< "$info"; then
+                  echo "::error::$addon is ad-hoc signed (Developer ID signing did not run)"
+                  exit 1
+                fi
+                # Informational only: a bare (unstapled) dylib relies on the
+                # online notarization ticket lookup, like the binary above.
+                spctl -a -t install -vv "$addon" || echo "spctl non-zero (expected for unstapled dylib; ticket served online)"
+              done
          - name: Smoke release binary (Alpine)
            if: matrix.alpine
            env:
