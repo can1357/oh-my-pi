@@ -5,7 +5,7 @@ import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { ty
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
-import { escapeHarnessTags } from "./harness-tags";
+import { escapeChildTags, escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -270,8 +270,11 @@ export class IrcBridge {
 		// The body is agent-authored (a peer's message, or a wake relay's
 		// `<task-result>` around a subagent's output), so it must not close the
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
-		// steer. `details.message` keeps the raw body for the transcript card and inbox.
-		const envelopeBody = escapeHarnessTags(msg.body);
+		// steer. Nor may it forge or close a `<worker-result>`: only a wake relay,
+		// which the harness builds with the subagent's own text already escaped,
+		// keeps a relayed task summary's report. `details.message` keeps the raw
+		// body for the transcript card and inbox.
+		const envelopeBody = msg.wakeRelay ? escapeHarnessTags(msg.body) : escapeChildTags(msg.body);
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:incoming",

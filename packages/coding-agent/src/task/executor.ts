@@ -105,6 +105,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
+import { escapeChildTags } from "../session/harness-tags";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -4046,10 +4047,12 @@ export function buildWakeRelayBody(args: {
 			? formatTaskResultSummary(args.result, { totalDurationMs: args.result.durationMs })
 			: undefined;
 
+	// The relay keeps a task summary's `<worker-result>` (see `IrcBridge.deliver`), so the
+	// turn's own text, error and abort reason are escaped here instead.
 	const headline = args.error
-		? `Wake turn failed: ${args.error}.`
+		? `Wake turn failed: ${escapeChildTags(args.error)}.`
 		: args.aborted
-			? `Wake turn was cancelled${args.abortReason?.trim() ? `: ${args.abortReason.trim()}` : ""}.`
+			? `Wake turn was cancelled${args.abortReason?.trim() ? `: ${escapeChildTags(args.abortReason.trim())}` : ""}.`
 			: undefined;
 	if (headline) {
 		if (summary) {
@@ -4063,11 +4066,11 @@ export function buildWakeRelayBody(args: {
 
 	// Peer relays filter already-messaged completed turns upstream; parent-owned
 	// wake jobs still need an accurate completion when IRC was the only output.
-	const answer = summary ?? args.turnText.trim();
+	const answer = summary ?? escapeChildTags(args.turnText.trim());
 	if (answer) return answer;
 	if (args.finalizeError) {
 		const message = args.finalizeError instanceof Error ? args.finalizeError.message : String(args.finalizeError);
-		return `Wake turn failed to finalize: ${message}. No answer was produced. ${transcript}`;
+		return `Wake turn failed to finalize: ${escapeChildTags(message)}. No answer was produced. ${transcript}`;
 	}
 	if (args.alreadyMessaged) {
 		return `Wake turn completed; ${args.id} sent a message during this turn. ${transcript}`;
