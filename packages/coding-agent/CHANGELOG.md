@@ -26,6 +26,8 @@
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
+- Added the `lookup` tool (`lookup.enabled`): places, shopping, flights, hotels, images and companies or people as structured results with prices, ratings and links, served by Parallel ([#22072](https://github.com/can1357/oh-my-pi/pull/22072) by [@Xytronix](https://github.com/Xytronix))
+- Added an OpenStreetMap backend (`osm`) for `lookup` places: Nominatim, then an Overpass tag search. `auto` uses it only with a self-hosted Nominatim (`NOMINATIM_URL`); the public instance is used only when `providers.lookup` is set to `osm` ([#22078](https://github.com/can1357/oh-my-pi/pull/22078) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
