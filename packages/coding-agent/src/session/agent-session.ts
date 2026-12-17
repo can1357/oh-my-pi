@@ -1530,6 +1530,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/**
+	 * Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
+	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
+	 */
+	readonly #waveClaims = new Map<string, { generation: number; receipt: Promise<void> }>();
+	/**
+	 * Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again.
+	 * Maps job id to the queued job generation: a reused job id's new run is not the queued one.
+	 */
+	readonly #waveQueued = new Map<string, number>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
 	#passiveCutoff = 0;
 
@@ -4509,6 +4519,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// queued, so a prior session's background job cannot inject into the next
 		// transcript.
 		this.#asyncDeliveryEpoch += 1;
+		this.#waveClaims.clear();
 		this.yieldQueue.clear("async-result");
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
 		this.yieldQueue.clear("passive-job-result");
@@ -4835,22 +4846,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
-			throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
-		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
+		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
+		if (!entry) return;
 		const passive = job?.holdsRun === false;
 		const delivery = this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>(
 			passive ? "passive-job-result" : "async-result",
-			{
-				jobId,
-				result: formatted,
-				job,
-				durationMs,
-				epoch,
-			},
+			entry,
 		);
 		if (!passive) return delivery;
 		try {
@@ -4860,6 +4862,133 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 			throw error;
 		}
+	}
+
+	/**
+	 * One formatted async-result entry; undefined once the session, its generation, or the delivery moved on.
+	 * `checkSuppressed: false` leaves the watch/acknowledgement check to the caller (see {@link #deliverWave}).
+	 */
+	async #asyncResultEntry(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		text: string,
+		job: AsyncJob | undefined,
+		epoch: number,
+		checkSuppressed = true,
+	): Promise<AsyncResultEntry | undefined> {
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
+		if (this.#isDisposed) return;
+		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
+			throw new Error(CLOSED_ASYNC_DELIVERY);
+		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
+			throw new Error(yieldQueueStaleMessage("async-result"));
+		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+		return { jobId, result: formatted, job, durationMs, epoch };
+	}
+
+	/**
+	 * A released `wake: "all"` wave queues one delivery per member; formatting each on its own could reorder them,
+	 * or split them across follow-ups when an artifact write outlasts the idle window. The first member to arrive
+	 * formats every member still owed and enqueues them together in registration order; the others take the
+	 * receipts it left them.
+	 */
+	async #deliverWave(manager: AsyncJobManagerApi, job: AsyncJob, text: string, epoch: number): Promise<void> {
+		// The release queues its members synchronously, so one microtask later every one of them is pending.
+		await Promise.resolve();
+		const claimed = this.#waveClaims.get(job.id);
+		if (claimed) {
+			this.#waveClaims.delete(job.id);
+			if (claimed.generation === job.generation) return claimed.receipt;
+		}
+		if (this.#isDisposed) return;
+		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
+		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
+		// Job rows list in registration order; this member reads as the row its delivery carries.
+		const members = manager
+			.getAllJobs({ ownerId: job.ownerId })
+			.filter(
+				member =>
+					member.id === job.id ||
+					(member.deliveryGroup === job.deliveryGroup &&
+						this.#waveClaims.get(member.id)?.generation !== member.generation &&
+						this.#waveQueued.get(member.id) !== member.generation &&
+						manager.isDeliveryPending(member.id) &&
+						!manager.isDeliverySuppressed(member.id)),
+			)
+			.map(member => (member.id === job.id ? job : member));
+		if (!members.includes(job)) members.unshift(job);
+		const receipts = members.map(member => {
+			const receipt = Promise.withResolvers<void>();
+			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
+			receipt.promise.catch(() => {});
+			if (member !== job)
+				this.#waveClaims.set(member.id, { generation: member.generation, receipt: receipt.promise });
+			return receipt;
+		});
+		const entries = await Promise.allSettled(
+			members.map(member => {
+				const result = member === job ? text : member.status === "completed" ? member.resultText : member.errorText;
+				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch, false);
+			}),
+		);
+		// Receipts before `next` are settled or handed to the yield queue.
+		let next = 0;
+		try {
+			// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
+			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
+			// or comes back when the watch ends, and the next batch collects them together.
+			const deferred = members.some(
+				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
+			);
+			for (; next < entries.length; next++) {
+				const settled = entries[next]!;
+				const index = next;
+				const { resolve, reject } = receipts[index]!;
+				if (settled.status === "rejected") {
+					reject(settled.reason);
+					continue;
+				}
+				const entry = settled.value;
+				if (deferred) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				if (!entry) {
+					resolve();
+					continue;
+				}
+				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
+				if (manager.isDeliverySuppressed(entry.jobId)) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				const generation = members[index]!.generation;
+				this.#waveQueued.set(entry.jobId, generation);
+				this.yieldQueue
+					.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
+					.finally(() => {
+						if (this.#waveQueued.get(entry.jobId) === generation) this.#waveQueued.delete(entry.jobId);
+					})
+					.then(resolve, reject);
+			}
+			// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.
+			for (const member of members) {
+				const claim = this.#waveClaims.get(member.id);
+				if (claim?.generation !== member.generation) continue;
+				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
+					this.#waveClaims.delete(member.id);
+			}
+		} catch (error) {
+			// A manager read failed (a worker's RPC can time out): settle every receipt not yet handed off and drop its
+			// claim, so each of those members' deliveries retries instead of awaiting a batch that never finishes.
+			for (let index = next; index < members.length; index++) {
+				const receipt = receipts[index]!;
+				receipt.reject(error);
+				const memberId = members[index]!.id;
+				if (this.#waveClaims.get(memberId)?.receipt === receipt.promise) this.#waveClaims.delete(memberId);
+			}
+		}
+		return receipts[members.indexOf(job)]!.promise;
 	}
 
 	/**
