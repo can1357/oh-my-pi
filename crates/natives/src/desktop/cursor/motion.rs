@@ -2,10 +2,7 @@
 //! any instant. Pure state, separate from any window, so its timing is tested
 //! without a display.
 
-use std::{
-	collections::VecDeque,
-	time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// A point in the backend's global input coordinates.
 pub(super) type Point = (f64, f64);
@@ -132,10 +129,9 @@ impl Press {
 pub(super) struct Motion {
 	reduced:  bool,
 	/// Where the current glide ends, or where the cursor rests; `None` until
-	/// the first appearance. Queued drag segments continue from here.
+	/// the first appearance.
 	at:       Option<Point>,
 	glide:    Option<Glide>,
-	queue:    VecDeque<(Point, Duration)>,
 	/// When the cursor last appeared; `None` while hidden.
 	shown_at: Option<Instant>,
 	press:    Press,
@@ -150,7 +146,6 @@ impl Motion {
 			reduced:  false,
 			at:       None,
 			glide:    None,
-			queue:    VecDeque::new(),
 			shown_at: None,
 			press:    Press { down: false, from: 0.0, since: now, release_at: None },
 			ripples:  [None; RIPPLES],
@@ -193,7 +188,6 @@ impl Motion {
 	}
 
 	fn retarget(&mut self, to: Point, duration: Duration, now: Instant) {
-		self.queue.clear();
 		self.glide = self
 			.position(now)
 			.map(|from| Glide { from, to, start: now, duration });
@@ -217,19 +211,14 @@ impl Motion {
 		}
 	}
 
-	/// Queue a glide through each point after the current one, each paced by
-	/// [`glide_duration`] (a drag the backend is delivering meanwhile).
-	pub(super) fn follow(&mut self, path: &[Point], now: Instant) {
-		self.advance(now);
+	/// Drag points arrive at the backend's pace. Easing between them would
+	/// leave the cursor travelling after the button came up.
+	pub(super) fn drag(&mut self, at: Point, now: Instant) {
 		self.reveal(now);
-		let mut from = self.queue.back().map(|&(p, _)| p).or(self.at);
-		for &to in path {
-			let distance = from.map_or(0.0, |f: Point| (to.0 - f.0).hypot(to.1 - f.1));
-			self.queue.push_back((to, self.paced(distance, MAX_LEAD)));
-			from = Some(to);
-		}
-		self.touched = now;
-		self.advance(now);
+		self.glide = None;
+		self.at = Some(at);
+		self.ripples = [None; RIPPLES];
+		self.press(true, now);
 	}
 
 	/// Follow a real-time point (a gesture step) without delaying it.
@@ -269,32 +258,19 @@ impl Motion {
 
 	/// Hide at once (capture, cancellation); the next cue reveals it again
 	/// from where it was.
-	pub(super) fn conceal(&mut self) {
-		if let Some(&(last, _)) = self.queue.back() {
-			self.at = Some(last);
-		}
-		self.queue.clear();
+	pub(super) const fn conceal(&mut self) {
 		self.glide = None;
 		self.shown_at = None;
 		self.ripples = [None; RIPPLES];
 	}
 
-	/// Advance queued glides and the click release to `now`.
+	/// Advance the glide and the click release to `now`.
 	fn advance(&mut self, now: Instant) {
 		if let Some(at) = self.press.release_at
 			&& now >= at
 		{
 			self.press.release_at = None;
 			self.press.set(false, at);
-		}
-		while self.glide.is_none_or(|g| now >= g.end()) {
-			let Some((to, duration)) = self.queue.pop_front() else {
-				break;
-			};
-			let start = self.glide.map_or(now, |g| g.end());
-			let from = self.at.unwrap_or(to);
-			self.glide = Some(Glide { from, to, start, duration });
-			self.at = Some(to);
 		}
 		if self.glide.is_some_and(|g| now >= g.end()) {
 			self.glide = None;
@@ -317,7 +293,6 @@ impl Motion {
 		if let Some(g) = self.glide {
 			at = at.max(g.end());
 		}
-		at += self.queue.iter().map(|&(_, d)| d).sum::<Duration>();
 		for start in self.ripples.iter().flatten() {
 			at = at.max(*start + RIPPLE);
 		}
@@ -498,17 +473,22 @@ mod tests {
 	}
 
 	#[test]
-	fn follow_walks_a_drag_path_segment_by_segment() {
+	fn a_drag_stops_at_the_last_point_sent_even_when_released_mid_path() {
 		let t0 = Instant::now();
 		let mut m = Motion::new(t0);
 		m.lead((0.0, 0.0), MAX_LEAD, t0);
-		let t1 = t0 + REVEAL;
-		m.follow(&[(600.0, 0.0), (600.0, 600.0)], t1);
-		let first = glide_duration(600.0, MAX_LEAD);
-		let at_corner = m.frame(t1 + first).unwrap();
-		assert!((at_corner.x - 600.0).abs() < 1e-6 && at_corner.y.abs() < 1e-6);
-		let end = m.frame(t1 + first * 2).unwrap();
-		assert_eq!((end.x, end.y), (600.0, 600.0));
+		let down = t0 + REVEAL;
+		m.drag((0.0, 0.0), down);
+		m.drag((600.0, 0.0), down + ms(16));
+		let corner = m.frame(down + ms(16)).unwrap();
+		assert_eq!((corner.x, corner.y), (600.0, 0.0));
+		let up = down + ms(32);
+		m.drag((100.0, 50.0), up);
+		m.press(false, up);
+		let released = m.frame(up).unwrap();
+		assert_eq!((released.x, released.y), (100.0, 50.0));
+		let settled = m.frame(up + PRESS_OUT).unwrap();
+		assert_eq!((settled.x, settled.y, settled.press), (100.0, 50.0, 0.0));
 	}
 
 	#[test]
