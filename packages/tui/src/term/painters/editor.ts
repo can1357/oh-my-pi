@@ -674,14 +674,16 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 				if (ghost) {
 					tail += `${theme.style("dim", ghost)}${base[0]}`;
 					const notify = node.handlers.onGhostPaint;
-					if (cursor && notify) {
+					if (focused && notify) {
 						// The ellipsis signals a cut; it is not a cell of the suggestion.
 						const shown = ghost === text ? text : ghost.slice(0, -1);
 						const cells = visibleWidth(shown);
 						if (cells > 0 && shown.trim()) {
-							const total = ghost === text ? cells : visibleWidth(text);
+							// The mic hides the hardware cursor, but the ghost still needs a layout position.
+							const hideCursor = !cursor;
+							cursor ??= { row: r - top, col: promptWidth + width };
 							const offset = promptWidth + width - cursor.col;
-							cursor = { ...cursor, ghost: { offset, cells, painted: () => notify(text, cells, total) } };
+							cursor = { ...cursor, ghost: { offset, cells, hideCursor, painted: () => notify(text) } };
 						}
 					}
 				}

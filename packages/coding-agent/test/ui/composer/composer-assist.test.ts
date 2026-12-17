@@ -40,6 +40,13 @@ test("a notice covering a prediction defers its first exposure until the ghost a
 		term.render();
 		expect(term.screen().join("\n")).toContain("run tests");
 		expect(shown).toHaveBeenCalledTimes(1);
+		composer.setText("run");
+		composer.setCaretGlyph("M");
+		shown.mockClear();
+		term.render();
+		expect(term.screen().join("\n")).toContain("runM tests");
+		expect(term.cursor()).toBeNull();
+		expect(shown).toHaveBeenCalled();
 	}));
 
 describe("magic keyword glow", () => {

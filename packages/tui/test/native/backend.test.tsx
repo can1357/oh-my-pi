@@ -62,6 +62,7 @@ async function mount(
 	template: () => SurfaceTemplate,
 	options: FakeTernOptions = {},
 	onKey?: (key: KeyEvent) => boolean,
+	active?: () => boolean,
 ): Promise<Harness> {
 	const tern = new FakeTern(options);
 	const clock = new ManualClock();
@@ -69,7 +70,7 @@ async function mount(
 	tern.pump();
 	const connection = (await pending)!;
 	const surface = createSurface(template);
-	const backend = new NativeBackend({ surface, id: "s:t", onKey });
+	const backend = new NativeBackend({ surface, id: "s:t", onKey, active });
 	let seen = 0;
 	const h: Harness = {
 		tern,
@@ -273,12 +274,20 @@ describe("native reconciler", () => {
 	it("reports the current focused ghost only when Tern acknowledges drawing it", async () => {
 		const painted: unknown[][] = [];
 		const ghost = signal("old");
+		const folded = signal(false);
+		let active = true;
 		let field!: UiNode;
 		const h = await mount(
 			() => ({
-				dock: <editor ref={node => (field = node)} ghost={ghost} onGhostPaint={(...args) => painted.push(args)} />,
+				dock: (
+					<col folded={folded}>
+						<editor ref={node => (field = node)} ghost={ghost} onGhostPaint={(...args) => painted.push(args)} />
+					</col>
+				),
 			}),
 			{ credits: 3, autoAck: false },
+			undefined,
+			() => active,
 		);
 		h.run(() => h.surface.focus(field));
 		const old = h.tern.frames.at(-1)!;
@@ -288,6 +297,25 @@ describe("native reconciler", () => {
 		h.tern.ackAll();
 		h.settle();
 		expect(painted).toEqual([["new"]]);
+
+		const ack = () => {
+			h.tern.ackAll();
+			h.settle();
+		};
+		h.run(() => folded.set(true));
+		ack();
+		h.run(() => folded.set(false));
+		h.fire({ ev: "visible", sf: "s:t", visible: false });
+		ack();
+		h.fire({ ev: "visible", sf: "s:t", visible: true });
+		h.run(() => ghost.set("inactive"));
+		active = false;
+		ack();
+		expect(painted).toEqual([["new"]]);
+		active = true;
+		h.run(() => ghost.set("visible"));
+		ack();
+		expect(painted.at(-1)).toEqual(["visible"]);
 	});
 
 	it("describes the regions on open, then sends only changed props, null for a removed one", async () => {

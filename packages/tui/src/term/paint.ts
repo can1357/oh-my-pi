@@ -23,7 +23,12 @@ export interface Cell {
 	readonly row: number;
 	readonly col: number;
 	/** The focused editor's ghost follows its cursor through layout, not through measurement passes. */
-	readonly ghost?: { readonly offset: number; readonly cells: number; readonly painted: () => void };
+	readonly ghost?: {
+		readonly offset: number;
+		readonly cells: number;
+		readonly hideCursor: boolean;
+		readonly painted: () => void;
+	};
 }
 
 /** A rectangle inside a block that a mouse event resolves to. */

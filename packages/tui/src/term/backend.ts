@@ -856,11 +856,11 @@ export class TermBackend {
 		let plan = this.#composeWatched();
 		// An image budget change after painting means the rows it painted are stale.
 		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
-		const written = this.#driver.present(plan);
+		const cursor: Cell | null = plan.cursor;
+		const written = this.#driver.present(cursor?.ghost?.hideCursor ? { ...plan, cursor: null } : plan);
 		// A frame whose history the driver did not write was not drawn inline either: the screen is as it was.
 		if (!plan.history || written === plan.history.id) {
 			this.#pin = this.#nextPin;
-			const cursor: Cell | null = plan.cursor;
 			if (!this.#flushing && cursor?.ghost) {
 				const rows = plan.fullscreen ?? plan.viewport;
 				const start = cursor.col + cursor.ghost.offset;
@@ -1155,7 +1155,7 @@ export class TermBackend {
 			else if (cursor?.ghost && cursor.row >= top && cursor.row < top + block.rows.length) {
 				const start = cursor.col + cursor.ghost.offset;
 				if (start < left + overlayCols && start + cursor.ghost.cells > left)
-					cursor = { row: cursor.row, col: cursor.col };
+					cursor = cursor.ghost.hideCursor ? null : { row: cursor.row, col: cursor.col };
 			}
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};

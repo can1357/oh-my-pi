@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Look for an ellipsis when only part of an inline suggestion fits on the terminal row.
+- Inline suggestions that don't fit on the terminal row now end in an ellipsis.
 
 ## [19.7.1] - 2026-12-17
 

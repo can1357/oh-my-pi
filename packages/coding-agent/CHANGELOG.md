@@ -23,7 +23,7 @@
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 ### Fixed
 
-- Count composer predictions as shown only when the preview reaches the display.
+- Composer predictions are counted as shown only once the preview is on screen, including when a notice initially covers it.
 
 ## [19.7.1] - 2026-12-17
 

@@ -148,10 +148,10 @@ describe("painting", () => {
 			covered.set(false);
 			term.render();
 			expect(term.screen()).toEqual(["a▏界…"]);
-			expect(painted).toEqual([["界xy", 2, 4]]);
+			expect(painted).toEqual([["界xy"]]);
 			term.resize(6, 1);
 			expect(term.screen()).toEqual(["a▏界xy"]);
-			expect(painted.at(-1)).toEqual(["界xy", 4, 4]);
+			expect(painted).toEqual([["界xy"], ["界xy"]]);
 		} finally {
 			term.dispose();
 		}
