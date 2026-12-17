@@ -11,7 +11,7 @@
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
-import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
+import { type ApiKeyResolution, resolveApiKeyOnce, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost, pickCheapestModel } from "@oh-my-pi/pi-catalog/models";
@@ -253,9 +253,10 @@ function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>, pinn
 
 async function resolveApiKey(session: ToolSession, model: Model<Api>, signal: AbortSignal | undefined) {
 	const apiKey = session.modelRegistry?.resolver(model, session.getSessionId?.() ?? undefined);
-	const initialKey =
-		typeof apiKey === "function" ? await apiKey({ lastChance: false, error: undefined, signal }) : apiKey;
-	const bearer = resolvedApiKeyBearer(initialKey);
+	let initialKey: ApiKeyResolution;
+	const bearer = await resolveApiKeyOnce(apiKey, signal, resolved => {
+		initialKey = resolved;
+	});
 	if (!bearer) {
 		throw new ToolError(
 			`No API key available for ${model.provider}/${model.id}. Configure credentials for this provider or choose another video-capable model for modelRoles.video.`,
@@ -460,7 +461,7 @@ export async function askVideoQuestion(
 				messages: [{ role: "user", content: withClipOffsetNote(source, question), timestamp: Date.now() }],
 			},
 			{
-				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
+				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey ?? bearer, apiKey) : apiKey,
 				signal,
 				reasoning,
 				// The context has no video block; the part goes ahead of the question in the only user turn.

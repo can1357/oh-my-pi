@@ -203,6 +203,32 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(stub.calls).toHaveLength(1);
 	});
 
+	it("answers ?q= on a clip range of a local:// video with only the clip attached", async () => {
+		// The session's artifacts directory (`session.jsonl` without `.jsonl`) backs local://.
+		const localRoot = path.join(testDir, "session", "local");
+		await fs.mkdir(localRoot, { recursive: true });
+		await fs.copyFile(clipPath, path.join(localRoot, "attached.mp4"));
+		const stub = recordingCompletion("A color test pattern.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "local://attached.mp4:2s-5s?q=What is shown?",
+		});
+		expect(textOf(result)).toBe("A color test pattern.");
+		const [video] = stub.calls[0]!.parts as [{ inlineData: { data: string } }];
+		const cut = path.join(testDir, "sent.mp4");
+		await Bun.write(cut, Buffer.from(video.inlineData.data, "base64"));
+		const probe = Bun.spawnSync([
+			"ffprobe",
+			"-v",
+			"error",
+			"-show_entries",
+			"format=duration",
+			"-of",
+			"csv=p=0",
+			cut,
+		]);
+		expect(Number(probe.stdout.toString().trim())).toBeLessThan(4);
+	});
+
 	it("answers ?q= on a single timestamp as an image question about that frame", async () => {
 		const stub = recordingCompletion("A test pattern frame.");
 		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
