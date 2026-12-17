@@ -1,4 +1,5 @@
-import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import { type Api, type AuthStorage, getOpenRouterHeaders, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import { mergeHeaders } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { SearchProviderError } from "../../../web/search/types";
@@ -173,6 +174,9 @@ function parseResponse(response: OpenRouterResponse, modelId: string): SearchRes
 /** Execute OpenRouter chat-completions grounding with the web plugin. */
 export async function searchOpenRouterGrounded(params: SearchParams): Promise<SearchResponse> {
 	const numSearchResults = params.numSearchResults ?? DEFAULT_NUM_RESULTS;
+	const config = params.model.compatConfig;
+	const routing = config && "openRouterRouting" in config ? config.openRouterRouting : undefined;
+	const extraBody = config && "extraBody" in config ? config.extraBody : undefined;
 	const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	const response = await withAuth(
 		keyOrResolver,
@@ -182,15 +186,16 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 				`${params.model.baseUrl.replace(/\/+$/, "")}/chat/completions`,
 				{
 					method: "POST",
-					headers: {
-						...configuredHeaders,
+					headers: mergeHeaders(getOpenRouterHeaders(), configuredHeaders, {
 						Authorization: `Bearer ${apiKey}`,
 						"Content-Type": "application/json",
-					},
+					}),
 					body: JSON.stringify({
 						model: params.model.id,
 						plugins: [{ id: "web", max_results: numSearchResults }],
 						messages: [{ role: "user", content: params.query }],
+						provider: routing,
+						...extraBody,
 					}),
 					signal: withHardTimeout(params.signal, params.timeoutMs),
 				},
