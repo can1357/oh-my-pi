@@ -16,9 +16,12 @@ import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { 
 import agentUpdateTemplate from "./prompts/agent-update.md" with { type: "text" };
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
 import {
+	buildControlResult,
 	buildDelegationContextAppend,
 	buildLiveInitialItems,
+	buildResponseSpeak,
 	buildSessionContextAppend,
+	buildSessionStateUpdate,
 	chunkLiveContext,
 	LIVE_MODEL,
 	type LiveInitialItem,
@@ -233,6 +236,12 @@ export class LiveSessionController {
 	#callRecorded = false;
 	/** Voice id the call opened with, for logs and the session record; `default` is the account's selection. */
 	#voiceInUse = "default";
+	/** Active tools currently running in the coding agent, for custom-endpoint live state snapshots. */
+	readonly #activeTools = new Map<string, { name: string; intent?: string }>();
+	/** Last few completed tool outcomes (newest last), for custom-endpoint live state snapshots. */
+	readonly #recentTools: string[] = [];
+	/** Last live-state text sent to a custom endpoint, to skip redundant updates. */
+	#lastSentLiveState = "";
 	#userTranscript = "";
 	#assistantTranscript = "";
 	#userTranscriptFinal = false;
@@ -686,6 +695,7 @@ export class LiveSessionController {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
 				this.#refreshAudioPhase();
+				this.#pushLiveState();
 				break;
 			case "session.updated":
 			case "output_audio.delta":
@@ -705,10 +715,96 @@ export class LiveSessionController {
 			case "delegation.created":
 				this.#handleDelegation(event);
 				break;
+			case "control.requested":
+				this.#handleControlRequest(event);
+				break;
+			case "turn.interrupted":
+				this.#handleTurnInterrupted(event);
+				break;
 			case "error":
 				this.#reportFailure(new Error(event.message));
 				break;
 		}
+	}
+
+	/** Executes a Thinker-requested control action directly on AgentSession and returns a compact summary. */
+	#handleControlRequest(event: Extract<LiveServerEvent, { type: "control.requested" }>): void {
+		const { call_id: callId, control } = event;
+		logger.info("Live control request", { callId, action: control.action });
+		void (async () => {
+			let output: string;
+			try {
+				switch (control.action) {
+					case "abort": {
+						if (this.#session.isStreaming) {
+							await this.#session.abort();
+							this.#activeTools.clear();
+							this.#pendingDelegations.length = 0;
+							this.#candidate = undefined;
+							this.#answering = undefined;
+							this.#refreshAudioPhase();
+							output = "Aborted the running agent task.";
+						} else {
+							output = "No agent task is currently running.";
+						}
+						break;
+					}
+					case "steer": {
+						await this.#session.steer(control.text);
+						output = `Steered the running task: ${control.text}`;
+						break;
+					}
+					case "follow_up": {
+						await this.#session.followUp(control.text);
+						output = `Queued follow-up after current task: ${control.text}`;
+						break;
+					}
+					case "status": {
+						output = this.#formatLiveState();
+						break;
+					}
+				}
+			} catch (cause) {
+				output = `Control action failed: ${toError(cause).message}`;
+			}
+			this.#pushLiveState();
+			this.#queueSend(buildControlResult(callId, output));
+		})();
+	}
+
+	/** Records the exact prefix of an assistant utterance heard before barge-in. */
+	#handleTurnInterrupted(event: Extract<LiveServerEvent, { type: "turn.interrupted" }>): void {
+		const heard = event.heard_text.trim();
+		if (heard) {
+			this.#storeTranscript("assistant", heard, true);
+			this.#recordTurn("assistant", `${heard} [interrupted]`);
+		}
+	}
+
+	/** Formats a compact replaceable live-state snapshot for custom voice endpoints. */
+	#formatLiveState(): string {
+		const parts: string[] = [];
+		parts.push(`agent: ${this.#session.isStreaming ? "running" : "idle"}`);
+		if (this.#pendingDelegations.length > 0) {
+			parts.push(`pending_requests: ${this.#pendingDelegations.length}`);
+		}
+		if (this.#activeTools.size > 0) {
+			const running = [...this.#activeTools.values()].map(t => (t.intent ? `${t.name}(${t.intent})` : t.name));
+			parts.push(`running_tools: ${running.join(", ")}`);
+		}
+		if (this.#recentTools.length > 0) {
+			parts.push(`recent_tools: ${this.#recentTools.join(" | ")}`);
+		}
+		return parts.join("\n");
+	}
+
+	/** Sends the replaceable live-state snapshot when connected to a custom endpoint and state changed. */
+	#pushLiveState(): void {
+		if (!this.#endpoint || !this.#transport || this.#stopped) return;
+		const state = this.#formatLiveState();
+		if (state === this.#lastSentLiveState) return;
+		this.#lastSentLiveState = state;
+		this.#queueSend(buildSessionStateUpdate(state));
 	}
 
 	#handleDelegation(event: Extract<LiveServerEvent, { type: "delegation.created" }>): void {
@@ -800,6 +896,24 @@ export class LiveSessionController {
 
 	#handleSessionEvent(event: AgentSessionEvent): void {
 		if (event.type === "model_changed") this.#assertProviderAllowed();
+		if (event.type === "tool_execution_start") {
+			this.#activeTools.set(event.toolCallId, { name: event.toolName, intent: event.intent });
+			this.#pushLiveState();
+			return;
+		}
+		if (event.type === "tool_execution_end") {
+			const started = this.#activeTools.get(event.toolCallId);
+			this.#activeTools.delete(event.toolCallId);
+			const label = started?.intent ? `${event.toolName}(${started.intent})` : event.toolName;
+			this.#recentTools.push(`${label}:${event.isError ? "error" : "ok"}`);
+			if (this.#recentTools.length > 4) this.#recentTools.shift();
+			this.#pushLiveState();
+			return;
+		}
+		if (event.type === "agent_start") {
+			this.#pushLiveState();
+			return;
+		}
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.#startAnswer();
 			return;
@@ -811,6 +925,8 @@ export class LiveSessionController {
 		// A run held open by background work (a subagent, an async job) pauses once the model has
 		// answered; its `agent_end` may come much later, so the voice takes the answer at the pause.
 		if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+			this.#activeTools.clear();
+			this.#pushLiveState();
 			this.#deliverAtEnd(event.messages);
 		}
 	}
@@ -900,9 +1016,15 @@ export class LiveSessionController {
 	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end"): void {
 		if (!this.#deliveredAnswers.has(key)) {
 			this.#deliveredAnswers.add(key);
-			const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-			for (const chunk of chunkLiveContext(finalContext)) {
-				this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+			// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
+			// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
+			if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
+				this.#queueSend(buildResponseSpeak(text, delegationId));
+			} else {
+				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
+				for (const chunk of chunkLiveContext(finalContext)) {
+					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+				}
 			}
 			logger.info("Live delegation answered", { delegationId, chars: text.length, timing });
 		}
