@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- TSP `overlay` props take `meta` (muted text after the title) and `end` (a child drawn at the title row's end).
+
 ## [19.7.0] - 2026-12-15
 
 ### Added
