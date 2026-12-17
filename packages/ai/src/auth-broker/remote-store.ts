@@ -27,6 +27,7 @@ import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
 import { raceSignal } from "../auth/abort";
+import { USAGE_HEADER_INGEST_INTERVAL_MS } from "../auth/usage-cache";
 import { type AuthBrokerClient, type FetchSnapshotResult, isBrokerNoRouteBody } from "./client";
 import { compareCredentialBlockSnapshots } from "./protocol";
 import type {
@@ -1505,7 +1506,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	): UsageReport | null {
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
-		const overlay = this.#getActiveUsageOverlay(provider, credential);
+		// A profile-less credential has no broker snapshot to fall back to
+		// between throttled header updates.
+		const overlay = this.#getActiveUsageOverlay(provider, credential, !matched);
 		if (matched && overlay) return mergeUsageReports(matched, overlay);
 		return overlay ?? matched;
 	}
@@ -1558,16 +1561,28 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return true;
 	}
 
-	#getActiveUsageOverlay(provider: Provider, credential: OAuthCredential): UsageReport | undefined {
+	#getActiveUsageOverlay(
+		provider: Provider,
+		credential: OAuthCredential,
+		headerOnly = false,
+	): UsageReport | undefined {
 		const key = usageOverlayKey(provider, credential);
 		if (!key) return undefined;
 		const overlay = this.#usageOverlays.get(key);
 		if (!overlay) return undefined;
-		if (Date.now() - overlay.fetchedAt >= USAGE_CACHE_TTL_MS) {
-			this.#usageOverlays.delete(key);
-			return undefined;
+		const now = Date.now();
+		const age = now - overlay.fetchedAt;
+		if (age < USAGE_CACHE_TTL_MS) return overlay;
+		if (headerOnly) {
+			// Inference headers are a profile-less credential's only usage source, and an idle
+			// account sends none. Keep each header limit until its window resets.
+			if (age < USAGE_HEADER_INGEST_INTERVAL_MS + USAGE_CACHE_TTL_MS) return overlay;
+			const limits = overlay.limits.filter(limit => (limit.window?.resetsAt ?? 0) > now);
+			if (limits.length === overlay.limits.length) return overlay;
+			if (limits.length > 0) return { ...overlay, limits };
 		}
-		return overlay;
+		this.#usageOverlays.delete(key);
+		return undefined;
 	}
 
 	#applyUsageOverlays(reports: UsageReport[]): UsageReport[] {

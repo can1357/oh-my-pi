@@ -1373,9 +1373,17 @@ export interface SessionsApi {
 	 * restriction for the same provider and session; {@link inherit} does not
 	 * copy restrictions. Restrictions are never evicted, because that would
 	 * widen a live session; the owner passes the returned lease to
-	 * {@link unrestrict} when the session ends.
+	 * {@link unrestrict} when the session ends. `spread` marks a new auth-gateway
+	 * conversation: when inference headers are the only usage source, selection
+	 * samples an unmeasured account in the session's hashed order instead of
+	 * sending every new conversation to the first measured account.
 	 */
-	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease;
+	restrict(
+		provider: string,
+		sessionId: string,
+		identityKeys: readonly string[],
+		options?: { spread?: boolean },
+	): SessionRestrictionLease;
 	/**
 	 * Lift the restriction that `lease` installed. Once a later {@link restrict}
 	 * call has replaced it for the same provider and session, this does nothing,
