@@ -6,7 +6,7 @@
 
 - `AgentTelemetryConfig.judgmentAttributes` (env `OMP_OTEL_JUDGMENT_ATTRIBUTES`) adds Judgment Labs `judgment.usage.*` token attributes to model-call spans, so traces exported to Judgment are priced with cached input counted separately ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 - `AgentTelemetryConfig.userId` (env `OMP_OTEL_USER_ID`) stamps who a trace belongs to on every span as `user.id`, and as `judgment.customer_user_id` when Judgment attributes are on ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
-- With Judgment attributes on, every span also carries `judgment.session_id` (the root session, also for subagent and advisor spans, so one omp run stays one Judgment session) and model-call spans carry omp's estimated cost as `judgment.usage.total_cost_usd`, so models Judgment cannot price still show a cost. `AgentTelemetryConfig.sessionId` sets the session
+- With Judgment attributes on, every span also carries `judgment.session_id` (the root session, also for subagent and advisor spans, so one omp run stays one Judgment session) and model-call spans carry omp's estimated cost as `judgment.usage.total_cost_usd`, so models Judgment cannot price still show a cost. `AgentTelemetryConfig.sessionId` sets the session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
 
 ## [19.7.0] - 2026-12-15
 
