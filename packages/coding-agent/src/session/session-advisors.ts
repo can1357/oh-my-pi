@@ -1140,8 +1140,10 @@ export class SessionAdvisors {
 
 		const telemetry = advisor.agent.telemetry;
 		if (telemetry?.agent) {
+			const primary = this.#host.agent.telemetry;
 			advisor.agent.setTelemetry({
 				...telemetry,
+				sessionId: primary?.sessionId ?? primary?.conversationId ?? primaryProviderSessionId,
 				agent: {
 					...telemetry.agent,
 					id: advisor.slug

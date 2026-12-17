@@ -5960,7 +5960,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							agent: subagentAgentIdentity,
 							// Clear parent's conversationId; the child loop falls back to
 							// its own AgentLoopConfig.sessionId. The trace-wide session
-							// stays the root session's.
+							// stays the parent's live session (the host sets it), else the root's.
 							conversationId: undefined,
 							sessionId:
 								options.parentTelemetry.sessionId ??
