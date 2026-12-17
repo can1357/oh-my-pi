@@ -82,7 +82,6 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
-import { watchRunEnd } from "../../session/session-settle";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -3765,35 +3764,25 @@ export class AcpAgent implements Agent {
 		change: () => Promise<T>,
 		options: { detachesRun: boolean },
 	): Promise<T> {
-		await record.goalController.beginSessionChange();
-		// A reconcile already in flight may be waiting on the extension hook that
-		// started this change, so only await it when no reconcile overlapped us.
-		const overlappedReconcile = record.goalController.reconciling;
-		using runEnd = watchRunEnd(record.session);
-		let result: T | undefined;
-		try {
-			result = await change();
-			return result;
-		} finally {
-			await record.goalController.endSessionChange({
-				detachedRun:
-					options.detachesRun && (result ? !result.cancelled : runEnd.ended || !record.session.isStreaming),
-			});
-			if (overlappedReconcile) {
-				// This change started from an extension hook inside a running reconcile,
-				// which cannot finish until the hook returns; publish once it settles.
-				this.#trackLifetimeDelivery(
-					record,
-					"goal_updated",
-					record.goalController.settled().then(() => this.#publishGoalState(record)),
-				);
-			} else {
-				await record.goalController.settled();
-				// Reconcile updates its goal state without emitting goal_updated when the
-				// target transcript has none, so push the snapshot (including null) here.
-				this.#publishGoalState(record);
-			}
-		}
+		return await record.goalController.withSessionChange(change, {
+			detachesRun: options.detachesRun,
+			onFinally: async ({ overlappedReconcile }) => {
+				if (overlappedReconcile) {
+					// This change started from an extension hook inside a running reconcile,
+					// which cannot finish until the hook returns; publish once it settles.
+					this.#trackLifetimeDelivery(
+						record,
+						"goal_updated",
+						record.goalController.settled().then(() => this.#publishGoalState(record)),
+					);
+				} else {
+					await record.goalController.settled();
+					// Reconcile updates its goal state without emitting goal_updated when the
+					// target transcript has none, so push the snapshot (including null) here.
+					this.#publishGoalState(record);
+				}
+			},
+		});
 	}
 
 	#publishGoalState(record: ManagedSessionRecord): void {

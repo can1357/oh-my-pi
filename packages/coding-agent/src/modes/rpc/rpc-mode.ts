@@ -76,7 +76,6 @@ import {
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { watchRunEnd } from "../../session/session-settle";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
@@ -2095,31 +2094,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			withSessionChange(async () => {
 				await stopDictationForSessionChange();
 				await btw.close();
-				await goalController.beginSessionChange();
-				using runEnd = watchRunEnd(session);
-				let result: T | undefined;
-				try {
-					result = await change();
-					return result;
-				} finally {
-					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
-					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
-					await goalController.endSessionChange({
-						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
-					});
-					// A reconcile this change queued behind a running one can outlast every handler's hold:
-					// hold settlement until it has run. Never awaited here, since an extension hook inside
-					// that running reconcile may be what started this change.
-					const releaseTail = settleWatcher.hold();
-					void goalController.settled().then(releaseTail, releaseTail);
-					if (result && !result.cancelled) {
-						// As for the host's new/switch commands: a detached run never yields, so
-						// close the prompts it was answering. Branch and navigation leave a live
-						// run streaming to its normal yield.
-						if (detachesRun) promptResults.abortOpen();
-						void settleWatcher.check();
-					}
-				}
+				return await goalController.withSessionChange(change, {
+					detachesRun,
+					onFinally: ({ result }) => {
+						// A reconcile this change queued behind a running one can outlast every handler's hold:
+						// hold settlement until it has run. Never awaited here, since an extension hook inside
+						// that running reconcile may be what started this change.
+						const releaseTail = settleWatcher.hold();
+						void goalController.settled().then(releaseTail, releaseTail);
+						if (result && !result.cancelled) {
+							// As for the host's new/switch commands: a detached run never yields, so
+							// close the prompts it was answering. Branch and navigation leave a live
+							// run streaming to its normal yield.
+							if (detachesRun) promptResults.abortOpen();
+							void settleWatcher.check();
+						}
+					},
+				});
 			}),
 		reportSendError: (action, err) => {
 			output(error(undefined, action, err.message));
@@ -2326,7 +2317,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						if (!("prompt" in builtinResult)) {
 							if (builtinResult.agentInvoked === true && ticket) {
 								void (async () => {
-									await goalController.waitForContinuationTurn();
+									if (await goalController.waitForContinuationYield()) {
+										promptResults.settle(ticket);
+										return;
+									}
 									await session.waitForIdle();
 									promptResults.settle(ticket);
 								})().catch((idleError: unknown) =>
@@ -2547,27 +2541,24 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Validation first: a refused change must not cancel the running side question.
 				await stopDictationForSessionChange();
 				await btw.close();
-				await goalController.beginSessionChange();
-				using runEnd = watchRunEnd(session);
-				let result: RpcSessionChangeResult | undefined;
+				const detaches = command.type !== "branch" && command.type !== "fork";
+				let result: RpcSessionChangeResult;
 				try {
-					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel);
+					result = await goalController.withSessionChange(
+						() => handleRpcSessionChange(session, change, subagentRegistry, requestedModel),
+						{
+							detachesRun: detaches,
+							isCancelled: changeResult => changeResult.data.cancelled,
+							// Respond only once this change's reattach (and any queued ahead of it) has run.
+							onFinally: async () => {
+								await goalController.settled();
+							},
+						},
+					);
 				} catch (err) {
 					// fork() refuses when work started while its transition awaited.
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
 					throw err;
-				} finally {
-					// Branch and fork switch files in-process without detaching a run (fork requires idle). A change that
-					// throws detached the run if it ended the run that was open when it began (a switch that fails after
-					// it cancelled the session's jobs closes that run without an agent_end, even when a session_switch
-					// hook has started another turn since), or if no turn streams any more. A refusal (vibe mode, for
-					// example) throws before the change stops the turn, so the turn's agent_end still comes.
-					const detaches = command.type !== "branch" && command.type !== "fork";
-					await goalController.endSessionChange({
-						detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended || !session.isStreaming),
-					});
-					// Respond only once this change's reattach (and any queued ahead of it) has run.
-					await goalController.settled();
 				}
 				if (!result.data.cancelled) {
 					inputGate.commitSessionChange(command);
@@ -2596,26 +2587,31 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				try {
 					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
-					await goalController.beginSessionChange();
 					let result: NavigateTreeResult;
 					try {
-						result = await session.navigateTree(command.entryId, {
-							summarize: command.summarize === true,
-							customInstructions:
-								typeof command.customInstructions === "string" ? command.customInstructions : undefined,
-							// Only to detect a re-answer, which moves nothing yet: refused below, since it needs a
-							// picker here.
-							allowAskReopen: true,
-							// Rechecked after the summary: work may have started while it ran.
-							requireIdle: true,
-						});
+						result = await goalController.withSessionChange(
+							() =>
+								session.navigateTree(command.entryId, {
+									summarize: command.summarize === true,
+									customInstructions:
+										typeof command.customInstructions === "string" ? command.customInstructions : undefined,
+									// Only to detect a re-answer, which moves nothing yet: refused below, since it needs a
+									// picker here.
+									allowAskReopen: true,
+									// Rechecked after the summary: work may have started while it ran.
+									requireIdle: true,
+								}),
+							{
+								detachesRun: false,
+								// Respond only once a resumed continuation is scheduled.
+								onFinally: async () => {
+									await goalController.settled();
+								},
+							},
+						);
 					} catch (err) {
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
 						throw err;
-					} finally {
-						await goalController.endSessionChange();
-						// Respond only once a resumed continuation is scheduled.
-						await goalController.settled();
 					}
 					if (result.reopenAsk) {
 						return error(
@@ -2656,16 +2652,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await stopDictationForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
 				await btw.close();
-				await goalController.beginSessionChange();
-				let result: RpcOpenSessionResult | undefined;
-				try {
-					result = await openRpcSession(session, target, subagentRegistry, requestedModel);
-				} finally {
-					// Opening the session that is already open leaves a live run going (see below).
-					await goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });
-					// Respond only once this change's reattach (and any queued ahead of it) has run.
-					await goalController.settled();
-				}
+				const result = await goalController.withSessionChange(
+					() => openRpcSession(session, target, subagentRegistry, requestedModel),
+					{
+						detachesRun: false,
+						// Opening the session that is already open leaves a live run going (see below).
+						detachedRun: () => session.sessionFile !== fileBeforeOpen,
+						// Respond only once this change's reattach (and any queued ahead of it) has run.
+						onFinally: async () => {
+							await goalController.settled();
+						},
+					},
+				);
 				if (!result.cancelled) {
 					inputGate.commitSessionChange(command);
 					// Opening the session that is already open switches nothing and leaves a live run

@@ -13,6 +13,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "./settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "./state";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import { watchRunEnd } from "../session/session-settle";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
@@ -47,6 +48,7 @@ export type GoalSession = Pick<
 	| "getTodoPhases"
 	| "promptCustomMessage"
 	| "waitForIdle"
+	| "subscribeRunState"
 	| "isStreaming"
 	| "isRunActive"
 	| "isDisposed"
@@ -78,6 +80,12 @@ export class GoalController {
 	readonly #scheduledStartWaiters = new Set<(started: boolean) => void>();
 	/** Waiters for a pending continuation turn to reach its `agent_end`. */
 	readonly #turnEndWaiters = new Set<() => void>();
+	/** Waiters for a pending continuation turn to yield its first model turn. */
+	readonly #turnYieldWaiters = new Set<() => void>();
+	/** The current pending continuation turn yielded (`agent_pause` with `yielded`). */
+	#pendingContinuationYielded = false;
+	/** A host steer/prompt arrived during the pending continuation, so its end re-arms. */
+	#pendingContinuationRearmed = false;
 	/** Rejection from the latest scheduled continuation dispatch, forwarded to waiters. */
 	#scheduledDispatchError: unknown;
 	/**
@@ -168,6 +176,33 @@ export class GoalController {
 		const waiters = [...this.#turnEndWaiters];
 		this.#turnEndWaiters.clear();
 		for (const resolve of waiters) resolve();
+	}
+
+	/**
+	 * Wait for a scheduled continuation to yield its first model turn (or finish).
+	 * Dispatch failures reject; false means no pending continuation yielded.
+	 */
+	async waitForContinuationYield(): Promise<boolean> {
+		while (this.#continuationScheduled) {
+			const gate = Promise.withResolvers<boolean>();
+			this.#scheduledStartWaiters.add(gate.resolve);
+			const started = await gate.promise;
+			if (!started) {
+				this.#throwScheduledDispatchError();
+				return false;
+			}
+		}
+		if (this.#pendingContinuationTurns === 0) {
+			this.#throwScheduledDispatchError();
+			return false;
+		}
+		while (this.#pendingContinuationTurns > 0 && !this.#pendingContinuationYielded) {
+			const gate = Promise.withResolvers<void>();
+			this.#turnYieldWaiters.add(gate.resolve);
+			await gate.promise;
+		}
+		this.#throwScheduledDispatchError();
+		return this.#pendingContinuationTurns > 0 && this.#pendingContinuationYielded;
 	}
 
 	/**
@@ -262,8 +297,11 @@ export class GoalController {
 	async endSessionChange(options?: { detachedRun?: boolean }): Promise<void> {
 		if (options?.detachedRun) {
 			this.#pendingContinuationTurns = 0;
+			this.#pendingContinuationYielded = false;
+			this.#pendingContinuationRearmed = false;
 			this.#previousContinuationActivity = undefined;
 			this.#resolveTurnEndWaiters();
+			this.#resolveTurnYieldWaiters();
 		}
 		if (--this.#sessionChanges > 0) return;
 		const switched =
@@ -463,7 +501,12 @@ export class GoalController {
 	/** Release one claimed continuation turn after a refused or rejected dispatch. */
 	#releasePendingContinuation(onUnclaimed?: () => void): void {
 		this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
-		if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
+		if (this.#pendingContinuationTurns === 0) {
+			this.#pendingContinuationYielded = false;
+			this.#pendingContinuationRearmed = false;
+			this.#resolveTurnEndWaiters();
+			this.#resolveTurnYieldWaiters();
+		}
 		onUnclaimed?.();
 	}
 
@@ -493,6 +536,8 @@ export class GoalController {
 		const prompt = idle && this.#continuationWanted() ? session.goalRuntime.buildContinuationPrompt() : undefined;
 		if (!prompt) return false;
 		this.#pendingContinuationTurns++;
+		this.#pendingContinuationYielded = false;
+		this.#pendingContinuationRearmed = false;
 		options.onClaimed?.();
 		// promptCustomMessage counts the submission as admitted synchronously, so every
 		// settle report sees it from here on. A continuation that is refused or bails
@@ -538,14 +583,63 @@ export class GoalController {
 		});
 	}
 
-	#resetContinuation(): void {
-		const hadPendingTurn = this.#pendingContinuationTurns > 0;
-		this.#pendingContinuationTurns = 0;
+	#rearmContinuation(): void {
 		this.#previousContinuationActivity = undefined;
 		this.#suppressContinuation = false;
 		this.#hostStopped = false;
 		this.#scheduledDispatchError = undefined;
-		if (hadPendingTurn) this.#resolveTurnEndWaiters();
+	}
+
+	#resetContinuation(): void {
+		const hadPendingTurn = this.#pendingContinuationTurns > 0;
+		this.#pendingContinuationTurns = 0;
+		this.#pendingContinuationYielded = false;
+		this.#pendingContinuationRearmed = false;
+		this.#rearmContinuation();
+		if (hadPendingTurn) {
+			this.#resolveTurnEndWaiters();
+			this.#resolveTurnYieldWaiters();
+		}
+	}
+
+	/**
+	 * Run a session change inside the goal quiesce/reattach bracket: wait for
+	 * pending goal exits, watch whether the live run ends, and reattach against the
+	 * transcript now open. Callers keep their own settlement and publication hooks.
+	 */
+	async withSessionChange<T>(
+		change: () => Promise<T>,
+		options: {
+			detachesRun: boolean;
+			isCancelled?: (result: T) => boolean;
+			detachedRun?: (result: T | undefined, runEnded: boolean) => boolean;
+			onFinally?: (outcome: { result: T | undefined; overlappedReconcile: boolean }) => Promise<void> | void;
+		},
+	): Promise<T> {
+		await this.beginSessionChange();
+		const overlappedReconcile = this.reconciling;
+		using runEnd = watchRunEnd(this.#session);
+		let result: T | undefined;
+		try {
+			result = await change();
+			return result;
+		} finally {
+			const cancelled =
+				result !== undefined &&
+				(options.isCancelled
+					? options.isCancelled(result)
+					: typeof result === "object" && result !== null && "cancelled" in result && result.cancelled === true);
+			const detachedRun = options.detachedRun
+				? options.detachedRun(result, runEnd.ended)
+				: options.detachesRun && (result !== undefined ? !cancelled : runEnd.ended || !this.#session.isStreaming);
+			await this.endSessionChange({ detachedRun });
+			await options.onFinally?.({ result, overlappedReconcile });
+		}
+	}
+
+	#resolveTurnYieldWaiters(): void {
+		for (const resolve of this.#turnYieldWaiters) resolve();
+		this.#turnYieldWaiters.clear();
 	}
 
 	/**
@@ -606,8 +700,10 @@ export class GoalController {
 	 */
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "message_start" && event.message.role === "user" && !event.message.synthetic) {
-			// A host prompt re-arms continuation after a no-progress stop.
-			this.#resetContinuation();
+			// A host prompt or consumed steer re-arms continuation after a no-progress stop,
+			// without clearing a running continuation's pending-run ownership.
+			if (this.#pendingContinuationTurns > 0) this.#pendingContinuationRearmed = true;
+			this.#rearmContinuation();
 			return;
 		}
 		if (event.type === "goal_updated") {
@@ -616,13 +712,29 @@ export class GoalController {
 			}
 			return;
 		}
+		if (event.type === "agent_pause" && event.yielded && this.#pendingContinuationTurns > 0) {
+			this.#pendingContinuationYielded = true;
+			this.#resolveTurnYieldWaiters();
+			return;
+		}
 		if (event.type !== "agent_end") return;
 		if (this.#pendingContinuationTurns > 0) {
+			const rearmed = this.#pendingContinuationRearmed;
 			this.#pendingContinuationTurns--;
-			if (this.#pendingContinuationTurns === 0) this.#resolveTurnEndWaiters();
-			const activity = goalContinuationActivity(event.messages);
-			this.#suppressContinuation = activity.length === 0 || activity === this.#previousContinuationActivity;
-			this.#previousContinuationActivity = activity;
+			if (this.#pendingContinuationTurns === 0) {
+				this.#pendingContinuationYielded = false;
+				this.#resolveTurnEndWaiters();
+				this.#resolveTurnYieldWaiters();
+			}
+			if (rearmed) {
+				this.#suppressContinuation = false;
+				this.#previousContinuationActivity = undefined;
+			} else {
+				const activity = goalContinuationActivity(event.messages);
+				this.#suppressContinuation = activity.length === 0 || activity === this.#previousContinuationActivity;
+				this.#previousContinuationActivity = activity;
+			}
+			this.#pendingContinuationRearmed = false;
 		} else {
 			// As in the TUI: a turn that was not a goal continuation (a host prompt, a delivery
 			// or job wake, an extension-triggered turn) re-arms after a no-progress stop.

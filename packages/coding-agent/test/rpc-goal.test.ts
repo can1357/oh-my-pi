@@ -727,8 +727,26 @@ describe("GoalController continuation gate", () => {
 		});
 		await nextMacrotask();
 		expect(settled).toBe(false);
+		controller.observe(hostInput);
+		await nextMacrotask();
+		expect(settled).toBe(false);
 		controller.observe(agentEnd);
 		expect(await running).toBe(true);
+	});
+
+	test("waitForContinuationYield resolves at the first yielded turn", async () => {
+		const { controller, yields } = fakeSession();
+		await yields(agentEnd);
+		let settled = false;
+		const waiting = controller.waitForContinuationYield().then(yielded => {
+			settled = true;
+			return yielded;
+		});
+		await nextMacrotask();
+		expect(settled).toBe(false);
+		controller.observe({ type: "agent_pause", yielded: true, messages: [] } as unknown as AgentSessionEvent);
+		expect(await waiting).toBe(true);
+		controller.observe(agentEnd);
 	});
 
 	test("waitForContinuationTurn propagates scheduled dispatch failure", async () => {
