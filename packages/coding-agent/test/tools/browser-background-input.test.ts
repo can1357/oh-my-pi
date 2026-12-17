@@ -51,7 +51,8 @@ async function openTabs(browser: Browser, openBackground: (url: string) => Promi
 	await openBackground(`${origin}/target`);
 	const target = await (await browser.waitForTarget(t => t.url() === `${origin}/target`)).page();
 	if (!target) throw new Error("Missing background page");
-	await target.waitForFunction("document.readyState === 'complete'");
+	// A new tab's blank first document reads complete before the navigation to the target commits.
+	await target.waitForFunction(`location.pathname === "/target" && document.readyState === "complete"`);
 	expect(await target.evaluate(() => document.visibilityState)).toBe("hidden");
 	return target;
 }
