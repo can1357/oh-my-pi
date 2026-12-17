@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { BlobStore, blobPackPath, parseBlobPackRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { __saveDirsForTests, isRecord, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getBlobsDir, isRecord, setAgentDir, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { liveAfterGc } from "../helpers/gc";
 import { makeAssistantMessage } from "./helpers";
@@ -122,6 +122,21 @@ describe("bash shell trace persistence", () => {
 		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
 		const loaded = new WeakRef(traceOf(resumed.getEntries()) as object);
 		expect(await liveAfterGc([loaded])).toBe(0);
+		expect(traceOf(resumed.getEntries())).toEqual(trace);
+		await resumed.close();
+	});
+
+	it("reads a trace whose pack was briefly moved aside under its lock once the pack is back", async () => {
+		const sessionFile = await writeSession();
+		const ref = fs.readFileSync(sessionFile, "utf8").match(/blobpack:[^"]+/)![0];
+		const pack = blobPackPath(getBlobsDir(), parseBlobPackRef(ref)!.pack);
+		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+		// As `omp gc` stages an unreferenced pack: under the pack's lock, moved away, then put back.
+		const lock = tryAcquireFileLock(pack)!;
+		fs.renameSync(pack, `${pack}.staged`);
+		expect(traceOf(resumed.getEntries())).toBeUndefined();
+		fs.renameSync(`${pack}.staged`, pack);
+		lock.release();
 		expect(traceOf(resumed.getEntries())).toEqual(trace);
 		await resumed.close();
 	});

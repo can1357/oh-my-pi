@@ -9,7 +9,15 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, logger, Snowflake, tryAcquireFileLock, withFileLockSync } from "@oh-my-pi/pi-utils";
+import {
+	isEexist,
+	isEnoent,
+	isFileLockHeld,
+	logger,
+	Snowflake,
+	tryAcquireFileLock,
+	withFileLockSync,
+} from "@oh-my-pi/pi-utils";
 import type { BlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
@@ -550,6 +558,15 @@ export class BlobStore {
 		const data = decodeBlobPackFrame(parsed, frame);
 		if (!data) logger.warn("Blob pack record does not decode to its sha256", { ref });
 		return data;
+	}
+
+	/**
+	 * Whether another holder has the lock of a `blobpack:` ref's pack: an append, a restore, or `omp gc`
+	 * moving the pack aside, so a record missing meanwhile may be back once the lock is free.
+	 */
+	isPackLockedSync(ref: string): boolean {
+		const parsed = parseBlobPackRef(ref);
+		return parsed !== null && isFileLockHeld(blobPackPath(this.dir, parsed.pack));
 	}
 
 	/** The stored (compressed) frame of a `blobpack:` record, for copying it elsewhere unchanged. */

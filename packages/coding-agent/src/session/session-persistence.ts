@@ -245,6 +245,22 @@ export function lazyShellTraceRef(holder: object): string | undefined {
 }
 
 /**
+ * A shallow copy of `record` for a display projection: an unread trace accessor stays unread in the
+ * copy (a spread would read the trace from its pack), and the copy is known to hold it.
+ */
+export function copyKeepingUnreadShellTrace(record: Record<string, unknown>): Record<string, unknown> {
+	const lazy = lazyShellTraces.get(record);
+	if (!lazy || !isUnreadShellTrace(record, "trace")) return { ...record };
+	const copy: Record<string, unknown> = {};
+	for (const key of Object.keys(record)) {
+		if (key === "trace") Object.defineProperty(copy, key, Object.getOwnPropertyDescriptor(record, key)!);
+		else copy[key] = record[key];
+	}
+	lazyShellTraces.set(copy, lazy);
+	return copy;
+}
+
+/**
  * The `blobpack:` ref a tool result's shell trace persists as; undefined keeps the trace inline.
  * A trace the loader installed keeps its ref without being read.
  */
@@ -319,7 +335,8 @@ function installLazyShellTrace(message: unknown, blobStore: BlobStore): void {
 		return undefined;
 	};
 	// A property read must not throw: a failed read (EMFILE, EIO) reads as no trace and is retried
-	// on the next access; only a record that is gone or unreadable is given up on.
+	// on the next access; only a record that is gone or unreadable is given up on. A record missing
+	// while its pack is locked may be mid-move (gc stages a pack it then restores) and is retried too.
 	const get = (): unknown => {
 		if (gone) return undefined;
 		const kept = held?.deref();
@@ -327,6 +344,11 @@ function installLazyShellTrace(message: unknown, blobStore: BlobStore): void {
 		let data: Buffer | null;
 		try {
 			data = blobStore.getPackedSync(ref);
+			if (!data) {
+				if (blobStore.isPackLockedSync(ref)) return undefined;
+				// The lock was free after the miss, so a move that caused it has finished: read again.
+				data = blobStore.getPackedSync(ref);
+			}
 		} catch (error) {
 			return unavailable(error);
 		}
@@ -349,8 +371,8 @@ function installLazyShellTrace(message: unknown, blobStore: BlobStore): void {
 		configurable: true,
 		enumerable: true,
 		get,
-		set(value: unknown) {
-			Object.defineProperty(details, "trace", { value, writable: true, enumerable: true, configurable: true });
+		set(this: object, value: unknown) {
+			Object.defineProperty(this, "trace", { value, writable: true, enumerable: true, configurable: true });
 		},
 	});
 	lazyShellTraces.set(details, { ref, get });
