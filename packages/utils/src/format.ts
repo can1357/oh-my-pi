@@ -197,6 +197,11 @@ export function formatCostLeg(n: number): string {
 	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
 }
 
+/** A speed or latency figure: `118`, `9.5` — whole from 10 up, one decimal below. */
+export function formatMetric(n: number): string {
+	return n >= 10 ? String(Math.round(n)) : n.toFixed(1);
+}
+
 /**
  * Format a ratio as a percentage.
  */

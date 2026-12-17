@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { formatAge, formatBytes, formatDuration, formatNumber, truncate } from "@oh-my-pi/pi-utils/format";
+import {
+	formatAge,
+	formatBytes,
+	formatDuration,
+	formatMetric,
+	formatNumber,
+	truncate,
+} from "@oh-my-pi/pi-utils/format";
 
 describe("formatDuration", () => {
 	// Codex's wham/usage endpoint returns the prior window's reset_at until the
@@ -57,6 +64,14 @@ describe("formatNumber", () => {
 		expect(formatNumber(1_500_000)).toBe("1.5M");
 		expect(formatNumber(25_000_000)).toBe("25M");
 		expect(formatNumber(1_500_000_000)).toBe("1.5B");
+	});
+});
+
+describe("formatMetric", () => {
+	it("drops the decimal from 10 up", () => {
+		expect(formatMetric(10)).toBe("10");
+		expect(formatMetric(118.4)).toBe("118");
+		expect(formatMetric(9.54)).toBe("9.5");
 	});
 });
 

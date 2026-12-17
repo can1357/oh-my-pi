@@ -359,7 +359,8 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 /**
  * The per-call gate's refusal of `selector` for `invocationKind` calls, or `undefined` when
  * `task.perCallModel` allows them. Dropping `model` would run another model, so the refusal never
- * suggests it.
+ * suggests it. `list_models` is registered only while the gate is open for task or eval calls, so the
+ * refusal points to it only then and otherwise to the agents listed in the task tool description.
  */
 function perCallModelDisabledReason(
 	settings: Settings,
@@ -371,7 +372,11 @@ function perCallModelDisabledReason(
 	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
 	// Project settings can turn the gate off but never on, so name both values when they differ.
 	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
-	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). The requested model ${JSON.stringify(selector)} cannot be passed as \`model\`: call list_models for an agent or model role that runs it; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`;
+	const lookup =
+		perCallModelEnabled(settings, "task") || perCallModelEnabled(settings, "eval")
+			? "call list_models for an agent or model role that runs it"
+			: "pick an agent from the task tool description whose model runs it";
+	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). The requested model ${JSON.stringify(selector)} cannot be passed as \`model\`: ${lookup}; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`;
 }
 
 /**

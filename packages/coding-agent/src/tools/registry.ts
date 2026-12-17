@@ -112,7 +112,7 @@ import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { TodoApplyOutcome, TodoPhase } from "./details/todo";
@@ -897,8 +897,14 @@ async function buildBuiltinToolPlan(
 				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
 			);
 		}
-		// Only a session that can spawn subagents has use for their model list.
-		if (name === "task" || name === "list_models") return canUseTaskTool(session);
+		if (name === "task") return canUseTaskTool(session);
+		// Only a session that can spawn subagents and may pass a per-call model has use for the list.
+		if (name === "list_models") {
+			return (
+				canUseTaskTool(session) &&
+				(perCallModelEnabled(session.settings, "task") || perCallModelEnabled(session.settings, "eval"))
+			);
+		}
 		return true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {

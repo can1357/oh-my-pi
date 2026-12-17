@@ -4,7 +4,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { formatCostLeg, formatNumber, prompt } from "@oh-my-pi/pi-utils";
+import { formatCostLeg, formatMetric, formatNumber, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "../config/model-registry";
 import {
@@ -187,7 +187,7 @@ function factTexts(facts: ListModelsModelFacts): ModelFactText[] {
 		texts.push({ kind: "intelligence", value: String(Math.round(facts.intelligence)) });
 	}
 	if (facts.tps !== undefined) {
-		texts.push({ kind: "tps", value: facts.tps >= 10 ? String(Math.round(facts.tps)) : facts.tps.toFixed(1) });
+		texts.push({ kind: "tps", value: formatMetric(facts.tps) });
 	}
 	if (facts.cost) {
 		texts.push({ kind: "price", input: formatCostLeg(facts.cost.input), output: formatCostLeg(facts.cost.output) });

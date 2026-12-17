@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-catalog/identity";
 import type { TspChartPoint } from "@oh-my-pi/pi-wire";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import { formatCostLeg } from "@oh-my-pi/pi-utils";
+import { formatCostLeg, formatMetric } from "@oh-my-pi/pi-utils";
 import {
 	heldRolesByModel,
 	type ModelBrowserItem,
@@ -359,9 +359,7 @@ export function frontierPoints(
 				model.name,
 				`Int ${Math.round(model.int)}`,
 				// `85 t/s`; one decimal below 10.
-				...(model.tps !== undefined
-					? [`${model.tps >= 10 ? Math.round(model.tps) : model.tps.toFixed(1)} t/s`]
-					: []),
+				...(model.tps !== undefined ? [`${formatMetric(model.tps)} t/s`] : []),
 				`$${formatCostLeg(model.price)}/M`,
 				`via ${model.providers.slice(0, TITLE_PROVIDERS).join(", ")}${model.providers.length > TITLE_PROVIDERS ? ` +${model.providers.length - TITLE_PROVIDERS}` : ""}`,
 				...(held && held.assigned.length > 0 ? [`role ${held.assigned.join(", ")}`] : []),

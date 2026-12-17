@@ -992,17 +992,18 @@ describe("per-call model preflight", () => {
 		expect((error as Error).message.endsWith(POINTER)).toBe(true);
 	});
 
-	it.each<["task" | "eval", string]>([
-		["task", "off"],
-		["eval", "off"],
-		["task", "eval"],
-	])("names the model and points to list_models when %s calls are gated off (%s)", async (kind, setting) => {
+	it.each<["task" | "eval", string, string]>([
+		["task", "off", "pick an agent from the task tool description whose model runs it"],
+		["eval", "off", "pick an agent from the task tool description whose model runs it"],
+		// Eval calls may still pass `model`, so list_models stays registered.
+		["task", "eval", "call list_models for an agent or model role that runs it"],
+	])("names the model and the lookup when %s calls are gated off (%s)", async (kind, setting, lookup) => {
 		const error = await resolvePerCall(
 			pick("mock/target", { config: mode(setting), call: { invocationKind: kind } }),
 		).catch((cause: unknown) => cause);
 		expect(error).toBeInstanceOf(StructuredSubagentError);
 		expect((error as Error).message).toBe(
-			`Per-call model is disabled for ${kind} calls (task.perCallModel: ${setting}). The requested model "mock/target" cannot be passed as \`model\`: call list_models for an agent or model role that runs it; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`,
+			`Per-call model is disabled for ${kind} calls (task.perCallModel: ${setting}). The requested model "mock/target" cannot be passed as \`model\`: ${lookup}; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`,
 		);
 	});
 
