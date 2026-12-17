@@ -18,6 +18,7 @@
 
 - Fixed `commit.draft()` and other selective-commit calls freezing the session (Esc and typing unresponsive) for minutes when a large file, such as generated JSON, was rewritten
 - Fixed edit auto-repair freezing the session when an edit that broke a file's syntax also rewrote most of a large file; such edits now keep the plain parse warning
+- Fixed GPT models on OpenAI and Codex corrupting an `edit` call with a junk row such as `@@:find protocol????` when they wrote a header straight after `@@:find`, `@@:before` or `@@:after`; the call now fails with a message naming the missing rows
 - Fixed Stencil Cloud web search ignoring any configured endpoint
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
