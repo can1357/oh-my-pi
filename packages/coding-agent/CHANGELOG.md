@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Collapsed inline SVG source to a short `/copy` hint on text-only terminals when SVG rendering is enabled ([#23146](https://github.com/can1357/oh-my-pi/pull/23146) by [@Yahiro025](https://github.com/Yahiro025)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
