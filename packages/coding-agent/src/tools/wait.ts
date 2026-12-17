@@ -495,10 +495,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 			if (replies.from.length === 0) {
 				// An idle poll, not a failure: `useless` lets compaction elide it and
-				// `noop` makes the loop guard count it like any other call despite the
-				// wait exemption, unless an interrupt (news for the model) landed
-				// meanwhile, the text names an agent asked that can no longer answer,
-				// or an agent waited on is stalled (only the caller's message wakes it).
+				// `noop` feeds the loop guard's empty-poll streak, so repeated empty
+				// polls trip it despite the wait exemption, unless an interrupt (news
+				// for the model) landed meanwhile, the text names an agent asked that
+				// can no longer answer, or an agent waited on is stalled (only the
+				// caller's message wakes it).
 				const askedStuck = [
 					...replies.blocked.map(({ id }) => id),
 					...replies.onUser,

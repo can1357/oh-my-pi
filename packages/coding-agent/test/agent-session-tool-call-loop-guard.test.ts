@@ -112,21 +112,26 @@ describe("AgentSession tool-call loop guard", () => {
 
 	it("counts repeated empty wait calls toward the loop guard despite the wait exemption", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const waitSession = {
-			cwd: process.cwd(),
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: AgentRegistry.global(),
-			asyncJobManager: manager,
-			getAgentId: () => "Main",
-		} as unknown as ToolSession;
-		const call: [string, Record<string, unknown>] = ["wait", {}];
-		const wait = new WaitTool(waitSession) as unknown as AgentTool;
-		const outcome = await run(wait, [call, call, call]);
+		AgentRegistry.resetGlobalForTests();
+		try {
+			const waitSession = {
+				cwd: process.cwd(),
+				settings: Settings.isolated({ "launch.enabled": false }),
+				agentRegistry: AgentRegistry.global(),
+				asyncJobManager: manager,
+				getAgentId: () => "Main",
+			} as unknown as ToolSession;
+			const call: [string, Record<string, unknown>] = ["wait", {}];
+			const wait = new WaitTool(waitSession) as unknown as AgentTool;
+			const outcome = await run(wait, [call, call, call]);
 
-		expect(outcome.mock.calls).toHaveLength(4);
-		expect(outcome.redirects).toHaveLength(2);
-		expect(outcome.redirects[0]!.details).toMatchObject({ kind: "repeated_tool_call", toolName: "wait" });
-		await manager.dispose();
+			expect(outcome.mock.calls).toHaveLength(4);
+			expect(outcome.redirects).toHaveLength(2);
+			expect(outcome.redirects[0]!.details).toMatchObject({ kind: "repeated_tool_call", toolName: "wait" });
+		} finally {
+			await manager.dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
 	});
 
 	it("redirects a streak of varied calls to tools that do not exist (issue #10876)", async () => {
