@@ -6053,6 +6053,10 @@ export function hopscotchModelManagerOptions(config?: ProviderConfig): ModelMana
 			}
 			// Hosted search, image tools and output-cap suppression are the
 			// reference host's transport policy, not Hopscotch's Chat Completions.
+			// Promotion and compaction targets name the reference host's own
+			// offerings, so they would move a Hopscotch session to another provider.
+			delete model.contextPromotionTarget;
+			delete model.compactionModel;
 			delete model.webSearch;
 			delete model.webSearchModel;
 			delete model.hostedImage;
