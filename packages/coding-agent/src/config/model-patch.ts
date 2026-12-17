@@ -206,6 +206,18 @@ export function mergeCompat<TBase extends object | undefined, TOverride extends 
 	return merged as TBase & TOverride;
 }
 
+/**
+ * Sparse compat for a config-authored patch. An authored `maxTokens` states the
+ * endpoint's real output ceiling, so OpenAI-family requests clamp to it instead
+ * of the conservative 64k default that guards unreliable catalog limits
+ * (`resolveOpenAIOutputTokenParam`). Explicit `compat` keys still win. Used by
+ * `models.yml` custom models, `modelOverrides`, and extension-registered models.
+ */
+export function authoredPatchCompat(patch: Pick<ModelPatch, "maxTokens" | "compat">): ModelPatch["compat"] {
+	if (patch.maxTokens === undefined) return patch.compat;
+	return mergeCompat({ clampOutputToModelMax: true }, patch.compat);
+}
+
 export function mergeRemoteCompactionConfig<TApi extends Api>(
 	baseConfig: RemoteCompactionConfig<TApi> | undefined,
 	overrideConfig: RemoteCompactionConfig<TApi> | undefined,
@@ -403,5 +415,9 @@ function overrideKind(model: Model<Api>, override: ModelOverride): ModelKind | u
 }
 
 export function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<Api> {
-	return applyModelPatch(model, { ...(override as ModelPatch), kind: overrideKind(model, override) }, "merge");
+	return applyModelPatch(
+		model,
+		{ ...(override as ModelPatch), kind: overrideKind(model, override), compat: authoredPatchCompat(override) },
+		"merge",
+	);
 }
