@@ -270,6 +270,26 @@ describe("native handshake", () => {
 });
 
 describe("native reconciler", () => {
+	it("reports the current focused ghost only when Tern acknowledges drawing it", async () => {
+		const painted: unknown[][] = [];
+		const ghost = signal("old");
+		let field!: UiNode;
+		const h = await mount(
+			() => ({
+				dock: <editor ref={node => (field = node)} ghost={ghost} onGhostPaint={(...args) => painted.push(args)} />,
+			}),
+			{ credits: 3, autoAck: false },
+		);
+		h.run(() => h.surface.focus(field));
+		const old = h.tern.frames.at(-1)!;
+		h.run(() => ghost.set("new"));
+		h.fire({ ev: "ack", sf: old.sf, s: old.s });
+		expect(painted).toEqual([]);
+		h.tern.ackAll();
+		h.settle();
+		expect(painted).toEqual([["new"]]);
+	});
+
 	it("describes the regions on open, then sends only changed props, null for a removed one", async () => {
 		const tone = signal<"info" | "error" | undefined>("info");
 		const spans = signal([{ t: "a" }]);

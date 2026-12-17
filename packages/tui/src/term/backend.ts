@@ -858,7 +858,21 @@ export class TermBackend {
 		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
 		const written = this.#driver.present(plan);
 		// A frame whose history the driver did not write was not drawn inline either: the screen is as it was.
-		if (!plan.history || written === plan.history.id) this.#pin = this.#nextPin;
+		if (!plan.history || written === plan.history.id) {
+			this.#pin = this.#nextPin;
+			const cursor: Cell | null = plan.cursor;
+			if (!this.#flushing && cursor?.ghost) {
+				const rows = plan.fullscreen ?? plan.viewport;
+				const start = cursor.col + cursor.ghost.offset;
+				if (
+					cursor.row >= Math.max(0, rows.length - this.#driver.rows) &&
+					cursor.row < rows.length &&
+					start >= 0 &&
+					start + cursor.ghost.cells <= this.#driver.columns
+				)
+					cursor.ghost.painted();
+			}
+		}
 		const pending = this.#pending;
 		if (pending && written === pending.history.id) {
 			const replay = pending.history.kind === "replay";
@@ -1137,7 +1151,12 @@ export class TermBackend {
 					: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
-			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
+			if (block.cursor) cursor = { ...block.cursor, row: top + block.cursor.row, col: left + block.cursor.col };
+			else if (cursor?.ghost && cursor.row >= top && cursor.row < top + block.rows.length) {
+				const start = cursor.col + cursor.ghost.offset;
+				if (start < left + overlayCols && start + cursor.ghost.cells > left)
+					cursor = { row: cursor.row, col: cursor.col };
+			}
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
 		const fullscreenAt = layer.findLastIndex(isFullscreen);
@@ -1501,7 +1520,7 @@ export class TermBackend {
 			if (start === 0 && from === skipAt(i)) joinedEnd = viewport.length;
 			else dropCutImages(viewport, start);
 			if (block.cursor && block.cursor.row >= from && this.#surface.focused())
-				cursor = { row: top + block.cursor.row, col: block.cursor.col };
+				cursor = { ...block.cursor, row: top + block.cursor.row };
 			for (const hit of block.hits ?? []) if (hit.row >= from) hits.push({ hit, top, left: 0 });
 		}
 		const clipped = Math.max(0, viewport.length - capacity);
@@ -1509,7 +1528,7 @@ export class TermBackend {
 			viewport.splice(0, clipped);
 			dropCutImages(viewport, 0);
 			joinedEnd = 0;
-			if (cursor) cursor = cursor.row >= clipped ? { row: cursor.row - clipped, col: cursor.col } : null;
+			if (cursor) cursor = cursor.row >= clipped ? { ...cursor, row: cursor.row - clipped } : null;
 			for (const entry of hits) (entry as { top: number }).top -= clipped;
 		}
 		// Once the viewport reached the bottom of the screen it keeps its height there when its content
@@ -1567,7 +1586,7 @@ export class TermBackend {
 		for (const placed of dock) {
 			viewport.push(...placed.block.rows);
 			if (placed.block.cursor)
-				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
+				cursor = { ...placed.block.cursor, row: dockTop + placed.top + placed.block.cursor.row };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
 		}
 		// Covering dock rows hide the live rows they draw over (still live: they come back when it closes).
@@ -1575,7 +1594,7 @@ export class TermBackend {
 		if (hidden > 0) {
 			viewport.splice(0, hidden);
 			dropCutImages(viewport, 0, dockTop - hidden);
-			if (cursor) cursor = cursor.row >= hidden ? { row: cursor.row - hidden, col: cursor.col } : null;
+			if (cursor) cursor = cursor.row >= hidden ? { ...cursor, row: cursor.row - hidden } : null;
 			for (const entry of hits) (entry as { top: number }).top -= hidden;
 		}
 
@@ -1728,7 +1747,7 @@ export class TermBackend {
 			}
 			if (block.cursor && this.#surface.focused()) {
 				const row = top + block.cursor.row;
-				if (row >= 0 && row < window.length) cursor = { row, col: block.cursor.col };
+				if (row >= 0 && row < window.length) cursor = { ...block.cursor, row };
 			}
 			for (const hit of block.hits ?? []) {
 				if (top + hit.row >= 0 && top + hit.row + hit.height <= window.length) hits.push({ hit, top, left: 0 });
@@ -1770,7 +1789,7 @@ export class TermBackend {
 			for (let row = Math.max(0, -placed.top); row < placed.block.rows.length; row++)
 				rows.push(placed.block.rows[row]!);
 			if (placed.block.cursor)
-				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
+				cursor = { ...placed.block.cursor, row: dockTop + placed.top + placed.block.cursor.row };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
 		}
 		// A dock taller than the screen keeps its bottom rows (the editor).
@@ -1778,7 +1797,7 @@ export class TermBackend {
 		if (over > 0) {
 			rows.splice(0, over);
 			dropCutImages(rows, 0);
-			if (cursor) cursor = cursor.row >= over ? { row: cursor.row - over, col: cursor.col } : null;
+			if (cursor) cursor = cursor.row >= over ? { ...cursor, row: cursor.row - over } : null;
 			for (const entry of hits) entry.top -= over;
 		}
 		return { rows, cursor };

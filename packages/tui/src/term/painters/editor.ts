@@ -651,6 +651,12 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 				}
 			}
 		}
+		// The mic glyph stands in for the caret: the hardware cursor stays hidden while it shows.
+		if (hasCaret && focused && term?.caretGlyph === undefined) {
+			let col = promptWidth + columnOf(text, row, caret);
+			for (const { style, grow } of labels) if (style.to <= caret) col += grow;
+			cursor = { row: r - top, col };
+		}
 		if (hasCaret && caret >= row.textEnd && r === rows.length - 1) {
 			if (placeholder !== null && placeholder !== "") {
 				const label = styledSpans(theme, placeholder);
@@ -662,21 +668,27 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 					width = fieldWidth;
 				}
 			} else if (props.ghost) {
-				const ghost = truncate(props.ghost, Math.max(0, wrapWidth - width), "");
+				const text = props.ghost;
+				const available = Math.min(wrapWidth, cx.width - promptWidth) - width;
+				const ghost = truncate(text, available);
 				if (ghost) {
 					tail += `${theme.style("dim", ghost)}${base[0]}`;
-					width += visibleWidth(ghost);
+					const notify = node.handlers.onGhostPaint;
+					if (cursor && notify) {
+						// The ellipsis signals a cut; it is not a cell of the suggestion.
+						const shown = ghost === text ? text : ghost.slice(0, -1);
+						const cells = visibleWidth(shown);
+						if (cells > 0 && shown.trim()) {
+							const total = ghost === text ? cells : visibleWidth(text);
+							const offset = promptWidth + width - cursor.col;
+							cursor = { ...cursor, ghost: { offset, cells, painted: () => notify(text, cells, total) } };
+						}
+					}
 				}
 			}
 		}
 		const lead = promptWidth === 0 ? "" : r === 0 ? truncate(promptText, promptWidth, "") : " ".repeat(promptWidth);
 		out.push(`${lead}${base[0]}${body}${tail}${base[1]}`);
-		// The mic glyph stands in for the caret: the hardware cursor stays hidden while it shows.
-		if (hasCaret && focused && term?.caretGlyph === undefined) {
-			let col = promptWidth + columnOf(text, row, caret);
-			for (const { style, grow } of labels) if (style.to <= caret) col += grow;
-			cursor = { row: r - top, col };
-		}
 	}
 	return { rows: out, ...(cursor ? { cursor } : {}) };
 }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Look for an ellipsis when only part of an inline suggestion fits on the terminal row.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

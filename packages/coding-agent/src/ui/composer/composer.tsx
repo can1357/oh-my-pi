@@ -3035,10 +3035,6 @@ export class Composer {
 	// ─── View ───────────────────────────────────────────────────────────────
 
 	#view(): UiNode {
-		// The first frame that shows a prediction counts it as shown.
-		effect(() => {
-			if (this.#shownPrediction()) untrack(() => this.#predictions.peek()?.shown());
-		});
 		// Typing or a click in the field (a caret move) closes the chip preview: Tern's `outside` press
 		// never fires for the composer, so this is what a press outside the popover there does.
 		// A paste's content edited in its popover changes neither the text nor the caret, so it stays open.
@@ -3476,6 +3472,9 @@ export class Composer {
 						: undefined
 				}
 				ghost={() => this.#ghost()}
+				onGhostPaint={ghost => {
+					if (this.#shownPrediction()?.suffix === ghost) this.#predictions.peek()?.shown();
+				}}
 				maxLines={() => this.#maxLines()}
 				mode={() => {
 					if (this.#passthrough()) return "PTY";

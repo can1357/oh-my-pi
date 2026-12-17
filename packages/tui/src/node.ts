@@ -49,6 +49,8 @@ export interface UiHandlers {
 	onAction?: (act: string, event: Extract<UiEvent, { type: "action" }>) => void;
 	onChange?: (event: Extract<UiEvent, { type: "change" }>) => void;
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
+	/** A frame showed this ghost. Only a terminal painter knows its visible and total text cells. */
+	onGhostPaint?: (ghost: string, paintedCells?: number, totalCells?: number) => void;
 	onUndo?: (event: Extract<UiEvent, { type: "undo" }>) => void;
 	onSend?: (text: string, event: Extract<UiEvent, { type: "send" }>) => void;
 	onHold?: (event: Extract<UiEvent, { type: "hold" }>) => void;
@@ -69,6 +71,7 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onAction: true,
 	onChange: true,
 	onEdit: true,
+	onGhostPaint: true,
 	onUndo: true,
 	onSend: true,
 	onHold: true,

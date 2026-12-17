@@ -6,6 +6,7 @@ import { paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
 import { widgetContext, widgetFor } from "../../src/term/widgets";
 import { plainRows } from "../../src/testing/cells";
+import { createTestTerminal } from "../../src/testing/terminal";
 import { loadThemeSync } from "../../src/theme";
 import "../../src/term/painters";
 
@@ -123,6 +124,39 @@ describe("layout", () => {
 });
 
 describe("painting", () => {
+	test("reports only the ghost text cells in the presented frame, not a measurement, cover or ellipsis", () => {
+		const painted: unknown[][] = [];
+		const covered = signal(false);
+		let editor!: UiNode;
+		const term = createTestTerminal(
+			() => {
+				editor = (<editor text="a" ghost="界xy" onGhostPaint={(...args) => painted.push(args)} />) as UiNode;
+				paintNode(staticEnvironment(theme, { focus: editor }), editor, 20);
+				return { dock: editor, layer: () => covered() && <rows lines={["cover"]} /> };
+			},
+			{ columns: 2, rows: 1 },
+		);
+		try {
+			term.focus(editor);
+			expect(term.screen()).toEqual(["a▏"]);
+			term.resize(3, 1);
+			expect(term.screen()).toEqual(["a▏…"]);
+			covered.set(true);
+			term.resize(5, 1);
+			expect(term.screen()).toEqual(["cover"]);
+			expect(painted).toEqual([]);
+			covered.set(false);
+			term.render();
+			expect(term.screen()).toEqual(["a▏界…"]);
+			expect(painted).toEqual([["界xy", 2, 4]]);
+			term.resize(6, 1);
+			expect(term.screen()).toEqual(["a▏界xy"]);
+			expect(painted.at(-1)).toEqual(["界xy", 4, 4]);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	test("bar caret after the text, inverse block on a character", () => {
 		const f = field("editor", "hi");
 		expect(f.rows(10)).toEqual(["hi▏"]);

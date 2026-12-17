@@ -180,7 +180,7 @@ export class NativeBackend {
 	#openedAfter = 0;
 	#seq = 0;
 	#pending: PendingOps | undefined;
-	#unacked: { readonly s: number; readonly sentAt: number }[] = [];
+	#unacked: { readonly s: number; readonly sentAt: number; readonly ghost: (() => void) | undefined }[] = [];
 	#cancelFrame: (() => void) | undefined;
 	#cancelStall: (() => void) | undefined;
 	#stalledSince: number | undefined;
@@ -447,7 +447,8 @@ export class NativeBackend {
 		pending.start = end;
 		if (end === ops.length) this.#pending = undefined;
 		// Account for the frame before writing: an ack can arrive on the write stack.
-		this.#unacked.push({ s, sentAt: this.#clock!.now() });
+		const ghost = this.#pending ? undefined : this.#reconciler!.ghostOnAck();
+		this.#unacked.push({ s, sentAt: this.#clock!.now(), ghost });
 		// Slice before sending: an eviction handled on the write stack compacts `ops`.
 		const onFrame = this.#options.onFrame;
 		const sent = onFrame ? ops.slice(start, end) : undefined;
@@ -536,7 +537,9 @@ export class NativeBackend {
 			case "ack": {
 				if (event.sf !== this.id || !this.#isCurrentFrame(event.s) || this.#surfaceState === "lost") return;
 				this.#surfaceState = "open";
+				const ghost = this.#unacked.find(frame => frame.s === event.s)?.ghost;
 				this.#unacked = this.#unacked.filter(frame => frame.s > event.s);
+				if (ghost && this.#connection!.visible.peek() && this.#options.active?.() !== false) ghost();
 				if (this.#stalledSince !== undefined) {
 					logger.debug("TSP: terminal acknowledges frames again", {
 						sf: this.id,
