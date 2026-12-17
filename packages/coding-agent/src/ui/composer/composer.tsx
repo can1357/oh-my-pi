@@ -1669,7 +1669,7 @@ export class Composer {
 		if (prediction) return prediction.suffix;
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
-		if (choices && choices.length > 1 && !typed.includes("\n") && choices.includes(typed)) {
+		if (choices && choices.length > 1 && !this.#hasSelection() && !typed.includes("\n") && choices.includes(typed)) {
 			const tab = actionKey("tui.input.tab");
 			if (tab) return ` ${tab} ${choices.length - 1} more`;
 		}
