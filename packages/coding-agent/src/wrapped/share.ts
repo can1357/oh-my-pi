@@ -3,10 +3,12 @@
  * everything private taken out, animated like the deck and saved as a looping GIF.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { buildWrappedCards, WRAPPED_TRANSITION_MS, type WrappedCard } from "../modes/view-model/overlays/wrapped";
+import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES, normalizeToolName } from "../tools/builtin-names";
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { readRgba } from "../utils/image-resize";
 import {
@@ -28,14 +30,21 @@ const HOLD_STEP_MS = 250;
 /** Frames rasterized at once. */
 const RENDER_BATCH = 8;
 
+/** omp's own tools, whose names say nothing about the user. */
+const OWN_TOOLS: ReadonlySet<string> = new Set([...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES]);
+
 /**
- * `report` with what the user wrote taken out: prompt text, session titles, project names and anything before a
- * model's last `/` or `\` (a model loaded from a path keeps only its file name; `vendor/model` becomes `model`).
- * Projects become `Project A`, `Project B`… by rank, so the cards keep their shape.
+ * `report` with what the user wrote or named taken out: prompt text, session titles, project names, the names of
+ * tools omp doesn't ship (MCP tools carry the user's server name) and anything before a model's last `/` or `\`
+ * (a model loaded from a path keeps only its file name; `vendor/model` becomes `model`). Projects become
+ * `Project A`, `Project B`… and other tools `Tool A`, `Tool B`… by rank, so the cards keep their shape.
  */
 export function shareableReport(report: WrappedReport): WrappedReport {
 	const { voice, models, agent, projects } = report;
 	const letter = (rank: number) => `Project ${String.fromCharCode(65 + rank)}`;
+	let otherTools = 0;
+	const tool = (name: string) =>
+		OWN_TOOLS.has(normalizeToolName(name)) ? name : `Tool ${String.fromCharCode(65 + otherTools++)}`;
 	const model = (id: string) => id.replace(/^.*[\\/]/, "");
 	const back = projects.comeback;
 	// Projects are told apart by folder but named by its last segment; a name shared by two can't say which came back.
@@ -56,6 +65,7 @@ export function shareableReport(report: WrappedReport): WrappedReport {
 		},
 		agent: {
 			...agent,
+			topTools: agent.topTools.map(t => ({ ...t, name: tool(t.name) })),
 			swarm: agent.swarm && { ...agent.swarm, title: null },
 			marathon: agent.marathon && { ...agent.marathon, title: null },
 		},
@@ -125,6 +135,12 @@ export async function renderWrappedGif(cards: readonly WrappedCard[], year: numb
 	return gif.finish();
 }
 
+/** Where shared files go: `~/Downloads` when it exists, else the home folder; never the project omp runs in. */
+export function wrappedShareDir(home = os.homedir()): string {
+	const downloads = path.join(home, "Downloads");
+	return fs.existsSync(downloads) ? downloads : home;
+}
+
 /** A save asked for and everyone waiting on it. */
 interface SaveRequest {
 	readonly report: WrappedReport;
@@ -137,11 +153,16 @@ const pendingSaves = new Map<string, SaveRequest | undefined>();
 
 /**
  * Save the share cards `ids` (in deck order; ids of {@link buildWrappedCards}`(shareableReport(report))`) as
- * `omp-wrapped-<year>.gif` in `dir`; the path written. The file is replaced whole, or left as it was on failure.
+ * `omp-wrapped-<year>.gif` in `dir` (default {@link wrappedShareDir}); the path written. The file is replaced whole,
+ * or left as it was on failure.
  * One save per file renders at a time and only the newest request waits behind it, so the latest selection lands
  * last; a request replaced before it started settles with the save that replaced it.
  */
-export function saveWrappedGif(report: WrappedReport, ids: readonly string[], dir = process.cwd()): Promise<string> {
+export function saveWrappedGif(
+	report: WrappedReport,
+	ids: readonly string[],
+	dir = wrappedShareDir(),
+): Promise<string> {
 	const file = path.join(dir, `omp-wrapped-${report.year}.gif`);
 	const waiter = Promise.withResolvers<string>();
 	if (pendingSaves.has(file)) {

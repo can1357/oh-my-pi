@@ -7,8 +7,8 @@
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { type JSXNode, type KeyEvent, nativeFeature, nativeSupports } from "@oh-my-pi/pi-tui";
 import { buildWrappedCards, WrappedDeck, wrappedTeaser } from "../../../../modes/view-model/overlays/wrapped";
-import * as path from "node:path";
 import { sanitizeErrorLine } from "../../../../modes/view-model/chrome/error-block";
+import { shortenPath } from "../../../../utils/render-utils";
 import type { MusicHandle } from "../../../../wrapped/music";
 import { saveWrappedGif, shareableReport } from "../../../../wrapped/share";
 import type { OverlayHandle } from "../../../shell/overlays";
@@ -80,7 +80,7 @@ export function showWrapped(
 			deck.say(`Saving ${ids.length === 1 ? "1 card" : `${ids.length} cards`} as a GIF…`, true);
 			saveWrappedGif(report, ids).then(
 				file => {
-					if (save === latestSave) deck.say(`Saved ${path.basename(file)} · prompts and project names hidden`);
+					if (save === latestSave) deck.say(`Saved ${shortenPath(file)} · prompts and project names hidden`);
 				},
 				(error: unknown) => {
 					if (save === latestSave) deck.say(`Could not save the GIF: ${sanitizeErrorLine(error, 100)}`);

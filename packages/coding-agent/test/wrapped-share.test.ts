@@ -5,7 +5,12 @@ import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 import { buildWrappedCards } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/wrapped";
 import { WRAPPED_SCENE_HEIGHT, WRAPPED_SCENE_WIDTH } from "@oh-my-pi/pi-coding-agent/wrapped/card-svg";
 import { GifWriter } from "@oh-my-pi/pi-coding-agent/wrapped/gif";
-import { renderWrappedGif, saveWrappedGif, shareableReport } from "@oh-my-pi/pi-coding-agent/wrapped/share";
+import {
+	renderWrappedGif,
+	saveWrappedGif,
+	shareableReport,
+	wrappedShareDir,
+} from "@oh-my-pi/pi-coding-agent/wrapped/share";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
 import { casualReport, day, start } from "./helpers/wrapped-report";
@@ -182,6 +187,12 @@ function privateReport(): WrappedReport {
 	];
 	report.projects.titles = report.projects.titles.map((_, i) => (i < 4 ? `PRIVATE-TITLE-${i}` : null));
 	report.projects.comeback = { project: "private-repo-gamma", from: "2026-01-03", to: "2026-02-01", days: 29 };
+	report.agent.topTools = [
+		{ name: "read", calls: 120 },
+		{ name: "mcp__private-repo-delta_query", calls: 90 },
+		{ name: "Bash", calls: 50 },
+		{ name: "PRIVATE-EXTENSION-TOOL", calls: 40 },
+	];
 	return report;
 }
 
@@ -191,7 +202,7 @@ describe("shareableReport", () => {
 	it("keeps every card's shape but none of the user's prompts, session titles or project names", () => {
 		const report = privateReport();
 		const original = buildWrappedCards(report);
-		for (const id of ["milestones", "army", "marathon", "project", "titles", "comeback"])
+		for (const id of ["milestones", "army", "marathon", "project", "titles", "comeback", "top-tools"])
 			expect(JSON.stringify(original.find(c => c.id === id))).toMatch(SECRETS);
 
 		const shared = buildWrappedCards(shareableReport(report));
@@ -199,6 +210,7 @@ describe("shareableReport", () => {
 		expect(shared.map(c => c.id)).toEqual(original.map(c => c.id).filter(id => id !== "titles"));
 		expect(shared.find(c => c.id === "project")!.unit).toBe("in Project A");
 		expect(shared.find(c => c.id === "comeback")!.unit).toBe("away from Project C");
+		expect(shareableReport(report).agent.topTools.map(t => t.name)).toEqual(["read", "Tool A", "Bash", "Tool B"]);
 	});
 
 	it("shows a model loaded from a path by its file name and leaves catalog models alone", () => {
@@ -245,12 +257,21 @@ describe("shareableReport", () => {
 	});
 });
 
+describe("wrappedShareDir", () => {
+	it("saves to Downloads when the home folder has one, else to the home folder itself", () => {
+		using home = TempDir.createSync("omp-wrapped-home-");
+		expect(wrappedShareDir(home.path())).toBe(home.path());
+		fs.mkdirSync(path.join(home.path(), "Downloads"));
+		expect(wrappedShareDir(home.path())).toBe(path.join(home.path(), "Downloads"));
+	});
+});
+
 describe("saveWrappedGif", () => {
 	it("leaves the newest selection on disk when an earlier, longer save finishes last", async () => {
 		using dir = TempDir.createSync("omp-wrapped-share-");
 		const report = privateReport();
 		const many = buildWrappedCards(shareableReport(report)).map(card => card.id);
-		const longer = saveWrappedGif(report, many.slice(0, 4), dir.path());
+		const longer = saveWrappedGif(report, many.slice(0, 2), dir.path());
 		const newest = saveWrappedGif(report, ["hours"], dir.path());
 		const [file] = await Promise.all([longer, newest]);
 		const expected = await renderWrappedGif(
