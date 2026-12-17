@@ -408,4 +408,61 @@ describe("InputController rich paste over the large-paste threshold", () => {
 		expect(readImage).toHaveBeenCalledTimes(1);
 		expect(draftAtAttach[0]).toBe("first");
 	});
+	it("replays a key held before a queued enhanced paste so a Send click waiting on that paste goes out", async () => {
+		const t = createContext({ wired: true });
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		Object.assign(t.ctx, { onInputCallback });
+		t.controller.setupEditorSubmitHandler();
+		t.fn.shell.paste.mockImplementation(text => t.editor.field.handlers.onPaste?.({ text }) ?? false);
+		const typed: string[] = [];
+		Object.assign(t.fn.shell, {
+			input: (event: InputEvent) => {
+				if (event.type === "key") {
+					typed.push(event.key.id);
+					t.editor.insertText(event.key.id);
+				}
+			},
+		});
+		t.editor.setText("draft ");
+		const submitted = nextCall(onInputCallback);
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		// A key held during the image check, then another paste completing behind it, then Send.
+		t.press("x");
+		enhancedPaste(t, "text/plain", " second");
+		t.editor.submit();
+		await submitted;
+		const [input] = onInputCallback.mock.calls[0]!;
+		expect(typed).toEqual(["x"]);
+		expect(input.text).toContain("first");
+		expect(input.text).toContain("second");
+	});
+
+	it("reads the native clipboard at the paste event, not when its queued placement runs", async () => {
+		const t = createInputContext({ ctx: { settings: Settings.isolated({ "paste.largeMenuThreshold": 100 }) } });
+		let clipboard: { image: string | null; text: string } = { image: picture, text: "" };
+		const readImage = vi.fn(async () =>
+			clipboard.image ? { data: Buffer.from(clipboard.image, "base64"), mimeType: "image/png" } : null,
+		);
+		const readText = vi.fn(async () => clipboard.text);
+		new InputController(t.ctx, { readImage, readText }).setupKeyHandlers();
+		const both = Promise.withResolvers<void>();
+		let attached = 0;
+		const attach = t.editor.attachImage.bind(t.editor);
+		vi.spyOn(t.editor, "attachImage").mockImplementation((...args) => {
+			if (++attached === 2) both.resolve();
+			return attach(...args);
+		});
+		enhancedPaste(t, "text/html", `<p>first</p><img src="data:image/png;base64,${picture}">`);
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		for (const packet of [
+			"type=read:status=OK:pw=secret",
+			`type=read:status=DATA:mime=${b64("image/tiff")}`,
+			"type=read:status=DONE",
+		])
+			t.input.dispatch(t.ctx, { type: "osc", raw: `\x1b]5522;${packet}\x1b\\` });
+		// The user copies something else while the HTML paste still checks its images.
+		clipboard = { image: null, text: "copied later" };
+		await both.promise;
+		expect(t.editor.text()).not.toContain("copied later");
+	});
 });
