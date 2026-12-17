@@ -4521,6 +4521,18 @@ export interface PdfMarkdownResult {
   hasEncodingIssues: boolean
 }
 
+/** One rendered PDF page. */
+export interface PdfPageImage {
+  /** PNG-encoded page image on an opaque white background. */
+  png: Uint8Array
+  /** Image width in pixels. */
+  width: number
+  /** Image height in pixels. */
+  height: number
+  /** Number of pages in the document. */
+  pageCount: number
+}
+
 /**
  * Convert an in-memory PDF to Markdown and return its inspection metadata.
  *
@@ -5058,6 +5070,17 @@ export interface RenderHtmlOptions {
 export declare function renderMermaidAscii(text: string, options?: MermaidRenderOptions | undefined | null): string
 
 /**
+ * Render one page of the PDF at `path` to a PNG whose longer side is
+ * `long_side_px` pixels, keeping the page's aspect ratio and rotation.
+ *
+ * `page` is one-indexed. Rejections carry a `code`: `ERR_PDF_PAGE_RANGE`
+ * when the page is past the end of the document (the message names the page
+ * count), `ERR_PDF_LOAD` when the file cannot be read, parsed or decrypted,
+ * and `ERR_PDF_RENDER` when the page cannot be rendered or encoded.
+ */
+export declare function renderPdfPage(path: string, page: number, longSidePx: number): Promise<PdfPageImage>
+
+/**
  * Render pre-normalized text on a worker and return its indexed PNG as base64.
  * Height hugs used rows with a 64px floor. Overlong input clips to the grid.
  */
@@ -5094,7 +5117,8 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character.
+ * Select one face covering every supplied printable character: an installed
+ * face when one does, else the bundled `DejaVu Sans Mono` subset.
  *
  * Runs on a worker: the first call reads every installed face's `cmap` and
  * parses covering faces' outlines. The caller supplies distinct scalars,

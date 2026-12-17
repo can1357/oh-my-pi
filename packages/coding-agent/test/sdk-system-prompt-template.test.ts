@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { cfgSystemPromptTemplates } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -97,6 +99,85 @@ describe("SDK systemPrompt replacements", () => {
 			expect.objectContaining({ text: expect.stringContaining("Retained instruction") }),
 		]);
 		expect(data.notices).toEqual([]);
+	});
+});
+
+describe("/reload re-reads prompt files", () => {
+	it("tree refreshes live descendants only", async () => {
+		const file = kit.dir.join("tree-template.md");
+		await Bun.write(file, "TREE v1");
+		const agentRegistry = new AgentRegistry();
+		const promptFiles = { systemPromptTemplateFile: file };
+		const main = await start({ agentRegistry, agentId: "Main", promptFiles });
+		const sub = (agentId: string, parentAgentId: string) =>
+			start({ agentRegistry, agentId, parentAgentId, parentTaskPrefix: agentId, taskDepth: 1, promptFiles });
+		const child = await sub("0-Child", "Main");
+		const grandchild = await sub("0-Child-0-Grand", "0-Child");
+		// A parent cycle outside the tree (reclaimed ids) must end the walk, not hang it.
+		agentRegistry.register({ id: "Loop-A", displayName: "a", kind: "sub", parentId: "Loop-B", session: null });
+		agentRegistry.register({ id: "Loop-B", displayName: "b", kind: "sub", parentId: "Loop-A", session: null });
+		const unrelated = await sub("1-Other", "Loop-A");
+		for (const session of [main, child, grandchild, unrelated]) await session.foldHead();
+		await Bun.write(file, "TREE v2");
+		expect(await main.reloadSubagents()).toEqual({ reloaded: 2, changed: 2, failed: [] });
+		expect(child.systemPrompt[0]).toBe("TREE v2");
+		expect(grandchild.systemPrompt[0]).toBe("TREE v2");
+		expect(main.systemPrompt[0]).toBe("TREE v1");
+		expect(unrelated.systemPrompt[0]).toBe("TREE v1");
+	});
+
+	it("applies edits to discovered SYSTEM_TEMPLATE.md and APPEND_SYSTEM.md", async () => {
+		const appendFile = kit.dir.join("global-agent", "APPEND_SYSTEM.md");
+		await Bun.write(appendFile, "APPEND v1");
+		const session = await start({ promptFiles: {} }, "TEMPLATE v1");
+		expect(session.systemPrompt.join("\n")).toContain("TEMPLATE v1");
+		expect(session.systemPrompt.join("\n")).toContain("APPEND v1");
+		await Bun.write(kit.dir.join("project", CONFIG_DIR_NAME, "SYSTEM_TEMPLATE.md"), "TEMPLATE v2");
+		await Bun.write(appendFile, "APPEND v2");
+		expect(await session.foldHead()).toBe(true);
+		const text = session.systemPrompt.join("\n");
+		expect(text).toContain("TEMPLATE v2");
+		expect(text).toContain("APPEND v2");
+		expect(text).not.toContain("v1");
+	});
+
+	it("applies edits to a --system-prompt-template file", async () => {
+		const file = kit.dir.join("cli-template.md");
+		await Bun.write(file, "CLI TEMPLATE v1");
+		const session = await start({ promptFiles: { systemPromptTemplateFile: file } });
+		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v1");
+		await Bun.write(file, "CLI TEMPLATE v2");
+		expect(await session.foldHead()).toBe(true);
+		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v2");
+		expect(await session.foldHead()).toBe(false);
+	});
+
+	it("keeps the last loaded --system-prompt-template text when the file goes missing or empty", async () => {
+		const file = kit.dir.join("cli-template.md");
+		await Bun.write(file, "CLI TEMPLATE v1");
+		const session = await start({ promptFiles: { systemPromptTemplateFile: file } });
+		// A fresh session has no committed head yet; the first fold commits it.
+		await session.foldHead();
+		await Bun.write(file, "");
+		expect(await session.foldHead()).toBe(false);
+		await fs.rm(file);
+		expect(await session.foldHead()).toBe(false);
+		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v1");
+	});
+
+	it("reports a change a reload already applied", async () => {
+		const appendFile = kit.dir.join("global-agent", "APPEND_SYSTEM.md");
+		const session = await start({ promptFiles: {} });
+		// Commit an unsent head, so the reload's own proposal folds it and leaves nothing for /reload to diff.
+		await session.foldHead();
+		expect(
+			await session.foldHead(async () => {
+				await Bun.write(appendFile, "APPEND FROM RELOAD");
+				// What `/reload keep` runs: a skill refresh that proposes (and, cold, commits) the head.
+				await session.refreshSkills();
+			}),
+		).toBe(true);
+		expect(session.systemPrompt.join("\n")).toContain("APPEND FROM RELOAD");
 	});
 });
 
