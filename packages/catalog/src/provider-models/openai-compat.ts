@@ -5802,40 +5802,40 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
-/** Output budgets above this are clamped: the default request must not reserve the whole window. */
-const MITTWALD_MAX_OUTPUT_TOKENS = 131072;
-
 /**
  * mittwald AI Hosting: the live `/v1/models` roster is the whole catalog. Rows are kept only when
- * `mode` is `chat` (embedding, rerank, decisions, audio rows are not chat models) and the OCR-only
- * id is dropped by the `exclude-models` rule. Limits come from `max_input_tokens` /
- * `max_output_tokens`. The endpoint publishes no capability flags, so the KDL seed supplies them
- * for known ids and unknown ids default to reasoning on, text input.
+ * `mode` is exactly `chat` (embedding, rerank, decisions and audio rows are not chat models) and
+ * the OCR-only id is dropped by the `exclude-models` rule. Limits come from `max_input_tokens` /
+ * `max_output_tokens`; the provider-wide output ceiling lives in `providers/mittwald.kdl`. The
+ * endpoint publishes no capability flags, so the KDL seed supplies them for known ids and unknown
+ * ids default to reasoning on, text input. The roster is per key and endpoint, so the cache is too.
  */
 export function mittwaldModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("mittwald")!;
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "mittwald",
-		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("mittwald")!,
+		defaultBaseUrl,
 		config,
+		cacheProviderId: resolveModelCacheProviderId("mittwald", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		dynamicModelsAuthoritative: true,
-		filterModel: (entry, model) =>
-			(typeof entry.mode !== "string" || entry.mode === "chat") && !isExcludedModel("mittwald", model.id),
+		filterModel: (entry, model) => entry.mode === "chat" && !isExcludedModel("mittwald", model.id),
 		mapModel: (entry, defaults, reference) => {
 			const contextWindow = toPositiveNumber(entry.max_input_tokens, reference?.contextWindow ?? null);
+			// Budget: the live value, else the reviewed seed; a known id never exceeds its seed budget.
 			const liveMaxTokens = toPositiveNumber(entry.max_output_tokens, null);
-			// Known ids keep their reviewed output budget (capped by the live limit). Unknown ids get at most
-			// half the window: several models report max_output_tokens equal to the whole context.
+			const budget =
+				liveMaxTokens !== null && reference?.maxTokens != null
+					? Math.min(liveMaxTokens, reference.maxTokens)
+					: (liveMaxTokens ?? reference?.maxTokens ?? null);
+			// A budget equal to the window leaves no room for input: keep at most half of it.
 			const maxTokens =
-				liveMaxTokens === null
-					? (reference?.maxTokens ?? null)
-					: Math.min(
-							liveMaxTokens,
-							reference?.maxTokens ?? MITTWALD_MAX_OUTPUT_TOKENS,
-							contextWindow === null ? Number.POSITIVE_INFINITY : Math.floor(contextWindow / 2),
-						);
+				budget !== null && contextWindow !== null ? Math.min(budget, Math.floor(contextWindow / 2)) : budget;
 			const base = reference
 				? mapWithBundledReference(entry, defaults, reference)
 				: { ...defaults, reasoning: defaults.reasoning ?? true };

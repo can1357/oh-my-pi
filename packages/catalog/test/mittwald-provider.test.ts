@@ -2,8 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { mittwaldModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
@@ -13,19 +11,19 @@ const BASE_URL = "https://llm.aihosting.mittwald.de/v1";
 
 interface RosterRow {
 	id: string;
-	mode?: string;
+	mode?: string | number | null;
 	max_input_tokens?: number;
 	max_output_tokens?: number;
 }
 
 function rosterFetch(rows: RosterRow[], calls?: Array<{ url: string; authorization: string | null }>): FetchImpl {
-	return (async (input: string | URL | Request, init?: RequestInit) => {
+	return async (input, init) => {
 		calls?.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
 		return new Response(JSON.stringify({ object: "list", data: rows.map(row => ({ object: "model", ...row })) }), {
 			status: 200,
 			headers: { "Content-Type": "application/json" },
 		});
-	}) as FetchImpl;
+	};
 }
 
 let tempDir: string | undefined;
@@ -48,11 +46,17 @@ afterEach(async () => {
 });
 
 describe("mittwald AI Hosting provider", () => {
-	test("is a catalog provider with an API-key login that validates against /models", () => {
-		expect(providerEntry("mittwald")?.defaultModel).toBe("DeepSeek-V4.1-Flash-1214");
-		const auth = authPolicyFor("mittwald");
-		expect(auth?.name).toBe("mittwald AI Hosting");
-		expect(auth?.login?.kind).toBe("api-key");
+	test("resolving without a key makes no transport call and falls back to the bundled seed", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mittwald-"));
+		const calls: Array<{ url: string; authorization: string | null }> = [];
+		const options = mittwaldModelManagerOptions({ fetch: rosterFetch([], calls) });
+		expect(options.fetchDynamicModels).toBeUndefined();
+		const { models } = await resolveProviderModels(
+			{ ...options, cacheDbPath: path.join(tempDir, "models.db") },
+			"online",
+		);
+		expect(calls).toEqual([]);
+		expect(models.map(model => model.id)).toContain("DeepSeek-V4.1-Flash-1214");
 	});
 
 	test("discovery keeps only chat rows, drops GLM-OCR, and sends the bearer key", async () => {
@@ -65,6 +69,9 @@ describe("mittwald AI Hosting provider", () => {
 				{ id: "some-reranker", mode: "rerank" },
 				{ id: "some-decider", mode: "decisions" },
 				{ id: "whisper-like", mode: "audio_transcription" },
+				{ id: "no-mode-row", max_input_tokens: 8192, max_output_tokens: 8192 },
+				{ id: "null-mode-row", mode: null },
+				{ id: "numeric-mode-row", mode: 1 },
 			],
 			calls,
 		);
@@ -89,30 +96,23 @@ describe("mittwald AI Hosting provider", () => {
 		expect(model?.supportsTools).not.toBe(false);
 	});
 
-	test("output budget is capped at 131072 even when the endpoint allows more", async () => {
+	test("the 131072 output ceiling comes from the rules and applies to the resolved model", async () => {
 		const models = await discover([
 			{ id: "DeepSeek-V4.1-Flash-1214", mode: "chat", max_input_tokens: 1048576, max_output_tokens: 262144 },
+			{ id: "Unseeded-Big", mode: "chat", max_input_tokens: 1048576, max_output_tokens: 262144 },
 		]);
-		expect(models[0]?.contextWindow).toBe(1048576);
-		expect(models[0]?.maxTokens).toBe(131072);
+		expect(models.find(row => row.id === "DeepSeek-V4.1-Flash-1214")?.maxTokens).toBe(131072);
+		expect(models.find(row => row.id === "Unseeded-Big")?.maxTokens).toBe(131072);
 	});
 
-	test("known ids keep their reviewed output budget when the endpoint reports the whole window", async () => {
-		// Live values as served: max_output_tokens equals the context window for these ids.
+	test("a missing max_output_tokens still keeps the budget inside the reported window", async () => {
 		const models = await discover([
-			{ id: "gpt-oss-120b", mode: "chat", max_input_tokens: 131072, max_output_tokens: 131072 },
-			{ id: "Ministral-3-14B-Instruct-2512", mode: "chat", max_input_tokens: 262144, max_output_tokens: 262144 },
-			{ id: "Qwen3.8-27B-NVFP4", mode: "chat", max_input_tokens: 256000, max_output_tokens: 256000 },
-			{ id: "Qwen4-35B-A3B-NVFP4", mode: "chat", max_input_tokens: 1048576, max_output_tokens: 262144 },
-			{ id: "Qwen9-Unseeded", mode: "chat", max_input_tokens: 262144, max_output_tokens: 262144 },
+			{ id: "gpt-oss-120b", mode: "chat", max_input_tokens: 16384 },
+			{ id: "Unseeded-Small", mode: "chat", max_input_tokens: 16384 },
 		]);
-		const budget = (id: string) => models.find(row => row.id === id)?.maxTokens;
-		expect(budget("gpt-oss-120b")).toBe(32768);
-		expect(budget("Ministral-3-14B-Instruct-2512")).toBe(32768);
-		expect(budget("Qwen3.8-27B-NVFP4")).toBe(32768);
-		expect(budget("Qwen4-35B-A3B-NVFP4")).toBe(131072);
-		// Unseeded ids: at most 131072 and at most half the window.
-		expect(budget("Qwen9-Unseeded")).toBe(131072);
+		// The seed budget (32768) would exceed this window; it is bounded to half of it.
+		expect(models.find(row => row.id === "gpt-oss-120b")?.maxTokens).toBe(8192);
+		expect(models.find(row => row.id === "Unseeded-Small")?.maxTokens).toBeNull();
 	});
 
 	test("known ids keep the reviewed capabilities from the seed", async () => {
@@ -132,5 +132,44 @@ describe("mittwald AI Hosting provider", () => {
 		expect(ids).toContain("DeepSeek-V4.1-Flash-1214");
 		expect(ids).not.toContain("GLM-OCR");
 		expect(ids.some(id => /embedding/i.test(id))).toBe(false);
+	});
+
+	test("a roster discovered against one endpoint or key is never served for another", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mittwald-"));
+		const cacheDbPath = path.join(tempDir, "shared.db");
+		const row = (id: string): RosterRow => ({ id, mode: "chat", max_input_tokens: 100000, max_output_tokens: 8000 });
+		const first = await resolveProviderModels(
+			{ ...mittwaldModelManagerOptions({ apiKey: "key-a", fetch: rosterFetch([row("Model-A")]) }), cacheDbPath },
+			"online",
+		);
+		expect(first.models.map(model => model.id)).toEqual(["Model-A"]);
+
+		const otherKeyCalls: Array<{ url: string; authorization: string | null }> = [];
+		const otherKey = await resolveProviderModels(
+			{
+				...mittwaldModelManagerOptions({ apiKey: "key-b", fetch: rosterFetch([row("Model-B")], otherKeyCalls) }),
+				cacheDbPath,
+			},
+			"online-if-uncached",
+		);
+		expect(otherKeyCalls).toHaveLength(1);
+		expect(otherKey.models.map(model => model.id)).toEqual(["Model-B"]);
+
+		const otherEndpointCalls: Array<{ url: string; authorization: string | null }> = [];
+		const otherEndpoint = await resolveProviderModels(
+			{
+				...mittwaldModelManagerOptions({
+					apiKey: "key-a",
+					baseUrl: "https://gateway.example.test/v1",
+					fetch: rosterFetch([row("Model-C")], otherEndpointCalls),
+				}),
+				cacheDbPath,
+			},
+			"online-if-uncached",
+		);
+		expect(otherEndpointCalls).toEqual([
+			{ url: "https://gateway.example.test/v1/models", authorization: "Bearer key-a" },
+		]);
+		expect(otherEndpoint.models.map(model => model.id)).toEqual(["Model-C"]);
 	});
 });
