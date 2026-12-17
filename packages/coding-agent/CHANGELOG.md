@@ -12,6 +12,7 @@
 ### Fixed
 
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
+- Extension widgets with invalid content or throwing factories now show a warning instead of ending the interactive session ([#23289](https://github.com/can1357/oh-my-pi/issues/23289)).
 
 ## [19.7.1] - 2026-12-17
 

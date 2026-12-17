@@ -128,6 +128,35 @@ describe("interactive extension suspension", () => {
 		await term.waitFor(bothVisible);
 	});
 
+	it.each([
+		{ key: "invalid content", content: { render: () => ["BAD WIDGET"] }, detail: "a factory function" },
+		{
+			key: "throwing factory",
+			content: () => {
+				throw new Error("widget factory crashed");
+			},
+			detail: "widget factory crashed",
+		},
+	])("reports a broken extension widget ($key) and keeps drawing the dock", async ({ key, content, detail }) => {
+		const { runner } = await startExtensions([
+			pi =>
+				pi.on("agent_end", (_event, ctx) => {
+					// Exercise the runtime boundary a JavaScript extension uses.
+					Reflect.apply(ctx.ui.setWidget, ctx.ui, [key, content]);
+					ctx.ui.setWidget("healthy", ["HEALTHY WIDGET"]);
+				}),
+		]);
+		await runner.emit({ type: "agent_end", messages: [] });
+		await term.waitFor(rows => {
+			const screen = rows.join("\n");
+			return (
+				screen.includes(`widget "${key}" failed to render`) &&
+				screen.includes(detail) &&
+				screen.includes("HEALTHY WIDGET")
+			);
+		});
+	});
+
 	it("stops drawing with them while suspended, and draws with them again on resume", async () => {
 		const runner = await initWithShoutingExtension();
 		await mode.renderInitialMessages();

@@ -74,7 +74,7 @@ import {
 	type SwipeCard,
 	type TextField,
 } from "../../tools/html-form/parse";
-import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
+import { extensionOutput, extensionTheme, renderExtension, singleNode } from "../../ui/extensions/render-output";
 import {
 	formMedia,
 	type HtmlFormAction,
@@ -521,14 +521,18 @@ export class ExtensionUiController {
 			this.ctx.hud.widgets.set(key, content, placement, owner);
 			return;
 		}
-		const factory = content as Exclude<ExtensionWidgetContent, readonly string[] | undefined>;
+		const onError = (error: unknown) => this.#reportRenderError(`widget "${key}"`, error);
+		if (typeof content !== "function") {
+			onError(new TypeError("Expected an array of strings, a factory function, or undefined"));
+			return;
+		}
 		this.ctx.hud.widgets.set(
 			key,
 			() => {
 				const revision = signal(0);
-				return extensionOutput(factory(this.#uiHost(revision), extensionTheme(currentTheme())), {
+				return renderExtension(() => content(this.#uiHost(revision), extensionTheme(currentTheme())), {
 					revision,
-					onError: error => this.#reportRenderError(`widget "${key}"`, error),
+					onError,
 				});
 			},
 			placement,
