@@ -13,6 +13,7 @@
 ### Added
 
 - In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
+- omp Wrapped: a card-by-card recap of your year in omp, with a keygen-style soundtrack. Between Dec 1 and Jan 15, omp offers it once at startup; `/wrapped [year]` or `omp wrapped [year]` opens it any time.
 
 ### Changed
 

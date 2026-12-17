@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added year-in-review report generation that folds one calendar year of activity into time, streak, prompt-rhythm, voice, model, agent and project figures, counting human-typed prompts only
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
