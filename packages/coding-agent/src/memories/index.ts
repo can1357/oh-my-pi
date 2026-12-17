@@ -1688,6 +1688,12 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 		const sourceRoot = getMemoryRootForScope(agentDir, from);
 		const source = path.join(sourceRoot, LEARNED_LESSONS_FILE);
 		try {
+			// A first normalized insertion can have no legacy directory at all. Probe it
+			// without taking a lock whose sidecar would require that directory to exist.
+			if ((await readOptionalText(source)) === undefined) {
+				for (const move of targets) clearLessonMigration(db, move);
+				continue;
+			}
 			await Promise.all(
 				targets.map(({ to }) =>
 					fs.mkdir(path.dirname(path.join(getMemoryRootForScope(agentDir, to), LEARNED_LESSONS_FILE)), {
@@ -1733,7 +1739,7 @@ async function migrateLearnedLessons(agentDir: string, db: Database, moves: Memo
 					);
 					if (prose.length > 0) await Bun.write(target, `${prose.join("\n")}\n${mergedTargetText}`);
 				}
-				if (!preserveSource) await fs.rm(source);
+				if (!preserveSource) await fs.rm(source, { force: true });
 				// The DB marker is cleared only after every file operation succeeded. A lock timeout
 				// leaves the complete group queued for the next startup.
 				for (const move of targets) clearLessonMigration(db, move);

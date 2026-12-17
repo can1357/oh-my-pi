@@ -321,6 +321,92 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(fs.existsSync(sourceFile)).toBe(false);
 	});
 
+	it("clears a first insertion with no legacy source directory without blocking unrelated clears", async () => {
+		const other = path.join(path.dirname(main), "unrelated-app");
+		initRepository(path.join(other, ".git"));
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [
+				{ id: "thread-w", updatedAt: 1000, rolloutPath: rollout, cwd: worktree, sourceKind: "cli" },
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await startIn(worktree, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		await expect(clearMemoryData(agentDir, other)).resolves.toBeUndefined();
+	});
+
+	it("keeps project lessons in a linked worktree when only one session moves away", async () => {
+		const other = path.join(path.dirname(main), "linked-b-app");
+		initRepository(path.join(other, ".git"));
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			for (const id of ["retained", "moved"]) {
+				upsertThreads(db, [{ id, updatedAt: 1000, rolloutPath: `/${id}.jsonl`, cwd: worktree, sourceKind: "cli" }]);
+			}
+		} finally {
+			closeMemoryDb(db);
+		}
+		const moved = path.join(agentDir, "sessions", "worktree", "moved.jsonl");
+		fs.mkdirSync(path.dirname(moved), { recursive: true });
+		fs.writeFileSync(moved, `${JSON.stringify({ type: "session", id: "moved", cwd: other })}\n`);
+		await saveLearnedLesson(agentDir, worktree, { content: "Linked worktree lesson" });
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(worktree, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, main, settings)).toContain("Linked worktree lesson");
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, other, settings)) ?? "").not.toContain(
+			"Linked worktree lesson",
+		);
+	});
+
+	it("retargets pending lessons to every destination of a forked split", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			for (const id of ["a", "b"]) {
+				upsertThreads(db, [{ id, updatedAt, rolloutPath: `/${id}.jsonl`, cwd: worktree, sourceKind: "cli" }]);
+				db.run(
+					"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, 'Worktree raw memory', 'Worktree summary', 'worktree', ?)",
+					[id, updatedAt, updatedAt],
+				);
+			}
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Split lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+		const sourceFile = path.join(getMemoryRoot(agentDir, synthetic), "learned.md");
+		const lock = vi.spyOn(piUtils, "withFileLock").mockRejectedValueOnce(new Error("lock timeout"));
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+		lock.mockRestore();
+		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Split lesson");
+		const cScope = path.join(path.dirname(main), "c-app");
+		const dScope = path.join(path.dirname(main), "d-app");
+		for (const cwd of [cScope, dScope]) initRepository(path.join(cwd, ".git"));
+		const second = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(second, [
+				{ id: "a", updatedAt, rolloutPath: "/a.jsonl", cwd: cScope, sourceKind: "cli" },
+				{ id: "b", updatedAt, rolloutPath: "/b.jsonl", cwd: dScope, sourceKind: "cli" },
+			]);
+		} finally {
+			closeMemoryDb(second);
+		}
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, cScope, settings)).toContain("Split lesson");
+		expect(await buildMemoryToolDeveloperInstructions(agentDir, dScope, settings)).toContain("Split lesson");
+		expect(fs.existsSync(sourceFile)).toBe(false);
+	});
+
 	it("skips root removal when lesson evacuation cannot acquire its lock", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);

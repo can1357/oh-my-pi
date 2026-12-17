@@ -362,7 +362,7 @@ WHERE t.id = ?
 						from: before.cwd,
 						to: filedUnder,
 						source: row.cwd,
-						fromSyntheticScope: before.sourceCwd !== null && before.sourceCwd !== before.cwd,
+						fromSyntheticScope: before.sourceCwd === row.cwd,
 					});
 				}
 			} else if (row.cwd !== filedUnder) {
@@ -393,12 +393,13 @@ function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMov
 		"SELECT source_cwd AS sourceCwd FROM threads WHERE cwd = ?",
 	);
 	return moves.filter(move => {
-		// An ordinary `/move` is not an evacuation while any session row remains in the
-		// source scope, including another row indexed in the same batch.
+		// A session whose header cwd changed is an ordinary `/move`, not an evacuation:
+		// every retained session in the source scope keeps the project captures there.
 		if (!move.fromSyntheticScope) return !retained.get(move.from);
 		const rows = retained.all(move.from);
 		// A row indexed by the new independent owner at the old path is not one of the
-		// rows that emptied it. It must not strand the originating scope's lessons there.
+		// rows that emptied it. Every other retained source, including another session
+		// indexed in this batch, keeps project captures in place.
 		return !rows.some(row => row.sourceCwd === null || row.sourceCwd === move.source);
 	});
 }
@@ -414,8 +415,10 @@ SELECT source_scope, ?, source_cwd FROM lesson_migrations WHERE target_scope = ?
 		// A pending A→B migration must follow B→C, not disappear with B. Its source
 		// file is still at A, so compose it into A→C while preserving that provenance.
 		retarget.run(move.to, move.from, move.to);
-		superseded.run(move.from);
 	}
+	// Retarget every split destination before deleting or enqueueing anything, so a
+	// later destination still sees the same incoming migration as the first one.
+	for (const move of wholeMoves) superseded.run(move.from);
 	const queue = db.prepare(
 		"INSERT OR IGNORE INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)",
 	);
