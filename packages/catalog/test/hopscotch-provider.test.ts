@@ -174,6 +174,14 @@ describe("Hopscotch provider support", () => {
 		}
 	});
 
+	test("a row drops the reference host's context-promotion and compaction targets", async () => {
+		const models = await discover([row("openai/gpt-5.3-codex-spark", { endpoint_families: ["chat_completions"] })]);
+
+		expect(models.map(model => model.id)).toEqual(["openai/gpt-5.3-codex-spark"]);
+		expect(models[0]!.contextPromotionTarget).toBeUndefined();
+		expect(models[0]!.compactionModel).toBeUndefined();
+	});
+
 	test("switching keys against one cache DB never reads the previous key's roster", async () => {
 		const first = await discover([row("z-ai/glm-5.3")], "key-a");
 		expect(first.map(model => model.id)).toEqual(["z-ai/glm-5.3"]);
