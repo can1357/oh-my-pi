@@ -530,6 +530,8 @@ export class Composer {
 	readonly #afterLoads: (() => void)[] = [];
 	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
 	#attached: PromiseWithResolvers<void> | undefined;
+	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}). */
+	#reservations = 0;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -550,7 +552,11 @@ export class Composer {
 	#typedRichText: ParseTypedRichTextOptions | undefined;
 	#autocomplete: AutocompleteProvider | undefined;
 	readonly #actionHandlers: ComposerActionHandler[] = [];
-	#spaceHold: SpaceHoldGesture | undefined;
+	readonly #spaceHold = signal<SpaceHoldGesture | undefined>(undefined);
+	/** What the last key typed as a push-to-talk candidate, while the draft and caret stay as it left them. */
+	#holdTyped:
+		| { readonly key: string; readonly length: number; readonly revision: number; readonly cursor: number }
+		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
 	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
@@ -1196,15 +1202,22 @@ export class Composer {
 		}
 	}
 
+	/** Whether the draft has an attachment still loading, or a paste still preparing its parts ({@link reserveAttachments}). */
+	#hasPendingLoad(): boolean {
+		return (
+			this.#reservations > 0 ||
+			this.#document
+				.peek()
+				.atoms.some(
+					atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+				)
+		);
+	}
+
 	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
 	#settled(): void {
 		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) this.#releaseHeld(true);
+		if (!this.#hasPendingLoad()) this.#releaseHeld(true);
 	}
 
 	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
@@ -1216,16 +1229,26 @@ export class Composer {
 	}
 
 	/**
+	 * Hold submissions for a paste that has not placed its parts yet, as for a loading chip, until
+	 * the returned release runs (once). Covers the Send action, which no input hold sees.
+	 */
+	reserveAttachments(): () => void {
+		this.#reservations++;
+		let reserved = true;
+		return () => {
+			if (!reserved) return;
+			reserved = false;
+			this.#reservations--;
+			this.#settled();
+		};
+	}
+
+	/**
 	 * Hold `run` (a submission) until the draft's attachments still loading are in or gone. False
 	 * when none loads: the caller goes ahead now. A new draft drops what is held.
 	 */
 	afterAttachments(run: () => void): boolean {
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) return false;
+		if (!this.#hasPendingLoad()) return false;
 		this.#afterLoads.push(run);
 		return true;
 	}
@@ -1656,21 +1679,31 @@ export class Composer {
 	}
 
 	/**
-	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held by their auto-repeat
-	 * cadence start `handler`; `undefined` turns it off.
+	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held start `handler`, by their
+	 * auto-repeat cadence or, where the terminal reports holds (Tern), by its `hold` events;
+	 * `undefined` turns it off.
 	 */
 	setSpaceHold(keys: readonly string[], handler: SpaceHoldHandler | undefined): void {
+		this.#spaceHold.peek()?.dispose();
 		if (!handler) {
-			this.#spaceHold?.dispose();
-			this.#spaceHold = undefined;
+			this.#spaceHold.set(undefined);
 			return;
 		}
-		this.#spaceHold ??= new SpaceHoldGesture(
+		const hold = new SpaceHoldGesture(
 			count => this.deleteBeforeCursor(count),
 			() => !this.#jump && !this.completing() && (this.vimMode() === null || this.vimMode() === "insert"),
 		);
-		this.#spaceHold.keys = keys;
-		this.#spaceHold.handler = handler;
+		hold.keys = keys;
+		hold.handler = handler;
+		this.#spaceHold.set(hold);
+	}
+
+	/** A terminal-reported hold of `key` starts: take back what its press typed, if nothing changed since. */
+	#untypeHeld(key: string): void {
+		const typed = this.#holdTyped;
+		this.#holdTyped = undefined;
+		if (typed?.key === key && typed.revision === this.#revision && typed.cursor === this.#cursor())
+			this.deleteBeforeCursor(typed.length);
 	}
 
 	// ─── Dictation target ───────────────────────────────────────────────────
@@ -1727,6 +1760,27 @@ export class Composer {
 			(atom): atom is PositionedAttachment =>
 				atom.data.type === "paste" || isVisionAtom(atom.data) || isAudioAtom(atom.data),
 		);
+	}
+
+	/** The id of the chip whose preview popover is open (Tern only). */
+	readonly #chipPreview = signal<number | undefined>(undefined);
+
+	/** The chip whose preview popover is open, while it is still in the draft. */
+	previewedChip(): PositionedAttachment | undefined {
+		const id = this.#chipPreview();
+		return id === undefined ? undefined : this.chips().find(atom => atom.id === id);
+	}
+
+	/** Open the preview popover over chip `atom`, replacing any open one; close it when it is `atom`'s. */
+	previewChip(atom: PositionedAtom): void {
+		this.#chipPreview.set(this.#chipPreview.peek() === atom.id ? undefined : atom.id);
+	}
+
+	/** Close the chip preview popover; false when none was open. */
+	closeChipPreview(): boolean {
+		if (untrack(() => this.previewedChip()) === undefined) return false;
+		this.#chipPreview.set(undefined);
+		return true;
 	}
 
 	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
@@ -2528,7 +2582,8 @@ export class Composer {
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
-		const hold = this.#spaceHold;
+		this.#holdTyped = undefined;
+		const hold = this.#spaceHold.peek();
 		if (hold) {
 			const typed = holdText(key);
 			const step = hold.process(key.id, typed?.length ?? 0);
@@ -2541,12 +2596,21 @@ export class Composer {
 				const len = this.#text().length;
 				const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
 				hold.recordTyped(took ? typed.length : 0);
+				if (took)
+					this.#holdTyped = {
+						key: key.id,
+						length: typed.length,
+						revision: this.#revision,
+						cursor: this.#cursor(),
+					};
 				return true;
 			}
 		}
 		// An invisible, pending lookup must not reopen a popup after the user cancelled it.
 		if (this.#completionRequest && !this.completing() && getKeybindings().matches(key, "tui.select.cancel"))
 			this.#closeCompletion();
+		// An open chip preview takes Escape before the app does (Tern overlays never take the keyboard).
+		if (getKeybindings().matches(key, "tui.select.cancel") && this.closeChipPreview()) return true;
 		for (const handler of this.#keyHandlers) if (handler(key, this)) return true;
 		return this.handleDraftKey(key);
 	}
@@ -2976,6 +3040,14 @@ export class Composer {
 		// The first frame that shows a prediction counts it as shown.
 		effect(() => {
 			if (this.#shownPrediction()) untrack(() => this.#predictions.peek()?.shown());
+		});
+		// Typing or a click in the field (a caret move) closes the chip preview: Tern's `outside` press
+		// never fires for the composer, so this is what a press outside the popover there does.
+		// A paste's content edited in its popover changes neither the text nor the caret, so it stays open.
+		effect(() => {
+			this.#text();
+			this.#cursor();
+			untrack(() => this.#chipPreview.set(undefined));
 		});
 		const shell = computed(() => this.#state().shell);
 		const shape = computed(() => composerShape(this.#shape()));
@@ -3419,12 +3491,14 @@ export class Composer {
 					return kind === "btw" ? undefined : kind;
 				}}
 				sendable={() => this.#nativeSendable()}
+				hold={() => this.#spaceHold()?.holdKeys()}
 				term={fieldTerm}
 				onEdit={event => this.#onEdit(event)}
 				onUndo={() => this.undo()}
 				onKey={key => this.#onKey(key)}
 				onPaste={paste => this.#onPaste(paste)}
 				onSend={text => this.#send(text)}
+				onHold={event => this.#spaceHold.peek()?.hold(event.held, event.on, key => this.#untypeHeld(key))}
 			/>
 		);
 

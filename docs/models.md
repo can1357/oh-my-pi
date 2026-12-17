@@ -585,6 +585,9 @@ Provider defaults vs per-model overrides:
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
   `extraBody`, and `whenThinking`).
+- A `maxTokens` set on a custom model or in `modelOverrides` is the request ceiling on OpenAI-compatible
+  APIs. Catalog-only limits stay clamped to 64000 output tokens unless the endpoint is local or catalog
+  policy lifts the clamp.
 
 ## Prompt cache lifetimes
 
