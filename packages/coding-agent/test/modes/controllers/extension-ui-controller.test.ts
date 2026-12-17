@@ -523,6 +523,28 @@ describe("ExtensionUiController custom view", () => {
 		expect(h.ctx.shell.overlays.open()).toBe(false);
 	});
 
+	it("keeps Esc in a fullscreen extension until it closes, then gives the keys to the waiting form", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const view = ui.custom<void>(
+			(_ui, _theme, _kb, done) => ({
+				render: () => ["Reader"],
+				handleInput: data => {
+					if (data === "\x1b") done();
+				},
+			}),
+			{ overlay: true, fullscreen: true },
+		);
+		await flushMicrotasks();
+		const form = h.controller.showFormDialog(formHtml);
+		h.term.press("escape", { text: "\x1b" });
+		expect(h.ctx.shell.overlays.open()).toBe(false);
+		await view;
+		h.press("down", "space", "tab", "enter");
+		expect(await form).toEqual({ data: { db: "postgres" } });
+		expect(h.composerFocused()).toBe(true);
+	});
+
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {
 		const ctx = createInteractiveModeContext();
 		const term = memoryTerminal({ columns: 40, rows: 10 });
