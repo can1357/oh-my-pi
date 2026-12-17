@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as natives from "@oh-my-pi/pi-natives";
 import { errorMessage, getTinyModelsCacheDir, Serial } from "@oh-my-pi/pi-utils";
 import type {
 	AutomaticSpeechRecognitionOutput,
@@ -15,7 +16,6 @@ import {
 	sendLog,
 	sendProgress,
 	TRANSFORMERS_VERSION,
-	trimNativeHeap,
 	isTransformersRuntimeInstalled,
 } from "../subprocess/worker-runtime";
 import { resolveTinyModelDevicePreference, type TinyModelDevice, tinyModelDeviceLoadOrder } from "../tiny/device";
@@ -215,7 +215,8 @@ async function unloadModel(
 
 /**
  * Make the native memory of a model nothing references any more leave the process: collect the JS objects that own
- * it, whose finalizers free it, then hand the freed pages back to the OS.
+ * it, whose finalizers free it, then ask the native idle trimmer to hand the freed pages back to the OS once
+ * native work goes quiet.
  */
 async function releaseNativeMemory(): Promise<void> {
 	// A turn first: a reference the finishing request still has on its stack would keep the model through this collection.
@@ -223,7 +224,8 @@ async function releaseNativeMemory(): Promise<void> {
 	Bun.gc(true);
 	// The native finalizers run on the event loop once the collection returned.
 	await Bun.sleep(0);
-	trimNativeHeap();
+	// An addon built before releaseUnusedPages simply leaves the pages with the allocator.
+	if (typeof natives.releaseUnusedPages === "function") natives.releaseUnusedPages();
 }
 
 /** Load `modelKey` for `use`, keeping it loaded meanwhile; retires the unused others before loading it. */

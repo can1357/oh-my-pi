@@ -5061,6 +5061,16 @@ export declare function readTextFromClipboard(): Promise<string | undefined | nu
 /** waitpid for a direct child (also one inherited across execReplace). */
 export declare function reapChild(pid: number): Promise<RawExit>
 
+/**
+ * Report native memory freed on the JS thread (such as a disposed model).
+ *
+ * The idle trimmer returns its pages to the OS after the next quiet period,
+ * coordinated with running native jobs; it never trims on the JS thread. A
+ * no-op where the allocator has no such call (not Linux, or a libc other than
+ * glibc).
+ */
+export declare function releaseUnusedPages(): void
+
 /** Render HTML as Markdown or plain text on a worker thread. */
 export declare function renderHtml(html: string, options?: RenderHtmlOptions | undefined | null): Promise<string>
 

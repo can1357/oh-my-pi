@@ -10,6 +10,10 @@
 - Fixed a Linux issue where running many `omp` processes slowed file locking system-wide and could delay startup by minutes ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed restore, checkout, and patch application writing or deleting through a symlink in the worktree: a symlink at the path or a parent directory is now replaced instead of followed, removals no longer follow a symlinked parent, and restore no longer runs symlink targets through smudge filters ([#19315](https://github.com/can1357/oh-my-pi/pull/19315) by [@eggpeat](https://github.com/eggpeat)).
 
+### Added
+
+- Added `releaseUnusedPages()`, which schedules native heap page reclamation through the idle trimmer once JS-side native objects such as unloaded speech models are freed.
+
 ## [19.8.1] - 2026-12-18
 
 ### Added
