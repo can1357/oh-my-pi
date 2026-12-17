@@ -1174,6 +1174,50 @@ describe("spotlight shaping", () => {
 		expect(shown).toContain("42|aa|bb|cc");
 	});
 
+	it("does not shift cells when one row overflows its fixed-width column", async () => {
+		// 41 aligned rows plus one name longer than its 26-column field, which pushes the rest of that row right.
+		const aligned = "file0.txt".padEnd(26) + "aa".padEnd(12) + "bb".padEnd(12) + "cc";
+		const overflow = "a_much_longer_name_than_width.txt  aa          bb          cc";
+		const table = [...Array.from({ length: 41 }, () => aligned), overflow];
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("file0.txt|aa|bb|cc");
+		expect(shown).toContain("a_much_longer_name_than_width.txt|aa|bb|cc");
+		expect(shown.filter(line => line.endsWith("aa|bb|cc|"))).toEqual([]);
+	});
+
+	it("keeps wide-character fixed-width cells aligned by display column", async () => {
+		// 26/12/12-display-column fields padded with Bun.stringWidth; row 02's name is 22 columns of CJK text.
+		const pad = (text: string, width: number) => text + " ".repeat(Math.max(0, width - Bun.stringWidth(text)));
+		const row = (name: string) => pad(name, 26) + pad("aa", 12) + pad("bb", 12) + "cc";
+		const table = Array.from({ length: 42 }, (_, i) => row(i === 1 ? "日本語のファイル名です" : `file${i}.txt`));
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("file0.txt|aa|bb|cc");
+		expect(shown).toContain("日本語のファイル名です|aa|bb|cc");
+		expect(shown.filter(line => line.endsWith("aa|bb|cc|"))).toEqual([]);
+	});
+
+	it("does not split a fixed-width column at padding its header and values do not share", async () => {
+		// COUNT is left-aligned in its 24-column field while the values are right-aligned, so the blank runs above
+		// and below the digits are intra-column padding, not column boundaries.
+		const pad = (text: string, width: number) => text + " ".repeat(Math.max(0, width - text.length));
+		const header = pad("ID", 24) + pad("NAME", 24) + pad("COUNT", 24) + "STATE";
+		const rows = Array.from({ length: 42 }, (_, i) => {
+			const id = String(i + 1).padStart(2, "0");
+			return pad(id, 24) + pad("aa", 24) + String(i % 10).padStart(22) + "  ok";
+		});
+		const out = await shape(bash("./report.sh", [header, ...rows].join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("ID|NAME|COUNT|STATE");
+		expect(shown).toContain("01|aa|0|ok");
+		expect(shown).not.toContain("ID|NAME|COUNT||STATE");
+		expect(shown).not.toContain("01|aa||0|ok");
+	});
+
 	it("shapes wide multi-line local :raw reads via window without capping line width, while narrow retries stay whole", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
 		const state = newShapeState();

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Spotlight's compacted view of a fixed-width table keeps an empty cell in its column instead of shifting later values left, and leaves the table as printed when its columns don't line up ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
+- Spotlight's compacted view of a fixed-width table keeps an empty cell in its column instead of shifting later values left; tables whose columns don't line up compact as before ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
 - `@` completion no longer lists a running session twice, once as a peer and once from history
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 
