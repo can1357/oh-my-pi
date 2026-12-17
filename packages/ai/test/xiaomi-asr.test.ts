@@ -13,6 +13,7 @@ function reply(text: string): string {
 			prompt_tokens: 136,
 			completion_tokens: 15,
 			total_tokens: 151,
+			seconds: 4.25,
 			prompt_tokens_details: { cached_tokens: 109 },
 		},
 	});
@@ -57,6 +58,7 @@ describe("xiaomi-asr", () => {
 			asr_options: { language: "zh" },
 		});
 		expect(result.text).toBe("你好，世界。");
+		expect(result.seconds).toBe(4.25);
 		expect(result.usage).toMatchObject({ input: 27, output: 15, cacheRead: 109, totalTokens: 151 });
 	});
 

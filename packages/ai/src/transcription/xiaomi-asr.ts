@@ -22,6 +22,7 @@ interface MimoAsrReply {
 		prompt_tokens?: number;
 		completion_tokens?: number;
 		total_tokens?: number;
+		seconds?: number;
 		prompt_tokens_details?: {
 			cached_tokens?: number;
 		};
@@ -146,5 +147,6 @@ export async function transcribeXiaomiAsr(
 			{ provider: model.provider, kind: "envelope" },
 		);
 	}
-	return { text, usage: asrUsage(model, reply) };
+	const seconds = typeof reply.usage?.seconds === "number" ? reply.usage.seconds : undefined;
+	return { text, usage: asrUsage(model, reply), ...(seconds !== undefined && { seconds }) };
 }
