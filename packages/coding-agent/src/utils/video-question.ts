@@ -14,7 +14,7 @@ import { type Api, type AssistantMessage, completeSimple, type Model, type Usage
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { calculateCost, getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, pickCheapestModel } from "@oh-my-pi/pi-catalog/models";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, prompt, sleepLong } from "@oh-my-pi/pi-utils";
 import { createGeminiProviderFileClient, isOfficialGeminiModel } from "../blob-broker/provider-files-gemini";
@@ -248,17 +248,7 @@ function resolveAgenticModel(session: ToolSession, staticModel: Model<Api>, pinn
 	const candidates = registry.getAvailableForProviders(new Set(["google"])).filter(qualifies);
 	const sameSku = candidates.find(candidate => candidate.id === staticModel.id);
 	if (sameSku) return sameSku;
-	let cheapest: Model<Api> | undefined;
-	let cheapestPrice = Number.POSITIVE_INFINITY;
-	for (const candidate of candidates) {
-		if (getModelPricingStatus(candidate) === "unknown") continue;
-		const { input, output } = getEffectiveTokenCost(candidate.cost);
-		if (input + output < cheapestPrice) {
-			cheapest = candidate;
-			cheapestPrice = input + output;
-		}
-	}
-	return cheapest ?? candidates[0];
+	return pickCheapestModel(candidates);
 }
 
 async function resolveApiKey(session: ToolSession, model: Model<Api>, signal: AbortSignal | undefined) {
