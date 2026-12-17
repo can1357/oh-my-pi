@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as natives from "@oh-my-pi/pi-natives";
+import { missingNativeExport, type NativeAddonStatus } from "../../natives/native/loader-state.js";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import * as workerRuntime from "../src/subprocess/worker-runtime";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
@@ -385,6 +386,36 @@ describe("STT worker model residency", () => {
 		expect(await h.warm("wb", keyB)).toBe(true);
 		expect(h.unloaded()).toContain(keyA);
 		expect(releasePages).toHaveBeenCalledTimes(1);
+	}, 30_000);
+
+	it("still transcribes the replacement when a stale addon's releaseUnusedPages stub throws", async () => {
+		const stale: NativeAddonStatus = {
+			path: "/w/packages/natives/native/pi_natives.linux-x64.node",
+			version: "19.6.0",
+			packageVersion: "19.7.0",
+			stale: true,
+		};
+		const stub = missingNativeExport("releaseUnusedPages", stale);
+		if (!stub) throw new Error("expected a throwing stub for a stale addon");
+		const releasePages = spyOn(natives, "releaseUnusedPages").mockImplementation(stub);
+		const keyA = keyFor(FLUID);
+		const keyB = keyFor(GIGAAM);
+		const h = harness();
+		currentKey = keyA;
+		expect(await h.warm("wa", keyA)).toBe(true);
+
+		clock += 20 * 60_000;
+		currentKey = keyB;
+		expect(await h.transcribe("tb", keyB)).toBe("ok");
+		expect(h.unloaded()).toContain(keyA);
+		expect(releasePages).toHaveBeenCalledTimes(1);
+		expect(h.events).toContainEqual(
+			expect.objectContaining({
+				type: "log",
+				level: "debug",
+				msg: "stt: native heap trim unavailable",
+			}),
+		);
 	}, 30_000);
 
 	it("disposes a Whisper pipeline whose model became unused", async () => {
