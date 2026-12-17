@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the browser relay cursor lagging behind drags and still reading "Dragging" after a cancelled drag ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz))
 ### Breaking Changes
 
 - `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+- `splitBtwInject` and `BtwInjectParts` moved from `@oh-my-pi/pi-coding-agent/session/btw-history-model` to `@oh-my-pi/pi-coding-agent/session/btw-inject`, which imports nothing native or Bun-only, so RPC hosts can bundle it ([#22962](https://github.com/can1357/oh-my-pi/pull/22962) by [@pasquale95](https://github.com/pasquale95))
+
+### Added
+
+- In Tern, clicking a composer attachment chip previews it in a popover: editable text, a pen to open it in an editor, annotatable images, playable audio and video.
 
 ### Changed
 
@@ -12,9 +20,11 @@
 
 ### Added
 
+- RPC tool-approval `select` requests now carry the gated call's `toolCallId` (plus `parentToolCallId` for calls made from eval or a `bash` tool command), so hosts can show each prompt on the tool call it gates ([#22870](https://github.com/can1357/oh-my-pi/pull/22870) by [@pasquale95](https://github.com/pasquale95))
 - `tts` and cloud speech vocalization accept `xiaomi-tts` models, such as Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
 - The `/reload` completion shows whether context changes are held for the warm prompt cache.
+- Batch `task` calls take `wake: "all"` (call-wide or per item) to batch their background results into one follow-up: each result waits briefly for the others, so one slow agent never holds the rest back ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 - `providers.antigravity-cli.conversationSweep: false` (config file only) keeps Antigravity CLI conversations that omp otherwise deletes after 14 idle days.
 - `display.compactionHistoryLimit` limits the live transcript to the last N compactions when `display.collapseCompacted` is off ([#23007](https://github.com/can1357/oh-my-pi/pull/23007) by [@nikimagic](https://github.com/nikimagic)).
 
