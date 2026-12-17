@@ -52,6 +52,9 @@ describe("queue shorthand sent while a turn streams", () => {
 		let gate: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 		let failNextCall = false;
 		let onHotkeys: (() => Promise<unknown>) | undefined;
+		let goalGate: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+		let btwBusy = false;
+		let keepBtwRunning = false;
 		let focusedAgentId: string | undefined;
 		const heldWhileFocused = Promise.withResolvers<void>();
 		const mock = createMockModel({
@@ -173,6 +176,10 @@ describe("queue shorthand sent while a turn streams", () => {
 			},
 			handleGoalModeCommand: async (objective?: string) => {
 				events.push(`goal ${objective} streaming=${live.isStreaming}`);
+				if (goalGate) {
+					goalGate.reached.resolve();
+					await goalGate.release.promise;
+				}
 				return true;
 			},
 			// As interactive mode's `/loop`: enable the loop and return the inline body to send.
@@ -189,6 +196,9 @@ describe("queue shorthand sent while a turn streams", () => {
 				ctx.loopPrompt = undefined;
 			},
 			handleBtwCommand: async (question: string, _images: unknown, title?: string) => {
+				// As the /btw controller: a second question cannot start while the first still runs.
+				if (btwBusy) return false;
+				btwBusy = keepBtwRunning;
 				events.push(`btw ${question} (${title}) streaming=${live.isStreaming}`);
 				return true;
 			},
@@ -254,10 +264,21 @@ describe("queue shorthand sent while a turn streams", () => {
 		const duringHotkeys = (hook: () => Promise<unknown>) => {
 			onHotkeys = hook;
 		};
+		/** Hold `/goal` once it runs until released. */
+		const holdGoal = () => {
+			goalGate = { reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			return goalGate;
+		};
+		/** Keep each /btw side question running, so the next one cannot start. */
+		const keepSideQuestionsRunning = () => {
+			keepBtwRunning = true;
+		};
 		return {
 			mock,
 			events,
 			showError,
+			holdGoal,
+			keepSideQuestionsRunning,
 			composer,
 			ctx,
 			input,
@@ -566,6 +587,35 @@ describe("queue shorthand sent while a turn streams", () => {
 
 		expect(events).toEqual(["btw ASIDE why (/aside why) streaming=false"]);
 		expect(requestedPrompts(mock)).toEqual(["ITEM TWO"]);
+	});
+
+	it("returns the rest of the list on a /new the user runs while a held command awaits", async () => {
+		const { mock, events, ctx, composer, queueMidTurn, finishTurn, holdGoal } = await setup();
+		const goal = holdGoal();
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO\n3. /note dependent");
+		const finished = finishTurn();
+		await goal.reached.promise;
+		// Started from the editor, outside the held command.
+		await ctx.handleNewCommand();
+		goal.release.resolve();
+		await finished;
+
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		expect(composer.text()).toBe("=>\n1. ITEM TWO\n2. /note dependent");
+	});
+
+	it("returns a held side command that cannot start, and the steps after it", async () => {
+		const { mock, events, composer, queueMidTurn, finishTurn, keepSideQuestionsRunning } = await setup();
+		keepSideQuestionsRunning();
+
+		await queueMidTurn("=>\n1. /aside one\n2. /aside two\n3. ITEM THREE");
+		await finishTurn();
+
+		expect(events).toEqual(["btw ASIDE one (/aside one) streaming=false"]);
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(composer.text()).toBe("=>\n1. /aside two\n2. ITEM THREE");
 	});
 
 	it("keeps the recording of a follow-up sent behind held steps", async () => {

@@ -473,7 +473,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		handlePlanApproval: vi.fn(async () => {}),
 		yieldCompaction: undefined,
 		queuedStepsOrigin: undefined,
-		queuedStepCommandRunning: false,
 		compactionQueuedMessages: [],
 		shutdownRequested: false,
 		rebuildChatFromMessages: vi.fn(),

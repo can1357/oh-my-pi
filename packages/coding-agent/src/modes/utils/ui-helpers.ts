@@ -91,6 +91,7 @@ import {
 import { stripDraftPrefix } from "../view-model/prompt/queue-input";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
+import { runHeldStepCommand } from "./held-step-command";
 import { findSideFileCommand, sideFileCommandTitle } from "./side-file-command";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "./displaceable";
 import { UpdateNotice } from "../interactive/update-notice";
@@ -1650,19 +1651,15 @@ export class UiHelpers {
 	): Promise<void> {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		// A session reset the step's own command makes (`/new`, `/resume <id>`) keeps the rest of the list.
-		if (step) this.ctx.queuedStepCommandRunning = true;
-		let builtin: string | boolean;
-		try {
-			builtin = await executeBuiltinSlashCommand(text, {
+		const runBuiltin = () =>
+			executeBuiltinSlashCommand(text, {
 				ctx: this.ctx,
 				input:
 					message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
 				draftDetached: true,
 				throwOnFailure: step,
 			});
-		} finally {
-			if (step) this.ctx.queuedStepCommandRunning = false;
-		}
+		const builtin = await (step ? runHeldStepCommand(runBuiltin) : runBuiltin());
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
@@ -1705,7 +1702,13 @@ export class UiHelpers {
 		const side = findSideFileCommand(this.ctx, text);
 		if (side) {
 			const question = renderFileSlashCommand(side.command, side.args);
-			await this.ctx.handleBtwCommand(question, undefined, sideFileCommandTitle(side.command, side.args));
+			const started = await this.ctx.handleBtwCommand(
+				question,
+				undefined,
+				sideFileCommandTitle(side.command, side.args),
+			);
+			// A held step that could not start (another side question still runs) fails, so it and the rest go back.
+			if (step && !started) throw new Error(`${sideFileCommandTitle(side.command, side.args)} could not start`);
 			return;
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {

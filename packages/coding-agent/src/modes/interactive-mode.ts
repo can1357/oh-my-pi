@@ -959,7 +959,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	yieldCompaction: YieldCompaction | undefined = undefined;
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
 	queuedStepsOrigin: ConversationPosition | undefined = undefined;
-	queuedStepCommandRunning = false;
 	pendingTools = new Map<string, PendingTool>();
 	transcriptBlocks = new WeakMap<AgentMessage, TranscriptBlock>();
 	bashRun: ExecRun | undefined = undefined;

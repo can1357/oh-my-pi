@@ -109,6 +109,7 @@ import {
 	TOOL_ACTIVITY_MODES,
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
+import { inHeldStepCommand } from "../utils/held-step-command";
 import { findSideFileCommand, sideFileCommandTitle } from "../utils/side-file-command";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
 import {
@@ -3094,7 +3095,7 @@ export class InputController {
 	 * list step made it (`/new`, `/resume <id>`): the rest of the list continues in the new session.
 	 */
 	releaseCompactionQueueOnReset(): void {
-		if (this.ctx.queuedStepCommandRunning) return;
+		if (inHeldStepCommand()) return;
 		this.restoreCompactionQueueToEditor();
 	}
 
