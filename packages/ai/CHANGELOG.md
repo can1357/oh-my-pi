@@ -7,6 +7,7 @@
 - Added the `xiaomi-tts` speech API for Xiaomi MiMo TTS ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Antigravity CLI deletes its saved conversations once they have been idle for 14 days, checking once a day; `configureAgyConversationSweep(false)` from `providers/antigravity-cli/conversation-store` turns this off
 - Updating the managed `agy` binary deletes downloaded releases older than the previous one
+- Added native judge route helpers to `judgment/native`, `timeoutMs` to `NativeJudgeConnection`, and `detail` to `JudgmentApiError` ([#19055](https://github.com/can1357/oh-my-pi/pull/19055) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
