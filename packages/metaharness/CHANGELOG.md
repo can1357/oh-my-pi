@@ -4,20 +4,19 @@
 
 ### Added
 
-- Harbor runs can use providers defined only in the host's `models.yml` (for example a custom fal or SGLang endpoint) without exposing their credentials to task containers. OAuth providers and per-model `headers` or `baseUrl` overrides are rejected at startup.
-- `metaharness harbor --spotlight` enables omp's Spotlight experiment in task containers, ranked through the auth gateway with the host's stencil.so login; `--resume` keeps it.
-- Harbor runs whose enforced agent timeout differs from the task's (for example under a timeout multiplier) now tell the agent the real wall-clock limit.
+- Harbor runs can use custom providers defined in the host’s `models.yml` without exposing their credentials to task containers. OAuth providers and per-model `headers` or `baseUrl` overrides are rejected at startup.
+- Use `metaharness harbor --spotlight` to enable omp’s Spotlight experiment in task containers. Ranking uses the host’s stencil.so login through the auth gateway, and `--resume` preserves the setting.
+- Harbor tells the agent its effective wall-clock limit when it differs from the task’s configured timeout, such as when a timeout multiplier is applied.
 
 ### Changed
 
-- Harbor runs now fail at startup when the auth gateway is unreachable instead of warning and continuing.
+- Harbor now stops at startup if the auth gateway is unreachable instead of warning and continuing.
 
 ### Fixed
 
-- Harbor runs on macOS, OrbStack and Docker Desktop now grade tasks that lock down `/logs/verifier` the same as a Linux host: the verifier log dir stays inside the container, so its permissions hold (`--isolate-verifier-logs auto|on|off`).
-- `--install source` runs under `DOCKER_DEFAULT_PLATFORM=linux/amd64` now mount the x64 Bun and dependencies the emulated task containers need, instead of the daemon's native arm64 ones.
-- Harbor runs no longer forward the host's `PI_*` environment (including secrets and prompt overrides loaded from omp's `.env` files) into task containers; only `--env` values are passed.
-- Harbor runs work again after the repository's Bun requirement became `>=1.4.4`: the source-mount dependency build no longer fails with an invalid image tag, and published/local installs no longer install Bun 1.4.0 inside task containers.
+- Harbor now grades tasks that restrict access to `/logs/verifier` consistently across Linux, macOS, OrbStack, and Docker Desktop. Use `--isolate-verifier-logs auto|on|off` to control verifier log isolation.
+- Fixed Harbor source installs (`--install source`) under `DOCKER_DEFAULT_PLATFORM=linux/amd64` on ARM hosts and restored compatibility with the repository’s Bun 1.4.4 minimum across source, published, and local installs.
+- Harbor no longer automatically passes host `PI_*` variables, including secrets and prompt overrides loaded from omp’s `.env` files, into task containers. Use `--env` to pass values explicitly.
 
 ## [19.6.0] - 2026-12-12
 

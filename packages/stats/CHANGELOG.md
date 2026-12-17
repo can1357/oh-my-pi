@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added year-in-review report generation that folds one calendar year of activity into time, streak, prompt-rhythm, voice, model, agent and project figures, counting human-typed prompts only
+- Generate a year-in-review report for a calendar year, with stats on time spent, activity streaks, prompting patterns, voice usage, models, agents, and projects. Prompt counts include only prompts typed by people.
 
 ## [19.5.1] - 2026-12-11
 

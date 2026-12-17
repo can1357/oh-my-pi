@@ -4,9 +4,8 @@
 
 ### Added
 
-- An `<overlay>` can anchor to a node itself (`anchor={{ node, side }}`), so an overlay opened on the layer can sit above a node in another region.
-- An `<overlay>`'s child keyed `end` is drawn at its title row's end in Tern.
-- Added a `hold` `UiEvent` and an `onHold` handler for TSP `hold` events from an `editor` or `input` whose `hold` prop lists the held key.
+- Overlays can anchor directly to a node, even in another region, using `anchor={{ node, side }}`. In Tern, an overlay child keyed `end` appears at the end of the title row.
+- Editors and inputs now emit a `hold` UI event and call `onHold` when TSP reports a held key listed in the component’s `hold` prop.
 
 ## [19.7.0] - 2026-12-15
 
