@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `xiaomi-asr` transcription runner that reads Xiaomi MiMo ASR's chat-completions audio replies ([#23234](https://github.com/can1357/oh-my-pi/pull/23234) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

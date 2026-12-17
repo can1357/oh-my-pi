@@ -8,7 +8,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { xiaomiModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
-import { jsonFetch, listFetch, spec } from "./helpers/ucatalog2";
+import { compiledSeed, jsonFetch, listFetch, spec } from "./helpers/ucatalog2";
 
 const TP_KEY = "tp-ci1p8t1w4e1sbxgyc8v65tnrjbzro287igmvyf25van9mt76";
 const MIMO_V26_IDS = ["mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"];
@@ -124,6 +124,17 @@ describe("Xiaomi MiMo standard provider discovery", () => {
 		expect(calls[0]?.url).toContain("api.xiaomimimo.com");
 		expect(calls[0]?.url).not.toContain("token-plan-sgp.xiaomimimo.com");
 		expect(models?.map(model => model.id)).toEqual(["mimo-v2.6-flash"]);
-		expect(getBundledModels("xiaomi").map(model => model.id)).not.toContain("mimo-v2.5-asr");
+		const bundled = getBundledModels("xiaomi").map(model => model.id);
+		expect(bundled).toContain("mimo-v2.5-asr");
+		expect(bundled).not.toContain("mimo-v2.6-asr");
+	});
+});
+
+describe("Xiaomi MiMo ASR seed", () => {
+	it("compiles the ASR row onto the xiaomi-asr runner for dictation", async () => {
+		const { kindApis, models } = await compiledSeed("xiaomi", "xiaomi-asr");
+		expect(kindApis.stt).toBe("xiaomi-asr");
+		const asr = models.find(model => model.id === "mimo-v2.5-asr");
+		expect(asr).toMatchObject({ api: "xiaomi-asr", kind: "stt", baseUrl: "https://api.xiaomimimo.com/v1" });
 	});
 });

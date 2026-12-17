@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Xiaomi MiMo ASR model `mimo-v2.5-asr` on the new `xiaomi-asr` runner API ([#23234](https://github.com/can1357/oh-my-pi/pull/23234) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 ### Changed
 
 - New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again

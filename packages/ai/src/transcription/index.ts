@@ -3,13 +3,15 @@ import * as AIError from "../error";
 import { transcribeOpenAI, type TranscriptionOptions } from "./openai-transcriptions";
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
 import { transcribeXai } from "./xai-stt";
+import { transcribeXiaomiAsr } from "./xiaomi-asr";
 
 export * from "./openai-transcriptions";
 export * from "./types";
 export * from "./xai-stt";
+export * from "./xiaomi-asr";
 
 /** Catalog APIs {@link transcribeAudio} serves; dictation and the gateway gate on these. */
-export const TRANSCRIPTION_APIS = ["openai-transcriptions", "xai-stt"] as const;
+export const TRANSCRIPTION_APIS = ["openai-transcriptions", "xai-stt", "xiaomi-asr"] as const;
 export type TranscriptionApi = (typeof TRANSCRIPTION_APIS)[number];
 
 /** Whether a catalog API transcribes audio through a cloud transport (local inference streams on-device). */
@@ -28,6 +30,8 @@ export function transcribeAudio(
 			return transcribeOpenAI(model, request, options);
 		case "xai-stt":
 			return transcribeXai(model, request, options);
+		case "xiaomi-asr":
+			return transcribeXiaomiAsr(model, request, options);
 		default:
 			throw new AIError.ConfigurationError(`Unsupported transcription API: ${model.api}`);
 	}
