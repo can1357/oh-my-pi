@@ -148,6 +148,17 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "fresh", replay: [...messages] };
 }
 
+/** The agy conversation the newest Antigravity CLI step ran in. */
+export function latestConversationId(messages: readonly Message[]): string | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant" && message.providerPayload?.type === "antigravityCli") {
+			return message.providerPayload.conversationId;
+		}
+	}
+	return undefined;
+}
+
 /**
  * Fingerprint ordered content reproducible from the saved transcript. Mode directives
  * (plan/vibe/prewalk) count: they are not persisted, so a rebuilt slice that dropped or
@@ -197,7 +208,8 @@ export function ledgerDevelopers(messages: readonly Message[]): LedgerDeveloper[
 		// Count every durable row, durable developers included, so `afterIndex` shares the
 		// ledger-entry unit {@link midPrefixDevelopers} compares it against.
 		const transient = transientControl(message);
-		if (transient) developers.push({ afterIndex, digest: messageDigest(message), parts: ledgerParts(message), transient });
+		if (transient)
+			developers.push({ afterIndex, digest: messageDigest(message), parts: ledgerParts(message), transient });
 		else afterIndex++;
 	}
 	return developers;
@@ -225,7 +237,8 @@ function midPrefixDevelopers(messages: readonly Message[], ledger: Ledger): MidP
 	let cursor = 0;
 	let droppedModeContext = false;
 	const noteUnconsumed = (row: LedgerDeveloper): void => {
-		if (row.transient === "plan" || row.transient === "vibe" || row.transient === "prewalk") droppedModeContext = true;
+		if (row.transient === "plan" || row.transient === "vibe" || row.transient === "prewalk")
+			droppedModeContext = true;
 	};
 	for (const row of ledgerDevelopers(messages).filter(row => row.afterIndex < ledger.entries.length)) {
 		let matched = false;
@@ -234,7 +247,8 @@ function midPrefixDevelopers(messages: readonly Message[], ledger: Ledger): MidP
 			if (
 				candidate.afterIndex === row.afterIndex &&
 				candidate.transient === row.transient &&
-				(candidate.digest === row.digest || matchesParts(row.parts, candidate.parts, { allowTextElision: true }) === 0)
+				(candidate.digest === row.digest ||
+					matchesParts(row.parts, candidate.parts, { allowTextElision: true }) === 0)
 			) {
 				matched = true;
 				break;

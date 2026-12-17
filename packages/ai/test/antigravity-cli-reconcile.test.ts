@@ -7,13 +7,7 @@ import {
 	toolResultDelivery,
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type {
-	DeveloperMessage,
-	ImageContent,
-	Message,
-	TextContent,
-	UserMessage,
-} from "@oh-my-pi/pi-ai/types";
+import type { DeveloperMessage, ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { kTransientControl } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
@@ -116,7 +110,11 @@ describe("antigravity-cli planTurn", () => {
 		const next = user("next");
 		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
 		// Present in both: still resumes past it without re-sending.
-		expect(planTurn([...withControl, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+		expect(planTurn([...withControl, next], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
 	});
 
 	it("reseeds fresh (never restoring) when a dropped recorded plan directive held a checkpoint", () => {
@@ -227,7 +225,11 @@ describe("antigravity-cli planTurn", () => {
 
 	it("resumes with a transient developer-only tail when the ledger holds a durable developer", () => {
 		const durable: DeveloperMessage = { role: "developer", content: "@file OLD", timestamp: 0, attribution: "user" };
-		const messages: Message[] = [user("check"), durable, assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" })];
+		const messages: Message[] = [
+			user("check"),
+			durable,
+			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+		];
 		const ledger = { entries: ledgerEntries(messages), developers: ledgerDevelopers(messages) };
 		const tail: DeveloperMessage = {
 			role: "developer",
@@ -247,8 +249,8 @@ describe("antigravity-cli planTurn", () => {
 			attribution: "agent",
 			[kTransientControl]: "continuation",
 		};
-		const base: Message[] = [user("check"), assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" })];
-		const answer = base[1]!;
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const base: Message[] = [user("check"), answer];
 		answer.providerPayload = {
 			type: "antigravityCli",
 			conversationId: "original",
