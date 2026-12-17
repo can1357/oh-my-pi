@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { matchesReplacementCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withEnv } from "./helpers";
-import { captureFetch, expectBearerProbe, loginWith } from "./helpers/uai9";
+import { captureFetch, expectBearerProbe, loginAttempt, loginWith } from "./helpers/uai9";
 
 const us = "https://api.otari.ai/api/v1";
 const eu = "https://eu.api.otari.ai/api/v1";
@@ -43,6 +43,15 @@ test.each([
 			expect(setup.baseUrl).toBe(baseUrl);
 			expect(setup.headers.Authorization).toBe("Bearer tk_test");
 		}
+	});
+});
+
+test("Otari login links to the current Keys page and shows the current key prefix", async () => {
+	await withEnv({ OTARI_BASE_URL: us }, async () => {
+		const { auth, login, prompts } = loginAttempt("otari", "otk_v1_test", () => Response.json({ data: [] }));
+		await login();
+		expect(auth[0]?.url).toBe("https://app.otari.ai/keys");
+		expect(prompts[0]?.placeholder).toBe("otk_v1_...");
 	});
 });
 

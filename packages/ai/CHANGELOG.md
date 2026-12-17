@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Otari login now links to the current Keys page and shows the `otk_v1_` API key prefix ([#23282](https://github.com/can1357/oh-my-pi/issues/23282)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
