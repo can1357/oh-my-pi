@@ -266,7 +266,7 @@ describe("focused view of a worker-homed agent session", () => {
 		]);
 	}, 60000);
 
-	it("keeps a completed worker tool hidden across a bounded focus replay", async () => {
+	it("keeps an earlier prompt and completed worker tool hidden across a bounded focus replay", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});
 		const remote = mirrorOf("W1");
@@ -290,6 +290,7 @@ describe("focused view of a worker-homed agent session", () => {
 		ctx.renderInitialMessages = async options => {
 			if (options?.focus && !received.length) {
 				const off = remote.subscribe(event => {
+					if (event.type === "message_start" && event.message.role === "user") received.push(event.type);
 					if (event.type === "tool_execution_start" || event.type === "tool_execution_end")
 						received.push(event.type);
 				});
@@ -305,12 +306,13 @@ describe("focused view of a worker-homed agent session", () => {
 		await focus.focusAgent("W1");
 		await ctx.eventController.runSerialized(async () => {});
 		expect(focus.target).toBe(remote);
-		expect(received).toEqual(["tool_execution_start", "tool_execution_end"]);
+		expect(received).toEqual(["message_start", "tool_execution_start", "tool_execution_end"]);
 		const full = remote.buildTranscriptSessionContext({ collapseCompactedHistory: false });
+		expect(full.messages.some(m => m.role === "user" && m.content === "HIDDEN_PROMPT")).toBe(true);
 		expect(full.messages.some(m => m.role === "toolResult" && m.toolCallId === "hidden-call")).toBe(true);
 		const live = renderTranscript(ctx).join("\n");
 		expect(live).toContain("RETAINED_PROMPT");
-		expect(live).not.toMatch(/HIDDEN_PATTERN|HIDDEN_OUTPUT/);
+		expect(live).not.toMatch(/HIDDEN_PROMPT|HIDDEN_PATTERN|HIDDEN_OUTPUT/);
 		expect(ctx.pendingTools.has("hidden-call")).toBe(false);
 	}, 60_000);
 

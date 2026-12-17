@@ -179,6 +179,10 @@ const probe: FocusProbe = {
 	},
 	compactTool: async id => {
 		const session = local(id);
+		const old = { role: "user" as const, content: "HIDDEN_PROMPT", timestamp: 900 };
+		session.agent.emitExternalEvent({ type: "message_start", message: old });
+		session.agent.emitExternalEvent({ type: "message_end", message: old });
+		await session.settleInFlightMessagePersistence();
 		const first = session.sessionManager.appendMessage({ role: "user", content: "RETAINED_PROMPT", timestamp: 1000 });
 		const toolCallId = "hidden-call";
 		const toolName = "grep";

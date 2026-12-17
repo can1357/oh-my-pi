@@ -1376,6 +1376,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const wake = wakeRuns.get(spawn.agentId);
 				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
 			});
+			// A mixed call may return while a revived child is running under a new ID.
+			// A focus rebuild then sees only the wake in the job manager's snapshot.
+			const jobIds = started.map(entry => entry.jobId);
+			for (const wake of wakeRuns.values()) {
+				if (wake.state === "running" && wake.jobId !== jobId) jobIds.push(wake.jobId);
+			}
 			return {
 				projectAgentsDir: syncProjectAgentsDir,
 				results: [...syncResults],
@@ -1387,9 +1393,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					state: asyncCallState(spawns, progress),
 					jobId,
 					// A wake has a fresh job ID but still updates the original task card.
-					...(started.length > 1 || (started.length === 1 && jobId !== started[0].jobId)
-						? { jobIds: started.map(entry => entry.jobId) }
-						: {}),
+					...(jobIds.length > 1 || (jobIds.length === 1 && jobId !== jobIds[0]) ? { jobIds } : {}),
 					type: "task",
 				},
 			};

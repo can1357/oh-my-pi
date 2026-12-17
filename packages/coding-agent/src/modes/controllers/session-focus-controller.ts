@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
 	type AgentRef,
@@ -30,14 +31,28 @@ type ShownByRebuild = (event: AgentSessionEvent, arrival: number) => boolean;
  * so {@link replayedIncludes} confirms a hit by content, mirroring the persistence path.
  */
 function transcriptKey(message: AgentMessage): unknown {
-	if (message.role === "custom" || message.role === "hookMessage")
+	if (message.role === "custom" || message.role === "hookMessage") {
+		// The journal can stamp an incoming IRC record later than the bus did.
+		if (message.customType === "irc:incoming" && isRecord(message.details) && typeof message.details.id === "string")
+			return `irc:incoming:id:${message.details.id}`;
 		return `custom:${message.customType}:${message.timestamp}`;
+	}
 	return sessionMessagePersistenceKey(message) ?? message;
+}
+
+function sameReplayMessage(source: AgentMessage, message: AgentMessage): boolean {
+	if (
+		(source.role === "custom" || source.role === "hookMessage") &&
+		(message.role === "custom" || message.role === "hookMessage") &&
+		(source.display !== message.display || !Bun.deepEquals(source.details, message.details))
+	)
+		return false;
+	return sameMessageContent(source, message);
 }
 
 /** Whether the rebuilt transcript (grouped by {@link transcriptKey}) already shows this exact message. */
 function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]>, message: AgentMessage): boolean {
-	return replayed.get(transcriptKey(message))?.some(candidate => sameMessageContent(candidate, message)) ?? false;
+	return replayed.get(transcriptKey(message))?.some(candidate => sameReplayMessage(candidate, message)) ?? false;
 }
 
 /**
@@ -45,7 +60,7 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
  * completion order, persisted messages in call order. A retry may reuse a call ID, even
  * before focus returns, so consume arrival numbers rather than blacklisting IDs.
  */
-function hiddenToolEvents(
+function hiddenReplayEvents(
 	queue: readonly AgentSessionEvent[],
 	hidden: readonly AgentMessage[],
 	target: AgentViewSession,
@@ -53,9 +68,31 @@ function hiddenToolEvents(
 ): Set<number> {
 	const consumed = new Set<number>();
 	const results = new Map<unknown, ToolResultMessage[]>();
-	for (const event of queue) {
-		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult")
-			results.set(transcriptKey(event.message), []);
+	// Index the short attachment queue, not the entire hidden history. Replaying a
+	// prompt twice would also reset the visible turn's usage, even for a silent row.
+	const queued = new Map<unknown, { arrival: number; message: AgentMessage }[]>();
+	for (const [index, event] of queue.entries()) {
+		if (event.type !== "message_start" && event.type !== "message_end" && event.type !== "irc_message") continue;
+		if (event.type === "irc_message" && event.message.customType !== "irc:incoming") continue;
+		const key = transcriptKey(event.message);
+		if (event.message.role === "toolResult") results.set(key, []);
+		else {
+			const item = { arrival: index + 1, message: event.message };
+			const group = queued.get(key);
+			if (group) group.push(item);
+			else queued.set(key, [item]);
+		}
+	}
+	if (!queued.size && !results.size) return consumed;
+	for (const source of hidden) {
+		if (source.role === "toolResult") results.get(transcriptKey(source))?.push(source);
+		else {
+			const group = queued.get(transcriptKey(source));
+			if (!group) continue;
+			for (const { arrival, message } of group) {
+				if (sameReplayMessage(source, message)) consumed.add(arrival);
+			}
+		}
 	}
 	if (!results.size) return consumed;
 	// A repeated result already in the journal when we subscribed owns its
@@ -72,10 +109,6 @@ function hiddenToolEvents(
 			}
 		}
 	}
-	for (const source of hidden) {
-		if (source.role === "toolResult") results.get(transcriptKey(source))?.push(source);
-	}
-
 	// A preview can precede the start. Only a persisted result proves a completion
 	// belongs to this cut: parallel batches may delay another attempt's identical output.
 	interface Attempt {
@@ -530,7 +563,7 @@ export class SessionFocusController {
 		// Read and queued in one tick: every event up to `liveRead` runs before the restore, every
 		// later one after it.
 		const liveRead = queue.length;
-		const consumed = hidden?.length ? hiddenToolEvents(queue, hidden, target, attachedAt) : undefined;
+		const consumed = hidden?.length ? hiddenReplayEvents(queue, hidden, target, attachedAt) : undefined;
 		const live = target.agent.state.streamMessage;
 		// A cached terminal update can still present file changes even without a card.
 		// Keep updates for live jobs and for calls belonging to the displayed branch.
@@ -546,6 +579,7 @@ export class SessionFocusController {
 			return !hidden.some(
 				source =>
 					source.role === "toolResult" &&
+					asyncJobState(source.details) === "running" &&
 					source.toolCallId === event.toolCallId &&
 					source.toolName === event.toolName &&
 					matchesJobFrame(backgroundJobIds(source.details), event.partialResult.details),
@@ -576,22 +610,15 @@ export class SessionFocusController {
 				case "tool_execution_update":
 					// `running` holds each running tool's newest update.
 					return arrival <= liveRead;
+				case "irc_message":
+					return (
+						arrival <= liveRead &&
+						event.message.customType === "irc:incoming" &&
+						replayedIncludes(replayed, event.message)
+					);
 				case "message_start":
 				case "message_update":
 				case "message_end":
-					if (event.type === "message_end" && event.message.role === "assistant" && hidden?.length) {
-						const message = event.message;
-						const key = transcriptKey(message);
-						if (
-							hidden.some(
-								source =>
-									source.timestamp === message.timestamp &&
-									transcriptKey(source) === key &&
-									sameMessageContent(source, message),
-							)
-						)
-							return true;
-					}
 					// The replay drew this message as persisted. A reply still streaming at `liveRead`
 					// is `live`, drawn by the restore; one that ended by then is drawn by its own end.
 					return (

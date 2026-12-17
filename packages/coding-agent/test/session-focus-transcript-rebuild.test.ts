@@ -998,6 +998,167 @@ describe("bounded inline history", () => {
 		usage: { ...usage, input: 100, output: 10, totalTokens: 110, cost: { ...usage.cost, total: 1 } },
 	});
 
+	const prompt = { content: "OLD_PROMPT", timestamp: 1000 };
+	const request = { ...prompt, role: "user" as const };
+	const files = [{ path: "OLD_PROMPT.ts", content: "file" }];
+	const skill = {
+		...prompt,
+		role: "custom" as const,
+		customType: "skill-prompt",
+		display: true,
+		attribution: "user" as const,
+	};
+	it.each([
+		["manual", request],
+		["auto", request],
+		["reset", request],
+		["late", request],
+		["developer", { ...prompt, role: "developer", synthetic: true, userInitiated: true }],
+		["custom", skill],
+		["hook", skill],
+		["silent", { ...skill, display: false }],
+		["file", { role: "fileMention", files, timestamp: 1000 }],
+	] as const)("keeps queued prompts out of a bounded replay (%s)", async (kind, old) => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const first =
+			old.role === "custom"
+				? journal.appendCustomMessageEntry(
+						old.customType,
+						old.content,
+						old.display,
+						undefined,
+						old.attribution,
+						old.timestamp,
+					)
+				: journal.appendMessage(old);
+		const answer = billed(1100, "stop");
+		journal.appendMessage(answer);
+		const result = { summary: "summary", firstKeptEntryId: first, tokensBefore: 9000 };
+		if (kind === "reset") journal.appendResetBoundary();
+		else journal.appendCompaction("summary", undefined, first, 9000);
+		const next = { role: "user" as const, content: "NEW_PROMPT", timestamp: 2000 };
+		journal.appendMessage(next);
+		journal.appendMessage(billed(2100, "toolUse"));
+		const queued =
+			kind === "hook" && old.role === "custom" ? { ...old, role: "hookMessage" as const } : structuredClone(old);
+		const arrivals = kind === "late" ? startEnd(main, structuredClone(next)) : startEnd(main, queued);
+		arrivals.push(...startEnd(main, structuredClone(answer)));
+		if (kind === "auto")
+			arrivals.push(
+				main.emit({
+					type: "auto_compaction_end",
+					action: "snapcompact",
+					result,
+					aborted: false,
+					willRetry: false,
+				}),
+			);
+		else if (kind !== "reset") arrivals.push(main.emit({ type: "manual_compaction_end", result, aborted: false }));
+		await Promise.all([returning, ...arrivals, ...startEnd(main, kind === "late" ? queued : structuredClone(next))]);
+		const live = rendered(ctx);
+		expect(live).not.toContain("OLD_PROMPT");
+		expect(live).toContain("NEW_PROMPT");
+		const final = billed(2200, "stop");
+		await Promise.all(startEnd(main, final));
+		const entry = ctx.transcriptEntry(ctx.transcriptBlocks.get(final)!);
+		if (entry?.kind !== "assistant") throw new Error("Missing final answer");
+		expect(entry.view.turnUsage.peek()).toEqual({ input: 200, output: 20, cost: 2, elapsedMs: 300 });
+		await ctx.renderInitialMessages({ clearTerminalHistory: true });
+		expect(rendered(ctx)).toEqual(live);
+	});
+
+	it("keeps live prompts with a colliding timestamp and releases the cut after attachment", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const old = { role: "user" as const, content: "OLD_ROW", timestamp: 1000 };
+		journal.appendMessage(old);
+		journal.appendResetBoundary();
+		journal.appendMessage({ ...old, content: "NEW_ROW", timestamp: 2000 });
+		await Promise.all([
+			returning,
+			...startEnd(main, { ...old, content: "LIVE_ONLY" }),
+			...startEnd(main, structuredClone(old)),
+		]);
+		expect(count(ctx, "LIVE_ONLY")).toBe(1);
+		expect(count(ctx, "OLD_ROW")).toBe(0);
+		await Promise.all(startEnd(main, structuredClone(old)));
+		expect(count(ctx, "OLD_ROW")).toBe(1);
+	});
+
+	it("does not give a plain pre-clear result ownership of a newer mixed call's final frame", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		journal.appendMessage(backgroundTaskCall);
+		journal.appendMessage({ ...backgroundTaskRunningResult, details: {} });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		journal.appendResetBoundary();
+		journal.appendMessage({ role: "user", content: "retry", timestamp: 2000 });
+		journal.appendMessage(backgroundTaskCall);
+		const returning = focus.unfocus();
+		await Promise.all([
+			returning,
+			main.emit({ type: "tool_execution_start", toolCallId: "task-bg", toolName: "task", args: bgTask }),
+			main.emitToolUpdate(backgroundProgressUpdate("NEW_DONE", "completed")),
+		]);
+		expect(ctx.pendingTools.has("task-bg")).toBe(true);
+		await main.emit({
+			type: "tool_execution_end",
+			toolCallId: "task-bg",
+			toolName: "task",
+			result: backgroundTaskRunningResult,
+			isError: false,
+		});
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	it("keeps a visible extension notice distinct from a silent entry with the same text", async () => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const notice = {
+			role: "custom" as const,
+			customType: "notice",
+			display: true,
+			timestamp: 1000,
+			content: "FRESH_NOTICE",
+		};
+		journal.appendCustomMessageEntry(notice.customType, notice.content, false, undefined, "agent", notice.timestamp);
+		journal.appendResetBoundary();
+		journal.appendMessage({ role: "user", content: "next", timestamp: 2000 });
+		await Promise.all([returning, ...startEnd(main, notice)]);
+		expect(count(ctx, "FRESH_NOTICE")).toBe(1);
+	});
+
+	it.each(["hidden", "visible", "relay"])("matches only persisted IRC deliveries (%s)", async kind => {
+		const { journal, main, ctx, focus } = bounded(true);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const returning = focus.unfocus();
+		const notice = {
+			role: "custom" as const,
+			customType: kind === "relay" ? "irc:relay" : "irc:incoming",
+			display: true,
+			timestamp: 1000,
+			content: "IRC_NOTICE",
+			details:
+				kind === "relay"
+					? { from: "Peer", to: "Worker", body: "IRC_NOTICE" }
+					: { id: "msg1", from: "Peer", message: "IRC_NOTICE" },
+		};
+		if (kind !== "relay")
+			journal.appendCustomMessageEntry(notice.customType, notice.content, true, notice.details, "agent", 1001);
+		if (kind === "hidden") journal.appendResetBoundary();
+		journal.appendMessage({ role: "user", content: "next", timestamp: 2000 });
+		await Promise.all([returning, main.emit({ type: "irc_message", message: notice })]);
+		expect(count(ctx, "IRC_NOTICE")).toBe(kind === "hidden" ? 0 : 1);
+	});
+
 	it.each(["filtered", "hidden", "unpaired"])(
 		"consumes a queued %s assistant end once across a focus cut",
 		async kind => {

@@ -146,6 +146,21 @@ describe("EventController async update finalization", () => {
 		expect(isSettled(card.block.node)).toBe(true);
 	});
 
+	it("keeps a mixed task parked if a wake supersedes its first completion", async () => {
+		const fixture = setup(true);
+		const card = await startTask(fixture);
+		const wake = (state: TaskState) => {
+			const result = taskResult(state, `Wake ${state}`);
+			result.details.async = { state, jobId: "Job2", jobIds: ["Job1"], type: "task" };
+			return update("tc-task", "task", result);
+		};
+		await fixture.feed(taskUpdate("completed", "Old outcome"), wake("running"), taskEnd("running", "Inline results"));
+		expect(fixture.pending.get("tc-task")).toBe(card);
+		await fixture.feed(wake("completed"));
+		expect(fixture.pending.has("tc-task")).toBe(false);
+		expect(blockText(card.block)).toContain("Wake completed");
+	});
+
 	it("keeps a parked background block across the next agent turn and finalizes it when its jobs settle", async () => {
 		const fixture = setup();
 		const card = await startTask(fixture);

@@ -1,5 +1,6 @@
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { ToolExecutionUpdateEvent } from "../agent-session-handle";
 
 /** Resolves the canonical renderer key while retaining the provider's wire name in message history. */
 export function toolRenderName(wireName: string, tool: AgentTool | undefined): string {
@@ -45,6 +46,26 @@ export function acceptsJobUpdate(previous: unknown, next: unknown): boolean {
 export function isSettledJobFrame(details: unknown): boolean {
 	const state = asyncJobState(details);
 	return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+/** A detached child can finish and wake again before its blocking siblings return.
+ * Keep unrelated completions on a reused call ID, but never settle a live wake. */
+export function trackEarlyJobFrame(frames: ToolExecutionUpdateEvent[], event: ToolExecutionUpdateEvent): void {
+	const details = event.partialResult.details;
+	const settled = isSettledJobFrame(details);
+	if (!settled && asyncJobState(details) !== "running") return;
+	if (frames.length) {
+		const ids = backgroundJobIds(details);
+		for (let i = frames.length - 1; i >= 0; i--) {
+			const frame = frames[i];
+			if (
+				frame.toolName === event.toolName &&
+				backgroundJobIds(frame.partialResult.details).some(id => ids.includes(id))
+			)
+				frames.splice(i, 1);
+		}
+	}
+	if (settled) frames.push(event);
 }
 
 /**

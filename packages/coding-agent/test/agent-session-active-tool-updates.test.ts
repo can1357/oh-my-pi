@@ -8,7 +8,7 @@ import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
 import { backgroundJobIds, jobResultOf } from "../src/session/transcript/tool-execution";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
-type State = "running" | "completed" | "failed";
+type State = "running" | "completed" | "failed" | "cancelled";
 const h = useSessionHarness();
 
 const result = (state: State, jobId = "job-1") => ({
@@ -77,6 +77,45 @@ it.each(["old", "new"])("records both jobs on a reused call ID when %s finishes 
 	expect(session.activeToolExecutionUpdates().flatMap(event => backgroundJobIds(event.partialResult.details))).toEqual(
 		["new"],
 	);
+});
+
+it.each(["before", "after", "twice", "unrelated"])("journals the last mixed task outcome (%s)", order => {
+	const { session, emit } = setup();
+	const frame = (state: State, id: string): AgentEvent => ({
+		type: "tool_execution_update",
+		toolCallId: "task-1",
+		toolName: "task",
+		args: {},
+		partialResult: {
+			...result(state),
+			details: { async: { state, jobId: id, jobIds: order === "unrelated" ? [id] : ["job-1"] } },
+		},
+	});
+	const recorded = () =>
+		session.sessionManager.getEntries().flatMap(entry => {
+			const job = jobResultOf(entry);
+			return job ? [job.result] : [];
+		});
+	emit(
+		{ type: "tool_execution_start", toolCallId: "task-1", toolName: "task", args: {} },
+		taskUpdate("completed"),
+		frame("running", "wake"),
+	);
+	if (order === "twice") emit(frame("cancelled", "wake"), frame("running", "second"));
+	const id = order === "twice" ? "second" : "wake";
+	if (order === "before") emit(frame("failed", id));
+	emit(taskEnd("running"));
+	if (order === "unrelated") {
+		expect(recorded()).toEqual([{ ...result("completed"), isError: false }]);
+		return;
+	}
+	if (order !== "before") {
+		expect(recorded()).toEqual([]);
+		emit(frame("failed", id));
+	}
+	emit(frame("failed", id));
+	expect(recorded()).toHaveLength(1);
+	expect(recorded()[0]).toMatchObject({ details: { async: { state: "failed", jobId: id } } });
 });
 
 it("clears snapshots across a new session", async () => {

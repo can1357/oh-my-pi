@@ -148,6 +148,7 @@ import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import {
 	acceptsJobUpdate,
+	trackEarlyJobFrame,
 	asyncJobState,
 	backgroundJobIds,
 	isSettledJobFrame,
@@ -5381,7 +5382,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (owner?.current ?? (!current && acceptsJobUpdate(previous?.partialResult.details, partialResult.details))) {
 				this.#activeToolExecutionUpdates.set(toolCallId, event);
 			}
-			if (!owner && isSettledJobFrame(partialResult.details)) this.#earlyJobFrames.get(toolCallId)?.push(event);
+			const early = this.#earlyJobFrames.get(toolCallId);
+			if (!owner && early) trackEarlyJobFrame(early, event);
 			if (jobs && owner && isSettledJobFrame(partialResult.details)) {
 				jobs.splice(jobs.indexOf(owner), 1);
 				if (!jobs.length) this.#runningJobCalls.delete(toolCallId);

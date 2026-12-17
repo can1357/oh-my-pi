@@ -39,6 +39,7 @@ import {
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import {
 	asyncJobState,
+	trackEarlyJobFrame,
 	backgroundJobIds,
 	matchesJobFrame,
 	followsViewportOnly,
@@ -389,7 +390,7 @@ export class EventController {
 	 * call was still executing, keyed by call id: a fast job can settle before
 	 * the call's `tool_execution_end` carries its `running` start result.
 	 */
-	#settledBeforeReturn = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	#settledBeforeReturn = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>[]>();
 	#approvalPreviewGates = new Map<string, ApprovalPreviewGate>();
 	#pendingStreamPreviews = new Map<string, unknown>();
 	#detachToolApprovalPreviewWaiter: (() => void) | undefined;
@@ -3016,7 +3017,9 @@ export class EventController {
 				this.#releasePendingTool(event.toolCallId, component);
 				this.#backgroundCallIds.delete(event.toolCallId);
 			} else {
-				if (isFinalAsyncState) this.#settledBeforeReturn.set(event.toolCallId, event);
+				const early = this.#settledBeforeReturn.get(event.toolCallId);
+				if (early) trackEarlyJobFrame(early, event);
+				else if (isFinalAsyncState) this.#settledBeforeReturn.set(event.toolCallId, [event]);
 				const isError = asyncJobState(event.partialResult.details) === "failed";
 				component.updateResult({ ...event.partialResult, isError }, !viewportOnly, event.toolCallId);
 			}
@@ -3107,12 +3110,17 @@ export class EventController {
 		component: PendingTool,
 		event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>,
 	): void {
-		const settled = this.#settledBeforeReturn.get(event.toolCallId)?.partialResult;
+		const early = this.#settledBeforeReturn.get(event.toolCallId);
 		this.#settledBeforeReturn.delete(event.toolCallId);
 		const native = this.ctx.shell.native();
 		const parks = parksAsBackground(event.toolName, event.result.details, native);
 		if (parks) component.backgroundJobIds = backgroundJobIds(event.result.details);
-		if (parks && settled && matchesJobFrame(component.backgroundJobIds, settled.details)) {
+		const settled = early?.findLast(
+			frame =>
+				frame.toolName === event.toolName &&
+				matchesJobFrame(component.backgroundJobIds, frame.partialResult.details),
+		)?.partialResult;
+		if (parks && settled) {
 			// The job finished before the call returned: its settled frame, not the
 			// `running` start result, is the card's final state.
 			settleWithJobFrame(component, settled, event.toolCallId);

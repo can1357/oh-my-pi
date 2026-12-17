@@ -926,19 +926,18 @@ export function buildBranchContext(
 			const entry = path[i];
 			const pin = pinned.get(i);
 			if (pin) checkpoint();
-			if (tally && i > resetBoundaryIdx && (entry.type === "message" || entry.type === "custom_message")) {
+			// A queued prompt before /clear is hidden too, but cannot contribute to this turn.
+			const active = i > resetBoundaryIdx ? tally : undefined;
+			if ((active || replaySources) && (entry.type === "message" || entry.type === "custom_message")) {
 				const message = transcriptEntryMessage(entry);
-				if (message?.role === "assistant") {
-					if (!pin) replaySources?.hidden.push(message);
-					else if (pin !== entry) replaySources?.original.set(messages.length, message);
-					tally.add(message);
+				if (message && !pin) replaySources?.hidden.push(message);
+				if (active && message?.role === "assistant") {
+					if (pin && pin !== entry) replaySources?.original.set(messages.length, message);
+					active.add(message);
 					const { usage } = message;
 					if (usage && usage.cacheRead + usage.cacheWrite + usage.input > 0) previous = usage;
 					if (!pin) gap = true;
-				} else if (message) {
-					if (!pin && message.role === "toolResult") replaySources?.hidden.push(message);
-					if (tally.observe(message) && !pin) gap = true;
-				}
+				} else if (message && active?.observe(message) && !pin) gap = true;
 			}
 			if (pin) {
 				appendMessage(pin);
