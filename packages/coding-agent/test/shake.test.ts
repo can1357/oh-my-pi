@@ -1209,6 +1209,56 @@ describe("AgentSession shake", () => {
 		expect(messages[blockCall + 1]).toMatchObject({ role: "toolResult", toolCallId: "call_block" });
 	});
 
+	it("sends the shaken history on the running turn's next request", async () => {
+		const heavy = "X".repeat(20_000);
+		seedToolResult(heavy);
+		appendRecentProtectedTail();
+		syncAgent();
+		const toolEntered = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		session.agent.setTools([
+			{
+				name: "block",
+				label: "Block",
+				description: "Blocks until released",
+				parameters: type({}),
+				async execute() {
+					toolEntered.resolve();
+					await releaseTool.promise;
+					return { content: [{ type: "text", text: "released" }] };
+				},
+			},
+		]);
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }], stopReason: "toolUse" },
+				{ content: ["done"], stopReason: "stop" },
+			],
+		});
+		session.agent.streamFn = mock.stream;
+
+		const run = session.prompt("continue");
+		await toolEntered.promise;
+		expect((await session.shake("elide")).toolResultsDropped).toBeGreaterThan(0);
+		releaseTool.resolve();
+		await run;
+
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain(heavy);
+		const next = mock.calls[1]!.context.messages;
+		expect(JSON.stringify(next)).not.toContain(heavy);
+		const blockCall = next.findIndex(
+			message =>
+				message.role === "assistant" &&
+				message.content.some(block => block.type === "toolCall" && block.id === "call_block"),
+		);
+		expect(blockCall).toBeGreaterThan(-1);
+		expect(next[blockCall + 1]).toMatchObject({ role: "toolResult", toolCallId: "call_block" });
+		expect(next.filter(message => message.role === "toolResult" && message.toolCallId === "call_block")).toHaveLength(
+			1,
+		);
+	});
+
 	it("drops an earlier turn's unpaired tool call from a rebuild while the next turn streams", async () => {
 		const staleUser = userText("start", Date.now() - 2);
 		const staleAssistant = assistant(

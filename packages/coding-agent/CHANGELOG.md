@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `/shake` during a running turn freeing nothing until the next prompt: the turn's remaining requests now send the shaken history ([#23265](https://github.com/can1357/oh-my-pi/issues/23265))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

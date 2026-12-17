@@ -801,6 +801,11 @@ export class SessionMaintenance {
 	#manualCompactionCleanup: Promise<void> | undefined;
 	#readyCompaction: ReadyCompaction | undefined;
 	#watchingForIdleCompaction = false;
+	/**
+	 * A shake committed while a run was active: the loop still holds its pre-shake history copy until
+	 * {@link maintainContextMidRun} rebases it at the next turn boundary.
+	 */
+	#shakePendingForLoop = false;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
@@ -1198,6 +1203,7 @@ export class SessionMaintenance {
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
+		if (this.#host.agent.state.isStreaming) this.#shakePendingForLoop = true;
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
 		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
@@ -3858,9 +3864,25 @@ export class SessionMaintenance {
 	}
 
 	#replaceActiveMessages(activeMessages: AgentMessage[]): void {
+		this.#shakePendingForLoop = false;
 		const compactedMessages = this.#host.agent.state.messages;
 		if (compactedMessages === activeMessages) return;
 		replaceLiveMessages(activeMessages, compactedMessages);
+	}
+
+	/**
+	 * Send a shake committed mid-run on the loop's next request. The loop reads its own history copy, so
+	 * {@link #commitShake} rebuilding `agent.state.messages` alone leaves the rest of the run unshaken.
+	 */
+	async #applyShakeToLoop(
+		activeMessages: AgentMessage[],
+		signal: AbortSignal | undefined,
+		context: AgentTurnEndContext | undefined,
+	): Promise<void> {
+		if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
+		if (signal?.aborted || this.#host.isDisposed()) return;
+		this.#host.replaceMessagesFromSessionContext(this.#host.buildDisplaySessionContext().messages);
+		this.#replaceActiveMessages(activeMessages);
 	}
 
 	/**
@@ -3878,6 +3900,10 @@ export class SessionMaintenance {
 		context: AgentTurnEndContext | undefined,
 	): Promise<void> {
 		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
+		if (this.#shakePendingForLoop) {
+			await this.#applyShakeToLoop(activeMessages, signal, context);
+			if (signal?.aborted) return;
+		}
 
 		const ready = this.#readyCompaction;
 		if (ready && context) {
