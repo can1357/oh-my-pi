@@ -117,7 +117,12 @@ export interface Region {
 }
 
 function linesEqual(a: readonly string[], b: readonly string[]): boolean {
-	return a.length === b.length && a.every((line, index) => line === b[index]);
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
 }
 
 /** One recorded edit of a file, as content snapshots. */
@@ -160,6 +165,41 @@ function firstUncommitted(head: readonly string[], edits: readonly RecordedEdit[
 	return 0;
 }
 
+/**
+ * Distant replacements can leave nearly the entire file between the first and last edit.
+ * With d mismatches, replacing in place costs d deletions and d insertions. No shortest
+ * script can therefore match lines more than d positions apart. If none of the mismatches
+ * can match in that band, all other lines must pair in order, even among duplicates.
+ */
+function sparseReplacements(
+	a: readonly string[],
+	b: readonly string[],
+	start: number,
+	end: number,
+): Region[] | undefined {
+	const regions: Region[] = [];
+	let d = 0;
+	for (let i = start; i < end; i++) {
+		if (a[i] === b[i]) continue;
+		d++;
+		// Limit the band checks to linear work. Leave denser changes to the general diff.
+		if (d * d > end - start) return undefined;
+		const last = regions.at(-1);
+		if (last?.i2 === i) last.i2 = last.j2 = i + 1;
+		else regions.push({ i1: i, i2: i + 1, j1: i, j2: i + 1 });
+	}
+	for (const { i1, i2 } of regions) {
+		for (let i = i1; i < i2; i++) {
+			// Myers has consumed the prefix, but an ambiguous match can extend into the suffix.
+			const stop = Math.min(a.length, i + d + 1);
+			for (let j = Math.max(start, i - d); j < stop; j++) {
+				if (a[i] === b[j] || b[i] === a[j]) return undefined;
+			}
+		}
+	}
+	return regions;
+}
+
 /** Changed regions between two line lists, in order (equal runs omitted). */
 export function changedRegions(a: readonly string[], b: readonly string[]): Region[] {
 	if (a === b) return [];
@@ -176,6 +216,10 @@ export function changedRegions(a: readonly string[], b: readonly string[]): Regi
 	while (i2 > start && j2 > start && a[i2 - 1] === b[j2 - 1]) {
 		i2--;
 		j2--;
+	}
+	if (i2 === j2) {
+		const replacements = sparseReplacements(a, b, start, i2);
+		if (replacements) return replacements;
 	}
 	const seen = new Set<string>();
 	for (let i = start; i < i2; i++) seen.add(a[i]);
@@ -274,20 +318,23 @@ function* replayRegions(
 				}
 			}
 			if (deleted.length && deleted.length * (region.j2 - next) <= PAIRING_BUDGET) {
-				const old = deleted.map(i => items[i].text).join("\n");
-				const inserted = step.after.slice(next, region.j2).join("\n");
+				const old = deleted.map(i => items[i].text);
+				const changes = changedRegions(old, step.after.slice(next, region.j2));
+				// The gaps between changes (including the trailing gap) restore committed lines.
 				let i = 0;
 				let j = next;
-				for (const run of diffLineRuns(old, inserted)) {
-					if (run.removed) i += run.count;
-					else if (run.added) j += run.count;
-					else {
+				for (let n = 0; n <= changes.length; n++) {
+					const change = changes[n];
+					const stop = change?.i1 ?? deleted.length;
+					if (i < stop) {
 						if (next < j) yield { ...region, j1: next, j2: j, leftAt, rightAt: deleted[i] };
-						const stop = i + run.count;
+						next = j + (stop - i);
 						while (i < stop) items[deleted[i++]].alive = true;
 						leftAt = deleted[i - 1];
-						j += run.count;
-						next = j;
+					}
+					if (change) {
+						i = change.i2;
+						j = region.j1 + change.j2;
 					}
 				}
 			}
@@ -318,15 +365,22 @@ export function attribute(
 	headMoved = false,
 ): Attribution {
 	let items: Item[] = head.map((text, index) => ({ text, alive: true, head: index, by: HEAD, over: [] }));
+	const aliveAt: number[] = [];
 	steps.forEach((step, stepIndex) => {
-		const aliveAt: number[] = [];
-		items.forEach((item, index) => {
-			if (item.alive) aliveAt.push(index);
-		});
-		if (aliveAt.length !== step.before.length || aliveAt.some((index, n) => items[index].text !== step.before[n])) {
+		let live = 0;
+		let index = 0;
+		for (; index < items.length; index++) {
+			const item = items[index];
+			if (!item.alive) continue;
+			if (item.text !== step.before[live]) break;
+			aliveAt[live++] = index;
+		}
+		if (index !== items.length || live !== step.before.length) {
 			throw new Error(`attribution chain broken at step ${stepIndex} (${step.actor})`);
 		}
+		aliveAt.length = live;
 		const insertions: Array<{ at: number; items: Item[] }> = [];
+		let addedCount = 0;
 		for (const region of replayRegions(items, aliveAt, head.length, step)) {
 			const over = new Set<string>();
 			let dependencies: Set<string> | undefined;
@@ -400,19 +454,18 @@ export function attribute(
 				span,
 			}));
 			insertions.push({ at, items: added });
+			addedCount += added.length;
 		}
-		// Later regions sit at higher positions, so one pass merges them in. Not `splice(at, 0, ...added)`:
-		// a spread passes each line as an argument, and a run of a million lines overflows the stack.
-		if (insertions.length > 0) {
-			const merged: Item[] = [];
-			let from = 0;
-			for (const { at, items: added } of insertions) {
-				for (let i = from; i < at; i++) merged.push(items[i]);
-				for (const item of added) merged.push(item);
-				from = at;
-			}
-			for (let i = from; i < items.length; i++) merged.push(items[i]);
-			items = merged;
+		// Shift each intervening run once, backwards so no unread items get overwritten.
+		// Spreading a large insertion into splice would overflow the argument stack.
+		let end = items.length;
+		items.length += addedCount;
+		for (let n = insertions.length - 1; n >= 0; n--) {
+			const { at, items: added } = insertions[n];
+			items.copyWithin(at + addedCount, at, end);
+			addedCount -= added.length;
+			for (let i = 0; i < added.length; i++) items[at + addedCount + i] = added[i];
+			end = at;
 		}
 		items = cancelReinsertions(items);
 	});
@@ -515,7 +568,7 @@ function cancelReinsertions(items: Item[]): Item[] {
 		const start = index;
 		let end = regionEnd(items, start);
 		const window = tally(items, start, end);
-		while (end < items.length) {
+		while (end < items.length && window.texts.has(items[end].text)) {
 			let next = end;
 			while (next < items.length && isAnchor(items[next])) next++;
 			if (next === items.length || isOrderedInsertion(items[next])) break;
@@ -523,7 +576,7 @@ function cancelReinsertions(items: Item[]): Item[] {
 			const region = tally(items, next, nextEnd);
 			// Pairing across the anchors shifts their first onto a line before it and their last onto
 			// one after them; without such lines every anchor keeps pairing with itself.
-			if (!window.texts.has(items[end].text) || !region.texts.has(items[next - 1].text)) break;
+			if (!region.texts.has(items[next - 1].text)) break;
 			const anchors = next - end;
 			const headCount = window.head + anchors + region.head;
 			const workCount = window.work + anchors + region.work;
@@ -534,7 +587,12 @@ function cancelReinsertions(items: Item[]): Item[] {
 			for (const text of region.texts) window.texts.add(text);
 			end = nextEnd;
 		}
-		settleWindow(items, start, end, out);
+		// Distinct texts cannot pair. Most replay windows are single-line replacements.
+		if (window.head && window.work && window.texts.size < window.head + window.work) {
+			settleWindow(items, start, end, out);
+		} else {
+			for (let i = start; i < end; i++) out.push(items[i]);
+		}
 		index = end;
 	}
 	return out;
