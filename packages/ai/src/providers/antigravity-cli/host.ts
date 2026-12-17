@@ -133,7 +133,9 @@ export interface AgyHostOptions {
 	cancelTimeoutMs?: number;
 	/**
 	 * How long a steering prompt may wait for agy to settle its in-flight prompt; accepting a
-	 * steer waits out the entire previous model call. Bounded by the parked tool's hold limit.
+	 * steer waits out the entire previous model call. Independent of the parked tool's hold
+	 * limit: the hold-limit expiry timer is cancelled before the steer is sent, so it cannot
+	 * backstop this wait.
 	 */
 	steerTimeoutMs?: number;
 	announcementTimeoutMs?: number;
@@ -237,9 +239,7 @@ export class AgyHost implements ProviderSessionState {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
-			steerTimeoutMs:
-				options.steerTimeoutMs ??
-				Math.max(1, Math.min(STEER_TIMEOUT_MS, (options.holdLimitMs ?? HOLD_LIMIT_MS) - (options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS))),
+			steerTimeoutMs: options.steerTimeoutMs ?? STEER_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
@@ -400,15 +400,7 @@ export class AgyHost implements ProviderSessionState {
 						const previous = this.#turn;
 						this.#prompt(model.id, steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
-						if (previous)
-							await this.#setup(
-								withTimeout(
-									previous.response.promise,
-									this.#options.steerTimeoutMs,
-									"Antigravity CLI did not accept steering",
-									this.#options.schedule,
-								),
-							);
+						if (previous) await this.#awaitSteerAcceptance(previous);
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (delivery) {
@@ -465,6 +457,24 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI setup timed out",
 			this.#options.schedule,
 		);
+	}
+
+	/**
+	 * Steer acceptance waits out the whole previous model call, so it uses its own
+	 * `steerTimeoutMs` instead of the `startupTimeoutMs` cap that #setup enforces.
+	 */
+	async #awaitSteerAcceptance(previous: Turn): Promise<void> {
+		const step = this.#step;
+		if (!step) throw new Error("Antigravity CLI request ended during setup");
+		await Promise.race([
+			withTimeout(
+				previous.response.promise,
+				this.#options.steerTimeoutMs,
+				"Antigravity CLI did not accept steering",
+				this.#options.schedule,
+			),
+			step.interrupted.promise,
+		]);
 	}
 
 	#requireProcess(): AgyProcess {

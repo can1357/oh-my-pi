@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `steerTimeoutMs` option to the Antigravity CLI host: steering acceptance gets its own timeout (default 120s) that is independent of the startup timeout and of the parked tool's hold limit.
+
+### Fixed
+
+- Antigravity CLI steering no longer gives up after the 5s cancellation timeout or the 60s startup timeout while the previous model call settles; the steer acceptance wait now uses `steerTimeoutMs` only.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
