@@ -195,6 +195,8 @@ export const enum JudgmentAttr {
 	UsageCacheReadInputTokens = "judgment.usage.cache_read_input_tokens",
 	UsageCacheCreationInputTokens = "judgment.usage.cache_creation_input_tokens",
 	CustomerUserId = "judgment.customer_user_id",
+	SessionId = "judgment.session_id",
+	UsageTotalCostUsd = "judgment.usage.total_cost_usd",
 }
 
 /** OTel semconv key for {@link AgentTelemetryConfig.userId}. */
@@ -397,6 +399,14 @@ export interface AgentTelemetryConfig {
 	 * Defaults to the `OMP_OTEL_USER_ID` env var.
 	 */
 	readonly userId?: string;
+	/**
+	 * Session the whole trace belongs to, emitted as `judgment.session_id` on
+	 * every span when {@link judgmentAttributes} is on. Hosts set it to the root
+	 * session so subagent and advisor spans, which keep their own
+	 * `gen_ai.conversation.id`, stay in one session. Defaults to the resolved
+	 * conversation id.
+	 */
+	readonly sessionId?: string;
 	/** Extra attributes merged onto every emitted span. */
 	readonly attributes?: Attributes;
 	/**
@@ -471,6 +481,7 @@ export interface AgentTelemetry {
 	readonly contentCapture: ResolvedTelemetryContentCapture;
 	readonly judgmentAttributes: boolean;
 	readonly userId: string | undefined;
+	readonly sessionId: string | undefined;
 	readonly conversationId: string | undefined;
 	readonly agent: AgentIdentity | undefined;
 	/** Per-invocation event collector. See {@link AgentRunCollector}. */
@@ -492,6 +503,7 @@ export function resolveTelemetry(
 		contentCapture,
 		judgmentAttributes: config.judgmentAttributes ?? $flag("OMP_OTEL_JUDGMENT_ATTRIBUTES"),
 		userId: config.userId ?? ($env.OMP_OTEL_USER_ID || undefined),
+		sessionId: config.sessionId ?? config.conversationId ?? sessionId,
 		conversationId: config.conversationId ?? sessionId,
 		agent: config.agent,
 		collector: new AgentRunCollector(),
@@ -590,6 +602,7 @@ function startSpan(
 		attrs[USER_ID_ATTR] = telemetry.userId;
 		if (telemetry.judgmentAttributes) attrs[JudgmentAttr.CustomerUserId] = telemetry.userId;
 	}
+	if (telemetry.judgmentAttributes && telemetry.sessionId) attrs[JudgmentAttr.SessionId] = telemetry.sessionId;
 	if (telemetry.config.attributes) Object.assign(attrs, telemetry.config.attributes);
 	const dynamicAttributes = resolveDynamicAttributes(telemetry, attrCtx);
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
@@ -1513,6 +1526,7 @@ function applyCostEstimateForUsage(
 		return cost;
 	}
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, result.usd);
+	if (telemetry.judgmentAttributes) span.setAttribute(JudgmentAttr.UsageTotalCostUsd, result.usd);
 	if (result.inputUsd != null) span.setAttribute(OmpGenAIAttr.CostInputUsd, result.inputUsd);
 	if (result.outputUsd != null) span.setAttribute(OmpGenAIAttr.CostOutputUsd, result.outputUsd);
 	const cost: AppliedCostEstimate = {
@@ -1800,6 +1814,7 @@ export async function recordJudgmentTelemetry(
 	applyUsageAttributes(telemetry, span, options.usage);
 	const { cost } = options.usage;
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, cost.total);
+	if (telemetry.judgmentAttributes) span.setAttribute(JudgmentAttr.UsageTotalCostUsd, cost.total);
 	span.setAttribute(OmpGenAIAttr.CostInputUsd, cost.input);
 	span.setAttribute(OmpGenAIAttr.CostOutputUsd, cost.output);
 	if (options.usage.totalTokens > 0 || cost.total > 0) {

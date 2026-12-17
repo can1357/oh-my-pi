@@ -5941,8 +5941,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							...options.parentTelemetry,
 							agent: subagentAgentIdentity,
 							// Clear parent's conversationId; the child loop falls back to
-							// its own AgentLoopConfig.sessionId.
+							// its own AgentLoopConfig.sessionId. The trace-wide session
+							// stays the root session's.
 							conversationId: undefined,
+							sessionId: options.parentTelemetry.sessionId ?? options.rootSessionId,
 						}
 					: undefined;
 
@@ -6038,7 +6040,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.parentTelemetry && subagentAgentIdentity) {
 				const parentTelemetryHandle = resolveTelemetry(
 					options.parentTelemetry,
-					options.parentTelemetry.conversationId,
+					options.parentTelemetry.conversationId ?? options.rootSessionId,
 				);
 				recordHandoff(parentTelemetryHandle, {
 					fromAgent: options.parentTelemetry.agent,

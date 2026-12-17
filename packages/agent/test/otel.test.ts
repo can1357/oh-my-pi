@@ -240,6 +240,31 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(spansByName("invoke_agent")[0]!.attributes[JudgmentAttr.CustomerUserId]).toBe("u-1");
 	});
 
+	it("keeps one Judgment session across a trace while each loop keeps its own conversation", async () => {
+		const telemetry = { judgmentAttributes: true, sessionId: "root-session" };
+		await run(toolTurns("echo"), { sessionId: "child-conv", telemetry }, { tools: [tool("echo")] });
+		for (const span of exporter.getFinishedSpans()) {
+			expect(span.attributes[JudgmentAttr.SessionId], span.name).toBe("root-session");
+		}
+		expect(spansByName("invoke_agent")[0]!.attributes[GenAIAttr.ConversationId]).toBe("child-conv");
+
+		exporter.reset();
+		await run([{ content: ["ok"] }], { sessionId: "solo-conv", telemetry: { judgmentAttributes: true } });
+		expect(spansByName("invoke_agent")[0]!.attributes[JudgmentAttr.SessionId]).toBe("solo-conv");
+	});
+
+	it("reports the estimated cost to Judgment only with judgmentAttributes", async () => {
+		const costEstimator = () => ({ usd: 0.25 });
+		const usage = { input: 1, output: 1, totalTokens: 2 };
+		const on = await run([{ content: ["ok"], usage }], { telemetry: { costEstimator, judgmentAttributes: true } });
+		expect(on.chat?.attributes[JudgmentAttr.UsageTotalCostUsd]).toBe(0.25);
+
+		exporter.reset();
+		const off = await run([{ content: ["ok"], usage }], { telemetry: { costEstimator, judgmentAttributes: false } });
+		expect(off.chat?.attributes[OmpGenAIAttr.CostEstimatedUsd]).toBe(0.25);
+		expect(off.chat?.attributes[JudgmentAttr.UsageTotalCostUsd]).toBeUndefined();
+	});
+
 	it("normalizes provider and service-tier attributes to OTEL keys", async () => {
 		const google = await run([{ content: ["ok"] }], {}, { model: { id: "gemini-mock", provider: "google" } });
 		expect(google.chat?.attributes[GenAIAttr.ProviderName]).toBe("gcp.gemini");
