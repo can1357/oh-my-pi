@@ -23,7 +23,7 @@ provider "stencil" {
 	// The roster's `contextWindow` is what Cloud admits for the pass.
 	context-window-authoritative #true
 	// Cloud serves the delta tunnel at `GET /v1/tunnel` for Messages, Responses
-	// and Chat Completions; `beta.deltaTunnel` decides whether omp uses it.
+	// and Chat Completions; `providers.stencilDeltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
 
 	// Public fallback for cold starts. Cloud reports pass usage in pool windows,

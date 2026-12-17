@@ -337,7 +337,7 @@ independent.
 
 ### Delta tunnel
 
-The delta tunnel is a beta WebSocket transport for the omp pass (the `stencil`
+The delta tunnel is a WebSocket transport for the omp pass (the `stencil`
 provider). Stencil Cloud serves it at `GET /v1/tunnel` (subprotocol
 `omp-tunnel.v1`) next to its HTTP routes. It carries the same request bodies omp
 POSTs to `/v1/messages`, `/v1/responses` and `/v1/chat/completions`, but each
@@ -346,11 +346,13 @@ previous one; Cloud rebuilds the full body and answers with the route's usual
 response. A 60-turn session whose requests grow to 700 KB uploads under 1% of what
 the same session sends over HTTP.
 
-It is off by default. Turn it on with the `beta.deltaTunnel` setting:
+It is on by default. A server that refuses the upgrade gets the request over HTTP
+instead (see below), so a Cloud without the tunnel keeps working. Turn it off with
+the `providers.stencilDeltaTunnel` setting:
 
 ```yaml
-beta:
-   deltaTunnel: true
+providers:
+   stencilDeltaTunnel: false
 ```
 
 With the setting off, omp opens no tunnel socket and every request is plain HTTP.
@@ -1108,7 +1110,7 @@ Related settings:
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
 - `providers.openaiLiveSteering` (deliver mid-response user messages into GPT-6 responses over the Codex WebSocket)
-- `beta.deltaTunnel` (opt-in omp pass transport; see [Delta tunnel](#delta-tunnel))
+- `providers.stencilDeltaTunnel` (omp pass transport, on by default; see [Delta tunnel](#delta-tunnel))
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only

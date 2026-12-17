@@ -462,7 +462,7 @@ describe("createSettingsAwareStreamFn", () => {
 	});
 });
 
-describe("beta.deltaTunnel (opt-in)", () => {
+describe("providers.stencilDeltaTunnel", () => {
 	const chatReply = [
 		{ id: "c1", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] },
 		{ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
@@ -471,8 +471,8 @@ describe("beta.deltaTunnel (opt-in)", () => {
 		.concat("data: [DONE]\n\n")
 		.join("");
 
-	/** A Stencil Cloud stand-in: chat completions over HTTP and through `/v1/tunnel`. */
-	function startCloud() {
+	/** A Stencil Cloud stand-in: chat completions over HTTP and, unless `tunnel` is false, through `/v1/tunnel`. */
+	function startCloud({ tunnel: serveTunnel = true } = {}) {
 		const seen = { http: 0, tunneled: 0, upgradeBearers: [] as (string | null)[] };
 		const reply = () => new Response(chatReply, { headers: { "content-type": "text/event-stream" } });
 		const tunnel = new AuthGatewayTunnel(async () => {
@@ -490,6 +490,7 @@ describe("beta.deltaTunnel (opt-in)", () => {
 					return reply();
 				}
 				seen.upgradeBearers.push(req.headers.get("authorization"));
+				if (!serveTunnel) return new Response("404 page not found", { status: 404 });
 				const data = new AuthGatewayTunnelSocket({
 					peer: "test",
 					origin: url.origin,
@@ -511,35 +512,50 @@ describe("beta.deltaTunnel (opt-in)", () => {
 		};
 	}
 
-	it("keeps omp pass turns on HTTP by default and tunnels them once the setting is on", async () => {
+	function chatModel(origin: string) {
+		return buildModel({
+			id: "vendor/chat-test",
+			name: "chat-test",
+			provider: "stencil",
+			api: "openai-completions",
+			baseUrl: `${origin}/v1`,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+	}
+
+	async function turn(settings: Settings, origin: string, sessionId: string) {
+		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		const stream = await createSettingsAwareStreamFn(settings)(chatModel(origin), context, {
+			apiKey: "sk-omp-test",
+			sessionId,
+		});
+		return (await stream.result()).content;
+	}
+
+	it("tunnels omp pass turns by default and keeps them on HTTP with the setting off", async () => {
 		const cloud = startCloud();
 		try {
-			const model = buildModel({
-				id: "vendor/chat-test",
-				name: "chat-test",
-				provider: "stencil",
-				api: "openai-completions",
-				baseUrl: `${cloud.origin}/v1`,
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 200_000,
-				maxTokens: 1024,
-			});
-			const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
-			const turn = async (settings: Settings) => {
-				const stream = await createSettingsAwareStreamFn(settings)(model, context, {
-					apiKey: "sk-omp-test",
-					sessionId: "beta-tunnel-session",
-				});
-				return (await stream.result()).content;
-			};
-
-			expect(await turn(Settings.isolated())).toEqual([{ type: "text", text: "ok" }]);
+			expect(await turn(Settings.isolated({ "providers.stencilDeltaTunnel": false }), cloud.origin, "off")).toEqual([
+				{ type: "text", text: "ok" },
+			]);
 			expect(cloud.seen).toEqual({ http: 1, tunneled: 0, upgradeBearers: [] });
 
-			expect(await turn(Settings.isolated({ "beta.deltaTunnel": true }))).toEqual([{ type: "text", text: "ok" }]);
+			expect(await turn(Settings.isolated(), cloud.origin, "on")).toEqual([{ type: "text", text: "ok" }]);
 			expect(cloud.seen).toEqual({ http: 1, tunneled: 1, upgradeBearers: ["Bearer sk-omp-test"] });
+		} finally {
+			await cloud.stop();
+		}
+	});
+
+	it("falls back to HTTP when the server refuses the tunnel", async () => {
+		const cloud = startCloud({ tunnel: false });
+		try {
+			expect(await turn(Settings.isolated(), cloud.origin, "refused")).toEqual([{ type: "text", text: "ok" }]);
+			expect(cloud.seen).toEqual({ http: 1, tunneled: 0, upgradeBearers: ["Bearer sk-omp-test"] });
 		} finally {
 			await cloud.stop();
 		}
