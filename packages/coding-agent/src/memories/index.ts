@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { rmSync, type Stats } from "node:fs";
+import * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -396,7 +396,11 @@ export async function clearMemoryData(agentDir: string, cwd: string): Promise<vo
 	const root = getMemoryRootForScope(agentDir, scope);
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
-		const moves = clearMemoryDataInDb(db, scope).filter(move => move.from === scope || move.to === scope);
+		const pending = clearMemoryDataInDb(db, scope);
+		const relevantSources = new Set(
+			pending.filter(move => move.from === scope || move.to === scope).map(move => move.from),
+		);
+		const moves = pending.filter(move => relevantSources.has(move.from));
 		const migrated = await migrateLearnedLessons(agentDir, db, moves);
 		if (!migrated) throw new Error("Memory clear could not migrate captured lessons; artifact removal skipped");
 	} finally {
@@ -778,7 +782,7 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 	for (const name of files) {
 		if (!name.endsWith(".jsonl")) continue;
 		const fullPath = path.join(sessionDir, name);
-		let stat: Stats;
+		let stat: fsNode.Stats;
 		try {
 			stat = await fs.stat(fullPath);
 		} catch {
@@ -1681,7 +1685,7 @@ interface LearnedSection {
 function splitLearnedSections(text: string): LearnedSection[] {
 	const sections: LearnedSection[] = [{ lines: [] }];
 	for (const line of text.split("\n")) {
-		if (line.startsWith("## ")) sections.push({ heading: line, lines: [] });
+		if (/^#{1,3} /u.test(line)) sections.push({ heading: line, lines: [] });
 		else sections.at(-1)?.lines.push(line);
 	}
 	return sections;
@@ -1744,6 +1748,24 @@ function migrationGeneration(db: Database, from: string, targets: MemoryScopeMov
 	const latest = listPendingLessonMigrations(db).filter(move => move.from === from);
 	if (latest.length === 0) return "empty";
 	return sameMigrationGroup(targets, latest) ? "current" : "changed";
+}
+
+function writeLessonDestination(
+	db: Database,
+	from: string,
+	targets: MemoryScopeMove[],
+	target: string,
+	text: string,
+): MigrationGeneration {
+	return db
+		.transaction(() => {
+			const generation = migrationGeneration(db, from, targets);
+			// A synchronous write inside this short transaction cannot interleave with an
+			// in-process re-key, and other processes cannot commit one until it commits.
+			if (generation === "current") fsNode.writeFileSync(target, text);
+			return generation;
+		})
+		.immediate();
 }
 
 async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<T> {
@@ -1813,16 +1835,18 @@ export async function migrateLearnedLessons(
 						continue;
 					}
 					const targetText = await readOptionalText(target);
-					if (targetText === undefined) {
-						// Fan out, not rename: every destination gets the captures before the source is removed.
-						await Bun.write(target, sourceText);
-						continue;
-					}
-					if (await samePhysicalFile(source, target)) {
+					if (targetText !== undefined && (await samePhysicalFile(source, target))) {
 						preserveSource = true;
 						continue;
 					}
-					await Bun.write(target, mergeLearnedSections(targetText, sourceText));
+					// Fan out, not rename: every destination gets the captures before the source is removed.
+					const text = targetText === undefined ? sourceText : mergeLearnedSections(targetText, sourceText);
+					const generation = writeLessonDestination(db, from, targets, target, text);
+					if (generation === "empty") return;
+					if (generation === "changed") {
+						succeeded = false;
+						return;
+					}
 				}
 				const applied = db
 					.transaction(() => {
@@ -1831,7 +1855,7 @@ export async function migrateLearnedLessons(
 						if (generation === "changed") return false;
 						// Keep this synchronous unlink inside the short write transaction: a re-key
 						// cannot install a keep-source generation between the check and removal.
-						if (!preserveSource) rmSync(source, { force: true });
+						if (!preserveSource) fsNode.rmSync(source, { force: true });
 						clearLessonMigrationGroup(db, targets);
 						return true;
 					})

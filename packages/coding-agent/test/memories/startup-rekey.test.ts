@@ -536,6 +536,48 @@ describe("memory startup takes in the threads an older version filed under a wor
 		expect(fs.existsSync(path.join(getMemoryRoot(agentDir, worktree), "learned.md"))).toBe(false);
 	});
 
+	it("keeps primary lessons when an upsert overwrites the source's current repository identity", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		const updatedAt = Math.floor(Date.now() / 1000) - 120;
+		const sourceThread = {
+			id: "worktree",
+			updatedAt,
+			rolloutPath: rollout,
+			cwd: worktree,
+			sourceKind: "cli",
+		};
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(db, [
+				sourceThread,
+				{
+					id: "primary",
+					updatedAt,
+					rolloutPath: "/primary.jsonl",
+					cwd: path.join(main, "service"),
+					sourceKind: "cli",
+				},
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await saveLearnedLesson(agentDir, worktree, { content: "Primary lesson" });
+		initRepository(path.join(worktree, ".git"));
+		const upserted = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			upsertThreads(upserted, [sourceThread]);
+			await migrateLearnedLessons(agentDir, upserted, listPendingLessonMigrations(upserted));
+		} finally {
+			closeMemoryDb(upserted);
+		}
+
+		expect(
+			fs.readFileSync(path.join(getMemoryRoot(agentDir, path.join(main, "service")), "learned.md"), "utf8"),
+		).toContain("Primary lesson");
+		expect(fs.existsSync(path.join(getMemoryRoot(agentDir, worktree), "learned.md"))).toBe(false);
+	});
+
 	it("evacuates lessons before clearing through an aliased linked worktree", async () => {
 		worktree = path.join(worktree, "service");
 		const siblingRoot = path.join(path.dirname(path.dirname(worktree)), "feature-y");
@@ -614,6 +656,34 @@ describe("memory startup takes in the threads an older version filed under a wor
 		lock.mockRestore();
 	});
 
+	it("passes the complete source fan-out when clearing one destination", async () => {
+		const source = path.join(worktree, "service");
+		const target = path.join(main, "service");
+		const other = path.join(path.dirname(main), "other", "service");
+		const sourceFile = path.join(getMemoryRoot(agentDir, source), "learned.md");
+		fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+		fs.writeFileSync(sourceFile, "- Shared lesson\n");
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			for (const destination of [target, other]) {
+				db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+					source,
+					destination,
+					source,
+				]);
+			}
+		} finally {
+			closeMemoryDb(db);
+		}
+
+		await expect(clearMemoryData(agentDir, target)).resolves.toBeUndefined();
+
+		expect(fs.readFileSync(path.join(getMemoryRoot(agentDir, other), "learned.md"), "utf8")).toContain(
+			"Shared lesson",
+		);
+		expect(fs.existsSync(sourceFile)).toBe(false);
+	});
+
 	it("clears keep-source and fan-out markers atomically for a concurrent connection", async () => {
 		worktree = path.join(worktree, "service");
 		const sibling = path.join(path.dirname(path.dirname(worktree)), "feature-y", "service");
@@ -662,23 +732,27 @@ describe("memory startup takes in the threads an older version filed under a wor
 			target,
 			worktree,
 		]);
-		const originalWrite = Bun.write;
+		const originalFile = Bun.file;
 		let writerError: unknown;
-		vi.spyOn(Bun, "write").mockImplementationOnce(async (destination, data) => {
-			try {
-				upsertThreads(writer, [
-					{
-						id: "other-thread",
-						updatedAt: Math.floor(Date.now() / 1000),
-						rolloutPath: "/other.jsonl",
-						cwd: path.join(path.dirname(main), "other-project"),
-						sourceKind: "cli",
-					},
-				]);
-			} catch (error) {
-				writerError = error;
+		let attempted = false;
+		vi.spyOn(Bun, "file").mockImplementation(filePath => {
+			if (!attempted && filePath.toString() === targetFile) {
+				attempted = true;
+				try {
+					upsertThreads(writer, [
+						{
+							id: "other-thread",
+							updatedAt: Math.floor(Date.now() / 1000),
+							rolloutPath: "/other.jsonl",
+							cwd: path.join(path.dirname(main), "other-project"),
+							sourceKind: "cli",
+						},
+					]);
+				} catch (error) {
+					writerError = error;
+				}
 			}
-			return originalWrite(destination as string, data as string);
+			return originalFile(filePath as string);
 		});
 		let migrated = false;
 		try {
@@ -689,6 +763,7 @@ describe("memory startup takes in the threads an older version filed under a wor
 		}
 
 		expect(migrated).toBe(true);
+		expect(attempted).toBe(true);
 		expect(writerError).toBeUndefined();
 		expect(fs.readFileSync(targetFile, "utf8")).toContain("Current lesson");
 	});
@@ -697,6 +772,7 @@ describe("memory startup takes in the threads an older version filed under a wor
 		worktree = path.join(worktree, "service");
 		const target = path.join(main, "service");
 		const sourceFile = path.join(getMemoryRoot(agentDir, worktree), "learned.md");
+		const targetFile = path.join(getMemoryRoot(agentDir, target), "learned.md");
 		fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
 		fs.writeFileSync(sourceFile, "- Current lesson\n");
 		const move = { from: worktree, to: target, source: worktree, fromSyntheticScope: true };
@@ -706,15 +782,19 @@ describe("memory startup takes in the threads an older version filed under a wor
 			target,
 			worktree,
 		]);
-		const originalWrite = Bun.write;
-		vi.spyOn(Bun, "write").mockImplementationOnce(async (destination, data) => {
-			db.run("DELETE FROM lesson_migrations");
-			db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
-				worktree,
-				worktree,
-				worktree,
-			]);
-			return originalWrite(destination as string, data as string);
+		const originalFile = Bun.file;
+		let changed = false;
+		vi.spyOn(Bun, "file").mockImplementation(filePath => {
+			if (!changed && filePath.toString() === targetFile) {
+				changed = true;
+				db.run("DELETE FROM lesson_migrations");
+				db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+					worktree,
+					worktree,
+					worktree,
+				]);
+			}
+			return originalFile(filePath as string);
 		});
 		let migrated = false;
 		try {
@@ -724,7 +804,45 @@ describe("memory startup takes in the threads an older version filed under a wor
 		}
 
 		expect(migrated).toBe(false);
+		expect(changed).toBe(true);
 		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Current lesson");
+		expect(fs.existsSync(targetFile)).toBe(false);
+	});
+
+	it("does not write a destination after a concurrent startup completes the generation", async () => {
+		worktree = path.join(worktree, "service");
+		const target = path.join(main, "service");
+		const sourceFile = path.join(getMemoryRoot(agentDir, worktree), "learned.md");
+		const targetFile = path.join(getMemoryRoot(agentDir, target), "learned.md");
+		fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+		fs.writeFileSync(sourceFile, "- Current lesson\n");
+		const move = { from: worktree, to: target, source: worktree, fromSyntheticScope: true };
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+			worktree,
+			target,
+			worktree,
+		]);
+		const originalFile = Bun.file;
+		let completed = false;
+		vi.spyOn(Bun, "file").mockImplementation(filePath => {
+			if (!completed && filePath.toString() === targetFile) {
+				completed = true;
+				db.run("DELETE FROM lesson_migrations");
+			}
+			return originalFile(filePath as string);
+		});
+		let migrated = false;
+		try {
+			migrated = await migrateLearnedLessons(agentDir, db, [move]);
+		} finally {
+			closeMemoryDb(db);
+		}
+
+		expect(migrated).toBe(true);
+		expect(completed).toBe(true);
+		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Current lesson");
+		expect(fs.existsSync(targetFile)).toBe(false);
 	});
 
 	it("revalidates stale migration targets after acquiring lesson locks", async () => {
@@ -807,6 +925,43 @@ describe("memory startup takes in the threads an older version filed under a wor
 
 		expect(fs.readFileSync(sourceFile, "utf8")).toContain("Keep source lesson");
 		expect(fs.readFileSync(path.join(siblingRoot, "learned.md"), "utf8")).toContain("Keep source lesson");
+	});
+
+	it("keeps H1 lesson sections under their own headings during migration", async () => {
+		worktree = path.join(worktree, "service");
+		const target = path.join(main, "service");
+		const sourceFile = path.join(getMemoryRoot(agentDir, worktree), "learned.md");
+		const targetFile = path.join(getMemoryRoot(agentDir, target), "learned.md");
+		fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+		fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+		fs.writeFileSync(sourceFile, "# API\n- API lesson\n# Database\n- Database lesson\n");
+		fs.writeFileSync(targetFile, "# Frontend\n- Frontend lesson\n");
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		db.run("INSERT INTO lesson_migrations (source_scope, target_scope, source_cwd) VALUES (?, ?, ?)", [
+			worktree,
+			target,
+			worktree,
+		]);
+		try {
+			await migrateLearnedLessons(agentDir, db, [
+				{ from: worktree, to: target, source: worktree, fromSyntheticScope: true },
+			]);
+		} finally {
+			closeMemoryDb(db);
+		}
+
+		const merged = fs.readFileSync(targetFile, "utf8");
+		const frontend = merged.indexOf("# Frontend");
+		const frontendLesson = merged.indexOf("- Frontend lesson");
+		const api = merged.indexOf("# API");
+		const apiLesson = merged.indexOf("- API lesson");
+		const database = merged.indexOf("# Database");
+		const databaseLesson = merged.indexOf("- Database lesson");
+		expect(frontendLesson).toBeGreaterThan(frontend);
+		expect(api).toBeGreaterThan(frontendLesson);
+		expect(apiLesson).toBeGreaterThan(api);
+		expect(database).toBeGreaterThan(apiLesson);
+		expect(databaseLesson).toBeGreaterThan(database);
 	});
 
 	it("preserves hand-edited section context when merging lesson files", async () => {

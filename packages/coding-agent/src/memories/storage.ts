@@ -333,14 +333,18 @@ ON CONFLICT(id) DO UPDATE SET
 	source_cwd = excluded.source_cwd,
 	source_common_dir = excluded.source_common_dir
 `);
-	const stored = db.prepare<{ cwd: string; sourceCwd: string | null; sourceUpdatedAt: number | null }, [string]>(`
-SELECT t.cwd AS cwd, t.source_cwd AS sourceCwd, o.source_updated_at AS sourceUpdatedAt
+	const stored = db.prepare<
+		{ cwd: string; sourceCwd: string | null; sourceCommonDir: string | null; sourceUpdatedAt: number | null },
+		[string]
+	>(`
+SELECT t.cwd AS cwd, t.source_cwd AS sourceCwd, t.source_common_dir AS sourceCommonDir, o.source_updated_at AS sourceUpdatedAt
 FROM threads t LEFT JOIN stage1_outputs o ON o.thread_id = t.id
 WHERE t.id = ?
 `);
 	// The sessions of one folder share their cwd: resolve each distinct one once, not per thread.
 	const scopes = new Map<string, string>();
 	const commonDirs = new Map<string, string | null>();
+	const previousCommonDirs = new Map<string, string | null>();
 	const scopeMoves: MemoryScopeMove[] = [];
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
@@ -351,6 +355,7 @@ WHERE t.id = ?
 				commonDirs.set(row.cwd, commonDirOf(row.cwd) ?? null);
 			}
 			const before = stored.get(row.id);
+			if (before) previousCommonDirs.set(row.cwd, before.sourceCommonDir);
 			// The directory the thread recorded is gone (a worktree removed after its sessions were filed under the primary
 			// checkout), so it cannot be re-rooted any more. That is no evidence that the thread changed projects: it keeps the
 			// scope it was filed under. A directory that exists is a project of its own, as after a session's `/move`.
@@ -393,7 +398,7 @@ WHERE t.id = ?
 				markMovedOutput(db, filedUnder, movedWork);
 			}
 		}
-		return finishScopeMoves(db, scopeMoves);
+		return finishScopeMoves(db, scopeMoves, previousCommonDirs);
 	});
 	// The transaction reads before it writes. A deferred one already holds a read lock when it reaches the write, and SQLite
 	// then fails it at once, without the busy timeout, if another session holds the write lock (SQLITE_BUSY) or has committed
@@ -410,7 +415,11 @@ function commonDirOf(cwd: string): string | undefined {
 }
 
 /** Only scope-wide migrations transfer project-level captures; one session's `/move` leaves them with the sessions that stay. */
-function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMove[] {
+function wholeScopeMoves(
+	db: Database,
+	moves: MemoryScopeMove[],
+	previousCommonDirs = new Map<string, string | null>(),
+): MemoryScopeMove[] {
 	if (moves.length === 0) return moves;
 	const retained = db.prepare<{ sourceCwd: string | null; sourceCommonDir: string | null }, [string]>(
 		"SELECT source_cwd AS sourceCwd, source_common_dir AS sourceCommonDir FROM threads WHERE cwd = ?",
@@ -420,11 +429,13 @@ function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMov
 		// every retained session in the source scope keeps the project captures there.
 		if (!move.fromSyntheticScope) return !retained.get(move.from);
 		const rows = retained.all(move.from);
-		const originalSource = db
-			.prepare<{ sourceCommonDir: string | null }, [string]>(
-				"SELECT source_common_dir AS sourceCommonDir FROM threads WHERE source_cwd = ? LIMIT 1",
-			)
-			.get(move.source)?.sourceCommonDir;
+		const originalSource = previousCommonDirs.has(move.source)
+			? previousCommonDirs.get(move.source)
+			: db
+					.prepare<{ sourceCommonDir: string | null }, [string]>(
+						"SELECT source_common_dir AS sourceCommonDir FROM threads WHERE source_cwd = ? LIMIT 1",
+					)
+					.get(move.source)?.sourceCommonDir;
 		return !rows.some(row => {
 			if (row.sourceCwd === null || row.sourceCommonDir === null) return true;
 			if (row.sourceCwd === move.from) {
@@ -437,8 +448,12 @@ function wholeScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMov
 	});
 }
 
-function finishScopeMoves(db: Database, moves: MemoryScopeMove[]): MemoryScopeMove[] {
-	const wholeMoves = wholeScopeMoves(db, moves);
+function finishScopeMoves(
+	db: Database,
+	moves: MemoryScopeMove[],
+	previousCommonDirs?: Map<string, string | null>,
+): MemoryScopeMove[] {
+	const wholeMoves = wholeScopeMoves(db, moves, previousCommonDirs);
 	const retarget = db.prepare(`
 INSERT OR IGNORE INTO lesson_migrations (source_scope, target_scope, source_cwd)
 SELECT source_scope, ?, source_cwd FROM lesson_migrations WHERE target_scope = ?
