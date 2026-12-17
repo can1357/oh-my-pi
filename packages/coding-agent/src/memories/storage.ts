@@ -610,22 +610,24 @@ WHERE t.cwd = ? AND t.source_cwd IS ?
 		const previousCommonDirs = new Map<MemoryScopeMove, string | null>();
 		const scopeMoves: MemoryScopeMove[] = [];
 		for (const { from, to, source, storedSource, sourceCommonDir, storedSourceCommonDir } of moves) {
+			const movedOutput = newestOutput.get(from, storedSource)?.sourceUpdatedAt ?? null;
+			const movedWork = movedOutput ?? pendingScopeConsolidation(db, from) ?? null;
+			const rekeyed = move.run(to, source, sourceCommonDir, from, storedSource, storedSourceCommonDir);
+			if (Number(rekeyed.changes ?? 0) === 0) continue;
 			const scopeMove: MemoryScopeMove = { from, to, source, fromSyntheticScope: from !== source };
 			// Keep this row group's identity attached to its move. Another sibling may have
 			// been upserted with the destination repository's identity before this pass.
 			previousCommonDirs.set(scopeMove, sourceCommonDir);
 			scopeMoves.push(scopeMove);
-			const movedOutput = newestOutput.get(from, storedSource)?.sourceUpdatedAt ?? null;
-			const movedWork = movedOutput ?? pendingScopeConsolidation(db, from) ?? null;
-			move.run(to, source, sourceCommonDir, from, storedSource, storedSourceCommonDir);
 			if (movedOutput !== null) markMovedOutputAtKey(db, from, `global:${from}`, movedOutput);
 			if (movedWork !== null) markMovedOutput(db, to, movedWork);
 		}
 		for (const { from, to, source, sourceCommonDir, storedSourceCommonDir } of captureMoves) {
+			const rekeyed = moveCapture.run(to, sourceCommonDir, from, source, storedSourceCommonDir);
+			if (Number(rekeyed.changes ?? 0) === 0) continue;
 			const scopeMove: MemoryScopeMove = { from, to, source, fromSyntheticScope: true };
 			previousCommonDirs.set(scopeMove, sourceCommonDir);
 			scopeMoves.push(scopeMove);
-			moveCapture.run(to, sourceCommonDir, from, source, storedSourceCommonDir);
 		}
 		return finishScopeMoves(db, scopeMoves, previousCommonDirs);
 	});

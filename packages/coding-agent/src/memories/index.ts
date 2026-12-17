@@ -332,12 +332,12 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	settings: Settings,
 	refreshLearned = false,
 ): Promise<void> {
-	if (memoryConversationStarted(session)) return;
+	if (!refreshLearned && memoryConversationStarted(session)) return;
 	const sessionFile = getMemoryInstructionSessionFile(session);
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const root = getMemoryRoot(agentDir, cwd);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (memoryConversationStarted(session)) return;
+	if (!refreshLearned && memoryConversationStarted(session)) return;
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build.
 	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
@@ -1634,6 +1634,7 @@ export async function saveLearnedLesson(
 	await fs.promises.mkdir(agentDir, { recursive: true });
 	const db = openMemoryDb(getAgentDbPath(agentDir));
 	try {
+		rekeyStoredThreads(db);
 		const scope = normalizeScopeCwd(cwd);
 		const pending = listPendingLessonMigrations(db).filter(move => move.from === scope);
 		if (pending.length > 0 && !(await migrateLearnedLessons(agentDir, db, pending))) {

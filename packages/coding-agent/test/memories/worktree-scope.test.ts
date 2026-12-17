@@ -1322,6 +1322,50 @@ describe("local memory is scoped to the repository, not the checkout", () => {
 		}
 	});
 
+	it("does not schedule a stale destination when another connection re-keys the thread first", () => {
+		const file = temp.join("conditional-rekey.db");
+		const db = openMemoryDb(file);
+		const other = openMemoryDb(file);
+		try {
+			const source = path.join(worktree, "service");
+			const elsewhere = path.join(root, "projects", "elsewhere");
+			fs.mkdirSync(source);
+			initRepository(path.join(elsewhere, ".git"));
+			db.run(
+				"INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES ('original', 1000, '/original.jsonl', ?, 'cli')",
+				[source],
+			);
+			const transaction = db.transaction.bind(db);
+			Object.defineProperty(db, "transaction", {
+				value: (fn: () => unknown) => {
+					const immediate = transaction(fn).immediate;
+					return {
+						immediate: () => {
+							upsertThreads(other, [
+								{
+									id: "original",
+									updatedAt: 1001,
+									rolloutPath: "/original.jsonl",
+									cwd: elsewhere,
+									sourceKind: "cli",
+								},
+							]);
+							return immediate();
+						},
+					};
+				},
+			});
+
+			rekeyStoredThreads(db);
+
+			expect(db.query("SELECT cwd FROM threads WHERE id = 'original'").get()).toEqual({ cwd: elsewhere });
+			expect(listPendingLessonMigrations(db)).toEqual([{ from: source, to: elsewhere, source: elsewhere }]);
+		} finally {
+			closeMemoryDb(other);
+			closeMemoryDb(db);
+		}
+	});
+
 	it("re-keys the stored rows without waiting for a write lock when none has to move", () => {
 		const file = temp.join("agent.db");
 		const db = openMemoryDb(file);

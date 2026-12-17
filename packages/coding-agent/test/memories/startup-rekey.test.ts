@@ -10,6 +10,7 @@ import {
 	clearMemoryData,
 	getMemoryRoot,
 	migrateLearnedLessons,
+	refreshMemoryToolDeveloperInstructionsCacheAfterStartup,
 	saveLearnedLesson,
 	startMemoryStartupTask,
 } from "@oh-my-pi/pi-coding-agent/memories";
@@ -287,6 +288,51 @@ describe("memory startup takes in the threads an older version filed under a wor
 		);
 	});
 
+	it("refreshes evacuated lessons even when a resumed conversation already has messages", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		await saveLearnedLesson(agentDir, worktree, { content: "Evacuated lesson" });
+		const synthetic = path.join(main, "service");
+		const root = getMemoryRoot(agentDir, synthetic);
+		initRepository(path.join(synthetic, ".git"));
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			rekeyStoredThreads(db);
+			await migrateLearnedLessons(agentDir, db, listPendingLessonMigrations(db));
+		} finally {
+			closeMemoryDb(db);
+		}
+		const branch: Array<{ type: string; customType?: string; data?: unknown }> = [
+			{
+				type: "custom",
+				customType: "memory-snapshot",
+				data: { root, summary: "", learned: "Evacuated lesson" },
+			},
+		];
+		const session = {
+			sessionManager: {
+				getSessionFile: () => path.join(agentDir, "sessions", "resumed.jsonl"),
+				getBranch: () => branch,
+				appendCustomEntry: (customType: string, data?: unknown) => {
+					branch.push({ type: "custom", customType, data });
+					return "memory-snapshot-id";
+				},
+			},
+			agent: { state: { messages: [{ role: "user", content: "restored" }] } },
+		} as unknown as AgentSession;
+		const settings = Settings.isolated({ "memory.backend": "local" });
+
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, synthetic, settings, true);
+
+		expect((await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings, session)) ?? "").not.toContain(
+			"Evacuated lesson",
+		);
+		const latest = branch.findLast(entry => entry.customType === "memory-snapshot")?.data as {
+			learned: string;
+		};
+		expect(latest.learned).toBe("");
+	});
+
 	it("ignores the independent repository's own rows when moving the original lessons out", async () => {
 		worktree = path.join(worktree, "service");
 		fs.mkdirSync(worktree);
@@ -424,6 +470,25 @@ describe("memory startup takes in the threads an older version filed under a wor
 
 		expect(await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings)).toContain("Retry lesson");
 		expect(fs.existsSync(sourceFile)).toBe(false);
+	});
+
+	it("re-keys ownership before an ephemeral independent session saves a lesson", async () => {
+		worktree = path.join(worktree, "service");
+		fs.mkdirSync(worktree);
+		await saveLearnedLesson(agentDir, worktree, { content: "Originating lesson" });
+		const synthetic = path.join(main, "service");
+		initRepository(path.join(synthetic, ".git"));
+
+		await saveLearnedLesson(agentDir, synthetic, { content: "Independent lesson" });
+		await startIn(main, { "memories.minRolloutIdleHours": 1_000_000 });
+
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		const originating = await buildMemoryToolDeveloperInstructions(agentDir, worktree, settings);
+		expect(originating).toContain("Originating lesson");
+		expect(originating).not.toContain("Independent lesson");
+		const independent = await buildMemoryToolDeveloperInstructions(agentDir, synthetic, settings);
+		expect(independent).toContain("Independent lesson");
+		expect(independent).not.toContain("Originating lesson");
 	});
 
 	it("evacuates pending lessons before accepting the independent owner's capture", async () => {
