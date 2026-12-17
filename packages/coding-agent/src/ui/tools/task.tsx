@@ -25,6 +25,7 @@ import {
 } from "../../task/task-details";
 import { shortenPath } from "../../utils/render-utils";
 import { stripGeneratedOutputNotice } from "../../tools/output-meta-format";
+import type { WorkerResult } from "../../worker-result";
 import { AgentThreadNodes } from "../fleet/thread";
 import type { FleetView } from "../fleet/types";
 import { contextStats, ErrorText, NoteText, thinkingToken } from "./agent-common";
@@ -131,6 +132,11 @@ function nestedAgents(
 	return out;
 }
 
+/** The worker's own report status, a claim shown apart from the run status. */
+function workerReportBadge(status: WorkerResult["status"]): { text: string; tone: TspTone } {
+	return { text: `report: ${status}`, tone: status === "completed" ? "success" : "warning" };
+}
+
 function progressAgent(progress: AgentProgress, state: DescribeState, depth: number): JSXNode {
 	const { nowMs } = state;
 	const running = progress.status === "running" && !state.frozen;
@@ -174,6 +180,10 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 				}
 			: null;
 	const failure = progress.retryFailure;
+	const badges: { text: string; tone?: TspTone }[] = [];
+	if (state.background && !state.frozen) badges.push({ text: "background" });
+	if (progress.workerResultStatus && progress.status !== "pending" && progress.status !== "running")
+		badges.push(workerReportBadge(progress.workerResultStatus));
 	return (
 		<agent
 			key={progress.id}
@@ -194,7 +204,7 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 				...(running ? { age: Math.max(0, progress.durationMs) } : { took: progress.durationMs }),
 			}}
 			retry={retry}
-			badges={state.background && !state.frozen ? [{ text: "background" }] : undefined}
+			badges={badges.length > 0 ? badges : undefined}
 			depth={depth > 0 ? depth : undefined}
 			collapsible
 			collapsed={!state.expanded && !thread}
@@ -227,6 +237,7 @@ function resultAgent(result: SingleResult, state: DescribeState, depth: number):
 	if (mergeFailed) badges.push({ text: "merge failed", tone: "warning" });
 	else if (outcome.missingYield && success) badges.push({ text: "warning", tone: "warning" });
 	if (result.truncated) badges.push({ text: "truncated", tone: "warning" });
+	if (result.workerResult) badges.push(workerReportBadge(result.workerResult.report.status));
 	const cost = result.usage?.cost.total ?? 0;
 	const assignment = assignmentNode(result.assignment ?? result.task);
 	const structured = result.structuredOutput?.data;

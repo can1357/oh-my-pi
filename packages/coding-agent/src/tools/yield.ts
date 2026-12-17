@@ -23,6 +23,7 @@ import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { YieldItem } from "../task/task-details";
 import { endsRunOnYield, isYieldType, yieldItem } from "../task/yield-sections";
+import { isWorkerResultSchema } from "../worker-result";
 import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
@@ -364,6 +365,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #workPoolWorker: boolean;
 	#workPoolBatchKey = "";
 	readonly #submittedWorkPoolItems = new Set<string>();
+	/** The built-in worker report: judged exactly as submitted, never JSON-decoded or null-stripped. */
+	readonly #exactData: boolean;
 
 	get strict(): boolean {
 		return !this.#workPoolWorker && this.#schemaStrict;
@@ -374,6 +377,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			hasOutputSchema: this.#validate !== undefined,
 			workPoolItems: this.#workPoolWorker,
 		});
+	}
+
+	/** The worker report reaches execute() unhealed: shared argument repair must not fix it up before it is judged. */
+	get verbatimArgs(): boolean {
+		return this.#exactData;
 	}
 
 	/** One schema in and out of pooled mode; the executor enforces which fields each mode takes. */
@@ -468,6 +476,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		this.#isKnownSection = isKnownSection;
 		this.#parameters = parameters;
 		this.#workPoolWorker = session.workPoolWorker === true;
+		this.#exactData = isWorkerResultSchema(session.outputSchema);
 	}
 
 	/**
@@ -642,7 +651,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			}
 		}
 		const normalizeData = (value: unknown): unknown =>
-			workPoolItemId !== undefined
+			workPoolItemId !== undefined || this.#exactData
 				? value
 				: Array.isArray(yieldType) && yieldType.length === 1
 					? (this.#normalizeSection?.(yieldType[0], value) ?? value)
@@ -662,7 +671,9 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			let sectionFailure = validateData(data);
 			let jsonStringHint = "";
 			let jsonParseFailure: { error: unknown } | undefined;
-			if (sectionFailure && !sectionFailure.success && typeof data === "string") {
+			if (sectionFailure && !sectionFailure.success && typeof data === "string" && this.#exactData) {
+				jsonStringHint = " Send `data` as the decoded value, not a JSON string.";
+			} else if (sectionFailure && !sectionFailure.success && typeof data === "string") {
 				// Lossless recovery: a JSON-encoded payload string parses to exactly
 				// the intended value (executor finalization already parses terminal
 				// yields the same way). Never the reverse — stringifying objects to

@@ -279,7 +279,8 @@ async function compressBatch(
 		await Bun.write(path.join(scratch, SCRATCH_OWNER_MARKER), "");
 		const paths = batch.map(candidate => candidate.path);
 		const digests: string[] = [];
-		for (const group of chunks(paths, HASH_CONCURRENCY)) digests.push(...(await Promise.all(group.map(sha256File))));
+		for (const group of chunks(paths, HASH_CONCURRENCY))
+			digests.push(...(await Promise.all(group.map(file => sha256File(file)))));
 		const copy = await $`ditto --hfsCompression ${paths} ${scratch}`.quiet().nothrow();
 		if (copy.exitCode !== 0) {
 			result.errors.push(`${dir}: ditto exited ${copy.exitCode}: ${copy.stderr.toString().trim()}`);

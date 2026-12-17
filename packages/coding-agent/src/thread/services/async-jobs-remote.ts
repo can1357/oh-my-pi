@@ -126,6 +126,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
+	readonly taskSummary?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
@@ -161,6 +162,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.ownerId = wire.ownerId;
 		this.agentId = wire.agentId;
 		this.agentOutputPublished = wire.agentOutputPublished;
+		this.taskSummary = wire.taskSummary;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
 		this.deliveryGroup = wire.deliveryGroup;
