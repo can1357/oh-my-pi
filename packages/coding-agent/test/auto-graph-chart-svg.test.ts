@@ -2316,6 +2316,61 @@ describe("chart width", () => {
 		}
 	});
 
+	it("bounds middle-fitting work for long common-prefix heatmap rows", () => {
+		const prefix = "x".repeat(5_000);
+		const services = Array.from({ length: 14 }, (_, row) => `${prefix}-pool-${String(row + 1).padStart(2, "0")}`);
+		const table = analyzeTable(
+			["Service", "M1", "M2", "M3", "M4"],
+			services.map((service, row) => [
+				service,
+				...Array.from({ length: 4 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const spec = buildChart(table, plan)!;
+		const started = performance.now();
+		const svg = renderChartSvg(spec);
+		expect(performance.now() - started).toBeLessThan(250);
+		const labels = [...svg.matchAll(/<text [^>]*>(x+[^<]*)<\/text>/g)].map(([, content]) => content!);
+		expect(labels).toHaveLength(14);
+		expect(new Set(labels).size).toBe(14);
+		for (const [at, label] of labels.entries())
+			expect(label.endsWith(`-${String(at + 1).padStart(2, "0")}`)).toBe(true);
+	});
+
+	it("keeps disambiguated heatmap labels clear of the status matrix rail", () => {
+		const services = [1, 2, 3, 4, 5, 6].map(pool => `production-worker-pool-0${pool}`);
+		const table = analyzeTable(
+			["Service", ...Array.from({ length: 8 }, (_, at) => `M${at + 1}`)],
+			services.map((service, row) => [
+				service,
+				...Array.from({ length: 8 }, (_, at) => String(100 + row * 10 + at)),
+			]),
+		);
+		const plan = planChart(table)!;
+		const base = buildChart(table, plan)!;
+		const spec = {
+			...base,
+			matrix: [
+				{ name: "Layout", statuses: services.map((_, row) => (row % 2 === 0 ? "good" : "bad")) },
+				{ name: "ABI", statuses: services.map((_, row) => (row % 2 === 0 ? "bad" : "good")) },
+			],
+		};
+		const wide = renderChartSvg(spec);
+		for (const service of services) expect(wide).toContain(`>${service}</text>`);
+		const svg = renderChartSvg(spec, { width: 400 });
+		const firstDot = Number(/<circle cx="([\d.]+)" cy="[\d.]+" r="4.5" fill="var\(--success\)"/.exec(svg)![1]);
+		const labels = [...svg.matchAll(/<text x="12" y="([\d.]+)" fill="var\(--fg\)">([^<]*)<\/text>/g)]
+			.map(([, y, content]) => ({ y: Number(y), content: content! }))
+			.filter(label => label.y > 15);
+		expect(labels).toHaveLength(6);
+		for (const label of labels) {
+			const width =
+				[...label.content].reduce((sum, char) => sum + (char === "…" ? 1 : char === "-" ? 0.37 : 0.64), 0) * 13;
+			expect(12 + width).toBeLessThanOrEqual(firstDot - 4.5 + 0.2);
+		}
+	});
+
 	it("aligns status-matrix headings with their dots on caller-supplied stacked charts", () => {
 		const services = Array.from({ length: 4 }, (_, row) => `A very long service name for stacked worker ${row}`);
 		const table = analyzeTable(

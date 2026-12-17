@@ -3100,7 +3100,9 @@ function drawGrid(spec: RenderSpec, style: "heat" | "bars"): Layer {
 		lines: layout.lines.map((lines, at) => {
 			if (lines.length !== 1 || !lines[0]!.includes("…") || duplicates.get(rowKey(lines, at)) === 1) return lines;
 			const size = LABEL_SIZE * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
-			return [fitMiddleText(memberNames[at]!, layout.width - layout.memberOffset - layout.badges, size)];
+			return [
+				fitMiddleText(memberNames[at]!, layout.width - layout.memberOffset - layout.badges - fixed.matrix, size),
+			];
 		}),
 	};
 	const left = PAD + gridLayout.width + 10;
@@ -6079,9 +6081,17 @@ function clipMiddle(name: string, chars: number): string {
 /** `content` fitted to `width` while keeping both ends (and any distinguishing suffix). */
 function fitMiddleText(content: string, width: number, size: number): string {
 	if (measure(content, size) <= width) return content;
-	let chars = content.length;
-	while (chars > 1 && measure(clipMiddle(content, chars), size) > width) chars--;
-	const middle = clipMiddle(content, chars);
+	let low = 1;
+	let high = content.length;
+	let best = 1;
+	while (low <= high) {
+		const mid = (low + high) >> 1;
+		if (measure(clipMiddle(content, mid), size) <= width) {
+			best = mid;
+			low = mid + 1;
+		} else high = mid - 1;
+	}
+	const middle = clipMiddle(content, best);
 	return measure(middle, size) <= width ? middle : fitText(content, width, size);
 }
 
