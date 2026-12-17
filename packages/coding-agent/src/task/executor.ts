@@ -5944,7 +5944,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							// its own AgentLoopConfig.sessionId. The trace-wide session
 							// stays the root session's.
 							conversationId: undefined,
-							sessionId: options.parentTelemetry.sessionId ?? options.rootSessionId,
+							sessionId:
+								options.parentTelemetry.sessionId ??
+								options.parentTelemetry.conversationId ??
+								options.rootSessionId,
 						}
 					: undefined;
 
