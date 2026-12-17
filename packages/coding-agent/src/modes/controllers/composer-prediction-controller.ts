@@ -2,7 +2,8 @@ import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-cor
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, sleepLong } from "@oh-my-pi/pi-utils";
+import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import {
@@ -216,7 +217,11 @@ export class ComposerPredictionController {
 
 	/** Abort an in-flight prediction and retire the shown one. */
 	cancel(): void {
-		this.#abort?.abort();
+		// Routine every-turn teardown: mark the reason so a derivative rejection that loses
+		// its consumer race is expected cleanup, not a fatal unhandled rejection (#22541).
+		this.#abort?.abort(
+			postmortem.markExpectedCleanupError(new DOMException("Composer prediction cancelled", "AbortError")),
+		);
 		this.#abort = undefined;
 		const prediction = this.#prediction.peek();
 		this.#restoredBranch = undefined;
@@ -255,7 +260,22 @@ export class ComposerPredictionController {
 
 	async #run(source: PredictionSource, abort: AbortController, alternatives: boolean): Promise<void> {
 		const startedAt = performance.now();
-		const deadline = AbortSignal.timeout(this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings));
+		// Same routine-cancellation mark as cancel(): AbortSignal.timeout's own reason is
+		// unmarked, so drive the deadline from a controller with a marked TimeoutError.
+		// The shared monotonic sleep owns the chunking past the 32-bit timer ceiling;
+		// linking it to both the caller's abort and the settlement cleanup below clears
+		// its timer on cancellation and settlement, even if the side turn never settles.
+		const deadline = new AbortController();
+		const cleanup = new AbortController();
+		const armDeadline = () => sleepLong(
+			this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings),
+			AbortSignal.any([abort.signal, cleanup.signal]),
+			{ unref: true },
+		);
+		const deadlinePromise = armDeadline().then(
+			() => deadline.abort(postmortem.markExpectedCleanupError(new DOMException("Composer prediction timed out", "TimeoutError"))),
+			() => {},
+		);
 		let outcome: PredictionOutcome = "error";
 		let offered: number | undefined;
 		let offeredReply: string | undefined;
@@ -267,7 +287,7 @@ export class ComposerPredictionController {
 				promptText: renderComposerPredictionPrompt(alternatives),
 				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
-				signal: AbortSignal.any([abort.signal, deadline]),
+				signal: AbortSignal.any([abort.signal, deadline.signal]),
 				onUsage: message => {
 					if (pendingUsage) this.#recordUsage(source, pendingUsage);
 					pendingUsage = undefined;
@@ -288,11 +308,13 @@ export class ComposerPredictionController {
 				offeredReply = replyText;
 			}
 		} catch (error) {
-			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
+			outcome = abort.signal.aborted ? "cancelled" : deadline.signal.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
 			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
+			cleanup.abort();
+			await deadlinePromise;
 		}
 		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
