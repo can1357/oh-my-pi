@@ -38,6 +38,25 @@ import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+
+/**
+ * Compare two cwd spellings the way the filesystem does: two paths that only
+ * differ by a symlink (e.g. `/tmp/x` vs `/private/tmp/x` on macOS) are the
+ * same directory, so a session must not be rejected or re-pointed over them
+ * (#23311). Falls back to `path.resolve` when a path does not exist or cannot
+ * be resolved, so non-existent directories still compare lexically. Async so
+ * the realpath syscalls never block the event loop on slow or network mounts.
+ */
+export async function sameCwdDirectory(a: string, b: string): Promise<boolean> {
+	const normalize = async (dir: string): Promise<string> => {
+		try {
+			return await fs.promises.realpath(dir);
+		} catch {
+			return path.resolve(dir);
+		}
+	};
+	return (await normalize(a)) === (await normalize(b));
+}
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
@@ -3275,12 +3294,16 @@ export class SessionManager {
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
+		// Same directory under a different spelling (symlinked `/tmp` vs
+		// `/private/tmp`): keep the runtime cwd instead of adopting the header's
+		// spelling, so `getCwd()` stays comparable with the cwd a later ACP
+		// `session/load` / `session/resume` passes (#23311).
+		if (headerCwd && !(await sameCwdDirectory(headerCwd, this.#cwd)) && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
+		} else if (headerCwd && !(await sameCwdDirectory(headerCwd, this.#cwd))) {
 			// Header cwd not enterable: keep runtime cwd but mark fallback
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.

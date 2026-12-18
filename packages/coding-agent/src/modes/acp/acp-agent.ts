@@ -81,7 +81,7 @@ import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
-import { SessionManager } from "../../session/session-manager";
+import { SessionManager, sameCwdDirectory } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -1965,7 +1965,7 @@ export class AcpAgent implements Agent {
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const existing = this.#sessions.get(sessionId);
 		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
+			await this.#assertMatchingCwd(existing.session, cwd);
 			await this.#configureMcpServers(existing, mcpServers);
 			return existing;
 		}
@@ -1977,7 +1977,7 @@ export class AcpAgent implements Agent {
 	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const existing = this.#sessions.get(sessionId);
 		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
+			await this.#assertMatchingCwd(existing.session, cwd);
 			await this.#configureMcpServers(existing, mcpServers);
 			return existing;
 		}
@@ -2234,12 +2234,13 @@ export class AcpAgent implements Agent {
 		return record;
 	}
 
-	#assertMatchingCwd(session: AgentSession, cwd: string): void {
-		const expected = path.resolve(cwd);
+	async #assertMatchingCwd(session: AgentSession, cwd: string): Promise<void> {
+		// Same-directory check shared with `SessionManager.setSessionFile`, so a
+		// symlink spelling of the cwd (e.g. `/tmp/x` vs `/private/tmp/x`) matches
+		// the runtime cwd that a previous load kept (#23311).
+		if (await sameCwdDirectory(session.sessionManager.getCwd(), cwd)) return;
 		const actual = path.resolve(session.sessionManager.getCwd());
-		if (actual !== expected) {
-			throw new Error(`ACP session ${session.sessionId} is already loaded for ${actual}, not ${expected}`);
-		}
+		throw new Error(`ACP session ${session.sessionId} is already loaded for ${actual}, not ${path.resolve(cwd)}`);
 	}
 
 	async #resolveForkSourceSessionPath(sessionId: string): Promise<string> {

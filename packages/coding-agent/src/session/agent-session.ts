@@ -1121,6 +1121,24 @@ const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
+ * Compare two cwd spellings the way the filesystem does: two paths that only
+ * differ by a symlink (e.g. `/tmp/x` vs `/private/tmp/x` on macOS) are the
+ * same directory, so a session must not be rejected over them (#23311).
+ * Falls back to `path.resolve` when the path does not exist or cannot be
+ * resolved, so non-existent directories still compare lexically.
+ */
+function sameCwdDirectory(a: string, b: string): boolean {
+	const normalize = (dir: string): string => {
+		try {
+			return fs.realpathSync(dir);
+		} catch {
+			return path.resolve(dir);
+		}
+	};
+	return normalize(a) === normalize(b);
+}
+
+/**
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
 /**
@@ -17635,11 +17653,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
 			} else {
-				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
+				if (!options?.onCwdChange && !sameCwdDirectory(recordedCwd, previousSessionState.cwd)) {
 					throw SESSION_CWD_CHANGE_REJECTED;
 				}
 				if (options?.onCwdChange) {
-					if (path.resolve(newCwd) !== path.resolve(previousSessionState.cwd)) {
+					if (!sameCwdDirectory(newCwd, previousSessionState.cwd)) {
 						cwdChangeTarget = newCwd;
 						if (!(await options.onCwdChange(newCwd, previousSessionState.cwd))) {
 							throw SESSION_CWD_CHANGE_REJECTED;
