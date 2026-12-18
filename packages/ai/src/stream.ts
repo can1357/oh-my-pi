@@ -146,12 +146,17 @@ export interface ProviderSlotAcquireOptions {
 	/**
 	 * Installed by the broker during `acquire()` (a broker chains any callback
 	 * the dispatcher itself provided) and invoked by the dispatcher once the
-	 * request actually begins streaming — its local slot is held and the
-	 * provider request is dispatched within the same continuation. A broker
-	 * that re-synchronizes with a restarted daemon uses it to tell a genuinely
-	 * active request from one that merely holds an admission: active requests
-	 * are adopted as running, still-queued ones re-enter the queue with their
-	 * priority. Dispatchers invoke it after acquiring their local slot.
+	 * request is about to stream — its local slot is held and the provider
+	 * request follows in the same continuation. Two uses: the broker marks the
+	 * request as genuinely active (a reattaching broker adopts it as running,
+	 * never re-queuing a stream in flight), and it is the admission checkpoint —
+	 * a broker whose admission went stale (the daemon that granted it, or the
+	 * fail-open that stood in for an unreachable one, was since replaced) throws
+	 * an error carrying `staleAdmission: true`; the dispatcher then releases
+	 * both slots and re-acquires from the broker, re-entering its queue with the
+	 * request's priority, before dispatching. While the daemon is genuinely
+	 * unreachable the admission stays valid and the request proceeds. Dispatchers
+	 * invoke it after acquiring their local slot.
 	 */
 	onDispatch?: () => void;
 }
@@ -396,22 +401,55 @@ async function acquireProviderSlot(
 	if (providerSlotBroker && local && local.running >= limit) providerInFlightWaitObserver?.(provider);
 	// Fresh per request, so the broker can install `onDispatch` on it during
 	// acquire() — the dispatcher invokes it below once the local slot is held.
-	const acquireOptions: ProviderSlotAcquireOptions = sharedScope ? { scope: sharedScope, priority } : { priority };
-	const releaseShared = await providerSlotBroker?.acquire(provider, limit, signal, acquireOptions);
+	let releaseShared: (() => void) | undefined;
 	try {
-		const releaseLocal = await acquireLocalSlot(sharedScope ?? provider, provider, limit, signal, priority);
-		// The request is genuinely active from here (dispatch follows in the
-		// caller's continuation): let a reconnecting broker adopt it as running
-		// instead of re-queuing its reservation.
-		acquireOptions.onDispatch?.();
-		return () => {
-			releaseLocal();
+		for (;;) {
+			// A throw from the checkpoint below means the admission went stale — the
+			// daemon that granted it, or the fail-open that stood in for an
+			// unreachable one, was replaced. The retry takes a fresh admission, so
+			// the request re-enters the broker's queue with its priority and the
+			// recovered daemon decides when it dispatches. The stale admission is
+			// held until the fresh one resolves — releasing it first could empty the
+			// broker's request set and tear its link down, fail-opening every other
+			// pending acquire into the same stale state — and the retry holds no
+			// local slot while it waits, so no local peer queues behind a broker wait.
+			// A fresh options object each attempt: a broker chains the previously
+			// installed callback, so reusing one object would re-run every earlier
+			// attempt's checkpoint — including its stale rejection — on the new
+			// admission, discarding a grant the current link just issued.
+			const acquireOptions: ProviderSlotAcquireOptions = sharedScope
+				? { scope: sharedScope, priority }
+				: { priority };
+			const next = await providerSlotBroker?.acquire(provider, limit, signal, acquireOptions);
 			releaseShared?.();
-		};
+			releaseShared = next;
+			let releaseLocal: (() => void) | undefined;
+			try {
+				releaseLocal = await acquireLocalSlot(lane, provider, limit, signal, priority);
+				// The request is genuinely active from here (dispatch follows in the
+				// caller's continuation): let a reconnecting broker adopt it as running.
+				acquireOptions.onDispatch?.();
+				const local = releaseLocal;
+				const shared = releaseShared;
+				return () => {
+					local();
+					shared?.();
+				};
+			} catch (error) {
+				releaseLocal?.();
+				if (isStaleAdmission(error)) continue;
+				throw error;
+			}
+		}
 	} catch (error) {
 		releaseShared?.();
 		throw error;
 	}
+}
+
+/** Whether an `onDispatch` checkpoint rejected the admission as stale (see ProviderSlotAcquireOptions). */
+function isStaleAdmission(error: unknown): boolean {
+	return (error as { staleAdmission?: unknown } | null | undefined)?.staleAdmission === true;
 }
 
 export const __providerInFlightForTesting = {

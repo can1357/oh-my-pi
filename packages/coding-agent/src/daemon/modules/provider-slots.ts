@@ -239,6 +239,8 @@ interface SlotRequest {
 	limit: number;
 	/** Queue priority; re-sent on reattach so a re-queued request keeps its place. */
 	priority: number;
+	/** The link whose unit granted the admission; undefined for a fail-open. */
+	admissionLink?: SlotsLink;
 	/** Started: granted by the unit, or gone ahead without one. */
 	running: boolean;
 	/** Dispatched to the provider: genuinely active, not merely admitted. */
@@ -309,16 +311,25 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 			dispatched: false,
 		};
 		this.#requests.set(id, request);
-		// Install the dispatch marker on the caller's options: the dispatcher
-		// invokes it once the request actually streams, so a reattach re-sync can
-		// adopt it as running. Without the marker a still-queued request would be
-		// indistinguishable from an active one and adopted as running — claiming
-		// the lane it is not using yet and holding a foreground waiter behind it.
+		// Install the dispatch checkpoint on the caller's options: the dispatcher
+		// invokes it once the request holds its local slot and is about to stream.
+		// A dispatched request is adopted as running on reattach, and — the
+		// checkpoint — an admission that predates the current connection is
+		// rejected: the dispatcher then releases both slots and re-acquires, so a
+		// stale fail-open or a grant from a replaced daemon can never dispatch
+		// against the recovered one without fresh admission. While no link exists
+		// the fail-open admission stays valid: genuine unavailability still lets
+		// requests go ahead.
 		const callerOnDispatch = options?.onDispatch;
 		if (options) {
 			options.onDispatch = () => {
-				request.dispatched = true;
 				callerOnDispatch?.();
+				if (this.#link !== undefined && request.admissionLink !== this.#link) {
+					throw Object.assign(new Error("Provider-slot admission predates the current daemon connection"), {
+						staleAdmission: true,
+					});
+				}
+				request.dispatched = true;
 			};
 		}
 		const release = (): void => {
@@ -409,36 +420,25 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 		tunnel.start(
 			lineReader(message => {
 				if (this.#link !== link || !isRecord(message) || message.t !== "granted") return;
-				if (typeof message.id === "number") this.#requests.get(message.id)?.grant?.();
+				if (typeof message.id !== "number") return;
+				const request = this.#requests.get(message.id);
+				if (!request?.grant) return;
+				request.admissionLink = link;
+				request.grant();
 			}),
 			() => this.#lost(link),
 		);
-		// Re-sync the requests that outlived the previous link — their acquire
-		// settled without this tunnel (granted by the old unit, or gone ahead
-		// when it was lost): dispatched ones are adopted as running; the rest
-		// re-enter the unit's queue with their priority, so a foreground waiter
-		// in another process is never held behind a background request that
-		// merely holds an admission while its own local slot is still queued.
-		// Requests whose acquire has not settled (`grant` still set) send it from
-		// their own attach continuation once this link is current — adopting or
-		// re-queuing here would double-send theirs. A re-queued request already
-		// holds its client-side admission (its acquire resolved during the
-		// fail-open), so it still dispatches when its local lane frees and is
-		// counted at the unit once its re-acquire is granted; the residual window
-		// where it streams ahead of that grant is the tail of the outage the
-		// fail-open already allowed.
+		// Re-sync the requests that outlived the previous link: only dispatched
+		// ones are adopted as running. The rest — still queued locally, or gone
+		// ahead on a fail-open while the link was lost — hold admissions that
+		// predate this connection, and the dispatch checkpoint rejects those: the
+		// dispatcher re-acquires through this unit's queue with the request's
+		// priority, so a recovered lane grants by priority (a foreground waiter
+		// first) and never counts a stream it did not admit. A fail-opened request
+		// dispatching while no link exists at all stays valid — genuine
+		// unavailability keeps the fallback — and is adopted once a link returns.
 		for (const [id, request] of this.#requests) {
-			if (request.grant) continue;
 			if (request.dispatched) emit(tunnel, { t: "adopt", id, provider: request.provider, lane: request.lane });
-			else
-				emit(tunnel, {
-					t: "acquire",
-					id,
-					provider: request.provider,
-					lane: request.lane,
-					limit: request.limit,
-					priority: request.priority,
-				});
 		}
 		return link;
 	}

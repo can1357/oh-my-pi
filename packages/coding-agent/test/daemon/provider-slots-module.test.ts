@@ -28,6 +28,22 @@ function processSlots(daemon: LocalModuleDaemon): DaemonProviderSlots {
 	return new DaemonProviderSlots({ connect: async () => daemon, key: () => "config-root" });
 }
 
+/**
+ * Acquire as the dispatcher does: pass options so the broker installs its
+ * dispatch checkpoint, and invoke it once admitted — a request that streams
+ * marks itself dispatched exactly like acquireProviderSlot does.
+ */
+async function dispatchedAcquire(
+	client: DaemonProviderSlots,
+	provider: string,
+	limit: number,
+	options: ProviderSlotAcquireOptions = {},
+): Promise<() => void> {
+	const release = await client.acquire(provider, limit, undefined, options);
+	options.onDispatch?.();
+	return release;
+}
+
 /** Ask for a slot from a new process and record when it was granted, once the request is delivered. */
 async function take(
 	daemon: LocalModuleDaemon,
@@ -107,7 +123,9 @@ describe("daemon provider slots", () => {
 
 	it("counts the requests still running on the unit that replaces a stopped one", async () => {
 		const daemon = new LocalModuleDaemon(providerSlotsModule);
-		const running = await processSlots(daemon).acquire("openai", 1);
+		// The running request dispatches like the real dispatcher does, so the
+		// replacement unit adopts it as running.
+		const running = await dispatchedAcquire(processSlots(daemon), "openai", 1);
 		const waiting = await take(daemon, 1);
 
 		// The daemon stops the unit (upgrade): the waiter goes ahead, and the survivor
@@ -419,7 +437,7 @@ describe("DaemonProviderSlots reconnection", () => {
 		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
 	});
 
-	it("a waiter pending on the lost link goes ahead, then re-enters the new unit's queue with its priority", async () => {
+	it("a waiter pending on the lost link goes ahead, then needs fresh admission to dispatch against the replacement", async () => {
 		const script = scriptedDaemon();
 		const client = new DaemonProviderSlots({ connect: async () => script.daemon, key: () => "config-root" });
 		const holderOptions: ProviderSlotAcquireOptions = {};
@@ -432,7 +450,8 @@ describe("DaemonProviderSlots reconnection", () => {
 		holderOptions.onDispatch?.();
 
 		// The second request queues: the scripted daemon never grants it.
-		const waiting = client.acquire("openai", 1, undefined, { priority: 0 });
+		const waitingOptions: ProviderSlotAcquireOptions = { priority: 0 };
+		const waiting = client.acquire("openai", 1, undefined, waitingOptions);
 		await delivered();
 		expect(first.sent.filter(line => line.includes(`"t":"acquire"`))).toHaveLength(2);
 
@@ -441,30 +460,40 @@ describe("DaemonProviderSlots reconnection", () => {
 		const releaseWaiting = await waiting;
 		await delivered();
 		const second = script.tunnels[1]!;
-		// The dispatched holder is adopted; the went-ahead waiter has not
-		// dispatched, so it re-enters the queue carrying its priority instead of
-		// being counted as running — a foreground waiter can still pass it.
+		// The dispatched holder is adopted — and nothing else: the waiter's stale
+		// admission is not re-queued on the wire at all.
 		expect(second.sent.filter(line => line.includes(`"t":"adopt"`))).toHaveLength(1);
-		const reacquire = JSON.parse(second.sent.find(line => line.includes(`"t":"acquire"`))!) as {
-			t: string;
-			id: number;
-			priority: number;
-			limit: number;
-		};
-		expect(reacquire.priority).toBe(0);
-		expect(reacquire.limit).toBe(1);
+		expect(second.sent.some(line => line.includes(`"t":"acquire"`))).toBe(false);
 
+		// The dispatch checkpoint rejects the stale admission: the waiter holds a
+		// fail-open from the dead link, and a link exists again.
+		expect(() => waitingOptions.onDispatch?.()).toThrow();
+		// The dispatcher's retry takes a fresh admission, which queues on the new
+		// link with the request's priority; once the unit grants it, the
+		// checkpoint passes and the request is genuinely dispatched.
+		const retryOptions: ProviderSlotAcquireOptions = { priority: 0 };
+		const retry = client.acquire("openai", 1, undefined, retryOptions);
+		await delivered();
+		const retryLine = JSON.parse(
+			second.sent.filter(line => line.includes(`"t":"acquire"`)).at(-1)!,
+		) as { t: string; id: number; priority: number };
+		expect(retryLine.priority).toBe(0);
+		second.grant(retryLine.id);
+		const releaseRetry = await retry;
+		expect(() => retryOptions.onDispatch?.()).not.toThrow();
+
+		releaseRetry();
 		releaseWaiting();
 		releaseHolder();
 		await delivered();
-		expect(second.sent.filter(line => line.includes(`"t":"release"`))).toHaveLength(2);
+		expect(second.sent.filter(line => line.includes(`"t":"release"`))).toHaveLength(3);
 		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
 	});
 
-	it("re-queues a capped backlog after a reconnect instead of adopting it, so a foreground waiter is not held behind it", async () => {
+	it("rejects a capped backlog's stale admissions at dispatch, so a foreground waiter is granted first", async () => {
 		const script = scriptedDaemon();
 		const client = new DaemonProviderSlots({ connect: async () => script.daemon, key: () => "config-root" });
-		// One streaming request holds the capped lane; two background requests
+		// One dispatched request holds the capped lane; two background requests
 		// queue behind it at the unit (limit 1, priority 0).
 		const holderOptions: ProviderSlotAcquireOptions = {};
 		const holder = client.acquire("openai", 1, undefined, holderOptions);
@@ -474,44 +503,64 @@ describe("DaemonProviderSlots reconnection", () => {
 		first.grant(holderId);
 		const releaseHolder = await holder;
 		holderOptions.onDispatch?.();
-		const backlog = [
-			client.acquire("openai", 1, undefined, { priority: 0 }),
-			client.acquire("openai", 1, undefined, { priority: 0 }),
-		];
+		const backlogOptions: Array<ProviderSlotAcquireOptions> = [{ priority: 0 }, { priority: 0 }];
+		const backlog = backlogOptions.map(options => client.acquire("openai", 1, undefined, options));
 		await delivered();
 
 		// The daemon is replaced: the lost link lets the queued backlog go ahead
-		// (the existing fail-open), and the client re-attaches to the new unit.
+		// (the fail-open fallback), and the client re-attaches to the new unit.
 		script.fireReconnect();
 		const releases = await Promise.all(backlog);
 		await delivered();
 		const second = script.tunnels[1]!;
 
-		// Exactly the dispatched holder is adopted as running; the queued backlog
-		// re-enters the queue with priority 0 — not adopted, so it cannot claim
-		// the lane while still waiting for its local slot.
+		// Exactly the dispatched holder is adopted as running; the backlog is not
+		// re-queued on the wire and is not adopted — its admissions are stale.
 		const adopted = second.sent.filter(line => line.includes(`"t":"adopt"`));
 		expect(adopted).toHaveLength(1);
 		expect(JSON.parse(adopted[0]!)).toMatchObject({ id: holderId });
-		const reacquired = second.sent
-			.filter(line => line.includes(`"t":"acquire"`))
-			.map(line => JSON.parse(line) as { priority: number });
-		expect(reacquired).toHaveLength(2);
-		expect(reacquired.every(line => line.priority === 0)).toBe(true);
+		for (const options of backlogOptions) expect(() => options.onDispatch?.()).toThrow();
 
-		// A foreground request queuing after the reconnect competes on priority,
-		// not behind an adopted backlog: grant it first, ahead of both.
-		const foreground = client.acquire("openai", 1, undefined, { priority: 1 });
+		// Each background request's dispatch checkpoint rejects its stale
+		// admission — the recovered daemon, not the fail-open, decides when it
+		// may stream. The dispatcher then retries with fresh admissions, and a
+		// foreground request queues behind the same recovered lane.
+		const retryOptions: Array<ProviderSlotAcquireOptions> = [{ priority: 0 }, { priority: 0 }];
+		const retries = retryOptions.map(options => client.acquire("openai", 1, undefined, options));
 		await delivered();
-		const foregroundLine = second.sent
+		const foregroundOptions: ProviderSlotAcquireOptions = { priority: 1 };
+		const foreground = client.acquire("openai", 1, undefined, foregroundOptions);
+		await delivered();
+
+		// The unit grants the foreground (priority 1) before the retried
+		// background requests: its checkpoint passes at once, while a background
+		// retry stays unadmitted and its checkpoint keeps rejecting.
+		const foregroundLine = JSON.parse(
+			second.sent.filter(line => line.includes(`"t":"acquire"`)).at(-1)!,
+		) as { id: number; priority: number };
+		expect(foregroundLine.priority).toBe(1);
+		second.grant(foregroundLine.id);
+		const releaseForeground = await foreground;
+		expect(() => foregroundOptions.onDispatch?.()).not.toThrow();
+		expect(() => retryOptions[0]!.onDispatch?.()).toThrow();
+
+		// The foreground completes, the lane frees, and the retried background
+		// requests are admitted in order — their checkpoints pass afterwards.
+		releaseForeground();
+		await delivered();
+		const retryLines = second.sent
 			.filter(line => line.includes(`"t":"acquire"`))
 			.map(line => JSON.parse(line) as { id: number; priority: number })
-			.find(line => line.priority === 1);
-		expect(foregroundLine).toBeDefined();
-		second.grant(foregroundLine!.id);
-		const releaseForeground = await foreground;
+			.filter(line => line.priority === 0);
+		expect(retryLines).toHaveLength(2);
+		second.grant(retryLines[0]!.id);
+		const releaseRetry0 = await retries[0]!;
+		expect(() => retryOptions[0]!.onDispatch?.()).not.toThrow();
+		second.grant(retryLines[1]!.id);
+		const releaseRetry1 = await retries[1]!;
+		expect(() => retryOptions[1]!.onDispatch?.()).not.toThrow();
 
-		for (const release of [releaseForeground, ...releases, releaseHolder]) release();
+		for (const release of [releaseRetry1, releaseRetry0, ...releases, releaseHolder]) release();
 		await delivered();
 		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
 	});

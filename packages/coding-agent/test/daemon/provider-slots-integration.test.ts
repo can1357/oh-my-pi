@@ -437,13 +437,17 @@ describe("provider slots across real processes", () => {
 				await children.bg.command("release 1");
 				await awaitMarker(gateDir, children.bg, "1.done");
 				await awaitMarker(gateDir, children.fg, "1.start");
-				await expectNoMarker(gateDir, "bg.2.done");
-				await expectNoMarker(gateDir, "bg.3.done");
+				// Strengthened (rev 9): the re-queued background requests must not even
+				// have STARTED while the foreground request holds the recovered lane —
+				// stale fail-open admissions cannot dispatch without fresh admission.
+				await expectNoMarker(gateDir, "bg.2.start");
+				await expectNoMarker(gateDir, "bg.3.start");
 
 				// The foreground request finishes, then the backlog drains in order —
 				// no leaked reservations: every request settles and all children exit 0.
 				await children.fg.command("release 1");
 				await awaitMarker(gateDir, children.fg, "1.done");
+				await awaitMarker(gateDir, children.bg, "2.start");
 				await children.bg.command("release 2");
 				await awaitMarker(gateDir, children.bg, "2.done");
 				await children.bg.command("release 3");
