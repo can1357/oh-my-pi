@@ -23,6 +23,12 @@ In Tern, the toggle and menu stay in the command segment; replay controls live i
 
 Replay retains up to 20,000 records, 2 MiB output and 8 MiB payload; evictions are indicated. Effect badges are heuristic, not safety guarantees. Remote-script interiors are marked untraced; PTY/user-shell calls keep their plain command view.
 
+## Tool views for other hosts
+
+The package ships `dist/tool-views.js`, a self-contained browser script that registers the `<omp-tool-view>` element and injects its styles. It holds the same tool cards as omp's HTML export, with React included, and nothing else.
+
+The package `exports` do not expose `dist/`, so copy the file from `node_modules/@oh-my-pi/pi-coding-agent/dist/tool-views.js` into your host's assets and load it as a classic script (`<script src="tool-views.js"></script>`, not a module). Then set a card's data through the `data` property, or as JSON in the `payload` attribute, with the tool `name`, its `args` and its `result`. The boolean `open` attribute expands the card.
+
 ## Memory backends
 
 The agent supports three mutually-exclusive memory backends, selected via the `memory.backend` setting (Settings → Memory tab, or `~/.omp/config.yml`):
