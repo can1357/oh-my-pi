@@ -11,6 +11,7 @@ import type {
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -246,6 +247,58 @@ afterEach(async () => {
 });
 
 describe("cache warmer provider replay behavior", () => {
+	for (const api of ["anthropic-messages", "openai-responses"] as const) {
+		test(`${api} replays at the wire minimum without changing the prompt or effort`, async () => {
+			const provider = `replay-test-${api}`;
+			setRuntimeProviderRule(provider, { "prompt-cache-refresh": "replay" });
+			try {
+				const messages = api === "anthropic-messages";
+				const model = makeModel({
+					api,
+					provider,
+					baseUrl: "https://example.invalid/v1",
+					id: messages ? "claude-sonnet-4-6" : "gpt-5.4",
+					reasoning: true,
+					thinking: { mode: messages ? "anthropic-adaptive" : "effort", efforts: [Effort.High] },
+				});
+				const bodies: Record<string, unknown>[] = [];
+				const options: SimpleStreamOptions = {
+					apiKey: "test-key",
+					reasoning: Effort.High,
+					maxTokens: 4096,
+					fetch: async (_url, init) => {
+						bodies.push(JSON.parse(init?.body as string));
+						return new Response("{}", { status: 400 });
+					},
+				};
+				await streamSimple(model, CONTEXT, options).result();
+				const h = startWarmer(model, streamSimple, options);
+				await advanceWarmTimer();
+				await h.refreshEnded;
+				expect(bodies).toHaveLength(2);
+				const [turn, replay] = bodies;
+				if (messages) {
+					expect(turn?.max_tokens).toBeGreaterThan(4096);
+					expect(replay).toMatchObject({
+						max_tokens: 1,
+						thinking: { type: "adaptive" },
+						output_config: { effort: "high" },
+						messages: turn?.messages,
+					});
+				} else {
+					expect(turn?.max_output_tokens).toBe(4096);
+					expect(replay).toMatchObject({
+						max_output_tokens: 16,
+						reasoning: { effort: "high" },
+						input: turn?.input,
+					});
+				}
+			} finally {
+				setRuntimeProviderRule(provider, undefined);
+			}
+		});
+	}
+
 	test("Converse waits for terminal cache usage with a one-token adaptive request and unchanged prefix/effort", async () => {
 		const h = createConverseHarness(makeUsage(PROMPT_TOKENS, 0));
 		await advanceWarmTimer();

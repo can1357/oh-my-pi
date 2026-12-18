@@ -1681,7 +1681,7 @@ function mapOptionsForApi<TApi extends Api>(
 			if (thinkingMode === "anthropic-adaptive") {
 				return castApi<"anthropic-messages">({
 					...base,
-					maxTokens: maxTokensWithThinking,
+					maxTokens: options.cacheReplay ? base.maxTokens : maxTokensWithThinking,
 					requestModelId: resolveWireModelId(model, reasoning),
 					thinkingEnabled: true,
 					effort,
@@ -1771,6 +1771,7 @@ function mapOptionsForApi<TApi extends Api>(
 			// wants, so add the effort's budget on top. Uncapped requests keep the
 			// provider default.
 			if (model.thinking?.mode === "anthropic-adaptive") {
+				if (options?.cacheReplay) return castApi<"bedrock-converse-stream">(bedrockBase);
 				const reasoning = bedrockBase.reasoning;
 				const budget = reasoning
 					? (options?.thinkingBudgets?.[reasoning] ?? BEDROCK_CLAUDE_THINKING[reasoning])
