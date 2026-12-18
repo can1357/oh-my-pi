@@ -375,6 +375,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 
 	// ── catalog metadata ──
 	"supports-websockets": { key: "supportsWebsockets", set: "catalog", shape: "scalar", values: [true, false] },
+	/** The provider serves the `omp-tunnel.v1` WebSocket tunnel at `/v1/tunnel` of its origin; enablement is the client's. */
+	"supports-delta-tunnel": { key: "supportsDeltaTunnel", set: "catalog", shape: "scalar", values: [true, false] },
 	"apply-patch-tool-type": {
 		key: "applyPatchToolType",
 		set: "catalog",
@@ -706,6 +708,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"remote-image-urls": { key: "remoteImageUrls", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
+	/** Chat Completions usage.cost is the authoritative USD charge when valid. */
+	"reports-completions-cost": {
+		key: "reportsCompletionsCost",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
 	"max-context-window": { key: "maxContextWindow", set: "catalog", shape: "scalar" },
 	/**

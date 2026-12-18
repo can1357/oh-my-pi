@@ -165,6 +165,8 @@ behavior {
 
 	// Provider-default wire model for model-less hosted search operations.
 	hosted-default provider="kimi-search" model="kimi-for-coding"
+	// Bare wire ids for Stencil Cloud's /v1/spotlight, default first. Not chat or /v1/rerank models.
+	spotlight-models "whiskers-latest" "whiskers-1.0.0"
 	// LiteLLM publishes task-specific endpoint models beside conversational
 	// models. Exact mode metadata avoids brittle model-name heuristics while
 	// unknown and malformed future values remain selectable.
@@ -293,6 +295,13 @@ behavior {
 		route "openai-responses" prefix="grok-4." prefix="gpt-5" prefix="gpt-6" prefix="oswe" prefix="mai-"
 		route "openai-completions" prefix="gemini-" prefix="kimi-" prefix="gpt-4" prefix="gpt-3.5" \
 			exact="grok-code-fast-1" exact="raptor-mini"
+	}
+	// Stencil Cloud (omp pass) serves each vendor on its native wire: OpenAI
+	// reasoning models refuse tools with reasoning on chat completions, and
+	// Claude is served best by Messages. Ids keep their vendor prefix on the wire.
+	api-routes provider="stencil" default="openai-completions" {
+		route "openai-responses" prefix="openai/"
+		route "anthropic-messages" prefix="anthropic/"
 	}
 	// Command Code serves Claude ids through its Anthropic-compatible Messages
 	// endpoint and everything else through chat completions or Responses
@@ -504,6 +513,7 @@ behavior {
 	// Built-in default model selector chains per agent role, most preferred
 	// first; the coding agent reads them through `roleDefaultModels()`.
 	role-defaults "smol" {
+		model "stencil/deepseek/deepseek-v4.1-flash"
 		model "claude-haiku-5-5"
 		model "claude-haiku-5.5"
 		model "haiku-5-5"
@@ -545,6 +555,7 @@ behavior {
 		model "google-ai-ultra/gemini-3.5-flash-lite"
 	}
 	role-defaults "slow" {
+		model "stencil/openai/gpt-6.3-astra"
 		model "openai-codex/gpt-5.6-sol"
 		model "gpt-5.6-sol"
 		model "anthropic/claude-fable-5-2"
@@ -620,12 +631,14 @@ behavior {
 		model "local/fluid-speech-pro"
 	}
 	// Pinned: TypeSafe's `jev-latest` alias moves only after a release ships (jev-1.14.0 shipped 2026-10-14; the alias moved 2026-10-22).
+	// Stencil and OpenRouter carry jev-1.16; TypeSafe and OpenCode Zen still top out at 1.14.
 	role-defaults "judge" {
+		model "stencil/jev-1.16.0"
 		model "typesafe/jev-1.14.0"
 		// OpenCode's limited-time free Jev, for Go and Zen logins.
 		model "opencode-go/jev-1.13-free"
 		model "opencode-zen/jev-1.13-free"
-		model "openrouter/typesafe/jev-1.14"
+		model "openrouter/typesafe/jev-1.16"
 		model "opencode-zen/jev-1.14"
 		model "@tiny"
 		model "@smol"

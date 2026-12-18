@@ -208,7 +208,10 @@ legacy maintenance. Disabling the setting restores legacy compaction and disable
 the experimental tools and full-history route; existing notes remain in the journal
 and provider context.
 
-The default is `false`. This is an independent implementation of persistent notes
+The default is `false`. A rollover is stored as a compaction, so with
+`display.collapseCompacted` at its default `true` the transcript collapses to the
+retained tail at each rollover; see [Display transcript](#display-transcript).
+This is an independent implementation of persistent notes
 and searchable history, with the existing session journal as its only transcript
 store.[^experimental-context-history]
 
@@ -248,7 +251,12 @@ Automatic maintenance checks that the rewritten context creates real headroom (n
 
 ### Display transcript
 
-Compaction no longer visually restarts the conversation. The TUI renders the **display transcript** (`buildSessionContext({ transcript: true })` / `AgentSession.buildTranscriptSessionContext()`): every path entry in chronological order, with each compaction shown inline as a slim divider — `── 📷 compacted · ctrl+o ──` — at the point it fired. Expanding (ctrl+o) reveals the summary. Only the LLM context resets at the compaction boundary; the scrollback above the divider stays intact, including across session resume.
+Compaction rewrites only the LLM context; the session journal keeps every entry. How much of that history the interactive transcript shows depends on `display.collapseCompacted` (**Collapse Compacted History** in `/settings`, Appearance tab), which defaults to `true`:
+
+- `true` (default): after a compaction the transcript is rebuilt to show only the kept tail and the compaction divider — `── 📷 compacted · ctrl+o ──`. Earlier prompts and replies disappear from the transcript, including after session resume.
+- `false`: the TUI renders the full **display transcript** (`buildSessionContext({ transcript: true })` / `AgentSession.buildTranscriptSessionContext()`): every path entry in chronological order, with each compaction shown inline as a divider at the point it fired. The scrollback above the divider stays intact, including across session resume.
+
+Expanding a divider (ctrl+o) reveals the summary in either mode. The setting only changes display, so turning it off restores the full history for compactions made while it was on.
 
 ### Pre-compaction pruning
 

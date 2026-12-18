@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
 
 const REQUEST = {
@@ -52,7 +52,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(response.headers.get("stencil-cost-usd")).toBe("0.0007");
 		expect(response.headers.get("x-request-id")).toBe("cloud-req-1");
 		expect(harness.calls).toHaveLength(1);
-		expect(harness.calls[0]).toMatchObject({ url: DEFAULT_SPOTLIGHT_URL, method: "POST", json: REQUEST });
+		expect(harness.calls[0]).toMatchObject({ url: stencilCloudUrl("/v1/spotlight"), method: "POST", json: REQUEST });
 		expect(harness.calls[0]?.auth).toBe("Bearer stencil-secret");
 	});
 

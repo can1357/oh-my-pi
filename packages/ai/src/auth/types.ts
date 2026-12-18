@@ -1592,10 +1592,9 @@ export interface LimitsApi {
 	 * credential (fast mode not enabled, out of usage credits, fast-mode rate
 	 * limit). Until the block expires, tier-preferring selection treats that
 	 * credential as not offering the tier, so requests move to one that does or
-	 * run at standard speed; ordinary selection is unaffected. Resolves `false`
-	 * when the named stored row is gone or the refusal was already on record —
-	 * selection could not keep the tier away from this credential, so the
-	 * caller drops the tier itself.
+	 * run at standard speed; ordinary selection is unaffected. Returns `true`
+	 * if the refusal is now on record, including when another request already
+	 * recorded it; `false` if the tier cannot be recorded for this credential.
 	 */
 	markServiceTierUnavailable(provider: string, options: MarkServiceTierUnavailableOptions): Promise<boolean>;
 	/**

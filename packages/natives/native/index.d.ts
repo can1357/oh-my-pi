@@ -985,6 +985,16 @@ export declare class RunTrace {
    */
   snapshot(): string
   /**
+   * Incremental JSON relative to a snapshot of this run (`since` is its
+   * `seq`, or zero for the first poll). `historyStart` is the absolute
+   * index of the first retained record. Keep `historyKeep` records from
+   * there, then append `snapshot.history`, replacing any coalesced tail.
+   * A null `unitIndices` replaces all units and the script; otherwise
+   * retain the script and replace/append just the indexed `snapshot.units`.
+   * All remaining `snapshot` fields replace their previous values.
+   */
+  snapshotSince(since: number): string
+  /**
    * Render directly over the borrowed native state; no snapshot or syntax
    * roundtrip.
    */
@@ -1122,7 +1132,13 @@ export declare class ShellVisualization {
   presentAsync(options: ShellVizOptions): Promise<string>
 }
 
-/** One word-completion engine running on its own thread. */
+/**
+ * One word-completion engine running on its own thread.
+ *
+ * The engine (model weights included) lives until [`TextPredictor::close`]
+ * or garbage collection drops the job sender; JS GC does not see native
+ * memory, so owners MUST close engines they retire.
+ */
 export declare class TextPredictor {
   /**
    * Spawn the engine thread and start opening the engine; load errors
@@ -1132,6 +1148,11 @@ export declare class TextPredictor {
    * Returns an error when the engine thread cannot be spawned.
    */
   constructor(options: TextPredictorOptions)
+  /**
+   * Stop the engine and free it once already-queued calls finish; later
+   * calls reject. Resolves after the engine is dropped. Idempotent.
+   */
+  close(): Promise<void>
   /**
    * Resolve once the engine has loaded.
    *

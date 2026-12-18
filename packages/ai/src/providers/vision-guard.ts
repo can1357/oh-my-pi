@@ -1,30 +1,37 @@
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Api, ImageContent, Model, TextContent, UserContentBlock } from "../types";
+import type { Api, AudioContent, ImageContent, Model, TextContent, UserContentBlock } from "../types";
 
 export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not support vision]";
 export const NON_AUDIO_PLACEHOLDER = "[audio omitted: model does not support audio]";
 export const NON_VIDEO_PLACEHOLDER = "[video omitted: model does not support video]";
 
 /**
- * Flatten `audio` and `video` blocks for providers that only speak text + images:
- * videos degrade to their contact-sheet preview image (if present) and audio degrades
- * to a placeholder note. Returns the original array when no audio/video blocks appear.
+ * Replace unsupported media with fallbacks: video degrades to a contact sheet
+ * when available, and audio degrades to a note unless the caller handles it.
+ * Returns the original array if no blocks need replacing.
  */
 export function flattenFallbackMediaBlocks(
 	content: ReadonlyArray<UserContentBlock>,
-): ReadonlyArray<TextContent | ImageContent> {
-	if (!content.some(block => block.type === "audio" || block.type === "video")) {
-		return content as ReadonlyArray<TextContent | ImageContent>;
+): ReadonlyArray<TextContent | ImageContent>;
+export function flattenFallbackMediaBlocks(
+	content: ReadonlyArray<UserContentBlock>,
+	preserveAudio: true,
+): ReadonlyArray<TextContent | ImageContent | AudioContent>;
+export function flattenFallbackMediaBlocks(
+	content: ReadonlyArray<UserContentBlock>,
+	preserveAudio = false,
+): ReadonlyArray<TextContent | ImageContent | AudioContent> {
+	if (!content.some(block => block.type === "video" || (!preserveAudio && block.type === "audio"))) {
+		return content as ReadonlyArray<TextContent | ImageContent | AudioContent>;
 	}
-	const out: Array<TextContent | ImageContent> = [];
+	const out: Array<TextContent | ImageContent | AudioContent> = [];
 	for (const block of content) {
-		if (block.type === "text" || block.type === "image") {
-			out.push(block);
-		} else if (block.type === "video") {
-			if (block.preview) out.push(block.preview);
-			else out.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
-		} else if (block.type === "audio") {
+		if (block.type === "video") {
+			out.push(block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER });
+		} else if (block.type === "audio" && !preserveAudio) {
 			out.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+		} else {
+			out.push(block);
 		}
 	}
 	return out;

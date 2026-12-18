@@ -1324,6 +1324,20 @@ export const cfgProvidersOpenaiResponsesWebsockets = register({
 	},
 });
 
+/** Whether omp pass (`stencil` provider) session turns go through the WebSocket delta tunnel; a refused upgrade falls back to HTTP. */
+export const cfgProvidersStencilDeltaTunnel = register({
+	id: "providers.stencilDeltaTunnel",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Stencil Delta Tunnel",
+		description:
+			"Send omp pass requests over one WebSocket per session, uploading only what changed since the previous request; falls back to HTTP when the server refuses it",
+	},
+});
+
 export const cfgProvidersOpenaiLiveSteering = register({
 	id: "providers.openaiLiveSteering",
 	type: "boolean",

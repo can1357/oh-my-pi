@@ -388,15 +388,16 @@ function heroSize(hero: string): string {
 	return hero.length <= 8 ? "" : hero.length <= 11 ? " s" : " xs";
 }
 
-/** One card; `motion` is its animation class (`in fwd`, `out back`, or empty at rest). */
-function Card(props: { card: WrappedCard; motion: string }): JSXNode {
+/** One card; `motion` is its animation class (`in fwd`, `out back`, or empty at rest); `starred` marks it ★. */
+function Card(props: { card: WrappedCard; motion: string; starred: boolean }): JSXNode {
 	const { card } = props;
 	const stars = card.visual.kind === "stars" ? card.visual : undefined;
+	const ord = props.starred ? `★ ${card.ord}`.trimEnd() : card.ord;
 	return (
 		<el tag="div" class={`wr-card ${card.category}${props.motion ? ` ${props.motion}` : ""}`}>
 			{stars ? <el key="st" tag="div" class="wr-stars" /> : null}
 			{stars ? <el key="st2" tag="div" class="wr-stars2" /> : null}
-			{card.ord ? <el key="n" tag="div" class="wr-n" text={card.ord} /> : null}
+			{ord ? <el key="n" tag="div" class={props.starred ? "wr-n on" : "wr-n"} text={ord} /> : null}
 			<el key="k" tag="div" class="wr-k" text={card.kicker} />
 			<el key="big" tag="div" class={`wr-big${heroSize(card.hero)}`} text={card.hero} />
 			{card.unit ? <el key="unit" tag="div" class="wr-unit" text={card.unit} /> : null}
@@ -430,6 +431,9 @@ export function WrappedDeckView(props: { deck: WrappedDeck }): JSXNode {
 				const index = deck.index();
 				const moving = deck.transition();
 				const way = moving?.dir === -1 ? "back" : "fwd";
+				const starred = deck.starred();
+				const notice = deck.notice();
+				const at = <el key="at" tag="span" text={`${index + 1} / ${deck.cards.length}`} />;
 				return [
 					<el key="bar" tag="div" class="wr-bar">
 						{deck.cards.map((_, i) => (
@@ -445,9 +449,19 @@ export function WrappedDeckView(props: { deck: WrappedDeck }): JSXNode {
 					<el key="deck" tag="div" class="wr-deck">
 						{index < deck.cards.length - 1 ? <el key="under" tag="div" class="wr-under" /> : null}
 						{moving && moving.from !== index ? (
-							<Card key={`card${moving.from}`} card={deck.cards[moving.from]!} motion={`out ${way}`} />
+							<Card
+								key={`card${moving.from}`}
+								card={deck.cards[moving.from]!}
+								motion={`out ${way}`}
+								starred={starred.has(deck.cards[moving.from]!.id)}
+							/>
 						) : null}
-						<Card key={`card${index}`} card={deck.cards[index]!} motion={moving ? `in ${way}` : ""} />
+						<Card
+							key={`card${index}`}
+							card={deck.cards[index]!}
+							motion={moving ? `in ${way}` : ""}
+							starred={starred.has(deck.cards[index]!.id)}
+						/>
 						<el
 							key="back"
 							tag="div"
@@ -465,23 +479,37 @@ export function WrappedDeckView(props: { deck: WrappedDeck }): JSXNode {
 							onAction={() => deck.next()}
 						/>
 					</el>,
-					<el key="hint" tag="div" class="wr-hint">
-						<el key="nav" tag="span" text="← → or click to step" />
-						<el
-							key="p"
-							tag="span"
-							class={deck.paused() ? "on" : ""}
-							text={deck.paused() ? "p ▶ play" : "p ❚❚ pause"}
-						/>
-						<el
-							key="m"
-							tag="span"
-							class={deck.muted() ? "on" : ""}
-							text={deck.muted() ? "m ♪ unmute" : "m ♪ mute"}
-						/>
-						<el key="esc" tag="span" text="esc close" />
-						<el key="at" tag="span" text={`${index + 1} / ${deck.cards.length}`} />
-					</el>,
+					notice ? (
+						<el key="say" tag="div" class="wr-hint">
+							<el key="say" tag="span" class="on" text={notice} />
+							{at}
+						</el>
+					) : (
+						<el key="hint" tag="div" class="wr-hint">
+							<el key="nav" tag="span" text="← → or click to step" />
+							<el
+								key="p"
+								tag="span"
+								class={deck.paused() ? "on" : ""}
+								text={deck.paused() ? "p ▶ play" : "p ❚❚ pause"}
+							/>
+							<el
+								key="m"
+								tag="span"
+								class={deck.muted() ? "on" : ""}
+								text={deck.muted() ? "m ♪ unmute" : "m ♪ mute"}
+							/>
+							<el
+								key="s"
+								tag="span"
+								class={starred.has(deck.card().id) ? "on" : ""}
+								text={starred.has(deck.card().id) ? "s ★ unstar" : "s ☆ star"}
+							/>
+							<el key="g" tag="span" text={starred.size > 0 ? `g save ${starred.size} as gif` : "g save gif"} />
+							<el key="esc" tag="span" text="esc close" />
+							{at}
+						</el>
+					),
 				];
 			}}
 		</el>

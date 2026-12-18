@@ -34,6 +34,7 @@ import {
 	type Signal,
 	settle,
 	signal,
+	structural,
 	type UiHandlers,
 	type UiNode,
 	untrack,
@@ -343,6 +344,7 @@ export class Transcript {
 		previousGo: "dispose" | "keep" | ReadonlySet<TranscriptBlock>,
 		tail: readonly TranscriptBlock[] = [],
 	): boolean {
+		this.#nativeRuns.checkOrder = true;
 		const shown = this.#shown.take();
 		const head = shown.filter(block => block.head);
 		const previous = shown.filter(block => !block.head);
@@ -394,10 +396,9 @@ export class Transcript {
 
 	/** Mount a block at the end (before the insertion point while one is set); `factory` must build exactly one node. */
 	append(factory: () => JSXNode, options?: BlockOptions): TranscriptBlock {
+		if (this.#insertionPoint) return this.insertBefore(this.#insertionPoint, factory, options);
 		const block = this.#mount(factory, options);
-		const anchor = this.#insertionPoint;
-		if (anchor) this.#blocks.insertBefore(anchor, block);
-		else this.#blocks.push(block);
+		this.#blocks.push(block);
 		return block;
 	}
 
@@ -416,6 +417,7 @@ export class Transcript {
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
+		this.#nativeRuns.checkOrder = true;
 		this.#blocks.retain(block => keep.has(block));
 		if (retired) this.#host?.replayHistory({ preserveDock: true });
 	}
@@ -423,6 +425,7 @@ export class Transcript {
 	/** Mount a block before `anchor` (at the end when it is gone). */
 	insertBefore(anchor: TranscriptBlock, factory: () => JSXNode, options?: BlockOptions): TranscriptBlock {
 		const block = this.#mount(factory, options);
+		this.#nativeRuns.checkOrder = true;
 		this.#blocks.insertBefore(anchor, block);
 		return block;
 	}
@@ -466,6 +469,7 @@ export class Transcript {
 		if (this.staged && this.#blocks.remove(block)) return;
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
+		this.#nativeRuns.checkOrder = true;
 		const removed = (this.staged && this.#parked.remove(block)) || this.#shown.remove(block);
 		if (removed && retired) this.#host?.replayHistory();
 	}
@@ -483,6 +487,7 @@ export class Transcript {
 			.slice(index)
 			.some(entry => this.retired(entry));
 		if (retired && options?.replay === false) return false;
+		this.#nativeRuns.checkOrder = true;
 		this.#blocks.truncate(index);
 		if (retired) this.#host?.replayHistory();
 		return true;
@@ -502,6 +507,7 @@ export class Transcript {
 	/** Remove every block; `history` also clears terminal scrollback (session switch, `/clear`). */
 	clear(options?: { history?: boolean }): void {
 		this.abort();
+		this.#nativeRuns.checkOrder = true;
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();
 		this.#wrappers.clear();
@@ -522,7 +528,9 @@ export class Transcript {
 	 * reused while its run starts with the same block and settles with its
 	 * last member.
 	 */
-	readonly nativeNodes: Accessor<readonly UiNode[]> = () => this.#nativeRuns.nodes(this.#shown.entries());
+	readonly nativeNodes: Accessor<readonly UiNode[]> = structural(previous =>
+		this.#nativeRuns.nodes(this.#shown.entries(), previous),
+	);
 
 	/** Whether the inline document is parked underneath another transcript (reactive). */
 	readonly parked: Accessor<boolean> = this.#cover;
@@ -607,6 +615,11 @@ interface ChunkRuns {
 interface Chunk {
 	readonly blocks: readonly TranscriptBlock[];
 	readonly runs: Accessor<ChunkRuns>;
+	/** Join checkpoint just before the trailing compact run (which may cross several chunks). */
+	joined?: ChunkRuns;
+	nodeCount: number;
+	edgeCount: number;
+	openRun: number;
 	/** The wrappers of its compact runs (held). */
 	wrappers: readonly CompactRun[];
 	readonly dispose: () => void;
@@ -624,55 +637,79 @@ interface Chunk {
 class NativeRuns {
 	readonly #registry: () => Map<UiNode, CompactRun>;
 	readonly #parked: () => ReadonlyMap<UiNode, CompactRun>;
-	#chunks: Chunk[] = [];
-	/** The wrappers of the runs across chunk edges in the last pass. */
-	#edges: readonly CompactRun[] = [];
+	/** Set before any edit other than appending: complete chunks may no longer be in place. */
+	checkOrder = false;
+	readonly #chunks: Chunk[] = [];
+	/** Private join buffers. Only a snapshot of the nodes escapes to readers. */
+	readonly #nodes: UiNode[] = [];
+	readonly #edges: CompactRun[] = [];
 	/** Wrappers a chunk or the edge runs let go of: disposed at the end of the pass unless held again. */
-	#dropped: CompactRun[] = [];
+	readonly #dropped: CompactRun[] = [];
 
 	constructor(registry: () => Map<UiNode, CompactRun>, parked: () => ReadonlyMap<UiNode, CompactRun>) {
 		this.#registry = registry;
 		this.#parked = parked;
 	}
 
-	nodes(blocks: readonly TranscriptBlock[]): UiNode[] {
+	nodes(blocks: readonly TranscriptBlock[], previous: readonly UiNode[] | undefined): readonly UiNode[] {
 		const count = Math.ceil(blocks.length / CHUNK_BLOCKS);
+		let first = count;
 		for (let c = 0; c < count; c++) {
 			const start = c * CHUNK_BLOCKS;
 			const end = Math.min(start + CHUNK_BLOCKS, blocks.length);
-			const chunk = this.#chunks[c];
-			if (chunk && sameRange(chunk.blocks, blocks, start, end)) continue;
-			if (chunk) {
-				this.#hold(chunk.wrappers, NO_WRAPPERS);
-				chunk.dispose();
+			let chunk = this.#chunks[c];
+			if (
+				!chunk ||
+				chunk.blocks.length !== end - start ||
+				(this.checkOrder && !sameRange(chunk.blocks, blocks, start, end))
+			) {
+				if (chunk) {
+					this.#release(chunk.wrappers);
+					chunk.dispose();
+				}
+				chunk = this.#chunk(blocks.slice(start, end));
+				this.#chunks[c] = chunk;
 			}
-			this.#chunks[c] = this.#chunk(blocks.slice(start, end));
+			// Subscribe even to unchanged chunks: a historical block can change packing or settle.
+			const runs = chunk.runs();
+			if (runs !== chunk.joined) {
+				first = Math.min(first, c);
+				chunk.joined = runs;
+			}
 		}
+		this.checkOrder = false;
 		while (this.#chunks.length > count) {
 			const chunk = this.#chunks.pop()!;
-			this.#hold(chunk.wrappers, NO_WRAPPERS);
+			this.#release(chunk.wrappers);
 			chunk.dispose();
 		}
-		const nodes: UiNode[] = [];
-		const edges: CompactRun[] = [];
-		/** First block of the compact run reaching the current chunk; -1 when none does. */
-		let run = -1;
-		for (let c = 0; c < count; c++) {
-			const chunk = this.#chunks[c]!;
-			const runs = chunk.runs();
-			const start = c * CHUNK_BLOCKS;
-			if (runs.head > 0 && run < 0) run = start;
-			if (runs.head === chunk.blocks.length) continue;
-			if (run >= 0) this.#run(blocks, run, start + runs.head, nodes, edges);
-			pushAll(nodes, runs.nodes);
-			run = runs.tail > 0 ? start + chunk.blocks.length - runs.tail : -1;
-		}
-		if (run >= 0) this.#run(blocks, run, blocks.length, nodes, edges);
-		this.#hold(this.#edges, edges);
-		this.#edges = edges;
-		const dropped = this.#dropped;
-		this.#dropped = [];
-		for (const wrapper of dropped) {
+		const prefix = this.#chunks[first - 1];
+		const offset = prefix?.nodeCount ?? 0;
+		const nodes = this.#nodes;
+		nodes.length = offset;
+		const edges = this.#edges;
+		this.#release(edges, prefix?.edgeCount ?? 0);
+		edges.length = prefix?.edgeCount ?? 0;
+		// Edge dependencies live in the chunks, not this join: skipping a prefix must not unsubscribe them.
+		untrack(() => {
+			let run = prefix?.openRun ?? -1;
+			for (let c = first; c < count; c++) {
+				const chunk = this.#chunks[c]!;
+				const runs = chunk.joined!;
+				const start = c * CHUNK_BLOCKS;
+				if (runs.head > 0 && run < 0) run = start;
+				if (runs.head !== chunk.blocks.length) {
+					if (run >= 0) this.#run(blocks, run, start + runs.head, nodes, edges);
+					pushAll(nodes, runs.nodes);
+					run = runs.tail > 0 ? start + chunk.blocks.length - runs.tail : -1;
+				}
+				chunk.nodeCount = nodes.length;
+				chunk.edgeCount = edges.length;
+				chunk.openRun = run;
+			}
+			if (run >= 0) this.#run(blocks, run, blocks.length, nodes, edges);
+		});
+		for (const wrapper of this.#dropped) {
 			if (wrapper.holds > 0) continue;
 			const first = wrapper.blocks[0]!.node;
 			if (this.#parked().get(first) === wrapper) continue;
@@ -680,13 +717,18 @@ class NativeRuns {
 			if (registry.get(first) === wrapper) registry.delete(first);
 			wrapper.dispose();
 		}
-		return nodes;
+		this.#dropped.length = 0;
+		if (previous && previous.length === nodes.length) {
+			let i = offset;
+			while (i < nodes.length && previous[i] === nodes[i]) i++;
+			if (i === nodes.length) return previous;
+		}
+		return nodes.slice();
 	}
 
-	/** Hand the holds of `previous` to `next`; a wrapper let go of is disposed at the pass's end unless held again. */
-	#hold(previous: readonly CompactRun[], next: readonly CompactRun[]): void {
-		for (const wrapper of next) wrapper.holds++;
-		for (const wrapper of previous) {
+	#release(previous: readonly CompactRun[], from = 0): void {
+		for (let i = from; i < previous.length; i++) {
+			const wrapper = previous[i]!;
 			wrapper.holds--;
 			this.#dropped.push(wrapper);
 		}
@@ -697,20 +739,23 @@ class NativeRuns {
 		return createRoot(dispose => {
 			const chunk: Chunk = {
 				blocks,
+				nodeCount: 0,
+				edgeCount: 0,
+				openRun: -1,
 				wrappers: [],
 				dispose,
 				// It may run ahead of the pass (a pass's reader checking its sources): held wrappers are
 				// counted, so the pass disposes only those nothing holds.
 				runs: computed(() => {
 					let head = 0;
-					while (head < blocks.length && blocks[head]!.compact()) head++;
+					while (head < blocks.length && blocks[head]!.compact()) trackEdge(blocks[head++]!);
 					if (head === blocks.length) {
-						this.#hold(chunk.wrappers, NO_WRAPPERS);
+						this.#release(chunk.wrappers);
 						chunk.wrappers = NO_WRAPPERS;
 						return { head, tail: 0, nodes: [] };
 					}
 					let last = blocks.length;
-					while (blocks[last - 1]!.compact()) last--;
+					while (blocks[last - 1]!.compact()) trackEdge(blocks[--last]!);
 					const nodes: UiNode[] = [];
 					const wrappers: CompactRun[] = [];
 					let end = head;
@@ -723,7 +768,7 @@ class NativeRuns {
 						while (blocks[end]!.compact()) end++;
 						this.#run(blocks, start, end, nodes, wrappers);
 					}
-					this.#hold(chunk.wrappers, wrappers);
+					this.#release(chunk.wrappers);
 					chunk.wrappers = wrappers;
 					return { head, tail: blocks.length - last, nodes };
 				}),
@@ -763,9 +808,16 @@ class NativeRuns {
 			wrapper.settled = true;
 			settle(wrapper.node);
 		}
+		wrapper.holds++;
 		used.push(wrapper);
 		nodes.push(wrapper.node);
 	}
+}
+
+/** A chunk must invalidate the join if any member of its open runs changes. */
+function trackEdge(block: TranscriptBlock): void {
+	block.native();
+	isSettled(block.node);
 }
 
 function pushAll<T>(out: T[], items: readonly T[]): void {

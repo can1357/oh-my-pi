@@ -296,6 +296,9 @@ impl HistoryData {
 #[derive(Debug, Default)]
 pub(super) struct Journal {
 	pub entries:    VecDeque<HistoryEvent>,
+	/// Absolute position of the front, even when one write produced many
+	/// entries.
+	pub first:      u64,
 	pub truncated:  bool,
 	output_bytes:   usize,
 	retained_bytes: usize,
@@ -334,6 +337,7 @@ impl Journal {
 			|| self.retained_bytes > HISTORY_BYTES
 		{
 			if let Some(old) = self.entries.pop_front() {
+				self.first += 1;
 				self.output_bytes -= old.data.output_len();
 				self.retained_bytes -= old.data.retained_bytes();
 				self.truncated = true;
