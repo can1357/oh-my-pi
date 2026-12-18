@@ -165,4 +165,41 @@ describe("extension provider registration rollback", () => {
 			authStorage.close();
 		}
 	});
+
+	test("registers model rows with per-row baseUrl, voice and speechFormats", async () => {
+		using tempDir = TempDir.createSync("provider-speech-fields-");
+		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		const providerConfig: ProviderConfig = {
+			baseUrl: "https://gateway.example.invalid/v1",
+			apiKey: "TEST_PROVIDER_API_KEY",
+			models: [
+				{
+					id: "speech-model",
+					name: "Speech Model",
+					api: "openai-speech",
+					kind: "tts",
+					baseUrl: "https://tts.example.invalid/v1",
+					voice: "kore",
+					speechFormats: ["wav"],
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 16_384,
+					maxTokens: 4_096,
+				},
+			],
+		};
+		try {
+			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.json"));
+			modelRegistry.registerProvider("speech-provider", providerConfig, "speech-extension");
+			expect(modelRegistry.find("speech-provider", "speech-model")).toMatchObject({
+				api: "openai-speech",
+				kind: "tts",
+				baseUrl: "https://tts.example.invalid/v1",
+				voice: "kore",
+				speechFormats: ["wav"],
+			});
+		} finally {
+			authStorage.close();
+		}
+	});
 });

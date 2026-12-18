@@ -2708,6 +2708,8 @@ export interface ProviderModelConfig {
 	name: string;
 	/** API type override for this model. */
 	api?: Api;
+	/** Base URL override for this model; defaults to the provider's base URL. */
+	baseUrl?: string;
 	/**
 	 * Catalog kind; omitted means the api's kind (`image` for `openai-images`, …) or `chat`.
 	 * Must be a kind the api serves, as in `models.yml`.
@@ -2737,6 +2739,10 @@ export interface ProviderModelConfig {
 	headers?: Record<string, string>;
 	/** OpenAI compatibility settings. */
 	compat?: ModelSpec<Api>["compat"];
+	/** Speech runners: voice sent when the caller names none. */
+	voice?: Model["voice"];
+	/** Speech runners: the only output formats the endpoint returns. */
+	speechFormats?: Model["speechFormats"];
 }
 
 /** Extension factory function type. Supports both sync and async initialization. */
