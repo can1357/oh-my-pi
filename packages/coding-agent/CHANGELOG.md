@@ -10,6 +10,7 @@
 
 - Changed the default `steeringTarget` setting to `aside`, so messages sent while the agent works are answered right away in a side conversation and only actionable requests steer the active run.
 - Long responses with many encrypted reasoning blocks use less CPU when secret redaction is active ([#23813](https://github.com/can1357/oh-my-pi/pull/23813) by [@DragonFSKY](https://github.com/DragonFSKY)).
+- When `commit.draft()` selects nothing, its summary and the `d.commit()` error name the `await d.take("<glob>")` call that takes every unrecorded path, so the agent commits them without leaving the `commit` namespace.
 
 ### Fixed
 

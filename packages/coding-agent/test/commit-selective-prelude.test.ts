@@ -42,8 +42,8 @@ describe("commit draft output in eval", () => {
 				if (language === "js") expect(await run("console.log(d)")).toBe(printed);
 				const normal = await run('await d.only("*.txt")');
 
-				// The glob leaves the filename unique to the path summary, not the selection report.
-				expect([created, quiet, normal].map(text => text.match(/note\.txt/g)?.length ?? 0)).toEqual([0, 0, 1]);
+				// The glob leaves the path row unique to the summary, not the selection report.
+				expect([created, quiet, normal].map(text => text.match(/· note\.txt/g)?.length ?? 0)).toEqual([0, 0, 1]);
 
 				// Methods returning text: silent prints nothing, otherwise the text prints once.
 				expect(await run(`await d.show(${silent})`)).toBe("");
