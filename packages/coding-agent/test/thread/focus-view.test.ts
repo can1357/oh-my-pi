@@ -222,6 +222,33 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 }
 
 describe("focused view of a worker-homed agent session", () => {
+	it("keeps a reused task's live updates in order when an older job finishes", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		const updates: unknown[] = [];
+		cleanups.push(
+			remote.subscribe(event => {
+				if (event.type === "tool_execution_update") updates.push(event.partialResult.details);
+			}),
+		);
+		await remote.settleInFlightMessagePersistence();
+		await probe.reusedTask("W1", "start");
+		await probe.reusedTask("W1", "progress");
+		await probe.reusedTask("W1", "late-progress");
+		await probe.reusedTask("W1", "late");
+		const jobs = () =>
+			remote.sessionManager.getEntries().flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details));
+		await waitFor(() => jobs().includes("older"));
+		await probe.reusedTask("W1", "complete");
+		await waitFor(() => jobs().includes("newer"));
+		expect(updates).toEqual([
+			{ async: { jobId: "newer", state: "running", type: "task" } },
+			{ async: { jobId: "newer", state: "completed", type: "task" } },
+		]);
+		expect(jobs()).toEqual(["older", "newer"]);
+	}, 60000);
+
 	it("keeps the newest task in the live mirror and its next snapshot when an older job finishes", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});

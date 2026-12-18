@@ -2,7 +2,7 @@
  * Who may call Spotlight, in one place: the auxiliary-model policy gate, clients built on it, and what is known of a
  * session's access without the network. Shaping, `find`, compaction, and `omp spot` all go through these.
  */
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
@@ -21,7 +21,7 @@ export function spotlightAllowed(
 ): boolean {
 	return (
 		(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-		(url === DEFAULT_SPOTLIGHT_URL && sessionProvider === "stencil")
+		(url === stencilCloudUrl("/v1/spotlight") && sessionProvider === "stencil")
 	);
 }
 
