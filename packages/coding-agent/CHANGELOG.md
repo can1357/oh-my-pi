@@ -4,7 +4,7 @@
 
 ### Added
 
-- The npm package ships `dist/tool-views.js`, a standalone `<omp-tool-view>` renderer that hosts such as editor extensions can load to draw tool cards the way omp does.
+- The npm package ships `dist/tool-views.js`, a standalone `<omp-tool-view>` renderer that hosts such as editor extensions can load to draw tool cards the way omp does ([#23346](https://github.com/can1357/oh-my-pi/pull/23346) by [@pasquale95](https://github.com/pasquale95)).
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 
 ### Fixed
