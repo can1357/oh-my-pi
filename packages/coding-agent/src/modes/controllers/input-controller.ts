@@ -3646,7 +3646,11 @@ export class InputController {
 	}
 
 	/** `clipboard`: where an unreadable path falls back to the copied image ({@link #snapshotClipboard}). */
-	async #pasteImagePath(path: string, sink: ImagePasteSink, clipboard: ClipboardReads = this.clipboard): Promise<void> {
+	async #pasteImagePath(
+		path: string,
+		sink: ImagePasteSink,
+		clipboard: ClipboardReads = this.clipboard,
+	): Promise<void> {
 		try {
 			if (isAudioPath(path)) {
 				if (sink.attachAudio) {
