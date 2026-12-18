@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `tools.textToolCalls` (default on). Turn it off to stop text the model writes from becoming a tool call: DeepSeek, Kimi K2 and Qwen-on-Ollama calls written as text, in-band tool calling for models without tool support (`tools.format`), and inline edit recovery. Such a call is then shown as a failed tool call and nothing runs. This recovery is not sound: a call the model repeats from a file, a web page or an image cannot always be told from one it meant.
+- Set `steeringTarget` to `aside` to have messages you send while the agent works answered right away in the agent's voice instead of interrupting it; requests it must act on are passed to it as a steer, and anything still unanswered when it finishes goes to it as you wrote it.
+- `/btw` can look things up with read-only tools (`read`, `grep`, `glob`) when the conversation cannot answer, without touching the main agent's files or state.
+
+### Fixed
+
+- An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
+
+### Changed
+
+- A steering prompt sent from a `/btw` answer (`app.btw.inject`, or steering with the side conversation) shows in the transcript as `btw → main` instead of as your own message.
+
+## [19.8.1] - 2026-12-18
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
@@ -9,6 +25,17 @@
 ### Fixed
 
 - Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+- Pressing Tab with text selected in the composer no longer replaces your selection with the end of a suggestion ([#23301](https://github.com/can1357/oh-my-pi/pull/23301) by [@wolfiesch](https://github.com/wolfiesch))
+- A tool approval or question that arrives while a full-screen report such as `/context` is open no longer takes the keys from it; Esc closes the page, then the prompt gets the keys ([#23280](https://github.com/can1357/oh-my-pi/pull/23280) by [@koeria](https://github.com/koeria)).
+- The browser relay no longer brings Chrome (or Brave) in front of your app when omp brings a tab forward (`Page.bringToFront`, `Target.activateTarget`): the tab is selected in its window without focusing it ([#23227](https://github.com/can1357/oh-my-pi/pull/23227) by [@koeria](https://github.com/koeria)).
+- Editors using the bundled MCP schema now accept server names with colons or single internal spaces ([#23284](https://github.com/can1357/oh-my-pi/pull/23284) by [@callmejie6](https://github.com/callmejie6)).
+- Background `task` subagents now show their short generated label in the task call's rows, as foreground subagents already do, instead of their full assignment ([#23272](https://github.com/can1357/oh-my-pi/pull/23272) by [@connect-kai](https://github.com/connect-kai)).
+- Fullscreen extension views in the terminal keep keyboard focus until closed, then hand it to any waiting question or approval ([#23258](https://github.com/can1357/oh-my-pi/issues/23258), [#23273](https://github.com/can1357/oh-my-pi/pull/23273) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Extension widgets with invalid content, or a factory that throws, now show a warning instead of crashing the session ([#23289](https://github.com/can1357/oh-my-pi/issues/23289), [#23296](https://github.com/can1357/oh-my-pi/pull/23296) by [@azharpratama](https://github.com/azharpratama)).
+- Keys typed ahead of a large or native paste no longer stall Send, and a native paste now places what the clipboard held when you pasted rather than something copied afterwards ([#23218](https://github.com/can1357/oh-my-pi/pull/23218) by [@Xytronix](https://github.com/Xytronix)).
+- `commit.draft()` now selects files that `lsp.formatOnWrite` formatted when several `edit`/`write` calls in one message were batched, instead of holding them for review as rewritten by an unrecorded change ([#23250](https://github.com/can1357/oh-my-pi/issues/23250)).
+- OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
+- Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
 
 ## [19.8.0] - 2026-12-17
 

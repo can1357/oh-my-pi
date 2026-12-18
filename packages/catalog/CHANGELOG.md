@@ -6,13 +6,26 @@
 
 - Added DeepSeek-Flash to `minimax-code` and `minimax-code-cn` (Token Plan / M Plan only; 1M context, 393,216 max output, thinking can be turned off); Token Plan login now validates the key with DeepSeek-Flash ([#22799](https://github.com/can1357/oh-my-pi/pull/22799) by [@SaladDay](https://github.com/SaladDay))
 
+### Removed
+
+- Removed the `stripDeepseekSpecialTokens` compat flag (`strip-deepseek-special-tokens` rule axis); the DeepSeek reply scanner now drops those tokens on every host.
+
+### Changed
+
+- Qwen tool calls written as text are recovered on any provider that speaks Ollama's own API, including ones you define yourself.
+- The Ollama adapter takes its text tool-call grammar from the catalog rules (DeepSeek, Kimi, Qwen) and accepts `compat.streamMarkupHealingPattern`.
+
+## [19.8.1] - 2026-12-18
+
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass
+- The omp pass (`stencil`) default model is now DeepSeek V4.1 Flash instead of Gemini 4 Neon
 
 ### Fixed
 
 - Fixed the omp pass DeepSeek V4.1 Flash context window: 1M tokens instead of 128K
+- Dynamically routed LiteLLM models now use the gateway’s reported cost for streaming Chat Completions, even when the routing alias has no catalog price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23279](https://github.com/can1357/oh-my-pi/pull/23279) by [@callmejie6](https://github.com/callmejie6)).
 
 ## [19.8.0] - 2026-12-17
 
