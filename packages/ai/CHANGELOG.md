@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Requests offering no tool-call markup to defuse are sent untouched, instead of gaining a zero-width space after every character of the system prompt and of replayed edit calls
 - The delta tunnel names a request's route without the path prefix of a server mounted behind a path-routing proxy, instead of every turn being refused and resent over HTTP.
 - The auth-gateway's `/v1/responses` stream no longer repeats a Gemini tool call's thought signature (often tens of KB) in every argument delta; the finished item still carries it for replay.
 - The auth-gateway's `/v1/responses` completed output keeps each streamed tool call's item ID even when the final message adds parts the stream never sent ahead of it.
