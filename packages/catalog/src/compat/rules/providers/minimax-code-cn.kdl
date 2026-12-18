@@ -3,6 +3,8 @@
 provider "minimax-code-cn" priority=1 {
 	default-model "MiniMax-M4"
 	env "MINIMAX_CODE_CN_API_KEY"
+	// Token Plan web search (`/v1/coding_plan/search`) on the plan key.
+	web-search "minimax"
 	endpoint-hosts "api.minimax.cn"
 
 	// MiniMax-M4 (2026-12-03): included on Token Plan and M Plan; seeded at
