@@ -105,14 +105,13 @@ test("overlay routing handles takeovers and restores the queue only through the 
 		const stopCommands = (frames: ToNativeHost[]) =>
 			frames.flatMap(frame => {
 				if (frame.t !== "rpc") return [];
-				const command = JSON.parse(frame.line) as { type: string; id?: string };
-				return command.type === "abort" || command.type === "abort_and_restore_queue" ? [command] : [];
+				return frame.line === RPC_ABORT_LINE || frame.line.includes('"abort_and_restore_queue"') ? [frame.line] : [];
 			});
 		expect(old.tabIds).toEqual([8]);
 		expect(stopCommands(sent[0])).toEqual([]);
 		expect(stopCommands(sent[1])).toEqual([
-			JSON.parse(RPC_ABORT_LINE),
-			{ type: "abort_and_restore_queue", id: "rightful-panel" },
+			RPC_ABORT_LINE,
+			JSON.stringify({ id: "rightful-panel", type: "abort_and_restore_queue" }),
 		]);
 		expect(windows).toEqual([3]);
 		expect(events[0]).toEqual({ event: "overlay", windowId: 3, tabId: 7, action: "open" });

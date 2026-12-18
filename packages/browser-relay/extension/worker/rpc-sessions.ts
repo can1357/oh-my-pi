@@ -80,6 +80,21 @@ export class RpcSessions {
 		return owner === undefined ? undefined : use(owner);
 	}
 
+	/** Give `tabIds` to a running session, taking them from every other running session (as {@link open} does). */
+	async claimTabs(sessionKey: string, tabIds: number[]): Promise<void> {
+		const sessions = await this.list();
+		const info = sessions.find(
+			session => session.sessionKey === sessionKey && !session.exited && this.#live.has(sessionKey),
+		);
+		if (!info) return;
+		for (const other of sessions) {
+			if (!other.exited) other.tabIds = other.tabIds.filter(tabId => !tabIds.includes(tabId));
+		}
+		info.tabIds = [...new Set([...info.tabIds, ...tabIds])];
+		void this.#list.save();
+		this.#changed(sessions);
+	}
+
 	/**
 	 * Start `omp --mode rpc` in `cwd`, continuing the session file `resume` when given; resolves once the host reports
 	 * it running. The new session takes `tabIds` from every other running session.

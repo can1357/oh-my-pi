@@ -218,6 +218,8 @@ export interface PanelRequestMap {
 	/** One rpc JSON command line for the session's `omp --mode rpc` stdin. */
 	rpcSend: [{ sessionKey: string; line: string }, void];
 	rpcClose: [{ sessionKey: string }, void];
+	/** Give `tabIds` to a running rpc session, taking them from every other running session. */
+	rpcClaimTabs: [{ sessionKey: string; tabIds: number[] }, void];
 	rpcSessions: [{}, RpcSessionInfo[]];
 	/** Consume a page overlay's Open in this window and resolve the tab's current RPC owner. */
 	takeOverlayOpen: [{ windowId: number }, RpcSessionInfo | null];

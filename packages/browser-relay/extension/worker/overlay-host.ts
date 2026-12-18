@@ -230,10 +230,11 @@ export function installOverlayEvents(
 		const sessionKey = await sessions.withTabOwner(tabId, session => session.sessionKey);
 		const panel = deps.panelConnected(windowId);
 		if (sessionKey === undefined) {
-			// No RPC owner: the panel that owns a collab chat for this tab may act on
-			// this broadcast, but we cannot confirm delivery. Report false so the
-			// overlay can show the retry hint instead of a false success.
-			if (panel) deps.emit({ event: "overlay", windowId, tabId, action: "stop" });
+			// No RPC owner: broadcast so the panel owning a collab chat for this tab
+			// acts even if the tab moved to a window with no panel (panels showing
+			// other chats ignore it). Delivery can't be confirmed, so report false
+			// and let the overlay show the retry hint instead of a false success.
+			deps.emit({ event: "overlay", windowId, tabId, action: "stop" });
 			return false;
 		}
 		if (panel) {

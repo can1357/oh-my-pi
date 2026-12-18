@@ -636,6 +636,15 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					),
 				);
 				const target = sessionRef.current ?? (await openChatForInput(titleFrom(outgoing.display), promptTabIds));
+				if (target.kind === "rpc" && promptTabIds.length > 0) {
+					// Tabs this prompt adds join the worker's claim before the turn starts,
+					// so overlay Stop routes to this session, not a previous owner.
+					await worker
+						.request("rpcClaimTabs", { sessionKey: target.id, tabIds: promptTabIds })
+						.catch(error =>
+							notify("warning", `Couldn’t claim the prompt’s tabs for overlay routing: ${errorMessage(error)}`),
+						);
+				}
 				target.prompt(composePrompt(blocks, outgoing.text), outgoing.images, { followUp: outgoing.followUp });
 
 				if (outgoing.shortcutIds.length > 0)
