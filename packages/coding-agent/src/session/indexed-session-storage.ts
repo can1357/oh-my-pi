@@ -239,8 +239,18 @@ export class IndexedSessionStorage implements SessionStorage {
 					});
 				}
 				await this.#backend.updateSessionTitle(path, update, mtimeMs);
-				entry.slot.value = update;
-				entry.mtimeMs = mtimeMs;
+				// A lost receipt can leave several possible bodies until readback settles.
+				// A replacement queued after this rename owns its own title.
+				const confirm = (body: IndexEntry | undefined) => {
+					if (!body) return;
+					body.slot.value = update;
+					if (body === entry) body.mtimeMs = mtimeMs;
+				};
+				for (const frame of this.#pendingFrames.get(path) ?? []) {
+					confirm(frame.previous);
+					if (frame.mtimeMs > mtimeMs) return;
+				}
+				confirm(this.#index.get(path));
 			},
 			{ trackDrain: false },
 		);

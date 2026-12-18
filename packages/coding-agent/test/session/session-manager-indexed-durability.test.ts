@@ -509,6 +509,42 @@ describe("SessionManager + indexed backend durability", () => {
 		await manager.close();
 	});
 
+	it("keeps a metadata rename while a replacement awaits readback", async () => {
+		const { backend, storage, manager, sessionFile: file } = await setup(true);
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const original = await storage.readText(file);
+		const replacement = overlayTitleSlotContent(original, { title: "Replacement", source: "user", updatedAt: "t1" });
+		const persist = backend.writeFull.bind(backend);
+		backend.writeFull = async (...args) => {
+			await persist(...args);
+			throw new Error("lost receipt");
+		};
+		const read = backend.readFull.bind(backend);
+		backend.readFull = async path => {
+			const bytes = await read(path);
+			entered.resolve();
+			await resume.promise;
+			return bytes;
+		};
+		const replacing = storage.writeTextAtomic(file, replacement);
+		await entered.promise;
+		let metadata = "";
+		backend.updateSessionTitle = async (_path, update) => {
+			metadata = update.title ?? "";
+		};
+		try {
+			await storage.updateSessionTitle(file, { title: "Renamed", source: "user", updatedAt: "t2" });
+		} finally {
+			resume.resolve();
+		}
+		await replacing;
+		expect(metadata).toBe("Renamed");
+		expect(parseSessionContent(await storage.readText(file)).titleSlot?.title).toBe(metadata);
+		expect(parseSessionContent((await storage.readTextSlices(file, 512, 0))[0]).titleSlot?.title).toBe(metadata);
+		await manager.close();
+	});
+
 	it.each(["append", "failed replacement"])("keeps an in-flight title across a subsequent %s", async operation => {
 		const { backend, storage, manager, sessionFile: file, user } = await setup(true);
 		const entered = Promise.withResolvers<void>();
