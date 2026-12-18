@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -312,6 +313,58 @@ describe("memories runtime", () => {
 			[Effort.High, "none"],
 			[Effort.High, "none"],
 		]);
+	});
+
+	test("dialogue stage1 input sends conversation-only text and its prompt label", async () => {
+		const fx = await createFixture({
+			"memories.stage1Input": "dialogue",
+			"memories.phase1InputTokenLimit": 1000,
+		});
+		const turns = Array.from({ length: 20 }, (_, i) => `dialogue turn ${i}: decision ${i}`);
+		const toolMarker = "TOOL_OUTPUT_ONLY";
+		const rows = [
+			{ type: "session", id: "thread-dialogue", cwd: fx.agentDir },
+			...turns.flatMap((text, i) => [
+				{ type: "message", message: { role: i % 2 ? "assistant" : "user", content: [{ type: "text", text }] } },
+				{
+					type: "message",
+					message: {
+						role: "toolResult",
+						toolName: "bash",
+						content: [{ type: "text", text: `${toolMarker} ${"x".repeat(5000)}` }],
+					},
+				},
+			]),
+		];
+		await Bun.write(
+			path.join(fx.sessionDir, "thread-dialogue.jsonl"),
+			`${rows.map(row => JSON.stringify(row)).join("\n")}\n`,
+		);
+
+		const prompts: string[] = [];
+		vi.spyOn(ai, "completeSimple")
+			.mockImplementationOnce(async (_model, context) => {
+				const message = context.messages[0];
+				if (!message || message.role !== "user") throw new Error("expected stage-1 user prompt");
+				const content = message.content;
+				prompts.push(typeof content === "string" ? content : joinTextContent(content));
+				return answer({ raw_memory: "Raw memory", rollout_summary: "Rollout summary", rollout_slug: null });
+			})
+			.mockImplementationOnce(async () =>
+				answer({ memory_md: "# Memory\n\nBody", memory_summary: "Summary", skills: [] }),
+			);
+
+		fx.start();
+		await settle(fx.whenSettled, "dialogue stage1 pipeline");
+
+		expect(prompts).toHaveLength(1);
+		const prompt = prompts[0];
+		expect(prompt).toContain("Conversation (JSON): what the user and the assistant said");
+		expect(prompt).not.toContain("Persistable response items");
+		expect(prompt).toContain(turns[0]);
+		expect(prompt).toContain(turns[10]);
+		expect(prompt).toContain(turns[19]);
+		expect(prompt).not.toContain(toolMarker);
 	});
 
 	test("phase2 sync prunes stale summaries and preserves raw memory ordering", async () => {

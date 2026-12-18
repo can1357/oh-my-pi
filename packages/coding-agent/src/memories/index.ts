@@ -12,6 +12,7 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
@@ -838,20 +839,30 @@ interface DialogueItem {
 
 type Stage1Item = AgentMessage | DialogueItem;
 
+/** Text of a dialogue message's content; invalid content shapes and blocks are skipped. */
+function dialogueMessageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const blocks: Array<{ type: "text"; text: string }> = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const { type, text } = block as { type?: unknown; text?: unknown };
+		if (type === "text" && typeof text === "string") blocks.push({ type: "text", text });
+	}
+	return joinTextContent(blocks);
+}
+
 /**
  * `dialogue` input keeps what the user and the assistant said to each other. Tool calls, tool
  * results, reasoning, images and system/developer messages are dropped, so a long command output
  * cannot push the conversation out of the stage-1 budget.
  */
-function toDialogueItem(message: AgentMessage): DialogueItem | undefined {
-	if (message.role !== "user" && message.role !== "assistant") return undefined;
-	const { content } = message;
-	const text = (
-		typeof content === "string"
-			? content
-			: content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n")
-	).trim();
-	return text ? { role: message.role, text } : undefined;
+function toDialogueItem(message: unknown): DialogueItem | undefined {
+	if (!message || typeof message !== "object") return undefined;
+	const { role, content } = message as { role?: unknown; content?: unknown };
+	if (role !== "user" && role !== "assistant") return undefined;
+	const text = dialogueMessageText(content).trim();
+	return text ? { role, text } : undefined;
 }
 
 function extractPersistableMessages(payload: string, input: Stage1Input): Stage1Item[] {
@@ -864,12 +875,12 @@ function extractPersistableMessages(payload: string, input: Stage1Input): Stage1
 		if (entry.type !== "message") continue;
 		const maybeMessage = entry.message;
 		if (!maybeMessage || typeof maybeMessage !== "object") continue;
-		const message = maybeMessage as AgentMessage;
 		if (input === "dialogue") {
-			const item = toDialogueItem(message);
+			const item = toDialogueItem(maybeMessage);
 			if (item) messages.push(item);
 			continue;
 		}
+		const message = maybeMessage as AgentMessage;
 		if (!shouldPersistResponseItemForMemories(message)) continue;
 		if (message.role !== "assistant") {
 			messages.push(message);

@@ -68,6 +68,31 @@ describe("stage-1 dialogue input", () => {
 		]);
 	});
 
+	it("skips malformed records and blocks between valid turns", async () => {
+		const filePath = await writeRollout([
+			line({ role: "user", content: "Before the malformed row" }),
+			line({ role: "user" }),
+			line({ role: "user", content: null }),
+			line({ role: "assistant", content: { type: "text", text: "not an array" } }),
+			line({
+				role: "user",
+				content: [
+					null,
+					{ type: "image", data: "aGk=" },
+					{ type: "text", text: 42 },
+					{ type: "text", text: "Kept partial block" },
+				],
+			}),
+			line({ role: "assistant", content: [{ type: "text", text: "After the malformed row" }] }),
+		]);
+
+		expect(JSON.parse(await buildStage1RolloutItems(filePath, 1000, "dialogue"))).toEqual([
+			{ role: "user", text: "Before the malformed row" },
+			{ role: "user", text: "Kept partial block" },
+			{ role: "assistant", text: "After the malformed row" },
+		]);
+	});
+
 	it("fits the whole conversation where the full input is cut down to tool output", async () => {
 		const turns = Array.from({ length: 40 }, (_, i) => `turn ${i}: decision ${i}`);
 		const lines = turns.flatMap((text, i) => [
