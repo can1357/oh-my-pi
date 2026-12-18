@@ -267,7 +267,7 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { BtwController } from "./controllers/btw-controller";
+import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -2753,6 +2753,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
 
 		this.#eventBusUnsubscribers.push(
+			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
+			// abandoned without `agent_end` must not carry into this one.
+			this.session.subscribeRunState(state => {
+				if (state === "running") this.#btwController.beginWorkingRun();
+			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
@@ -2760,6 +2765,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
+					// The run closed: its /btw side topic hands back what it has not judged.
+					if (!this.session.isRunActive)
+						// A stop or a provider failure gives its unjudged messages back, rather than sending them
+						// into the same failure.
+						this.#btwController.endWorkingSpan(
+							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
+						);
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
@@ -8050,7 +8062,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			: undefined;
 	}
 
-	/** Start or stop the Codex-backed realtime voice surface. */
+	/** Start or stop the realtime voice surface. */
 	async handleLiveCommand(): Promise<void> {
 		const blocker = this.#liveStartBlocker();
 		if (blocker) {
@@ -8320,6 +8332,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
 		return this.#btwController.submitFollowUp(question, images);
+	}
+
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
+		return this.#btwController.askWhileWorking(message);
 	}
 
 	canBranchBtw(): boolean {

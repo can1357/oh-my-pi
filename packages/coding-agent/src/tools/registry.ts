@@ -110,6 +110,7 @@ import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
+import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -945,6 +946,8 @@ export function createToolCommandState(
 		// Card rendering reads the same predicate as execution: mounted commands
 		// plus active top-level tools.
 		resolve: name => resolveToolCommand(state, name),
+		mcpNamespaceThreshold: () =>
+			session.restrictToolNames === true ? 0 : cfgMcpNamespaceThreshold.get(session.settings),
 	};
 	return state;
 }

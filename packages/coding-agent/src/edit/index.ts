@@ -1375,7 +1375,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			request.content,
 			signal,
 			Bun.file(request.path),
-			request.lspBatchId ? { id: request.lspBatchId, flush: request.flushLsp } : undefined,
+			request.lspBatchId
+				? {
+						id: request.lspBatchId,
+						flush: request.flushLsp,
+						onFormatted: (formattedFrom, formatted) =>
+							journal(request.path, formatted, before && { text: formattedFrom }),
+					}
+				: undefined,
 			destination => {
 				if (destination !== request.path) return undefined;
 				began = true;
