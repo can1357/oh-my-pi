@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.1] - 2026-12-18
+
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass

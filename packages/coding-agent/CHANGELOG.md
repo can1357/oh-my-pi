@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.1] - 2026-12-18
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
