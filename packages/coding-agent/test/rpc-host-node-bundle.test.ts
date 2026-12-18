@@ -12,6 +12,8 @@ async function bundleForNode(outDir: string): Promise<{ file: string; text: stri
 	const output = await Bun.build({
 		entrypoints: [probe],
 		outdir: outDir,
+		// `.mjs` so Node runs the bundle as ESM without a package.json `type` next to it.
+		naming: "[name].mjs",
 		target: "node",
 		format: "esm",
 		define: { "Bun.stripANSI": "stripVTControlCharacters" },

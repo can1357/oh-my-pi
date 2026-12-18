@@ -8,8 +8,9 @@ const form = parseHtmlForm(
 );
 console.log(
 	JSON.stringify({
-		greeting: isLowSignalTitleInput("hi"),
-		task: isLowSignalTitleInput("\u001b[31mfix the login redirect\u001b[0m"),
+		// Low-signal only once the escapes are stripped, so it fails if the Bun.stripANSI replacement does nothing.
+		greeting: isLowSignalTitleInput("\u001b[31mhi\u001b[0m"),
+		task: isLowSignalTitleInput("fix the login redirect"),
 		answers: formAnswers(form, { pick: "a" }).map(answer => answer.answer),
 	}),
 );
