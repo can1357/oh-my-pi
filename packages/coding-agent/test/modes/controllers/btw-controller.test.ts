@@ -1344,7 +1344,7 @@ describe("BtwController inject", () => {
 		options: { prompt?: Mock<InjectPrompt>; inject?: boolean; native?: boolean; extra?: object } = {},
 	) {
 		const session = injectSession(steeringTurn(), options.prompt, options.extra);
-		const settings = options.inject === false ? {} : { "btw.inject": true };
+		const settings = { "btw.inject": options.inject ?? true };
 		const fixture = await ask({ session, settings, native: options.native, question });
 		return { ...fixture, turn: session.runEphemeralTurn as unknown as Turn, session };
 	}
@@ -1417,28 +1417,27 @@ describe("BtwController inject", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 	});
 
-	it("with btw.inject off or as a collab guest (turns run on the host), neither asks for a block nor sends one", async () => {
-		const off = await steer({ inject: false });
-		const guest = injectSession(steeringTurn());
-		const guestCtx = Object.assign(makeCtx(guest, { "btw.inject": true }), { collabGuest: {} });
-		const guestController = track(new BtwController(guestCtx));
-		await guestController.start(question);
+	it("with btw.inject off, neither asks for an inject block nor sends one", async () => {
+		const { ctx, controller, turn, session } = await steer({ inject: false });
+
+		expect(turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
+		expect(shown(ctx)).not.toContain(BTW_INJECT_LABEL);
+		expect(controller.handleInject()).toBe(false);
+		expect(session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("refuses a collab guest question without running a local turn or prompting main", async () => {
+		const turn = steeringTurn();
+		const session = injectSession(turn);
+		const ctx = Object.assign(makeCtx(session, { "btw.inject": true }), { collabGuest: {} });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.start(question)).toBe(false);
 		await drain();
 
-		for (const { turn, controller, session, ctx } of [
-			off,
-			{
-				turn: guest.runEphemeralTurn as unknown as Turn,
-				controller: guestController,
-				session: guest,
-				ctx: guestCtx,
-			},
-		]) {
-			expect(turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
-			expect(shown(ctx)).not.toContain(BTW_INJECT_LABEL);
-			expect(controller.handleInject()).toBe(false);
-			expect(session.prompt).not.toHaveBeenCalled();
-		}
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("the host runs every turn"));
+		expect(turn).not.toHaveBeenCalled();
+		expect(session.prompt).not.toHaveBeenCalled();
 	});
 
 	it("never injects a focused subagent's side answer into main", async () => {
