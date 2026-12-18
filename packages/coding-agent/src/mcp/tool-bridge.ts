@@ -9,7 +9,7 @@ import type { MCPProgress } from "../tools/mcp-progress";
 import { nameParts, sanitizeMCPToolNamePart } from "./tool-names";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
+import { isJsonSchemaValueValid, normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
@@ -118,12 +118,40 @@ function normalizeToolArgs(value: unknown): MCPToolArgs {
 	return value as MCPToolArgs;
 }
 
-function isUnusedOptionalPlaceholder(value: unknown): boolean {
-	return (
-		value === undefined ||
-		value === "" ||
-		(typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0)
-	);
+/**
+ * Whether the property's schema accepts `""` as an intentional value rather
+ * than a harness placeholder. Validation runs first (#23182): `minLength`, a
+ * `pattern` rejecting `""`, an `enum` without `""`, or a non-string type all
+ * reject `""` exactly like the model-side placeholder pruning does, and a
+ * broken server-supplied pattern flags the schema instead of throwing a
+ * `RegExp` compile error out of argument preparation. Only a schema that
+ * explicitly pins `""` (enum, const, or a matching pattern) turns it into
+ * data; an unconstrained string cannot distinguish a placeholder from an
+ * intentional clear, so `""` stays a dropped placeholder there (#3302).
+ */
+function schemaAcceptsEmptyString(propertySchema: unknown, inputSchema: MCPToolDefinition["inputSchema"]): boolean {
+	if (!isJsonSchemaValueValid(propertySchema, "", inputSchema)) return false;
+	if (!isRecord(propertySchema)) return false;
+	if (Array.isArray(propertySchema.enum)) return propertySchema.enum.includes("");
+	if (propertySchema.const === "") return true;
+	if (typeof propertySchema.pattern === "string" && propertySchema.pattern !== "") {
+		try {
+			return new RegExp(propertySchema.pattern).test("");
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+function isUnusedOptionalPlaceholder(
+	value: unknown,
+	propertySchema: unknown,
+	inputSchema: MCPToolDefinition["inputSchema"],
+): boolean {
+	if (value === undefined) return true;
+	if (value === "") return !schemaAcceptsEmptyString(propertySchema, inputSchema);
+	return (typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0);
 }
 
 function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinition["inputSchema"]): MCPToolArgs {
@@ -133,7 +161,7 @@ function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinitio
 	let cleaned: MCPToolArgs | undefined;
 	const required = new Set(inputSchema.required ?? []);
 	for (const [key, value] of Object.entries(args)) {
-		if (required.has(key) || !Object.hasOwn(properties, key) || !isUnusedOptionalPlaceholder(value)) {
+		if (required.has(key) || !Object.hasOwn(properties, key) || !isUnusedOptionalPlaceholder(value, properties[key], inputSchema)) {
 			continue;
 		}
 		cleaned ??= { ...args };

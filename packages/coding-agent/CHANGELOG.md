@@ -1,5 +1,10 @@
 # Changelog
 
+
+
+### Fixed
+
+- MCP tool calls that pass an optional empty-string argument now keep it only when the server's schema explicitly accepts `""` (enum, const, or a matching pattern); empty strings that the schema rejects — including a non-string property or a broken server-supplied pattern — are still dropped as placeholders and can no longer abort the call ([#23198](https://github.com/can1357/oh-my-pi/pull/23198) by [@koeria](https://github.com/koeria)).
 ## [Unreleased]
 
 ## [19.8.2] - 2026-12-18
