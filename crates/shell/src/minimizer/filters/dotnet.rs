@@ -44,17 +44,19 @@ fn filter_build_like(label: &str, input: &str, exit_code: i32) -> String {
 			// Only short-circuit if no warnings or errors appear after this pair.
 			let has_later_issues = lines[i + 2..].iter().any(|line| {
 				let trimmed = line.trim();
-				let lower = trimmed.to_ascii_lowercase();
-				let is_count_summary = (lower.ends_with("warning(s)") || lower.ends_with("error(s)"))
-					&& trimmed
-						.split_whitespace()
-						.next()
-						.is_some_and(|first| first.chars().all(|c| c.is_ascii_digit()));
-				let is_later_failure = lower.starts_with("failed! ")
-					|| lower.starts_with("failed ")
-					|| lower.starts_with("error ")
-					|| lower.starts_with("warning ");
-				is_count_summary || is_msbuild_diagnostic(trimmed) || is_later_failure
+				primitives::with_ascii_lowercase(trimmed, |lower| {
+					let is_count_summary = (lower.ends_with("warning(s)")
+						|| lower.ends_with("error(s)"))
+						&& trimmed
+							.split_whitespace()
+							.next()
+							.is_some_and(|first| first.chars().all(|c| c.is_ascii_digit()));
+					let is_later_failure = lower.starts_with("failed! ")
+						|| lower.starts_with("failed ")
+						|| lower.starts_with("error ")
+						|| lower.starts_with("warning ");
+					is_count_summary || is_msbuild_diagnostic(trimmed) || is_later_failure
+				})
 			});
 			if !has_later_issues {
 				let noun = if label == "dotnet restore" {
