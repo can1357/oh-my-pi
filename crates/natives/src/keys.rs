@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 
-use napi::{JsString, Result};
+use napi::{Either, JsString, Result};
 use napi_derive::napi;
 use phf::phf_map;
 
@@ -431,10 +431,16 @@ const fn is_symbol_key(cp: i32) -> bool {
 /// Parse terminal input and return a normalized key identifier.
 ///
 /// Returns a key id like "escape" or "ctrl+c", or None if unrecognized.
-#[napi]
-pub fn parse_key(data: JsString, kitty_protocol_active: bool) -> Result<Option<String>> {
+#[napi(ts_return_type = "string | null")]
+pub fn parse_key(
+	data: JsString,
+	kitty_protocol_active: bool,
+) -> Result<Option<Either<&'static str, String>>> {
 	let data = js::utf8(data)?;
-	Ok(parse_key_inner(data.as_bytes(), kitty_protocol_active).map(|key| key.into_owned()))
+	Ok(parse_key_inner(data.as_bytes(), kitty_protocol_active).map(|key| match key {
+		Cow::Borrowed(key) => Either::A(key),
+		Cow::Owned(key) => Either::B(key),
+	}))
 }
 
 /// Check if input matches a legacy escape sequence for the given key name.
