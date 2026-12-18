@@ -43,6 +43,7 @@ import type { MCPLoadResult } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
+import type { MCPManagerApi } from "../mcp/manager";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -425,8 +426,8 @@ export interface AgentSessionConfig {
 	evalBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
-	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */
-	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
+	/** Installs a host-owned MCP manager; see {@link AgentSession.setHostedMcpManager}. */
+	setHostedMcpManager?: (manager: MCPManagerApi | undefined) => void;
 	/** Time-traveling stream-rule manager. */
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */

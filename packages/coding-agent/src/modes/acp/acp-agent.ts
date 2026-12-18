@@ -2101,10 +2101,6 @@ export class AcpAgent implements Agent {
 				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
 			},
 		});
-		// Client-declared servers live in `record.mcpManager`, not the session's
-		// own (ACP sessions run with `enableMCP: false`); read it live so every
-		// reconfiguration's `refreshMCPTools` rebuild renders its instructions.
-		session.setMcpServerInstructionsSource(() => record.mcpManager?.getServerInstructions());
 		try {
 			const unsubscribeEvents = session.subscribe(event => {
 				this.#handleLifetimeEvent(record, event);
@@ -3714,6 +3710,8 @@ export class AcpAgent implements Agent {
 		// that already passed its manager guard could otherwise finish applying a
 		// stale tool set after this reconfiguration installs the new one.
 		await record.mcpRefreshChain;
+		record.mcpManager = undefined;
+		record.session.setHostedMcpManager(undefined);
 		record.mcpRefreshChain = undefined;
 		const configs: MCPConfigMap = {};
 		const sources: MCPSourceMap = {};
@@ -3745,7 +3743,6 @@ export class AcpAgent implements Agent {
 			};
 		}
 		if (Object.keys(configs).length === 0) {
-			record.mcpManager = undefined;
 			await record.session.refreshMCPTools([]);
 			return;
 		}
@@ -3796,6 +3793,7 @@ export class AcpAgent implements Agent {
 		// reconnect hook retries with the fresh credential. The client is told
 		// through a chunk instead of the session refusing to load.
 		record.mcpManager = manager;
+		record.session.setHostedMcpManager(manager);
 		await enqueueMcpToolsRefresh();
 		// The failure chunk is queued, not sent: `#configureMcpServers` runs
 		// inside `#registerPreparedSession`, before the newSession/loadSession
@@ -3876,6 +3874,7 @@ export class AcpAgent implements Agent {
 				logger.warn("Failed to disconnect ACP MCP servers", { error });
 			}
 			record.mcpManager = undefined;
+			record.session.setHostedMcpManager(undefined);
 		}
 		try {
 			await record.session.dispose({ reason });

@@ -3,6 +3,7 @@ import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
 import type { MCPElicitHandler, MCPResourceReadResult } from "../mcp/types";
 import mcpDoc from "../prompts/internal-urls/mcp.md" with { type: "text" };
+import type { ToolSession } from "../tools/registry";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeHost, SchemeSpec } from "./types";
 
 export interface McpResourceReadOptions {
@@ -16,6 +17,23 @@ export interface McpResourceReadOptions {
 	signal?: AbortSignal;
 	/** Puts the server's elicitations to the user; without it the read declares none. */
 	elicit?: MCPElicitHandler;
+}
+
+/** Whether this caller has a manager or may use the process default for MCP resources. */
+export function hasMcpResourceManager(session?: ToolSession): boolean {
+	return (
+		session?.enableMCP !== false &&
+		session?.mcpServers?.length !== 0 &&
+		(session?.mcpManager !== undefined || MCPManager.available())
+	);
+}
+
+/** Resolve resources against the caller's manager, never another session's when MCP is disabled. */
+export async function loadMcpResourceManager(session?: ToolSession): Promise<MCPManagerApi | undefined> {
+	if (session?.enableMCP === false || session?.mcpServers?.length === 0) return undefined;
+	if (session?.mcpManager) return session.mcpManager;
+	const global = await MCPManager.load();
+	return global && scopeMCPManager(global, session?.mcpServers);
 }
 
 function getUriTemplateMatchScore(
@@ -255,9 +273,7 @@ export class McpProtocolHandler implements ProtocolHandler {
 		const scope = context?.session?.mcpServers;
 		// Not found, not an error: `read` takes an opaque `name:rest` that no server serves as a plain path.
 		if (scope?.length === 0) throw new McpResourceNotFoundError("This agent has no MCP servers (`mcp: none`).");
-		const loaded = await MCPManager.load();
-		// A caller limited by its agent's `mcp:` reads only its own servers' resources.
-		const mcpManager = loaded && scopeMCPManager(loaded, scope);
+		const mcpManager = await loadMcpResourceManager(context?.session);
 		if (!mcpManager) {
 			throw new Error("No MCP manager available. MCP servers may not be configured.");
 		}

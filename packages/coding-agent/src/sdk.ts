@@ -1013,11 +1013,7 @@ export interface CreateAgentSessionOptions {
 	/** File-based slash commands. Default: discovered from commands/ directories */
 	slashCommands?: FileSlashCommand[];
 
-	/**
-	 * Enable MCP capabilities. `false` skips MCP discovery and ignores
-	 * `mcpManager`, preventing process-global or inherited MCP access. Default:
-	 * true.
-	 */
+	/** Enable SDK-managed MCP discovery or reuse via `mcpManager`. Defaults to true; hosts can attach their own manager later. */
 	enableMCP?: boolean;
 	/** Existing MCP manager to reuse when MCP is enabled (skips discovery, propagates to toolSession). */
 	mcpManager?: MCPManagerApi;
@@ -4853,18 +4849,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			lock: hintLock,
 		});
-		// Instructions from MCP servers the host connects outside `mcpManager`
-		// (ACP client-declared servers); installed via
-		// `AgentSession.setMcpServerInstructionsSource`.
-		let hostMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
-		/** Live server instructions from the session's own manager and any host source, sorted by server name. */
-		const readMcpServerInstructions = (): Map<string, string> | undefined => {
-			const own = mcpManager?.getServerInstructions();
-			const hosted = hostMcpServerInstructions?.();
-			if (!hosted || hosted.size === 0) return own;
-			if (!own || own.size === 0) return hosted;
-			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
-		};
 		// Last text each CLI prompt file yielded: the first build fails on an unreadable file, a later
 		// rebuild (a mid-save truncation, a moved file) keeps what the model already has.
 		const loadedPromptFiles = new Map<string, string>();
@@ -4981,7 +4965,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `getServerInstructions()` are empty until the background connect
 			// completes; the rebuild that `refreshMCPTools` triggers post-discovery
 			// then picks up the mounted routes and any connected-server instructions.
-			const serverInstructions = readMcpServerInstructions();
+			const serverInstructions = toolSession.mcpManager?.getServerInstructions();
 			// Drive guidance off the auto-learn BUILTINS currently registered (provenance,
 			// not just an active name): a custom/extension tool that merely shares the
 			// name is not built-in, and the settings reconcile adds/removes the built-ins
@@ -6263,7 +6247,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,
 			getMcpServerInstructions: () => {
-				const raw = readMcpServerInstructions();
+				const raw = toolSession.mcpManager?.getServerInstructions();
 				if (!raw || raw.size === 0) return raw;
 				const out = new Map<string, string>();
 				for (const [name, text] of raw) {
@@ -6274,8 +6258,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
-			setMcpServerInstructionsSource: source => {
-				hostMcpServerInstructions = source;
+			setHostedMcpManager: hosted => {
+				if (restrictToolNames || mcpServers?.length === 0) return;
+				toolSession.mcpManager = hosted ? scopeMCPManager(hosted, mcpServers) : mcpManager;
+				toolSession.enableMCP = hosted !== undefined || enableMCP;
 			},
 			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
 			reloadOwnedMcpServers,

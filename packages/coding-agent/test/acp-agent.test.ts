@@ -425,7 +425,7 @@ class FakeAgentSession {
 	setUsageFallbackConfirmer(_confirmer: ((confirmation: UsageFallbackConfirmation) => Promise<boolean>) | undefined) {}
 	setSlashCommands(_commands: unknown[]): void {}
 	setActiveToolsByName(_toolNames: string[]): void {}
-	setMcpServerInstructionsSource(_source: unknown): void {}
+	setHostedMcpManager(_manager: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
 	async reload(): Promise<void> {}
 	async sendCustomMessage(_message: string, _options?: unknown): Promise<void> {}

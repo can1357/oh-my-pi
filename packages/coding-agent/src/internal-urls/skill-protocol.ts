@@ -23,8 +23,7 @@ import {
 	type Skill,
 	type SkillRediscoveryHost,
 } from "../extensibility/skills";
-import { MCPManager, type MCPManagerApi } from "../mcp/manager";
-import { scopeMCPManager } from "../mcp/server-scope";
+import type { MCPManagerApi } from "../mcp/manager";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
 import {
 	buildDirectoryResource,
@@ -33,7 +32,7 @@ import {
 	UrlContainmentError,
 	validateRelativePath,
 } from "./filesystem-resource";
-import { readMcpResource } from "./mcp-protocol";
+import { hasMcpResourceManager, loadMcpResourceManager, readMcpResource } from "./mcp-protocol";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -327,8 +326,6 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			target = await locateSkillTarget(url, context, false);
 		} catch (error) {
 			if (!(error instanceof UnknownSkillError)) throw error;
-			// An agent limited to no MCP server has no resource to fall back to: never wait on MCP startup.
-			if (context?.session?.mcpServers?.length === 0) throw error;
 			// Loaded skills always win; otherwise serve the resource an MCP server advertises under
 			// exactly this URI (Figma's `skill://figma/figma-use/SKILL.md`). Templates stay behind `mcp://`.
 			// A deferred MCP startup that fails cannot change the diagnosis: the skill is still unknown.
@@ -338,7 +335,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			let mcpManager: MCPManagerApi | undefined;
 			try {
 				mcpManager = await withTimeout(
-					MCPManager.load(),
+					loadMcpResourceManager(context?.session),
 					UNKNOWN_SKILL_MCP_WAIT_MS,
 					"MCP startup outlasted the unknown-skill wait",
 					context?.signal,
@@ -350,7 +347,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			}
 			const resource =
 				mcpManager &&
-				(await readMcpResource(scopeMCPManager(mcpManager, context?.session?.mcpServers), url, {
+				(await readMcpResource(mcpManager, url, {
 					exact: true,
 					waitMs: Math.max(0, deadline - Date.now()),
 					signal: context?.signal,
@@ -388,7 +385,9 @@ export class SkillProtocolHandler implements ProtocolHandler {
 				context?.containSkillPaths === true,
 			);
 		} catch (error) {
-			if (error instanceof UnknownSkillError && !options?.localOnly && MCPManager.available()) return null;
+			if (error instanceof UnknownSkillError && !options?.localOnly && hasMcpResourceManager(context?.session)) {
+				return null;
+			}
 			throw error;
 		}
 		return options?.create || target.stats ? target.path : null;

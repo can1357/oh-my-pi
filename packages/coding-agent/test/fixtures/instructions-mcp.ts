@@ -29,6 +29,9 @@ export const SERVER_INSTRUCTIONS =
 /** Default advertised tool; bounded and Context Mode fixture modes replace it. */
 export const TOOL_NAME = "do`thing";
 export const TOOL_RESULT = "MCP_DEFERRED_SMOKE_OK_5c92";
+/** Resource exposed only when this fixture is started with `--resources`. */
+export const MCP_SKILL_URI = "skill://fixture/acp-mcp/SKILL.md";
+export const MCP_SKILL_CONTENT = "ACP MCP resource from the fixture.";
 export const BOUNDED_GUIDANCE_MODE = "--bounded-guidance";
 export const CONTEXT_MODE_NO_INSTRUCTIONS_MODE = "--context-mode-no-instructions";
 const CONTEXT_MODE_TOOL_NAME = "ctx_execute";
@@ -59,14 +62,13 @@ type JsonRpcRequest = {
 
 function buildResult(method: string): Record<string, unknown> {
 	const contextModeWithoutInstructions = process.argv.includes(CONTEXT_MODE_NO_INSTRUCTIONS_MODE);
+	const withResources = process.argv.includes("--resources");
 	switch (method) {
 		case "initialize":
 			return {
 				protocolVersion: "2025-03-26",
 				serverInfo: { name: "instr-fixture", version: "1.0.0" },
-				// Declare only the tools capability so the client never probes
-				// resources/list or prompts/list — keeps the fixture minimal.
-				capabilities: { tools: {} },
+				capabilities: { tools: {}, ...(withResources ? { resources: {} } : {}) },
 				...(contextModeWithoutInstructions ? {} : { instructions: SERVER_INSTRUCTIONS }),
 			};
 		case "tools/list": {
@@ -92,6 +94,12 @@ function buildResult(method: string): Record<string, unknown> {
 		}
 		case "tools/call":
 			return { content: [{ type: "text", text: TOOL_RESULT }], isError: false };
+		case "resources/list":
+			return { resources: [{ uri: MCP_SKILL_URI, name: "ACP MCP resource" }] };
+		case "resources/templates/list":
+			return { resourceTemplates: [] };
+		case "resources/read":
+			return { contents: [{ uri: MCP_SKILL_URI, text: MCP_SKILL_CONTENT }] };
 		default:
 			// `ping` and any other request: a benign empty result keeps the
 			// transport happy without modelling methods the test never exercises.

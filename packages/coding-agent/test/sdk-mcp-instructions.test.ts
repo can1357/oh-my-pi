@@ -330,19 +330,18 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		expect(await renderSection(["alpha", "zeta"])).toBe(lateAlpha);
 	}, 30_000);
 
-	// Regression for #16882: ACP sessions run with `enableMCP: false` and keep client
-	// servers in a host-owned manager whose instructions reach the prompt via the host source.
+	// Regression for #16882: ACP disables SDK discovery but still renders its host's MCP instructions.
 	it("renders instructions from a host-owned manager when the session has no MCP of its own", async () => {
 		const manager = new MCPManager(tempDir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		try {
 			await withSession({ settings: Settings.isolated({}), enableMCP: false }, async session => {
-				session.setMcpServerInstructionsSource(() => manager.getServerInstructions());
 				await manager.connectServers({ demo: server() }, {}, undefined, 0);
+				session.setHostedMcpManager(manager);
 				await session.refreshMCPTools(manager.getTools());
 				expect(promptOf(session)).toContain(INSTRUCTIONS_SECTION);
 				expect(promptOf(session)).toContain(`### demo\n${SERVER_INSTRUCTIONS}`);
 
-				await manager.disconnectAll();
+				session.setHostedMcpManager(undefined);
 				await session.refreshMCPTools([]);
 				expect(promptOf(session)).not.toContain(SERVER_INSTRUCTIONS);
 			});

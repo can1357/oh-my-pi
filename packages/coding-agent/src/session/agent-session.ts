@@ -236,6 +236,7 @@ import type { CompactOptions, ContextUsage } from "../extensibility/extensions/t
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
+import type { MCPManagerApi } from "../mcp/manager";
 import {
 	type BuiltSkillPromptMessage,
 	isSkillListed,
@@ -1661,7 +1662,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#extensionRunner: ExtensionRunner | undefined = undefined;
 	#getEvalPreludes: (() => readonly EvalPreludeDefinition[]) | undefined;
 	#reconcileBrowserMcpFilter: AgentSessionConfig["reconcileBrowserMcpFilter"];
-	#setMcpServerInstructionsSource: AgentSessionConfig["setMcpServerInstructionsSource"];
+	#setHostedMcpManager: AgentSessionConfig["setHostedMcpManager"];
 	#mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 	#promptSkillsSource: readonly Skill[] | undefined;
 	#promptSkills: readonly Skill[] = [];
@@ -3021,7 +3022,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#getEvalPreludes = config.getEvalPreludes;
 		this.#reconcileBrowserMcpFilter = config.reconcileBrowserMcpFilter;
-		this.#setMcpServerInstructionsSource = config.setMcpServerInstructionsSource;
+		this.#setHostedMcpManager = config.setHostedMcpManager;
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
 			agent: this.agent,
@@ -9852,14 +9853,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.refreshMCPTools(mcpTools);
 	}
 
-	/**
-	 * Feeds instructions from MCP servers the host connects outside the session's
-	 * own manager (ACP `session/new.mcpServers`) into the "## MCP Server
-	 * Instructions" prompt section. Takes effect on the next prompt rebuild, which
-	 * {@link refreshMCPTools} triggers when the instructions changed.
-	 */
-	setMcpServerInstructionsSource(source: (() => Map<string, string> | undefined) | undefined): void {
-		this.#setMcpServerInstructionsSource?.(source);
+	/** Attaches a host-owned MCP manager for tools, instructions, resources and subagents, without starting discovery. */
+	setHostedMcpManager(manager: MCPManagerApi | undefined): void {
+		this.#setHostedMcpManager?.(manager);
 	}
 
 	/** Makes turns start or join MCP discovery, with a bounded wait before building their system prompt. */
