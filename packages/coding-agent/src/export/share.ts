@@ -196,6 +196,9 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 	};
 	const addEntry = (entry: SessionEntry): void => {
 		switch (entry.type) {
+			case "replaced_draft":
+				addMessage(entry.message);
+				return;
 			case "message":
 				addMessage(entry.message);
 				return;
@@ -304,6 +307,11 @@ function redactShareEntry(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): SessionEntry {
 	switch (entry.type) {
+		case "replaced_draft":
+			return {
+				...entry,
+				message: redactShareMessage(o, entry.message, sharedRegexSecretValues) as AssistantMessage,
+			};
 		case "message":
 			return { ...entry, message: redactShareMessage(o, entry.message, sharedRegexSecretValues) };
 		case "compaction":

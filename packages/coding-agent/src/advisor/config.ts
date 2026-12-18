@@ -11,14 +11,26 @@ import { collectConfigCandidates } from "./watchdog";
 import {
 	ADVISOR_SESSION_SCOPES,
 	ADVISOR_SYNC_BACKLOG_MODES,
+	ADVISOR_SYNC_END_MODES,
+	ADVISOR_SYNC_TIMEOUT_MAX_MS,
 	type AdvisorConfig,
 	type AdvisorConfigScope,
 	type AdvisorSyncBacklog,
 	type WatchdogConfigDoc,
 } from "./advisor-config-types";
 
-export { ADVISOR_REVIEW_MODES, ADVISOR_SESSION_SCOPES, ADVISOR_SYNC_BACKLOG_MODES } from "./advisor-config-types";
-export type { AdvisorReviewMode, AdvisorSessionScope, AdvisorSyncBacklog } from "./advisor-config-types";
+export {
+	ADVISOR_REVIEW_MODES,
+	ADVISOR_SESSION_SCOPES,
+	ADVISOR_SYNC_BACKLOG_MODES,
+	ADVISOR_SYNC_END_MODES,
+} from "./advisor-config-types";
+export type {
+	AdvisorReviewMode,
+	AdvisorSessionScope,
+	AdvisorSyncBacklog,
+	AdvisorSyncEnd,
+} from "./advisor-config-types";
 /**
  * Runtime health of a single advisor, surfaced in stats and the status line.
  * - `running` — actively processing primary turns
@@ -52,6 +64,8 @@ export interface DiscoveredAdvisors {
 const reviewIntervalSchema = type("1 <= number.integer <= 9007199254740991");
 const syncBacklogSchema = type.enumerated(...ADVISOR_SYNC_BACKLOG_MODES);
 const sessionScopeSchema = type.enumerated(...ADVISOR_SESSION_SCOPES);
+const syncEndSchema = type.enumerated(...ADVISOR_SYNC_END_MODES);
+const syncTimeoutMsSchema = type(`1 <= number.integer <= ${ADVISOR_SYNC_TIMEOUT_MAX_MS}` as const);
 const syncBacklogEntrySchema = type.enumerated(...ADVISOR_SYNC_BACKLOG_MODES, 1, 3, 5);
 const SYNC_BACKLOG_NUMERIC_THRESHOLDS = { 1: "1", 3: "3", 5: "5" } as const;
 
@@ -68,6 +82,8 @@ const advisorEntrySchema = type({
 	"reviewMode?": "'turn' | 'agent-end'",
 	"reviewInterval?": reviewIntervalSchema,
 	"syncBacklog?": syncBacklogEntrySchema,
+	"syncEnd?": syncEndSchema,
+	"syncTimeoutMs?": syncTimeoutMsSchema,
 	"instructions?": "string",
 	"enabled?": "boolean",
 	"maxNotesPerUpdate?": "number",
@@ -241,6 +257,8 @@ export async function discoverAdvisorConfigs(cwd: string, agentDir?: string): Pr
 				reviewMode: entry.reviewMode,
 				reviewInterval: entry.reviewInterval,
 				syncBacklog: entry.syncBacklog === undefined ? undefined : normalizeSyncBacklog(entry.syncBacklog),
+				syncEnd: entry.syncEnd,
+				syncTimeoutMs: entry.syncTimeoutMs,
 				maxNotesPerUpdate:
 					typeof entry.maxNotesPerUpdate === "number" &&
 					Number.isFinite(entry.maxNotesPerUpdate) &&
@@ -333,6 +351,8 @@ export async function loadWatchdogConfigFile(filePath: string): Promise<Watchdog
 		if (a.reviewMode !== undefined) advisor.reviewMode = a.reviewMode;
 		if (a.reviewInterval !== undefined) advisor.reviewInterval = a.reviewInterval;
 		if (a.syncBacklog !== undefined) advisor.syncBacklog = normalizeSyncBacklog(a.syncBacklog);
+		if (a.syncEnd !== undefined) advisor.syncEnd = a.syncEnd;
+		if (a.syncTimeoutMs !== undefined) advisor.syncTimeoutMs = a.syncTimeoutMs;
 		if (a.instructions?.trim()) advisor.instructions = a.instructions;
 		if (a.enabled !== undefined) advisor.enabled = a.enabled;
 		if (typeof a.maxNotesPerUpdate === "number" && Number.isFinite(a.maxNotesPerUpdate) && a.maxNotesPerUpdate >= 1) {
@@ -407,6 +427,14 @@ export function serializeWatchdogConfig(doc: WatchdogConfigDoc): string {
 			if (advisor.syncBacklog !== undefined) {
 				syncBacklogSchema.assert(advisor.syncBacklog);
 				lines.push(`    syncBacklog: ${YAML.stringify(advisor.syncBacklog)}`);
+			}
+			if (advisor.syncEnd !== undefined) {
+				syncEndSchema.assert(advisor.syncEnd);
+				lines.push(`    syncEnd: ${YAML.stringify(advisor.syncEnd)}`);
+			}
+			if (advisor.syncTimeoutMs !== undefined) {
+				syncTimeoutMsSchema.assert(advisor.syncTimeoutMs);
+				lines.push(`    syncTimeoutMs: ${advisor.syncTimeoutMs}`);
 			}
 			if (advisor.instructions?.trim()) {
 				appendYamlString(lines, "    ", "instructions", advisor.instructions);

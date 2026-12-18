@@ -400,7 +400,8 @@ function scanTranscript(
 			continue;
 		}
 
-		if (entry.type !== "message" || !entry.message) continue;
+		// A draft `advisor.syncEnd` replaced was a model request like any reply.
+		if ((entry.type !== "message" && entry.type !== "replaced_draft") || !entry.message) continue;
 		const msg = entry.message;
 
 		if (msg.role === "assistant") {

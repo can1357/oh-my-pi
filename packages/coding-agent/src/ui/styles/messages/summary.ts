@@ -6,16 +6,22 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { SummaryTerm } from "../../transcript/messages/summaries";
 import { expandKeyLabel } from "../../keys/hints";
 import { fillRow, propsOf, termOf } from "./fill";
+
+/** `· ⌃O`: the expansion key after a folded label. */
+export function expandHint(theme: Theme): string {
+	return `${theme.symbols.symbol("sep.dot").trim()} ${expandKeyLabel(theme)}`;
+}
 
 function dividerRow(cx: PaintContext, term: Partial<SummaryTerm>, expandable: boolean): string {
 	const theme = cx.theme;
 	const glyph = term.glyph ? theme.symbols.icon(term.glyph) : "";
 	let label = glyph ? `${glyph} ${term.label ?? ""}` : (term.label ?? "");
 	if (term.warning) label += ` ${theme.fg("warning", theme.symbols.icon("status.warning"))}`;
-	const hint = expandable ? ` ${theme.symbols.symbol("sep.dot").trim()} ${expandKeyLabel(theme)}` : "";
+	const hint = expandable ? ` ${expandHint(theme)}` : "";
 	const remaining = cx.width - visibleWidth(label + hint) - 2;
 	if (remaining < 4) return theme.fg("muted", label);
 	const left = Math.floor(remaining / 2);

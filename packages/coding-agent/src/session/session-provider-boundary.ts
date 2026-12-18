@@ -58,6 +58,8 @@ export interface SessionProviderBoundaryHost {
 	obfuscator(): SecretObfuscator | undefined;
 	/** Tool calls emitted by assistant turns of the current agent run. */
 	runToolCallIds(): ReadonlySet<string>;
+	/** Timestamp (identity) of the draft `advisor.syncEnd` replaced and the live session is rewriting now, if any. */
+	revisingDraftTimestamp(): number | undefined;
 }
 
 /** Owns the transformations at the session/provider boundary. */
@@ -171,6 +173,7 @@ export class SessionProviderBoundary {
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
+			revisingDraftTimestamp: this.#host.revisingDraftTimestamp(),
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		});
 	}
