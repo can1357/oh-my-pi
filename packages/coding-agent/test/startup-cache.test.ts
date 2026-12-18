@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as startupCache from "../src/modes/interactive/startup-cache";
 import { beginStartupComposer } from "../src/modes/startup-composer";
@@ -10,6 +14,7 @@ import { predictedStatusLine, type StatusPrediction } from "../src/modes/interac
 import { effectiveStatusSettings, segmentView } from "../src/ui/status/segments";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/ucodingagen28";
+import { createTestSession } from "./utilities";
 
 const prediction: StatusPrediction = {
 	settings: { preset: "custom", leftSegments: ["pi", "model"], rightSegments: ["context_pct"] },
@@ -72,6 +77,20 @@ describe("startup cache status prediction", () => {
 		expect(store.read("/work/gamma").preferences?.screen).toBe("inline");
 	});
 
+	it("remembers the role painters extensions registered across launches", () => {
+		const store = open();
+		const painters = [
+			{ kind: "card", role: "omp.welcome", prefix: false },
+			{ kind: "card", role: "demo", prefix: true },
+		];
+		store.writeRolePainters("/work/alpha", painters);
+		cache?.close();
+		const reopened = open();
+		expect(reopened.read("/work/alpha").rolePainters).toEqual(painters);
+		// Another project without its own row uses the last recorded set.
+		expect(reopened.read("/work/never-ran").rolePainters).toEqual(painters);
+	});
+
 	it("ignores a stored prediction that names segments the bar does not have", () => {
 		const store = open();
 		store.writeStatus("/work/alpha", {
@@ -132,6 +151,41 @@ describe("interactive mode status prediction", () => {
 		expect(own?.facts.model?.id).toBe("claude-opus-4-5");
 		expect(elsewhere).toBeUndefined();
 	});
+
+	it("records the role painters extensions registered for the next prepaint", async () => {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => pi.registerRolePainter("card", "omp.welcome", () => ({ rows: [] })),
+			h.dir.path(),
+			new EventBus(),
+			runtime,
+			"welcome-painter",
+		);
+		const runner = new ExtensionRunner(
+			[extension],
+			runtime,
+			h.dir.path(),
+			h.session.sessionManager,
+			h.session.modelRegistry,
+		);
+		const fixture = await createTestSession({ inMemory: true, extensionRunner: runner });
+		const term = createModeTerminal({ columns: 120, rows: 24 });
+		const mode = new InteractiveMode(fixture.session, "test", undefined, undefined, undefined, undefined, term.frame);
+		const cache = StartupCache.open(path.join(h.dir.path(), "composer.db"));
+		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
+		try {
+			await mode.init();
+			expect(cache.read(fixture.tempDir).rolePainters).toEqual([
+				{ kind: "card", role: "omp.welcome", prefix: false },
+			]);
+		} finally {
+			mode.stop();
+			await mode.shell.stop();
+			cache.close();
+			term.dispose();
+			await fixture.cleanup();
+		}
+	});
 });
 
 describe("startup frame appearance", () => {
@@ -155,6 +209,59 @@ describe("startup frame appearance", () => {
 		await lease.ready;
 		return { term, lease };
 	}
+
+	it("holds the welcome card for the live session when an extension role painter covers it", async () => {
+		dir = TempDir.createSync("pi-startup-painters-");
+		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
+		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
+		const cwd = dir.path();
+		cache.writeRolePainters(cwd, [{ kind: "card", role: "omp.welcome", prefix: false }]);
+
+		const { term, lease } = await startFrame(cwd);
+		await term.settle();
+		// The prepaint frame runs before any extension exists: the built-in welcome stays off screen.
+		expect(term.screen().join("\n")).not.toContain("vtest");
+
+		// The live session owns the frame and its extension painter: the welcome card appears now.
+		lease.frame.revealWelcome();
+		await term.waitFor(rows => rows.some(row => row.includes("vtest")));
+		await lease.frame.shell.stop();
+		term.dispose();
+	});
+
+	it("holds the welcome card on the first launch when an installed plugin manifest declares the painter", async () => {
+		dir = TempDir.createSync("pi-startup-painters-manifest-");
+		// No startup-cache record yet: the manifest hint is what covers the first launch.
+		await Bun.write(
+			path.join(dir.path(), ".omp", "plugins", "node_modules", "welcome-plugin", "package.json"),
+			JSON.stringify({
+				name: "welcome-plugin",
+				version: "1.0.0",
+				omp: { rolePainters: [{ kind: "card", role: "omp.welcome" }] },
+			}),
+		);
+
+		const { term, lease } = await startFrame(dir.path());
+		await term.settle();
+		expect(term.screen().join("\n")).not.toContain("vtest");
+		lease.frame.revealWelcome();
+		await term.waitFor(rows => rows.some(row => row.includes("vtest")));
+		await lease.frame.shell.stop();
+		term.dispose();
+	});
+
+	it("paints the welcome card in prepaint when no extension covers its role", async () => {
+		dir = TempDir.createSync("pi-startup-painters-none-");
+		cache = StartupCache.open(path.join(dir.path(), "composer.db"));
+		vi.spyOn(startupCache, "sharedStartupCache").mockReturnValue(cache);
+		const cwd = dir.path();
+		cache.writeRolePainters(cwd, [{ kind: "card", role: "demo.other", prefix: true }]);
+
+		const { term, lease } = await startFrame(cwd);
+		await term.waitFor(rows => rows.some(row => row.includes("vtest")));
+		await lease.frame.shell.stop();
+		term.dispose();
+	});
 
 	it("paints the next launch for the background the terminal reported", async () => {
 		dir = TempDir.createSync("pi-startup-appearance-");

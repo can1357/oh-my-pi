@@ -55,6 +55,7 @@ function extension(name: string, handler: (event: BeforeAgentStartEvent) => Prom
 		fileDeleteFallbackHandlers: [],
 		messageRenderers: new Map(),
 		composerShapes: new Map(),
+		rolePainters: [],
 		commands: new Map(),
 		flags: new Map(),
 		shortcuts: new Map(),

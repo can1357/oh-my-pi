@@ -79,8 +79,9 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
-import type { KeyEvent } from "@oh-my-pi/pi-tui";
+import type { KeyEvent, UiKind } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import type { Painter } from "@oh-my-pi/pi-tui/term/paint";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import type { AutocompleteItem, AutocompleteProvider } from "../../autocomplete/autocomplete";
@@ -2493,6 +2494,20 @@ export interface ExtensionAPI {
 	 */
 	registerTodoBackend(definition: TodoBackendDefinition): void;
 
+	/**
+	 * Replace how the terminal draws nodes of `kind` whose `role` prop is `role` (or starts with
+	 * `role.` when `prefix` is set), for example the welcome card (`"card"`, `"omp.welcome"`).
+	 * The painter is an override: it keeps winning when a built-in style registers the same key
+	 * later, so a replacement does not depend on module load order. The interactive UI installs
+	 * the paintings of its active session's extensions (dropped while an extension is suspended
+	 * and removed at shutdown), like composer shapes; headless runners (subagents, `-p`, RPC)
+	 * never install them. It paints in the terminal renderer only (Tern draws its own look).
+	 * Registering a painter keeps the extension eager: startup deferral loads it before the
+	 * first frame paints. Throws for an unknown kind, an empty or untrimmed role, or a painter
+	 * that is not a function.
+	 */
+	registerRolePainter(kind: UiKind, role: string, painter: Painter, options?: { readonly prefix?: boolean }): void;
+
 	// =========================================================================
 	// Actions
 	// =========================================================================
@@ -2897,6 +2912,14 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 	setServiceTier: SetServiceTierHandler;
 }
 
+/** A role painter an extension installed with `registerRolePainter`. */
+export interface RolePainterRegistration {
+	readonly kind: UiKind;
+	readonly role: string;
+	readonly prefix: boolean;
+	readonly painter: Painter;
+}
+
 /** Loaded extension with all registered items. */
 export interface Extension {
 	path: string;
@@ -2915,6 +2938,8 @@ export interface Extension {
 	fileDeleteFallbackHandlers: FileDeleteFallbackHandler[];
 	messageRenderers: Map<string, MessageRenderer>;
 	composerShapes: Map<string, ComposerShape>;
+	/** Role painters registered with `registerRolePainter`, in registration order. */
+	rolePainters: RolePainterRegistration[];
 	/** Backends registered with `registerTodoBackend`, by id; absent until the first one. */
 	todoBackends?: Map<string, TodoBackendDefinition>;
 	commands: Map<string, RegisteredCommand>;

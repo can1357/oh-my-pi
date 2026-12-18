@@ -5,7 +5,9 @@
  * Only a previous load can tell whether an extension's factory registers state
  * that must exist before the first frame: model providers (startup model
  * resolution), keyboard shortcuts (bound once at editor setup), composer shapes
- * (installed at UI init), file-mutation fallbacks (installed at runner init), or
+ * (installed at UI init), role painters (installed when the runner is built, so
+ * the first frame paints with them), file-mutation fallbacks (installed at
+ * runner init), or
  * custom message renderers, assistant reply renderers and link schemes (the
  * first frame replays the transcript with them, and the schemes reach the
  * markdown renderer at UI init), or the todo backend `todo.backend` selects
@@ -23,7 +25,7 @@ import type { Extension } from "./types";
 
 // Bumped whenever canBindAfterStartup counts a new registration, so verdicts recorded without it
 // are not trusted.
-const CACHE_PREFIX = "extension_startup:v3:";
+const CACHE_PREFIX = "extension_startup:v4:";
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface StartupVerdict {
@@ -78,6 +80,7 @@ export function canBindAfterStartup(extension: Extension): boolean {
 		extension.registersProviders !== true &&
 		extension.shortcuts.size === 0 &&
 		extension.composerShapes.size === 0 &&
+		extension.rolePainters.length === 0 &&
 		extension.fileWriteFallbackHandlers.length === 0 &&
 		extension.fileDeleteFallbackHandlers.length === 0 &&
 		extension.assistantTextRenderers.length === 0 &&

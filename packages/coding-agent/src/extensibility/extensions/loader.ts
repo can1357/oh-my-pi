@@ -39,6 +39,9 @@ import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/leg
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
+import type { UiKind } from "@oh-my-pi/pi-tui";
+import type { Painter } from "@oh-my-pi/pi-tui/term/paint";
+import { TSP_KINDS } from "@oh-my-pi/pi-wire";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import { notifyTranscriptPresentersChanged } from "../../session/transcript/transcript-presentation";
@@ -70,6 +73,12 @@ type LoadedExtensionModule = ExtensionFactory | { default?: ExtensionFactory };
 
 /** RFC 3986 scheme syntax, lowercased, two characters at least so `c` cannot capture `C:/` paths. */
 const LINK_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]+$/;
+/** Every node kind a role painter may target: the TSP vocabulary plus the terminal-only `canvas`. */
+const PAINTER_KINDS: ReadonlySet<string> = new Set([...TSP_KINDS, "canvas"]);
+function isUiKind(kind: unknown): kind is UiKind {
+	return typeof kind === "string" && PAINTER_KINDS.has(kind);
+}
+
 /** `todo.backend` ids: safe to print and to type in a config file. */
 const TODO_BACKEND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -374,6 +383,20 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		this.extension.composerShapes.set(id, shape);
 	}
 
+	registerRolePainter(kind: UiKind, role: string, painter: Painter, options?: { readonly prefix?: boolean }): void {
+		if (!isUiKind(kind)) {
+			throw new TypeError(`registerRolePainter: "${String(kind)}" is not a pi-tui node kind`);
+		}
+		if (typeof role !== "string" || role.length === 0 || role !== role.trim()) {
+			throw new TypeError("Role painter role must be a non-empty trimmed string");
+		}
+		if (typeof painter !== "function") {
+			throw new TypeError(`Role painter for "${kind}|${role}" must be a function`);
+		}
+		const prefix = options?.prefix === true;
+		this.extension.rolePainters.push({ kind, role, prefix, painter });
+	}
+
 	registerTodoBackend(definition: TodoBackendDefinition): void {
 		const id = definition.id;
 		if (typeof id !== "string" || !TODO_BACKEND_ID_PATTERN.test(id)) {
@@ -501,6 +524,7 @@ function createExtension(extensionPath: string, resolvedPath: string): Extension
 		fileDeleteFallbackHandlers: [],
 		messageRenderers: new Map(),
 		composerShapes: new Map(),
+		rolePainters: [],
 		commands: new Map(),
 		flags: new Map(),
 		shortcuts: new Map(),

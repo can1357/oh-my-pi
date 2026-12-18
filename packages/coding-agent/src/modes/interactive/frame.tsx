@@ -114,6 +114,12 @@ export interface AppFrameOptions {
 	/** `startup.quiet`: no welcome card. */
 	readonly quiet?: boolean;
 	/**
+	 * Hold the welcome card back until the live session takes the frame ({@link AppFrame.revealWelcome}):
+	 * the prepaint frame starts before extension role painters are installed, so an extension that
+	 * replaces the welcome look ({@link StartupCacheEntry.rolePainters}) gets it painted by the session instead.
+	 */
+	readonly deferWelcome?: boolean;
+	/**
 	 * The welcome intro is due: the interactive mode plays it ({@link AppFrame.playWelcomeIntro})
 	 * or skips it, and the card stays live until then.
 	 */
@@ -209,6 +215,8 @@ export class AppFrame {
 	readonly fullscreenMouse: Signal<boolean> = signal(true);
 	readonly #shape: Signal<string>;
 	readonly #quiet: Signal<boolean>;
+	/** Kept back while the prepaint frame runs before extension role painters exist; cleared by {@link revealWelcome}. */
+	#welcomeDeferred: boolean;
 	/** Tip rolls, latched when the frame is built so the tip stays put for the session. */
 	readonly #rolls: { readonly nag: number; readonly tip: number };
 
@@ -221,6 +229,7 @@ export class AppFrame {
 		this.#rolls = { nag: Math.random(), tip: Math.random() };
 		this.#shape = signal(options.shape);
 		this.#quiet = signal(options.quiet === true);
+		this.#welcomeDeferred = options.deferWelcome === true;
 		this.composer = new Composer({
 			shape: options.shape,
 			vim: options.vim === true,
@@ -595,9 +604,9 @@ export class AppFrame {
 		return renderBlock(preview(shape.statusAttachment), width, { env: staticEnvironment(currentTheme()) }).rows[0];
 	}
 
-	/** The welcome card at the top of the transcript (no-op when shown or quiet). */
+	/** The welcome card at the top of the transcript (no-op when shown, quiet or deferred). */
 	showWelcome(): void {
-		if (this.welcomeBlock || this.#quiet()) return;
+		if (this.welcomeBlock || this.#quiet() || this.#welcomeDeferred) return;
 		// The card sits between blank rows, apart from the screen's top and from what follows.
 		this.welcomeBlock = this.shell.transcript.append(
 			() => {
@@ -631,6 +640,15 @@ export class AppFrame {
 		);
 		// Final once its intro is over: it may retire into scrollback once the transcript outgrows the screen.
 		this.shell.transcript.settle(this.welcomeBlock);
+	}
+
+	/**
+	 * The live session owns the frame (its extension role painters are installed): show the welcome
+	 * card the prepaint deferred, if the frame asked for that.
+	 */
+	revealWelcome(): void {
+		this.#welcomeDeferred = false;
+		this.showWelcome();
 	}
 
 	/** Play the welcome intro: the logo's gradient sweep in a terminal; Tern animates its own mark. */

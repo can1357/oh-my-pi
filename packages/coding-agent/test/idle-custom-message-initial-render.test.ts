@@ -160,6 +160,7 @@ it.each([true, false])("keeps existing transcript blocks when an extension sends
 		getAssistantThinkingRenderers: () => undefined,
 		getAssistantTextRenderers: () => [],
 		getComposerShapes: () => [],
+		getRolePainters: () => [],
 	};
 	Object.defineProperty(created, "extensionRunner", {
 		value: fakeRunner,

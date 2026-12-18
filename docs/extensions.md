@@ -127,6 +127,7 @@ Core methods:
 - `registerTool`, `registerCommand`, `registerShortcut`, `getShortcutConflict`, `registerFlag`
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
+- `registerRolePainter`
 - `setLabel`, `getFlag`
 - `sendMessage`, `sendUserMessage`, `appendEntry`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
@@ -1516,6 +1517,34 @@ A `ComposerShape` contains:
 Every chrome context has `width`, `paddingX`, `theme`, the rounded `box` glyphs, `border(text)` (the state-colored border), `accent(text)`, `surface(text)` (the composer surface, kept across the row's own resets) and, when the composer shows one, the pre-styled `status` content with its `width`. A row context adds the styled `text` (caret included), the `pad` blanks filling it to the content width, this row's `gutter`, `first`, `last` and `overflow` (cells an end-of-row caret took from the right chrome). Every row must occupy exactly `width` visible cells.
 
 The built-in shapes in `packages/coding-agent/src/ui/styles/composer/shapes.ts` are the reference.
+
+## Role painter renderer
+
+`registerRolePainter` replaces how the terminal draws nodes of one kind whose `role` prop matches (or starts with `role.` when `prefix` is set), for example the welcome card (`"card"`, `"omp.welcome"`). Register it from the extension factory. The painter is an override: it keeps winning when a built-in style registers the same key later, so replacing a built-in look does not depend on module load order. An extension that registers a role painter stays eager at startup, so its painter is in place before the first frame paints. The terminal renderer paints with it; Tern draws its own look.
+
+```ts
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+
+export default function (pi: ExtensionAPI) {
+	pi.registerRolePainter("card", "omp.welcome", (_node, cx: PaintContext) => ({
+		rows: [cx.theme.style("strong", "Acme")],
+	}));
+}
+```
+
+The painter receives the node and a `PaintContext` (`width`, `height`, `theme`, `paint`) and returns a block (`{ rows }`). The interactive UI installs the active session's overrides, like composer shapes; headless runners (subagents, print, RPC) never install them. Suspending the extension (a live `disabledExtensions` edit) removes its overrides until it resumes; ending the session restores the built-in looks. The roles extensions replaced are remembered in the startup cache, so the next launch's prepaint frame holds those cards back and the live session paints them with the extension painter installed — no built-in flash. A plugin can cover the very first launch by declaring the same role in its package manifest:
+
+```json
+{
+	"omp": {
+		"extensions": ["./extensions/welcome.ts"],
+		"rolePainters": [{ "kind": "card", "role": "omp.welcome" }]
+	}
+}
+```
+
+The manifest is read as JSON before any module loads; the declaration is a hint for the prepaint frame, and a role declared under `prefix: true` covers its dotted children.
 
 ## Composer hooks
 
