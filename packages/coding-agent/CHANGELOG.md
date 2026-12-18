@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the keyless `web/gdelt` search engine for worldwide news through the GDELT DOC 2.0 API (`omp q --model web/gdelt`, or name it in `modelRoles.web`) ([#22077](https://github.com/can1357/oh-my-pi/pull/22077) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
