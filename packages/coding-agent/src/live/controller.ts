@@ -273,8 +273,10 @@ export class LiveSessionController {
 	#lastTranscript: LiveTranscript | undefined;
 	/** Ends a quiet call after `live.idleStopMinutes`; each sign of use restarts it. */
 	#idleTimer: NodeJS.Timeout | undefined;
-	/** Whether {@link #idleTimer} ended the call. */
-	#endedIdle = false;
+	/** Stops following changes to `live.idleStopMinutes`. */
+	#unlistenIdleStop: (() => void) | undefined;
+	/** Minutes of quiet after which {@link #idleTimer} ended the call. */
+	#endedIdleAfterMinutes: number | undefined;
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
@@ -309,9 +311,9 @@ export class LiveSessionController {
 		return this.#muted;
 	}
 
-	/** Whether the call ended because nothing happened on it for `live.idleStopMinutes`. */
-	get endedIdle(): boolean {
-		return this.#endedIdle;
+	/** Minutes of quiet after which `live.idleStopMinutes` ended the call; undefined when anything else ended it. */
+	get endedIdleAfterMinutes(): number | undefined {
+		return this.#endedIdleAfterMinutes;
 	}
 
 	/**
@@ -374,6 +376,10 @@ export class LiveSessionController {
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
+			// A changed `live.idleStopMinutes` restarts the countdown with the new value; `0` cancels it.
+			this.#unlistenIdleStop = cfgLiveIdleStopMinutes.listen(this.#session.settings, () =>
+				this.#guardEvent(() => this.#restartIdleTimer()),
+			);
 			this.#restartIdleTimer();
 		} catch (cause) {
 			const error = toError(cause);
@@ -653,6 +659,9 @@ export class LiveSessionController {
 		}
 		this.#outputActivity.dispose();
 		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		this.#unlistenIdleStop?.();
+		this.#unlistenIdleStop = undefined;
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		await this.#sendChain;
@@ -661,7 +670,8 @@ export class LiveSessionController {
 		this.#transportAbort.abort();
 
 		const error = this.#failure ?? cleanupError;
-		const reason = error ? "error" : this.#endedIdle ? "idle" : "ended";
+		const endedIdle = this.#endedIdleAfterMinutes !== undefined;
+		const reason = error ? "error" : endedIdle ? "idle" : "ended";
 		logger.info("Live call stopped", { reason, error: error?.message });
 		if (this.#callRecorded) {
 			try {
@@ -671,7 +681,7 @@ export class LiveSessionController {
 					voice: this.#voiceInUse,
 					model: this.#model(),
 					...(error ? { error: error.message } : {}),
-					...(this.#endedIdle ? { reason: "idle" } : {}),
+					...(endedIdle ? { reason: "idle" } : {}),
 				});
 			} catch (cause) {
 				cleanupError ??= toError(cause);
@@ -1182,19 +1192,29 @@ export class LiveSessionController {
 	#restartIdleTimer(): void {
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
-		if (this.#stopped) return;
+		// Only a connected call counts down: a mute or an agent run ending while it connects must not end it.
+		if (this.#stopped || !this.#callRecorded) return;
 		const minutes = cfgLiveIdleStopMinutes.get(this.#session.settings);
-		if (!(minutes > 0)) return;
+		if (minutes > 0) this.#armIdleTimer(minutes, minutes * 60_000);
+	}
+
+	/** Waits out `remainingMs` in steps `setTimeout` can hold, then checks whether the call is idle. */
+	#armIdleTimer(minutes: number, remainingMs: number): void {
+		const delay = Math.min(remainingMs, MAX_TIMER_MS);
 		this.#idleTimer = setTimeout(
-			() => this.#guardEvent(() => this.#idleElapsed()),
-			Math.min(minutes * 60_000, MAX_TIMER_MS),
+			() => this.#guardEvent(() => this.#idleElapsed(minutes, remainingMs - delay)),
+			delay,
 		);
 		this.#idleTimer.unref?.();
 	}
 
-	/** The countdown ran out: end the call unless the agent is working or the voice is speaking or moving. */
-	#idleElapsed(): void {
+	/** A countdown step ran out: keep waiting, or end the call unless the agent works or the voice speaks or moves. */
+	#idleElapsed(minutes: number, remainingMs: number): void {
 		this.#idleTimer = undefined;
+		if (remainingMs > 0) {
+			this.#armIdleTimer(minutes, remainingMs);
+			return;
+		}
 		if (
 			this.#pendingDelegations.length > 0 ||
 			this.#session.isStreaming ||
@@ -1205,8 +1225,8 @@ export class LiveSessionController {
 			this.#restartIdleTimer();
 			return;
 		}
-		this.#endedIdle = true;
-		logger.info("Live call idle; ending it", { minutes: cfgLiveIdleStopMinutes.get(this.#session.settings) });
+		this.#endedIdleAfterMinutes = minutes;
+		logger.info("Live call idle; ending it", { minutes });
 		void this.stop();
 	}
 

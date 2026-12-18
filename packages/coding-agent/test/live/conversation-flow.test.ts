@@ -3,6 +3,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
+import { cfgLiveIdleStopMinutes } from "@oh-my-pi/pi-coding-agent/live/settings";
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
@@ -88,13 +89,14 @@ async function startCall(
 			sdpAnswer: "v=0 answer",
 		};
 	});
+	const settings = Settings.isolated({
+		...(options?.endpoint ? { "live.endpoint": options.endpoint } : {}),
+		...options?.settings,
+	});
 	const session = {
 		modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
 		model: { provider: "openai-codex" },
-		settings: Settings.isolated({
-			...(options?.endpoint ? { "live.endpoint": options.endpoint } : {}),
-			...options?.settings,
-		}),
+		settings,
 		sessionId: "s1",
 		messages: history,
 		get isStreaming() {
@@ -138,6 +140,7 @@ async function startCall(
 	return {
 		controller,
 		closes,
+		settings,
 		/** Resolves with the call's terminal error (undefined for a clean end) once it has stopped. */
 		ended: ended.promise,
 		sent,
@@ -401,17 +404,28 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		vi.useRealTimers();
 	});
 
-	test("a muted call with no speech or agent work hangs up after the configured minutes", async () => {
+	test("an unused call hangs up after the configured minutes and ends cleanly", async () => {
 		vi.useFakeTimers();
 		const call = await startCall([], { settings: { "live.idleStopMinutes": 2 } });
+
+		vi.advanceTimersByTime(2 * MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(2);
+		expect(await call.ended).toBeUndefined();
+		expect(call.closes).toEqual([true]);
+	});
+
+	test("a muted call still hangs up, one period after the mute", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 2 } });
+		vi.advanceTimersByTime(MINUTE);
 		call.controller.toggleMute();
 
 		vi.advanceTimersByTime(2 * MINUTE - 1);
-		expect(call.controller.endedIdle).toBe(false);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);
-		expect(call.controller.endedIdle).toBe(true);
-		expect(await call.ended).toBeUndefined();
-		expect(call.closes).toEqual([true]);
+		expect(call.controller.endedIdleAfterMinutes).toBe(2);
 	});
 
 	test("speech from either side restarts the countdown", async () => {
@@ -423,43 +437,61 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		vi.advanceTimersByTime(MINUTE - 1_000);
 		call.server({ type: "output_transcript.added", item: { text: "Still running." } });
 		vi.advanceTimersByTime(MINUTE - 1);
-		expect(call.controller.endedIdle).toBe(false);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);
-		expect(call.controller.endedIdle).toBe(true);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	});
 
-	test("the call stays up while the agent works on a spoken request and hangs up one period after it answers", async () => {
+	test("an agent run holds the call until one period after it ends", async () => {
 		vi.useFakeTimers();
 		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
 		call.setBusy(true);
+
+		vi.advanceTimersByTime(5 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		call.setBusy(false);
+		call.emit({ type: "agent_end", messages: [] });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a spoken request holds the call until its answer is delivered", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
 		call.delegate("d1", "Run the full test suite");
 
 		vi.advanceTimersByTime(5 * MINUTE);
-		expect(call.controller.endedIdle).toBe(false);
-
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		const answer = assistant("All tests pass.");
 		call.answer(answer);
-		call.setBusy(false);
 		call.emit({ type: "agent_end", messages: [answer] });
 		vi.advanceTimersByTime(MINUTE - 1);
-		expect(call.controller.endedIdle).toBe(false);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);
-		expect(call.controller.endedIdle).toBe(true);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	});
 
-	test("0 keeps the call open", async () => {
+	test("setting 0 mid-call keeps the call open", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 0 } });
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 2 } });
+		vi.advanceTimersByTime(MINUTE);
+		// `Settings.isolated` seeds its values as overrides, so the change goes there too.
+		cfgLiveIdleStopMinutes.override(call.settings, 0);
+		// Setting listeners run in a microtask.
+		await Promise.resolve();
+
 		vi.advanceTimersByTime(24 * 60 * MINUTE);
-		expect(call.controller.endedIdle).toBe(false);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		await call.controller.stop();
 	});
 
-	test("a value past setTimeout's range does not hang up at once", async () => {
+	test("a wait longer than setTimeout can hold keeps the call open past that limit", async () => {
 		vi.useFakeTimers();
 		const call = await startCall([], { settings: { "live.idleStopMinutes": 1e9 } });
-		vi.advanceTimersByTime(24 * 60 * MINUTE);
-		expect(call.controller.endedIdle).toBe(false);
+		vi.advanceTimersByTime(30 * 24 * 60 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		await call.controller.stop();
 	});
 });

@@ -10,7 +10,6 @@ import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
 import {
-	cfgLiveIdleStopMinutes,
 	cfgLiveInputDevice,
 	cfgLiveOutputDevice,
 	cfgLiveSleepPrevention,
@@ -346,8 +345,8 @@ export class LiveCommandController {
 		this.#restoreEditor();
 		if (error) {
 			this.#ctx.showError(error.message);
-		} else if (session.endedIdle) {
-			const minutes = cfgLiveIdleStopMinutes.get(this.#ctx.settings);
+		} else if (session.endedIdleAfterMinutes !== undefined) {
+			const minutes = session.endedIdleAfterMinutes;
 			this.#ctx.showStatus(
 				`Live call ended after ${minutes} ${minutes === 1 ? "minute" : "minutes"} without speech or agent work`,
 			);
