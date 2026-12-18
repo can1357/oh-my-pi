@@ -600,6 +600,78 @@ describe("openai-completions encrypted reasoning traces", () => {
 		}
 	});
 
+	it("keeps both `=` of a split `==` padding in the trace when prose follows in the same delta", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: "rt1.0.QUJDREVGRw=" },
+			{ reasoning: "=plain followup" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			expect.objectContaining({ type: "thinking", thinking: "plain followup" }),
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("ends a single-`=` trace at its padding when the prose that follows starts with `=`", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: "rt1.0.QUJDREU" },
+			{ reasoning: "== 5 is the answer" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: "rt1.0.QUJDREU=", sourceField: "reasoning" },
+			expect.objectContaining({ type: "thinking", thinking: "= 5 is the answer" }),
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("seals a trace that arrives with prose in the same delta instead of rendering the ciphertext", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: `${trace} then more reasoning` },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			expect.objectContaining({ type: "thinking", thinking: " then more reasoning" }),
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("replays mirrored plain reasoning unchanged when a lagging mirror kept the hold alive", async () => {
+		// `reasoning` trails `reasoning_content` by two characters while both look like the start of a trace.
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning_content: "rt1.5" },
+			{ reasoning: "rt1" },
+			{ reasoning_content: " hours" },
+			{ reasoning: ".5 hours" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			expect.objectContaining({ type: "thinking", thinking: "rt1.5 hours" }),
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it.each([
+		["an answer", { content: "x" }, { type: "text", text: "x" }],
+		[
+			"a tool call",
+			{ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "f", arguments: "{}" } }] },
+			expect.objectContaining({ type: "toolCall", name: "f" }),
+		],
+	])(
+		"keeps plain reasoning in its open thinking block when a held fragment flushes at %s",
+		async (_name, next, tail) => {
+			const { result } = await scriptedChat(model, { reasoning: "low" }, [
+				{ reasoning: "abc" },
+				{ reasoning: "r" },
+				next,
+			]);
+			expect(result.content).toEqual([expect.objectContaining({ type: "thinking", thinking: "abcr" }), tail]);
+		},
+	);
+
 	it("reports a truncated trace-only stream as incomplete instead of completing", async () => {
 		const chunk = {
 			id: "chatcmpl-test",

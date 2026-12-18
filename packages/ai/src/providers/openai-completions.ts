@@ -1365,7 +1365,6 @@ const streamOpenAICompletionsOnce = (
 				finishPendingToolCallBlocks();
 			};
 			const appendText = (text: string): void => {
-				flushHeldEncryptedReasoning();
 				if (currentBlock?.type !== "text") {
 					// Leave toolCall blocks pending across text transitions: chunks after
 					// the first typically carry only `index`, so a finished (de-registered)
@@ -1456,6 +1455,9 @@ const streamOpenAICompletionsOnce = (
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
+				// Before the boundary: a hold that was not a trace replays into the
+				// reconciler state its pushes were absorbed under.
+				flushHeldEncryptedReasoning();
 				thinkingStream.boundary(text);
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
@@ -1475,9 +1477,10 @@ const streamOpenAICompletionsOnce = (
 			// fields but are opaque ciphertext, not thinking text. Hold deltas
 			// while they can still be a trace so no fragment renders; a held
 			// trace becomes a `redactedThinking` block (the encoder replays its
-			// data), and held plain text flushes as thinking the moment it stops
-			// matching. Callers pass the already-deduped delta for
-			// cumulative-snapshot hosts, so snapshots feed the hold once.
+			// data). Anything else was a false start: every push the hold absorbed
+			// replays verbatim, so the thinking stream is exactly what it would
+			// have been without the hold. Callers pass the already-deduped delta
+			// for cumulative-snapshot hosts, so snapshots feed the hold once.
 			let heldEncryptedReasoning: string | undefined;
 			// Producer field: the field the held text actually arrived on (the
 			// last field to append new text). It owns mirror reconciliation —
@@ -1492,133 +1495,150 @@ const streamOpenAICompletionsOnce = (
 			// mirrored copy arriving in later frames (same or differently
 			// chunked) is already-covered held text, not a continuation.
 			const heldMirrorOffsets: Partial<Record<ReasoningField, number>> = {};
-			const resetHeldMirrorOffsets = (): void => {
-				for (const key of Object.keys(heldMirrorOffsets)) delete heldMirrorOffsets[key as ReasoningField];
-			};
-			// Hold-shape state, tracked as flags instead of re-testing the whole
+			// The raw `(field, delta)` pushes the hold absorbed, mirrors included.
+			let heldPushes: Array<readonly [ReasoningField, string]> = [];
+			// Hold-shape state, tracked incrementally instead of re-testing the whole
 			// buffer per fragment: concatenation builds a rope, and any regex on it
 			// flattens the entire held text, which makes a long trace quadratic.
-			// `inBody` means the `rt1.<digits>.` header is complete; `padded` means
-			// the base64 padding is (standard base64 cannot continue after `=`).
-			let heldInBody = false;
-			let heldPadded = false;
-			const traceBodyChars = /^[A-Za-z0-9+/=]*$/;
-			// Leading base64 bytes of a delta up to and including its padding: the
-			// trace ends at the padding even when plain text follows in that delta.
-			const tracePaddedPrefix = /^[A-Za-z0-9+/]*={1,2}/;
-			const tracePaddedAt = (text: string): boolean => /={1,2}$/.test(text);
-			const flushHeldEncryptedReasoning = (): void => {
-				const held = heldEncryptedReasoning;
-				const producerField = heldEncryptedReasoningProducerField;
-				const replayField = heldEncryptedReasoningReplayField;
-				if (held === undefined || producerField === undefined) return;
+			// `heldHeaderLength` is the `rt1.<digits>.` header's length once it is
+			// complete. `heldPadRemaining` is how many `=` the padding still takes
+			// once it has started: base64 pads to a multiple of 4, so padding after
+			// 2 mod 4 characters owes `==`, and a delta can end between the two. At
+			// 0 the trace is closed and anything after it is not ciphertext.
+			let heldHeaderLength = 0;
+			let heldPadRemaining: number | undefined;
+			const traceHeader = /^rt1\.\d+\./;
+			const nonBase64Char = /[^A-Za-z0-9+/]/;
+			const clearHeldEncryptedReasoning = (): void => {
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningProducerField = undefined;
 				heldEncryptedReasoningReplayField = undefined;
-				heldInBody = false;
-				heldPadded = false;
-				resetHeldMirrorOffsets();
-				if (isEncryptedReasoningTrace(held)) {
-					thinkingStream.boundary();
-					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
-					currentBlock = undefined;
-					output.content.push({ type: "redactedThinking", data: held, sourceField: replayField ?? producerField });
+				heldPushes = [];
+				heldHeaderLength = 0;
+				heldPadRemaining = undefined;
+				for (const key of Object.keys(heldMirrorOffsets)) delete heldMirrorOffsets[key as ReasoningField];
+			};
+			const flushHeldEncryptedReasoning = (): void => {
+				const held = heldEncryptedReasoning;
+				const producerField = heldEncryptedReasoningProducerField;
+				if (held === undefined || producerField === undefined) return;
+				const pushes = heldPushes;
+				const sourceField = heldEncryptedReasoningReplayField ?? producerField;
+				clearHeldEncryptedReasoning();
+				if (!isEncryptedReasoningTrace(held)) {
+					for (const [field, delta] of pushes) thinkingStream.push(field, delta);
 					return;
 				}
-				thinkingStream.push(producerField, held);
+				thinkingStream.boundary();
+				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
+				currentBlock = undefined;
+				output.content.push({ type: "redactedThinking", data: held, sourceField });
+			};
+			// The part of `delta` that is new to the hold. A field other than the
+			// producer may only repeat held text it has already supplied, or catch up
+			// and extend it.
+			const newHeldText = (held: string, field: ReasoningField, delta: string): string => {
+				if (field === heldEncryptedReasoningProducerField) return delta;
+				const offset = heldMirrorOffsets[field] ?? 0;
+				// Fully mirrored text (including a repeat snapshot once the
+				// offset reaches the held length) carries nothing new; when
+				// the mirror field is the configured reasoning field, adopt
+				// it as the replay field so replay binds there. The producer
+				// field stays put: later fragments on the mirror field must
+				// keep reconciling against their offset.
+				if (held.startsWith(delta, offset) || (offset === held.length && delta === held)) {
+					heldMirrorOffsets[field] = Math.max(offset, Math.min(held.length, offset + delta.length));
+					if (field === model.compat.reasoningContentField) heldEncryptedReasoningReplayField = field;
+					return "";
+				}
+				// What remains is new text from a field that takes over as
+				// producer. The old producer has consumed exactly the held
+				// text, so record that: its next fragment must still dedupe
+				// against the text it already supplied, not against offset 0.
+				if (heldEncryptedReasoningProducerField !== undefined)
+					heldMirrorOffsets[heldEncryptedReasoningProducerField] = held.length;
+				const remaining = held.slice(offset);
+				// Mirror catch-up extending past the held text: only the suffix beyond it is new.
+				return remaining.length > 0 && delta.startsWith(remaining) ? delta.slice(remaining.length) : delta;
+			};
+			// Length of the longest prefix of `text` that continues the trace body:
+			// base64 characters, then exactly the `=` padding their count implies
+			// (`==` after 2 mod 4 characters, `=` after 3 mod 4, none otherwise).
+			// Once that padding is complete the trace is closed, even if more
+			// base64 characters follow. Base64 characters right after an unpadded
+			// trace cannot be told from more ciphertext, so they are absorbed.
+			const takeTraceBody = (text: string, bodyLength: number): number => {
+				let characters = 0;
+				let owed = heldPadRemaining ?? 0;
+				if (heldPadRemaining === undefined) {
+					const stop = text.search(nonBase64Char);
+					characters = stop < 0 ? text.length : stop;
+					const remainder = (bodyLength + characters) % 4;
+					owed = remainder === 2 ? 2 : remainder === 3 ? 1 : 0;
+				}
+				let padding = 0;
+				while (padding < owed && text.startsWith("=", characters + padding)) padding++;
+				if (padding > 0) heldPadRemaining = owed - padding;
+				return characters + padding;
+			};
+			// Absorb the longest prefix of `add` that keeps the held text a trace, or
+			// the start of one. Returns its length; 0 leaves the hold untouched.
+			const extendHeldTrace = (field: ReasoningField, add: string): number => {
+				const held = heldEncryptedReasoning ?? "";
+				let next: string;
+				let taken: number;
+				if (heldHeaderLength === 0) {
+					// Header phase: `held` is at most a short `rt1.<digits>` prefix.
+					next = held + add;
+					const header = traceHeader.exec(next)?.[0];
+					if (header === undefined) {
+						if (!isEncryptedReasoningTracePrefix(next)) return 0;
+						taken = add.length;
+					} else {
+						heldHeaderLength = header.length;
+						const bodyStart = header.length - held.length;
+						taken = bodyStart + takeTraceBody(add.slice(bodyStart), 0);
+						next = next.slice(0, held.length + taken);
+					}
+				} else {
+					taken = takeTraceBody(add, held.length - heldHeaderLength);
+					if (taken === 0) return 0;
+					next = held + add.slice(0, taken);
+				}
+				if (!firstTokenTime) firstTokenTime = performance.now();
+				heldEncryptedReasoning = next;
+				heldEncryptedReasoningProducerField = field;
+				return taken;
 			};
 			const pushReasoningField = (field: ReasoningField, delta: string): void => {
 				if (!encryptedReasoningTrace) {
 					thinkingStream.push(field, delta);
 					return;
 				}
-				const held = heldEncryptedReasoning;
 				let add = delta;
-				if (held !== undefined && field !== heldEncryptedReasoningProducerField) {
-					const offset = heldMirrorOffsets[field] ?? 0;
-					// Fully mirrored text (including a repeat snapshot once the
-					// offset reaches the held length) carries nothing new; when
-					// the mirror field is the configured reasoning field, adopt
-					// it as the replay field so replay binds there. The producer
-					// field stays put: later fragments on the mirror field must
-					// keep reconciling against their offset.
-					if (held.startsWith(add, offset) || (offset === held.length && add === held)) {
-						heldMirrorOffsets[field] = Math.max(offset, Math.min(held.length, offset + add.length));
-						if (field === model.compat.reasoningContentField) heldEncryptedReasoningReplayField = field;
+				if (heldEncryptedReasoning !== undefined) {
+					heldPushes.push([field, delta]);
+					add = newHeldText(heldEncryptedReasoning, field, delta);
+				}
+				// A delta can run past the trace (its padding, then prose; or a second
+				// trace): seal the trace and treat the rest as a fresh delta.
+				while (add) {
+					const holding = heldEncryptedReasoning !== undefined;
+					const taken = extendHeldTrace(field, add);
+					const held = heldEncryptedReasoning;
+					if (held === undefined) {
+						thinkingStream.push(field, add);
 						return;
 					}
-					// What remains is new text from a field that takes over as
-					// producer. The old producer has consumed exactly the held
-					// text, so record that: its next fragment must still dedupe
-					// against the text it already supplied, not against offset 0.
-					if (heldEncryptedReasoningProducerField !== undefined)
-						heldMirrorOffsets[heldEncryptedReasoningProducerField] = held.length;
-					const remaining = held.slice(offset);
-					// Mirror catch-up extending past the held text: only the
-					// suffix beyond it is new.
-					if (remaining.length > 0 && add.startsWith(remaining)) {
-						add = add.slice(remaining.length);
-						if (!add) return;
-					}
-				}
-				if (held !== undefined && heldInBody && !heldPadded) {
-					const tail = traceBodyChars.test(add) ? add : tracePaddedPrefix.exec(add)?.[0];
-					if (tail) {
-						if (!firstTokenTime) firstTokenTime = performance.now();
-						heldEncryptedReasoning = held + tail;
-						heldPadded = tracePaddedAt(tail);
-						heldEncryptedReasoningProducerField = field;
-						const rest = add.slice(tail.length);
-						if (!rest) return;
-						// Padding closed the trace: seal it, then the rest is a fresh delta.
-						flushHeldEncryptedReasoning();
-						pushReasoningField(field, rest);
-						return;
-					}
-				}
-				let next = (held ?? "") + add;
-				if (isEncryptedReasoningTracePrefix(next)) {
-					if (!firstTokenTime) firstTokenTime = performance.now();
-					heldEncryptedReasoning = next;
-					heldInBody = /^rt1\.\d+\./.test(next);
-					heldPadded = heldInBody && tracePaddedAt(next);
-					heldEncryptedReasoningProducerField = field;
-					return;
-				}
-				if (held !== undefined && isEncryptedReasoningTrace(held)) {
-					// A complete trace seals before any non-extending delta —
-					// falling through would render the ciphertext as thinking.
+					if (!holding) heldPushes.push([field, add]);
+					if (taken === add.length) return;
+					const sealed = isEncryptedReasoningTrace(held);
+					// A complete trace seals; anything else was a false start, and the
+					// flush replays every held push, this delta included.
 					flushHeldEncryptedReasoning();
-					next = add;
-					if (isEncryptedReasoningTracePrefix(next)) {
-						if (!firstTokenTime) firstTokenTime = performance.now();
-						heldEncryptedReasoning = next;
-						heldInBody = /^rt1\.\d+\./.test(next);
-						heldPadded = heldInBody && tracePaddedAt(next);
-						heldEncryptedReasoningProducerField = field;
-						return;
-					}
+					if (!sealed) return;
+					add = add.slice(taken);
 				}
-				// The hold was a false start (not a trace). Replay the held prefix
-				// through the reconciler on its producer field, then re-feed each
-				// mirror so its offset is restored: the reconciler drops offsets
-				// when a block starts, and a mirror field that already supplied
-				// the prefix would otherwise re-emit it as new reasoning
-				// (`ready` + `eady`). Only the remainder is new text.
-				const covered = held !== undefined && next.startsWith(held) ? held : undefined;
-				const producer = heldEncryptedReasoningProducerField;
-				const mirrors = Object.keys(heldMirrorOffsets).filter(key => key !== producer) as ReasoningField[];
-				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningProducerField = undefined;
-				heldEncryptedReasoningReplayField = undefined;
-				heldInBody = false;
-				heldPadded = false;
-				resetHeldMirrorOffsets();
-				if (covered && producer !== undefined) {
-					thinkingStream.push(producer, covered);
-					for (const mirror of mirrors) thinkingStream.push(mirror, covered);
-				}
-				thinkingStream.push(field, covered ? next.slice(covered.length) : next);
 			};
 
 			let deepseekStripBuffer = "";
@@ -2001,6 +2021,7 @@ const streamOpenAICompletionsOnce = (
 					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
+						flushHeldEncryptedReasoning();
 						thinkingStream.boundary();
 						const toolCalls = choice.delta.tool_calls;
 						// Pure tool-call responses never emit a text/thinking delta, so
@@ -2044,10 +2065,7 @@ const streamOpenAICompletionsOnce = (
 							}
 
 							if (!block) {
-								if (currentBlock?.type !== "toolCall") {
-									flushHeldEncryptedReasoning();
-									finishCurrentBlock(currentBlock);
-								}
+								if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 								block = {
 									type: "toolCall",
 									id: toolCall.id || "",
@@ -2067,7 +2085,6 @@ const streamOpenAICompletionsOnce = (
 								});
 								if (unkeyedBatchedArrayEntry) unkeyedBatchBlocks[toolCallOffset] = block;
 							} else {
-								flushHeldEncryptedReasoning();
 								// Resuming a pending call after interleaved text/thinking:
 								// close the text/thinking block we drifted into.
 								if (currentBlock !== block && currentBlock && currentBlock.type !== "toolCall") {
@@ -2321,12 +2338,7 @@ const streamOpenAICompletionsOnce = (
 			// the same, because degenerate reasoning is replay garbage (#12525).
 			if (repetitionStop) {
 				output.content = [];
-				heldEncryptedReasoning = undefined;
-				heldEncryptedReasoningProducerField = undefined;
-				heldEncryptedReasoningReplayField = undefined;
-				heldInBody = false;
-				heldPadded = false;
-				resetHeldMirrorOffsets();
+				clearHeldEncryptedReasoning();
 				// The sweep above already closed every block. Clear the handle so the
 				// catch's `finishOpenBlocksOnError` does not re-emit a `thinking_end`
 				// against an index that no longer exists in the emptied content array.

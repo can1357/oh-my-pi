@@ -55,8 +55,8 @@ export function isReasoningField(value: unknown): value is ReasoningField {
  * an assistant turn makes the endpoint decrypt it into the prompt. The trace
  * is opaque — it must never render as thinking text. A trace can split across
  * stream deltas, so the prefix form matches every string that could still
- * become one; held deltas flush as plain thinking as soon as they stop
- * matching. Shape and base64 alphabet (standard, not base64url) follow the
+ * become one; held deltas replay unchanged as plain thinking as soon as they
+ * stop matching. Shape and base64 alphabet (standard, not base64url) follow the
  * Vercel AI SDK SubQ provider (`@ai-sdk/subquadratic`) trace regex; padding
  * is capped at `={0,2}` so a sealed trace cannot absorb following text.
  */
