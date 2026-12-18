@@ -67,7 +67,8 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 		webSearch === "codex" ||
 		webSearch === "xai" ||
 		webSearch === "openrouter" ||
-		webSearch === "openai"
+		webSearch === "openai" ||
+		webSearch === "groq"
 	) {
 		model.webSearch = webSearch;
 	}
