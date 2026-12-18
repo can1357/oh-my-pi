@@ -1,4 +1,11 @@
-import type { Shell, ShellDeadline, ShellJobEvent, ShellJobExit, ShellJobInfo } from "@oh-my-pi/pi-natives";
+import {
+	PipeStreams,
+	type Shell,
+	type ShellDeadline,
+	type ShellJobEvent,
+	type ShellJobExit,
+	type ShellJobInfo,
+} from "@oh-my-pi/pi-natives";
 import { formatDuration, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	AsyncJobError,
@@ -7,9 +14,16 @@ import {
 	type AsyncJobFilter,
 	type AsyncJobManagerApi,
 } from "../async/job-manager";
-import { jobOutputSources, primaryOutputSource, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
+import {
+	jobOutputSources,
+	type JobStreamSource,
+	primaryOutputSource,
+	RESULT_TAIL_LINES,
+	shellJobOutputs,
+} from "../async/job-output";
 import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../async/notify";
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
+import { runsInSandboxHost } from "../sandbox/shell-client";
 import type { ToolSession } from "../tools/registry";
 import { formatTimeoutNotice } from "../tools/details/bash";
 import { ToolError } from "../tools/tool-errors";
@@ -123,7 +137,16 @@ interface Transport {
 	readonly pending: Map<number, ShellJobEvent>;
 }
 const kTransport = Symbol("shell.jobTransport");
-type ObservedShell = Shell & { [kTransport]?: Transport };
+/** The tracked-unit surface the controller drives: a native Shell, or a SandboxedShell's mirror of one. */
+export type ShellJobHost = Pick<
+	Shell,
+	"onJobEvent" | "jobExit" | "cancelJob" | "releaseJob" | "watchJobOutput" | "heldProcesses"
+> & {
+	jobStreams(token: number): JobStreamSource | null;
+	/** Its units run inside the OS sandbox: their pids are never adopted as services. */
+	readonly contained?: true;
+};
+type ObservedShell = ShellJobHost & { [kTransport]?: Transport };
 /** A session shell may serve both observed tool calls and unobserved user commands. */
 export function hasShellJobTransport(shell: ObservedShell): boolean {
 	return shell[kTransport] !== undefined;
@@ -183,12 +206,12 @@ function exitText(exit: ShellJobExit): string {
 }
 
 export class ShellJobController {
-	readonly #published = new Map<Shell, Map<number, PublishedShellJob>>();
-	readonly #launches = new Map<Shell, ShellJobLaunch>();
+	readonly #published = new Map<ShellJobHost, Map<number, PublishedShellJob>>();
+	readonly #launches = new Map<ShellJobHost, ShellJobLaunch>();
 
 	constructor(readonly manager: AsyncJobManagerApi) {}
 
-	admit(shell?: Shell, launch?: ShellJobLaunch): ShellJobAdmission {
+	admit(shell?: ShellJobHost, launch?: ShellJobLaunch): ShellJobAdmission {
 		// Simultaneous roots each get the currently free slots. Reserving them all here would
 		// starve every fork of a busy shell until its foreground command finished.
 		if (shell && launch) {
@@ -204,7 +227,7 @@ export class ShellJobController {
 	}
 
 	publish(
-		shell: Shell,
+		shell: ShellJobHost,
 		jobs: readonly ShellJobInfo[],
 		launch: ShellJobLaunch,
 		admission: ShellJobAdmission,
@@ -217,7 +240,7 @@ export class ShellJobController {
 	}
 
 	#publish(
-		shell: Shell,
+		shell: ShellJobHost,
 		jobs: readonly ShellJobInfo[],
 		launch: ShellJobLaunch,
 		deadlineAt: number | undefined,
@@ -355,13 +378,13 @@ export class ShellJobController {
 				process: {
 					command,
 					cwd: launch.sanitize?.(launch.cwd) ?? launch.cwd,
-					adoptablePid: info.pid,
+					adoptablePid: shell.contained ? undefined : info.pid,
 					pids: () =>
 						shell
 							.heldProcesses()
 							.filter(p => p.job === token)
 							.map(p => p.pid),
-					streams: launch.sanitize ? undefined : streams,
+					streams: launch.sanitize || !(streams instanceof PipeStreams) ? undefined : streams,
 				},
 			},
 		);
@@ -442,7 +465,7 @@ export class ShellJobController {
 		return published;
 	}
 
-	discard(shell: Shell, jobs: readonly ShellJobInfo[]): void {
+	discard(shell: ShellJobHost, jobs: readonly ShellJobInfo[]): void {
 		this.#release(shell, jobs, true);
 	}
 
@@ -471,6 +494,13 @@ export class ShellJobController {
 
 	/** Transfer only after the daemon acknowledged this exact pid. Never signal that unit again. */
 	prepareAdoption(pid: number, filter: AsyncJobFilter): (() => string | undefined) | undefined {
+		const shells = [...this.#published.keys(), ...this.#launches.keys()];
+		// The mirror of held externals lags the host's; ancestry also covers the processes no shell holds.
+		if (
+			shells.some(shell => shell.contained && shell.heldProcesses().some(p => p.pid === pid)) ||
+			runsInSandboxHost(pid)
+		)
+			throw new ToolError(`pid ${pid} runs inside the OS sandbox; services cannot run there`);
 		for (const job of this.manager.getRunningJobs()) {
 			if (job.origin !== "shellChild" || !job.process?.pids().includes(pid)) continue;
 			if (job.ownerId !== filter.ownerId) throw new ToolError(`pid ${pid} belongs to another agent's shell job`);

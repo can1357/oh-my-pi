@@ -5,6 +5,7 @@
  */
 import * as natives from "@oh-my-pi/pi-natives";
 import { ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { containedGrep } from "../../sandbox/file-access";
 import { countOccurrences } from "./text";
 
 export interface GrepIndex {
@@ -51,7 +52,7 @@ export async function grepIndex(
 	if (keywords.length === 0) return index;
 	const { perFileKw } = index;
 	const signal = ptree.combineSignals(options.signal, options.budgetMs);
-	const scan = natives.grep({
+	const scan = containedGrep({
 		pattern: keywords.map(escapeRegex).join("|"),
 		path: root,
 		ignoreCase: true,

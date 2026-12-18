@@ -12,7 +12,13 @@ import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
-import { createSourceMeta, expandEnvVarsDeep, parseMcpPlatforms, parseRequestIdFormat } from "./helpers";
+import {
+	createSourceMeta,
+	expandEnvVarsDeep,
+	parseMcpPlatforms,
+	parseMCPSandboxOptions,
+	parseRequestIdFormat,
+} from "./helpers";
 
 const PROVIDER_ID = "mcp-json";
 const DISPLAY_NAME = "MCP Config";
@@ -33,6 +39,8 @@ interface MCPConfigFile {
 			args?: string[];
 			env?: Record<string, string>;
 			cwd?: string;
+			sandbox?: boolean;
+			sandboxNetwork?: "allowlist" | "deny" | "allow";
 			url?: string;
 			headers?: Record<string, string>;
 			auth?: {
@@ -106,6 +114,9 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 			if (platforms === undefined && serverConfig.platforms !== undefined) {
 				logger.warn("MCP server has invalid 'platforms' value, ignoring", { name, value: serverConfig.platforms });
 			}
+			const sandboxOptions = parseMCPSandboxOptions(serverConfig, (field, value) =>
+				logger.warn(`MCP server has invalid '${field}' value, ignoring`, { name, value }),
+			);
 
 			const server: MCPServer = {
 				name,
@@ -118,6 +129,7 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 				args: serverConfig.args,
 				env: serverConfig.env,
 				cwd: serverConfig.cwd,
+				...sandboxOptions,
 				url: serverConfig.url,
 				headers: serverConfig.headers,
 				auth: serverConfig.auth,

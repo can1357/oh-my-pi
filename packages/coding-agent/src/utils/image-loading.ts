@@ -1,4 +1,3 @@
-import * as fs from "node:fs/promises";
 import {
 	MAX_IMAGE_INPUT_BYTES,
 	SUPPORTED_INPUT_IMAGE_MIME_TYPES,
@@ -7,10 +6,11 @@ import {
 	InvalidImageDataError,
 	imageDecodeFailureReason,
 } from "./image-input";
+import { containedFileAccess, peekReadableFile, readFileBytes } from "../sandbox/file-access";
 import * as path from "node:path";
 import type { Context, ImageContent, Message, Model, ProviderPayload, TextContent } from "@oh-my-pi/pi-ai";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
-import { $which, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils";
+import { $which, IMAGE_METADATA_HEADER_BYTES, isRecord, logger, parseImageMetadata } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { noteBlobSourceFile } from "../session/blob-store";
 import { resolveReadPath } from "../tools/path-utils";
@@ -376,7 +376,7 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 	const resolvedPath = options.resolvedPath ?? (await resolveReadPath(options.path, options.cwd));
 	const metadata = options.detectedMimeType
 		? { mimeType: options.detectedMimeType }
-		: await readImageMetadata(resolvedPath);
+		: await peekReadableFile(resolvedPath, IMAGE_METADATA_HEADER_BYTES, parseImageMetadata);
 	const mimeType = metadata?.mimeType;
 	if (!mimeType) return null;
 
@@ -385,7 +385,7 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 		throw new ImageInputTooLargeError(stat.size, maxBytes);
 	}
 
-	const inputBuffer = await fs.readFile(resolvedPath);
+	const inputBuffer = await readFileBytes(resolvedPath);
 	const data = inputBuffer.toBase64();
 	const loaded = await loadInMemoryImageInput({
 		image: { type: "image", data, mimeType },
@@ -396,8 +396,9 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 		maxBytes,
 		excludeWebP: options.excludeWebP,
 	});
-	// Kept unchanged: a terminal drawing the image may load it from the file itself.
-	if (loaded.data === data) noteBlobSourceFile(inputBuffer, resolvedPath, stat);
+	// Kept unchanged and read in-process: a terminal drawing the image may load it from the file itself.
+	// A contained read never vouches for the path: the terminal would reopen it uncontained.
+	if (loaded.data === data && !containedFileAccess()) noteBlobSourceFile(inputBuffer, resolvedPath, stat);
 	return loaded;
 }
 
@@ -413,7 +414,7 @@ export async function loadSvgImageInput(options: LoadImageInputOptions): Promise
 		throw new ImageInputTooLargeError(stat.size, maxBytes);
 	}
 
-	const source = await fs.readFile(resolvedPath);
+	const source = await readFileBytes(resolvedPath);
 	if (source.byteLength > maxBytes) {
 		throw new ImageInputTooLargeError(source.byteLength, maxBytes);
 	}
@@ -505,7 +506,7 @@ export async function loadTranscodedImageInput(
 	}
 	let png: Uint8Array;
 	try {
-		png = await new Bun.Image(await Bun.file(resolvedPath).bytes()).png().bytes();
+		png = await new Bun.Image(await readFileBytes(resolvedPath)).png().bytes();
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
 		throw new InvalidImageDataError(resolvedPath, options.detectedMimeType, reason);

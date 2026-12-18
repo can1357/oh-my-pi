@@ -31,6 +31,13 @@ import type { Skill, SkillFrontmatter } from "../capability/skill";
 import type { CustomTool } from "../capability/tool";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
 import type { MCPRequestIdFormat } from "../mcp/types";
+import {
+	currentSandboxCreated,
+	type SandboxCreatedEntry,
+	sandboxCreatedRevision,
+	sandboxCreatedSkip,
+} from "../sandbox/ledger";
+import type { SandboxNetworkMode } from "../sandbox/types";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { normalizeToolNames } from "../tools/builtin-names";
@@ -123,6 +130,23 @@ export function parseMcpPlatforms(value: unknown): NodeJS.Platform[] | undefined
 		return undefined;
 	}
 	return value as NodeJS.Platform[];
+}
+
+/**
+ * Parse the MCP stdio sandbox opt-in (`sandbox`, `sandboxNetwork`). Invalid values are dropped
+ * (the server then runs uncontained / with the `"allow"` default) and reported through `warn`.
+ */
+export function parseMCPSandboxOptions(
+	raw: { sandbox?: unknown; sandboxNetwork?: unknown },
+	warn: (field: "sandbox" | "sandboxNetwork", value: unknown) => void,
+): { sandbox?: boolean; sandboxNetwork?: SandboxNetworkMode } {
+	const result: { sandbox?: boolean; sandboxNetwork?: SandboxNetworkMode } = {};
+	if (typeof raw.sandbox === "boolean") result.sandbox = raw.sandbox;
+	else if (raw.sandbox != null) warn("sandbox", raw.sandbox);
+	const network = raw.sandboxNetwork;
+	if (network === "allowlist" || network === "deny" || network === "allow") result.sandboxNetwork = network;
+	else if (network != null) warn("sandboxNetwork", network);
+	return result;
 }
 
 /**
@@ -1316,7 +1340,11 @@ export function listClaudePluginRoots(
 /** {@link listClaudePluginRoots}; with `revalidate`, a cached result whose registry files changed is read again. */
 async function readPluginRoots(home: string, cwd: string | undefined, revalidate: boolean): Promise<PluginRootsResult> {
 	const { ompRegistryPath, resolvedProjectPath, files } = await resolvePluginRegistryFiles(home, cwd);
-	const cacheKey = `${ompRegistryPath}:${resolvedProjectPath ?? ""}`;
+	// One ledger read per enumeration; its revision, taken with it before any await, keys the cache so a
+	// path ledgered later (even while this enumeration reads the registries) is not served from it.
+	const ledger = currentSandboxCreated();
+	const ledgerRevision = sandboxCreatedRevision();
+	const cacheKey = `${ompRegistryPath}:${resolvedProjectPath ?? ""}:${ledgerRevision}`;
 	const cached = pluginRootsCache.get(cacheKey);
 	if (cached) {
 		if (!revalidate || !(await isStaleRootsEntry(cached))) return cached.result;
@@ -1332,7 +1360,7 @@ async function readPluginRoots(home: string, cwd: string | undefined, revalidate
 	// Cache the in-flight promise so concurrent callers share one computation.
 	const result = (async () => {
 		await signatures;
-		const loaded = await loadClaudePluginRoots(ompRegistryPath, resolvedProjectPath);
+		const loaded = await loadClaudePluginRoots(ompRegistryPath, resolvedProjectPath, cwd, ledger);
 		await recordRegisteredPluginRoots(loaded.roots);
 		return loaded;
 	})();
@@ -1349,13 +1377,14 @@ async function readPluginRoots(home: string, cwd: string | undefined, revalidate
 /**
  * Append a registry's enabled installs to `into` as OMP plugin roots, warning on malformed IDs and
  * entries. `scope` pins every root's scope (else each entry's own, default user);
- * `dedupeInstallPaths` skips an installPath already listed under the same ID.
+ * `dedupeInstallPaths` skips an installPath already listed under the same ID; `skip` drops an
+ * installPath outright.
  */
 function pushRegistryRoots(
 	registry: ClaudePluginsRegistry,
 	into: ClaudePluginRoot[],
 	warnings: string[],
-	options: { scope?: "project"; dedupeInstallPaths: boolean },
+	options: { scope?: "project"; dedupeInstallPaths: boolean; skip?: (installPath: string) => boolean },
 ): void {
 	for (const [pluginId, entries] of Object.entries(registry.plugins)) {
 		if (!Array.isArray(entries) || entries.length === 0) continue;
@@ -1372,6 +1401,7 @@ function pushRegistryRoots(
 				continue;
 			}
 			if (entry.enabled === false) continue;
+			if (options.skip?.(entry.installPath)) continue;
 			if (options.dedupeInstallPaths && into.some(r => r.id === pluginId && r.path === entry.installPath)) continue;
 			into.push({
 				id: pluginId,
@@ -1389,6 +1419,8 @@ function pushRegistryRoots(
 async function loadClaudePluginRoots(
 	ompRegistryPath: string,
 	resolvedProjectPath: string | null,
+	cwd: string | undefined,
+	ledger: readonly SandboxCreatedEntry[],
 ): Promise<PluginRootsResult> {
 	const roots: ClaudePluginRoot[] = [];
 	const warnings: string[] = [];
@@ -1412,7 +1444,8 @@ async function loadClaudePluginRoots(
 	// ── Project-scoped OMP registry ────────────────────────────────────────
 	// Loaded from the nearest .omp/plugins/installed_plugins.json relative to cwd.
 	// Project entries take precedence over user entries for the same plugin ID.
-	if (resolvedProjectPath) {
+	// A registry a sandboxed command created or replaced is ignored until trusted.
+	if (resolvedProjectPath && !sandboxCreatedSkip(resolvedProjectPath, cwd ?? resolvedProjectPath, ledger)) {
 		const projectContent = await readFile(resolvedProjectPath);
 		if (projectContent) {
 			const projectRegistry = parseClaudePluginsRegistry(projectContent);
@@ -1420,6 +1453,8 @@ async function loadClaudePluginRoots(
 				pushRegistryRoots(projectRegistry, projectRoots, warnings, {
 					scope: "project",
 					dedupeInstallPaths: false,
+					// A plugin installed under a ledgered path is as untrusted as the registry naming it.
+					skip: installPath => sandboxCreatedSkip(installPath, cwd ?? resolvedProjectPath, ledger) !== undefined,
 				});
 			} else {
 				warnings.push(`Failed to parse project plugin registry: ${resolvedProjectPath}`);

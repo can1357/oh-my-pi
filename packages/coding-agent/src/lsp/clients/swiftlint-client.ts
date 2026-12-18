@@ -2,8 +2,8 @@
  * SwiftLint CLI-based linter client.
  * Runs `swiftlint lint --reporter json` and converts violations to LSP diagnostics.
  */
+import { runLinterCli } from "../../exec/exec";
 import type { Diagnostic, LinterClient, ServerConfig } from "../../lsp/types";
-import { runLinterCli } from "./biome-client";
 
 /** Shape of a single violation from `swiftlint lint --reporter json`. */
 interface SwiftLintViolation {
