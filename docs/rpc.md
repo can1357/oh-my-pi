@@ -507,6 +507,8 @@ remain `true` while `fastModeActive` is `false`. An explicit `set_fast_mode`
 enable expresses retry intent and clears that fallback so the provider attempt
 is re-armed.
 
+`extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for
@@ -546,6 +548,8 @@ field is absent outside both stages. No event carries it, so re-read
 	"fastModeEnabled": false,
 	"tokensPerSecond": null,
 	"fastModeActive": false,
+	"extendedContextEnabled": false,
+	"computerActive": false,
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",

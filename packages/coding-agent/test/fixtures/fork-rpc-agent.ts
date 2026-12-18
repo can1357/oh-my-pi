@@ -5,10 +5,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 // Real RPC dispatch over a session persisted under the test's temp root; only model replies are scripted.
 // The root arrives as argv so storage can never land in an inherited cwd such as the repo checkout.
@@ -70,8 +73,18 @@ const agent = new Agent({
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
+// Config values, not overrides, so the slash commands can turn them off again.
 const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
-// Config values, not overrides: `/advisor off` must be able to turn the advisor off again.
+if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
+if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
+// Like a session with eval, the computer prelude loads while `computer.enabled` is on.
+const computerPrelude: EvalPreludeDefinition = {
+	name: "computer",
+	documentation: "",
+	javascript: "",
+	python: "",
+	exports: [],
+};
 // `advisor-no-model` names a model the registry lacks, so the advisor stays on without a runtime.
 if (defaultOn.has("advisor") || defaultOn.has("advisor-no-model")) {
 	cfgAdvisorEnabled.set(settings, true);
@@ -86,6 +99,7 @@ const session = new AgentSession({
 	settings,
 	modelRegistry,
 	sideStreamFn: side.stream,
+	getEvalPreludes: () => (cfgComputerEnabled.get(settings) ? [computerPrelude] : []),
 });
 const executeBash = session.executeBash.bind(session);
 session.executeBash = (...args) => {

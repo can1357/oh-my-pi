@@ -2841,6 +2841,16 @@
 					"type": "boolean",
 					"default": false
 				},
+				"extendedContextEnabled": {
+					"type": "boolean",
+					"description": "Larger context windows are on (`/extended-context`).",
+					"default": false
+				},
+				"computerActive": {
+					"type": "boolean",
+					"description": "Computer use is loaded in this session (`/computer`).",
+					"default": false
+				},
 				"slowModeSupported": {
 					"type": "boolean",
 					"description": "`/slow` applies to the active model.",
