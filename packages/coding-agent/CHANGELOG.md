@@ -16,6 +16,7 @@
 ### Changed
 
 - A steering prompt sent from a `/btw` answer (`app.btw.inject`, or steering with the side conversation) shows in the transcript as `btw → main` instead of as your own message.
+- MCP servers with more than 12 tools (`mcp.namespaceThreshold`) appear as one namespace instead of one command per tool: an `mcp-<server>` command with subcommands in bash (`mcp-stencil_admin auth get_user …`) and a global in eval (`await stencil_admin.auth.get_user({ … })`), with tools grouped by shared name prefixes and each group's docs read on demand
 
 ## [19.8.1] - 2026-12-18
 

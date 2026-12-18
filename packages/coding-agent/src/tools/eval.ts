@@ -135,7 +135,7 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 	// An inline listing needs both each summary and its full topic. Read live documentation
 	// (e.g. computer's act helpers) once, not separately for the two render paths.
 	const definitions: EvalToolDescriptionOptions["preludes"] = options.inlineTopics
-		? options.preludes?.map(({ name, documentation, summary }) => ({ name, documentation, summary }))
+		? options.preludes?.map(({ name, documentation, summary, topics }) => ({ name, documentation, summary, topics }))
 		: options.preludes;
 	for (const prelude of definitions ?? []) {
 		const summary = evalPreludeSummary(prelude);
