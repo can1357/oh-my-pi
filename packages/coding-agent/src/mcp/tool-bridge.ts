@@ -144,7 +144,7 @@ function isUnusedOptionalPlaceholder(
 ): boolean {
 	if (value === undefined) return true;
 	if (value === "") return !schemaAcceptsEmptyString(propertySchema, inputSchema);
-	return (typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0);
+	return typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0;
 }
 
 function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinition["inputSchema"]): MCPToolArgs {
@@ -154,7 +154,11 @@ function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinitio
 	let cleaned: MCPToolArgs | undefined;
 	const required = new Set(inputSchema.required ?? []);
 	for (const [key, value] of Object.entries(args)) {
-		if (required.has(key) || !Object.hasOwn(properties, key) || !isUnusedOptionalPlaceholder(value, properties[key], inputSchema)) {
+		if (
+			required.has(key) ||
+			!Object.hasOwn(properties, key) ||
+			!isUnusedOptionalPlaceholder(value, properties[key], inputSchema)
+		) {
 			continue;
 		}
 		cleaned ??= { ...args };

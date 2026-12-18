@@ -2700,8 +2700,7 @@ export class Composer {
 			let selected: number;
 			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
 			else if (completionNav === "next") selected = (open.selected + 1) % count;
-			else if (completionNav === "pagePrev")
-				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
+			else if (completionNav === "pagePrev") selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
 			else if (completionNav === "pageNext")
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
