@@ -377,11 +377,9 @@ export class Shell {
 	/** The node holding keyboard focus (reactive). */
 	readonly focused: Accessor<UiNode | null> = () => this.surface.focused();
 
-	/** Move keyboard focus, deferring it under a fullscreen overlay; `null` targets the home node. */
+	/** Move keyboard focus, held while an overlay hides the target ({@link Overlays.focus}); `null` targets the home node. */
 	focus(node: UiNode | null): void {
-		const target = node ?? this.#home;
-		if (this.#native()) this.surface.focus(target);
-		else this.overlays.focusTerminal(target);
+		this.overlays.focus(node ?? this.#home);
 	}
 
 	/** Where focus rests when nothing else holds it (the composer's editor). */
