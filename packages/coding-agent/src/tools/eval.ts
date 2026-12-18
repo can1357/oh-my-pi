@@ -65,7 +65,7 @@ import { docTopicsReadable } from "./doc-topics";
 import { FileChanges } from "./file-changes";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
-import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
+import { cfgTaskDisabledAgents, cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
@@ -286,6 +286,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			py: backends.python,
 			js: backends.js,
 			spawns: depthAllowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false,
+			disabledAgents: cfgTaskDisabledAgents.get(session.settings),
 			timedPromotion: session.timedPromotion !== false,
 			evalTools: cfgEvalToolsEnabled.get(session.settings),
 			eagerDelegation: sessionDelegationBias(session) === "eager",

@@ -140,8 +140,9 @@ export type TaskToolSchemaInstance = DynamicTaskSchema | BaseType;
 const TASK_AGENT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const taskSchemaCache = new Map<string, BaseType>();
 
-function taskAgentSchemaRule(defaultAgent: string): string {
-	const trimmed = defaultAgent.trim();
+/** `agent` defaults to `defaultAgent`; without one (`null`) the field is required. */
+function taskAgentSchemaRule(defaultAgent: string | null): string {
+	const trimmed = defaultAgent?.trim() ?? "";
 	if (TASK_AGENT_NAME_PATTERN.test(trimmed)) {
 		return `string = '${trimmed}'`;
 	}
@@ -151,7 +152,7 @@ function taskAgentSchemaRule(defaultAgent: string): string {
 function createTaskSchema(options: {
 	isolationEnabled: boolean;
 	batchEnabled: boolean;
-	defaultAgent: string;
+	defaultAgent: string | null;
 	effortEnabled: boolean;
 	evalToolsEnabled: boolean;
 	structured: boolean;
@@ -253,11 +254,12 @@ export function getTaskSchema(options: {
 	structured?: boolean;
 	/** Advertise `steps` instead of `task` (`task.steps`); default off. */
 	steps?: boolean;
-	defaultAgent?: string;
+	/** Agent an omitted `agent` resolves to; `null` makes `agent` required; default `task`. */
+	defaultAgent?: string | null;
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
 }): TaskToolSchemaInstance {
-	const defaultAgent = options.defaultAgent ?? "task";
+	const defaultAgent = options.defaultAgent === undefined ? "task" : options.defaultAgent;
 	const effortEnabled = options.effortEnabled ?? false;
 	const evalToolsEnabled = options.evalToolsEnabled ?? true;
 	const structured = options.structured ?? true;
@@ -267,7 +269,7 @@ export function getTaskSchema(options: {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
 		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${JSON.stringify(defaultAgent)}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({

@@ -1,11 +1,11 @@
 ```
 {% if py %}
-agent(prompt, *, agent?="{{spawnDefaultAgent}}", label?=None, schema?=None, schema_mode?=None, isolated?=None, apply?=None, merge?=None{% if evalTools %}, tools?=None{% endif %}{% if perCallModel %}, model?=None{% endif %}) → AgentHandle
+agent(prompt, *, {% if spawnDefaultAgent %}agent?="{{spawnDefaultAgent}}"{% else %}agent{% endif %}, label?=None, schema?=None, schema_mode?=None, isolated?=None, apply?=None, merge?=None{% if evalTools %}, tools?=None{% endif %}{% if perCallModel %}, model?=None{% endif %}) → AgentHandle
 {% else %}
-await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?{% if evalTools %}, tools?{% endif %}{% if perCallModel %}, model?{% endif %} }) → AgentHandle
+await agent(prompt, { agent{% if spawnDefaultAgent %}?{% endif %}, label?, schema?, schemaMode?, isolated?, apply?, merge?{% if evalTools %}, tools?{% endif %}{% if perCallModel %}, model?{% endif %} }) → AgentHandle
 {% endif %}
   Spawns a background subagent and returns immediately.
-  - `agent` selects a discovered agent; omit it to use `{{spawnDefaultAgent}}`.{% if spawnAllowedAgentsText %} Allowed agents: {{spawnAllowedAgentsText}}.{% endif %}
+  - `agent` selects a discovered agent; {% if spawnDefaultAgent %}omit it to use `{{spawnDefaultAgent}}`{% else %}required: no default agent is enabled{% endif %}.{% if spawnAllowedAgentsText %} Allowed agents: {{spawnAllowedAgentsText}}.{% endif %}
   - Handle: `.id`, `.handle` ("agent://<id>"), {% if py %}`.status`{% else %}`.status()`{% endif %}, `.done()`, `.wait(timeout?)` → final text (parsed with `schema`),
     `.send(message)`, `.cancel()`, `.output()`.
   - Unwaited results auto-deliver like async jobs.
