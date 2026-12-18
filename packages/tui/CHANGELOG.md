@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `code` nodes drop escape sequences and control characters in their source text instead of writing them to the terminal.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
