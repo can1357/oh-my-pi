@@ -236,6 +236,7 @@ import {
 } from "./secrets";
 import {
 	AgentSession,
+	CollabReplicaTurnError,
 	type InitialRetryFallbackState,
 	MCP_DISCOVERY_TURN_WAIT_MS,
 	type PlanYolo,
@@ -1794,6 +1795,7 @@ const CAPTURE_ADVERTISED_KEYS = [
 	"customWireName",
 	"native",
 	"examples",
+	"editPayload",
 	"label",
 	"hidden",
 	"loadMode",
@@ -5745,6 +5747,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
+				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
+				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.

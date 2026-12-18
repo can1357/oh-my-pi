@@ -888,6 +888,17 @@ export class SessionBusyError extends Error {
 	}
 }
 
+/**
+ * A local turn was refused because the session is a collab guest's replica
+ * ({@link AgentSession.setCollabReplica}): the host runs every turn of it.
+ */
+export class CollabReplicaTurnError extends Error {
+	constructor() {
+		super("This session mirrors a collab host: its turns run on the host, not here.");
+		this.name = "CollabReplicaTurnError";
+	}
+}
+
 /** Result of {@link AgentSession.navigateTree}. */
 export interface NavigateTreeResult {
 	editorText?: string;
@@ -1497,6 +1508,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planModeReminderAwaitingProgress = false;
 	readonly #todo: TodoTracker;
 	readonly #scheduledPrompts: PromptScheduler;
+	/** Set while a collab guest mirrors this session ({@link setCollabReplica}). */
+	#collabReplica = false;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
 	readonly #autoParallel: AutoParallelCoordinator;
 	readonly #modelMentions: ModelMentionRegistry;
@@ -5215,12 +5228,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scheduledPrompts;
 	}
 
+	/** Whether a collab guest mirrors this session, so the host runs its turns. */
+	get isCollabReplica(): boolean {
+		return this.#collabReplica;
+	}
+
+	/**
+	 * Mark this session as a collab guest's replica, or release it. While marked, no local
+	 * request is sent: a prompt, side turn, side request, compaction or branch summary throws
+	 * {@link CollabReplicaTurnError}, idle compaction skips, and scheduled prompts wait. Any
+	 * other main-loop request (continue, retry, queued input) is refused in the session's
+	 * stream. The host owns the conversation; a local turn would run the
+	 * host's transcript on this process's credentials and break the host's prompt cache.
+	 */
+	setCollabReplica(replica: boolean): void {
+		this.#collabReplica = replica;
+	}
+
 	/**
 	 * Send a due scheduled prompt as the user's turn, queued behind a running one. A prompt the
 	 * session refuses before taking it goes back to the host like any dropped prompt.
 	 */
 	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
-		if (this.#isDisposed) return "busy";
+		if (this.#isDisposed || this.#collabReplica) return "busy";
 		if (this.isCompacting) return "busy";
 		const admitted = Promise.withResolvers<void>();
 		let taken = false;
@@ -9953,6 +9983,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		if (this.#collabReplica) return Promise.reject(new CollabReplicaTurnError());
 		if (this.#projectMoveInput)
 			return this.#projectMoveInput.promise.then(() => this.compact(customInstructions, options));
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
@@ -10009,7 +10040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// pass like the todo reminder and session_stop hook — defer it until nothing can
 		// resume the session, so the resumed turn keeps its context (the threshold path
 		// compacts if still needed).
-		if (this.#projectMoveInput || this.#runActive || this.#wakeSources()) return;
+		if (this.#projectMoveInput || this.#runActive || this.#wakeSources() || this.#collabReplica) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -11000,6 +11031,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		return this.#admitSubmission(() => this.#prompt(text, options));
 	}
 
@@ -17011,6 +17043,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link prepareConversationRequest}; release the side session with {@link releaseSideSession}.
 	 */
 	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions {
+		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		const parentSessionId = this.sessionId;
 		return this.prepareSimpleStreamOptions(
 			{
@@ -17102,6 +17135,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
@@ -18388,6 +18422,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requireIdle?: boolean;
 		} = {},
 	): Promise<NavigateTreeResult> {
+		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
+		if (options.summarize && this.#collabReplica) throw new CollabReplicaTurnError();
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();

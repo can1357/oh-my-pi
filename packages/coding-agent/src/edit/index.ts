@@ -643,6 +643,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
 
+	/**
+	 * Sloppy payloads are steered by `@@:open`, `@@:find`, `@@:rep` … rows: the model is shown those
+	 * headers defused, and a copy it makes reaches the parser still defused, which keeps it as a
+	 * text row instead of opening the file or starting the operation it names.
+	 */
+	get editPayload(): boolean {
+		return !this.#magic && this.mode === "sloppy";
+	}
+
 	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
 	readonly effect = "write";
 

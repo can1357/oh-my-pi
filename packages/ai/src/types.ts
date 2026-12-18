@@ -2293,6 +2293,16 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	/** Selects a provider-native hosted tool instead of a JSON-schema function tool. */
 	native?: NativeToolMarker;
 	/**
+	 * The tool's string arguments are an edit payload whose parser reads `@@:open`, `@@:find`,
+	 * `@@:rep` … rows as headers (omp's sloppy edit). A request offering such a tool shows every
+	 * model those headers defused, and what the model copies into this tool's arguments stays
+	 * defused: the payload's parser takes a copied header as text, never as another file or
+	 * operation. Other tools get the original bytes. The parser takes one zero-width space out of
+	 * every defused header it reads, so a payload that bypassed the request's defusing (written by
+	 * code, an eval cell's tool call) loses one from a header it holds literally.
+	 */
+	editPayload?: boolean;
+	/**
 	 * Illustrative calls/notes; the AI layer renders them into an `<examples>`
 	 * block in the model's native tool-call syntax and appends to the wire
 	 * description. Author `call`/`bad`/`good` as plain argument objects WITHOUT
