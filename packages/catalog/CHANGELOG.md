@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- omp pass (`stencil`) Claude and OpenAI models compact natively (Anthropic on-demand compaction, OpenAI Responses compaction) when Stencil Cloud lists them with the `compaction` capability
+
 ### Removed
 
 - Removed the `stripDeepseekSpecialTokens` compat flag (`strip-deepseek-special-tokens` rule axis); the DeepSeek reply scanner now drops those tokens on every host.
