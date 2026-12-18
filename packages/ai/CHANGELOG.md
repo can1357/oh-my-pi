@@ -26,6 +26,9 @@
 ### Fixed
 
 - Fixed tool calls failing with "expected string, received function" when they omit an optional argument named like a built-in object member such as `toString` or `constructor` ([#23293](https://github.com/can1357/oh-my-pi/issues/23293)).
+### Fixed
+
+- Fixed a crash when a session reused a saved OAuth login with no refresh token ([#22630](https://github.com/can1357/oh-my-pi/issues/22630), [#23275](https://github.com/can1357/oh-my-pi/pull/23275) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.7.1] - 2026-12-17
 
