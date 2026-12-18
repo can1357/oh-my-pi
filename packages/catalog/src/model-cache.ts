@@ -705,14 +705,16 @@ export function writeCachedThinkingCapability(
 /**
  * Reserve an implicit local discovery probe across processes. A live lease
  * prevents duplicate probes; a completed unreachable probe leaves only its
- * cooldown. Leases expire even if their owner dies, and an older owner cannot
- * finish over a newer lease. No database lock is held during the probe.
+ * cooldown. `"cooldown-only"` bypasses that negative result without taking
+ * over a live lease as a forced refresh would. Leases expire even if their
+ * owner dies, and an older owner cannot finish over a newer lease. No
+ * database lock is held during the probe.
  *
  * The cache is best-effort: undefined means probe without a reservation.
  */
 export function claimLocalModelDiscoveryProbe(
 	key: string,
-	force: boolean,
+	force: boolean | "cooldown-only",
 	dbPath?: string,
 ): "cooldown" | "running" | ((cooldownMs: number) => void) | undefined {
 	try {
@@ -721,19 +723,21 @@ export function claimLocalModelDiscoveryProbe(
 			const active = db.query<{ lease_id: string | null }, [string, number]>(
 				"SELECT lease_id FROM local_model_discovery_probe WHERE probe_key = ? AND expires_at > ?",
 			);
-			if (!force) {
+			if (force !== true) {
 				const row = active.get(key, now);
-				if (row) return row.lease_id === null ? "cooldown" : "running";
+				if (row && row.lease_id !== null) return "running";
+				if (row && !force) return "cooldown";
 			}
 
 			const lease = Bun.randomUUIDv7();
 			const claimed = db
-				.query<{ lease_id: string }, [string, string, number, number, number]>(`
+				.query<{ lease_id: string }, [string, string, number, number, number, number]>(`
 					INSERT INTO local_model_discovery_probe (probe_key, lease_id, expires_at) VALUES (?, ?, ?)
 					ON CONFLICT (probe_key) DO UPDATE SET lease_id = excluded.lease_id, expires_at = excluded.expires_at
 					WHERE ? OR local_model_discovery_probe.expires_at <= ?
+						OR (? AND local_model_discovery_probe.lease_id IS NULL)
 					RETURNING lease_id`)
-				.get(key, lease, now + 5_000, Number(force), now);
+				.get(key, lease, now + 5_000, Number(force === true), now, Number(force === "cooldown-only"));
 			if (!claimed) return active.get(key, now)?.lease_id === null ? "cooldown" : "running";
 			return (cooldownMs: number) => {
 				try {

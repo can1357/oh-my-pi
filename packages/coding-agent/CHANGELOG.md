@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Local models reappear when a server comes back online after a failed startup check. Login and restart retry immediately, and opening the model picker retries after a minute, even for an empty-key llama.cpp login ([#22515](https://github.com/can1357/oh-my-pi/issues/22515)).
 - An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls`.
 
 ## [19.8.1] - 2026-12-18

@@ -180,6 +180,7 @@ async function sentReasoningEffort(
 const ISOLATED_ENV = [
 	"ANTHROPIC_API_KEY",
 	"LITELLM_BASE_URL",
+	"LLAMA_CPP_API_KEY",
 	"LLAMA_CPP_BASE_URL",
 	"LM_STUDIO_BASE_URL",
 	"OLLAMA_BASE_URL",
@@ -825,6 +826,10 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(resolved.model).toMatchObject({ provider: "omlx", baseUrl: "http://omlx.lan:11434/v1" });
 	});
 
+	function unreachable(): never {
+		throw Object.assign(new TypeError("Unable to connect"), { code: "ECONNREFUSED" });
+	}
+
 	test("implicit local probes share an in-flight reservation and retry after the offline cooldown", async () => {
 		const now = Date.now();
 		const probeStarted = Promise.withResolvers<void>();
@@ -832,9 +837,6 @@ describe("ModelRegistry runtime discovery", () => {
 		const lmStudio = "http://127.0.0.1:1234/v1/models";
 		const fallbackLlama = "http://127.0.0.1:9931/models";
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const unreachable = () => {
-			throw Object.assign(new TypeError("Unable to connect"), { code: "ECONNREFUSED" });
-		};
 		let online = false;
 		const fetch = routes({
 			[`${OLLAMA}/api/tags`]: () => {
@@ -887,7 +889,70 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
-	test("a concurrent startup reuses the successful local roster rather than repeating discovery", async () => {
+	test.each([
+		{ key: "", bearer: null },
+		{ key: "test-key", bearer: "Bearer test-key" },
+	])("a local login ($bearer) and restart probe a recovered server despite the cooldown", async ({ key, bearer }) => {
+		const listUrl = "http://127.0.0.1:9931/models";
+		let serving: string | undefined;
+		const fetch = routes({
+			[`${LLAMA}/models`]: unreachable,
+			[listUrl]: () => (serving ? { data: [{ id: serving }] } : unreachable()),
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshDiscoverableProviders(["llama.cpp"]);
+
+		serving = "after-login";
+		await authStorage.oauth.login("llama.cpp", { onAuth: () => {}, onPrompt: async () => key });
+		await registry.refreshProvider("llama.cpp", "online");
+		expect(registry.getAvailable().some(model => model.id === serving)).toBe(true);
+		expect(auth(fetch.to(listUrl))).toEqual([null, bearer]);
+
+		// The server goes away again while signed in. Its old roster must not
+		// hide a new model after restart, even if the key was left empty.
+		serving = undefined;
+		await registry.refreshDiscoverableProviders(["llama.cpp"]);
+		serving = "after-restart";
+		const restarted = newRegistry(fetch);
+		await restarted.refreshDiscoverableProviders(["llama.cpp"]);
+		expect(restarted.getAvailable().some(model => model.id === serving)).toBe(true);
+		expect(auth(fetch.to(listUrl)).at(-1)).toBe(bearer);
+
+		await authStorage.credentials.remove("llama.cpp");
+		serving = "after-logout";
+		await restarted.refreshProvider("llama.cpp", "online");
+		expect(restarted.getAvailable().some(model => model.id === serving)).toBe(true);
+		expect(auth(fetch.to(listUrl)).at(-1)).toBeNull();
+	});
+
+	test("opening the picker retries a signed-in local server that came online after startup", async () => {
+		const now = Date.now();
+		let online = false;
+		const listUrl = `${LLAMA}/models`;
+		const fetch = routes({
+			[listUrl]: () => (online ? { data: [{ id: "late-server" }] } : unreachable()),
+			"http://127.0.0.1:9931/models": unreachable,
+			[`${OLLAMA}/api/tags`]: unreachable,
+		});
+		await authStorage.oauth.login("llama.cpp", { onAuth: () => {}, onPrompt: async () => "" });
+		try {
+			setSystemTime(new Date(now));
+			const registry = newRegistry(fetch);
+			await registry.refresh();
+			online = true;
+			expect(await registry.refreshIfStale()).toBe(false);
+
+			setSystemTime(new Date(now + 60_001));
+			expect(await registry.refreshIfStale()).toBe(true);
+			expect(registry.find("llama.cpp", "late-server")).toBeDefined();
+			expect(auth(fetch.to(listUrl))).toEqual([null, null]);
+			expect(fetch.to(`${OLLAMA}/api/tags`)).toHaveLength(1);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test.each([false, true])("a concurrent startup reuses the successful local roster (logged in: %p)", async login => {
 		const list = Promise.withResolvers<Response>();
 		const started = Promise.withResolvers<void>();
 		const listUrl = `${LLAMA}/models`;
@@ -897,6 +962,7 @@ describe("ModelRegistry runtime discovery", () => {
 				return list.promise;
 			},
 		});
+		if (login) await authStorage.oauth.login("llama.cpp", { onAuth: () => {}, onPrompt: async () => "" });
 		const first = newRegistry(fetch);
 		const firstRefresh = first.refreshDiscoverableProviders(["llama.cpp"]);
 		await started.promise;
@@ -914,7 +980,7 @@ describe("ModelRegistry runtime discovery", () => {
 		let online = false;
 		const fetch = routes({
 			[listUrl]: () => {
-				if (!online) throw Object.assign(new TypeError("Unable to connect"), { code: "ECONNREFUSED" });
+				if (!online) unreachable();
 				return { models: [{ name: "started-local" }] };
 			},
 		});

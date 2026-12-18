@@ -1554,8 +1554,9 @@ export class ModelRegistry {
 	 * re-runs discovery once the last online refresh is older than the
 	 * built-in discovery cache TTL (keeping {@link suppressSelector}
 	 * cooldowns; providers on a longer TTL replay rows another process
-	 * refreshed), or runs an offline {@link refresh} if models.yml
-	 * changed on disk since the last load. A registry that never refreshed
+	 * refreshed). Unreachable local servers with a stored login get their
+	 * shorter discovery retry interval. A changed models.yml triggers an
+	 * offline {@link refresh}. A registry that never refreshed
 	 * online stays offline. Resolves `true` when any of these may have changed
 	 * the catalog (the view should re-read it), `false` without any rebuild
 	 * when the in-memory catalog is already current. Rejects when the offline
@@ -1568,13 +1569,22 @@ export class ModelRegistry {
 			await this.#backgroundRefresh;
 			changed = true;
 		}
-		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
+		const onlineAge = this.#lastOnlineRefreshAt === undefined ? 0 : Date.now() - this.#lastOnlineRefreshAt;
+		if (onlineAge >= DEFAULT_CACHE_TTL_MS) {
 			// Providers whose cache is still fresh (another process refreshed them)
 			// replay it; only expired ones fetch. Opening a picker lifts no
 			// retry-fallback cooldown.
 			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
 			await this.#backgroundRefresh;
 			changed = true;
+		} else if (onlineAge >= DISCOVERY_RETRY_INTERVAL_MS) {
+			// A keyless server that was down at startup is hidden in the picker,
+			// so selecting the provider to trigger a refresh isn't possible.
+			const retry = this.#retryUnavailableDiscovery(true);
+			if (retry) {
+				await retry;
+				changed = true;
+			}
 		}
 		if (this.#modelsConfigFile.getMtimeMs() !== this.#lastStaticLoadMtime) {
 			await this.refresh("offline");
@@ -1685,12 +1695,18 @@ export class ModelRegistry {
 	 * when none is due. The pass never rejects.
 	 */
 	retryUnavailableDiscovery(): Promise<void> | undefined {
+		return this.#retryUnavailableDiscovery(false);
+	}
+
+	#retryUnavailableDiscovery(localLoginsOnly: boolean): Promise<void> | undefined {
 		if (this.#discoveryRetry) return this.#discoveryRetry;
 		const now = Date.now();
 		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return undefined;
 		const providers: string[] = [];
 		for (const state of this.#providerDiscoveryStates.values()) {
-			if (state.status === "unavailable") providers.push(state.provider);
+			if (state.status !== "unavailable") continue;
+			if (localLoginsOnly && !(state.optional && this.authStorage.credentials.has(state.provider))) continue;
+			providers.push(state.provider);
 		}
 		if (providers.length === 0) return undefined;
 		this.#lastDiscoveryRetryAt = now;
@@ -3044,10 +3060,9 @@ export class ModelRegistry {
 				optional: !Bun.env.LLAMA_CPP_BASE_URL,
 				fallbackBaseUrls: Bun.env.LLAMA_CPP_BASE_URL ? undefined : LLAMA_CPP_DEFAULT_BASE_URLS.slice(1),
 			});
-			// Only mark as keyless if no API key is configured
-			if (this.authStorage.keys.source("llama.cpp") === undefined) {
-				this.#keylessProviders.add("llama.cpp");
-			}
+			// This is a capability, not a login snapshot. #isKeylessProvider
+			// prefers a live key and falls back to anonymous access after logout.
+			this.#keylessProviders.add("llama.cpp");
 			this.#implicitLocalProviders.add("llama.cpp");
 			if (Bun.env.LLAMA_CPP_BASE_URL) this.#implicitProviderEndpointEnv.set("llama.cpp", "LLAMA_CPP_BASE_URL");
 		}
@@ -3857,7 +3872,10 @@ export class ModelRegistry {
 				providerConfig.baseUrl,
 				providerConfig.fallbackBaseUrls,
 			]);
-			let reservation = claimLocalModelDiscoveryProbe(key, forceLocalProbe, this.#cacheDbPath);
+			// A stored login, even an empty-key marker, opts into this server. A
+			// failed implicit probe must not veto login or the next cold startup.
+			const force = forceLocalProbe || (this.authStorage.credentials.has(providerId) && "cooldown-only");
+			let reservation = claimLocalModelDiscoveryProbe(key, force, this.#cacheDbPath);
 			if (reservation === "running") {
 				const deadline = performance.now() + LOCAL_PROBE_JOIN_MS;
 				do {
