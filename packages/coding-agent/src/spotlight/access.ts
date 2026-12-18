@@ -3,6 +3,7 @@
  * session's access without the network. Shaping, `find`, compaction, and `omp spot` all go through these.
  */
 import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
@@ -43,6 +44,7 @@ export interface CreateSpotlightClientOptions {
  */
 export function createSpotlightClient(settings: Settings, options: CreateSpotlightClientOptions = {}): SpotlightClient {
 	const url = cfgSpotlightUrl.get(settings);
+	const storage = settings.getStorage();
 	return new SpotlightClient({
 		url,
 		model: cfgSpotlightModel.get(settings),
@@ -50,7 +52,8 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		credential: options.credential,
 		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
 		sessionId: options.sessionId,
-		storage: settings.getStorage(),
+		storage,
+		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),
 	});
 }
 

@@ -197,8 +197,7 @@ export class SpotlightExperiment implements SpotlightSession {
 }
 
 /**
- * Starts the experiment for a session when `spotlight.experiment.enabled`: journals the `spotlight:session` entry
- * and wakes Spotlight, which ranks both shaping and `find`.
+ * Starts the experiment for a session when `spotlight.experiment.enabled` and journals the `spotlight:session` entry.
  */
 export function startSpotlightExperiment(
 	settings: Settings,
@@ -216,7 +215,6 @@ export function startSpotlightExperiment(
 		tools: cfgSpotlightExperimentTools.get(settings),
 	});
 	experiment.log(SPOTLIGHT_ENTRY.session, { ...experiment.sessionEntry() });
-	client.warm();
 	return experiment;
 }
 

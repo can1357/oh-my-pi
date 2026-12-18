@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The auth gateway supports checking Spotlight access with `GET /v1/spotlight` without running a ranking.
+
 ### Fixed
 
 - Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block (reported by [@radkawar](https://github.com/radkawar)).
