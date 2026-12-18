@@ -70,6 +70,7 @@ session.runEphemeralTurn = async args => {
 			stopReason: "stop" as const,
 			timestamp: Date.now(),
 		},
+		messages: [],
 	});
 	if (args.promptText.includes("</inject>")) {
 		const text = "Draft below.\n<inject>\tFix the build first.  </inject>";
