@@ -1508,6 +1508,22 @@ describe("native events", () => {
 		expect(prompts).toEqual(["first"]);
 	});
 
+	it("delivers a key hold to the field's onHold with the key as its hold prop lists it", async () => {
+		const holds: UiEvent[] = [];
+		const h = await mount(() => ({
+			dock: <input key="composer" hold={["ctrl+space"]} onHold={e => holds.push(e)} />,
+		}));
+		const route = { sf: "s:t", id: "dock/composer" };
+		h.fire(
+			{ ev: "hold", ...route, key: "ctrl+space", on: true },
+			{ ev: "hold", ...route, key: "ctrl+space", on: false },
+		);
+		expect(holds).toEqual([
+			{ type: "hold", key: "", held: "ctrl+space", on: true },
+			{ type: "hold", key: "", held: "ctrl+space", on: false },
+		]);
+	});
+
 	it("routes document editing, source and comment events to their distinct UI events", async () => {
 		const events: UiEvent[] = [];
 		const h = await mount(() => ({
