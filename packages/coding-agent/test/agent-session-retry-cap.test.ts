@@ -959,6 +959,32 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it("keeps a free OpenCode Go chain entry under a long Go usage limit", async () => {
+		// Go's usage limit caps the subscription models only; its free models keep answering (issue #23359).
+		const goFree = "opencode-go/subq-savant-1.4-free";
+		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
+		const { session, requested, events } = await run({
+			model: GO_FLASH,
+			pool: true,
+			replies: [
+				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=197039000" },
+				{ content: ["recovered on free Go model"] },
+			],
+			settings: {
+				"retry.maxDelayMs": 300_000,
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [GO_PRO, goFree] },
+			},
+		});
+
+		expect(requested).toEqual([GO_FLASH, goFree]);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(GO_FLASH, goFree, "default", "429 Weekly usage limit reached"),
+		]);
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
+	});
+
 	it.each([
 		{ maxRetries: 2, nextModel: GO_FLASH },
 		{ maxRetries: 0, nextModel: GPT55 },
