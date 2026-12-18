@@ -1093,6 +1093,16 @@ describe("frame data budget", () => {
 		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
 	});
 
+	it("lets an omp pass archive exceed five frames only on verified Cloud routes", () => {
+		const astra = getBundledModel("stencil", "openai/gpt-6.3-astra");
+		const proxy = buildModel({ ...toModelSpec(astra), baseUrl: "https://proxy.example/v1" });
+		expect(providerFrameBudget(astra)).toBe(MAX_FRAMES_DEFAULT);
+		expect(frameDataBytesBudget(astra)).toBe(24_000_000);
+		expect(providerFrameBudget(proxy)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(frameDataBytesBudget(proxy)).toBe(DEFAULT_FRAME_DATA_BYTES_BUDGET);
+		expect(providerFrameBudget(getBundledModel("stencil", "openai/gpt-6.2-sol"))).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+	});
+
 	it("applies the configured fallback only to hosts no rule budgets", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
 		try {
