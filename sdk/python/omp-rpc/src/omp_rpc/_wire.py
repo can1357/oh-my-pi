@@ -1083,6 +1083,13 @@ class SubagentMessages:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AsyncJobAgent:
+    """An agent owning listed jobs, or an ancestor linking one to the session."""
+    id: str
+    parent_id: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AsyncJob:
     """A background job as `/jobs` lists it."""
     id: str
@@ -2709,6 +2716,14 @@ def parse_subagent_messages(value: object, path: str = "SubagentMessages") -> Su
         reset=required(payload, "reset", decode_bool, path),
         entries=required(payload, "entries", array(decode_json_object), path),
         messages=required(payload, "messages", array(parse_agent_message), path),
+    )
+
+
+def parse_async_job_agent(value: object, path: str = "AsyncJobAgent") -> AsyncJobAgent:
+    payload = expect_object(value, path)
+    return AsyncJobAgent(
+        id=required(payload, "id", decode_str, path),
+        parent_id=optional(payload, "parentId", decode_str, path),
     )
 
 
@@ -4566,6 +4581,7 @@ __all__ = [
     "AssistantToolCallEndEvent",
     "AssistantToolCallStartEvent",
     "AsyncJob",
+    "AsyncJobAgent",
     "AsyncJobStatus",
     "Attribution",
     "AudioContent",
@@ -4786,6 +4802,7 @@ __all__ = [
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
     "parse_async_job",
+    "parse_async_job_agent",
     "parse_audio_content",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",

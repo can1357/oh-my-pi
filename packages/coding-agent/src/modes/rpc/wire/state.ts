@@ -455,6 +455,13 @@ export const stateDefs = {
 		},
 		"Incremental subagent transcript read.",
 	),
+	AsyncJobAgent: doc(
+		{
+			id: "string",
+			"parentId?": "string",
+		},
+		"An agent owning listed jobs, or an ancestor linking one to the session.",
+	),
 	AsyncJob: doc(
 		{
 			id: "string",

@@ -1226,18 +1226,18 @@ Failure responses:
 
 ### Background jobs
 
-`get_jobs` returns `{ jobs }`: the rows the TUI's `/jobs` reads, as one flat
-list. It holds the session's own jobs and its subagents', the running ones
-first, then the 10 newest settled ones, which stay listed for a short while
-after they end. `/jobs` draws these rows as a tree; a host rebuilds it from
-`ownerId` and `agentId` (below). A session without a job registry lists none.
+`get_jobs` returns `{ jobs, agents }`: the rows the TUI's `/jobs` reads, as one
+flat list, and the lineage that nests them. It holds the session's own jobs and
+its subagents', the running ones first, then the 10 newest settled ones, which
+stay listed for a short while after they end. A session without a job registry
+returns empty `jobs` and `agents` lists.
 
 ```json
 { "id": "req_1", "type": "get_jobs" }
 { "id": "req_1", "type": "response", "command": "get_jobs", "success": true, "data": { "jobs": [
 	{ "id": "build", "type": "bash", "status": "running", "label": "bun run build", "command": "bun run build", "intent": "Build the package", "ownerId": "Main", "startTime": 1797328490243, "elapsedMs": 41200 },
 	{ "id": "Parser", "type": "task", "status": "running", "label": "Parser", "ownerId": "Main", "agentId": "Parser", "stage": "writing the parser", "completionPercent": 42, "startTime": 1797328440100, "elapsedMs": 91343 }
-] } }
+], "agents": [{ "id": "Parser", "parentId": "Main" }] } }
 ```
 
 Each job has:
@@ -1258,14 +1258,15 @@ Each job has:
 - `startTime`, `endTime` (once settled) and `elapsedMs`, how long the job has
   run: up to `endTime` once it settled, otherwise up to the moment of the answer
 
-A subagent's jobs nest under the `task` job whose `agentId` is their `ownerId`.
-Two cases do not follow that rule, and the list carries no agent lineage to
-rebuild them from. An agent declared `blocking: true` runs inline and registers
-no `task` job, so its jobs have an `ownerId` that no row names. An agent an
-extension runs elsewhere (`ctx.startAgent`, see
+`agents` contains every subagent that owns a listed job and the ancestors
+linking it to the session, each as `{ id, parentId? }`; the session itself is
+the root and is not repeated there. A subagent's jobs nest under the `task` job
+whose `agentId` is their `ownerId`. An agent declared `blocking: true` runs
+inline and registers no `task` job, so its jobs nest directly under its parent
+from `agents`. An agent an extension runs elsewhere (`ctx.startAgent`, see
 [extensions](./extensions.md#agents-that-run-elsewhere-ctxstartagent))
-registers one `task` job per turn, all with the same `agentId`; `/jobs` nests
-its jobs under the running one, else the newest.
+registers one `task` job per turn, all with the same `agentId`; nest its jobs
+under the running one, else the newest.
 
 `get_state` carries `asyncJobCount`, the number of running jobs in that list,
 so a host that attaches late can show how much runs in the background without

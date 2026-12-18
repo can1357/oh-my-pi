@@ -1,10 +1,10 @@
 /**
  * RPC projection of the background jobs `/jobs` reads: the session's own and its subagents', running first,
- * then the newest settled ones, as one flat list.
+ * then the newest settled ones, as one flat list, plus the agent lineage that nests them.
  */
 import type { AgentSession } from "../../session/agent-session";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session-types";
-import type { RpcAsyncJob } from "./rpc-types";
+import type { RpcAsyncJob, RpcAsyncJobsResult } from "./rpc-types";
 
 /** Named field by field: a field the snapshot item gains later stays off the wire until it is added here and in the wire schema. */
 function toRpcAsyncJob(item: AsyncJobSnapshotItem, now: number): RpcAsyncJob {
@@ -28,11 +28,14 @@ function toRpcAsyncJob(item: AsyncJobSnapshotItem, now: number): RpcAsyncJob {
 
 /**
  * The rows `/jobs` reads (`AgentSession.getAsyncJobTree`): running first, then the 10 newest settled ones; none when the
- * session has no job registry. `/jobs` draws them as a tree, which a host rebuilds from `ownerId` and `agentId`.
+ * session has no job registry. `/jobs` draws them as a tree, which a host rebuilds from the jobs and agent lineage.
  */
-export function listRpcJobs(session: AgentSession): RpcAsyncJob[] {
+export function listRpcJobs(session: AgentSession): RpcAsyncJobsResult {
 	const tree = session.getAsyncJobTree();
-	if (!tree) return [];
+	if (!tree) return { jobs: [], agents: [] };
 	const now = Date.now();
-	return [...tree.running, ...tree.recent].map(item => toRpcAsyncJob(item, now));
+	return {
+		jobs: [...tree.running, ...tree.recent].map(item => toRpcAsyncJob(item, now)),
+		agents: tree.agents.map(({ id, parentId }) => ({ id, parentId })),
+	};
 }

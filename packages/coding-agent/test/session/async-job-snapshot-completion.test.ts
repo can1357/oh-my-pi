@@ -71,7 +71,7 @@ it("snapshots a running task's completionPercent and stage from its own agent's 
 			await reportProgress("running", {
 				progress: [
 					{ id: "Alpha", completionPercent: 10, stage: "reading the spec" },
-					{ id: "Beta", completionPercent: 60, stage: "writing the report" },
+					{ id: "Beta", completionPercent: 60, stage: "  writing\n\tthe   report  " },
 				],
 			});
 			reported.resolve();

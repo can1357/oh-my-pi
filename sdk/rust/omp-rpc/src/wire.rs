@@ -3807,6 +3807,14 @@ pub struct SubagentMessages {
 	pub messages: Vec<AgentMessage>,
 }
 
+/// An agent owning listed jobs, or an ancestor linking one to the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsyncJobAgent {
+	pub id: String,
+	#[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+	pub parent_id: Option<String>,
+}
+
 /// A background job as `/jobs` lists it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AsyncJob {
@@ -5922,6 +5930,7 @@ pub struct SteerSubagentParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetJobsResult {
 	pub jobs: Vec<AsyncJob>,
+	pub agents: Vec<AsyncJobAgent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

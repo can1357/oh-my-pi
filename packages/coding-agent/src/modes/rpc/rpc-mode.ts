@@ -3001,7 +3001,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_jobs": {
-				return success(id, "get_jobs", { jobs: listRpcJobs(session) });
+				return success(id, "get_jobs", listRpcJobs(session));
 			}
 
 			// =================================================================

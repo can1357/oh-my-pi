@@ -3695,6 +3695,28 @@ func (v *SubagentMessages) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// An agent owning listed jobs, or an ancestor linking one to the session.
+type AsyncJobAgent struct {
+	ID       string  `json:"id"`
+	ParentID *string `json:"parentId,omitempty"`
+}
+
+func (v *AsyncJobAgent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AsyncJobAgent", v.decodeFrom)
+}
+
+func (v *AsyncJobAgent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AsyncJobAgent
+	d := fieldDecoder{raw: raw, owner: "AsyncJobAgent"}
+	d.required("id", &out.ID)
+	d.optional("parentId", &out.ParentID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // A background job as `/jobs` lists it.
 type AsyncJob struct {
 	ID string `json:"id"`
@@ -8099,7 +8121,8 @@ func (v *CancelSubagentResult) decodeFrom(raw map[string]json.RawMessage) error 
 }
 
 type GetJobsResult struct {
-	Jobs []AsyncJob `json:"jobs"`
+	Jobs   []AsyncJob      `json:"jobs"`
+	Agents []AsyncJobAgent `json:"agents"`
 }
 
 func (v *GetJobsResult) UnmarshalJSON(data []byte) error {
@@ -8110,6 +8133,7 @@ func (v *GetJobsResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out GetJobsResult
 	d := fieldDecoder{raw: raw, owner: "GetJobsResult"}
 	d.required("jobs", &out.Jobs)
+	d.required("agents", &out.Agents)
 	if d.err != nil {
 		return d.err
 	}

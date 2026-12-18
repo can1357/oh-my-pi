@@ -201,7 +201,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_jobs",
 		doc: "List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones.",
-		result: { jobs: "AsyncJob[]" },
+		result: { jobs: "AsyncJob[]", agents: "AsyncJobAgent[]" },
 		unwrap: "jobs",
 	},
 	{

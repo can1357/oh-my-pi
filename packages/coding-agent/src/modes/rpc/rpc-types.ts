@@ -466,6 +466,19 @@ export interface RpcSubagentSnapshot {
 	parentToolCallId?: string;
 }
 
+/** One agent in the lineage `get_jobs` returns. */
+export interface RpcAsyncJobAgent {
+	id: string;
+	parentId?: string;
+}
+
+/** The background jobs `/jobs` lists and the lineage that nests them. */
+export interface RpcAsyncJobsResult {
+	jobs: RpcAsyncJob[];
+	/** Subagents owning listed jobs, with the ancestors linking them to the session. */
+	agents: RpcAsyncJobAgent[];
+}
+
 /** One background job as `/jobs` lists it (`get_jobs`), with how long it has run. */
 export interface RpcAsyncJob {
 	id: string;
@@ -618,7 +631,7 @@ export type RpcResponse =
 			data: { cancelled: boolean };
 	  }
 	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
-	| { id?: string; type: "response"; command: "get_jobs"; success: true; data: { jobs: RpcAsyncJob[] } }
+	| { id?: string; type: "response"; command: "get_jobs"; success: true; data: RpcAsyncJobsResult }
 
 	// Model
 	| {

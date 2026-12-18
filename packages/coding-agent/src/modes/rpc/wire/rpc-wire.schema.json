@@ -3902,6 +3902,21 @@
 			],
 			"description": "Incremental subagent transcript read."
 		},
+		"AsyncJobAgent": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"parentId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"id"
+			],
+			"description": "An agent owning listed jobs, or an ancestor linking one to the session."
+		},
 		"AsyncJob": {
 			"type": "object",
 			"properties": {
@@ -7302,10 +7317,17 @@
 					"items": {
 						"$ref": "#/$defs/AsyncJob"
 					}
+				},
+				"agents": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AsyncJobAgent"
+					}
 				}
 			},
 			"required": [
-				"jobs"
+				"jobs",
+				"agents"
 			]
 		},
 		"LiveStartParams": {
