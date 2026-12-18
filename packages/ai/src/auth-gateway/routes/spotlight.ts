@@ -15,9 +15,13 @@ import {
 	STENCIL_SESSION_HEADER,
 	STREAM_AUTH_PROVIDER,
 } from "@oh-my-pi/pi-wire";
+import type { ResolvedApiKey } from "../../auth-retry";
+import { readSpotlightCloudApiKey, resolveSpotlightCloudOAuth } from "../../auth/spotlight-cloud";
+import { classifyGatewayError } from "../../error/gateway";
+import { assertProviderEnabled } from "../../registry/oauth";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { readBoundedRequestBody } from "../../utils/request-body";
-import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayProviderKey } from "../dispatch";
+import { type AuthGatewayRouteOptions, gatewayRequestLogFields } from "../dispatch";
 import { json, mirrorRequestAbort } from "../http";
 
 /** Allow ranking a cold start; the access check only needs Cloud itself. */
@@ -72,15 +76,26 @@ export async function handleSpotlight(
 	}
 	if (controller.signal.aborted) return aborted();
 
-	const apiKey = await resolveGatewayProviderKey(
-		bootOpts,
-		STREAM_AUTH_PROVIDER,
-		deterministicUuid(`spotlight\u0000${STREAM_AUTH_PROVIDER}`),
-		peer,
-		{ signal: controller.signal },
-	);
+	const defaultSessionId = deterministicUuid(`spotlight\u0000${STREAM_AUTH_PROVIDER}`);
+	let apiKey: ResolvedApiKey;
+	try {
+		assertProviderEnabled(STREAM_AUTH_PROVIDER);
+		const credentialSession = client?.credentialSessionId(STREAM_AUTH_PROVIDER, defaultSessionId) ?? defaultSessionId;
+		// An account-bound client cannot fall back to a shared key.
+		const shared = credentialSession === defaultSessionId ? readSpotlightCloudApiKey() : undefined;
+		if (shared) {
+			apiKey = { apiKey: shared };
+		} else {
+			const oauth = await resolveSpotlightCloudOAuth(bootOpts.storage, credentialSession, controller.signal);
+			if (!oauth) return spotlightError(401, "authentication_error", "No Spotlight Cloud credential available");
+			apiKey = { apiKey: oauth.accessToken, credentialId: oauth.credentialId };
+		}
+	} catch (error) {
+		const classified = classifyGatewayError(error);
+		logger.warn("auth-gateway getApiKey threw", { provider: STREAM_AUTH_PROVIDER, peer, error: classified.message });
+		return spotlightError(classified.status, classified.type, classified.message);
+	}
 	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return spotlightError(apiKey.status, apiKey.type, apiKey.message);
 	logger.info("auth-gateway request", {
 		requestId,
 		format: ranking ? "spotlight" : "spotlight-access",
@@ -95,8 +110,10 @@ export async function handleSpotlight(
 	try {
 		// `STENCIL_CLOUD_URL` picks the deployment; `STENCIL_SPOTLIGHT_URL` is the client-side setting that may
 		// name this very route, so the gateway never follows it.
-		upstream = await (bootOpts.fetch ?? fetch)(stencilCloudUrl("/v1/spotlight"), {
+		const options: RequestInit & { tls: { rejectUnauthorized: boolean } } = {
 			method: req.method,
+			redirect: "error",
+			tls: { rejectUnauthorized: true },
 			headers: {
 				authorization: `Bearer ${apiKey.apiKey}`,
 				...(ranking && { "content-type": "application/json" }),
@@ -108,7 +125,8 @@ export async function handleSpotlight(
 			},
 			...(body !== undefined && { body }),
 			signal: AbortSignal.any([controller.signal, deadline]),
-		});
+		};
+		upstream = await (bootOpts.fetch ?? fetch)(stencilCloudUrl("/v1/spotlight"), options);
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
 		logger.warn("auth-gateway spotlight failed", { requestId, peer, error: String(error) });

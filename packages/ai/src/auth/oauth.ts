@@ -180,8 +180,13 @@ export class OAuthAccounts implements OAuthApi {
 		// Runtime / config overrides intentionally short-circuit OAuth: when the
 		// user has pinned an API key, they expect the OAuth identity to be
 		// suppressed (same contract as account identity lookup). A session
-		// restricted to an account pool never uses a runtime key.
-		if (this.#deps.overrides.suppressesOAuth(provider, this.#deps.affinity.isRestricted(provider, sessionId))) {
+		// restricted to an account pool never uses a runtime key. Callers targeting a fixed
+		// endpoint of their own may opt out with `ignoreGenericOverride`; the selector's session
+		// account restriction still applies to whichever rows it then picks.
+		if (
+			!options?.ignoreGenericOverride &&
+			this.#deps.overrides.suppressesOAuth(provider, this.#deps.affinity.isRestricted(provider, sessionId))
+		) {
 			return undefined;
 		}
 		const resolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);

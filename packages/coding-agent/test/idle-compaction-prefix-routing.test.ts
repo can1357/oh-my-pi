@@ -20,6 +20,7 @@ import {
 import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { type SpotlightSessionAccess, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
@@ -650,10 +651,12 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken })).toBe(
 			"unknown",
 		);
+		const deniedCredential = new StencilCredential(undefined, "spotlight-gateway");
+		vi.spyOn(deniedCredential, "resolve").mockResolvedValue(deniedToken);
 		const client = new SpotlightClient({
 			url: deniedUrl,
 			timeoutMs: 5_000,
-			credential: { resolve: async () => deniedToken, close() {} } as never,
+			credential: deniedCredential,
 			fetch: (async () =>
 				new Response(JSON.stringify({ error: "waitlisted", message: "No Spotlight access yet." }), {
 					status: 403,
@@ -670,10 +673,12 @@ describe("prefix-aware idle compaction routing", () => {
 		const entitledToken = "other-entitled-token";
 		const entitledEnv = { STENCIL_API_KEY: entitledToken };
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("unknown");
+		const entitledCredential = new StencilCredential(undefined, "spotlight-gateway");
+		vi.spyOn(entitledCredential, "resolve").mockResolvedValue(entitledToken);
 		const entitled = new SpotlightClient({
 			url: deniedUrl,
 			timeoutMs: 5_000,
-			credential: { resolve: async () => entitledToken, close() {} } as never,
+			credential: entitledCredential,
 			fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
 		});
 		await entitled.probeAccess();

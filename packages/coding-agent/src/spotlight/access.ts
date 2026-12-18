@@ -8,7 +8,7 @@ import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { peekStencilAuth, type StencilCredential } from "../stencil/credential";
-import { SpotlightClient, spotlightAccess } from "./client";
+import { SpotlightClient, spotlightAccess, spotlightCredentialScope } from "./client";
 import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
 /**
@@ -75,7 +75,7 @@ export function spotlightSessionAccess(
 ): SpotlightSessionAccess {
 	const url = cfgSpotlightUrl.get(settings);
 	if (!spotlightAllowed(settings, sessionProvider, url)) return "unavailable";
-	const auth = peekStencilAuth(authStorage, env);
+	const auth = peekStencilAuth(authStorage, env, spotlightCredentialScope(url));
 	if (auth.status === "missing") return "unavailable";
 	if (auth.status === "unknown" || !auth.token) return "unknown";
 	const access = spotlightAccess(url, auth.token, settings.getStorage());

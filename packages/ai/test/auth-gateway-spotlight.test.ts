@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
@@ -23,13 +23,20 @@ const client = (models?: string[]): AuthGatewayClient => ({
 
 describe("auth-gateway /v1/spotlight", () => {
 	let gw: Gateway | undefined;
+	let previousCloudKey: string | undefined;
+	beforeEach(() => {
+		previousCloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+		Bun.env.STENCIL_CLOUD_API_KEY = "cloud-key";
+	});
 	afterEach(async () => {
 		await gw?.close();
 		gw = undefined;
+		if (previousCloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
+		else Bun.env.STENCIL_CLOUD_API_KEY = previousCloudKey;
 	});
 	const boot = async (options: GatewayOptions = {}) => {
 		gw = await startGateway({
-			keys: { stencil: "stencil-secret" },
+			keys: { stencil: "private-gateway-key" },
 			upstream: () =>
 				Response.json(REPLY, { headers: { "stencil-cost-usd": "0.0007", "x-request-id": "cloud-req-1" } }),
 			...options,
@@ -43,7 +50,7 @@ describe("auth-gateway /v1/spotlight", () => {
 			body: JSON.stringify(REQUEST),
 		});
 
-	it("forwards the body to Stencil Cloud under the stencil credential, never the gateway token", async () => {
+	it("forwards to Stencil Cloud with its dedicated key, not a generic or inbound gateway key", async () => {
 		const harness = await boot();
 		const response = await harness.post("/v1/spotlight", REQUEST);
 
@@ -53,7 +60,7 @@ describe("auth-gateway /v1/spotlight", () => {
 		expect(response.headers.get("x-request-id")).toBe("cloud-req-1");
 		expect(harness.calls).toHaveLength(1);
 		expect(harness.calls[0]).toMatchObject({ url: stencilCloudUrl("/v1/spotlight"), method: "POST", json: REQUEST });
-		expect(harness.calls[0]?.auth).toBe("Bearer stencil-secret");
+		expect(harness.calls[0]?.auth).toBe("Bearer cloud-key");
 	});
 
 	it("checks access under the stencil credential without forwarding a ranking body", async () => {
@@ -111,14 +118,15 @@ describe("auth-gateway /v1/spotlight", () => {
 		expect(await response.json()).toEqual({ error: "waitlisted", message: "Stencil Cloud is invite only" });
 	});
 
-	it("answers 401 in Cloud's envelope, without calling Cloud, when the gateway holds no stencil credential", async () => {
-		const harness = await boot({ keys: {} });
+	it("answers 401 without calling Cloud when only a generic Stencil override is configured", async () => {
+		delete Bun.env.STENCIL_CLOUD_API_KEY;
+		const harness = await boot();
 		const response = await harness.post("/v1/spotlight", REQUEST);
 
 		expect(response.status).toBe(401);
 		expect(await response.json()).toEqual({
 			error: "authentication_error",
-			message: "No credential available for provider stencil",
+			message: "No Spotlight Cloud credential available",
 		});
 		expect(harness.calls).toHaveLength(0);
 	});
@@ -178,7 +186,7 @@ describe("auth-gateway /v1/spotlight", () => {
 		const granted = await boot({ clients: [client(["stencil/*"])] });
 		const ok = await asClient(granted, CLIENT_TOKEN);
 		expect(ok.status).toBe(200);
-		expect(granted.calls[0]?.auth).toBe("Bearer stencil-secret");
+		expect(granted.calls[0]?.auth).toBe("Bearer cloud-key");
 		await granted.close();
 
 		const limited = await boot({ clients: [client(["mock/granted"])] });
@@ -186,5 +194,14 @@ describe("auth-gateway /v1/spotlight", () => {
 		expect(refused.status).toBe(403);
 		expect(await refused.json()).toEqual({ error: "forbidden", message: "Client ci may not use Spotlight" });
 		expect(limited.calls).toHaveLength(0);
+	});
+
+	it("does not let an account-bound client fall back to the gateway's shared Cloud key", async () => {
+		const harness = await boot({
+			clients: [{ ...client(["stencil/*"]), accounts: { stencil: ["email:allowed@example.test"] } }],
+		});
+		const response = await asClient(harness, CLIENT_TOKEN);
+		expect(response.status).toBe(401);
+		expect(harness.calls).toHaveLength(0);
 	});
 });
