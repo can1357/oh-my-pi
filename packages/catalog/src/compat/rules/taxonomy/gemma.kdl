@@ -1,4 +1,6 @@
 class "gemma" {
     bounded "gemma"
     revision prefix="gemma-"
+
+    override id="sarvam-gemma-4-31b" provider="sarvam" model="gemma4" logical="gemma-4-31b-it" class="gemma" revision="4" rationale="Sarvam serves Gemma 4 31B under a bare undashed id" provenance="https://api.sarvam.ai/v2/models (2026-12-15)"
 }
