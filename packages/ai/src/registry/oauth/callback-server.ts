@@ -317,9 +317,15 @@ export abstract class OAuthCallbackFlow {
 			this.#pendingAuthUrl = authUrl;
 
 			// Notify controller that auth is ready. The launch shortcut can be
-			// unavailable even while the callback server is live (for example when
-			// the callback itself occupies `/launch`), so report both independently.
-			this.ctrl.onAuth?.({ url: authUrl, launchUrl, hasLoopbackCallback: server !== undefined, instructions });
+			// unavailable even while a callback is live (for example when the callback
+			// itself occupies `/launch` or a native receiver needs no HTTP server).
+			this.ctrl.onAuth?.({
+				url: authUrl,
+				launchUrl,
+				hasLoopbackCallback: server !== undefined,
+				hasNativeCallback: receiver !== undefined,
+				instructions,
+			});
 			this.#throwIfCancelled();
 			this.ctrl.onProgress?.(
 				receiver || !this.#manualInputOnly

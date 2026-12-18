@@ -7,6 +7,7 @@ import { stripVTControlCharacters } from "node:util";
 import { type OAuthCredentials, PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { OAuthCallbackFlow } from "@oh-my-pi/pi-ai/oauth/callback-server";
+import * as nativeSchemeCallback from "@oh-my-pi/pi-ai/registry/oauth/native-scheme-callback";
 import { runLoginCommand } from "@oh-my-pi/pi-coding-agent/cli/login-cli";
 import { MANUAL_REDIRECT_PROMPT, runTerminalOAuthLogin } from "@oh-my-pi/pi-coding-agent/cli/oauth-terminal";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -18,7 +19,9 @@ import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER = "fake-loopback-login";
 const LAUNCH_CALLBACK_PROVIDER = "fake-launch-callback-login";
+const NATIVE_CALLBACK_PROVIDER = "fake-native-callback-login";
 const PASTE_REQUIRED_PROVIDER = "fake-paste-required-login";
+const NATIVE_REDIRECT_URI = "fake-oauth://callback";
 const AUTH_URL = "https://auth.example.test/authorize";
 const HOUR = 3_600_000;
 
@@ -144,6 +147,20 @@ describe("omp login host mode", () => {
 				).login(),
 		});
 		registerOAuthProvider({
+			id: NATIVE_CALLBACK_PROVIDER,
+			name: "Fake Native Callback",
+			login: callbacks =>
+				new LoopbackFlow(
+					{ ...callbacks, signal: abortLogin.signal },
+					{
+						preferredPort: 0,
+						redirectUri: NATIVE_REDIRECT_URI,
+						manualInputOnly: true,
+						nativeScheme: true,
+					},
+				).login(),
+		});
+		registerOAuthProvider({
 			id: PASTE_REQUIRED_PROVIDER,
 			name: "Fake Paste Required",
 			login: async callbacks => {
@@ -158,6 +175,7 @@ describe("omp login host mode", () => {
 		abortLogin.abort("test done");
 		unregisterOAuthProvider(PROVIDER);
 		unregisterOAuthProvider(LAUNCH_CALLBACK_PROVIDER);
+		unregisterOAuthProvider(NATIVE_CALLBACK_PROVIDER);
 		unregisterOAuthProvider(PASTE_REQUIRED_PROVIDER);
 		for (const restore of undo.reverse()) restore();
 		vi.restoreAllMocks();
@@ -266,7 +284,31 @@ describe("omp login host mode", () => {
 		expect(process.exitCode).toBe(0);
 	});
 
-	// Failure mode: a custom flow that requires the pasted code has no loopback callback to finish after EOF,
+	// A native-scheme receiver can finish a manual-input-only flow without any loopback server.
+	it("keeps waiting for a native callback after stdin EOF", async () => {
+		expect(PASTE_CODE_LOGIN_PROVIDERS.has(NATIVE_CALLBACK_PROVIDER)).toBe(false);
+		const callback = Promise.withResolvers<string>();
+		vi.spyOn(nativeSchemeCallback, "createNativeSchemeCallbackReceiver").mockResolvedValue({
+			waitForCallback: () => callback.promise,
+			dispose: async () => {},
+		});
+		const { stdin } = terminal;
+		const done = runLoginCommand(NATIVE_CALLBACK_PROVIDER);
+		await outputShows(MANUAL_REDIRECT_PROMPT);
+		const { state } = signInRequest();
+		const ended = once(stdin, "end");
+		stdin.end();
+		await ended;
+		callback.resolve(`${NATIVE_REDIRECT_URI}?code=native-callback-after-eof&state=${state}`);
+		await done;
+
+		expect(authStorage.credentials.list(NATIVE_CALLBACK_PROVIDER).map(row => row.credential)).toMatchObject([
+			{ access: "access-native-callback-after-eof" },
+		]);
+		expect(process.exitCode).toBe(0);
+	});
+
+	// Failure mode: a custom flow that requires the pasted code has no active callback to finish after EOF,
 	// so stdin closing must fail the login instead of leaving it waiting for the flow's own timeout.
 	it("fails a paste-required custom flow when stdin closes instead of dropping the prompt", async () => {
 		expect(PASTE_CODE_LOGIN_PROVIDERS.has(PASTE_REQUIRED_PROVIDER)).toBe(false);

@@ -209,20 +209,20 @@ export async function runTerminalOAuthLogin(
 	// prompt only where the provider expects a pasted code. `omp login` passes
 	// `pasteRedirect` so every provider races the loopback callback against the
 	// same prompt: the callback still wins locally. Only a flow that advertised a
-	// loopback callback can outlive stdin EOF; paste-only custom flows stay fatal.
+	// live loopback or native callback can outlive stdin EOF; paste-only custom flows stay fatal.
 	const pasteCode = PASTE_CODE_LOGIN_PROVIDERS.has(provider);
-	let loopbackCallback = false;
+	let activeCallback = false;
 	const manualInput =
 		pasteCode || options.pasteRedirect === true
 			? pasteRedirectPrompt(rl, {
-					dropOnClose: () => options.pasteRedirect === true && loopbackCallback,
+					dropOnClose: () => options.pasteRedirect === true && activeCallback,
 				})
 			: undefined;
 	return storage.oauth.login(provider, {
-		onAuth({ url, launchUrl, hasLoopbackCallback, instructions }) {
-			// A callback on `/launch` has no separate launch shortcut; custom
-			// paste-only flows (e.g. antigravity-cli) have neither.
-			loopbackCallback = hasLoopbackCallback === true;
+		onAuth({ url, launchUrl, hasLoopbackCallback, hasNativeCallback, instructions }) {
+			// A callback on `/launch` has no separate launch shortcut, and a native
+			// receiver has no HTTP server; genuinely paste-only flows have neither.
+			activeCallback = hasLoopbackCallback === true || hasNativeCallback === true;
 			process.stdout.write("\nOpen this URL in your browser:\n");
 			// Full URL first so the CLI works from any machine, including SSH
 			// sessions where a `launchUrl` (loopback `/launch` on the OMP
