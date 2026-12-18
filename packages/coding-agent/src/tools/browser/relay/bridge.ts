@@ -1607,6 +1607,13 @@ export class RelayBridge {
 			await this.#handleBrowserCommand(conn, msg, tab);
 			return true;
 		}
+		// Sent raw, Chrome activates the tab's window, which on macOS takes the front from the user's app.
+		// Selecting the tab in its window is all omp needs of it (a front tab, e.g. for a folder upload).
+		if (msg.method === "Page.bringToFront") {
+			await this.#rpc({ op: "activateTab", tabId: tab.tabId }, inst);
+			this.#reply(conn, msg, {});
+			return true;
+		}
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {
 			tab.frontAtInput = Date.now() < this.#keepingFrontUntil ? null : this.#readFrontAtInput(this.#readFrontApp);
 		}

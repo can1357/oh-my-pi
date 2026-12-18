@@ -7,9 +7,9 @@
  * client for hours), backoff hints and cost header therefore reach the client intact. Failures of the gateway's own
  * use Cloud's error envelope, `{ error: <code>, message }`, which the Spotlight client already reads.
  */
+import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
-	DEFAULT_SPOTLIGHT_URL,
 	MAX_SPOTLIGHT_BODY_BYTES,
 	STENCIL_CLIENT_HEADER,
 	STENCIL_SESSION_HEADER,
@@ -88,7 +88,9 @@ export async function handleSpotlight(
 	const sessionId = req.headers.get(STENCIL_SESSION_HEADER);
 	let upstream: Response;
 	try {
-		upstream = await (bootOpts.fetch ?? fetch)(DEFAULT_SPOTLIGHT_URL, {
+		// `STENCIL_CLOUD_URL` picks the deployment; `STENCIL_SPOTLIGHT_URL` is the client-side setting that may
+		// name this very route, so the gateway never follows it.
+		upstream = await (bootOpts.fetch ?? fetch)(stencilCloudUrl("/v1/spotlight"), {
 			method: "POST",
 			headers: {
 				authorization: `Bearer ${apiKey.apiKey}`,
