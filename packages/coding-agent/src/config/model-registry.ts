@@ -5648,12 +5648,12 @@ export class ModelRegistry {
 	 * Materialize provider-level config headers for one outbound request.
 	 * Catalog inspection never executes command-backed values.
 	 */
-	async getProviderHeaders(provider: string): Promise<Record<string, string> | undefined> {
+	async getProviderHeaders(provider: string, signal?: AbortSignal): Promise<Record<string, string> | undefined> {
 		const resolver = createConfigHeaderResolver([
 			this.#providerOverrides.get(provider)?.headers,
 			this.#runtimeProviderOverrides.get(provider)?.headers,
 		]);
-		return await resolver?.();
+		return await resolver?.(signal);
 	}
 
 	/** Materialize a model's complete configured header chain for one request. */
@@ -6169,10 +6169,21 @@ export class ModelRegistry {
 				cacheDbPath: this.#cacheDbPath,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
-					const apiKey = await this.#peekApiKeyForProvider(providerName);
-					const resolvedKey = isAuthenticated(apiKey) ? apiKey : undefined;
-					const modelDefs = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
-						fetcher(resolvedKey),
+					const modelDefs = await withModelDiscoveryTimeout(
+						RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS,
+						async signal => {
+							const apiKey = await this.#peekApiKeyForProvider(providerName);
+							const resolvedKey = isAuthenticated(apiKey) ? apiKey : undefined;
+							const context: ProviderDynamicModelsContext = {
+								baseUrl:
+									this.#runtimeProviderOverrides.get(providerName)?.baseUrl ??
+									(providerBaseUrl || undefined) ??
+									this.#providerOverrides.get(providerName)?.baseUrl,
+								headers: await this.getProviderHeaders(providerName, signal),
+							};
+							signal.throwIfAborted();
+							return await fetcher(resolvedKey, context);
+						},
 					);
 					// Dynamic rows can carry `!command` headers that are not on the
 					// registerProvider() config; track them so F5 / 401 can evict the cache.
@@ -6549,6 +6560,14 @@ export interface ProviderDiscoveryContext {
 	fetch: FetchImpl;
 }
 
+/** Effective provider configuration supplied to an extension's {@link ProviderConfigInput.fetchDynamicModels}. */
+export interface ProviderDynamicModelsContext {
+	/** Effective provider base URL: the registration override, else the models.yml provider override. */
+	baseUrl?: string;
+	/** Provider-level custom headers from the config file and registration, resolved through the normal config-value path (no derived Authorization). */
+	headers?: Record<string, string>;
+}
+
 /**
  * Input type for registerProvider API (from extensions).
  */
@@ -6599,10 +6618,13 @@ export interface ProviderConfigInput {
 	 * When present, the result is run through the same SQLite model-cache as
 	 * built-in providers (keyed by provider name): a successful roster is reused
 	 * for two hours, a failed or partial one is retried after five minutes.
-	 * The factory receives the resolved API key (undefined when unauthenticated).
+	 * The factory receives the resolved API key (undefined when unauthenticated) and an
+	 * optional {@link ProviderDynamicModelsContext} with the effective provider base URL
+	 * and resolved provider headers.
 	 */
 	fetchDynamicModels?: (
 		apiKey: string | undefined,
+		context?: ProviderDynamicModelsContext,
 	) => Promise<readonly NonNullable<ProviderConfigInput["models"]>[number][]>;
 	models?: Array<{
 		id: string;

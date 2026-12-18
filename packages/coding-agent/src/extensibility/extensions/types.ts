@@ -99,7 +99,7 @@ export type {
 	ComposerRowRender,
 	ComposerShape,
 } from "../../ui/styles/composer/shapes";
-import type { ModelRegistry, ProviderConfigInput } from "../../config/model-registry";
+import type { ModelRegistry, ProviderConfigInput, ProviderDynamicModelsContext } from "../../config/model-registry";
 import type { PythonResult } from "../../eval/py/executor";
 import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
@@ -2694,10 +2694,15 @@ export interface ProviderConfig extends Pick<
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
 	 * provider name): a successful roster is reused for two hours, a failed or partial
 	 * one is retried after five minutes. Receives the resolved API key (undefined
-	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
+	 * when unauthenticated) and an optional second argument with the effective provider
+	 * base URL and resolved provider-level custom headers (no derived `Authorization`).
+	 * When combined with `models`, the static models remain as fallbacks
 	 * alongside the live catalog.
 	 */
-	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
+	fetchDynamicModels?: (
+		apiKey: string | undefined,
+		context?: ProviderDynamicModelsContext,
+	) => Promise<readonly ProviderModelConfig[]>;
 }
 
 /** Configuration for a model within a provider. */
