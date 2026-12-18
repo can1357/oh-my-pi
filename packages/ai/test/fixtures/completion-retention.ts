@@ -5,10 +5,26 @@ import { complete, completeSimple } from "../../src/stream";
 import type { AssistantMessage, AssistantMessageEvent } from "../../src/types";
 import { AssistantMessageEventStream } from "../../src/utils/event-stream";
 
+class DrainObservedStream extends AssistantMessageEventStream {
+	readonly drained = Promise.withResolvers<void>();
+
+	override async *[Symbol.asyncIterator](): AsyncIterator<AssistantMessageEvent> {
+		const events = super[Symbol.asyncIterator]();
+		while (true) {
+			const result = await events.next();
+			if (result.done) return;
+			yield result.value;
+			// The consumer has requested the event after the last queued one. This
+			// observes the real completion drain without racing a GC or a deadline.
+			if (this.queue.length === 0) this.drained.resolve();
+		}
+	}
+}
+
 const completion = process.argv[2] === "complete" ? complete : completeSimple;
 // Exempt this local provider from leaked-thinking healing, which replaces event identities.
 const model = { ...createMockModel().model, provider: "openai", baseUrl: "https://api.openai.com/v1" };
-const response = new AssistantMessageEventStream();
+const response = new DrainObservedStream();
 const started = Promise.withResolvers<void>();
 registerCustomApi(model.api, () => {
 	started.resolve();
@@ -60,16 +76,19 @@ void result.then(
 );
 await started.promise;
 const references = emit();
-const deadline = performance.now() + 5_000;
-let collected = false;
-do {
-	// WeakRef targets survive the job that dereferences them; collect in a later turn.
-	await Bun.sleep(0);
+await response.drained.promise;
+// WeakRef targets may stay alive through the turn that created them, so collect
+// on a bounded number of separate event-loop turns before reporting a leak.
+for (let turn = 0; turn < 3; turn++) {
+	await new Promise<void>(resolve => setImmediate(resolve));
 	Bun.gc(true);
-	collected = references.every(reference => reference.deref() === undefined);
-} while (!collected && performance.now() < deadline);
+}
 assert.equal(settled, false, "completion settled before the producer sent a terminal event");
-assert.equal(collected, true, "completion retained earlier events while the producer was paused");
+assert.equal(
+	references.every(reference => reference.deref() === undefined),
+	true,
+	"completion retained earlier events while the producer was paused",
+);
 
 if (process.argv[3] === "failure") {
 	const failure = new Error("producer disconnected before completion");
