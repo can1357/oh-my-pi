@@ -22,6 +22,12 @@
 
 ### Fixed
 
+- A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
+- Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
+- Read previews no longer pass a file's terminal escape sequences (clipboard writes, hyperlinks, cursor moves) to the terminal.
+- Opening a URL on Windows no longer lets typographic quotes (‘ ’ ‚ ‛) break out of the PowerShell command.
+- MCP OAuth logins refuse authorization URLs that are not http or https instead of handing them to the OS.
+- The browser relay accepts extension connections only from omp's registered extension installs.
 - `ask` forms now wrap `<pre>` lines wider than the dialog instead of cutting them with `…` ([#23339](https://github.com/can1357/oh-my-pi/issues/23339))
 - The todo tool now accepts an operation whose JSON was encoded into its `op` argument instead of rejecting it as an invalid op value ([#23332](https://github.com/can1357/oh-my-pi/pull/23332) by [@Jayvinz](https://github.com/Jayvinz))
 - `provider/*` model globs now match every model of that provider, including model IDs that contain slashes ([#23334](https://github.com/can1357/oh-my-pi/pull/23334) by [@justdoGIT](https://github.com/justdoGIT)).
