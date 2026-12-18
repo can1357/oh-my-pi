@@ -31,6 +31,7 @@ async function loadFrom(file: string, mcpServers: Record<string, unknown>, plugi
 	await Bun.write(path.join(env.projectDir, file), JSON.stringify({ mcpServers }));
 	clearFsCache();
 	const { configs } = await loadAllMCPConfigs(env.projectDir, {
+		includeLightpanda: false,
 		extensionRoots: {
 			explicit: plugin ? [path.join(env.projectDir, "plugin")] : [],
 			mode: "explicit-only",

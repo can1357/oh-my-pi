@@ -1475,7 +1475,14 @@ async function configureUserAgentTargets(
 	targetTimeoutMs = USER_AGENT_TARGET_TIMEOUT_MS,
 ): Promise<void> {
 	if (!state.browserSession) {
-		state.browserSession = await browser.target().createCDPSession();
+		let cdp: CDPSession;
+		try {
+			cdp = await browser.target().createCDPSession();
+		} catch (err) {
+			logger.debug("No browser target for user-agent configuration", { error: toError(err).message });
+			return;
+		}
+		state.browserSession = cdp;
 		// New targets hold before their first script until resumed, so a worker never reads the
 		// headless user agent before its override lands.
 		await state.browserSession.send("Target.setAutoAttach", {

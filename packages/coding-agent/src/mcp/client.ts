@@ -89,7 +89,7 @@ export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServe
 				args: config.args ?? [],
 				cwd: path.resolve(cwd ?? getProjectDir(), config.cwd ?? ""),
 				env,
-				spawnEnv: workerEnvFromParent(env),
+				spawnEnv: config.inheritEnv === false ? { ...env } : workerEnvFromParent(env),
 				requestIdFormat,
 				timeoutMs,
 			};

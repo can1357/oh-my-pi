@@ -190,6 +190,11 @@
             "cwd": {
               "type": "string",
               "description": "Working directory used when spawning the stdio process."
+            },
+            "inheritEnv": {
+              "type": "boolean",
+              "default": true,
+              "description": "Inherit the parent process environment as the spawn env base (default true). When false, only the explicitly configured `env` is passed to the spawned process."
             }
           },
           "not": {

@@ -13,6 +13,7 @@ import {
 	ownedChromiumProfile,
 	waitForCdp,
 } from "./attach";
+import { type LightpandaKind, launchLightpanda, stopLightpanda } from "./lightpanda";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
@@ -51,7 +52,8 @@ export type PuppeteerBrowserKind =
 	  }
 	| { kind: "spawned"; path: string; args?: string[] }
 	| { kind: "connected"; cdpUrl: string }
-	| RelayKind;
+	| RelayKind
+	| LightpandaKind;
 
 export type BrowserKind = PuppeteerBrowserKind | CmuxKind | TernKind | WebKitKind;
 
@@ -233,6 +235,8 @@ export function browserKey(kind: BrowserKind): string {
 			return `tern:${kind.socketPath}:${kind.pane}`;
 		case "webkit":
 			return `webkit:${kind.path}`;
+		case "lightpanda":
+			return `lightpanda:${kind.path}`;
 	}
 }
 
@@ -487,6 +491,13 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		}
 		case "relay":
 			return await openRelayHandle(kind, opts);
+		case "lightpanda": {
+			const { browser, wsEndpoint, pid, subprocess } = await launchLightpanda(kind, {
+				cwd: opts.cwd,
+				signal: opts.signal,
+			});
+			return puppeteerHandle(kind, browser, { wsEndpoint, pid, subprocess });
+		}
 		case "spawned":
 			return await openSpawnedHandle(kind, opts);
 	}
@@ -534,6 +545,11 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 		// OMP owns the profile directory (our explicit --user-data-dir disables puppeteer's cleanup); tolerant of the
 		// Windows lock-held window (issue #7058).
 		if (handle.userDataDir) await removeUserDataDir(handle.userDataDir);
+		return;
+	}
+	if (kind === "lightpanda") {
+		disconnect(handle, "lightpanda");
+		await stopLightpanda(handle.subprocess);
 		return;
 	}
 	// Connected and relay browsers belong to the user: drop our CDP link, never kill.

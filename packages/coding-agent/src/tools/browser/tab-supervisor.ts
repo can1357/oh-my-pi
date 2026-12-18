@@ -792,8 +792,12 @@ async function acquireTabImpl(
 							}
 						: existing.backend === "worker"
 							? (() => {
-									// Only a hidden headless tab has an emulated scale to fall back on; other windows keep their own (0).
-									const ownScale = browser.kind.kind === "headless" && browser.kind.headless ? undefined : 0;
+									// Only a hidden headless tab (Chromium or Lightpanda) has an emulated scale to fall back on; other windows keep their own (0).
+									const ownScale =
+										browser.kind.kind === "lightpanda" ||
+										(browser.kind.kind === "headless" && browser.kind.headless)
+											? undefined
+											: 0;
 									const dsf = opts.viewport.deviceScaleFactor ?? ownScale;
 									return {
 										code: `await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
@@ -2622,13 +2626,15 @@ export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | und
 			return isLoopbackRelayUrl(kind.cdpUrl) ? "relay" : undefined;
 		case "connected":
 			return undefined;
+		case "lightpanda":
+			return undefined;
 	}
 }
 async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTabOptions): Promise<WorkerInitPayload> {
 	const safeDir = getPuppeteerDir();
 	const uploadDir = newUploadStagingDir();
 	const browserWSEndpoint = browser.wsEndpoint;
-	if (browser.kind.kind === "headless") {
+	if (browser.kind.kind === "headless" || browser.kind.kind === "lightpanda") {
 		return {
 			mode: "headless",
 			browserWSEndpoint,
@@ -2636,7 +2642,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 			uploadDir,
 			// Visible launches still need an OMP-owned page, stealth setup, and
 			// independent lifecycle; only their fixed device emulation is disabled.
-			emulateViewport: browser.kind.headless,
+			emulateViewport: browser.kind.kind === "headless" ? browser.kind.headless : true,
 			frontTab: frontTabSource(browser.kind),
 			browserPid: browser.pid,
 			viewport: opts.viewport,

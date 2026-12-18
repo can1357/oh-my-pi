@@ -158,7 +158,8 @@ Optional:
 
 - `type?: "stdio"`
 - `args?: string[]`
-- `env?: Record<string, string>`
+- `env?: Record<string, string>` — when `inheritEnv` is `false`, these are the only variables passed to the spawned process
+- `inheritEnv?: boolean` — inherit the parent environment as the base for the spawned process (default `true`); set `false` to pass only `env`
 - `cwd?: string`
 
 Example:
@@ -579,6 +580,8 @@ Within OMP native config, project `.omp/mcp.json` precedes `.omp/.mcp.json`, the
 - use the user `disabledServers` list when a third-party config keeps reintroducing an unwanted server
 - set `mcp.enableProjectConfig: false` to exclude every project-level source before deduplication, allowing a same-named user entry to survive
 
+OMP also contributes a built-in stdio MCP server named `lightpanda` (`lightpanda mcp --tools goto,tree,click`) when `lightpanda` is on PATH. It runs with a scrubbed environment (`inheritEnv: false`). An explicitly configured `lightpanda` server wins over it, and user enable/disable overrides and the browser MCP filter apply.
+
 ## Troubleshooting
 
 ### `Server "name": stdio server requires "command" field`
@@ -608,7 +611,7 @@ A [built-in transform](#built-in-transforms) drops it while `eval` can run JavaS
 
 ### A browser MCP server is configured but never loads
 
-OMP drops recognized browser-automation servers at config load, before any connection attempt, whenever the built-in browser prelude is callable: `browser.enabled` is true (the default), Eval is registered and active, and the session is not restricted to explicitly named tools. The filter matches servers named `playwright`, `puppeteer`, `browserbase`, `browser-tools`, `browser-use` or `browser`, stdio servers whose command or args match one of a fixed set of recognized browser-MCP package patterns (`@playwright/mcp`, `@modelcontextprotocol/server-puppeteer`, `@browserbasehq/mcp-server-browserbase`, `@agentdeskai/browser-tools-mcp`, `@agent-infra/mcp-server-browser`, `puppeteer-mcp`, `playwright-mcp`, `pptr-mcp`, `browser-use-mcp`, `mcp-browser-use`), or HTTP/SSE servers whose URL points at browserbase.com or browser-use.com. Any other package (for example `chrome-devtools-mcp` under a server name outside the list above) is not matched. This filter is separate from `disabledServers`.
+OMP drops recognized browser-automation servers at config load, before any connection attempt, whenever the built-in browser prelude is callable: `browser.enabled` is true (the default), Eval is registered and active, and the session is not restricted to explicitly named tools. The filter matches servers named `playwright`, `puppeteer`, `browserbase`, `browser-tools`, `browser-use`, `lightpanda` or `browser`, stdio servers whose command or args match one of a fixed set of recognized browser-MCP package patterns (`@playwright/mcp`, `@modelcontextprotocol/server-puppeteer`, `@browserbasehq/mcp-server-browserbase`, `@agentdeskai/browser-tools-mcp`, `@agent-infra/mcp-server-browser`, `puppeteer-mcp`, `playwright-mcp`, `pptr-mcp`, `browser-use-mcp`, `mcp-browser-use`), or HTTP/SSE servers whose URL points at browserbase.com or browser-use.com. Any other package (for example `chrome-devtools-mcp` under a server name outside the list above) is not matched. This filter is separate from `disabledServers`.
 
 The drop is quiet, but not equally visible everywhere: servers from any source other than the two primary files (`~/.omp/agent/mcp.json` and `.omp/mcp.json`) never reach `/mcp list`. Third-party configs, root `mcp.json` / `.mcp.json` fallbacks, and servers from OMP extension packages all vanish once filtered. An entry in one of the two primary files still shows up there as `not connected`, so a missing server with a primary-file entry may have been filtered. No error or warning is recorded either way.
 

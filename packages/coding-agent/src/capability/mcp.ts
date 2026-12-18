@@ -38,6 +38,7 @@ export interface MCPServer {
 	envPolicy?: "literal";
 	/** Env keys whose values are final package data (expanded by the provider). */
 	envLiteralKeys?: string[];
+	inheritEnv?: boolean;
 	/** Working directory for stdio transport */
 	cwd?: string;
 	/** URL (for HTTP/SSE transport) */
@@ -99,6 +100,7 @@ export function isSameMCPConnection(left: MCPServer, right: MCPServer): boolean 
 			left.command === right.command &&
 			Bun.deepEquals(left.args, right.args) &&
 			Bun.deepEquals(left.env, right.env) &&
+			(left.inheritEnv ?? true) === (right.inheritEnv ?? true) &&
 			Bun.deepEquals(literalKeysOf(left), literalKeysOf(right)) &&
 			left.cwd === right.cwd
 		);

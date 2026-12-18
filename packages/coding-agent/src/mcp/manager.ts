@@ -253,6 +253,8 @@ export interface MCPDiscoverOptions {
 	builtinTransforms?: MCPTransformContext;
 	/** The session's server allow-list (`mcp.allowedServers`, `--only-mcp`); omitted or empty: none applies. */
 	allowedServers?: readonly string[];
+	/** Whether to include the built-in Lightpanda MCP server when no `lightpanda` server is configured (default true) */
+	includeLightpanda?: boolean;
 	/** Called when MCP server connection state changes. */
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 	/** Non-blocking discovery window in milliseconds; environment override wins. */
@@ -918,6 +920,7 @@ export class MCPManager implements MCPManagerApi {
 				filterExa: options?.filterExa,
 				filterBrowser: options?.filterBrowser,
 				extensionRoots: options?.extensionRoots,
+				includeLightpanda: options?.includeLightpanda,
 				builtinTransforms: options?.builtinTransforms,
 				allowedServers: options?.allowedServers,
 			});
@@ -1005,6 +1008,7 @@ export class MCPManager implements MCPManagerApi {
 			filterExa: options.filterExa,
 			filterBrowser: options.filterBrowser,
 			extensionRoots: options.extensionRoots,
+			includeLightpanda: options.includeLightpanda,
 			builtinTransforms: options.builtinTransforms,
 			allowedServers: options.allowedServers,
 		});
@@ -1043,6 +1047,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: false,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			includeLightpanda: options?.includeLightpanda,
 			allowedServers: options?.allowedServers,
 		});
 		const browserConfigs: Record<string, MCPServerConfig> = {};
@@ -1927,6 +1932,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: false,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			includeLightpanda: options?.includeLightpanda,
 			allowedServers: options?.allowedServers,
 			activate: name,
 		});

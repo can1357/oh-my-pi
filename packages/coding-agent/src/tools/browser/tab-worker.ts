@@ -1667,12 +1667,18 @@ async function createTrackedPage(
 		({ targetId } = await browserConnection(browser).send("Target.createTarget", params));
 		reportTarget(targetId);
 	} else {
-		const session = await browser.target().createCDPSession();
 		try {
-			({ targetId } = await session.send("Target.createTarget", { url: "about:blank" }));
+			const session = await browser.target().createCDPSession();
+			try {
+				({ targetId } = await session.send("Target.createTarget", { url: "about:blank" }));
+				reportTarget(targetId);
+			} finally {
+				await session.detach().catch(() => undefined);
+			}
+		} catch {
+			// Lightpanda may expose no browser target; fall back to the root CDP connection.
+			({ targetId } = await browserConnection(browser).send("Target.createTarget", { url: "about:blank" }));
 			reportTarget(targetId);
-		} finally {
-			await session.detach().catch(() => undefined);
 		}
 	}
 	const existing = browser.targets().find(target => privateTargetId(target) === targetId);

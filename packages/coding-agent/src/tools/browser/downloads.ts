@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { hasFsCode, isEnoent, isRecord, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent, isRecord, logger, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Browser, CDPSession, Connection, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
@@ -169,13 +169,22 @@ export class DownloadManager {
 		if (this.#relay) return;
 		const resolved = path.resolve(directory ?? this.#defaultDirectory);
 		await fs.mkdir(resolved, { recursive: true });
-		if (!this.#session) {
-			this.#session = await this.#browser.target().createCDPSession();
-			this.#session.on("Browser.downloadWillBegin", this.#willBegin);
-			this.#session.on("Browser.downloadProgress", this.#progress);
+		let session = this.#session;
+		if (!session) {
+			let cdp: CDPSession;
+			try {
+				cdp = await this.#browser.target().createCDPSession();
+			} catch (err) {
+				logger.debug("No browser target for download configuration", { error: toError(err).message });
+				return;
+			}
+			session = cdp;
+			this.#session = session;
+			session.on("Browser.downloadWillBegin", this.#willBegin);
+			session.on("Browser.downloadProgress", this.#progress);
 		}
 		const context = this.#page.browserContext() as { id?: string };
-		await this.#session.send("Browser.setDownloadBehavior", {
+		await session.send("Browser.setDownloadBehavior", {
 			behavior: this.#perTab ? "allowAndName" : "allow",
 			downloadPath: resolved,
 			eventsEnabled: true,

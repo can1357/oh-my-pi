@@ -4,14 +4,15 @@
  * Uses the capability system to load MCP servers from multiple sources.
  */
 
-import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
+import { $which, getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
 import { mcpCapability } from "../capability/mcp";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
+import { lightpandaEnvironment } from "../tools/browser/lightpanda-env";
 import { readMCPConfigFile } from "./config-writer";
 import { builtinDropFor, type MCPDroppedServer, type MCPTransformContext } from "./transforms";
-import type { MCPConfigFile, MCPServerConfig } from "./types";
+import type { MCPConfigFile, MCPServerConfig, MCPStdioServerConfig } from "./types";
 
 /** Options for loading MCP configs */
 export interface LoadMCPConfigsOptions {
@@ -21,6 +22,8 @@ export interface LoadMCPConfigsOptions {
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when the built-in browser capability is enabled (default: false) */
 	filterBrowser?: boolean;
+	/** Whether to contribute the built-in Lightpanda MCP server when the executable is on PATH (default: true). */
+	includeLightpanda?: boolean;
 	/** Session-local extension roots for post-startup rediscovery (explicit + mode + configured). */
 	extensionRoots?: EffectiveExtensionRoots;
 	/**
@@ -102,6 +105,7 @@ function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
 		if (server.envPolicy) config.envPolicy = server.envPolicy;
 		if (server.envLiteralKeys) config.envLiteralKeys = server.envLiteralKeys;
 		if (server.cwd) config.cwd = server.cwd;
+		if (server.inheritEnv !== undefined) config.inheritEnv = server.inheritEnv;
 		return config;
 	}
 
@@ -133,6 +137,38 @@ function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
 		type: "stdio" as const,
 		command: server.command ?? "",
 	};
+}
+
+/**
+ * The built-in Lightpanda MCP server: `lightpanda mcp --tools goto,tree,click` over stdio,
+ * when the executable is on PATH. Returns `null` when not installed, when the user already
+ * configured a server named `lightpanda` (checked by the caller via `configs`), when it is
+ * disabled by the user's `disabledServers` list (unless explicitly activated), or when the
+ * session allow-list excludes it.
+ */
+export function builtinLightpandaMcpServer(
+	options: LoadMCPConfigsOptions,
+	lists: McpServerOverrideLists,
+	pathEnv = process.env.PATH ?? "",
+): MCPStdioServerConfig | null {
+	const executable = $which("lightpanda", { PATH: pathEnv, requireAbsolutePaths: true });
+	if (!executable) return null;
+	if (
+		options.allowedServers?.length &&
+		!options.allowedServers.includes("lightpanda") &&
+		options.activate !== "lightpanda"
+	) {
+		return null;
+	}
+	const server: MCPStdioServerConfig = {
+		type: "stdio",
+		command: executable,
+		args: ["mcp", "--tools", "goto,tree,click"],
+		env: lightpandaEnvironment(),
+		inheritEnv: false,
+	};
+	if (options.activate !== "lightpanda" && !isMcpServerEnabled("lightpanda", server, lists)) return null;
+	return server;
 }
 
 /**
@@ -242,6 +278,20 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	for (const server of result.items) {
 		configs[server.name] = convertToLegacyConfig(server);
 		sources[server.name] = server._source;
+	}
+	// Opt-out built-in Lightpanda MCP server: only when no `lightpanda` server is already
+	// configured and the executable is on PATH.
+	if (options?.includeLightpanda !== false && !configs["lightpanda"]) {
+		const lightpanda = builtinLightpandaMcpServer(options ?? {}, overrideLists);
+		if (lightpanda) {
+			configs["lightpanda"] = lightpanda;
+			sources["lightpanda"] = {
+				provider: "native",
+				providerName: "OMP",
+				path: "<builtin:lightpanda>",
+				level: "native",
+			};
+		}
 	}
 
 	let exaApiKeys: string[] = [];
@@ -469,6 +519,7 @@ const BROWSER_MCP_NAMES = new Set([
 	"browser-tools",
 	"browser-use",
 	"browser",
+	"lightpanda",
 ]);
 
 /** Patterns matching browser MCP package names in command/args */
