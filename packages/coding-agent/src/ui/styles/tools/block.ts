@@ -18,14 +18,13 @@
  *   placeholders out.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { anchoredRise } from "@oh-my-pi/pi-tui/driver/images/anchor";
-import { coveredCells, hasGraphics } from "@oh-my-pi/pi-tui/driver/output/ansi";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { imageLabel, paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
+import { headAndTail } from "../fit-block";
 import { terminalPaddingX } from "../terminal-padding";
 import { tint, tintRow } from "./default";
 import { imageLink, resultPictures } from "./file-common";
@@ -137,64 +136,6 @@ function paintConcise(props: ToolProps, line: HubRecentLine, cx: PaintContext): 
 	const tail = elapsed ? cx.theme.fg("dim", ` ${elapsed}`) : "";
 	const row = recentActivityRow(cx.theme, line, Math.max(1, cx.width - visibleWidth(tail)));
 	return { rows: cx.height === 0 ? [] : [truncate(`${row}${tail}`, cx.width)] };
-}
-
-/**
- * `block` cut to `rows` rows: its heading (the look's `heading` rows, else
- * through its first non-blank row: a framed look's titled edge) over the
- * newest rows that fit. An image is kept whole or dropped: its draw rides on
- * its last row and moves up over the reserved rows above it (`anchoredRise`,
- * which a look's tint or indent does not hide), so a cut image would paint
- * over the rows above it; older rows fill the room a dropped image leaves.
- * Rows that draw nothing (blank rows, a pending or demoted image's reserved
- * rows, tinted or not, the separator above a dropped image) spend no room,
- * but a row under a scaled (OSC 66) glyph above it is that glyph's and stays.
- * Hits are clipped to the rows kept; a cursor in a dropped row goes.
- * Undefined when the heading leaves no room or no row fits.
- */
-function headAndTail(block: Block, rows: number): Block | undefined {
-	const total = block.rows.length;
-	const head = block.heading ?? block.rows.findIndex(row => Bun.stripANSI(row).trim().length > 0) + 1;
-	if (head <= 0 || head >= rows) return undefined;
-	// Newest first, one row or one whole image at a time.
-	const tail: number[] = [];
-	let room = rows - head;
-	for (let end = total; end > head && room > 0;) {
-		const row = block.rows[end - 1]!;
-		const start = end - 1 - anchoredRise(row);
-		const drawsNothing =
-			!hasGraphics(row) && Bun.stripANSI(row).trim().length === 0 && coveredCells(block.rows, end - 1) === 0;
-		if (!drawsNothing && start >= head && end - start <= room) {
-			for (let source = end - 1; source >= start; source--) tail.push(source);
-			room -= end - start;
-		}
-		end = start;
-	}
-	if (tail.length === 0) return undefined;
-	tail.reverse();
-	// Where each source row lands; -1 when dropped.
-	const to = new Int32Array(total).fill(-1);
-	for (let source = 0; source < head; source++) to[source] = source;
-	tail.forEach((source, at) => {
-		to[source] = head + at;
-	});
-	const hits = block.hits?.flatMap(hit => {
-		const kept: Hit[] = [];
-		for (let source = hit.row; source < hit.row + hit.height; source++) {
-			const row = to[source] ?? -1;
-			if (row < 0) continue;
-			const last = kept.at(-1);
-			if (last && last.row + last.height === row) kept[kept.length - 1] = { ...last, height: last.height + 1 };
-			else kept.push({ ...hit, row, height: 1 });
-		}
-		return kept;
-	});
-	const cursorRow = block.cursor ? (to[block.cursor.row] ?? -1) : -1;
-	return {
-		rows: [...block.rows.slice(0, head), ...tail.map(source => block.rows[source]!)],
-		...(hits && hits.length > 0 ? { hits } : {}),
-		...(block.cursor && cursorRow >= 0 ? { cursor: { row: cursorRow, col: block.cursor.col } } : {}),
-	};
 }
 
 /** An extension presenter's compact presentation: glyph and label (or the summary), then its rows. */

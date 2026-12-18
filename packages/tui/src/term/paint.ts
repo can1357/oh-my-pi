@@ -64,8 +64,9 @@ export interface Block {
 	 * A top-level dock block that takes room from the transcript yet, like a
 	 * covering block, may get a fixed `cx.height` of the rows the rest of the
 	 * dock leaves when the dock would outgrow the screen (a waiting ask).
+	 * A `"preview"` may use at most half the space the other dock blocks leave.
 	 */
-	readonly fittable?: boolean;
+	readonly fittable?: boolean | "preview";
 	/**
 	 * Leading rows that name the block (a title that may wrap): a container
 	 * that shows only part of the block keeps them. Containers add their

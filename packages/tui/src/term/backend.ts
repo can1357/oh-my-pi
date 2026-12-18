@@ -943,6 +943,7 @@ export class TermBackend {
 	 * `fittable` block keeps its natural height while the dock fits; when it would not, the block
 	 * gets the rows every other block actually takes (a fixed `cx.height`), so earlier ones shrink
 	 * first. A fitted block whose room or contents changed is measured at its natural height again.
+	 * Preview blocks share the available rows with the transcript even when the dock would fit.
 	 * Every height change repaints the subtree, so the painter's last run is the block composed on
 	 * screen.
 	 */
@@ -958,7 +959,8 @@ export class TermBackend {
 			// A block that is no longer fittable still drops a height remembered from when it was.
 			if (!fittable(block) && fit === undefined) continue;
 			// 0 when the rest of the dock fills the screen: a painter must draw nothing rather than a clipped row.
-			const room = Math.max(0, height - (total - block.rows.length));
+			const available = Math.max(0, height - (total - block.rows.length));
+			const room = block.fittable === "preview" ? Math.floor(available / 2) : available;
 			if (fit === undefined ? block.rows.length <= room : room === fit.height && block === fit.block) continue;
 			let next = block;
 			if (fit !== undefined) {

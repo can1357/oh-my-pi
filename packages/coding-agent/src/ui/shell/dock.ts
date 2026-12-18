@@ -53,10 +53,12 @@ export type DockSlot =
 	/** Native only: the tray. */
 	| "tray";
 
+/** Long-lived output slots that share a bounded preview in the plain terminal. */
+const PREVIEWS: readonly DockSlot[] = ["pendingShell", "btwAside"];
+
 /** Terminal order, top to bottom. */
 export const TERMINAL_DOCK: readonly DockSlot[] = [
-	"pendingShell",
-	"btwAside",
+	...PREVIEWS,
 	"pendingMessages",
 	"todo",
 	"subagents",
@@ -133,12 +135,15 @@ export class Dock {
 		return order.map(name => this.slot(name).view);
 	}
 
-	/** The terminal dock as a region template: {@link TERMINAL_DOCK}, the {@link COVERING} slots drawn over the transcript. */
+	/** The terminal dock, with its bounded previews and {@link COVERING} slots. */
 	terminalViews(): JSXNode {
-		return TERMINAL_DOCK.map(name =>
-			COVERING.includes(name)
-				? jsx("col", { role: "omp.dock.covering", children: this.slot(name).view }, name)
-				: this.slot(name).view,
-		);
+		return [
+			jsx("col", { role: "omp.dock.transient", children: this.views(PREVIEWS) }, "previews"),
+			...TERMINAL_DOCK.slice(PREVIEWS.length).map(name =>
+				COVERING.includes(name)
+					? jsx("col", { role: "omp.dock.covering", children: this.slot(name).view }, name)
+					: this.slot(name).view,
+			),
+		];
 	}
 }

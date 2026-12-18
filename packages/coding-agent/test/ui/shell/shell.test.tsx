@@ -4,9 +4,11 @@ import * as tui from "@oh-my-pi/pi-tui";
 import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import "../../../src/ui/styles/dock/transient";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
@@ -276,6 +278,54 @@ describe("Shell", () => {
 
 	async function flushMicrotasks(): Promise<void> {
 		for (let i = 0; i < 10; i++) await Promise.resolve();
+	}
+
+	for (const screen of ["inline", "fullscreen"] as const) {
+		it(`keeps the live transcript visible over long shell and aside previews in ${screen}`, () => {
+			const shell = new Shell();
+			const live = signal(["agent: start"]);
+			shell.transcript.append(() => <rows lines={live} />);
+			shell.dock.slot("composer").set(() => <rows lines={["status", "> composer", "footer"]} />);
+			const term = createTestTerminal(() => ({}), {
+				surface: shell.surface,
+				columns: 80,
+				rows: 24,
+				screen: () => screen,
+			});
+			const shellOutput = Array.from({ length: 22 }, (_, i) => `shell: ${i + 1}`);
+			const asideOutput = Array.from({ length: 22 }, (_, i) => `aside: ${i + 1}`);
+			const expectVisible = (...lines: string[]) => {
+				expect(term.screen()).toEqual(expect.arrayContaining(lines.map(line => expect.stringContaining(line))));
+			};
+			try {
+				shell.dock.slot("pendingShell").set(() => (
+					<col>
+						<rows lines={shellOutput.slice(0, 11)} />
+						<rows lines={shellOutput.slice(11)} />
+					</col>
+				));
+				live.set([...live(), "agent: with shell"]);
+				term.render();
+				expectVisible("agent: with shell", "shell: 22", "> composer");
+
+				shell.dock.slot("btwAside").set(() => <rows lines={asideOutput} />);
+				live.set([...live(), "agent: with both"]);
+				term.render();
+				expectVisible("agent: with both", "shell: 22", "aside: 22", "> composer");
+
+				shell.dock.slot("pendingShell").clear();
+				live.set([...live(), "agent: with aside"]);
+				term.resize(80, 8);
+				expectVisible("agent: with aside", "aside: 22", "> composer");
+
+				term.resize(80, 3);
+				expect(term.screen()).toEqual(["status", "> composer", "footer"]);
+				term.resize(80, 24);
+				expectVisible("agent: with aside", "aside: 22", "> composer");
+			} finally {
+				term.dispose();
+			}
+		});
 	}
 
 	it("a stop issued while the host is starting settles only once that host is handed back", async () => {
