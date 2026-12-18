@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Effort, type FetchImpl, type Model, type OpenAICompat, type ThinkingConfig } from "@oh-my-pi/pi-ai";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
@@ -1597,6 +1598,84 @@ describe("ModelRegistry", () => {
 					resolveFactoryDroidPolicy({ id })?.limits.contextWindow,
 				);
 			}
+		});
+	});
+
+	describe("discovery proxy routing", () => {
+		const PROVIDER_PROXY = "http://provider-proxy.example.com:8080";
+		let restoreProxyEnv: () => void;
+
+		beforeEach(() => {
+			restoreProxyEnv = clearEnv([
+				"PI_PROXY",
+				"PI_PROXY_ANTHROPIC",
+				"PI_PROXY_DEEPINFRA",
+				"PI_PROXY_DISCOVERY_PROVIDER",
+			]);
+			__resetProxyCache();
+		});
+
+		afterEach(() => {
+			restoreProxyEnv();
+			__resetProxyCache();
+		});
+
+		/** Records each request's URL with the `proxy` its init carried, answering `/models` listings. */
+		function recordProxies() {
+			const calls: Array<{ url: string; proxy: unknown }> = [];
+			const fetch: FetchImpl = async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
+				return Response.json(listing("discovered-model"));
+			};
+			return { fetch, calls };
+		}
+
+		function deepinfraProxies(calls: Array<{ url: string; proxy: unknown }>): unknown[] {
+			return calls.filter(call => new URL(call.url).hostname === "api.deepinfra.com").map(call => call.proxy);
+		}
+
+		test("routes built-in provider discovery through PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_DEEPINFRA = PROVIDER_PROXY;
+			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("deepinfra", "online");
+			const proxies = deepinfraProxies(calls);
+			expect(proxies.length).toBeGreaterThan(0);
+			expect(proxies).toEqual(proxies.map(() => PROVIDER_PROXY));
+		});
+
+		test("routes configured provider discovery through PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_DISCOVERY_PROVIDER = PROVIDER_PROXY;
+			const { fetch, calls } = recordProxies();
+			const registry = create(
+				{ "discovery-provider": discoveryProvider("openai-models-list", "https://discovery.example.com/v1") },
+				{ fetch },
+			);
+			await registry.refreshProvider("discovery-provider", "online");
+			expect(calls).toContainEqual({ url: "https://discovery.example.com/v1/models", proxy: PROVIDER_PROXY });
+		});
+
+		test("keeps shared catalog requests off PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_ANTHROPIC = PROVIDER_PROXY;
+			authStorage.keys.setRuntime("anthropic", "sk-ant-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("anthropic", "online");
+			const catalog = calls.filter(call => new URL(call.url).hostname === "catalog.stencil.so");
+			const listing = calls.filter(call => new URL(call.url).hostname === "api.anthropic.com");
+			expect(catalog.length).toBeGreaterThan(0);
+			expect(catalog.map(call => call.proxy)).toEqual(catalog.map(() => undefined));
+			expect(listing.length).toBeGreaterThan(0);
+			expect(listing.map(call => call.proxy)).toEqual(listing.map(() => PROVIDER_PROXY));
+		});
+
+		test("leaves discovery unproxied when no proxy is set for the provider", async () => {
+			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("deepinfra", "online");
+			const proxies = deepinfraProxies(calls);
+			expect(proxies.length).toBeGreaterThan(0);
+			expect(proxies.every(proxy => proxy === undefined)).toBe(true);
 		});
 	});
 
