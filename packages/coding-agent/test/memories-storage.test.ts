@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -80,6 +80,125 @@ describe("memories/storage", () => {
 
 			expect(claims.map(claim => claim.threadId)).toEqual(["eligible-thread"]);
 		}));
+
+	// If this regresses, startup processes the wrong past sessions, runs more stage-1 jobs at once than the
+	// concurrency cap allows, or two jobs share an ownership token.
+	test("claimStage1Jobs claims newest eligible threads first, within the concurrency cap", () =>
+		withDb(db => {
+			const hoursAgo = (hours: number) => NOW - hours * 60 * 60;
+			upsertThreads(db, [
+				thread("oldest", hoursAgo(40)),
+				thread("older", hoursAgo(30)),
+				thread("old", hoursAgo(20)),
+				thread("summarized", hoursAgo(16)),
+				thread("leased", hoursAgo(15)),
+				thread("expired", hoursAgo(24 * 40)),
+			]);
+			db.prepare(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)",
+			).run("summarized", hoursAgo(16), "raw", "summary", null, NOW);
+			db.prepare(
+				"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark, lease_until) VALUES ('memory_stage1', 'leased', 'running', 3, 0, 0, ?)",
+			).run(NOW + 600);
+			const params = {
+				nowSec: NOW,
+				threadScanLimit: 100,
+				maxRolloutsPerStartup: 10,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 12,
+				leaseSeconds: 120,
+				runningConcurrencyCap: 3,
+				workerId: "test-worker",
+			};
+
+			const first = claimStage1Jobs(db, params);
+			const second = claimStage1Jobs(db, { ...params, runningConcurrencyCap: 10 });
+
+			expect(first.map(claim => claim.threadId)).toEqual(["old", "older"]);
+			expect(second.map(claim => claim.threadId)).toEqual(["oldest"]);
+			expect(new Set([...first, ...second].map(claim => claim.ownershipToken)).size).toBe(3);
+		}));
+
+	// If this regresses, each startup's claim and each project clear scan the whole threads table, or the claim
+	// finds each stage-1 job by a scan instead of by its key.
+	test("claims and project clears find threads and jobs through indexes", () =>
+		withDb(db => {
+			upsertThreads(
+				db,
+				Array.from({ length: 50 }, (_, index) => thread(`thread-${index}`, NOW - 13 * 3600 - index)),
+			);
+			const prepare = vi.spyOn(db, "prepare");
+			claimStage1Jobs(db, {
+				nowSec: NOW,
+				threadScanLimit: 20,
+				maxRolloutsPerStartup: 5,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 12,
+				leaseSeconds: 120,
+				runningConcurrencyCap: 8,
+				workerId: "test-worker",
+			});
+			clearMemoryData(db, PROJECT_CWD);
+			const statements = prepare.mock.calls
+				.map(call => String(call[0]))
+				.filter(sql => /\b(threads|jobs)\b/.test(sql));
+			prepare.mockRestore();
+
+			const plans = statements.flatMap(sql => {
+				using explain = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+				return (explain.all() as { detail: string }[]).map(row => row.detail);
+			});
+			// Only the batch of ids bound as JSON and the claim's own list of candidates are read whole.
+			expect(
+				plans.filter(detail => detail.startsWith("SCAN ") && !/^SCAN (json_each VIRTUAL TABLE|c$)/.test(detail)),
+			).toEqual([]);
+			expect(plans.some(detail => detail.includes("INDEX idx_threads_updated_at"))).toBe(true);
+			expect(plans.some(detail => detail.includes("INDEX idx_threads_cwd"))).toBe(true);
+			expect(
+				plans.some(detail =>
+					detail.startsWith("SEARCH jobs USING INDEX sqlite_autoindex_jobs_1 (kind=? AND job_key=?)"),
+				),
+			).toBe(true);
+		}));
+
+	// If this regresses, of two processes that open a store made before the file stamps at once, one fails with
+	// "duplicate column name" and its memory startup aborts.
+	test("openMemoryDb migrates an older store that another process migrates at the same time", () => {
+		const older = new Database(dbPath);
+		older.exec(`
+			CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, rollout_path TEXT NOT NULL, cwd TEXT NOT NULL, source_kind TEXT NOT NULL);
+			CREATE TABLE stage1_outputs (thread_id TEXT PRIMARY KEY, source_updated_at INTEGER NOT NULL, raw_memory TEXT NOT NULL, rollout_summary TEXT NOT NULL, rollout_slug TEXT, generated_at INTEGER NOT NULL);
+			CREATE TABLE jobs (kind TEXT NOT NULL, job_key TEXT NOT NULL, status TEXT NOT NULL, worker_id TEXT, ownership_token TEXT, started_at INTEGER, finished_at INTEGER, lease_until INTEGER, retry_at INTEGER, retry_remaining INTEGER NOT NULL, last_error TEXT, input_watermark INTEGER, last_success_watermark INTEGER, PRIMARY KEY (kind, job_key));
+		`);
+		older.close();
+		const query = Database.prototype.query;
+		let otherOpened = false;
+		vi.spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+			const statement = query.call(this, sql);
+			// Another process can migrate the store while this one only reads it: right after this one's read of
+			// the columns, before the writes that read decides.
+			if (!otherOpened && /PRAGMA table_info\(threads\)/.test(sql)) {
+				const all = statement.all.bind(statement);
+				statement.all = ((...params: Parameters<typeof all>) => {
+					const rows = all(...params);
+					otherOpened = true;
+					closeMemoryDb(openMemoryDb(dbPath));
+					return rows;
+				}) as typeof statement.all;
+			}
+			return statement;
+		} as typeof query);
+
+		const db = openMemoryDb(dbPath);
+		vi.restoreAllMocks();
+		const columns = (db.query("PRAGMA table_info(threads)").all() as Array<{ name: string }>).map(
+			column => column.name,
+		);
+		closeMemoryDb(db);
+
+		expect(otherOpened).toBe(true);
+		expect(columns).toEqual(expect.arrayContaining(["rollout_ctime_ms", "rollout_size"]));
+	});
 
 	test("markGlobalPhase2FailedUnowned recovers lost ownership", () =>
 		withDb(db => {
