@@ -15,12 +15,12 @@ import type { AgentSession } from "./agent-session";
 export const SESSION_MOVE_MESSAGE_TYPE = "session-move";
 
 /** Where a session moved from and to; both are absolute, resolved directories. */
-export interface SessionMoveDetails {
+export type SessionMoveDetails = {
 	/** Directory the session left. */
 	readonly fromCwd: string;
 	/** Directory the session now runs in. */
 	readonly cwd: string;
-}
+};
 
 /**
  * Whether a move of `session` goes unannounced: no message yet and no turn running, so its system
