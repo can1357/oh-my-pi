@@ -115,11 +115,18 @@ export function alternatePlacement(row: string, y: number): { row: string; delet
 /** Dirty cells which row-string equality misses: an iTerm/SIXEL anchor draws into the rows above it. */
 export function rasterDamage(previous: readonly string[], next: readonly string[]): Uint8Array | undefined {
 	let damage: Uint8Array | undefined;
-	for (let y = 0; y < next.length; y++) {
+	// Scan every previous row: when the frame shrinks, an anchor past `next.length` still
+	// covered rows that survive (clipped to `next`), whose strings may compare equal.
+	for (let y = 0; y < previous.length; y++) {
 		const old = previous[y];
 		if (!old || old === next[y]) continue;
 		const match = ANCHOR.exec(old);
-		if (match) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - Number(match[1])), y + 1);
+		if (match)
+			(damage ??= new Uint8Array(next.length)).fill(
+				1,
+				Math.max(0, y - Number(match[1])),
+				Math.min(y + 1, next.length),
+			);
 	}
 	for (let y = 0; y < next.length; y++) {
 		if (previous[y] !== next[y]) continue; // Already repainting this anchor.

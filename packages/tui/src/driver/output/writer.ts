@@ -906,7 +906,13 @@ export class FrameWriter {
 		}
 		const pen = shift
 			? this.#shifted(stream, past.length, viewport.length, streamWidths)
-			: this.#rewritten(stream, streamWidths, streamOsc66);
+			: this.#rewritten(
+				stream,
+				streamWidths,
+				streamOsc66,
+				past.length,
+				previousGraphics || this.#shownGraphics || pastGraphics,
+			);
 		body += pen.out;
 		const written = pen.out !== "" || past.length > 0;
 
@@ -938,11 +944,29 @@ export class FrameWriter {
 	}
 
 	/** Write the changed rows of `stream` from the viewport top down (history first). */
-	#rewritten(stream: readonly string[], widths: readonly (number | undefined)[], osc66: boolean): Pen {
+	#rewritten(
+		stream: readonly string[],
+		widths: readonly (number | undefined)[],
+		osc66: boolean,
+		pastLength = 0,
+		graphics = false,
+	): Pen {
 		const pen = new Pen(this.#cursorRow, this.#existing());
 		const shown = this.#shown;
+		// An anchored image's pixels cover rows above its draw row, whose strings (reserved rows)
+		// can stay equal when the image moves: force those rows to redraw so they erase stale pixels,
+		// as the alternate-screen paint does. Graphics already keep this path off the shift path above.
+		// The pen starts on the old viewport's top screen row and stream row `k`
+		// is drawn at old screen row `k`, so the old screen and the stream
+		// share coordinates even when history rows already sit on screen at
+		// the same stream index (the viewport origin only advances in the
+		// bookkeeping afterwards). Damage and the equality skip therefore
+		// both compare `shown[k]` to `stream[k]`, in full-stream coordinates:
+		// an undamaged history row already on screen at that row is skipped
+		// instead of retransmitted, while a damaged one redraws.
+		const damaged = graphics ? rasterDamage(shown, stream) : undefined;
 		for (let k = 0; k < stream.length; k++) {
-			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
+			if (k < shown.length && k < pen.limit && shown[k] === stream[k] && !damaged?.[k]) continue;
 			pen.goto(k);
 			pen.out += drawRow(stream[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
 		}
