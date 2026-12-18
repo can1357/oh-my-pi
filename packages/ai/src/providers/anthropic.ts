@@ -1711,7 +1711,7 @@ const streamAnthropicOnce = (
 					isAdaptiveOnlyThinking(model) &&
 					(options?.thinkingEnabled === false ||
 						(model.compat.supportsForcedToolChoice && isForcedToolChoice(options?.toolChoice)));
-				// A resolved `effortBeta` (Factory Droid routes) replaces the heuristic.
+				// A resolved `effortBeta` replaces the heuristic.
 				const emitsEffortBeta =
 					model.compat.effortBeta !== undefined
 						? model.compat.effortBeta && options?.effort !== undefined
@@ -4035,7 +4035,7 @@ function isThinkingLed(content: readonly unknown[]): boolean | undefined {
 }
 
 /**
- * Whether the conversation has stopped being thinking-led (Factory Droid's rule
+ * Whether the conversation has stopped being thinking-led (the rule
  * for `compat.stripThinkingHistory`): no assistant turn opens with reasoning, or
  * the turn after the last user message does not.
  */
@@ -4241,7 +4241,7 @@ function buildParams(
 		}
 	}
 
-	// Factory Droid's thinking-history rule (see shouldStripThinkingHistory).
+	// Thinking-history rule (see shouldStripThinkingHistory).
 	const stripThinkingHistory =
 		model.compat.stripThinkingHistory === true &&
 		(thinking?.type === "disabled" || (thinking?.type === "enabled" && shouldStripThinkingHistory(context.messages)));

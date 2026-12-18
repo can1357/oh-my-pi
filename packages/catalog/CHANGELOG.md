@@ -15,6 +15,10 @@
 
 - LiteLLM's reported USD cost now takes precedence over static model pricing, including for free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
+### Removed
+
+- Removed the Factory Droid provider (`factory-droid`): its discovery, wire helpers, registry, compat rules and routed-subscription axes (`upstream-rotation`, `region-upstreams-*`, `region-limits-eu`, `credit-rates`, `list-price-from`, `routing-family`, `policy-aliases`, `entitlement`, `default-reasoning-off`), `getFactoryDroidCreditRate`, the Factory model fields and the `alwaysRefetchDynamicModels` model-manager option
+
 ## [19.8.2] - 2026-12-18
 
 ### Breaking Changes

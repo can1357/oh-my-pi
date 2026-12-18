@@ -1,5 +1,4 @@
 export * from "./codex";
-export * from "./factory-droid";
 export * from "./gemini";
 export * from "./gitlab-duo-workflow";
 export * from "./kiro";

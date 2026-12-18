@@ -1,6 +1,5 @@
 import type { ModelIdentity } from "./compat/types";
 import type { Effort } from "./effort";
-import type { DatedCostCard } from "./pricing";
 
 // Re-exported from @oh-my-pi/pi-utils so the whole workspace shares one
 // `fetch`-compatible signature (tls-fetch's wrappers produce/accept it).
@@ -20,7 +19,6 @@ export type KnownApi =
 	| "kiro-api"
 	| "ollama-chat"
 	| "cursor-agent"
-	| "factory-droid-agent"
 	| "gitlab-duo-agent"
 	| "devin-agent"
 	| "antigravity-acp"
@@ -111,7 +109,6 @@ export const IMAGE_GENERATION_APIS = [
 	"google-generative-ai",
 	"openai-responses",
 	"openai-codex-responses",
-	"factory-droid-agent",
 	"antigravity-acp",
 ] as const;
 export type ImageGenerationApi = (typeof IMAGE_GENERATION_APIS)[number];
@@ -122,7 +119,7 @@ const IMAGE_CHAT_TRANSPORT_KINDS: readonly ModelKind[] = ["chat", "tiny", "image
 /**
  * Kinds a model on `api` may declare: a runner api serves its own kind; a chat
  * transport serves `chat` and `tiny`, plus `image` when `generate_image` runs it
- * (hosted Responses image tool, Gemini and Factory Droid image models). `undefined` for
+ * (hosted Responses image tool and Gemini image models). `undefined` for
  * `local-inference`, which hosts several kinds chosen by the model itself.
  */
 export function servedKinds(api: Api): readonly ModelKind[] | undefined {
@@ -426,8 +423,8 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". Some upstreams validate the exact value — the droid
-	 * proxy's DeepSeek family requires a single space.
+	 * captured. Default: "". Some upstreams validate the exact value (for
+	 * example a single space).
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**
@@ -1928,18 +1925,6 @@ export interface Model<TApi extends Api = Api> {
 	cursorSupportsAgent?: boolean;
 	/** Cursor explicitly reports support for sandboxed execution. */
 	cursorSupportsSandboxing?: boolean;
-	/** Factory Droid: account-resolved upstream rotation (first entry is the default `x-api-provider`). */
-	factoryDroidApiProviders?: string[];
-	/** Factory Droid: `configured_order` when live routing chose the rotation; absent means registry order. */
-	factoryDroidRoutingSource?: "configured_order";
-	/** Factory Droid: server-side refusal fallbacks the account can run; absent when none are named. */
-	factoryDroidRefusalFallbacks?: string[];
-	/** Factory Droid Standard Credits base rate (relative per-token weight, not dollars). */
-	factoryDroidCredits?: number;
-	/** Factory Droid dated `credit-rates` cards, ascending; `getFactoryDroidCreditRate` picks the one due now. */
-	factoryDroidCreditCards?: readonly DatedCostCard[];
-	/** Canonical organization resolved during Factory discovery. */
-	factoryDroidOrgId?: string;
 	cost: ModelCost;
 	/**
 	 * Prompt-cache entry lifetime per retention tier, in seconds. Populated only

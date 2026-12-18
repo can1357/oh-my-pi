@@ -77,7 +77,6 @@ function isContentCache(payload: unknown): boolean {
 		case "openaiResponsesHistory" satisfies ProviderPayload["type"]:
 			return payload.dt === true;
 		case "cursorHistory" satisfies ProviderPayload["type"]:
-		case "geminiNativeContent" satisfies ProviderPayload["type"]:
 			return true;
 		default:
 			return false;
