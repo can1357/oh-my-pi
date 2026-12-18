@@ -1575,7 +1575,11 @@ function mapOptionsForApi<TApi extends Api>(
 		repetitionPenalty: options?.repetitionPenalty,
 		stopSequences: options?.stopSequences,
 		frequencyPenalty: options?.frequencyPenalty,
-		maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
+		// Responses rejects smaller caps, including when selected through OpenRouter.
+		maxTokens:
+			options?.cacheReplay && isOpenAIResponsesPromptCacheSurface(model)
+				? 16
+				: (options?.maxTokens ?? model.maxTokens ?? undefined),
 		signal: options?.signal,
 		maxHttpAttempts: options?.maxHttpAttempts,
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),

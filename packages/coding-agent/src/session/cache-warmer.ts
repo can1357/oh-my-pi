@@ -243,10 +243,9 @@ export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | u
 	return true;
 }
 
-function replayOptions({ model, options }: CacheWarmRequest): SimpleStreamOptions {
-	// Responses rejects max_output_tokens below 16. Keep the real turn's reasoning settings and cache key.
-	const maxTokens = model.api === "openai-responses" || model.api === "azure-openai-responses" ? 16 : 1;
-	return { ...options, maxTokens, cacheReplay: true };
+function replayOptions({ options }: CacheWarmRequest): SimpleStreamOptions {
+	// A successful empty reply already refreshed the cache. Resampling would pay for it twice.
+	return { ...options, maxTokens: 1, cacheReplay: true, acceptEmptyResponse: true };
 }
 
 function price(
