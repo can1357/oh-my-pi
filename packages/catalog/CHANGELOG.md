@@ -5,6 +5,7 @@
 ### Added
 
 - Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
+- Added the OpenKodo provider with `/login openkodo`, `OPENKODO_API_KEY`, live discovery of chat models from the public `/v1/models` roster (excluding image and video SKUs), and the bundled `deepseek-v4.1-flash-1214` default model
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
 
 ### Changed

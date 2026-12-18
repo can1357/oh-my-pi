@@ -17,6 +17,7 @@ import { minimaxCodeUsageProvider } from "./minimax-code";
 import { ollamaCloudUsageProvider, ollamaUsageProvider } from "./ollama";
 import { codexRankingStrategy, openaiCodexUsageProvider } from "./openai-codex";
 import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "./opencode-go";
+import { openkodoRankingStrategy, openkodoUsageProvider } from "./openkodo";
 import { stencilUsageProvider } from "./stencil";
 import { syntheticUsageProvider } from "./synthetic";
 import { umansUsageProvider } from "./umans";
@@ -43,6 +44,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	zaiUsageProvider,
 	umansUsageProvider,
 	opencodeGoUsageProvider,
+	openkodoUsageProvider,
 	githubCopilotUsageProvider,
 	cursorUsageProvider,
 	googleAiUltraUsageProvider,
@@ -76,6 +78,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["kimi-code-global", kimiRankingStrategy],
 	["zai", zaiRankingStrategy],
 	["opencode-go", opencodeGoRankingStrategy],
+	["openkodo", openkodoRankingStrategy],
 	["xai-oauth", xaiOauthRankingStrategy],
 	["commandcode", commandCodeRankingStrategy],
 	["kiro", kiroRankingStrategy],

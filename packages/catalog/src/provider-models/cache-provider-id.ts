@@ -61,6 +61,10 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// OpenKodo's authenticated `/v1/models` returns the key's entitled chat
+	// roster (smaller than the public unauthenticated list), so a shared
+	// namespace would serve one key's routes to another.
+	openkodo: true,
 };
 
 function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
@@ -249,7 +253,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "arkanecloud":
 		case "bifrost":
 		case "refuseless":
-		case "verda": {
+		case "verda":
+		case "openkodo": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;

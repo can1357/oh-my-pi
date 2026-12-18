@@ -99,6 +99,10 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"modal",
 	"refuseless",
 	"verda",
+	// OpenKodo's public /v1/models lists every model, but the authenticated
+	// request discovery sends returns only the key's entitled chat roster, so
+	// generating must not bake one account's rows into the shared bundle.
+	"openkodo",
 ]);
 /**
  * Providers whose authored seed is the complete documented fallback
