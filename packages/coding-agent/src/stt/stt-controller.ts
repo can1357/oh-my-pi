@@ -95,6 +95,8 @@ export function isDictationAvailable(
 ): boolean {
 	if (!cfgSttEnabled.get(settings)) return false;
 	return !cfgOffline.get(settings) || resolveDictationCandidate(settings, registry, sessionProvider) !== undefined;
+}
+
 /**
  * {@link STTController.warm} for a host that holds no controller (the TUI creates its own lazily; an RPC host makes
  * one per capture): resolves once the warm-up is over, and never rejects.
