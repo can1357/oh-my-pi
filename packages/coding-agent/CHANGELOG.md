@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `lookup` tool (`lookup.enabled`): places, shopping, flights, hotels, images and companies or people as structured results with prices, ratings and links, served by Parallel ([#22072](https://github.com/can1357/oh-my-pi/pull/22072) by [@Xytronix](https://github.com/Xytronix))
+- Added the `web/serpapi` search engine (`SERPAPI_API_KEY` or `/login serpapi`): Google results through SerpApi, kept out of the default `web` chain because each request spends a search of the plan ([#22067](https://github.com/can1357/oh-my-pi/pull/22067) by [@Xytronix](https://github.com/Xytronix))
+- Added SerpApi as a `lookup` backend (`SERPAPI_API_KEY` or `/login serpapi`), adding the jobs, events, news and trends kinds and Google Maps reviews and Amazon search ([#22089](https://github.com/can1357/oh-my-pi/pull/22089) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
