@@ -1255,6 +1255,38 @@ it("sends each Groq Qwen only an effort value Groq accepts", async () => {
 	expect((await capturePayload(qwen38, undefined, { reasoning: "low" })).reasoning_effort).toBe("low");
 });
 
+describe("llama.cpp Qwen4 thinking contract on OpenAI-compatible routes (#23180)", () => {
+	const qwen4 = fromGpt4oMini({
+		provider: "llama.cpp",
+		baseUrl: "http://127.0.0.1:8080/v1",
+		id: "Qwen4-35B-A3B-Q4_K_M.gguf",
+		reasoning: true,
+	});
+
+	it("drops the 3.8 mandatory-effort clamp so `off` stays `off`", () => {
+		expect(qwen4.thinking).toEqual({ mode: "effort", efforts: ["low", "high", "xhigh"] });
+		expect(clampThinkingLevelForModel(qwen4, Effort.Low)).toBe(Effort.Low);
+	});
+
+	it("disables thinking through chat_template_kwargs only", async () => {
+		const payload = await capturePayload(qwen4, undefined, { disableReasoning: true });
+		expect(payload.reasoning_effort).toBeUndefined();
+		expect(payload.enable_thinking).toBeUndefined();
+		expect(payload.chat_template_kwargs).toEqual({ preserve_thinking: true, enable_thinking: false });
+	});
+
+	it("steers effort through chat_template_kwargs only", async () => {
+		const payload = await capturePayload(qwen4, undefined, { reasoning: "high" });
+		expect(payload.reasoning_effort).toBeUndefined();
+		expect(payload.enable_thinking).toBeUndefined();
+		expect(payload.chat_template_kwargs).toEqual({
+			preserve_thinking: true,
+			enable_thinking: true,
+			reasoning_effort: "high",
+		});
+	});
+});
+
 describe("Kimi K3 reasoning_effort contract on OpenAI-compatible routes", () => {
 	const kimiK3 = completionsModel({
 		id: "kimi-k3",

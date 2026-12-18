@@ -36,8 +36,17 @@ provider "llama.cpp" {
 		revision ">=3.8 <4" {
 			thinking-efforts "low" "medium" "xhigh"
 		}
-		revision ">=4" {
+		revision ">=4" priority=1 {
+			// Qwen4 templates accept `enable_thinking: false` and list `off` as
+			// a valid effort (#23180), so the mandatory-effort clamp that the
+			// 3.8 template needs does not apply. llama-server also ignores the
+			// top-level `enable_thinking` the `qwen` dialect sends: only
+			// `chat_template_kwargs.enable_thinking` and `reasoning_effort`
+			// reach the template, so the off switch must ride the kwargs copy
+			// (`qwen-chat-template` resolves to `qwen-template-false`).
 			thinking-efforts "low" "high" "xhigh"
+			thinking-requires-effort #false
+			thinking-format "qwen-chat-template"
 		}
 	}
 }

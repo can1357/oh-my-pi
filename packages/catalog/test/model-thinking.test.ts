@@ -190,10 +190,14 @@ describe("derived thinking metadata", () => {
 			th("effort", "minimal low medium high", { requiresEffort: true }),
 		],
 		// Qwen4 template: low/high/xhigh, and `medium` raises (#22030).
-		...(["llama.cpp", "lm-studio", "vllm"] satisfies Provider[]).map((provider): Row => [
+		// llama.cpp Qwen4 templates accept `enable_thinking: false`, so `off`
+		// is a valid effort and the 3.8 mandatory-effort clamp does not
+		// apply (#23180); lm-studio/vllm keep the clamped engine contract.
+		...(["lm-studio", "vllm"] satisfies Provider[]).map((provider): Row => [
 			completions("Qwen4-35B-A3B-Q4_K_M.gguf", provider, VLLM),
 			th("effort", "low high xhigh", { requiresEffort: true }),
 		]),
+		[completions("Qwen4-35B-A3B-Q4_K_M.gguf", "llama.cpp", VLLM), th("effort", "low high xhigh")],
 	];
 	for (const [model, expected] of rows) it(label(model), () => expect(model.thinking).toEqual(expected));
 });

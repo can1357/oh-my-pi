@@ -34,6 +34,8 @@
 
 ### Fixed
 
+- llama.cpp Qwen4 models no longer force a thinking effort: `--thinking off` now disables thinking by sending `chat_template_kwargs.enable_thinking: false` instead of clamping `off` to `low` (#23180).
+
 - Model IDs with omitted version dots, such as Venice’s `openai-gpt-55` and `claude-opus-45`, now resolve to the correct model families and versions, restoring the expected reasoning effort options, image sizing, tokenizer selection, and delegation behavior.
 - Fixed requests to Bedrock Mantle models by using Anthropic Messages for Claude, Responses for Grok, Gemma 4, and OpenAI GPT-5 and GPT-6, and Chat Completions for other models.
 - Bedrock Mantle now shows model names, prices, and context limits, and hides models unavailable to your account. Models with unknown prices are shown as unpriced rather than free.
