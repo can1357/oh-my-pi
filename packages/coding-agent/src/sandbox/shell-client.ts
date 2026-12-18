@@ -103,22 +103,26 @@ interface RunRoutes {
 	signal?: AbortSignal;
 }
 
-/** Numeric fields each host event must carry; a reply carries `id`. */
-const HOST_EVENT_FIELDS: Record<Exclude<HostEvent, { ok: boolean }>["ev"], readonly string[]> = {
-	ready: ["version"],
-	"shell.chunk": ["id"],
-	"shell.trace": ["id"],
-	"shell.pids": ["id"],
-	"fs.request": ["id", "req"],
-	"fs.change": ["shell", "id"],
-	"fs.access": ["shell", "id"],
-	"cmd.request": ["id", "req"],
-	"search.matches": ["id"],
-	"pty.data": ["pty"],
-	"pty.exit": ["pty"],
-	"shell.job": ["shell"],
-	"shell.held": ["shell"],
-	log: [],
+/** Fields each host event must carry, with their `typeof`; a reply carries `id`. */
+const HOST_EVENT_FIELDS: Record<
+	Exclude<HostEvent, { ok: boolean }>["ev"],
+	Readonly<Record<string, "number" | "string">>
+> = {
+	ready: { version: "number" },
+	"shell.chunk": { id: "number" },
+	// The mirror parses the snapshot on the poll timer.
+	"shell.trace": { id: "number", snapshot: "string" },
+	"shell.pids": { id: "number" },
+	"fs.request": { id: "number", req: "number" },
+	"fs.change": { shell: "number", id: "number" },
+	"fs.access": { shell: "number", id: "number" },
+	"cmd.request": { id: "number", req: "number" },
+	"search.matches": { id: "number" },
+	"pty.data": { pty: "number" },
+	"pty.exit": { pty: "number" },
+	"shell.job": { shell: "number" },
+	"shell.held": { shell: "number" },
+	log: {},
 };
 
 /** Shallow shape check: a malformed event must fail the connection, not throw deep in dispatch. */
@@ -130,7 +134,7 @@ function isHostEvent(value: unknown): value is HostEvent {
 		typeof record.ev === "string" && Object.hasOwn(HOST_EVENT_FIELDS, record.ev)
 			? HOST_EVENT_FIELDS[record.ev as keyof typeof HOST_EVENT_FIELDS]
 			: undefined;
-	return fields !== undefined && fields.every(field => typeof record[field] === "number");
+	return fields !== undefined && Object.entries(fields).every(([field, type]) => typeof record[field] === type);
 }
 
 interface PendingRequest {

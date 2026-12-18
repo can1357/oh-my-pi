@@ -939,7 +939,12 @@ describe("sandbox host connection", () => {
 	});
 
 	it("kills the connection and rejects in-flight calls on an invalid line", async () => {
-		for (const garbage of ["not json", JSON.stringify({ ev: "shell.chunk" }), JSON.stringify(null)]) {
+		for (const garbage of [
+			"not json",
+			JSON.stringify({ ev: "shell.chunk" }),
+			JSON.stringify({ ev: "shell.trace", id: 1, snapshot: 5 }),
+			JSON.stringify(null),
+		]) {
 			const fake = fakeHost();
 			const connecting = SandboxHostConnection.connect(fake.child);
 			fake.emit(JSON.stringify({ ev: "ready", version: SANDBOX_HOST_PROTOCOL_VERSION }));

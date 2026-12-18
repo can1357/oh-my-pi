@@ -374,6 +374,7 @@ function pollRunTrace(
 	trace: TraceSource,
 	onTrace: (trace: ShellTrace) => void,
 ): { stop: () => ShellTrace | undefined } {
+	const native = trace instanceof RunTrace;
 	let last = -1;
 	let latest: TraceFrame | undefined;
 	let warned = false;
@@ -381,8 +382,13 @@ function pollRunTrace(
 		last = version;
 		let frame: TraceFrame | undefined;
 		// Only the native trace serves deltas; a sandboxed run's mirror holds the host's latest full snapshot.
-		if (final || !(trace instanceof RunTrace)) {
-			const snapshot: unknown = JSON.parse(trace.snapshot());
+		if (final || !native) {
+			let snapshot: unknown;
+			try {
+				snapshot = JSON.parse(trace.snapshot());
+			} catch {
+				// The mirror's snapshot comes from the untrusted sandbox host.
+			}
 			if (isShellTrace(snapshot)) frame = { snapshot, historyStart: 0 };
 		} else {
 			frame = readTraceFrame(trace, latest);
@@ -393,10 +399,10 @@ function pollRunTrace(
 			return;
 		}
 		// Native events can land between the revision probe and serialization.
-		last = frame.snapshot.seq;
+		if (native) last = frame.snapshot.seq;
 		latest = frame;
 		// A sandboxed run's trace is a mirror; the renderer restores its visualization from the snapshot.
-		if (trace instanceof RunTrace) attachShellTrace(frame.snapshot, trace);
+		if (native) attachShellTrace(frame.snapshot, trace);
 		onTrace(frame.snapshot);
 	};
 	let delay = TRACE_POLL_MS;
@@ -421,7 +427,7 @@ function pollRunTrace(
 			clearTimeout(timer);
 			const version = trace.version();
 			// A rejected live update must not suppress the authoritative final snapshot.
-			if (version !== latest?.snapshot.seq) forward(version, true);
+			if (version !== (native ? latest?.snapshot.seq : last)) forward(version, true);
 			return latest?.snapshot;
 		},
 	};
