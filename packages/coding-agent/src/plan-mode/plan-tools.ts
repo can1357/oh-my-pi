@@ -2,6 +2,7 @@
  * The tool half of plan mode, shared by the hosts that swap tools for it (TUI, RPC, plan-yolo): publish the
  * plan state, swap in the plan tool set, and later restore the selection plan mode replaced.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import { isMCPToolName } from "../tools/builtin-names";
 import type { PlanModeState } from "./state";
 
@@ -70,12 +71,15 @@ export async function enterPlanTools(
  * Restores `snapshot` and clears plan state. Plan state, and with it the guard on the plan-granted `write`,
  * stays until the plan tools are gone; a failed restore leaves both in place so leaving can be retried.
  * Tool descriptions that read plan state were rendered as planning during the restore, so the head is
- * refreshed once the state is gone even when the roster itself did not change.
+ * refreshed once the state is gone even when the roster itself did not change. Plan mode is already left by
+ * then, so a failed refresh is logged rather than reported as a failed exit.
  */
 export async function leavePlanTools(host: PlanToolHost, snapshot: PlanToolSnapshot): Promise<void> {
 	await host.restoreNonMCPToolPresentation(snapshot.enabled, snapshot.mounted, snapshot.registered, {
 		leavingPlanMode: true,
 	});
 	host.setPlanModeState(undefined);
-	await host.proposeHeadRefresh();
+	await host.proposeHeadRefresh().catch(error => {
+		logger.warn("Failed to refresh the head after leaving plan mode", { error: String(error) });
+	});
 }
