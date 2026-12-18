@@ -417,8 +417,6 @@ export type GoalStatus = "active" | "paused" | "budget-limited" | "complete" | "
 
 export type SlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 
-export type DictationSource = "microphone" | "client";
-
 /** Forwarded subagent frames: none, lifecycle and progress, or also raw session events. */
 export type SubagentSubscriptionLevel = "off" | "progress" | "events";
 
@@ -1986,7 +1984,10 @@ export interface LiveMuteResult {
 
 export interface DictationStartParams {
 	captureId: string;
-	source?: DictationSource;
+}
+
+export interface DictationStartClientParams {
+	captureId: string;
 }
 
 export interface DictationAudioParams {
@@ -2242,6 +2243,7 @@ export interface RpcWireCommands {
 	live_stop: { params: undefined; result: undefined };
 	live_mute: { params: LiveMuteParams; result: LiveMuteResult };
 	dictation_start: { params: DictationStartParams; result: undefined };
+	dictation_start_client: { params: DictationStartClientParams; result: undefined };
 	dictation_audio: { params: DictationAudioParams; result: undefined };
 	dictation_stop: { params: undefined; result: DictationStopResult };
 	set_model: { params: SetModelParams; result: ModelInfo };

@@ -2979,24 +2979,6 @@ impl SlashCommandSource {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DictationSource {
-	#[serde(rename = "microphone")]
-	Microphone,
-	#[serde(rename = "client")]
-	Client,
-}
-
-impl DictationSource {
-	/// Wire value.
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Microphone => "microphone",
-			Self::Client => "client",
-		}
-	}
-}
-
 /// Forwarded subagent frames: none, lifecycle and progress, or also raw session events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SubagentSubscriptionLevel {
@@ -6024,8 +6006,12 @@ pub struct LiveMuteResult {
 pub struct DictationStartParams {
 	#[serde(rename = "captureId")]
 	pub capture_id: String,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub source: Option<DictationSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationStartClientParams {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7443,17 +7429,33 @@ impl Command for LiveMuteCommand {
 	}
 }
 
-/// Start draft-only speech-to-text; resolves once the capture is recording.
+/// Start draft-only speech-to-text from the host microphone; resolves once the microphone is recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictationStartCommand {
 	#[serde(rename = "captureId")]
 	pub capture_id: String,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub source: Option<DictationSource>,
 }
 
 impl Command for DictationStartCommand {
 	const NAME: &'static str = "dictation_start";
+	const TIMEOUT_MS: Option<u64> = Some(600000);
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Start draft-only speech-to-text for client-streamed audio; resolves once the capture is ready. The host microphone stays closed; feed PCM with dictation_audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationStartClientCommand {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
+}
+
+impl Command for DictationStartClientCommand {
+	const NAME: &'static str = "dictation_start_client";
 	const TIMEOUT_MS: Option<u64> = Some(600000);
 	type Output = ();
 

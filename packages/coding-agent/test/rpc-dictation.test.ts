@@ -7,6 +7,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import {
+	MAX_DICTATION_AUDIO_CAPTURE_BYTES,
+	MAX_DICTATION_AUDIO_CHUNK_BYTES,
 	RpcDictationBridge,
 	type RpcDictationController,
 	type RpcDictationSource,
@@ -68,6 +70,28 @@ function harness<C extends RpcDictationController>(
 		levelsIntervalMs,
 	);
 	return { bridge, frames, controller };
+}
+
+/** A bridge over FakeController with its capture factory wired for client-streamed audio. */
+function clientHarness(controller = new FakeController()) {
+	const frames: RpcDictationFrame[] = [];
+	const received: Float32Array[] = [];
+	let handle: { stop(): void } | undefined;
+	const bridge = new RpcDictationBridge(
+		{} as AgentSession,
+		frame => frames.push(frame),
+		(_session, createCapture) => {
+			const originalStart = controller.start.bind(controller);
+			controller.start = async (target, callbacks) => {
+				handle = await createCapture?.((error, samples) => {
+					if (!error) received.push(samples);
+				}, new AbortController().signal);
+				await originalStart(target, callbacks);
+			};
+			return controller;
+		},
+	);
+	return { bridge, frames, controller, received, closeCapture: () => handle?.stop() };
 }
 
 /** A real `STTController` behind the bridge, with `provider/id` as the dictation model. */
@@ -370,22 +394,7 @@ describe("RpcDictationBridge", () => {
 	});
 
 	test("client source streams PCM frames into the controller's capture callback", async () => {
-		const received: Float32Array[] = [];
-		const controller = new FakeController();
-		const bridge = new RpcDictationBridge(
-			{} as AgentSession,
-			() => {},
-			(_session, createCapture) => {
-				const originalStart = controller.start.bind(controller);
-				controller.start = async (target, callbacks) => {
-					void createCapture?.((error, samples) => {
-						if (!error) received.push(samples);
-					}, new AbortController().signal);
-					await originalStart(target, callbacks);
-				};
-				return controller;
-			},
-		);
+		const { bridge, received } = clientHarness();
 		await bridge.start("client-audio", "client");
 		const pcm = Int16Array.from([0, 16384, -32768]);
 		bridge.audio("client-audio", pcmBase64(pcm));
@@ -401,30 +410,14 @@ describe("RpcDictationBridge", () => {
 		expect(() => bridge.audio("mic", "AAAA")).toThrow("Dictation capture mic records the host's microphone");
 		await bridge.stop();
 
-		const controller = new FakeController();
-		const received: Float32Array[] = [];
-		let handle: { stop(): void } | undefined;
-		const clientBridge = new RpcDictationBridge(
-			{} as AgentSession,
-			() => {},
-			(_session, createCapture) => {
-				const originalStart = controller.start.bind(controller);
-				controller.start = async (target, callbacks) => {
-					handle = await createCapture?.((error, samples) => {
-						if (!error) received.push(samples);
-					}, new AbortController().signal);
-					await originalStart(target, callbacks);
-				};
-				return controller;
-			},
-		);
+		const { bridge: clientBridge, received, closeCapture } = clientHarness();
 		await clientBridge.start("client", "client");
 		expect(() => clientBridge.audio("client", "not base64!")).toThrow("Dictation audio must be base64");
 		expect(() => clientBridge.audio("client", "AAAAA")).toThrow("Dictation audio must be base64");
 		expect(() => clientBridge.audio("client", "AQID")).toThrow("Dictation audio must be 16-bit PCM");
 		clientBridge.audio("client", pcmBase64(Int16Array.from([0, 16384])));
 		expect(received).toHaveLength(1);
-		handle?.stop();
+		closeCapture();
 		expect(() => clientBridge.audio("client", "AAAA")).toThrow("Dictation capture client is not recording");
 
 		const badSource: string = "keyboard";
@@ -449,6 +442,61 @@ describe("RpcDictationBridge", () => {
 		});
 		expect(await stopping).toEqual({ text: "streamed words" });
 		expect(frames.at(-1)).toEqual(end("client-real", "streamed words"));
+	});
+
+	test("oversized audio chunk fails and ends the capture before delivery", async () => {
+		const { bridge, frames, controller, received } = clientHarness();
+		await bridge.start("oversized", "client");
+		const message = `Dictation audio chunk exceeds ${MAX_DICTATION_AUDIO_CHUNK_BYTES} bytes`;
+		expect(() =>
+			bridge.audio("oversized", pcmBase64(new Int16Array(MAX_DICTATION_AUDIO_CHUNK_BYTES / 2 + 1))),
+		).toThrow(message);
+		expect(received).toHaveLength(0);
+		expect(controller.disposed).toBe(true);
+		expect(bridge.active).toBe(false);
+		expect(frames.at(-1)).toEqual(end("oversized", "", message));
+		expect(await bridge.stop()).toEqual({ text: "" });
+		expect(() => bridge.audio("oversized", "AAAA")).toThrow("No dictation capture oversized");
+	});
+
+	test("audio over the capture budget fails and ends the capture", async () => {
+		const { bridge, frames, controller, received } = clientHarness();
+		await bridge.start("budget", "client");
+		const chunk = pcmBase64(new Int16Array(MAX_DICTATION_AUDIO_CHUNK_BYTES / 2));
+		const chunks = MAX_DICTATION_AUDIO_CAPTURE_BYTES / MAX_DICTATION_AUDIO_CHUNK_BYTES;
+		for (let i = 0; i < chunks; i++) bridge.audio("budget", chunk);
+		expect(received).toHaveLength(chunks);
+		const message = `Dictation audio exceeds the ${MAX_DICTATION_AUDIO_CAPTURE_BYTES} byte capture limit`;
+		expect(() => bridge.audio("budget", chunk)).toThrow(message);
+		expect(received).toHaveLength(chunks);
+		expect(controller.disposed).toBe(true);
+		expect(bridge.active).toBe(false);
+		expect(frames.at(-1)).toEqual(end("budget", "", message));
+		expect(await bridge.stop()).toEqual({ text: "" });
+	});
+
+	test("local STT stream failure ends the client capture and rejects further audio", async () => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		let streamOptions: asr.SttStreamOptions | undefined;
+		const pushAudio = vi.fn();
+		vi.spyOn(asr.sttClient, "startStream").mockImplementation((_key, options) => {
+			streamOptions = options;
+			return { pushAudio, cancel: vi.fn(), stop: vi.fn(async () => "never transcribed") };
+		});
+		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", async () => ({ stop: () => {} }));
+		await bridge.start("stream-fail", "client");
+		bridge.audio("stream-fail", pcmBase64(Int16Array.from([0, 16384])));
+		expect(pushAudio).toHaveBeenCalledTimes(1);
+		streamOptions?.onError?.(new Error("speech worker failed"));
+		await Promise.resolve();
+		expect(bridge.active).toBe(false);
+		expect(frames.at(-1)).toEqual(end("stream-fail", "", "speech worker failed"));
+		expect(() => bridge.audio("stream-fail", pcmBase64(Int16Array.from([0, 16384])))).toThrow(
+			"No dictation capture stream-fail",
+		);
+		expect(pushAudio).toHaveBeenCalledTimes(1);
+		expect(await bridge.stop()).toEqual({ text: "" });
 	});
 });
 
@@ -532,11 +580,8 @@ async function rpcHarness(options: { slow?: boolean; fail?: boolean; failDispose
 
 const ok = (data?: unknown) => ({ success: true, ...(data === undefined ? {} : { data }) });
 const failed = (error?: string) => ({ success: false, ...(error ? { error } : {}) });
-const start = (captureId: string, source?: string) => ({
-	type: "dictation_start",
-	captureId,
-	...(source ? { source } : {}),
-});
+const start = (captureId: string) => ({ type: "dictation_start", captureId });
+const startClient = (captureId: string) => ({ type: "dictation_start_client", captureId });
 const STOP = { type: "dictation_stop" };
 const BLOCKED = "Session is changing or shutting down";
 
@@ -553,6 +598,7 @@ describe("dictation over RPC", () => {
 		expect(await h.command("filter", { type: "set_event_filter", events: [] })).toMatchObject(ok());
 		expect(await h.command("live", { type: "live_start" })).toMatchObject(ok());
 		expect(await h.command("blocked", start("a"))).toMatchObject(failed());
+		expect(await h.command("blocked-client", startClient("b"))).toMatchObject(failed());
 		await h.command("live-stop", { type: "live_stop" });
 		expect(await h.command("start", start("a"))).toMatchObject(ok());
 		expect(await h.command("live-blocked", { type: "live_start" })).toMatchObject(failed());
@@ -654,7 +700,7 @@ describe("dictation over RPC", () => {
 
 	test("client source streams PCM through dictation_audio to the capture", async () => {
 		await using h = await rpcHarness();
-		expect(await h.command("start", start("client", "client"))).toMatchObject(ok());
+		expect(await h.command("start", startClient("client"))).toMatchObject(ok());
 		const audio = async (id: string, data: string) =>
 			await h.command(id, { type: "dictation_audio", captureId: "client", data });
 		expect(await audio("audio-1", pcmBase64(Int16Array.from([0, 16384])))).toMatchObject(ok());

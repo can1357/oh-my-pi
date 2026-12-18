@@ -221,8 +221,14 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "dictation_start",
-		doc: "Start draft-only speech-to-text; resolves once the capture is recording.",
-		params: { captureId: "string", "source?": "DictationSource" },
+		doc: "Start draft-only speech-to-text from the host microphone; resolves once the microphone is recording.",
+		params: { captureId: "string" },
+		timeoutMs: 600_000,
+	},
+	{
+		name: "dictation_start_client",
+		doc: "Start draft-only speech-to-text for client-streamed audio; resolves once the capture is ready. The host microphone stays closed; feed PCM with dictation_audio.",
+		params: { captureId: "string" },
 		timeoutMs: 600_000,
 	},
 	{

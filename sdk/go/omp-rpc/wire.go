@@ -2159,26 +2159,6 @@ func (v *SlashCommandSource) UnmarshalJSON(data []byte) error {
 	return unknownValue("SlashCommandSource", s)
 }
 
-type DictationSource string
-
-const (
-	DictationSourceMicrophone DictationSource = "microphone"
-	DictationSourceClient     DictationSource = "client"
-)
-
-func (v *DictationSource) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "DictationSource")
-	if err != nil {
-		return err
-	}
-	switch value := DictationSource(s); value {
-	case DictationSourceMicrophone, DictationSourceClient:
-		*v = value
-		return nil
-	}
-	return unknownValue("DictationSource", s)
-}
-
 // Forwarded subagent frames: none, lifecycle and progress, or also raw session events.
 type SubagentSubscriptionLevel string
 
@@ -9074,13 +9054,22 @@ func (c Commands) LiveMute(ctx context.Context, p LiveMuteCommand) (bool, error)
 
 // DictationStartCommand holds the parameters of "dictation_start".
 type DictationStartCommand struct {
-	CaptureID string           `json:"captureId"`
-	Source    *DictationSource `json:"source,omitempty"`
+	CaptureID string `json:"captureId"`
 }
 
-// DictationStart sends "dictation_start": Start draft-only speech-to-text; resolves once the capture is recording.
+// DictationStart sends "dictation_start": Start draft-only speech-to-text from the host microphone; resolves once the microphone is recording.
 func (c Commands) DictationStart(ctx context.Context, p DictationStartCommand) error {
 	return c.call(ctx, "dictation_start", p, 600*time.Second, nil)
+}
+
+// DictationStartClientCommand holds the parameters of "dictation_start_client".
+type DictationStartClientCommand struct {
+	CaptureID string `json:"captureId"`
+}
+
+// DictationStartClient sends "dictation_start_client": Start draft-only speech-to-text for client-streamed audio; resolves once the capture is ready. The host microphone stays closed; feed PCM with dictation_audio.
+func (c Commands) DictationStartClient(ctx context.Context, p DictationStartClientCommand) error {
+	return c.call(ctx, "dictation_start_client", p, 600*time.Second, nil)
 }
 
 // DictationAudioCommand holds the parameters of "dictation_audio".
