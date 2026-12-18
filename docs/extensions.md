@@ -238,10 +238,10 @@ distinct from the built-in one so processes without the extension (older session
 
 #### Taking over a built-in provider
 
-Four fields let an extension replace parts of an existing provider without redefining its models. The models keep their `api`, so option mapping, credentials, and catalog policy behave as before:
+Five fields let an extension replace parts of an existing provider without redefining its models. The models keep their `api`, so option mapping, credentials, and catalog policy behave as before. Only `stream` and `generateImage` live in the `ProviderHooks` interface; omp has no speech or video generation provider hooks, and `webSearch`, `discoverModels`, and `rules` are wired into separate provider paths:
 
 - `stream(model, context, options)`: handles every request to the provider's models instead of the built-in adapter for their api. `options` are already mapped for that api (for example `GoogleOptions`) and carry the provider's key.
-- `generateImage(model, request, options)`: handles image generation for the provider's image models.
+- `generateImage(model, request, options)`: handles image generation for the provider's image models, replacing the wire transport their `api` would select. `generate_image` only calls the hook for models whose `api` is an image-generation API (`openai-images`, `openrouter-images`, `google-generative-ai`, `openai-responses`, `openai-codex-responses`, `factory-droid-agent`, or `antigravity-acp`); with `--offline` (`models.offline`), candidates whose provider differs from the active model's provider are skipped before the hook runs.
 - `webSearch(params)`: runs the grounded search request for the provider's models. Availability checks and labels still come from the model's grounding backend.
 - `discoverModels({ accounts, baseUrl, fetch })`: fetches the provider's model list in place of its built-in discovery request. It runs once with all signed-in accounts (a configured key counts as one account). Return `null` to keep the cached catalog. The built-in discovery still caches the rows, merges them, and applies policy.
 - `rules`: KDL rule directives for every model of the provider, keyed by directive name, as a `provider "<id>" { … }` block would set them (`{ "requires-native-tools": true }`). Unknown directives and invalid values fail `registerProvider`. A runtime rule wins ties with a bundled rule but still loses to a more specific one, such as a model-scoped rule.
