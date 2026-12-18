@@ -1,10 +1,7 @@
 /**
- * Contract: `SessionMaintenance.contextFitsModel(model)` judges the request
- * `model` itself would receive. Native Responses reasoning replays only to the
- * model that produced it, and only while its session replays native history,
- * so a different retry candidate is not charged the active model's replayed
- * reasoning, in the local floor or in the provider usage that carried it, while
- * the producing model still is.
+ * Contract: `SessionMaintenance.contextFitsModel(model)` judges the request `model` itself would receive.
+ * Native Responses reasoning replays only to its producing model while its session replays native history,
+ * so a different retry candidate is not charged the active model's replayed reasoning.
  */
 import { describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -52,11 +49,7 @@ function responsesTurn(producer: Model, text: string, timestamp: number): Assist
 
 const codexTurn = (text: string, timestamp: number) => responsesTurn(active, text, timestamp);
 
-/**
- * Maintenance over `messages`. Without `usageTokens` there is no provider usage,
- * so the local floor decides (rebuilt history); with it, provider usage anchored
- * to the active model's last request competes, as on the live retry path.
- */
+/** Maintenance over `messages`; `usageTokens` adds provider usage anchored to the active model's last request. */
 function maintenance(
 	messages: AgentMessage[],
 	options: {
@@ -84,6 +77,32 @@ function maintenance(
 	return new SessionMaintenance(host);
 }
 
+const user = (content: string, timestamp = 0) => ({ role: "user" as const, content, timestamp });
+const smallActive = { ...active, contextWindow: 2_000 };
+const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
+
+/** A session holding a remote compaction kept at the entry `beforeKept` returns. */
+function remoteCompacted(beforeKept: (sessionManager: SessionManager) => string): SessionManager {
+	const sessionManager = SessionManager.inMemory();
+	const keptId = beforeKept(sessionManager);
+	const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+	sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
+		preserveData: {
+			openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
+		},
+	});
+	return sessionManager;
+}
+
+const unreported: AssistantMessage = {
+	...codexTurn("Important conclusion.", 1),
+	content: [
+		{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify(reasoningItem) },
+		{ type: "text", text: "Important conclusion." },
+	],
+};
+delete unreported.usage.reasoningTokens;
+
 describe("SessionMaintenance.contextFitsModel", () => {
 	it("fits a candidate whose request drops the active model's replayed reasoning", () => {
 		const turn = codexTurn("Important conclusion.", 1);
@@ -92,100 +111,94 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		);
 		expect(maintenance([turn]).contextFitsModel(candidate)).toBe(true);
 		// Control: the producing model replays the 5,000 reasoning tokens, so the same window cannot hold them.
-		expect(maintenance([turn]).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(false);
+		expect(maintenance([turn]).contextFitsModel(smallActive)).toBe(false);
 	});
 
-	it("moves provider usage off the reasoning the active model's request replayed", () => {
-		const earlier = codexTurn("Important conclusion.", 1);
-		const retained: AgentMessage[] = [
-			{ role: "user", content: "Question?", timestamp: 0 },
-			earlier,
-			{ role: "user", content: "And then?", timestamp: 2 },
-		];
-		// The active model's last prompt replayed `earlier`'s 5,000 reasoning tokens.
-		const usageTokens = 5_100;
-		expect(maintenance(retained, { usageTokens }).contextFitsModel(candidate)).toBe(true);
-		// Control: the producing model replays them again, so its 2,000 window still cannot hold them.
-		expect(maintenance(retained, { usageTokens }).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(false);
-	});
-
-	it("moves provider usage off a replay with no reported reasoning tokens at its signature price", () => {
-		const unreported: AssistantMessage = {
-			...codexTurn("Important conclusion.", 1),
-			content: [
-				{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify(reasoningItem) },
-				{ type: "text", text: "Important conclusion." },
-			],
-		};
-		delete unreported.usage.reasoningTokens;
-		const retained: AgentMessage[] = [
-			{ role: "user", content: "Question?", timestamp: 0 },
-			unreported,
-			{ role: "user", content: "And then?", timestamp: 2 },
-		];
-		// The active model's last prompt carried the replayed reasoning; locally only its ciphertext prices it.
-		const usageTokens = 5_100;
-		expect(maintenance(retained, { usageTokens }).contextFitsModel(candidate)).toBe(true);
-		expect(maintenance(retained, { usageTokens }).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(false);
+	it.each([
+		["reported reasoning tokens", codexTurn("Important conclusion.", 1)],
+		["no reported reasoning tokens, at its signature price", unreported],
+	])("moves provider usage off a replay with %s", (_label, turn) => {
+		// The active model's last prompt replayed the turn's ~5,000 reasoning tokens.
+		const retained = [user("Question?"), turn, user("And then?", 2)];
+		expect(maintenance(retained, { usageTokens: 5_100 }).contextFitsModel(candidate)).toBe(true);
+		expect(maintenance(retained, { usageTokens: 5_100 }).contextFitsModel(smallActive)).toBe(false);
 	});
 
 	it("does not charge a candidate whose cold session rebuilds its own reasoning out of the request", () => {
-		const copilot = { ...getBundledModel<"openai-responses">("github-copilot", "gpt-5.4"), contextWindow: 2_000 };
+		const copilot = { ...getBundledModel<"openai-responses">("github-copilot", "gpt-5.2"), contextWindow: 2_000 };
 		const turn = responsesTurn(copilot, "Important conclusion.", 1);
-		// A connection-bound host starts cold until its first response.
+		// A connection-bound host starts cold until its first response; a warm one replays the reasoning.
 		expect(maintenance([turn], { providerSessionState: new Map() }).contextFitsModel(copilot)).toBe(true);
-		// Control: a warm session replays the reasoning, which the window cannot hold.
 		expect(maintenance([turn]).contextFitsModel(copilot)).toBe(false);
 	});
 
 	it("takes a failed turn off the candidate's floor at the candidate's own count", () => {
-		// 1,900 tokens of retained text (test counts are bytes/4) overflow the
-		// candidate's 1,800-token budget whether or not the failed turn is dropped.
-		const retained: AgentMessage = { role: "user", content: "x".repeat(7_600), timestamp: 0 };
+		// 1,900 tokens of retained text (bytes/4) overflow the candidate's 1,800-token budget either way.
 		const failed = codexTurn("Partial answer.", 1);
-		expect(maintenance([retained, failed]).contextFitsModel(candidate, failed)).toBe(false);
+		expect(maintenance([user("x".repeat(7_600)), failed]).contextFitsModel(candidate, failed)).toBe(false);
 	});
 
 	it("judges a candidate that cannot replay a remote compaction on the history behind it", () => {
-		const sessionManager = SessionManager.inMemory();
-		sessionManager.appendMessage({ role: "user", content: "x".repeat(16_000), timestamp: 0 });
-		const keptId = sessionManager.appendMessage(codexTurn("Compacted answer.", 1));
-		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
-		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
-			preserveData: {
-				openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
-			},
+		const sessionManager = remoteCompacted(sm => {
+			sm.appendMessage(user("x".repeat(16_000)));
+			return sm.appendMessage(codexTurn("Compacted answer.", 1));
 		});
-		sessionManager.appendMessage({ role: "user", content: "After compaction.", timestamp: 2 });
+		sessionManager.appendMessage(user("After compaction.", 2));
 		const live = sessionManager.buildSessionContext({ model: active }).messages;
-		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
-
-		// The codex candidate replays the payload: the small live context fits.
+		// The codex candidate replays the payload; Claude reads the ~4,000-token history behind it.
 		expect(maintenance(live, { sessionManager }).contextFitsModel(candidate)).toBe(true);
-		// Claude reads the ~4,000-token history behind it, which its window cannot hold.
 		expect(maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
 	});
 
 	it("drops only the failed turn from a candidate's rebuilt history, not an earlier reply sharing its millisecond", () => {
-		const sessionManager = SessionManager.inMemory();
-		sessionManager.appendMessage({ role: "user", content: "Question?", timestamp: 0 });
-		// ~4,000 tokens of earlier reply behind the remote compaction, stamped the same millisecond as the failed turn.
-		sessionManager.appendMessage(responsesTurn(active, "x".repeat(16_000), 5));
-		const keptId = sessionManager.appendMessage({ role: "user", content: "And then?", timestamp: 6 });
-		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
-		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
-			preserveData: {
-				openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
-			},
+		const sessionManager = remoteCompacted(sm => {
+			sm.appendMessage(user("Question?"));
+			// ~4,000 tokens of earlier reply, stamped the same millisecond as the failed turn.
+			sm.appendMessage(responsesTurn(active, "x".repeat(16_000), 5));
+			return sm.appendMessage(user("And then?", 6));
 		});
 		const failed: AssistantMessage = { ...responsesTurn(active, "Partial answer.", 5), stopReason: "error" };
 		sessionManager.appendMessage(failed);
 		// The failed turn is live in the agent; the rebuilt context leaves a trailing error turn out.
 		const live = [...sessionManager.buildSessionContext({ model: active }).messages, failed];
-		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
-
 		expect(maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
-		// Leaving the failed turn out still counts the earlier reply Claude would be sent.
 		expect(maintenance(live, { sessionManager }).contextFitsModel(claude, failed)).toBe(false);
+	});
+
+	it("counts the snapcompact archive behind a remote compaction as the text a reader of text in place of frames gets", () => {
+		// DeepSeek V4.1 Flash cannot replay the remote compaction, so it reads the older archive, as text
+		// (catalog `snapcompact-text-archive`).
+		const deepseek = { ...getBundledModel("opencode-go", "deepseek-v4.1-flash"), contextWindow: 60_000 };
+		const sessionManager = SessionManager.inMemory();
+		const archivedId = sessionManager.appendMessage(user("Archived turn."));
+		// ~33,000 tokens of kept source behind one frame; the reader takes 60% of its threshold of it.
+		const text = "archived history line\n".repeat(6_000);
+		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+		sessionManager.appendCompaction("Archived onto frames.", undefined, archivedId, 40_000, {
+			method: "snapcompact",
+			preserveData: {
+				snapcompact: {
+					frames: [frame],
+					text,
+					textHead: text.slice(0, 100),
+					textTail: text.slice(-100),
+					totalChars: 216,
+					truncatedChars: 0,
+				},
+			},
+		});
+		// ~25,000 tokens the remote compaction summarized and the archive's readers still read.
+		sessionManager.appendMessage(user("y".repeat(100_000), 1));
+		const keptId = sessionManager.appendMessage(user("Kept question.", 2));
+		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
+			preserveData: {
+				openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
+			},
+		});
+		const live = sessionManager.buildSessionContext({ model: active }).messages;
+		expect(maintenance(live, { sessionManager }).contextFitsModel(deepseek)).toBe(false);
+		// Control: a reader of the frames fits the same window.
+		expect(maintenance(live, { sessionManager }).contextFitsModel({ ...claude, contextWindow: 60_000 })).toBe(true);
 	});
 });

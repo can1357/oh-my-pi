@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { formatBytes, isRecord, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
 import type {
-	Accessibility,
 	Browser,
 	CDPSession,
 	ElementHandle,
@@ -23,9 +22,10 @@ import type {
 	SerializedAXNode,
 	Target,
 } from "puppeteer-core";
+import { CSSQueryHandler } from "puppeteer-core/internal/common/CSSQueryHandler.js";
+import { getQueryHandlerAndSelector } from "puppeteer-core/internal/common/GetQueryHandler.js";
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
-import { formatScreenshot, resizeImage } from "../../utils/image-resize";
 import { resolveToCwd } from "../path-utils";
 import {
 	bindRunFacade,
@@ -40,16 +40,22 @@ import {
 	withBrowserPromiseCombinatorTracking,
 } from "../run-scope";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
 	assertSelectorString,
+	assertSupportedSelector,
 	captureAriaSnapshot,
-	PLAYWRIGHT_ONLY_SELECTOR_RE,
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
 } from "./aria/aria-snapshot";
-import { resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS, ZERO_MATCH_POLL_MS } from "./op-timeouts";
+import {
+	clickOpTimeout,
+	resolveOpTimeouts,
+	resolveWaitTimeout,
+	ZERO_MATCH_FAIL_FAST_MS,
+	ZERO_MATCH_POLL_MS,
+} from "./op-timeouts";
 import { type BrowserA11yOptions, type BrowserA11yResult, formatA11ySummary, runA11yAudit } from "./a11y/audit";
 import {
 	applyUserAgentOverride,
@@ -73,12 +79,29 @@ import {
 	loadedKnownDevices,
 	loadedNetworkConditions,
 	privateTargetId,
+	targetIdForTarget,
 	puppeteerTimeoutError,
 	readPageViewport,
 } from "./launch";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "./readable";
-import { assertTabPressArgs } from "./tab-arguments";
-import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
+import { extractReadableFromHtml, type ReadableFormat } from "./readable";
+import {
+	type ExtractOptions,
+	extractArgs,
+	filterObservation,
+	type ObserveOptions,
+	pressArgs,
+	optionalSelectorArgs,
+	type PendingElement,
+	pendingElement,
+	scrollDeltas,
+} from "./tab-arguments";
+import {
+	formatSelectorMatchHint,
+	selectorWaitOptions,
+	type SelectorWaitOptions,
+	waitForDetached,
+	waitForSelectorHandle,
+} from "./selector-wait";
 import {
 	type BrowserCookie,
 	type ClearCookiesOptions,
@@ -122,9 +145,11 @@ import {
 	queryVisible,
 	waitForPageText,
 } from "./queries";
-import { DownloadManager, type BrowserDownload } from "./downloads";
+import { DownloadManager, type BrowserDownload, fetchFileFromPage } from "./downloads";
 import { InitScriptManager, type InitScriptInfo } from "./init-scripts";
 import { applyInsecure } from "./open-options";
+import type { TabNavigation } from "./relay/protocol";
+import { describeWithheldPage, type WithheldPage, withheldPage } from "./relay/withheld";
 import {
 	BrowserNetworkManager,
 	type HarContentPolicy,
@@ -134,6 +159,7 @@ import {
 	type NetworkRequestsOptions,
 	type NetworkRouteDescription,
 	type NetworkRouteOptions,
+	urlMatcher,
 } from "./network";
 import {
 	type BrowserCaptureResult,
@@ -181,9 +207,12 @@ import {
 	clickQueryHandlerText,
 	dragBetween,
 	fillViaHandle,
+	focusElement,
+	focusKeyTarget,
 	highlightElement,
 	hoverElement,
 	type HighlightOptions,
+	type HandleClickOptions,
 	type InteractionHandle,
 	installCancelledReleaseGuard,
 	keyDown,
@@ -192,6 +221,7 @@ import {
 	mouseMove,
 	mouseUp,
 	pressKey,
+	refuseCoveredTarget,
 	releaseButtonOffPage,
 	selectElementOptions,
 	setElementChecked,
@@ -203,26 +233,34 @@ import {
 	wheel,
 	withLiveElement,
 } from "./interactions";
+import { type FormSummary, summarizeForms } from "./forms";
+import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
+import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
 import {
 	captureScreenshotBuffer,
-	createPngDiff,
+	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
+	emitScreenshot,
 	formatScreenshotLegend,
 	installScreenshotAnnotations,
 	type PdfOptions,
-	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
 	type ScreenshotChangeResult,
-	type ScreenshotHistory,
+	ScreenshotHistory,
 	type ScreenshotOptions,
+	type ScreenshotRun,
 	screenshotArea,
+	screenshotMime,
 	screenshotQuality,
 	screenshotScope,
 	screenshotThreshold,
+	validateScreenshotOptions,
 	whileDrawing,
 } from "./screenshot";
+import { PointerSpace } from "./pointer-space";
 import { type DialogPolicy, type DialogState, dialogBlocksPageError, RuntimeDialogController } from "./dialogs";
+import { FrontTab, NativeWindowWatch, readBrowserPageFrames, readTabFrame } from "./native-windows";
 import {
 	type BrowserFrameApi,
 	type BrowserFrameInfo,
@@ -233,17 +271,20 @@ import {
 	resolveFrame,
 } from "./frames";
 import {
-	assertUrlPattern,
 	isNavigatedContextError,
 	type NavigationWaitUntil,
 	navigateMainFrame,
+	parseUrlPattern,
 	pushState,
 	reloadPage,
 	traverseHistory,
 	waitForMainFrameDocument,
 } from "./navigation";
 
-import { cloneSafe, RunOutput } from "./run-output";
+import { MENU_TAG_ATTRIBUTE, pageMenuScan } from "./menu-path";
+import { MENU_SEPARATOR } from "../act/candidates";
+import { type HiddenFrame, isHiddenFrame } from "./relay/protocol";
+import { cloneSafe, describeThrown, RunOutput } from "./run-output";
 import { type UploadRoute, UploadStaging } from "./upload-files";
 import {
 	type Observation,
@@ -252,6 +293,7 @@ import {
 	ownsPage,
 	type ReadyInfo,
 	type RunErrorPayload,
+	type RunOutcome,
 	type ScreenshotResult,
 	type SessionSnapshot,
 	type ToolReply,
@@ -292,6 +334,20 @@ declare module "puppeteer-core" {
 	}
 }
 
+declare module "devtools-protocol/types/protocol-mapping" {
+	namespace ProtocolMapping {
+		interface Commands {
+			/** The omp relay's own command: the other extensions' frames it hid in the tab, for the worker driving it. */
+			"OMP.takeHiddenFrames": { paramsType: []; returnType: { frames?: unknown } };
+			/** The omp relay's own command: navigate a tab with Chrome's tab API, no debugger needed. */
+			"OMP.navigateTab": {
+				paramsType: [{ targetId: string; action: TabNavigation; url?: string; timeoutMs: number }];
+				returnType: { tab?: unknown };
+			};
+		}
+	}
+}
+
 declare global {
 	interface Element extends HTMLElement {}
 	function getComputedStyle(element: Element): Record<string, unknown>;
@@ -300,6 +356,7 @@ declare global {
 	var document: {
 		elementFromPoint(x: number, y: number): Element | null;
 		readonly visibilityState: "visible" | "hidden";
+		createDocumentFragment(): { querySelector(selectors: string): Element | null };
 	};
 }
 
@@ -323,26 +380,7 @@ const INTERACTIVE_AX_ROLES = new Set([
 	"treeitem",
 ]);
 
-const LEGACY_SELECTOR_PREFIXES = ["p-aria/", "p-text/", "p-xpath/", "p-pierce/"] as const;
-
-const SELECTOR_HANDLER_PREFIXES = [
-	"aria/",
-	"text/",
-	"xpath/",
-	"pierce/",
-	"label/",
-	"placeholder/",
-	"testid/",
-	"alt/",
-	"title/",
-	"role/",
-	"aria-ref=",
-	"aria-ref/",
-	"ariaref/",
-	"p-",
-] as const;
-
-type DragTarget = string | { readonly x: number; readonly y: number };
+type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
 
 /** Maximum wait for a renderer acknowledgement after a wheel event is queued. */
 const SCROLL_ACK_TIMEOUT_MS = 2_000;
@@ -352,12 +390,16 @@ const REQUEST_INTERCEPTION_CLEANUP_TIMEOUT_MS = 500;
 const HANDLE_ACTION_INVALIDATION_TIMEOUT_MS = 500;
 /** Bound on reading every iframe in one observation; a frame whose renderer is stuck in script never answers. */
 const FRAME_SNAPSHOT_TIMEOUT_MS = 5_000;
+/** Most observed elements one `tab.observe()` resolves to read a `path`. */
+const OBSERVE_PATH_LIMIT = 100;
 /** Bound on Puppeteer exposing a page Chromium still has; the supervisor's init budget caps the whole attach anyway. */
 const ATTACHED_TARGET_EXPOSE_TIMEOUT_MS = 5_000;
 /** Bound on counting a timed-out selector's matches for its error message. */
 const MATCH_COUNT_PROBE_TIMEOUT_MS = 1_000;
 /** Bound on the page command that lets a relay detach report overtake a run's failure; inside the supervisor's grace. */
 const DETACH_REPORT_TIMEOUT_MS = 500;
+/** Bound on the target-list read that tells a closed page from a stale session; past it the page counts as open. */
+const PAGE_CLOSED_PROBE_TIMEOUT_MS = 1_000;
 /** Longest a page call waits for a main-frame navigation the page requested to replace the document. */
 const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 
@@ -372,7 +414,15 @@ interface OpOptions {
 	 * once the dialog is answered); `"answers"` ends it as done (an input the page answered with the dialog).
 	 */
 	dialog?: "blocks" | "answers";
+	/** What the call saw when its deadline fired (e.g. the current URL), appended to the timeout error. */
+	timeoutNote?: () => string;
 }
+/** Longest a look waits for the effects of the actions before it to land. */
+const SETTLE_TIMEOUT_MS = 3_000;
+/** DOM silence that counts as settled once the action's requests have finished. */
+const SETTLE_QUIET_MS = 150;
+/** Poll cadence while requests started by an action are still in flight. */
+const SETTLE_POLL_MS = 50;
 
 /** Queue a wheel event without treating a delayed renderer acknowledgement as dispatch failure. */
 export async function dispatchScroll(
@@ -399,31 +449,41 @@ interface TabApi {
 		url: string,
 		opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2" },
 	): Promise<void>;
-	observe(opts?: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-	}): Promise<Observation>;
-	ariaSnapshot(selector?: string, opts?: AriaSnapshotOptions): Promise<string | AriaSnapshotDiffResult>;
+	observe(opts?: ObserveOptions): Promise<Observation>;
+	ariaSnapshot(
+		selector?: string | AriaSnapshotOptions,
+		opts?: AriaSnapshotOptions,
+	): Promise<string | AriaSnapshotDiffResult>;
 	screenshot(opts?: ScreenshotOptions): Promise<string | ScreenshotChangeResult>;
 	diffScreenshot(baselinePath: string, opts?: DiffScreenshotOptions): Promise<DiffScreenshotResult>;
 	pdf(opts?: PdfOptions): Promise<string>;
-	extract(format?: ReadableFormat, opts?: ReadableExtractOptions): Promise<string>;
+	/**
+	 * `format` null (Python `extract(None, selector=…)`) means the options' `format` or the default, like an omitted
+	 * one; an options object in its place (`extract({format: "text"})`, Python keywords) is the options.
+	 */
+	extract(format?: ReadableFormat | ExtractOptions | null, opts?: ExtractOptions): Promise<string>;
 	click(
 		selector: string,
-		opts?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number },
+		opts?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number; waitUnobscured?: number },
 	): Promise<void>;
-	type(selector: string, text: string): Promise<void>;
-	fill(selector: string, value: string): Promise<void>;
-	press(key: string, opts?: { selector?: string }): Promise<void>;
-	scroll(deltaX: number, deltaY: number, opts?: ScrollOptions): Promise<void>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	type(selector: string, text: string): Promise<string | undefined>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	fill(selector: string, value: string): Promise<string | undefined>;
+	press(key: string, opts?: { selector?: string } | string): Promise<void>;
+	scroll(
+		deltaX: number | { x?: number; y?: number; deltaX?: number; deltaY?: number },
+		deltaY?: number | ScrollOptions,
+		opts?: ScrollOptions,
+	): Promise<void>;
 	drag(from: DragTarget, to: DragTarget): Promise<void>;
 	waitFor(selector: string, opts?: { timeout?: number }): Promise<ActionableHandle>;
 	evaluate<R, TArgs extends unknown[]>(fn: string | ((...args: TArgs) => R | Promise<R>), ...args: TArgs): Promise<R>;
 	scrollIntoView(selector: string): Promise<void>;
-	select(selector: string, ...values: string[]): Promise<string[]>;
-	uploadFile(selector: string, ...filePaths: string[]): Promise<void>;
+	select(selector: string, ...values: SelectOptionInput[]): Promise<SelectResult>;
+	/** The form `selector` names (or contains it), that element's controls, or every form plus loose controls. */
+	form(selector?: string): Promise<FormSummary | FormSummary[] | null>;
+	uploadFile(selector: string, ...filePaths: (string | string[])[]): Promise<void>;
 	waitForUrl(pattern: string | RegExp, opts?: { timeout?: number }): Promise<string>;
 	waitForResponse(
 		pattern: string | RegExp | ((response: HTTPResponse) => boolean | Promise<boolean>),
@@ -434,8 +494,8 @@ interface TabApi {
 		waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
 		timeout?: number;
 	}): Promise<HTTPResponse | null>;
-	id(n: number): Promise<ActionableHandle>;
-	ref(id: string): Promise<ActionableHandle>;
+	id(n: number): PendingElement<ActionableHandle>;
+	ref(id: string): PendingElement<ActionableHandle>;
 	cookies(opts?: CookieQueryOptions): Promise<BrowserCookie[]>;
 	setCookies(...cookies: unknown[]): Promise<void>;
 	clearCookies(opts?: ClearCookiesOptions): Promise<void>;
@@ -483,8 +543,9 @@ interface TabApi {
 	addInitScript(source: string): Promise<{ id: string }>;
 	removeInitScript(id: string): Promise<void>;
 	initScripts(): Promise<InitScriptInfo[]>;
-	waitForDownload(opts?: { timeout?: number }): Promise<BrowserDownload>;
+	waitForDownload(opts?: { timeout?: number; dir?: string; filename?: string }): Promise<BrowserDownload>;
 	downloads(): Promise<BrowserDownload[]>;
+	fetchFile(url: string, opts?: { timeout?: number; dir?: string; filename?: string }): Promise<BrowserDownload>;
 	console(opts?: BrowserConsoleOptions): Promise<BrowserCaptureResult<BrowserConsoleEntry>>;
 	errors(opts?: BrowserErrorOptions): Promise<BrowserCaptureResult<BrowserErrorEntry>>;
 	clearConsole(): Promise<void>;
@@ -493,14 +554,18 @@ interface TabApi {
 	profileStart(): Promise<void>;
 	profileStop(opts?: BrowserProfileStopOptions): Promise<string>;
 	metrics(): Promise<BrowserMetrics>;
-	dblclick(selector: string): Promise<void>;
+	/** In-page dialogs (modals, ARIA dialogs, open `<dialog>`s) shown now. */
+	pageDialogs(): Promise<PageDialog[]>;
+	/** Calls `listener` with each in-page dialog the page newly shows until this run ends; returns an unsubscribe. */
+	onDialog(listener: (dialog: PageDialog) => unknown): () => void;
+	dblclick(selector: string, opts?: { waitUnobscured?: number }): Promise<void>;
 	hover(selector: string): Promise<void>;
 	focus(selector: string): Promise<void>;
 	check(selector: string): Promise<void>;
 	uncheck(selector: string): Promise<void>;
 	keyDown(key: KeyInput): Promise<void>;
 	keyUp(key: KeyInput): Promise<void>;
-	mouseMove(x: number, y: number, opts?: { steps?: number }): Promise<void>;
+	mouseMove(x: number, y: number, opts?: { steps?: number; css?: boolean }): Promise<void>;
 	mouseDown(opts?: { button?: "left" | "right" | "middle" | "back" | "forward" }): Promise<void>;
 	mouseUp(opts?: { button?: "left" | "right" | "middle" | "back" | "forward" }): Promise<void>;
 	clickAt(
@@ -508,10 +573,11 @@ interface TabApi {
 		y: number,
 		opts?: {
 			button?: "left" | "right" | "middle" | "back" | "forward";
-			clickCount?: number;
+			count?: number;
+			css?: boolean;
 		},
 	): Promise<void>;
-	wheel(deltaX: number, deltaY: number): Promise<void>;
+	wheel(deltaX: number | { x?: number; y?: number; deltaX?: number; deltaY?: number }, deltaY?: number): Promise<void>;
 	highlight(selector: string, opts?: HighlightOptions): Promise<void>;
 	emulate(opts?: BrowserEmulateOptions): Promise<BrowserEmulateOptions>;
 	devices(): Promise<string[]>;
@@ -531,22 +597,8 @@ interface TabApi {
 }
 
 export function normalizeSelector(selector: string): string {
-	assertSelectorString(selector);
+	assertSupportedSelector(selector);
 	if (!selector) return selector;
-	if (
-		!SELECTOR_HANDLER_PREFIXES.some(prefix => selector.startsWith(prefix)) &&
-		PLAYWRIGHT_ONLY_SELECTOR_RE.test(selector)
-	) {
-		throw new ToolError(
-			`Playwright-only selector ${JSON.stringify(selector)} is not supported by the browser tool. ` +
-				`Use a puppeteer text selector ("text/Allow all"), an aria selector ("aria/Name"), CSS, or "xpath/...".`,
-		);
-	}
-	if (selector.startsWith("p-") && !LEGACY_SELECTOR_PREFIXES.some(prefix => selector.startsWith(prefix))) {
-		throw new ToolError(
-			`Unsupported selector prefix. Use CSS or puppeteer query handlers (aria/, text/, xpath/, pierce/). Got: ${selector}`,
-		);
-	}
 	if (selector.startsWith("p-text/")) return `text/${selector.slice("p-text/".length)}`;
 	if (selector.startsWith("p-xpath/")) return `xpath/${selector.slice("p-xpath/".length)}`;
 	if (selector.startsWith("p-pierce/")) return `pierce/${selector.slice("p-pierce/".length)}`;
@@ -585,7 +637,8 @@ function asElementHandle(handle: unknown): ElementHandle | null {
 }
 
 /** ElementHandle enriched with omp's additional direct interaction and query methods. */
-export type ActionableHandle = InteractionHandle & ElementQueryHelpers & { fill(value: string): Promise<void> };
+export type ActionableHandle = InteractionHandle &
+	ElementQueryHelpers & { fill(value: string): Promise<string | undefined> };
 
 /**
  * A named per-op guard: runs `fn` inside the active run's fail-fast deadline and
@@ -593,12 +646,14 @@ export type ActionableHandle = InteractionHandle & ElementQueryHelpers & { fill(
  * handle action rejects with a named error before the cell budget instead of
  * hanging on puppeteer's protocol timeout. `dialog` says how the action meets a
  * confirm or prompt (`OpOptions.dialog`): a click or key press that opens one is
- * done (`"answers"`); any other action fails (`"blocks"`, the default).
+ * done (`"answers"`); any other action fails (`"blocks"`, the default). `waitUnobscured` is a click's wait for a
+ * cover to clear, which the deadline grows by ({@link clickOpTimeout}).
  */
 export type HandleOpGuard = <T>(
 	label: string,
 	fn: (signal: AbortSignal) => Promise<T>,
 	dialog?: "blocks" | "answers",
+	waitUnobscured?: number,
 ) => Promise<T>;
 
 /**
@@ -1038,15 +1093,21 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
  * dispatch a duplicate retry through the stale handle. Puppeteer handles expose
  * `type()` but no `fill()`; the `fill()` semantics mirror the selector-based
  * `tab.fill()`: focus, clear any existing value, then type, or set the value of a
- * colour, date, time or range input directly.
+ * colour, date, time or range input directly. `queryGuard` runs the handle's reads (`text()`, `value()`, …)
+ * when they must not run under `guard`, which marks an action for the tab's next look. `notice` shows the caller a
+ * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call.
  */
 export function toActionableHandle(
 	handle: ElementHandle,
 	guard?: HandleOpGuard,
 	invalidate?: () => Promise<void>,
 	uploads?: HandleUploads,
+	queryGuard: HandleOpGuard | undefined = guard,
+	notice?: (text: string) => void,
 ): ActionableHandle {
-	const enriched = handle as HandleWithRawMethods;
+	// The same object as `handle`, typed for the methods assigned below: its `select()` and `type()` resolve to more
+	// than Puppeteer's, so the two types do not overlap. Calls that take a Puppeteer handle get `handle`.
+	const enriched = handle as unknown as HandleWithRawMethods;
 	const methods = enriched as unknown as Partial<Record<GuardedHandleMethod, RawHandleMethod>>;
 	const preserved = enriched[RAW_HANDLE_METHODS];
 	if (!guard) {
@@ -1056,19 +1117,26 @@ export function toActionableHandle(
 				if (original) methods[method] = original;
 			}
 		}
-		enriched.fill = value => fillViaHandle(enriched, value);
-		enriched.click = options =>
-			clickElement(enriched, "handle.click()", undefined, {
+		enriched.fill = value => fillViaHandle(handle, value, "handle.fill()");
+		enriched.click = (options?: HandleClickOptions) =>
+			clickElement(handle, "handle.click()", undefined, {
 				button: options?.button,
-				clickCount: options?.count,
+				count: options?.count,
+				waitUnobscured: options?.waitUnobscured,
 			});
-		enriched.dblclick = () => clickElement(enriched, "handle.dblclick()", undefined, { clickCount: 2 });
-		enriched.check = () => setElementChecked(enriched, true, "handle.check()");
-		enriched.uncheck = () => setElementChecked(enriched, false, "handle.uncheck()");
-		enriched.select = (...values) => selectElementOptions(enriched, values, "handle.select()");
-		enriched.highlight = options => highlightElement(enriched, options);
+		enriched.dblclick = options =>
+			clickElement(handle, "handle.dblclick()", undefined, {
+				count: 2,
+				waitUnobscured: options?.waitUnobscured,
+			});
+		enriched.check = () => setElementChecked(handle, true, "handle.check()");
+		enriched.uncheck = () => setElementChecked(handle, false, "handle.uncheck()");
+		enriched.select = async (...values) =>
+			await selectElementOptions(handle, normalizeSelectOptions(values), "handle.select()");
+		enriched.highlight = options => highlightElement(handle, options);
 		const controller = new AbortController();
-		return enrichElementQueries(enriched, (_label, fn) => fn(controller.signal));
+		enrichElementQueries(handle, (_label, fn) => fn(controller.signal));
+		return enriched;
 	}
 
 	let originals = preserved;
@@ -1076,19 +1144,17 @@ export function toActionableHandle(
 		const interactive: Partial<Record<GuardedHandleMethod, RawHandleMethod>> = {};
 		for (const method of GUARDED_HANDLE_METHODS) {
 			const original = methods[method];
-			if (typeof original === "function") interactive[method] = original.bind(enriched);
+			if (typeof original === "function") interactive[method] = original.bind(handle);
 		}
 		// Puppeteer's `ElementHandle.press` takes a single key name; focus and press
 		// through `pressKey` so combos and the macOS editing commands work on handles too.
 		// The guard below passes its signal, so a cut-off press releases what it held.
-		const focus = interactive.focus;
-		if (focus) {
-			const press = async (key: KeyInput, options?: KeyPressOptions, signal?: AbortSignal): Promise<void> => {
-				await untilAborted(signal, () => focus());
-				await pressKey(enriched.frame.page(), key, options, signal);
-			};
-			interactive.press = press as RawHandleMethod;
-		}
+		const press = async (key: KeyInput, options?: KeyPressOptions, signal?: AbortSignal): Promise<void> => {
+			await focusKeyTarget(handle, "handle.press()", signal);
+			await pressKey(enriched.frame.page(), key, options, signal);
+		};
+		interactive.press = press as RawHandleMethod;
+		interactive.focus = (() => focusElement(handle)) as RawHandleMethod;
 		originals = { interactive };
 		enriched[RAW_HANDLE_METHODS] = originals;
 	}
@@ -1102,7 +1168,7 @@ export function toActionableHandle(
 				`handle.${method}()`,
 				signal =>
 					runGuardedHandleAction(
-						enriched,
+						handle,
 						originals,
 						`handle.${method}()`,
 						signal,
@@ -1112,112 +1178,129 @@ export function toActionableHandle(
 				method === "press" || method === "tap" ? "answers" : "blocks",
 			);
 	}
-	enriched.type = (text, options) =>
-		guard<void>("handle.type()", signal =>
-			runGuardedHandleAction(
-				enriched,
-				originals,
-				"handle.type()",
-				signal,
-				() => typeIntoElement(enriched, text, signal, options),
-				invalidate,
+	const report = (warning: string | undefined): string | undefined => {
+		if (warning) notice?.(warning);
+		return warning;
+	};
+	enriched.type = async (text, options) =>
+		report(
+			await guard<string | undefined>("handle.type()", signal =>
+				runGuardedHandleAction(
+					handle,
+					originals,
+					"handle.type()",
+					signal,
+					() => typeIntoElement(handle, text, "handle.type()", signal, options),
+					invalidate,
+				),
 			),
 		);
-	enriched.fill = value =>
-		guard<void>("handle.fill()", signal =>
-			runGuardedHandleAction(
-				enriched,
-				originals,
-				"handle.fill()",
-				signal,
-				() => fillViaHandle(enriched, value, signal),
-				invalidate,
+	enriched.fill = async value =>
+		report(
+			await guard<string | undefined>("handle.fill()", signal =>
+				runGuardedHandleAction(
+					handle,
+					originals,
+					"handle.fill()",
+					signal,
+					() => fillViaHandle(handle, value, "handle.fill()", signal),
+					invalidate,
+				),
 			),
 		);
-	enriched.click = options =>
+	enriched.click = (options?: HandleClickOptions) =>
 		guard<void>(
 			"handle.click()",
 			signal =>
 				runGuardedHandleAction(
-					enriched,
+					handle,
 					originals,
 					"handle.click()",
 					signal,
 					() =>
-						clickElement(enriched, "handle.click()", signal, {
+						clickElement(handle, "handle.click()", signal, {
 							button: options?.button,
-							clickCount: options?.count,
+							count: options?.count,
+							waitUnobscured: options?.waitUnobscured,
 						}),
 					invalidate,
 				),
 			"answers",
+			options?.waitUnobscured,
 		);
-	enriched.dblclick = () =>
+	enriched.dblclick = options =>
 		guard<void>(
 			"handle.dblclick()",
 			signal =>
 				runGuardedHandleAction(
-					enriched,
+					handle,
 					originals,
 					"handle.dblclick()",
 					signal,
-					() => clickElement(enriched, "handle.dblclick()", signal, { clickCount: 2 }),
+					() =>
+						clickElement(handle, "handle.dblclick()", signal, {
+							count: 2,
+							waitUnobscured: options?.waitUnobscured,
+						}),
 					invalidate,
 				),
 			"answers",
+			options?.waitUnobscured,
 		);
 	enriched.hover = () =>
 		guard<void>("handle.hover()", signal =>
 			runGuardedHandleAction(
-				enriched,
+				handle,
 				originals,
 				"handle.hover()",
 				signal,
-				() => hoverElement(enriched, signal),
+				() => hoverElement(handle, signal),
 				invalidate,
 			),
 		);
 	enriched.check = () =>
 		guard<void>("handle.check()", signal =>
 			runGuardedHandleAction(
-				enriched,
+				handle,
 				originals,
 				"handle.check()",
 				signal,
-				() => setElementChecked(enriched, true, "handle.check()", signal),
+				() => setElementChecked(handle, true, "handle.check()", signal),
 				invalidate,
 			),
 		);
 	enriched.uncheck = () =>
 		guard<void>("handle.uncheck()", signal =>
 			runGuardedHandleAction(
-				enriched,
+				handle,
 				originals,
 				"handle.uncheck()",
 				signal,
-				() => setElementChecked(enriched, false, "handle.uncheck()", signal),
+				() => setElementChecked(handle, false, "handle.uncheck()", signal),
 				invalidate,
 			),
 		);
-	enriched.select = (...values) =>
-		guard<string[]>("handle.select()", signal =>
+	enriched.select = async (...values) => {
+		const choices = normalizeSelectOptions(values);
+		return await guard<SelectResult>("handle.select()", signal =>
 			runGuardedHandleAction(
-				enriched,
+				handle,
 				originals,
 				"handle.select()",
 				signal,
-				() => selectElementOptions(enriched, values, "handle.select()", signal),
+				() => selectElementOptions(handle, choices, "handle.select()", signal),
 				invalidate,
 			),
 		);
+	};
 	enriched.highlight = (options?: HighlightOptions) =>
 		guard<void>("handle.highlight()", signal =>
 			runGuardedHandleAction(
-				enriched,
+				handle,
 				originals,
 				"handle.highlight()",
 				signal,
-				() => highlightElement(enriched, options, signal),
+				() => highlightElement(handle, options, signal),
 				invalidate,
 			),
 		);
@@ -1229,10 +1312,11 @@ export function toActionableHandle(
 				await clearFiles();
 				return;
 			}
-			await uploadThroughHandle(enriched, originals, filePaths, guard, uploads, invalidate);
+			await uploadThroughHandle(handle, originals, filePaths, guard, uploads, invalidate);
 		};
 	}
-	return enrichElementQueries(enriched, guard);
+	enrichElementQueries(handle, queryGuard ?? guard);
+	return enriched;
 }
 
 /**
@@ -1254,13 +1338,29 @@ function redactUrlCredentials(url: string): string {
 	}
 }
 
-class RequestInterceptionCleanupError extends ToolError {}
-
 /** `tab.goto` outlasted its budget; the page stays on what loaded. */
 class NavigationTimeoutError extends ToolError {}
 
 /** The page's renderer crashed; every later call on the page stalls until its timeout. */
 class RendererCrashedError extends ToolError {}
+
+/**
+ * The worker's Puppeteer page no longer reaches its target (its main frame detached, or its CDP session closed), so
+ * every call on it fails ("Attempted to use detached Frame", "Session closed"); the target itself may live on.
+ */
+class PageSessionLostError extends ToolError {
+	constructor(
+		reason: string,
+		/** `during`: the run's code had started, so its input may already have landed. */
+		readonly when: "during" | "before",
+		/** The page itself closed: a reattach finds nothing to drive. */
+		readonly closed: boolean,
+	) {
+		super(
+			`omp lost its connection to this tab's page (${reason}) ${when === "during" ? "during this call" : "before this call, so its code did not run"}`,
+		);
+	}
+}
 
 /** Chrome ended the debugger attachment the page is driven through (omp browser relay); the page itself lives on. */
 class DebuggerDetachedError extends ToolError {
@@ -1268,6 +1368,8 @@ class DebuggerDetachedError extends ToolError {
 		readonly reason: string,
 		/** `during`: the run's code had started, so its input may already have landed. */
 		readonly when: "during" | "before",
+		/** Where the tab was going when Chrome detached, as the relay reported it. */
+		readonly url: string | undefined,
 	) {
 		super(
 			`Chrome detached omp from this tab (${reason}) ${when === "during" ? "during this call" : "before this call, so its code did not run"}`,
@@ -1275,11 +1377,35 @@ class DebuggerDetachedError extends ToolError {
 	}
 }
 
+/** Chrome keeps omp out of the relay tab over what it shows; the supervisor keeps the tab for a later call. */
+class TabWithheldError extends ToolError {
+	constructor(
+		targetId: string,
+		readonly page: WithheldPage,
+	) {
+		super(`Chrome keeps omp out of target ${targetId}: it shows ${describeWithheldPage(page)}`);
+	}
+}
+
+/**
+ * What keeps omp out of relay target `targetId`, from the relay's `Target.getTargetInfo` reply: a page no extension
+ * may debug, or Chrome's refusal over what the page holds. Undefined for any other target, or a refusal no reattach
+ * gets past (the user cancelled Chrome's debugging bar, another debugger holds the tab).
+ */
+function relayWithheldPage(reply: unknown, targetId: string): WithheldPage | undefined {
+	if (!isRecord(reply) || reply.refusedByUser === true) return undefined;
+	const info = reply.targetInfo;
+	if (!isRecord(info) || info.targetId !== targetId || typeof info.url !== "string") return undefined;
+	return withheldPage(info.url, typeof reply.refusal === "string" ? reply.refusal : undefined);
+}
+
 interface RunPageScope {
 	page: Page;
 	/** Restore the page's own listener methods and remove every handler this run registered. */
 	detach(): void;
-	/** Return request interception to the tab's persistent route/allowlist state. */
+	/** Whether the run called `page.setRequestInterception`; only then is interception restored after it. */
+	readonly interceptionChanged: boolean;
+	/** Return request interception to the tab's persistent route/allowlist state; rejects when that fails or times out. */
 	restoreInterception(): Promise<void>;
 }
 
@@ -1458,32 +1584,29 @@ function createRunPageScope(page: Page, restoreInterception: () => Promise<void>
 			}
 			handlers.clear();
 		},
+		get interceptionChanged() {
+			return interceptionChanged;
+		},
 		async restoreInterception() {
 			if (!interceptionChanged) return;
-			try {
-				await withTimeout(
-					restoreInterception(),
-					REQUEST_INTERCEPTION_CLEANUP_TIMEOUT_MS,
-					"Timed out restoring browser request interception",
-				);
-			} catch (error) {
-				throw new RequestInterceptionCleanupError(
-					"Failed to restore browser request interception after browser.run",
-					{
-						error: error instanceof Error ? error.message : String(error),
-					},
-				);
-			}
+			await withTimeout(
+				restoreInterception(),
+				REQUEST_INTERCEPTION_CLEANUP_TIMEOUT_MS,
+				"Timed out restoring browser request interception",
+			);
 		},
 	};
 }
 
 function errorPayload(error: unknown): RunErrorPayload {
-	const recoverTab = error instanceof RequestInterceptionCleanupError || undefined;
 	const navigationTimeout = error instanceof NavigationTimeoutError || undefined;
 	const rendererCrashed = error instanceof RendererCrashedError || undefined;
 	const debuggerDetached =
-		error instanceof DebuggerDetachedError ? { when: error.when, reason: error.reason } : undefined;
+		error instanceof DebuggerDetachedError
+			? { when: error.when, reason: error.reason, ...(error.url ? { url: error.url } : {}) }
+			: undefined;
+	const withheld = error instanceof TabWithheldError ? error.page : undefined;
+	const pageLost = error instanceof PageSessionLostError ? { when: error.when, closed: error.closed } : undefined;
 	if (error instanceof ToolAbortError) {
 		return { name: error.name, message: error.message, stack: error.stack, isToolError: false, isAbort: true };
 	}
@@ -1494,10 +1617,11 @@ function errorPayload(error: unknown): RunErrorPayload {
 			stack: error.stack,
 			isToolError: true,
 			isAbort: false,
-			recoverTab,
 			navigationTimeout,
 			rendererCrashed,
 			debuggerDetached,
+			pageLost,
+			withheld,
 		};
 	}
 	if (error instanceof Error) {
@@ -1510,7 +1634,7 @@ function errorPayload(error: unknown): RunErrorPayload {
 			missingPageGlobal: isMissingPageGlobal(error) || undefined,
 		};
 	}
-	return { name: "Error", message: String(error), isToolError: false, isAbort: false };
+	return { name: "Error", message: describeThrown(error), isToolError: false, isAbort: false };
 }
 
 function replyError(payload: RunErrorPayload): Error {
@@ -1524,23 +1648,6 @@ function replyError(payload: RunErrorPayload): Error {
 	if (payload.name) err.name = payload.name;
 	if (payload.stack) err.stack = payload.stack;
 	return err;
-}
-
-async function targetIdForTarget(target: Target): Promise<string> {
-	const fastTargetId = privateTargetId(target);
-	if (fastTargetId) return fastTargetId;
-	const session = await target.createCDPSession();
-	try {
-		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
-		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
-		throw new ToolError("Target id unavailable from CDP target info");
-	} finally {
-		await session.detach().catch(() => undefined);
-	}
-}
-
-async function targetIdForPage(page: Page): Promise<string> {
-	return await targetIdForTarget(page.target());
 }
 
 async function createTrackedPage(
@@ -1707,6 +1814,63 @@ async function resolveObservedElement(observed: ObservedElement): Promise<Elemen
 	}
 }
 
+/**
+ * Page-side wait, run in the isolated world: true once the document has parsed and its nodes,
+ * text and state attributes stay unchanged for `quietMs`; false when `timeoutMs` passes first.
+ * `style`/`class` churn (animations, spinners) does not count as change.
+ */
+function waitForQuietDom(quietMs: number, timeoutMs: number): Promise<boolean> {
+	const win = globalThis as unknown as {
+		document: {
+			readyState: string;
+			addEventListener(type: string, listener: () => void, options: { once: boolean }): void;
+		};
+		MutationObserver: new (callback: () => void) => {
+			observe(target: unknown, options: Record<string, unknown>): void;
+			disconnect(): void;
+		};
+		setTimeout(callback: () => void, ms: number): number;
+		clearTimeout(id: number | undefined): void;
+	};
+	const { promise, resolve } = Promise.withResolvers<boolean>();
+	let observer: { disconnect(): void } | undefined;
+	let quietTimer: number | undefined;
+	const finish = (quiet: boolean): void => {
+		observer?.disconnect();
+		win.clearTimeout(quietTimer);
+		win.clearTimeout(deadline);
+		resolve(quiet);
+	};
+	const deadline = win.setTimeout(() => finish(false), timeoutMs);
+	const restart = (): void => {
+		win.clearTimeout(quietTimer);
+		quietTimer = win.setTimeout(() => finish(true), quietMs);
+	};
+	const watch = (): void => {
+		const mutations = new win.MutationObserver(restart);
+		mutations.observe(win.document, {
+			subtree: true,
+			childList: true,
+			characterData: true,
+			attributeFilter: [
+				"hidden",
+				"disabled",
+				"open",
+				"value",
+				"checked",
+				"aria-hidden",
+				"aria-busy",
+				"aria-expanded",
+			],
+		});
+		observer = mutations;
+		restart();
+	};
+	if (win.document.readyState === "loading") win.document.addEventListener("DOMContentLoaded", watch, { once: true });
+	else watch();
+	return promise;
+}
+
 async function collectObservationEntries(
 	core: WorkerCore,
 	frame: Frame,
@@ -1717,7 +1881,10 @@ async function collectObservationEntries(
 		includeAll: boolean;
 		compact: boolean;
 		interactiveAncestors: Set<SerializedAXNode>;
+		/** Ids of entries listed inside a `menu` or `menubar`. */
+		inMenu: Set<number>;
 	},
+	underMenu = false,
 ): Promise<void> {
 	const emptyStructural =
 		(node.role === "generic" || node.role === "none" || node.role === "group") &&
@@ -1748,6 +1915,7 @@ async function collectObservationEntries(
 			if (node.multiselectable) states.push("multiselectable");
 			if (node.multiline) states.push("multiline");
 			if (node.modal) states.push("modal");
+			if (underMenu) options.inMenu.add(id);
 			if (node.focused) states.push("focused");
 			entries.push({
 				id,
@@ -1762,21 +1930,16 @@ async function collectObservationEntries(
 			await handle?.dispose().catch(() => undefined);
 		}
 	}
+	const childrenUnderMenu = underMenu || node.role === "menu" || node.role === "menubar";
 	for (const child of node.children ?? []) {
-		await collectObservationEntries(core, frame, child, entries, options);
+		await collectObservationEntries(core, frame, child, entries, options, childrenUnderMenu);
 	}
 }
 
-/**
- * Hint appended to a selector op's fail-fast timeout, given the selector's current
- * match count: a missing element (consent wall, wrong page) reads differently from
- * a present-but-unactionable one.
- */
-export function formatSelectorMatchHint(count: number): string {
-	return count === 0
-		? "; selector currently matches no elements — run tab.observe() or tab.ariaSnapshot() to inspect the page"
-		: `; selector currently matches ${count} element(s) but the action never became possible — the element may be hidden or covered (try tab.scrollIntoView() or a more specific selector)`;
-}
+/** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
+const INVALID_SELECTOR_RE = /^[\s\S]*?(?:is not a valid selector|The provided selector is empty)\.?/;
+/** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
+const LISTED_HANDLER_PREFIX_RE = /,\s*((?:aria|text|xpath|pierce|label|placeholder|testid|alt|title|role)\/)/;
 
 export interface InflightOp {
 	label: string;
@@ -1816,6 +1979,11 @@ export function describeInflight(inflight: Map<number, InflightOp>): string {
 		.join(", ");
 }
 
+/** How often a run looks for in-page dialogs the page shows. */
+const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
+/** How long a run's end waits on its last look for in-page dialogs. */
+const FINAL_PAGE_DIALOG_LOOK_MS = 300;
+
 export class WorkerCore {
 	#transport: Transport;
 	#browser?: Browser;
@@ -1836,6 +2004,12 @@ export class WorkerCore {
 	/** The upload route this worker's browser connection takes, and the tab's staging folder. */
 	#uploads?: UploadStaging;
 	#dialogs?: RuntimeDialogController;
+	/** Reports in-page dialogs the page shows while a run is in flight. */
+	#pageDialogs?: PageDialogWatcher;
+	/** The active run's `tab.onDialog()` listeners. */
+	readonly #dialogListeners = new Set<(dialog: PageDialog) => unknown>();
+	/** Dialog notices no run was in flight to take; the next run starts with them. */
+	#heldDialogNotices: string[] = [];
 	#network?: BrowserNetworkManager;
 	#initScripts?: InitScriptManager;
 	#downloads?: DownloadManager;
@@ -1843,10 +2017,18 @@ export class WorkerCore {
 	#tracing?: BrowserTracingController;
 	#ariaSnapshotBaselines = new Map<string, AriaSnapshotBaseline>();
 	#emulation?: BrowserEmulationController;
-	#screenshotHistory = new Map<string, ScreenshotHistory>();
+	#screenshotHistory = new ScreenshotHistory();
+	readonly #pointerSpace = new PointerSpace();
 	#webmcp?: WebMcpController;
 	/** Session holding `insecure`; Chromium drops the override once it detaches. */
 	#certificateOverride?: CDPSession;
+	/** Names the native windows a call raised on screen; only for a browser that shows windows, on macOS. */
+	#nativeWindows?: NativeWindowWatch;
+	/** Request boundary of the earliest action since the last look; the next look settles it. */
+	#actionRequestSeq?: number;
+	#actionGeneration = 0;
+	/** The settle a look started, which looks arriving while it runs wait for too. */
+	#settling?: Promise<void>;
 	readonly #recording = new RecordingController();
 	/** Set once the core stops for good: by {@link terminate}, or by a close. */
 	#stopped = false;
@@ -1880,6 +2062,8 @@ export class WorkerCore {
 	readonly #onDialogClosed = (event: Protocol.Page.JavascriptDialogClosedEvent): void => {
 		if (this.#beforeUnloadOpen && !event.result) this.#mainFrameNavigationRequested = false;
 		this.#beforeUnloadOpen = false;
+		// The user or another client may have answered it: the page runs again either way.
+		this.#dialogs?.closed();
 	};
 	#isMainFrame(frameId: string): boolean {
 		return this.#page !== undefined && devtoolsFrameId(this.#page.mainFrame()) === frameId;
@@ -1889,6 +2073,8 @@ export class WorkerCore {
 	#crashed = false;
 	/** The user drives this browser (connected, relay); only there can Chrome detach omp under a run. */
 	#userDriven = false;
+	/** The tab is driven through the omp browser relay (Chrome's extension debugger API). */
+	#relay = false;
 	/** Buttons and keys `tab.mouseDown` / `tab.keyDown` pressed and nothing released yet; a run that is cut off releases them. */
 	readonly #heldButtons = new Set<MouseButton>();
 	readonly #heldKeys = new Set<KeyInput>();
@@ -1914,7 +2100,7 @@ export class WorkerCore {
 		this.#unanswered = null;
 		run.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Browser tab's renderer crashed")));
 		const error = new RendererCrashedError("Browser tab's renderer crashed during this run");
-		this.#transport.send({ type: "result", id: run.id, ok: false, error: errorPayload(error) });
+		this.#sendResult({ id: run.id, ok: false, error: errorPayload(error) });
 	};
 
 	/**
@@ -1923,18 +2109,47 @@ export class WorkerCore {
 	 * fails or stalls, so this worker runs nothing more and the supervisor re-adopts the tab on a new one.
 	 */
 	#debuggerDetached: string | undefined;
+	/** Where the tab was going when Chrome detached omp, from the same event. */
+	#debuggerDetachedUrl: string | undefined;
 	/** The omp browser relay's `OMP.debuggerDetached` event, sent to the page's sessions ahead of their detach. */
 	readonly #onDebuggerDetached = (params: unknown): void => {
 		if (this.#debuggerDetached !== undefined) return;
 		const reason = isRecord(params) && typeof params.reason === "string" ? params.reason : "no reason given";
 		this.#debuggerDetached = reason;
+		this.#debuggerDetachedUrl = isRecord(params) && typeof params.url === "string" ? params.url : undefined;
 		const run = this.#started ? this.#unanswered : null;
 		if (!run) return;
 		this.#unanswered = null;
 		run.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Chrome detached omp from this tab")));
-		const error = new DebuggerDetachedError(reason, run.codeStarted ? "during" : "before");
-		this.#transport.send({ type: "result", id: run.id, ok: false, error: errorPayload(error) });
+		const error = new DebuggerDetachedError(reason, run.codeStarted ? "during" : "before", this.#debuggerDetachedUrl);
+		this.#sendResult({ id: run.id, ok: false, error: errorPayload(error) });
 	};
+
+	/** Other extensions' frames taken from the omp relay that no ready report or run result has carried yet. */
+	#hiddenFrames: HiddenFrame[] = [];
+	/** The relay holds more such frames for this worker to take: it sent `OMP.foreignFramesHidden` since the last take. */
+	#hiddenFramesWaiting = false;
+	readonly #onForeignFramesHidden = (): void => {
+		this.#hiddenFramesWaiting = true;
+	};
+
+	/** Take what the omp relay hid in the tab and holds for the worker driving it (`OMP.takeHiddenFrames`). */
+	async #takeHiddenFrames(page: Page): Promise<void> {
+		this.#hiddenFramesWaiting = false;
+		// A relay of an older omp forwards the unknown method to Chrome, which rejects it. The reply crosses a socket,
+		// so only well-formed frames are kept.
+		const reply = await page
+			.mainFrame()
+			.client.send("OMP.takeHiddenFrames")
+			.catch(() => undefined);
+		if (Array.isArray(reply?.frames)) this.#hiddenFrames.push(...reply.frames.filter(isHiddenFrame));
+	}
+
+	/** Answer run `id`, handing over what the relay hid, which the supervisor reports whether the run failed or not. */
+	#sendResult(result: { id: string } & RunOutcome): void {
+		const hiddenFrames = this.#hiddenFrames.splice(0);
+		this.#transport.send({ type: "result", ...result, ...(hiddenFrames.length > 0 ? { hiddenFrames } : {}) });
+	}
 
 	constructor(transport: Transport, isolated: boolean) {
 		this.#transport = transport;
@@ -1965,7 +2180,7 @@ export class WorkerCore {
 		if (this.#active !== active) {
 			this.#log("warn", "Unhandled rejection after browser run ended", {
 				runId: active.id,
-				error: reason instanceof Error ? reason.message : String(reason),
+				error: describeThrown(reason),
 			});
 			return;
 		}
@@ -1975,8 +2190,7 @@ export class WorkerCore {
 	}
 
 	#floatingRejectionError(reason: unknown): Error {
-		const message = reason instanceof Error ? reason.message : String(reason);
-		const error = new Error(`Unhandled rejection (missing await?): ${message}`, { cause: reason });
+		const error = new Error(`Unhandled rejection (missing await?): ${describeThrown(reason)}`, { cause: reason });
 		if (reason instanceof Error) error.name = reason.name;
 		return error;
 	}
@@ -1993,7 +2207,7 @@ export class WorkerCore {
 		}
 		for (const reason of reported) {
 			this.#log("warn", "Additional unhandled browser-run rejection", {
-				error: reason instanceof Error ? reason.message : String(reason),
+				error: describeThrown(reason),
 			});
 		}
 		return failure;
@@ -2029,6 +2243,14 @@ export class WorkerCore {
 			case "close":
 				await this.#close(msg.keepPage ?? false);
 				return;
+			case "info": {
+				const info =
+					this.#started && this.#debuggerDetached === undefined
+						? await this.#currentReadyInfo().catch(() => null)
+						: null;
+				this.#transport.send({ type: "info", id: msg.id, info });
+				return;
+			}
 		}
 	}
 
@@ -2069,7 +2291,7 @@ export class WorkerCore {
 				} catch (error) {
 					if (!attach) throw error;
 					throw new ToolError(
-						`Could not create a managed tab in the attached browser profile: ${error instanceof Error ? error.message : String(error)}`,
+						`Could not create a managed tab in the attached browser profile: ${(error instanceof Error ? error.message : String(error)).replace(/\.+$/, "")}. To drive one of its existing pages instead, pass target (browser.targets() lists them).`,
 					);
 				}
 				this.#observeDialogs();
@@ -2079,7 +2301,10 @@ export class WorkerCore {
 				}
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);
 			} else {
-				const target = await this.#findAttachedTarget(payload.page.targetId);
+				const target = await this.#findAttachedTarget(
+					payload.page.targetId,
+					payload.mode === "attach" && payload.relay === true,
+				);
 				// Post-timeout recycle: unblock the target BEFORE adopting the page — an open
 				// modal dialog or hung navigation can stall `target.page()` / ready info, and a
 				// stalled init used to time out and force-kill the tab.
@@ -2100,6 +2325,7 @@ export class WorkerCore {
 			client.on("Page.javascriptDialogOpening", this.#onDialogOpening);
 			client.on("Page.javascriptDialogClosed", this.#onDialogClosed);
 			client.on("OMP.debuggerDetached", this.#onDebuggerDetached);
+			client.on("OMP.foreignFramesHidden", this.#onForeignFramesHidden);
 			this.#page.on("error", this.#onPageCrashed);
 			if (this.#ownsPage || (payload.mode === "attach" && payload.userDriven)) {
 				// Background Chromium tabs stop producing frames, stalling rAF,
@@ -2115,13 +2341,36 @@ export class WorkerCore {
 			await installCancelledReleaseGuard(this.#page);
 			if (payload.userAgent !== undefined) await applyUserAgentOverride(this.#page, payload.userAgent);
 			if (payload.insecure) this.#certificateOverride = await applyInsecure(this.#page);
-			this.#targetId = await targetIdForPage(this.#page);
+			const targetId = await targetIdForTarget(this.#page.target());
+			this.#targetId = targetId;
+			// Only a browser that draws its windows on the user's screen raises native ones, and they are this tab's only
+			// while the browser's tab list shows it in front of its window. A headless-mode worker opens its tab in front;
+			// an attaching one opens it in the background or adopts it, recycled managed tabs aside.
+			const frontTabSource = payload.frontTab;
+			if (frontTabSource && process.platform === "darwin") {
+				const page = this.#page;
+				const browser = this.#browser;
+				const windowOf = async (id: string) =>
+					(await browserConnection(browser).send("Browser.getWindowForTarget", { targetId: id })).windowId;
+				const openedInFront = payload.mode === "headless" || payload.openedInFront === true;
+				const front = new FrontTab(frontTabSource, payload.browserWSEndpoint, targetId, windowOf, openedInFront);
+				this.#nativeWindows = new NativeWindowWatch(
+					() => readTabFrame(page),
+					shown => front.read(shown),
+					undefined,
+					payload.browserPid,
+					() => readBrowserPageFrames(page.browser()),
+					{ onTab: window => this.#transport.send({ type: "native-window", window }) },
+				);
+			}
 			this.#initScripts = new InitScriptManager(this.#page);
 			for (const source of payload.initScripts ?? []) await this.#initScripts.add(source);
 			this.#userDriven = payload.mode !== "headless" && payload.userDriven === true;
+			this.#relay = payload.mode === "attach" && payload.relay === true;
 			this.#downloads = new DownloadManager(this.#browser, this.#page, this.#targetId, {
 				perTab: !this.#userDriven,
-				pageEvents: payload.mode === "attach" && payload.relay === true,
+				relay: this.#relay,
+				notice: text => this.#notice(text),
 			});
 			await this.#downloads.start(payload.downloadsPath);
 			const baseUserAgent = await this.#page.evaluate(() => navigator.userAgent);
@@ -2144,8 +2393,24 @@ export class WorkerCore {
 					deviceScaleFactor: payload.viewport.deviceScaleFactor ?? 0,
 				});
 			}
-			const info = await this.#currentReadyInfo();
+			if (payload.mode === "attach" && payload.relay === true) await this.#takeHiddenFrames(this.#page);
+			if (payload.mode === "attach" && payload.page.kind === "create" && payload.page.reload) {
+				// A failed load leaves the new page where it got to; the supervisor reports that from the ready URL.
+				const { url, timeoutMs } = payload.page.reload;
+				await this.#consoleCapture.prepareNavigation(url);
+				await this.#page.goto(url, { waitUntil: "load", timeout: timeoutMs }).catch(() => undefined);
+			}
+			const hiddenFrames = this.#hiddenFrames.splice(0);
+			const info: ReadyInfo = {
+				...(await this.#currentReadyInfo()),
+				...(hiddenFrames.length > 0 ? { hiddenFrames } : {}),
+			};
 			this.#started = true;
+			// A page closed without omp closing it: a supervisor that cannot see the page in the browser's target list
+			// learns it here. A close this worker makes itself comes after it stopped.
+			this.#page.once("close", () => {
+				if (!this.#stopped) this.#transport.send({ type: "page-closed" });
+			});
 			this.#transport.send({ type: "ready", info });
 		} catch (error) {
 			// A page this attempt created would be orphaned (the supervisor retries
@@ -2165,15 +2430,21 @@ export class WorkerCore {
 		}
 	}
 
-	async #findAttachedTarget(targetId: string): Promise<Target> {
+	async #findAttachedTarget(targetId: string, relay: boolean): Promise<Target> {
 		if (!this.#browser) throw new ToolError("Browser is not connected");
 		for (const target of this.#browser.targets()) {
 			if ((await targetIdForTarget(target).catch(() => "")) !== targetId) continue;
 			return target;
 		}
+		// The omp relay withholds a tab Chrome refused to attach, and says why beside `Target.getTargetInfo`, and hides
+		// one on a page no extension may debug. Kept out by what the tab shows (Chrome's PDF viewer, another
+		// extension's page or frame), it fails at once, so the supervisor can keep the tab for a later call.
+		const targetInfo = await this.#browserHasTarget(this.#browser, targetId);
+		const withheld = relay ? relayWithheldPage(targetInfo, targetId) : undefined;
+		if (withheld) throw new TabWithheldError(targetId, withheld);
 		// Puppeteer lists a page only once its URL is non-empty, and a crashed page revived by this attach reloads
 		// with an empty URL for a moment. Wait for it while Chromium still has the target; fail at once when not.
-		if (await this.#browserHasTarget(this.#browser, targetId)) {
+		if (targetInfo) {
 			const target = await this.#browser
 				.waitForTarget(async candidate => (await targetIdForTarget(candidate).catch(() => "")) === targetId, {
 					timeout: ATTACHED_TARGET_EXPOSE_TIMEOUT_MS,
@@ -2184,16 +2455,11 @@ export class WorkerCore {
 		throw new ToolError(`Target ${targetId} is no longer available on the attached browser`);
 	}
 
-	async #browserHasTarget(browser: Browser, targetId: string): Promise<boolean> {
-		let session: CDPSession | undefined;
+	async #browserHasTarget(browser: Browser, targetId: string): Promise<unknown> {
 		try {
-			session = await browser.target().createCDPSession();
-			await session.send("Target.getTargetInfo", { targetId });
-			return true;
+			return await browserConnection(browser).send("Target.getTargetInfo", { targetId });
 		} catch {
-			return false;
-		} finally {
-			await session?.detach().catch(() => undefined);
+			return undefined;
 		}
 	}
 
@@ -2251,11 +2517,32 @@ export class WorkerCore {
 		this.#dialogs?.dispose();
 		this.#dialogs = new RuntimeDialogController(page, (message, details) => this.#log("debug", message, details));
 		this.#dialogs.observe();
+		this.#pageDialogs?.stop();
+		this.#pageDialogs = new PageDialogWatcher(
+			page,
+			dialog => this.#pageDialogShown(dialog),
+			() => this.#dialogs?.state().open === true,
+		);
+	}
+
+	/** Tell the run's caller and its `tab.onDialog()` listeners about an in-page dialog the page showed. */
+	#pageDialogShown(dialog: PageDialog): void {
+		const text = pageDialogNotice(dialog);
+		if (!this.#notice(text)) this.#heldDialogNotices.push(text);
+		const active = this.#active;
+		for (const listener of this.#dialogListeners) {
+			// A listener that throws fails the run, as any other error in its code would.
+			void Promise.resolve()
+				.then(() => listener(dialog))
+				.catch(error => {
+					if (active) this.#recordFloatingRejection(active, error);
+				});
+		}
 	}
 
 	async #currentReadyInfo(): Promise<ReadyInfo> {
 		const page = this.#requirePage();
-		const targetId = this.#targetId ?? (await targetIdForPage(page));
+		const targetId = this.#targetId ?? (await targetIdForTarget(page.target()));
 		this.#targetId = targetId;
 		const dialogPending = this.#dialogs?.state().open ?? false;
 		return {
@@ -2300,17 +2587,25 @@ export class WorkerCore {
 			const error = new RendererCrashedError(
 				"Browser tab's renderer had crashed before this run, so its code did not run",
 			);
-			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(error) });
+			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
 			return;
 		}
 		if (this.#debuggerDetached !== undefined) {
-			const error = new DebuggerDetachedError(this.#debuggerDetached, "before");
-			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(error) });
+			const error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
+			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
+			return;
+		}
+		const lostBefore = this.#active ? undefined : this.#lostPageReason();
+		if (lostBefore !== undefined) {
+			this.#sendResult({
+				id: msg.id,
+				ok: false,
+				error: errorPayload(new PageSessionLostError(lostBefore, "before", await this.#pageClosed())),
+			});
 			return;
 		}
 		if (this.#active) {
-			this.#transport.send({
-				type: "result",
+			this.#sendResult({
 				id: msg.id,
 				ok: false,
 				error: errorPayload(new ToolError("Tab worker is busy")),
@@ -2341,6 +2636,9 @@ export class WorkerCore {
 		};
 		this.#active = active;
 		this.#unanswered = active;
+		this.#downloads?.setRunActive(true);
+		for (const text of this.#heldDialogNotices.splice(0)) this.#notice(text);
+		this.#pageDialogs?.start(PAGE_DIALOG_LOOK_INTERVAL_MS);
 		let completed = false;
 		let returnValue: unknown;
 		let failure: { error: unknown } | undefined;
@@ -2419,6 +2717,11 @@ export class WorkerCore {
 			if (signal.aborted) onCancel();
 			else signal.addEventListener("abort", onCancel, { once: true });
 			try {
+				this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
+					computer: msg.session.computerWindows === true,
+					notice: text => this.#notice(text),
+					pageDialog: () => this.#dialogs?.state().open === true,
+				});
 				const hooks = this.#hooksForActiveRun();
 				if (!hooks) throw new ToolError("Browser runtime started without an active run");
 				returnValue = await withBrowserPromiseCombinatorTracking(
@@ -2448,28 +2751,43 @@ export class WorkerCore {
 			runPage?.detach();
 			// A cancelled or timed-out run leaves no button or key pressed for the user's next move.
 			if (ac.signal.aborted || timeoutSignal.aborted) this.#releaseHeldInput();
-			// A cancelled run abandons its main-frame navigation: left loading, it still replaces the
-			// page later and holds up any interception restore below. Stopping is gated on
-			// that navigation because Page.stopLoading also cancels every fetch and subresource
-			// load in flight. A run that merely ended keeps an unawaited goto going.
-			if (ac.signal.aborted && this.#network?.hasPendingMainFrameNavigation()) await this.#stopLoading();
+			// A main-frame navigation still waiting on a response replaces the page later, and puppeteer's
+			// interception restore does not answer until it arrives. Stop it when the run was cancelled or the
+			// restore below would wait on it; Page.stopLoading also cancels every fetch in flight, so a run that
+			// left interception alone keeps an unawaited goto going.
+			if ((ac.signal.aborted || runPage?.interceptionChanged) && this.#network?.hasPendingMainFrameNavigation()) {
+				await this.#stopLoading();
+			}
 			try {
 				await runPage?.restoreInterception();
 			} catch (error) {
-				// A finished run keeps its result; the supervisor still recycles the tab.
-				if (completed && active.floatingRejections.length === 0) {
-					recoverTab = true;
-					this.#log("warn", "Browser tab state could not be restored after a completed run", {
-						error: error instanceof Error ? error.message : String(error),
-					});
-				} else {
-					failure = { error };
-				}
+				// The run's own outcome stands; the supervisor recycles the tab whose state is now unknown.
+				recoverTab = true;
+				this.#log("warn", "Browser request interception could not be restored after a run", {
+					error: describeThrown(error),
+				});
 			}
+			this.#pageDialogs?.stop();
+			// A dialog the run's last action opened is reported with its result; a run cut off does not wait to look.
+			if (!ac.signal.aborted && !timeoutSignal.aborted) await this.#pageDialogs?.look(FINAL_PAGE_DIALOG_LOOK_MS);
+			this.#dialogListeners.clear();
 			failure = this.#foldFloatingRejections(active, failure);
-			if (this.#active?.id === msg.id) this.#active = null;
+			if (this.#active?.id === msg.id) {
+				this.#active = null;
+				this.#downloads?.setRunActive(false);
+			}
 		}
-		// A renderer crash or a debugger detach answers the run itself.
+		// What the call raised on screen that no page call can reach, named on failures too: a native panel is often
+		// why the call failed.
+		// Aborted runs must answer inside the supervisor's grace after interception cleanup; sampling can wait on
+		// both a previous tail and unresponsive pages, so it adds no work on this path.
+		let nativeNotices: string[] = [];
+		if (ac.signal.aborted || timeoutSignal.aborted) this.#nativeWindows?.abandonCall();
+		else nativeNotices = (await this.#nativeWindows?.endCall(this.#dialogs?.state().open === true)) ?? [];
+		// A renderer crash or a debugger detach answers the run itself; what the relay hid stays with it for the next
+		// worker. Otherwise what it hid during the run goes out with the run's result.
+		if (this.#unanswered === active && this.#hiddenFramesWaiting && this.#page)
+			await this.#takeHiddenFrames(this.#page);
 		if (this.#unanswered !== active) return;
 		if (failure) {
 			// Chrome ends a cross-site frame's session the moment it detaches omp from a relay tab, ahead of the
@@ -2487,15 +2805,26 @@ export class WorkerCore {
 				if (this.#unanswered !== active) return;
 			}
 			this.#unanswered = null;
-			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(failure.error) });
+			const lost = this.#lostPageReason();
+			const error = errorPayload(
+				lost === undefined
+					? failure.error
+					: new PageSessionLostError(lost, active.codeStarted ? "during" : "before", await this.#pageClosed()),
+			);
+			if (nativeNotices.length > 0) {
+				error.message = [error.message, ...nativeNotices].join("\n");
+				if (error.stack) error.stack = [error.stack, ...nativeNotices].join("\n");
+			}
+			if (recoverTab) error.recoverTab = true;
+			this.#sendResult({ id: msg.id, ok: false, error });
 			return;
 		}
 		if (completed) {
+			for (const notice of nativeNotices) output.push({ type: "text", text: notice });
 			await this.#postReadyInfo();
 			if (this.#unanswered !== active) return;
 			this.#unanswered = null;
-			this.#transport.send({
-				type: "result",
+			this.#sendResult({
 				id: msg.id,
 				ok: true,
 				payload: {
@@ -2505,6 +2834,51 @@ export class WorkerCore {
 					recoverTab: recoverTab || undefined,
 				},
 			});
+		}
+	}
+
+	/** Refuse a helper whose CDP domain Chrome's extension debugger API, which the omp relay drives tabs through, lacks. */
+	#refuseOnRelay(helper: string, domain: string): void {
+		if (!this.#relay) return;
+		throw new ToolError(
+			`${helper} is not supported through the omp browser relay: Chrome's extension debugger API gives it no ${domain} domain. Open the page in omp's own browser (app: "chromium") to use it.`,
+		);
+	}
+
+	/**
+	 * Why this worker's Puppeteer page can no longer drive its target, if it cannot: its main frame detached (a frame
+	 * swap Puppeteer missed) or its CDP session closed. Only a new connection to the target recovers from either.
+	 */
+	#lostPageReason(): string | undefined {
+		const page = this.#page;
+		if (!page || !this.#started) return undefined;
+		if (page.isClosed()) return "its page closed";
+		const frame = page.mainFrame();
+		if (frame.detached) return "its main frame detached";
+		if (frame.client.detached) return "its CDP session closed";
+		return undefined;
+	}
+
+	/**
+	 * Whether the page itself closed, not just this worker's hold on it. Puppeteer can see the page's session end
+	 * before it marks the page closed, so the browser's target list on this worker's own connection decides; a list
+	 * that does not answer leaves Puppeteer's word.
+	 */
+	async #pageClosed(): Promise<boolean> {
+		const page = this.#page;
+		const browser = this.#browser;
+		const targetId = this.#targetId;
+		if (!page || page.isClosed()) return true;
+		if (!browser || !targetId) return false;
+		try {
+			const { targetInfos } = await withTimeout(
+				browserConnection(browser).send("Target.getTargets"),
+				PAGE_CLOSED_PROBE_TIMEOUT_MS,
+				"Timed out listing the browser's targets",
+			);
+			return !targetInfos.some(info => info.targetId === targetId);
+		} catch {
+			return false;
 		}
 	}
 
@@ -2602,15 +2976,16 @@ export class WorkerCore {
 		const opTimeout = capped ? AbortSignal.timeout(perOpTimeoutMs) : undefined;
 		const opSignal = opTimeout ? AbortSignal.any([cellSignal, opTimeout]) : cellSignal;
 		const selector = opts?.selector;
-		const watchdog =
-			selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
-				? { selector, afterMs: opts.zeroMatchAfterMs }
-				: undefined;
 		// Fired when the watchdog or a dialog wins the race (tears down the in-flight action) and in
 		// the finally (stops the watchdog's polling once the op settles either way).
 		const earlyAc = new AbortController();
 		const dialogs = opts?.dialog ? this.#dialogs : undefined;
 		try {
+			// Inside the try, so a selector `parseAriaRefSelector` refuses still leaves the in-flight list.
+			const watchdog =
+				selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
+					? { selector, afterMs: opts.zeroMatchAfterMs }
+					: undefined;
 			const openDialog = dialogs?.state();
 			if (openDialog?.open) throw dialogBlocksPageError(label, openDialog, "is open");
 			// A download this op starts before a pending `waitForDownload()` has enabled
@@ -2660,6 +3035,7 @@ export class WorkerCore {
 					hint = `; the element never became clickable (last check: ${refusal}${countNote ? `; ${countNote}` : ""})`;
 				else if (probe && "count" in probe) hint = formatSelectorMatchHint(probe.count);
 				else if (countNote) hint = `; ${countNote}`;
+				if (opts?.timeoutNote) hint += `; ${opts.timeoutNote()}`;
 				throw markBrowserRunRejection(
 					new ToolError(`${label} timed out after ${perOpTimeoutMs}ms${hint}`),
 					active.rejectionOwner,
@@ -2678,20 +3054,40 @@ export class WorkerCore {
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
 	 * Disarms — hangs until the settled race drops it — the moment at least one element
 	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
-	 * toward the zero-match window.
+	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
+	 * refuses plain CSS the page cannot parse, and parses it without searching the page.
 	 */
 	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
+		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
+		// Selectors Puppeteer sends to a query handler (`role/`, `text=`, `>>>`, `::-p-*`) have only the wait's own query to
+		// read them, and a query here would repeat it in the top document rather than the wait's frame.
+		const probes = !parseOnly || getQueryHandlerAndSelector(resolved).QueryHandler === CSSQueryHandler;
 		const deadline = Date.now() + afterMs;
-		while (!signal.aborted) {
+		while (probes && !signal.aborted) {
 			let count: number | null = null;
 			try {
+				if (parseOnly) {
+					await page
+						.mainFrame()
+						.isolatedRealm()
+						.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved);
+					break;
+				}
 				const handles = await page.$$(resolved);
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
-			} catch {
-				// Inconclusive probe — keep polling without advancing toward failure.
+			} catch (error) {
+				// A selector the page cannot parse never matches: say so now, not at the action deadline.
+				const message = INVALID_SELECTOR_RE.exec(error instanceof Error ? error.message : String(error))?.[0];
+				if (message) {
+					const prefix = LISTED_HANDLER_PREFIX_RE.exec(selector)?.[1];
+					throw new ToolError(
+						`${label}: ${message}${prefix ? `; a ${prefix} prefix applies to the whole selector and cannot join a CSS list: try each selector in its own call` : ""}`,
+					);
+				}
+				// Otherwise inconclusive (mid-navigation, detached frame) — keep polling without advancing toward failure.
 			}
 			if (count !== null && count > 0) break;
 			if (count === 0 && Date.now() >= deadline) {
@@ -2773,6 +3169,7 @@ export class WorkerCore {
 		const { budgetBound, quickOpMs, actionOpMs } = resolveOpTimeouts(timeoutMs);
 		const waitMs = (explicit?: number): number => resolveWaitTimeout(timeoutMs, explicit);
 		const INF = Number.POSITIVE_INFINITY;
+		const shots: ScreenshotRun = { session, output, screenshots, pointer: this.#pointerSpace };
 		const op = <T>(
 			label: string,
 			perOpMs: number,
@@ -2789,7 +3186,32 @@ export class WorkerCore {
 				awaitNavigation: true,
 				dialog: "blocks",
 			});
+		// An action marks the next look for settling; `input` runs at once, as `op` does (raw input, navigations,
+		// handle and frame actions, dialogs), and `act` keeps the navigation barrier for selector actions.
+		const input = <T>(
+			label: string,
+			perOpMs: number,
+			fn: (sig: AbortSignal) => Promise<T>,
+			selectorOpts?: OpOptions,
+		): Promise<T> =>
+			op(
+				label,
+				perOpMs,
+				sig => {
+					this.#actionRequestSeq ??= this.#requireNetwork().nextRequestSeq;
+					this.#actionGeneration++;
+					return fn(sig);
+				},
+				selectorOpts,
+			);
 		const act = <T>(
+			label: string,
+			perOpMs: number,
+			fn: (sig: AbortSignal) => Promise<T>,
+			selectorOpts?: OpOptions,
+		): Promise<T> => input(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
+		// Reads and waits that shared the navigation barrier with actions keep it without marking an action.
+		const documentOp = <T>(
 			label: string,
 			perOpMs: number,
 			fn: (sig: AbortSignal) => Promise<T>,
@@ -2797,10 +3219,12 @@ export class WorkerCore {
 		): Promise<T> => op(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
 		// Hand user-facing handles the fail-fast per-op guard so their interactive
 		// methods (`.click()`, `.type()`, …) can't outrun the cell budget (issue #9535).
+		// Only the interactive methods count as actions for the next look's settle.
 		const enrich = (handle: ElementHandle): ActionableHandle =>
 			toActionableHandle(
 				handle,
-				(label, fn, dialog = "blocks") => op(label, actionOpMs, fn, { dialog }),
+				async (label, fn, dialog = "blocks", waitUnobscured) =>
+					await input(label, clickOpTimeout({ actionOpMs, budgetBound }, waitUnobscured), fn, { dialog }),
 				async () => {
 					// Raw Puppeteer actions have no AbortSignal. Poison + dispose every
 					// cached handle and stop navigation before reporting a recoverable timeout.
@@ -2821,7 +3245,14 @@ export class WorkerCore {
 						),
 					deliverGuard: (label, fn) => op(label, budgetBound, fn),
 				},
+				(label, fn) => op(label, actionOpMs, fn),
+				text => this.#notice(text),
 			);
+		// A fill's warning (nothing the form submits changed) prints at once, and resolves the call for code to check.
+		const reportFill = (warning: string | undefined): string | undefined => {
+			if (warning) this.#notice(warning);
+			return warning;
+		};
 		return {
 			name,
 			page,
@@ -2829,8 +3260,9 @@ export class WorkerCore {
 			url: () => page.url(),
 			title: () => read("tab.title()", INF, sig => untilAborted(sig, () => page.title())),
 			goto: (url, opts) =>
-				op(`tab.goto(${JSON.stringify(url)})`, INF, async sig => {
+				input(`tab.goto(${JSON.stringify(url)})`, INF, async sig => {
 					this.#clearElementCache();
+					await this.#consoleCapture.prepareNavigation(url);
 					try {
 						// Default to "load" because dev servers with HMR/WS never reach networkidle.
 						// budgetBound (not the full cell) so a hung navigation fails named and
@@ -2850,12 +3282,19 @@ export class WorkerCore {
 						throw err;
 					}
 				}),
-			observe: opts => read("tab.observe()", quickOpMs, sig => this.#collectObservation({ ...opts, signal: sig })),
-			ariaSnapshot: (selector, opts) =>
-				read(
+			observe: opts =>
+				read("tab.observe()", quickOpMs, async sig => {
+					await this.#settleAfterAction(sig, quickOpMs);
+					return await this.#collectObservation({ ...opts, signal: sig });
+				}),
+			ariaSnapshot: (selectorArg, optsArg) => {
+				const { selector, opts } = optionalSelectorArgs(selectorArg, optsArg);
+				if (selector !== undefined) assertSelectorString(selector);
+				return read(
 					selector ? `tab.ariaSnapshot(${JSON.stringify(selector)})` : "tab.ariaSnapshot()",
 					quickOpMs,
 					async sig => {
+						await this.#settleAfterAction(sig, quickOpMs);
 						let root: ElementHandle | null = null;
 						if (selector) {
 							root = (await untilAborted(sig, () =>
@@ -2875,13 +3314,13 @@ export class WorkerCore {
 							await root?.dispose().catch(() => undefined);
 						}
 					},
-				),
+				);
+			},
 			screenshot: opts =>
-				read(describeScreenshot(opts), quickOpMs, sig =>
-					this.#captureScreenshot(session, output, screenshots, sig, opts),
-				),
-			extract: (format = "markdown", opts) =>
-				read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
+				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
+			extract: async (formatArg, optsArg) => {
+				const { format, opts } = extractArgs(formatArg, optsArg);
+				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
 					const html = (await untilAborted(sig, () => page.content())) as string;
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
@@ -2896,17 +3335,19 @@ export class WorkerCore {
 						);
 					}
 					return content;
-				}),
-			click: (selector, opts) =>
-				act(
+				});
+			},
+			click: async (selector, opts) => {
+				const clickMs = clickOpTimeout({ actionOpMs, budgetBound }, opts?.waitUnobscured);
+				return await act(
 					`tab.click(${JSON.stringify(selector)})`,
-					actionOpMs,
+					clickMs,
 					async sig => {
 						const label = `tab.click(${JSON.stringify(selector)})`;
-						const click = { button: opts?.button, clickCount: opts?.count };
+						const click = { button: opts?.button, count: opts?.count, waitUnobscured: opts?.waitUnobscured };
 						const resolved = normalizeSelector(selector);
 						if (resolved.startsWith("text/") && parseAriaRefSelector(selector) === null) {
-							await clickQueryHandlerText(page, resolved, label, actionOpMs, sig, click);
+							await clickQueryHandlerText(page, resolved, label, clickMs, sig, click);
 							return;
 						}
 						await this.#clickSelector(selector, actionOpMs, sig, handle =>
@@ -2914,7 +3355,8 @@ export class WorkerCore {
 						);
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, dialog: "answers" },
-				),
+				);
+			},
 			type: (selector, text) =>
 				act(
 					`tab.type(${JSON.stringify(selector)})`,
@@ -2922,7 +3364,9 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							await typeIntoElement(handle, text, sig);
+							return reportFill(
+								await typeIntoElement(handle, text, `tab.type(${JSON.stringify(selector)})`, sig),
+							);
 						} finally {
 							await handle.dispose().catch(() => undefined);
 						}
@@ -2936,36 +3380,49 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							await fillViaHandle(handle, value, sig);
+							return reportFill(
+								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
+							);
 						} finally {
 							await handle.dispose().catch(() => undefined);
 						}
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
 				),
-			press: (key, opts) =>
-				act(
+			press: (keyArg, optsArg) => {
+				const { key, opts } = pressArgs(keyArg, optsArg);
+				return act(
 					`tab.press(${JSON.stringify(key)})`,
 					actionOpMs,
 					async sig => {
-						assertTabPressArgs(key, opts);
 						const selector = opts?.selector;
 						if (selector) {
-							if (parseAriaRefSelector(selector) !== null) {
-								const handle = await this.#resolveAriaRef(selector);
-								try {
-									await untilAborted(sig, () => handle.focus());
-								} finally {
-									await handle.dispose().catch(() => undefined);
-								}
-							} else await untilAborted(sig, () => page.focus(normalizeSelector(selector)));
+							const normalized = normalizeSelector(selector);
+							const handle =
+								parseAriaRefSelector(selector) !== null
+									? await this.#resolveAriaRef(selector)
+									: asElementHandle(await untilAborted(sig, () => page.$(normalized)));
+							if (!handle) throw new ToolError(`No element found for selector: ${normalized}`);
+							try {
+								await focusKeyTarget(
+									handle,
+									`tab.press(${JSON.stringify(key)}, { selector: ${JSON.stringify(selector)} })`,
+									sig,
+								);
+							} finally {
+								await handle.dispose().catch(() => undefined);
+							}
 						}
 						await pressKey(page, key, undefined, sig);
 					},
 					{ dialog: "answers" },
-				),
-			scroll: (deltaX, deltaY, opts) =>
-				act("tab.scroll()", actionOpMs, async sig => {
+				);
+			},
+			scroll: (dx, dy, scrollOpts) => {
+				const objectForm = typeof dx === "object" && dx !== null;
+				const { deltaX, deltaY } = scrollDeltas("tab.scroll()", dx, objectForm ? undefined : dy);
+				const opts = objectForm ? (dy as ScrollOptions | undefined) : scrollOpts;
+				return act("tab.scroll()", actionOpMs, async sig => {
 					if (!opts?.selector) {
 						await untilAborted(sig, () => dispatchScroll(() => page.mouse.wheel({ deltaX, deltaY })));
 						return;
@@ -2987,21 +3444,26 @@ export class WorkerCore {
 					} finally {
 						await handle.dispose().catch(() => undefined);
 					}
-				}),
+				});
+			},
 			drag: (from, to) => act("tab.drag()", actionOpMs, sig => this.#drag(from, to, sig)),
 			waitFor: (selector, opts) => {
 				const w = waitMs(opts?.timeout);
-				return act(
+				return documentOp(
 					`tab.waitFor(${JSON.stringify(selector)})`,
 					w,
 					async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
-					{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
+					// An explicit timeout waits out zero matches; the endless window still refuses an unparseable selector.
+					{
+						selector,
+						zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : Number.POSITIVE_INFINITY,
+					},
 				);
 			},
 			waitForSelector: async (selector, opts) => {
 				opts = selectorWaitOptions(opts);
 				const w = waitMs(opts?.timeout);
-				return act(
+				return documentOp(
 					`tab.waitForSelector(${JSON.stringify(selector)})`,
 					w,
 					async sig => {
@@ -3026,11 +3488,14 @@ export class WorkerCore {
 					},
 					{
 						selector,
-						// `hidden: true` waits for zero matches — that is success, never a fast-fail.
+						// `hidden: true` waits for zero matches — that is success, never a fast-fail — so it and an explicit
+						// timeout keep only the parse check; `detached` reports Puppeteer's own parse error at once.
 						zeroMatchAfterMs:
-							opts?.timeout === undefined && !opts?.hidden && opts?.state !== "detached"
-								? ZERO_MATCH_FAIL_FAST_MS
-								: undefined,
+							opts?.state === "detached"
+								? undefined
+								: opts?.timeout === undefined && !opts?.hidden
+									? ZERO_MATCH_FAIL_FAST_MS
+									: Number.POSITIVE_INFINITY,
 					},
 				);
 			},
@@ -3045,7 +3510,7 @@ export class WorkerCore {
 			evaluate: (fn, ...args) =>
 				// User code may have side effects and may throw any message, so it waits for a requested navigation but
 				// never runs again.
-				act("tab.evaluate()", INF, sig =>
+				documentOp("tab.evaluate()", INF, sig =>
 					untilAborted(sig, () =>
 						evaluateInRealm(page.mainFrame().mainRealm(), fn as PageFunction, args, false, sig),
 					),
@@ -3078,7 +3543,15 @@ export class WorkerCore {
 					sig => this.#select(selector, values, actionOpMs, sig),
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
 				),
-			uploadFile: (selector, ...filePaths) => {
+			form: selector => {
+				const label = `tab.form(${selector === undefined ? "" : JSON.stringify(selector)})`;
+				return read(label, quickOpMs, sig =>
+					summarizeForms(page, selector === undefined ? undefined : normalizeSelector(selector), label, sig),
+				);
+			},
+			uploadFile: (selector, ...paths) => {
+				// `uploadFile(sel, [a, b])` and `uploadFile(sel, a, b)` both name the files.
+				const filePaths = paths.flat();
 				const label = `tab.uploadFile(${JSON.stringify(selector)})`;
 				return markHandled(
 					(async () => {
@@ -3104,22 +3577,24 @@ export class WorkerCore {
 				);
 			},
 			waitForUrl: (pattern, opts) => {
-				assertUrlPattern(pattern);
+				const resolved = parseUrlPattern(pattern);
 				const w = waitMs(opts?.timeout);
-				return act("tab.waitForUrl()", w, sig => this.#waitForUrl(pattern, w, sig));
+				return documentOp("tab.waitForUrl()", w, sig => this.#waitForUrl(resolved, w, sig), {
+					timeoutNote: () => `the URL is ${page.url()}`,
+				});
 			},
 			waitForResponse: (pattern, opts) => {
 				const w = waitMs(opts?.timeout);
 				return op("tab.waitForResponse()", w, sig => this.#waitForResponse(pattern, w, sig));
 			},
-			id: async id => enrich(await this.#resolveCachedHandle(id)),
-			ref: async id => enrich(await this.#resolveAriaRef(id)),
+			id: id => pendingElement(this.#resolveCachedHandle(id).then(enrich)),
+			ref: id => pendingElement(this.#resolveAriaRef(id).then(enrich)),
 			// The browser keeps cookies, so a dialog stopping the page's script does not stop this read.
 			cookies: opts =>
 				op("tab.cookies()", quickOpMs, sig => readCookies(page, opts, sig), { awaitNavigation: true }),
 			setCookies: (...cookies) => op("tab.setCookies()", actionOpMs, sig => setPageCookies(page, cookies, sig)),
 			clearCookies: opts => op("tab.clearCookies()", actionOpMs, sig => clearPageCookies(page, opts, sig)),
-			storage: (kind, opts) => act("tab.storage()", quickOpMs, sig => readStorage(page, kind, opts, sig)),
+			storage: (kind, opts) => documentOp("tab.storage()", quickOpMs, sig => readStorage(page, kind, opts, sig)),
 			setStorage: (kind, keyOrEntries, value) =>
 				op("tab.setStorage()", actionOpMs, sig => setPageStorage(page, kind, keyOrEntries, value, sig)),
 			clearStorage: kind => op("tab.clearStorage()", actionOpMs, sig => clearPageStorage(page, kind, sig)),
@@ -3172,28 +3647,28 @@ export class WorkerCore {
 			reactRenders: opts => op("tab.reactRenders()", quickOpMs, sig => collectReactRenders(page, opts, sig)),
 			reactSuspense: opts => op("tab.reactSuspense()", quickOpMs, sig => readReactSuspense(page, opts, sig)),
 			back: opts =>
-				op("tab.back()", INF, async sig => {
+				input("tab.back()", INF, async sig => {
 					this.#clearElementCache();
 					return await traverseHistory(page, "back", opts?.waitUntil ?? "load", budgetBound, sig);
 				}),
 			forward: opts =>
-				op("tab.forward()", INF, async sig => {
+				input("tab.forward()", INF, async sig => {
 					this.#clearElementCache();
 					return await traverseHistory(page, "forward", opts?.waitUntil ?? "load", budgetBound, sig);
 				}),
 			reload: opts =>
-				op("tab.reload()", INF, async sig => {
+				input("tab.reload()", INF, async sig => {
 					this.#clearElementCache();
 					return await reloadPage(page, opts?.waitUntil ?? "load", budgetBound, sig);
 				}),
 			pushState: url =>
-				op(`tab.pushState(${JSON.stringify(url)})`, actionOpMs, async sig => {
+				input(`tab.pushState(${JSON.stringify(url)})`, actionOpMs, async sig => {
 					this.#clearElementCache();
 					return await pushState(page, url, sig);
 				}),
-			frames: () => act("tab.frames()", quickOpMs, sig => listFrames(page, sig)),
+			frames: () => documentOp("tab.frames()", quickOpMs, sig => listFrames(page, sig)),
 			frame: selectorOrNameOrUrl =>
-				act(`tab.frame(${JSON.stringify(selectorOrNameOrUrl)})`, quickOpMs, async sig => {
+				documentOp(`tab.frame(${JSON.stringify(selectorOrNameOrUrl)})`, quickOpMs, async sig => {
 					const frame = await resolveFrame(page, selectorOrNameOrUrl, normalizeSelector, sig);
 					return createFrameApi(frame, {
 						quickOpMs,
@@ -3202,16 +3677,10 @@ export class WorkerCore {
 						normalizeSelector,
 						waitMs,
 						op,
+						act: input,
 						captureScreenshot: (target, selector, screenshotSignal) =>
-							captureFrameScreenshot(
-								target,
-								selector,
-								screenshotSignal,
-								normalizeSelector,
-								session,
-								output,
-								screenshots,
-							),
+							captureFrameScreenshot(target, selector, screenshotSignal, normalizeSelector, shots),
+						notice: text => this.#notice(text),
 					});
 				}),
 			dialog: () =>
@@ -3220,11 +3689,19 @@ export class WorkerCore {
 					return this.#requireDialogs().state();
 				}),
 			handleDialog: opts =>
-				op("tab.handleDialog()", actionOpMs, sig => untilAborted(sig, () => this.#requireDialogs().handle(opts))),
+				input("tab.handleDialog()", actionOpMs, sig =>
+					untilAborted(sig, () => this.#requireDialogs().handle(opts)),
+				),
 			setDialogs: policy =>
 				op("tab.setDialogs()", actionOpMs, sig =>
 					untilAborted(sig, () => this.#requireDialogs().setPolicy(policy)),
 				),
+			pageDialogs: () => read("tab.pageDialogs()", quickOpMs, sig => untilAborted(sig, () => listPageDialogs(page))),
+			onDialog: listener => {
+				if (typeof listener !== "function") throw new ToolError("tab.onDialog() takes a function");
+				this.#dialogListeners.add(listener);
+				return () => void this.#dialogListeners.delete(listener);
+			},
 			route: (pattern, opts) =>
 				op("tab.route()", actionOpMs, sig =>
 					untilAborted(sig, () => this.#requireNetwork().route(pattern, opts, sig)),
@@ -3287,7 +3764,31 @@ export class WorkerCore {
 				}),
 			waitForDownload: opts => {
 				const w = waitMs(opts?.timeout);
-				return op("tab.waitForDownload()", w, sig => this.#requireDownloads().wait(sig));
+				const downloads = this.#requireDownloads();
+				const since = Date.now();
+				return op(
+					"tab.waitForDownload()",
+					w,
+					sig =>
+						downloads.wait({
+							signal: sig,
+							...(opts?.dir === undefined ? {} : { dir: resolveToCwd(opts.dir, session.cwd) }),
+							...(opts?.filename === undefined ? {} : { filename: opts.filename }),
+						}),
+					{ timeoutNote: () => downloads.timeoutNote(since) },
+				);
+			},
+			fetchFile: (url, opts) => {
+				const downloads = this.#requireDownloads();
+				return op("tab.fetchFile()", waitMs(opts?.timeout), async sig => {
+					const download = await fetchFileFromPage(page, url, {
+						directory: opts?.dir === undefined ? downloads.folder() : resolveToCwd(opts.dir, session.cwd),
+						...(opts?.filename === undefined ? {} : { filename: opts.filename }),
+						signal: sig,
+					});
+					downloads.record(download, false);
+					return download;
+				});
 			},
 			downloads: () =>
 				op("tab.downloads()", quickOpMs, async sig => {
@@ -3336,7 +3837,7 @@ export class WorkerCore {
 				),
 			waitForText: (text, opts) => {
 				const w = waitMs(opts?.timeout);
-				return act(`tab.waitForText(${JSON.stringify(text)})`, w, sig =>
+				return documentOp(`tab.waitForText(${JSON.stringify(text)})`, w, sig =>
 					waitForPageText(page, text, {
 						timeout: w,
 						selector: opts?.selector ? normalizeSelector(opts.selector) : undefined,
@@ -3355,26 +3856,35 @@ export class WorkerCore {
 					this.#consoleCapture.clear();
 				}),
 			traceStart: opts =>
-				op("tab.traceStart()", actionOpMs, sig => untilAborted(sig, () => this.#requireTracing().traceStart(opts))),
+				op("tab.traceStart()", actionOpMs, async sig => {
+					this.#refuseOnRelay("tab.traceStart()", "Tracing");
+					return await untilAborted(sig, () => this.#requireTracing().traceStart(opts));
+				}),
 			traceStop: opts =>
 				op("tab.traceStop()", actionOpMs, sig =>
 					untilAborted(sig, () => this.#requireTracing().traceStop(session.cwd, opts)),
 				),
 			profileStart: () =>
-				op("tab.profileStart()", actionOpMs, sig => untilAborted(sig, () => this.#requireTracing().profileStart())),
+				op("tab.profileStart()", actionOpMs, async sig => {
+					this.#refuseOnRelay("tab.profileStart()", "Profiler");
+					return await untilAborted(sig, () => this.#requireTracing().profileStart());
+				}),
 			profileStop: opts =>
 				op("tab.profileStop()", actionOpMs, sig =>
 					untilAborted(sig, () => this.#requireTracing().profileStop(session.cwd, opts)),
 				),
 			metrics: () =>
 				op("tab.metrics()", quickOpMs, sig => untilAborted(sig, () => this.#requireTracing().metrics())),
-			dblclick: selector =>
-				act(
+			dblclick: async (selector, opts) =>
+				await act(
 					`tab.dblclick(${JSON.stringify(selector)})`,
-					actionOpMs,
+					clickOpTimeout({ actionOpMs, budgetBound }, opts?.waitUnobscured),
 					async sig => {
 						await this.#clickSelector(selector, actionOpMs, sig, handle =>
-							clickElement(handle, `tab.dblclick(${JSON.stringify(selector)})`, sig, { clickCount: 2 }),
+							clickElement(handle, `tab.dblclick(${JSON.stringify(selector)})`, sig, {
+								count: 2,
+								waitUnobscured: opts?.waitUnobscured,
+							}),
 						);
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, dialog: "answers" },
@@ -3400,7 +3910,7 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							await untilAborted(sig, () => handle.focus());
+							await focusElement(handle, sig);
 						} finally {
 							await handle.dispose().catch(() => undefined);
 						}
@@ -3431,32 +3941,43 @@ export class WorkerCore {
 				),
 			// A press is held from when it lands; one cut off on its way is released by the helper itself.
 			keyDown: key =>
-				op(`tab.keyDown(${JSON.stringify(key)})`, actionOpMs, async sig => {
+				input(`tab.keyDown(${JSON.stringify(key)})`, actionOpMs, async sig => {
 					await keyDown(page, key, sig);
 					this.#heldKeys.add(key);
 				}),
 			keyUp: key =>
-				op(`tab.keyUp(${JSON.stringify(key)})`, actionOpMs, sig => {
+				input(`tab.keyUp(${JSON.stringify(key)})`, actionOpMs, sig => {
 					this.#heldKeys.delete(key);
 					return keyUp(page, key, sig);
 				}),
-			mouseMove: (x, y, opts) => op("tab.mouseMove()", actionOpMs, sig => mouseMove(page, x, y, opts, sig)),
+			mouseMove: (x, y, opts) =>
+				input("tab.mouseMove()", actionOpMs, async sig => {
+					const point = this.#pointerSpace.toViewport({ x, y, css: opts?.css }, page.viewport() ?? undefined);
+					await mouseMove(page, point.x, point.y, { steps: opts?.steps }, sig);
+				}),
 			mouseDown: opts =>
-				op("tab.mouseDown()", actionOpMs, async sig => {
+				input("tab.mouseDown()", actionOpMs, async sig => {
 					await mouseDown(page, opts, sig);
 					this.#heldButtons.add(opts?.button ?? "left");
 				}),
 			mouseUp: opts =>
-				op("tab.mouseUp()", actionOpMs, sig => {
+				input("tab.mouseUp()", actionOpMs, sig => {
 					this.#heldButtons.delete(opts?.button ?? "left");
 					return mouseUp(page, opts, sig);
 				}),
 			// Raw pointer input runs at once, as on main: sent the moment a new document had parsed, a click did not
 			// reach it.
-			clickAt: (x, y, opts) => op("tab.clickAt()", actionOpMs, sig => clickAt(page, x, y, opts, sig)),
-			wheel: (deltaX, deltaY) => op("tab.wheel()", actionOpMs, sig => wheel(page, deltaX, deltaY, sig)),
+			clickAt: (x, y, opts) =>
+				input("tab.clickAt()", actionOpMs, async sig => {
+					const point = this.#pointerSpace.toViewport({ x, y, css: opts?.css }, page.viewport() ?? undefined);
+					await clickAt(page, point.x, point.y, opts, sig);
+				}),
+			wheel: (dx, dy) => {
+				const { deltaX, deltaY } = scrollDeltas("tab.wheel()", dx, dy);
+				return input("tab.wheel()", actionOpMs, sig => wheel(page, deltaX, deltaY, sig));
+			},
 			highlight: (selector, opts) =>
-				act(
+				documentOp(
 					`tab.highlight(${JSON.stringify(selector)})`,
 					actionOpMs,
 					async sig => {
@@ -3486,17 +4007,68 @@ export class WorkerCore {
 				),
 			clipboardCopy: () => op("tab.clipboardCopy()", actionOpMs, sig => this.#requireEmulation().clipboardCopy(sig)),
 			clipboardPaste: () =>
-				op("tab.clipboardPaste()", actionOpMs, sig => this.#requireEmulation().clipboardPaste(sig)),
+				input("tab.clipboardPaste()", actionOpMs, sig => this.#requireEmulation().clipboardPaste(sig)),
 		};
 	}
 
-	async #collectObservation(options: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-		signal?: AbortSignal;
-	}): Promise<Observation> {
+	/**
+	 * Before a look, let the actions since the previous look land: the document, fetch and XHR
+	 * requests they started finish, and the DOM then stays quiet for {@link SETTLE_QUIET_MS}. Bounded
+	 * by {@link SETTLE_TIMEOUT_MS}, and by half the look's own `perOpMs` so a short cell still gets its
+	 * page, after which the page is read as it is. A look with no action before it returns at once; a
+	 * look arriving while another one settles waits for that settle.
+	 */
+	async #settleAfterAction(signal: AbortSignal, perOpMs: number): Promise<void> {
+		const since = this.#actionRequestSeq;
+		if (!this.#settling && since !== undefined) {
+			const settling = this.#settle(since, Math.min(SETTLE_TIMEOUT_MS, perOpMs / 2)).finally(() => {
+				this.#actionRequestSeq = undefined;
+				if (this.#settling === settling) this.#settling = undefined;
+			});
+			this.#settling = settling;
+		}
+		const settling = this.#settling;
+		if (settling) await untilAborted(signal, () => settling);
+	}
+
+	/** Wait out {@link #settleAfterAction}'s conditions for requests at or after sequence `since`. */
+	async #settle(since: number, boundMs: number): Promise<void> {
+		const page = this.#requirePage();
+		const network = this.#requireNetwork();
+		const deadline = Date.now() + boundMs;
+		while (!this.#stopped && Date.now() < deadline) {
+			const generation = this.#actionGeneration;
+			if (network.hasPendingRequests(since)) {
+				await Bun.sleep(SETTLE_POLL_MS);
+				continue;
+			}
+			const remaining = deadline - Date.now();
+			// A navigation that commits mid-wait destroys the context; the loop then waits in the new document.
+			// The isolated realm shares the DOM but not the page's globals, so page-patched timers or observers
+			// (Zone.js, fake clocks) cannot stretch or fake the quiet period.
+			const quiet = await withTimeout(
+				Promise.all(
+					page.frames().map(frame => frame.isolatedRealm().evaluate(waitForQuietDom, SETTLE_QUIET_MS, remaining)),
+				),
+				remaining + SETTLE_POLL_MS,
+				"settle wait timed out",
+			).catch(async () => {
+				// The context went away (a navigation commit) or the page refused the call: retry shortly.
+				await Bun.sleep(SETTLE_POLL_MS);
+				return false as const;
+			});
+			if (
+				quiet &&
+				quiet.every(Boolean) &&
+				generation === this.#actionGeneration &&
+				!network.hasPendingRequests(since)
+			) {
+				return;
+			}
+		}
+	}
+
+	async #collectObservation(options: ObserveOptions & { signal?: AbortSignal }): Promise<Observation> {
 		const page = this.#requirePage();
 		this.#clearElementCache();
 		const includeAll = options.includeAll ?? false;
@@ -3515,12 +4087,15 @@ export class WorkerCore {
 		}
 		let snapshot: SerializedAXNode | null;
 		let frameSnapshots: FrameSnapshot[];
+		// Puppeteer returns no tree for a root that is not itself "interesting" (a plain div or section), so a scoped
+		// snapshot takes every node; the entry walk keeps only interactive ones unless `includeAll`.
+		const interestingOnly = !includeAll && !root;
 		try {
 			snapshot = (await untilAborted(options.signal, () =>
-				page.accessibility.snapshot({ interestingOnly: !includeAll, root: root ?? undefined }),
+				page.accessibility.snapshot({ interestingOnly, root: root ?? undefined }),
 			)) as SerializedAXNode | null;
 			frameSnapshots = await snapshotFrames(page.mainFrame().childFrames(), {
-				interestingOnly: !includeAll,
+				interestingOnly,
 				root,
 				deadline: Date.now() + FRAME_SNAPSHOT_TIMEOUT_MS,
 				signal: options.signal,
@@ -3531,6 +4106,7 @@ export class WorkerCore {
 		if (!snapshot) throw new ToolError("Accessibility snapshot unavailable");
 		const entries: ObservationEntry[] = [];
 		const interactiveAncestors = new Set<SerializedAXNode>();
+		const inMenu = new Set<number>();
 		const trees: FrameSnapshot[] = [{ frame: page.mainFrame(), snapshot }, ...frameSnapshots];
 		for (const tree of trees) {
 			if (options.compact) collectInteractiveObservationAncestors(tree.snapshot, interactiveAncestors);
@@ -3539,8 +4115,10 @@ export class WorkerCore {
 				viewportOnly,
 				compact: options.compact ?? false,
 				interactiveAncestors,
+				inMenu,
 			});
 		}
+		await this.#addObservationPaths(entries, inMenu, options.signal);
 		const scroll = (await untilAborted(options.signal, () =>
 			page.evaluate(() => {
 				const win = globalThis as unknown as {
@@ -3561,28 +4139,64 @@ export class WorkerCore {
 				};
 			}),
 		)) as Observation["scroll"];
-		return {
-			url: page.url(),
-			title: (await untilAborted(options.signal, () => page.title())) as string,
-			viewport: await this.#viewport(options.signal),
-			scroll,
-			elements: entries,
-		};
+		return filterObservation(
+			{
+				url: page.url(),
+				title: (await untilAborted(options.signal, () => page.title())) as string,
+				viewport: await this.#viewport(options.signal),
+				scroll,
+				elements: entries,
+			},
+			options.filter,
+		);
+	}
+
+	/**
+	 * Give each observed element whose role and name another shares, or that sits in a menu, a `path`: the menu
+	 * items, headings and named regions above it in the DOM ({@link pageMenuScan}), then its name. Only these are
+	 * resolved, so a page of distinct controls costs nothing.
+	 */
+	async #addObservationPaths(
+		entries: ObservationEntry[],
+		inMenu: ReadonlySet<number>,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		const counts = new Map<string, number>();
+		for (const entry of entries) {
+			if (!entry.name) continue;
+			const key = `${entry.role}\n${entry.name}`;
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+		let resolved = 0;
+		for (const entry of entries) {
+			if (resolved >= OBSERVE_PATH_LIMIT) break;
+			const name = entry.name;
+			if (!name || ((counts.get(`${entry.role}\n${name}`) ?? 0) < 2 && !inMenu.has(entry.id))) continue;
+			const observed = this.#observedElements.get(entry.id);
+			const handle = observed ? await untilAborted(signal, () => resolveObservedElement(observed)) : null;
+			if (!handle) continue;
+			resolved++;
+			try {
+				const scan = await untilAborted(signal, () => handle.evaluate(pageMenuScan, 0, MENU_TAG_ATTRIBUTE));
+				if (scan.path.length > 0) entry.path = [...scan.path, name].join(MENU_SEPARATOR);
+			} finally {
+				await handle.dispose().catch(() => undefined);
+			}
+		}
 	}
 
 	async #captureScreenshot(
-		session: SessionSnapshot,
-		output: RunOutput,
-		screenshots: ScreenshotResult[],
+		run: ScreenshotRun,
 		signal: AbortSignal | undefined,
 		opts: ScreenshotOptions = {},
 	): Promise<string | ScreenshotChangeResult> {
 		const page = this.#requirePage();
+		validateScreenshotOptions(opts);
 		screenshotQuality(opts);
 		const threshold = screenshotThreshold(opts.threshold);
 		const changeDetection = opts.ifChanged === true || opts.threshold !== undefined;
 		const captureFormat = opts.format ?? "png";
-		const captureMime = captureFormat === "jpeg" ? ("image/jpeg" as const) : ("image/png" as const);
+		const captureMime = screenshotMime(captureFormat);
 		const annotationTargets: ScreenshotAnnotationTarget[] = [];
 		if (opts.annotate) {
 			const observation = await this.#collectObservation({ signal });
@@ -3625,50 +4239,23 @@ export class WorkerCore {
 		const { comparison: comparisonBuffer, image: buffer } = captured;
 		let changeResult: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			const scope = screenshotScope(opts);
-			const previous = this.#screenshotHistory.get(scope);
-			const pixelChangeRatio = previous ? pngPixelChangeRatio(previous.png, comparisonBuffer) : 1;
-			const changed = !previous || pixelChangeRatio > threshold;
-			const revision = previous ? previous.revision + (changed ? 1 : 0) : 1;
-			this.#screenshotHistory.set(scope, { png: comparisonBuffer, revision });
-			changeResult = { changed, revision, pixelChangeRatio };
-			if (!changed) return changeResult;
+			changeResult = await this.#screenshotHistory.record(screenshotScope(opts), comparisonBuffer, threshold);
+			if (!changeResult.changed) return changeResult;
 		}
-		const resized = await resizeImage(
-			{ type: "image", data: buffer.toBase64(), mimeType: captureMime },
-			{ maxWidth: 1024, maxHeight: 1024, maxBytes: 150 * 1024, jpegQuality: 70, excludeWebP: session.excludeWebP },
+		const dest = await emitScreenshot(
+			{
+				bytes: buffer,
+				mimeType: captureMime,
+				area: screenshotArea(opts),
+				scale: captureScale,
+				keepCapture: opts.format !== undefined,
+				path: opts.path === undefined ? undefined : resolveToCwd(opts.path, run.session.cwd),
+				silent: opts.silent,
+				notes: opts.annotate ? [formatScreenshotLegend(annotationTargets)] : undefined,
+			},
+			run,
+			signal,
 		);
-		const preserveFormat = opts.format !== undefined;
-		const saveFullRes = !!session.browserScreenshotDir || preserveFormat;
-		const savedBuffer = saveFullRes ? buffer : resized.buffer;
-		const savedMimeType = saveFullRes ? captureMime : resized.mimeType;
-		const ext = savedMimeType === "image/webp" ? "webp" : savedMimeType === "image/jpeg" ? "jpg" : "png";
-		const dest = session.browserScreenshotDir
-			? path.join(
-					session.browserScreenshotDir,
-					`screenshot-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, -1)}.${ext}`,
-				)
-			: path.join(os.tmpdir(), `omp-sshots-${Snowflake.next()}.${ext}`);
-		await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-		await Bun.write(dest, savedBuffer);
-		screenshots.push({
-			dest,
-			mimeType: savedMimeType,
-			bytes: savedBuffer.length,
-			width: resized.width,
-			height: resized.height,
-		});
-		if (!opts.silent) {
-			const lines = formatScreenshot({
-				saveFullRes,
-				dest,
-				resized,
-				capture: { area: screenshotArea(opts), scale: captureScale },
-			});
-			if (opts.annotate) lines.push(formatScreenshotLegend(annotationTargets));
-			output.push({ type: "text", text: lines.join("\n") });
-			output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-		}
 		if (changeResult) return { ...changeResult, path: dest };
 		return dest;
 	}
@@ -3682,36 +4269,9 @@ export class WorkerCore {
 		opts: DiffScreenshotOptions = {},
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
-		const absoluteBaseline = resolveToCwd(baselinePath, session.cwd);
-		const baseline = await untilAborted(signal, () => fs.promises.readFile(absoluteBaseline));
-		const current = await whileDrawing(page, signal, () =>
-			captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, () =>
+			whileDrawing(page, signal, () => captureScreenshotBuffer(page, {}, signal, async () => null, "png")),
 		);
-		const diff = createPngDiff(baseline, current);
-		const threshold = screenshotThreshold(opts.threshold);
-		const changed = diff.pixelChangeRatio > threshold;
-		const diffPath = opts.output
-			? resolveToCwd(opts.output, session.cwd)
-			: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
-		await fs.promises.mkdir(path.dirname(diffPath), { recursive: true });
-		await Bun.write(diffPath, diff.png);
-		const resized = await resizeImage(
-			{ type: "image", data: diff.png.toBase64(), mimeType: "image/png" },
-			{ maxWidth: 1024, maxHeight: 1024, maxBytes: 150 * 1024, jpegQuality: 70, excludeWebP: session.excludeWebP },
-		);
-		screenshots.push({
-			dest: diffPath,
-			mimeType: "image/png",
-			bytes: diff.png.length,
-			width: resized.width,
-			height: resized.height,
-		});
-		output.push({
-			type: "text",
-			text: `Screenshot diff: ${diff.pixelChangeRatio.toFixed(6)} changed-pixel ratio (${changed ? "changed" : "unchanged"}); saved to ${diffPath}`,
-		});
-		output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-		return { pixelChangeRatio: diff.pixelChangeRatio, changed, diffPath };
 	}
 
 	async #pdf(session: SessionSnapshot, signal: AbortSignal | undefined, opts: PdfOptions = {}): Promise<string> {
@@ -3745,17 +4305,31 @@ export class WorkerCore {
 						? await this.#resolveAriaRef(target)
 						: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(target))));
 				if (!handle) throw new ToolError(`Drag ${role} selector did not resolve: ${target}`);
-				const box = (await untilAborted(signal, () => handle.boundingBox())) as {
-					x: number;
-					y: number;
-					width: number;
-					height: number;
-				} | null;
+				let box: { x: number; y: number; width: number; height: number } | null;
+				let point: { x: number; y: number } | undefined;
+				try {
+					// A drag sends pointer input where the element is drawn, so any cover takes it, as for a click; no
+					// scroll, which would move the other end after its point was read.
+					const checked = await refuseCoveredTarget(
+						handle,
+						`tab.drag() ${role} ${JSON.stringify(target)}`,
+						signal,
+						{
+							modalOnly: false,
+							scroll: false,
+						},
+					);
+					box = await untilAborted(signal, () => handle.boundingBox());
+					if (box && checked?.ok) point = { x: box.x + checked.x, y: box.y + checked.y };
+				} catch (error) {
+					await handle.dispose().catch(() => undefined);
+					throw error;
+				}
 				if (!box) {
 					await handle.dispose().catch(() => undefined);
 					throw new ToolError(`Drag ${role} element has no bounding box (likely not visible): ${target}`);
 				}
-				return { x: box.x + box.width / 2, y: box.y + box.height / 2, handle };
+				return { x: point?.x ?? box.x + box.width / 2, y: point?.y ?? box.y + box.height / 2, handle };
 			}
 			if (
 				target !== null &&
@@ -3763,7 +4337,8 @@ export class WorkerCore {
 				typeof (target as { x: unknown }).x === "number" &&
 				typeof (target as { y: unknown }).y === "number"
 			) {
-				return { x: (target as { x: number }).x, y: (target as { y: number }).y };
+				// A point is a position on the latest screenshot unless it says it is CSS pixels.
+				return this.#pointerSpace.toViewport(target, page.viewport() ?? undefined);
 			}
 			throw new ToolError(
 				`Drag ${role} must be a selector string or { x: number, y: number } point. Got: ${typeof target}`,
@@ -3780,10 +4355,16 @@ export class WorkerCore {
 		}
 	}
 
-	async #select(selector: string, values: string[], timeoutMs: number, signal: AbortSignal): Promise<string[]> {
+	async #select(
+		selector: string,
+		values: SelectOptionInput[],
+		timeoutMs: number,
+		signal: AbortSignal,
+	): Promise<SelectResult> {
+		const choices = normalizeSelectOptions(values);
 		const handle = await this.#resolveActionHandle(selector, timeoutMs, signal);
 		try {
-			return await selectElementOptions(handle, values, "tab.select()", signal);
+			return await selectElementOptions(handle, choices, "tab.select()", signal);
 		} finally {
 			await handle.dispose().catch(() => undefined);
 		}
@@ -3860,12 +4441,12 @@ export class WorkerCore {
 		signal: AbortSignal,
 	): Promise<HTTPResponse> {
 		const page = this.#requirePage();
-		const predicate: (response: HTTPResponse) => boolean | Promise<boolean> =
-			typeof pattern === "function"
-				? pattern
-				: pattern instanceof RegExp
-					? response => pattern.test(response.url())
-					: response => response.url().includes(pattern);
+		let predicate: (response: HTTPResponse) => boolean | Promise<boolean>;
+		if (typeof pattern === "function") predicate = pattern;
+		else {
+			const matches = urlMatcher(pattern);
+			predicate = response => matches(response.url());
+		}
 		return (await untilAborted(signal, () => page.waitForResponse(predicate, { timeout, signal }))) as HTTPResponse;
 	}
 
@@ -4075,5 +4656,16 @@ export class WorkerCore {
 
 	#log(level: "debug" | "warn" | "error", msg: string, meta?: Record<string, unknown>): void {
 		this.#transport.send({ type: "log", level, msg, meta });
+	}
+
+	/**
+	 * Tell the active run's caller `text` now, ahead of the run's result: it reaches the calling cell's output even
+	 * when the run later fails, hangs or loses its worker. False with no run in flight, for the caller to keep it.
+	 */
+	#notice(text: string): boolean {
+		const active = this.#active;
+		if (!active) return false;
+		this.#transport.send({ type: "notice", id: active.id, text });
+		return true;
 	}
 }

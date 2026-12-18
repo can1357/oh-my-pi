@@ -8,7 +8,11 @@ import {
 	isEvalTimeoutControlEvent,
 	withBridgeTimeoutPause,
 } from "../../src/eval/bridge-timeout";
-import { executeWithKernelBase, type GenericKernel } from "../../src/eval/executor-base";
+import {
+	executeWithKernelBase,
+	type GenericKernel,
+	type KernelExecutorBaseOptions,
+} from "../../src/eval/executor-base";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
 import * as pyToolBridge from "../../src/eval/py/tool-bridge";
 import type { EvalDisplayOutput } from "../../src/eval/types";
@@ -19,7 +23,7 @@ function makeToolSession(...tools: AgentTool[]): ToolSession {
 	return {
 		cwd: process.cwd(),
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false }),
+		settings: Settings.isolated(),
 		taskDepth: 0,
 		enableLsp: false,
 		getSessionFile: () => null,
@@ -33,6 +37,52 @@ function makeToolSession(...tools: AgentTool[]): ToolSession {
 	};
 }
 
+class TestCancelledError extends Error {
+	constructor(readonly timedOut: boolean) {
+		super(timedOut ? "timed out" : "cancelled");
+		this.name = "TestCancelledError";
+	}
+}
+
+type Kernel = GenericKernel<Record<string, string | null>>;
+
+/** Emits a bridge pause/resume status from inside a fake kernel run. */
+function emitTimeout(
+	options: { onDisplay: (output: EvalDisplayOutput) => unknown },
+	op: string,
+	deferExternalAbort = true,
+): void {
+	options.onDisplay({ type: "status", event: deferExternalAbort ? { op, deferExternalAbort } : { op } });
+}
+
+function runKernel(execute: Kernel["execute"], options: KernelExecutorBaseOptions, code = "agent('slow')") {
+	return executeWithKernelBase({
+		kernel: { execute },
+		code,
+		options,
+		runIdPrefix: "test",
+		errorLogLabel: "test",
+		cancelledErrorClass: TestCancelledError,
+		buildKernelEnvPatch: () => ({}),
+		formatKernelTimeoutAnnotation: () => "kernel timed out",
+		formatTimeoutAnnotation: () => "timed out",
+	});
+}
+
+/** Posts a tool call to the Python loopback bridge the way the prelude's blocking call does. */
+function postBridgeTool(
+	bridge: { url: string; token: string },
+	session: string,
+	run: string,
+	name: string,
+): Promise<{ ok: boolean; value?: unknown; error?: string }> {
+	return fetch(`${bridge.url}/v1/tool`, {
+		method: "POST",
+		headers: { authorization: `Bearer ${bridge.token}`, "content-type": "application/json" },
+		body: JSON.stringify({ session, run, name, args: {} }),
+	}).then(res => res.json() as Promise<{ ok: boolean; value?: unknown; error?: string }>);
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -42,54 +92,34 @@ afterAll(async () => {
 });
 
 describe("withBridgeTimeoutPause", () => {
-	it("emits one pause before the operation and one resume after it settles", async () => {
+	it("emits one pause before the operation and one resume after it settles, even when it throws", async () => {
 		const events: JsStatusEvent[] = [];
-
 		const value = await withBridgeTimeoutPause(
 			event => events.push(event),
 			async () => {
-				await Bun.sleep(80);
+				expect(events.map(event => event.op)).toEqual([EVAL_TIMEOUT_PAUSE_OP]);
 				return "done";
 			},
 			{ deferExternalAbort: true },
 		);
-
 		expect(value).toBe("done");
 		expect(events.map(event => event.op)).toEqual([EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP]);
 		expect(events.every(event => event.deferExternalAbort === true)).toBe(true);
 
-		const settledCount = events.length;
-		await Bun.sleep(40);
-		expect(events.length).toBe(settledCount);
-	});
-
-	it("resumes timeout accounting even when the operation throws", async () => {
-		const events: JsStatusEvent[] = [];
-
+		events.length = 0;
 		await expect(
 			withBridgeTimeoutPause(
 				event => events.push(event),
 				async () => {
-					await Bun.sleep(20);
 					throw new Error("boom");
 				},
 			),
 		).rejects.toThrow("boom");
-
 		expect(events.map(event => event.op)).toEqual([EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP]);
 	});
 
 	it("runs the operation without emitting when no status sink is wired", async () => {
-		let ran = 0;
-
-		const value = await withBridgeTimeoutPause(undefined, async () => {
-			ran++;
-			await Bun.sleep(20);
-			return 42;
-		});
-
-		expect(value).toBe(42);
-		expect(ran).toBe(1);
+		expect(await withBridgeTimeoutPause(undefined, async () => 42)).toBe(42);
 	});
 
 	it("identifies timeout-control events as non-renderable status", () => {
@@ -99,190 +129,101 @@ describe("withBridgeTimeoutPause", () => {
 	});
 });
 
-class TestCancelledError extends Error {
-	readonly timedOut: boolean;
-
-	constructor(timedOut: boolean) {
-		super(timedOut ? "timed out" : "cancelled");
-		this.name = "TestCancelledError";
-		this.timedOut = timedOut;
-	}
-}
-
-it("defers external aborts until an in-flight agent bridge call resumes", async () => {
+it.each([
+	{ call: "agent", defer: true },
+	{ call: "completion", defer: false },
+])("a $call bridge pause defers external aborts: $defer", async ({ call, defer }) => {
 	const abortController = new AbortController();
-	const entered = Promise.withResolvers<void>();
-	const triggerAbort = Promise.withResolvers<void>();
 	const observed = Promise.withResolvers<boolean>();
 	const release = Promise.withResolvers<void>();
-	const kernel: GenericKernel<Record<string, string | null>> = {
-		async execute(_code, options) {
-			entered.resolve();
-			await triggerAbort.promise;
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_PAUSE_OP, deferExternalAbort: true },
-			} satisfies EvalDisplayOutput);
+	const resultPromise = runKernel(
+		async (_code, options) => {
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP, defer);
 			abortController.abort(new Error("external interrupt"));
 			observed.resolve(options.signal?.aborted ?? false);
 			await release.promise;
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_RESUME_OP, deferExternalAbort: true },
-			} satisfies EvalDisplayOutput);
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP, defer);
 			return { status: "ok", cancelled: false, timedOut: false };
 		},
-	};
+		{ signal: abortController.signal },
+		`${call}('slow')`,
+	);
 
-	const resultPromise = executeWithKernelBase({
-		kernel,
-		code: "agent('slow')",
-		options: { signal: abortController.signal },
-		runIdPrefix: "test",
-		errorLogLabel: "test",
-		cancelledErrorClass: TestCancelledError,
-		buildKernelEnvPatch: () => ({}),
-		formatKernelTimeoutAnnotation: () => "kernel timed out",
-		formatTimeoutAnnotation: () => "timed out",
-	});
-
-	await entered.promise;
-	triggerAbort.resolve();
-	expect(await observed.promise).toBe(false);
+	expect(await observed.promise).toBe(!defer);
 	release.resolve();
 	const result = await resultPromise;
 	expect(result.cancelled).toBe(true);
 	expect(result.exitCode).toBeUndefined();
 });
 
-it("does not defer external aborts for a completion bridge call", async () => {
+it("keeps an external abort deferred until every overlapping deferred phase resumes", async () => {
+	// Regression: the first resume released the abort while a concurrent `agent()` was still mid-merge.
 	const abortController = new AbortController();
-	const entered = Promise.withResolvers<void>();
-	const triggerAbort = Promise.withResolvers<void>();
-	const observed = Promise.withResolvers<boolean>();
-	const release = Promise.withResolvers<void>();
-	const kernel: GenericKernel<Record<string, string | null>> = {
-		async execute(_code, options) {
-			entered.resolve();
-			await triggerAbort.promise;
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_PAUSE_OP },
-			} satisfies EvalDisplayOutput);
+	const signalAfterFirstResume = Promise.withResolvers<boolean>();
+	const signalAfterSecondResume = Promise.withResolvers<boolean>();
+	const resultPromise = runKernel(
+		async (_code, options) => {
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
 			abortController.abort(new Error("external interrupt"));
-			observed.resolve(options.signal?.aborted ?? false);
-			await release.promise;
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_RESUME_OP },
-			} satisfies EvalDisplayOutput);
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
+			signalAfterFirstResume.resolve(options.signal?.aborted ?? false);
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
+			signalAfterSecondResume.resolve(options.signal?.aborted ?? false);
 			return { status: "ok", cancelled: false, timedOut: false };
 		},
-	};
+		{ signal: abortController.signal },
+		"await asyncio.gather(agent('a'), agent('b'))",
+	);
 
-	const resultPromise = executeWithKernelBase({
-		kernel,
-		code: "completion('slow')",
-		options: { signal: abortController.signal },
-		runIdPrefix: "test",
-		errorLogLabel: "test",
-		cancelledErrorClass: TestCancelledError,
-		buildKernelEnvPatch: () => ({}),
-		formatKernelTimeoutAnnotation: () => "kernel timed out",
-		formatTimeoutAnnotation: () => "timed out",
-	});
-
-	await entered.promise;
-	triggerAbort.resolve();
-	expect(await observed.promise).toBe(true);
-	release.resolve();
-	const result = await resultPromise;
-	expect(result.cancelled).toBe(true);
-	expect(result.exitCode).toBeUndefined();
+	expect(await signalAfterFirstResume.promise).toBe(false);
+	expect(await signalAfterSecondResume.promise).toBe(true);
+	expect((await resultPromise).cancelled).toBe(true);
 });
 
 it("hands the tool bridge the unshielded signal so a deferred phase still cancels subagents", async () => {
-	// Regression: the bridge used to receive the kernel shield, so `agent()`
-	// fan-outs from a Python/Ruby/Julia cell survived a turn cancel and kept
-	// running until they finished on their own.
+	// Regression: the bridge received the kernel shield, so `agent()` fan-outs survived a turn cancel.
 	const abortController = new AbortController();
-	const entered = Promise.withResolvers<void>();
 	const observedKernelAbort = Promise.withResolvers<boolean>();
 	const release = Promise.withResolvers<void>();
 	let bridgeSignal: AbortSignal | undefined;
-	const registerSpy = vi
-		.spyOn(pyToolBridge, "registerPyToolBridge")
-		.mockImplementation((_sessionId, _runId, entry) => {
-			bridgeSignal = entry.signal;
-			return () => {};
-		});
+	const registerSpy = vi.spyOn(pyToolBridge, "registerPyToolBridge").mockImplementation((_session, _run, entry) => {
+		bridgeSignal = entry.signal;
+		return () => {};
+	});
 
-	const kernel: GenericKernel<Record<string, string | null>> = {
-		async execute(_code, options) {
-			entered.resolve();
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_PAUSE_OP, deferExternalAbort: true },
-			} satisfies EvalDisplayOutput);
+	const resultPromise = runKernel(
+		async (_code, options) => {
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
 			abortController.abort(new Error("external interrupt"));
 			observedKernelAbort.resolve(options.signal?.aborted ?? false);
 			await release.promise;
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_RESUME_OP, deferExternalAbort: true },
-			} satisfies EvalDisplayOutput);
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
 			return { status: "ok", cancelled: false, timedOut: false };
 		},
-	};
+		{ signal: abortController.signal, toolSession: makeToolSession(), bridgeSessionId: "bridge-session" },
+	);
 
-	const resultPromise = executeWithKernelBase({
-		kernel,
-		code: "agent('slow')",
-		options: {
-			signal: abortController.signal,
-			toolSession: makeToolSession(),
-			bridgeSessionId: "bridge-session",
-		},
-		runIdPrefix: "test",
-		errorLogLabel: "test",
-		cancelledErrorClass: TestCancelledError,
-		buildKernelEnvPatch: () => ({}),
-		formatKernelTimeoutAnnotation: () => "kernel timed out",
-		formatTimeoutAnnotation: () => "timed out",
-	});
-
-	await entered.promise;
-	// The kernel stays shielded mid-phase so the runtime can't die during an
-	// isolation merge...
+	// The kernel stays shielded mid-phase, but everything dispatched through the bridge cancels at once.
 	expect(await observedKernelAbort.promise).toBe(false);
-	// ...but everything dispatched through the bridge cancels right away.
 	expect(registerSpy).toHaveBeenCalledTimes(1);
 	expect(bridgeSignal?.aborted).toBe(true);
 
 	release.resolve();
-	const result = await resultPromise;
-	expect(result.cancelled).toBe(true);
+	expect((await resultPromise).cancelled).toBe(true);
 });
 
 it("holds the cell open through a deferred phase while still aborting the tool at once", async () => {
-	// Regression: the tool call and the wait-for-result race must use different
-	// aborts. Sharing the raw signal answered the HTTP call the moment the turn
-	// was cancelled, letting the cell settle and the bridge unregister on top of
-	// an abort-insensitive isolation merge still rewriting the repo.
-	//
-	// The discriminator is the reply itself, not its timing: losing the race
-	// makes the bridge answer `ok: false, aborted`, while a correctly deferred
-	// wait answers with the tool's real value once the phase releases.
+	// Regression: sharing the raw signal answered the bridge call the moment the turn was cancelled,
+	// letting the cell settle on top of an abort-insensitive isolation merge. Losing the race makes the
+	// bridge answer `ok: false, aborted`; a correctly deferred wait answers with the tool's real value.
 	const bridge = await pyToolBridge.ensurePyToolBridge();
 	const abortController = new AbortController();
 	const toolStarted = Promise.withResolvers<void>();
 	const toolSawAbort = Promise.withResolvers<void>();
 	const releaseTool = Promise.withResolvers<void>();
-
-	// Stands in for `runStructuredSubagent`: observes its abort at once (the
-	// subagent dies) but keeps working afterwards, exactly like a cherry-pick
-	// that never looks at a signal.
-	const parkedTool: AgentTool = {
+	// Stands in for a subagent run: observes its abort at once but keeps working, like a cherry-pick.
+	const toolSession = makeToolSession({
 		name: "merge",
 		label: "Merge",
 		description: "Parks until released, ignoring its abort",
@@ -293,118 +234,64 @@ it("holds the cell open through a deferred phase while still aborting the tool a
 			await releaseTool.promise;
 			return { content: [{ type: "text", text: "merged" }] };
 		},
-	};
-	const toolSession = makeToolSession(parkedTool);
-
+	});
 	const bridgeSessionId = `bridge-${crypto.randomUUID()}`;
-	let reply: { ok: boolean; value?: unknown; error?: string } | undefined;
-	const kernel: GenericKernel<Record<string, string | null>> = {
-		async execute(_code, options) {
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_PAUSE_OP, deferExternalAbort: true },
-			} satisfies EvalDisplayOutput);
-			// Mirrors the Python prelude's blocking loopback call.
-			const pending = fetch(`${bridge.url}/v1/tool`, {
-				method: "POST",
-				headers: { authorization: `Bearer ${bridge.token}`, "content-type": "application/json" },
-				body: JSON.stringify({ session: bridgeSessionId, run: options.id, name: "merge", args: {} }),
-			}).then(res => res.json() as Promise<{ ok: boolean; value?: unknown; error?: string }>);
+	let reply: { ok: boolean; value?: unknown } | undefined;
 
+	const result = await runKernel(
+		async (_code, options) => {
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
+			const pending = postBridgeTool(bridge, bridgeSessionId, options.id, "merge");
 			await toolStarted.promise;
 			abortController.abort(new Error("external interrupt"));
-			// The raw signal reached the tool: delegated work is already dying.
 			await toolSawAbort.promise;
-
 			releaseTool.resolve();
 			reply = await pending;
-			options.onDisplay({
-				type: "status",
-				event: { op: EVAL_TIMEOUT_RESUME_OP, deferExternalAbort: true },
-			} satisfies EvalDisplayOutput);
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
 			return { status: "ok", cancelled: false, timedOut: false };
 		},
-	};
+		{ signal: abortController.signal, toolSession, bridgeSessionId },
+		"agent('isolated')",
+	);
 
-	const result = await executeWithKernelBase({
-		kernel,
-		code: "agent('isolated')",
-		options: { signal: abortController.signal, toolSession, bridgeSessionId },
-		runIdPrefix: "test",
-		errorLogLabel: "test",
-		cancelledErrorClass: TestCancelledError,
-		buildKernelEnvPatch: () => ({}),
-		formatKernelTimeoutAnnotation: () => "kernel timed out",
-		formatTimeoutAnnotation: () => "timed out",
-	});
-
-	// The host waited out the critical phase instead of bailing on the cancel.
 	expect(reply).toEqual({ ok: true, value: "merged" });
-	// ...and the turn is still reported as cancelled.
 	expect(result.cancelled).toBe(true);
 });
+
 it("expires the wall-clock timeout through the shield so blocked bridge calls unwind instead of the kernel dying", async () => {
-	// Regression: the cell timeout used to arm only a kernel-internal timer.
-	// SIGINT then raised KeyboardInterrupt in the runner's main thread while
-	// a runner worker thread stayed parked in a blocking urllib bridge call
-	// nobody rejected; the runner wedged waiting for that thread,
-	// never emitted `done`, and the 5s escalation killed the kernel with all
-	// session state. The timeout must abort the same signals a turn cancel
-	// does: the bridge's raced signal (rejecting in-flight calls) and the
-	// kernel's execute signal (delivering SIGINT).
+	// Regression: the cell timeout armed only a kernel-internal timer, so a runner thread parked in a
+	// blocking bridge call was never rejected and the kernel was killed with all session state.
 	const bridge = await pyToolBridge.ensurePyToolBridge();
 	const toolSession = makeToolSession({
 		name: "parked",
 		label: "Parked",
 		description: "Never settles on its own; the raced bridge abort must answer instead",
 		parameters: type({}),
-		execute: async () => {
-			await new Promise<never>(() => {});
-			throw new Error("unreachable");
-		},
+		execute: () => new Promise<never>(() => {}),
 	});
-
 	const bridgeSessionId = `bridge-${crypto.randomUUID()}`;
 	let kernelAbortReason: unknown;
-	const kernel: GenericKernel<Record<string, string | null>> = {
-		async execute(_code, options) {
-			// Mirrors the Python prelude: a worker thread blocked in a loopback
-			// bridge call that only settles if the host rejects it.
-			const pending = fetch(`${bridge.url}/v1/tool`, {
-				method: "POST",
-				headers: { authorization: `Bearer ${bridge.token}`, "content-type": "application/json" },
-				body: JSON.stringify({ session: bridgeSessionId, run: options.id, name: "parked", args: {} }),
-			}).then(res => res.json() as Promise<{ ok: boolean; error?: string }>);
+	let reply: { ok: boolean; error?: string } | undefined;
 
-			// Like the real runner, the cell only finishes once the timeout abort
-			// arrives (SIGINT) AND the blocked bridge call has been answered.
+	const result = await runKernel(
+		async (_code, options) => {
+			const pending = postBridgeTool(bridge, bridgeSessionId, options.id, "parked");
+			// Like the real runner, the cell finishes only once the timeout abort arrives AND the call is answered.
 			const aborted = Promise.withResolvers<void>();
 			options.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
 			await aborted.promise;
 			kernelAbortReason = options.signal?.reason;
-			const reply = await pending;
-			expect(reply.ok).toBe(false);
-			expect(reply.error).toContain("interrupted");
+			reply = await pending;
 			return { status: "error", cancelled: true, timedOut: true };
 		},
-	};
+		{ timeoutMs: 100, toolSession, bridgeSessionId },
+		"import asyncio, threading\nt = threading.Thread(target=lambda: asyncio.run(tool.parked({})))\nt.start()\nt.join()",
+	);
 
-	const result = await executeWithKernelBase({
-		kernel,
-		code: "import asyncio, threading\nt = threading.Thread(target=lambda: asyncio.run(tool.parked({})))\nt.start()\nt.join()",
-		options: { timeoutMs: 100, toolSession, bridgeSessionId },
-		runIdPrefix: "test",
-		errorLogLabel: "test",
-		cancelledErrorClass: TestCancelledError,
-		buildKernelEnvPatch: () => ({}),
-		formatKernelTimeoutAnnotation: () => "kernel timed out",
-		formatTimeoutAnnotation: () => "timed out",
-	});
-
-	// The kernel saw a timeout abort, not a plain cancel...
+	expect(reply?.ok).toBe(false);
+	expect(reply?.error).toContain("interrupted");
 	expect(kernelAbortReason).toBeInstanceOf(DOMException);
 	expect((kernelAbortReason as DOMException).name).toBe("TimeoutError");
-	// ...the cell settled as a timed-out cancellation with the kernel alive.
 	expect(result.cancelled).toBe(true);
 	expect(result.output).toContain("kernel timed out");
 });

@@ -19,7 +19,7 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
-import { cfgExaEnabled, cfgExaSearchDelayMs } from "../../settings";
+import { cfgExaEnabled, cfgExaSearchDelayMs, cfgExaSearchMode } from "../../settings";
 
 const EXA_API_URL = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
@@ -108,14 +108,11 @@ export function resetExaSearchThrottleForTest(): void {
 	exaSearchThrottle = Promise.resolve();
 }
 
-type ExaSearchType = "neural" | "fast" | "auto" | "deep";
-
-type ExaSearchParamType = ExaSearchType | "keyword";
-
 export interface ExaSearchParams {
 	query: string;
 	num_results?: number;
-	type?: ExaSearchParamType;
+	/** `lite` (default): low-latency search, highlights as snippets. `full`: `auto` with billed per-result summaries. */
+	mode?: "lite" | "full";
 	include_domains?: string[];
 	exclude_domains?: string[];
 	start_published_date?: string;
@@ -218,12 +215,6 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 	return { results };
 }
 
-export function normalizeSearchType(type: ExaSearchParamType | undefined): ExaSearchType {
-	if (!type) return "auto";
-	if (type === "keyword") return "fast";
-	return type;
-}
-
 /** Maximum number of per-result summaries to include in the synthesized answer. */
 const MAX_ANSWER_SUMMARIES = 3;
 
@@ -249,10 +240,9 @@ export function buildExaRequestBody(params: ExaSearchParams): Record<string, unk
 	const body: Record<string, unknown> = {
 		query: params.query,
 		numResults: params.num_results ?? 10,
-		type: normalizeSearchType(params.type),
-		contents: {
-			summary: { query: params.query },
-		},
+		...(params.mode === "full"
+			? { type: "auto", contents: { summary: { query: params.query } } }
+			: { type: "lite", contents: { highlights: { maxCharacters: MAX_EXA_SNIPPET_CHARS } } }),
 	};
 
 	if (params.include_domains?.length) {
@@ -401,6 +391,13 @@ export async function searchExa(params: ExaSearchParams): Promise<SearchResponse
 		storedKey && params.authStorage
 			? params.authStorage.keys.resolver("exa", { sessionId: params.sessionId })
 			: getEnvApiKey("exa");
+	// A failed credential lookup must not downgrade a configured user to the anonymous MCP.
+	if (!keyOrResolver && params.authStorage?.keys.source("exa") !== undefined) {
+		throw new SearchProviderError(
+			"exa",
+			"Exa credentials could not be resolved. Check your configured API key or credential helper.",
+		);
+	}
 	const response = keyOrResolver
 		? await withAuth(keyOrResolver, key => callExaSearch(key, params), { signal: params.signal })
 		: await callExaMcpSearch(params);
@@ -414,7 +411,7 @@ export async function searchExa(params: ExaSearchParams): Promise<SearchResponse
 			sources.push({
 				title: result.title ?? result.url,
 				url: result.url,
-				snippet: (result.summary || result.text || result.highlights?.join(" ") || undefined)?.slice(
+				snippet: (result.highlights?.join(" ") || result.summary || result.text || undefined)?.slice(
 					0,
 					MAX_EXA_SNIPPET_CHARS,
 				),
@@ -459,11 +456,16 @@ export class ExaProvider extends SearchProvider {
 		return true;
 	}
 
+	override isKeyless(authStorage: AuthStorage): boolean {
+		return authStorage.keys.source("exa") === undefined;
+	}
+
 	search(params: SearchParams): Promise<SearchResponse> {
 		const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 		return searchExa({
 			...directiveParams(parsed),
 			num_results: params.numSearchResults ?? params.limit,
+			mode: cfgExaSearchMode.get(settings),
 			signal: params.signal,
 			timeoutMs: params.timeoutMs,
 			authStorage: params.authStorage,

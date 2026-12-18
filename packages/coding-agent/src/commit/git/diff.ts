@@ -1,23 +1,5 @@
-import type { DiffHunk, FileDiff, FileHunks, NumstatEntry } from "../../commit/types";
-
-export function parseNumstat(output: string): NumstatEntry[] {
-	const entries: NumstatEntry[] = [];
-	for (const line of output.split("\n")) {
-		if (!line.trim()) continue;
-		const parts = line.split("\t");
-		if (parts.length < 3) continue;
-		const [addedRaw, deletedRaw, pathRaw] = parts;
-		const additions = Number.parseInt(addedRaw, 10);
-		const deletions = Number.parseInt(deletedRaw, 10);
-		const path = extractPathFromRename(pathRaw);
-		entries.push({
-			path,
-			additions: Number.isNaN(additions) ? 0 : additions,
-			deletions: Number.isNaN(deletions) ? 0 : deletions,
-		});
-	}
-	return entries;
-}
+import type { DiffHunk, FileDiff, FileHunks } from "../../commit/types";
+import { parseGitDiffSectionPaths, splitPatchSections } from "../../utils/git-diff-paths";
 
 export function parseFileDiffs(diff: string): FileDiff[] {
 	const sections: FileDiff[] = [];
@@ -25,15 +7,14 @@ export function parseFileDiffs(diff: string): FileDiff[] {
 	// newline(s) verbatim. Consuming the delimiter would drop the blank line
 	// that terminates a `GIT binary patch` block, corrupting binary diffs on
 	// rebuild (issue #8899).
-	const parts = diff.split(/^(?=diff --git )/m);
+	const parts = splitPatchSections(diff);
 	for (let index = 0; index < parts.length; index += 1) {
 		const part = parts[index];
 		if (!part.trim()) continue;
 		const lines = part.split("\n");
-		const header = lines[0] ?? "";
-		const match = header.match(/diff --git a\/(.+?) b\/(.+)$/);
-		if (!match) continue;
-		const filename = match[2];
+		const { oldPath, newPath } = parseGitDiffSectionPaths(part);
+		const filename = newPath ?? oldPath;
+		if (!filename) continue;
 		const content = part;
 		const isBinary = lines.some(line => line.startsWith("Binary files "));
 		let additions = 0;
@@ -105,28 +86,6 @@ export function parseFileHunks(fileDiff: FileDiff): FileHunks {
 		isBinary: fileDiff.isBinary,
 		hunks,
 	};
-}
-
-function extractPathFromRename(pathPart: string): string {
-	const braceStart = pathPart.indexOf("{");
-	if (braceStart !== -1) {
-		const arrowPos = pathPart.indexOf(" => ", braceStart);
-		if (arrowPos !== -1) {
-			const braceEnd = pathPart.indexOf("}", arrowPos);
-			if (braceEnd !== -1) {
-				const prefix = pathPart.slice(0, braceStart);
-				const newName = pathPart.slice(arrowPos + 4, braceEnd).trim();
-				return `${prefix}${newName}`;
-			}
-		}
-	}
-
-	if (pathPart.includes(" => ")) {
-		const parts = pathPart.split(" => ");
-		return parts[1]?.trim() ?? pathPart.trim();
-	}
-
-	return pathPart.trim();
 }
 
 function parseHunkHeader(line: string): {

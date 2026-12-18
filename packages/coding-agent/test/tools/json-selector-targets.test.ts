@@ -3,17 +3,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
-import { Settings } from "../../src/config/settings";
 import { resolveLocalUrlToPath } from "../../src/internal-urls";
 import type { ToolSession } from "../../src/sdk";
 import { ReadTool } from "../../src/tools/read";
-
-function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(block => block.type === "text")
-		.map(block => block.text ?? "")
-		.join("\n");
-}
+import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
 describe("JSON selector target admission", () => {
 	let dir: string;
@@ -21,14 +14,10 @@ describe("JSON selector target admission", () => {
 
 	beforeAll(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-json-target-"));
-		const session: ToolSession = {
-			cwd: dir,
-			hasUI: false,
+		const session: ToolSession = toolSession(dir, {
 			enableLsp: false,
-			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-		};
+		});
 		tool = new ReadTool(session);
 	});
 
@@ -96,7 +85,7 @@ describe("JSON selector target admission", () => {
 			const queryLine = await tool.execute("archive-query-line", {
 				path: `${archivePath}:nested/receipt.json?q=.items[]:raw:2`,
 			});
-			expect(textOf(queryLine)).toBe("2");
+			expect(textOf(queryLine)).toBe("2\n");
 		});
 
 		it("prefers a literal question-mark member over its query-shaped suffix", async () => {
@@ -118,21 +107,39 @@ describe("JSON selector target admission", () => {
 		});
 	});
 
+	it("queries a located skill file while preserving its internal source identity", async () => {
+		const filePath = path.join(dir, "SKILL.md");
+		await Bun.write(filePath, "---\nname: selector\ndescription: JSON selector fixture\n---\nBody\n");
+		await Bun.write(path.join(dir, "config.json"), '{"label":"paper receipt","items":[1,2,3]}');
+		const skillReader = new ReadTool(
+			toolSession(dir, {
+				skills: [
+					{ name: "selector", description: "JSON selector fixture", filePath, baseDir: dir, source: "project" },
+				],
+			}),
+		);
+		const uri = "skill://selector/config.json?q=.label&raw=true";
+		const result = await skillReader.execute("skill-json", { path: `${uri}:raw` });
+		expect(textOf(result).trim()).toBe("paper receipt");
+		expect(result.details?.meta?.source).toEqual({ type: "internal", value: uri });
+	});
+
 	it("queries a local URL backup while preserving its internal source identity", async () => {
 		const options = { getArtifactsDir: () => dir, getSessionId: () => "backup-query" };
 		await Bun.write(resolveLocalUrlToPath("local://config.json.bak", options), '{"ok":true}');
-		const locatedTool = new ReadTool({
-			cwd: dir,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-			localProtocolOptions: options,
-		});
+		const locatedTool = new ReadTool(
+			toolSession(dir, {
+				getSessionSpawns: () => "*",
+				localProtocolOptions: options,
+			}),
+		);
 		const uri = "local://config.json.bak?q=.ok";
 		const result = await locatedTool.execute("local-backup", { path: uri });
 		expect(textOf(result)).toBe("true");
 		expect(result.details?.meta?.source).toEqual({ type: "internal", value: uri });
+		// Like a plain file, an unrelated key does not turn the selector off.
+		const extra = await locatedTool.execute("local-backup-extra-key", { path: `${uri}&note=1` });
+		expect(textOf(extra)).toBe("true");
 
 		if (process.platform !== "win32") {
 			const literalUri = "local://literal.json%3Fq=.ok";

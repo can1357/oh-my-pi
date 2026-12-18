@@ -8,7 +8,7 @@ Primary implementation files:
 
 - `packages/coding-agent/src/config/model-registry.ts` — loads built-in + custom models, provider overrides, runtime discovery, auth integration
 - `packages/coding-agent/src/config/model-resolver.ts` — parses model patterns and selects initial/smol/slow models
-- `packages/coding-agent/src/config/model-settings.ts` — model selection settings (`modelRoles`, `enabledModels`, `enabledProviders`/`disabledProviders`, `modelProviderOrder`, `cycleOrder`)
+- `packages/coding-agent/src/config/model-settings.ts` — model selection settings (`modelRoles`, `enabledModels`, `disabledProviders`, `modelProviderOrder`, `cycleOrder`)
 - `packages/coding-agent/src/session/settings.ts` — provider transport preferences (`providers.*`)
 - `packages/coding-agent/src/config/models-config.ts` and `models-config-schema-bundle.ts` — custom provider/model validation
 - `packages/coding-agent/src/session/auth-storage.ts` — re-exports `AuthStorage` from `@oh-my-pi/pi-ai`; credential precedence is implemented in `packages/ai/src/auth/cascade.ts`
@@ -42,7 +42,27 @@ providers:
 
 `provider-id` is the canonical provider key used across selection and auth lookup.
 
-`providers` is the only root key the registry consumes. Unknown root keys are not rejected by the current schema, but do not configure model behavior.
+`providers` configures model behavior. `fallbackImageCountBudget` sets the image limit for unbudgeted hosts and `providerIcons` sets picker marks (both below). Unknown root keys are not rejected by the current schema.
+
+### Image budget for unbudgeted hosts (`fallbackImageCountBudget`)
+
+```yaml
+fallbackImageCountBudget: 50 # or: off
+```
+
+How many images one request may carry when no catalog rule names the host and the model entry sets no `imageCountBudget`, which covers newly discovered models too. Default 5. Above the limit, OMP drops the oldest images. `off` sends every image and leaves the endpoint to reject an oversized request; byte limits still apply. An `imageCountBudget` on a model entry, or a catalog rule for the host, takes precedence.
+
+An entry that fails validation is skipped alone and the rest of the file loads: one declared model, one model override, a provider's declared models when the provider gives them no `baseUrl` or key, or the provider itself when its own fields are invalid. A provider whose own `baseUrl`, key and headers are valid keeps them; a skipped model no longer scopes the provider `baseUrl`, so the entries that remain decide its scope (below). The error names each skipped entry (`omp models` prints it under `Warning: models.yml validation failed`). A file that fails to parse or fails the schema still loads nothing.
+
+### Provider icons (`providerIcons`)
+
+```yaml
+providerIcons:
+   my-provider: provider-icons/my-provider-1a2b3c4d.png
+   other-gateway: provider:openai
+```
+
+Each entry sets a provider's mark in Tern's pickers (and, with `composer.providerIcon`, its composer model chip): an icon name (`cpu`), another provider's logo (`provider:openai`), or a picture file (`.png`, `.jpg`, `.gif`, `.webp`, `.bmp`, `.ico`, …; relative to `models.yml`'s directory, `~` expands), scaled to a 64×64 square. The `/model` hub's `Set icon` (F7) writes it. The map lives outside `providers` so builds that predate it, which reject a provider entry holding nothing they know, still load the file.
 
 ## Provider-level fields
 
@@ -116,6 +136,21 @@ models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay 
 
 `omitMaxOutputTokens` omits the model-derived output cap.
 
+Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
+
+```yaml
+providers:
+  my-gateway:
+    baseUrl: https://gateway.example.com/v1
+    api: openai-completions
+    apiKey: GATEWAY_API_KEY
+    models:
+      - id: gemini/gemini-2.5-flash-preview-tts
+        api: openai-speech
+        voice: kore
+        speechFormats: [wav]
+```
+
 `compat.base64SkipThoughtSignature` (Google APIs, default `false`): sends the unsigned-tool-call bypass sentinel base64-encoded. Set it on a `google-generative-ai` model behind a gateway that decodes `thoughtSignature` as base64 and answers the raw `skip_thought_signature_validator` literal with a 400, for example when Gemini replays another model's tool-call history:
 
 ```yaml
@@ -128,6 +163,105 @@ providers:
            compat:
               base64SkipThoughtSignature: true
 ```
+
+Text becomes a tool call only while `tools.textToolCalls` is on (the default); with it off, a call written as text is shown as a failed tool call. This recovery is not sound: see the warning below.
+
+`compat.streamMarkupHealingPattern` (OpenAI-compatible APIs, default `thinking`): which markup omp recovers from a model's plain text. `thinking` recovers leaked reasoning only. `dsml` (DeepSeek), `kimi` (Kimi K2) and `qwen` (Qwen) also turn tool calls the model writes as text into real tool calls, and let an edit written as text be applied. DeepSeek and Kimi K2 models get theirs on any provider, and Qwen on Ollama's API; set one yourself only for a model omp does not recognize on a server that has no working tool-call parser, or set `thinking` to turn a model's off. Warning: once text can become a tool call, markup the model merely repeats from a file or web page is all that stands between that file and your shell; omp sends that model tool-call and edit syntax from files, pages and messages in a spelling that cannot run (a zero-width space in each opener, taken back out of the arguments of the calls it makes), so a copy that keeps that spelling does nothing; a model that retypes the syntax without it, or reads it from an image, still gets its call run.
+
+```yaml
+providers:
+   my-inference-box:
+      baseUrl: https://inference.example.com/v1
+      api: openai-completions
+      models:
+         - id: deepseek-ai/DeepSeek-V4.1-Flash
+           compat:
+              streamMarkupHealingPattern: dsml
+```
+
+### Endpoint type (`type`)
+
+`type` names the serving engine or gateway behind a provider (table below). The provider's models then follow that engine's catalog rules (`packages/catalog/src/compat/rules/providers/<type>.kdl`: thinking dialect, effort ladder, tool and message quirks) under the configured provider name, URL, and credentials. A custom-named provider that neither declares nor implies a type is fingerprinted (see [Detected endpoint type](#detected-endpoint-type)); one that stays unrecognized learns its reasoning models' thinking controls by probing (see [Probed thinking controls](#probed-thinking-controls)) and otherwise gets generic OpenAI-compatible defaults, which do not know how its engine turns thinking off.
+
+- `api` defaults to `openai-completions` when `type` is set.
+- `discovery.type` values that name an engine or gateway (`llama.cpp`, `lm-studio`, `ollama`, `litellm`, `openrouter`) imply the same `type`. An explicit `type` naming a different one is rejected; `openai-models-list` and `proxy` discovery accept any `type`.
+- Without either, the provider's name implies a type when it is a type or alias, starts with one (`X-…`), or ends with one (`…-X`): `vllm-fast`, `acme-sglang`, and `aphrodite-prod` take `vllm`, `sglang`, and `vllm`. A name carrying two different types takes neither, and built-in catalog providers such as `ollama-cloud` keep their own rules. Only an explicit `type` defaults `api`.
+- A `type` value that is not in the table maps to the closest one, with a warning: an alias (`aphrodite`, `sonar`, `nim` → `vllm`; `llamafile`, `llama-server` → `llama.cpp`; `trtllm`, `trtllm-serve` → `tensorrt-llm`; `exllama`, `exllamav2`, `exllamav3` → `tabbyapi`), the same spelling up to case and punctuation (`vLLM`, `llama_cpp`), a name carrying a type (`vllm-nightly`), an abbreviation of exactly one type (`mlx`, `kobold`), or a typo within two edits of exactly one (`sgalng`). A value with nothing close is ignored with a warning. `compat.reasoningDisableMode` values map the same way (`none` → `none-effort`).
+- Without a type from any of these, a detected type applies ([Detected endpoint type](#detected-endpoint-type)). Precedence: `type` > `discovery.type` > name > detected.
+- Without any type, thinking controls are probed, then generic defaults apply. Full order: `type` > `discovery.type` > name > detected engine > probed thinking controls > generic OpenAI-compatible defaults.
+- The type applies to every model of the provider: `models` entries, `modelOverrides` targets, and discovered models.
+
+| `type`         | Engine or gateway        | Thinking on the wire (off / on)                                                                                              |
+| -------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `vllm`         | vLLM                     | `chat_template_kwargs` `thinking`/`enable_thinking` false / true + `reasoning_effort`; gpt-oss: top-level `reasoning_effort` |
+| `sglang`       | SGLang                   | same as `vllm`                                                                                                               |
+| `dynamo`       | NVIDIA Dynamo            | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `lmdeploy`     | LMDeploy `api_server`    | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `mlx-lm`       | `mlx_lm.server`          | `chat_template_kwargs`, as `vllm`; `tool_choice` is never sent (the server ignores it)                                       |
+| `tabbyapi`     | TabbyAPI                 | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `localai`      | LocalAI                  | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `tensorrt-llm` | NVIDIA `trtllm-serve`    | top-level `reasoning_effort: none` / the effort                                                                              |
+| `mistral.rs`   | `mistralrs serve`        | top-level `reasoning_effort: none` / the effort (`minimal` → `low`, `max` → `xhigh`); no streamed usage                      |
+| `koboldcpp`    | KoboldCpp                | top-level `reasoning_effort: none` / the effort as a thinking budget (`xhigh`, `max` → `high`)                               |
+| `xinference`   | Xinference               | top-level `enable_thinking` false / true; no effort is sent                                                                  |
+| `llama.cpp`    | llama-server             | no effort field; Qwen templates: top-level `enable_thinking` false / true                                                    |
+| `lm-studio`    | LM Studio                | top-level `reasoning_effort`: the lowest effort / the effort                                                                 |
+| `ollama`       | Ollama                   | top-level `reasoning_effort: none` / the effort                                                                              |
+| `litellm`      | LiteLLM proxy (gateway)  | top-level `reasoning_effort`: the lowest effort / the effort                                                                 |
+| `openrouter`   | OpenRouter API (gateway) | `reasoning: { effort }`                                                                                                      |
+
+Engines without their own type are aliases of the closest one: llamafile → `llama.cpp`; Aphrodite Engine and Sonar → `vllm`; NVIDIA NIM runs vLLM or SGLang depending on the container, and its `nim` alias picks `vllm` — name `sglang` for SGLang images. Hugging Face TGI and MLC-LLM expose no thinking controls and need no `type`: an untyped `api: openai-completions` provider works.
+
+A DeepSeek deployment served by SGLang behind a hosted URL:
+
+```yaml
+providers:
+   hosted-deepseek:
+      type: sglang
+      baseUrl: https://llm.example.com/deepseek-sglang/v1
+      apiKey: DEEPSEEK_API_KEY
+      models:
+         - id: deepseek-ai/DeepSeek-V4.1-Flash
+           name: DeepSeek V4.1 Flash (SGLang)
+```
+
+With `type: sglang`, thinking rides the chat template (`thinkingFormat: chat-template`): `--thinking off` sends `chat_template_kwargs: { thinking: false, enable_thinking: false }` rather than `reasoning_effort: low`.
+
+Gateways work the same way. A relay that serves OpenRouter's API under its own URL uses OpenRouter's request rules (such as `reasoning: { effort }`) for the models it lists:
+
+```yaml
+providers:
+   my-relay:
+      type: openrouter
+      baseUrl: https://relay.example.com/api/v1
+      apiKey: RELAY_API_KEY
+      models:
+         - id: anthropic/claude-sonnet-4.5
+```
+
+#### Detected endpoint type
+
+A provider without a declared or implied type is fingerprinted when the model catalog refreshes online (any refresh other than an offline one, such as the one at startup) if it is a custom (not built-in catalog) provider, its provider-level `api` is `openai-completions` (models.yml or `registerProvider`), and its `baseUrl` is `http(s)`. Detection sends only `GET` requests, never a completion, with the provider's own headers and API key (as discovery does), each with a 3 s timeout:
+
+1. `{baseUrl}/models`. A listing that identifies the server (for example `owned_by: "vllm"`, a `Server: llama.cpp` header, or `x-litellm-*` headers) settles it in one request.
+2. Otherwise, concurrently, the engine routes under the server root (`baseUrl` without a trailing `/v1`): `/`, `/.well-known/serviceinfo`, `/live`, `/v1/cluster/auth`, `/v1/system/info`, `/version` (7 requests in all).
+
+The fingerprints are the `detect` rules in each engine's `providers/<type>.kdl`. A response that names the server itself (a header or an engine-only route such as Ollama's `Ollama is running`) outranks a model-card owner, which outranks a model-card shape. When two engines match equally, or none matches, the provider stays untyped.
+
+The result is cached in `models.db` per provider and `baseUrl`: a detected type for 7 days, no match for 1 day. A host that cannot be reached is not cached and is probed again on the next online refresh. Offline startup only reads the cache. To skip detection or override a wrong result, set `type`; changing `baseUrl` probes again.
+
+#### Probed thinking controls
+
+A reasoning model whose thinking request format nothing establishes learns it from the server. That is a model of a custom `api: openai-completions` provider with no type (declared, implied or detected), not a built-in catalog provider, at a `baseUrl` that is not a known host (local and LAN servers included), and without `compat.thinkingFormat` or `compat.reasoningDisableMode`. The catalog may still know the model's levels (DeepSeek V4.1 Flash: `low`, `high`, `max`), but not which request fields the engine behind the URL honors.
+
+Probes are small real completions of a fixed arithmetic question, sent apart from your conversation, tools and session:
+
+- **Off.** The first request with thinking off sends one probe per off encoding, all at once, each capped at 128 output tokens: the generic default (`reasoning_effort` at the lowest level), `reasoning_effort: "none"`, `chat_template_kwargs: { thinking: false, enable_thinking: false }`, top-level `enable_thinking: false`, and `reasoning: { enabled: false }`. That is 5 requests. The first in this order that the server accepts and answers without reasoning becomes the off request. If none stops reasoning, the generic off request stays.
+- **On.** The first request with a thinking level tries the format the catalog resolved first, with one probe per level of the model plus one plain request (4 for DeepSeek V4.1 Flash). The other formats are tried only if that one is rejected.
+
+Each direction is probed once per provider, API, endpoint and wire model ID, and saved in `models.db` without overwriting the other direction. A found switch is kept for 30 days. A result with no working switch is kept for 1 day. A result where a preferred probe failed or timed out is kept for 30 minutes. Internal requests that force thinking off (scratchpad turns, compaction summaries) never probe; they use only what earlier requests learned. A learned off switch also sets the request format used with thinking on, as a configured `compat.reasoningDisableMode` does. For example, `chat-template-thinking-false` sends the level as `chat_template_kwargs.reasoning_effort`.
+
+To skip probing, set `type`, or set `compat.thinkingFormat` or `compat.reasoningDisableMode` on the provider or model. Discovery does not copy whether another provider's bundled row for the same model takes `reasoning_effort`, so the provider's own type, settings and defaults decide it when probing is skipped.
 
 ### Standard Responses WebSockets
 
@@ -216,6 +350,56 @@ share sticky state; without `providerSessionState`, it lasts only for that call.
 Normal idle retirement is not a downgrade. Codex's protocol and recovery remain
 independent.
 
+### Delta tunnel
+
+The delta tunnel is a WebSocket transport for the omp pass (the `stencil`
+provider). Stencil Cloud serves it at `GET /v1/tunnel` (subprotocol
+`omp-tunnel.v1`) next to its HTTP routes. It carries the same request bodies omp
+POSTs to `/v1/messages`, `/v1/responses` and `/v1/chat/completions`, but each
+request after a session's first uploads only the bytes that changed since the
+previous one; Cloud rebuilds the full body and answers with the route's usual
+response. A 60-turn session whose requests grow to 700 KB uploads under 1% of what
+the same session sends over HTTP.
+
+It is on by default. A server that refuses the upgrade gets the request over HTTP
+instead (see below), so a Cloud without the tunnel keeps working. Turn it off with
+the `providers.stencilDeltaTunnel` setting:
+
+```yaml
+providers:
+   stencilDeltaTunnel: false
+```
+
+With the setting off, omp opens no tunnel socket and every request is plain HTTP.
+With it on, session turns of a provider whose catalog rule sets
+`supports-delta-tunnel` use the tunnel; the bundled `stencil` rule is the only one
+that does. Other providers are unaffected.
+
+Behavior:
+
+- The socket goes to the Stencil Cloud origin the model's requests go to
+  (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
+  the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
+  refreshed token opens a new socket.
+- One socket per session id, one request at a time. A request made while the
+  session's previous response is still ending waits for it, for up to 3 seconds. A
+  request without a session id, one whose session is still streaming after that
+  wait, and a body over the server's limit go over HTTP as before.
+- Credentials travel on the upgrade only. Of the request headers, `content-type`,
+  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
+  `idempotency-key` are sent with each turn; others are dropped.
+- If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
+  origin on HTTP for 5 minutes, and two failed connections keep the session there.
+- Both ends hold the previous request body and the end of its response in memory
+  while the socket is open, and nowhere else. The server closes a socket after
+  5 minutes without a request and after 60 minutes in total; the next request
+  reconnects and uploads the full body once.
+- A socket that fails after a request was sent surfaces as a network error, and the
+  provider's normal retry policy applies.
+- Requires Bun 1.4.5 or newer (zstd dictionaries); older runtimes stay on HTTP.
+
+`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes.
+
 ### Bedrock request options
 
 Provider-level `guardrailIdentifier`, `guardrailVersion`, and `guardrailTrace` attach a guardrail to
@@ -238,7 +422,6 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `anthropic-messages`
 - `bedrock-converse-stream`
 - `google-generative-ai`
-- `google-gemini-cli`
 - `google-vertex`
 - `typesafe`
 - `openrouter-decisions`
@@ -246,10 +429,12 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `google-decisions`
 - `workers-ai-systemone`
 
-`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`. Its `headers` carry gateway routing or custom authentication headers for that traffic.
+`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
 Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, and Workers AI judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
+
+Image generation (`openai-images`) merges `compat.extraBody` into its generation and JSON edit bodies, so provider-specific parameters such as SenseNova's `watermark: false` can be configured per model; multipart edit uploads receive scalar entries as form fields.
 
 `openrouter-decisions` judges honor the model's `compat.openRouterRouting` and `compat.extraBody` as OpenRouter chat models do, under any base URL: routing (including an `@provider` selector pin) becomes the request's `provider` field, then `extraBody` is merged over the body. `openRouterRouting` accepts only `only` and `order`; for other [provider preferences](https://openrouter.ai/docs/provider-routing) such as `allow_fallbacks` or `data_collection`, set the whole `provider` object in `extraBody`, which replaces the routing block. Other judgment APIs ignore both keys.
 
@@ -271,7 +456,9 @@ After image filtering, the same native-only tail policy used for text judgments 
 
 #### Jev images (experimental)
 
-Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, and `jev-1.14.0` (the default `judge` role uses `typesafe/jev-1.14.0`; `jev-latest` is TypeSafe's stable alias and has served `jev-1.14.0` since 2026-10-22). OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, and `~typesafe/jev-latest`.
+Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, `jev-1.14.0`, and `jev-1.16.0`. OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, `typesafe/jev-1.16`, and `~typesafe/jev-latest`.
+
+The default `judge` chain starts with `stencil/jev-1.16.0`, then `typesafe/jev-1.14.0`, and reaches `openrouter/typesafe/jev-1.16` later as a fallback. To judge with Jev 1.16 directly on TypeSafe, set `modelRoles.judge` to `typesafe/jev-1.16.0`; it supports native image input and keeps the 32-question limit per request. TypeSafe's stable `jev-latest` alias has served `jev-1.14.0` since 2026-10-22.
 
 Images join `state` without replacing it: an object root keeps its fields and gains them under a collision-safe `__omp_judgment_images` key (with a numeric suffix if the key is taken), an array root gains them at the end, and a string root becomes `[original, ...images]`. Direct TypeSafe requests add each image as a referenced `assets` entry and put its reference in `state`, setting `TypeSafe-Danger-Zone-Images: true` only when images are attached; caller-supplied assets (auth gateway) must each be referenced in `state`, `instructions`, or `criteria`, and each split request carries only the assets it references. OpenRouter encodes each image as an `image_url` data URL part and uses neither the TypeSafe header nor a top-level `images` field.
 
@@ -279,7 +466,7 @@ Text-only requests retain their original request shape and bytes. Image support 
 
 Both paths accept PNG and JPEG of 280–1568 pixels per side and 78,400–2,458,624 pixels in total, and reject anything else rather than resizing it. The judge chain therefore fits every image into a native judge's bounds before sending: an image already inside them keeps its original bytes; any other is scaled down past a maximum, or up toward a minimum as far as the maximums allow, without distortion, then padded with its top-left pixel when an extreme aspect ratio still leaves a side short (a 401×41 toolbar crop becomes 1568×160 centered on 1568×280), and re-encoded as PNG, or JPEG when the PNG exceeds the byte cap. TypeSafe Jev has no image-detail equivalent, so `ImageContent.detail` is ignored on direct TypeSafe requests.
 
-[Box questions](https://docs.typesafe.ai/primitives/box) (`{ type: "box", instructions, image }`) need Jev 1.14 and go only to TypeSafe and OpenRouter Decisions judges; the chain skips every other candidate for a request that has one, with no prompted or session-model fallback. `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding.
+[Box questions](https://docs.typesafe.ai/primitives/box) (`{ type: "box", instructions, image }`) need Jev 1.14 or later and go only to TypeSafe and OpenRouter Decisions judges; the chain skips every other candidate for a request that has one, with no prompted or session-model fallback. `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding.
 
 See TypeSafe's [image documentation](https://docs.typesafe.ai/images) and OpenRouter's [multimodal Decisions guide](https://openrouter.ai/docs/guides/community/multimodal-decisions) for their image constraints.
 
@@ -300,7 +487,7 @@ await judge(state, question, { images: ["./chart.png"] });
 await judge(state, question, images=["./chart.png"])
 ```
 
-A model or `modelOverrides` entry may also use a runner API, which serves one model `kind`; `RUNNER_API_KINDS` in `packages/catalog/src/types.ts` lists them (for example `openai-images` serves `image`, `openai-embeddings` serves `embedding`, `openai-speech` serves `tts`). `web-search` is built in and cannot be named here, so neither can `kind: search`. `kind` defaults to the api's kind (`chat` for chat transports), and an explicit `kind` must be one its api serves. Chat transports serve `chat` and `tiny` (small models for the `tiny`, `memory`, and `judge` roles); those that `generate_image` runs (`openai-responses`, `openai-codex-responses`, `google-generative-ai`, `google-gemini-cli`) also serve `image`: on `openai-responses`, the image is generated through the Responses `image_generation` tool, carried by a GPT-5+ chat model on the same provider, instead of `/images/generations`. This moves discovered gateway models to the image role:
+A model or `modelOverrides` entry may also use a runner API, which serves one model `kind`; `RUNNER_API_KINDS` in `packages/catalog/src/types.ts` lists them (for example `openai-images` serves `image`, `openai-embeddings` serves `embedding`, `openai-speech` serves `tts`). `web-search` is built in and cannot be named here, so neither can `kind: search`. `kind` defaults to the api's kind (`chat` for chat transports), and an explicit `kind` must be one its api serves. Chat transports serve `chat` and `tiny` (small models for the `tiny`, `memory`, and `judge` roles); those that `generate_image` runs (`openai-responses`, `openai-codex-responses`, `google-generative-ai`) also serve `image`: on `openai-responses`, the image is generated through the Responses `image_generation` tool, carried by a GPT-5+ chat model on the same provider, instead of `/images/generations`. This moves discovered gateway models to the image role:
 
 ```yaml
 providers:
@@ -322,13 +509,15 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 ### Allowed auth/discovery values
 
 - `auth`: `apiKey` (default), `none`, or `oauth`. `none` and `oauth` waive the custom-provider `apiKey` requirement, but `oauth` does not create credentials or register a login flow. It forces OAuth-style request shaping; a usable credential must come from stored auth, environment, or a configured key. Custom `anthropic-messages` models also use OAuth-style shaping when `auth` is omitted; set `auth: apiKey` for plain API-key shaping.
-- `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `openai-models-list`, `proxy`, `litellm`, or `apple-foundation-models`. Apple's transport is registered implicitly on supported Macs; `apple-foundation-models` is not an allowed `api` value in this YAML schema.
+- `type`: an engine or gateway id from the [Endpoint type](#endpoint-type-type) table.
+- `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `openai-models-list`, `proxy`, `litellm`, `openrouter`, or `apple-foundation-models`. Apple's transport is registered implicitly on supported Macs; `apple-foundation-models` is not an allowed `api` value in this YAML schema.
 - `discovery.injectV1`: optional boolean, default `true`, for `openai-models-list`. Set `false` to fetch the model list from `{baseUrl}/models` without injecting `/v1` — for gateways that root their OpenAI-compatible surface at a versioned path (e.g. `https://api.opper.ai/v3/compat`) where the forced `/v1/models` returns a different, smaller model list. Query strings in `baseUrl` are ignored, matching the default mode.
-- `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level` / `reasoning`, top-level or under `metadata`) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
-- `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer.
+- `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the OpenRouter-style `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
+- `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list.
 - `imageInputDecoder`: `stb` only. Set this on a custom model or `modelOverrides` entry when the serving backend uses an STB-compatible image decoder that cannot accept WebP; OMP converts attached and historical WebP images before provider dispatch.
-- `imageCountBudget`: positive integer. Set this on a custom model or `modelOverrides` entry to state how many images one request to its host may carry. It replaces the catalog budget, which is 5 for a provider no catalog rule names. A gateway in front of a vendor with a higher limit needs it: once a session holds more images than the budget, OMP drops the oldest ones, which changes the cached prompt prefix.
-- `tokenizer`: opt into a specific embedded local tokenizer when a proxy's model id is ambiguous or noncanonical. Allowed values: `claude-v3`, `claude-v47`, `claude-v5`, `claude-v5-sonnet`, `qwen3`, `deepseek-v3`, `kimi-k2`, `glm5`, `cl100k` (OpenAI GPT-3.5 and GPT-4) and `o200k` (OpenAI GPT-5 and later). Omit it to use catalog identity policy; models without one count in o200k.
+- `imageCountBudget`: positive integer. Set this on a custom model or `modelOverrides` entry to state how many images one request to its host may carry. It replaces the catalog budget, which is `fallbackImageCountBudget` (default 5) for a provider no catalog rule names. A gateway in front of a vendor with a higher limit needs it: once a session holds more images than the budget, OMP drops the oldest ones, which changes the cached prompt prefix.
+- `snapcompactShape`: `{ variant, frameSize? }`. Set this on a custom model or `modelOverrides` entry to choose the snapcompact frame shape its archive pages use, in place of the shape OMP picks for the model line. `variant` is a `snapcompact.shape` value other than `auto` (for example `11on16-bw`); `frameSize` is the frame edge in px, an integer from 64 to 2576, and defaults to the variant's own. The `snapcompact.shape` setting, when not `auto`, still wins, the frame is still shrunk to the host's `image-max-edge`, and billing estimates still follow the model.
+- `tokenizer`: opt into a specific embedded local tokenizer when a proxy's model id is ambiguous or noncanonical. Allowed values: `claude-v3`, `claude-v47`, `claude-v5`, `claude-v5-sonnet`, `qwen3`, `deepseek-v3`, `kimi-k2`, `glm5`, `qwen2` (Qwen 2–3.0 and Xiaomi MiMo), `minimax` (MiniMax M1–M3.x), `llama4` (Llama 4 and Meta Muse), `cl100k` (OpenAI GPT-3.5 and GPT-4) and `o200k` (OpenAI GPT-5 and later). Omit it to use catalog identity policy; models without one count in o200k.
 
 ## Validation rules (current)
 
@@ -338,7 +527,7 @@ Required:
 
 - `baseUrl`
 - `apiKey` unless `auth: none` or `auth: oauth`
-- `api` at provider level or each model
+- `api` at provider level or each model (provider `type` defaults it to `openai-completions`)
 
 ### Override-only provider (`models` missing or empty)
 
@@ -360,7 +549,8 @@ Must define at least one of:
 
 - `discovery.timeoutMs` overrides that provider's runtime HTTP probe timeout in milliseconds. It must be a positive finite number.
 - Without an override, Ollama and llama.cpp loopback probes use short endpoint-specific budgets (150–250 ms); remote/LAN probes use 10 s. Generic model-list and proxy probes default to 10 s.
-- `discovery` requires provider-level `api`, except `discovery.type: proxy` (per-model wire auto-detected).
+- `discovery` requires provider-level `api` or `type`, except `discovery.type: proxy` (per-model wire auto-detected).
+- A provider `type` must match the type its `discovery.type` implies (`llama.cpp`, `lm-studio`, `ollama`, `litellm`, `openrouter`).
 
 ### Remote compaction
 
@@ -457,11 +647,14 @@ Provider defaults vs per-model overrides:
 - Provider `headers`, `compat`, and `remoteCompaction` are baselines.
 - Model `headers` override provider header keys.
 - `modelOverrides` can override model metadata (`name`, `api`, `kind`, `reasoning`, `thinking`, `input`,
-  `imageInputDecoder`, `imageCountBudget`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `contextWindow`,
+  `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
   `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `preferWebsockets`, `headers`, `compat`,
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
   `extraBody`, and `whenThinking`).
+- A `maxTokens` set on a custom model or in `modelOverrides` is the request ceiling on OpenAI-compatible
+  APIs. Catalog-only limits stay clamped to 64000 output tokens unless the endpoint is local or catalog
+  policy lifts the clamp.
 
 ## Prompt cache lifetimes
 
@@ -479,8 +672,8 @@ providers:
 ```
 
 An explicit `promptCache` replaces the model's catalog lifetimes rather than
-merging with them: `promptCache: {}` disables warming for that model, and a
-`short`-only value does not inherit a catalog `long` lifetime. For a matching
+merging with them: `promptCache: {}` drops them, so every tier is assumed to last
+5 min, and a `short`-only value does not inherit a catalog `long` lifetime. For a matching
 model, `modelOverrides.promptCache` has highest priority. A runtime-registered
 model definition replaces the matching YAML `models` definition for lifetime
 selection, even when the runtime `promptCache` is omitted: the actual effective
@@ -498,15 +691,23 @@ default to 5 min; `long` writes 1 h entries on the Anthropic, Vertex, Bedrock an
 and stays 5 min elsewhere. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
-request support; an explicit `long` request falls back to `short` when unsupported. Other Amazon Bedrock models,
-including Nova and GPT, are not enabled for warming. A model without a lifetime for the
-retention tier actually used is never warmed; custom models and `modelOverrides` can opt in
-with `promptCache` once the backing cache behavior is known. See `providers.cacheWarming` in
+request support; an explicit `long` request falls back to `short` when unsupported. A tier
+without a declared lifetime is assumed to last 5 min: the status line's cache marker and idle
+compaction on a cold resume count from it.
+
+Lifetimes alone do not warm a model: the warmer refreshes an entry only with the refresh the
+catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic
+pre-warms with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
+for any model whose responses report cache usage. Everything else — gateways and proxies
+reusing a provider id, Bedrock's Anthropic Messages routes, Factory Droid, OpenRouter (which
+bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).
 
 ## Usage costs and time-based pricing
 
 OMP estimates token costs from the selected provider/model's catalog pricing, preferring server-reported monetary costs when available. Completed messages retain their recorded costs: crossing a pricing boundary, switching models, or reopening a session does not reprice accumulated usage.
+
+For `litellm` routing aliases, [enable cost reporting in streaming usage](https://docs.litellm.ai/docs/completion/usage#proxy-include-cost-in-streaming-usage) to track each request even when the alias has no fixed price. OMP uses the proxy's `usage.cost` in USD, including zero, and falls back to the catalog estimate if the amount is missing or invalid.
 
 For the first-party `deepseek` provider, the catalog follows [DeepSeek's official pricing](https://api-docs.deepseek.com/quick_start/pricing):
 
@@ -514,7 +715,7 @@ For the first-party `deepseek` provider, the catalog follows [DeepSeek's officia
 - Flash pricing covers `deepseek-flash` and the retired-but-still-accepted `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` ids, all billed at the Flash card. Peak rates per million tokens are $0.30 uncached input, $0.006 cached input, and $1.20 output.
 - `deepseek-v4-pro` initially uses peak rates of $1.32 uncached input, $0.044 cached input, and $3.96 output per million tokens. From **2026-09-14 04:00 UTC**, its estimates use the Flash rate card, with the same peak/off-peak schedule.
 
-Some catalog prices change on a date without a peak/off-peak tariff. Gemini 4 Argon on `google`, `google-vertex`, `google-antigravity`, and `cursor` is estimated at $2 input / $0.10 cached input / $10 output per million tokens through 2026-11-30, and at Google's $4 / $0.20 / $20 list price from **2026-12-01 08:00 UTC** (midnight US Pacific). The request's timestamp picks the price, so a model loaded before the change prices later requests at the new rate without a catalog update, and the model browser and `omp models --json` show the price in force.
+Some catalog prices change on a date without a peak/off-peak tariff. Gemini 4 Argon on `google`, `google-vertex`, and `cursor` is estimated at $2 input / $0.10 cached input / $10 output per million tokens through 2026-11-30, and at Google's $4 / $0.20 / $20 list price from **2026-12-01 08:00 UTC** (midnight US Pacific). The request's timestamp picks the price, so a model loaded before the change prices later requests at the new rate without a catalog update, and the model browser and `omp models --json` show the price in force.
 
 Local estimates use the assistant message's **request-start timestamp** to choose both the rate card and tariff for the whole request. This is OMP's estimation convention: DeepSeek's pricing page does not specify how its server bills a request spanning a boundary. When importing historical usage without recorded cost, the stats importer leaves scheduled pricing unpriced if no request timestamp can be recovered, rather than choosing a wall-clock tariff.
 
@@ -556,7 +757,9 @@ If `llama.cpp` is not explicitly configured, registry adds an implicit discovera
 
 Runtime discovery calls llama.cpp model endpoints and synthesizes model entries with local defaults.
 
-The provider `api` is the default for discovered models; catalog rules can override it per model class. Qwen-class models on any `discovery.type: llama.cpp` provider (implicit or explicit) are discovered as `openai-completions`, because the Responses API cannot carry the chat template's thinking controls (`enable_thinking` / `chat_template_kwargs`). The override lives in `packages/catalog/src/compat/rules/providers/llama.cpp.kdl` (`discovery-api`).
+The provider `api` is the default for discovered chat models; catalog rules can override it per model class. Qwen-class chat models on any `discovery.type: llama.cpp` provider (implicit or explicit) are discovered as `openai-completions`, because the Responses API cannot carry the chat template's thinking controls (`enable_thinking` / `chat_template_kwargs`). The override lives in `packages/catalog/src/compat/rules/providers/llama.cpp.kdl` (`discovery-api`).
+
+Models that advertise `decisions` in `architecture.output_modalities` are discovered as native `typesafe` judges, not chat models. Set `modelRoles.judge` to `llama.cpp/<model-id>` to use them.
 
 After a first response loads a lazy llama.cpp model, OMP re-probes its runtime context and input
 metadata. Explicit custom-model and `modelOverrides` limits take precedence over that probe.
@@ -607,6 +810,33 @@ Runtime discovery probes LiteLLM management metadata in order: `GET /model_group
 
 If every metadata route is unavailable, discovery falls back to the OpenAI-compatible `GET /models` list. A forbidden or failed metadata request is logged once with its endpoint and status; `404` is treated as an absent route. Both paths exclude models explicitly marked with known task-specific LiteLLM modes: `audio_speech`, `audio_transcription`, `batch`, `embedding`, `guardrail`, `image_edit`, `image_generation`, `moderation`, `ocr`, `rerank`, `search`, `vector_store`, and `video_generation`. Missing, null, and unrecognized modes remain selectable so router aliases continue to work. Rich metadata maps per-model context, capability, and upstream-provider fields. OpenAI-backed models use LiteLLM's Responses route so reasoning summaries remain available; mixed-provider groups stay on Chat Completions. Bare fallback ids use the known OpenAI model families for routing and bundled reference metadata when available. Fallback pricing remains unknown (represented by zero); configured generic discovery uses a 128,000-token context default when neither the endpoint nor a bundled reference supplies a limit. Rich management metadata can supply provider-specific prices. Later probes fill or override reported metadata for models in the first usable roster rather than unioning every endpoint's roster.
 
+### Bifrost provider discovery
+
+When `bifrost` has a credential (`BIFROST_API_KEY` or stored `/login bifrost` auth), runtime discovery reads the gateway's `GET /models` roster from the provider `baseUrl` / `models.yml` config, otherwise `BIFROST_BASE_URL`, otherwise `http://localhost:8080/v1`. Model ids keep Bifrost's `<bifrost-provider>/<model>` form. Chat models use `openai-completions`; decision models become `openai-decisions` judges on `POST {baseUrl}/decisions`. The roster is authoritative and cached per key and base URL. Row mapping, decision-model detection, and judge retry guidance are in [Bifrost](provider-quirks.md#bifrost-bifrost).
+
+When a native judgment's response carries Bifrost routing headers saying it was served by a model other than the one sent (`x-bifrost-routing-info-requested-provider`/`-requested-model` echo the sent selector and `x-bifrost-routing-info-provider`/`-model` name a different model, as after a routing-rule rewrite or a fallback to another model), the result records that route as `gatewayRoute`. Such an answer is not cached, and when the response reports no cost its tokens are priced from the catalog entry for the served model: `<judge provider>/<provider>/<model>`, then `<provider>/<model>`. Entries with unknown pricing are skipped (a declared free tier counts as priced); if none is priced, the configured judge model's rates apply. A judgment split into several requests prices each request at its own route.
+
+### OpenRouter-fronting discovery
+
+`discovery.type: openrouter` is for endpoints that serve OpenRouter's API under their own URL and
+auth. Discovery reads OpenRouter's public
+`https://openrouter.ai/api/v1/models` roster without credentials: the provider's `apiKey` and
+`headers` never reach openrouter.ai. Tool-capable rows keep OpenRouter's context and output limits,
+input modalities, reasoning ladders, and prices; the prices are OpenRouter's list prices, not the
+fronting host's billing. Requests go to the provider's `baseUrl` (OpenRouter itself when omitted)
+with its `api` and credentials, under OpenRouter's provider rules, so thinking is sent as
+`reasoning: { effort }`.
+
+```yaml
+providers:
+   my-gateway:
+      baseUrl: https://gateway.example.com/openrouter/v1
+      api: openai-completions
+      apiKey: GATEWAY_API_KEY
+      discovery:
+         type: openrouter
+```
+
 ### Generic OpenAI-compatible discovery
 
 `openai-models-list` reads `{baseUrl}/v1/models` by default (without adding a second `/v1`).
@@ -624,9 +854,27 @@ Silent endpoints can inherit bundled-reference limits, reasoning, and input moda
 use 128,000 context and 32,768 output as generic chat defaults. Output caps are bounded by the resolved context;
 Anthropic-routed models use an 8,192-token fallback output cap.
 
+When neither configuration, discovery nor the catalog establishes reasoning support, thinking is
+**unverified**, not disabled. The first request with a thinking level (including the session default)
+runs small, separate capability probes before sending your turn. The requested level is tried first;
+all six levels are tested in parallel. If that format fails, alternate effort, toggle or token-budget
+formats are tried for the API. Probes contain only a fixed arithmetic question, never your conversation
+or tools. They add requests and latency on the first use of an unknown model.
+
+Accepted levels, request format and observed reasoning are saved in `models.db`, scoped to provider,
+API, endpoint and wire model ID. Later turns reuse the result and clamp unsupported levels. Positive
+results expire after 30 days; results with no reasoning controls expire after one day. Auth failures,
+rate limits, outages and timeouts are inconclusive and are not saved as lack of support. Parameter
+acceptance counts even if the provider returns no visible reasoning. Explicit capability settings,
+including `reasoning: false`, take precedence over probing.
+
 A row advertising only image output becomes an image-generation runner; embedding-only output
-becomes an embedding runner. Mixed outputs remain chat models. These runners are visible with
-`omp models --kind all`, not the default chat listing.
+becomes an embedding runner. `speech` as the only output becomes a `tts` runner on `openai-speech`,
+and `transcription` an `stt` runner on `openai-transcriptions`. Outputs come from the row's
+modality arrays or OpenRouter's `architecture.modality` summary
+(`text->speech`). Mixed outputs, a bare `audio` output (Poe lists TTS voices and music generators
+alike as `text->audio`), and rows that declare no modalities remain chat models. These runners are
+visible with `omp models --kind all`, not the default chat listing.
 
 ### Explicit provider discovery
 
@@ -697,7 +945,7 @@ Extensions can register providers at runtime (`pi.registerProvider(...)`), inclu
 - model replacement/append for a provider
 - custom stream handler registration for new API IDs
 - custom OAuth provider registration
-- `fetchDynamicModels` for a credential-aware live roster (cached with a default 24-hour TTL)
+- `fetchDynamicModels` for a credential-aware live roster (a successful roster is cached for two hours; a failed or partial one is retried after five minutes)
 - custom usage reporting and OAuth `modifyModels` projections reapplied after catalog rebuilds
 
 ## Auth and API key resolution order
@@ -751,8 +999,7 @@ When `OMP_AUTH_BROKER_URL` (or `auth.broker.url`) is set, the local SQLite crede
 - Availability excludes `disabledProviders` and requires a keyless provider or configured credential source. It does not execute secret commands or refresh OAuth tokens.
 
 A model can exist in the registry without being available, and a configured credential can still
-fail when resolved for a request. `enabledProviders` controls foreign configuration-source discovery,
-not an allowlist of model transports.
+fail when resolved for a request.
 
 ## Runtime model resolution
 
@@ -764,7 +1011,8 @@ not an allowlist of model transports.
 - exact model id (provider inferred)
 - fuzzy/substring matching for bare ids (`opus`, `gpt-5.2`); a `provider/modelId` selector must match exactly
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
-- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|auto|inherit`)
+- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|persistent|auto|inherit`)
+- optional `:speed` suffix on `--model`, `/model`, `/switch` and `^` mentions (`fast|ultrafast|slow|std`), before or after the thinking suffix (`opus:high:fast`): sets the model family's service tier to priority, ultrafast, or flex, or clears it with `std`; a speed the model cannot run is refused, and an exact literal model id still wins
 - `@upstream` routing suffix on OpenRouter and Vercel Gateway selectors (for example, `openrouter/anthropic/claude-sonnet-5@anthropic:high`); an exact literal model id still wins
 
 `--provider` is legacy; `--model` is preferred. An exact `provider/modelId` is unambiguous; bare ids
@@ -790,10 +1038,13 @@ When a bare id matches models from multiple providers, preference order is:
 
 ### Initial model selection priority
 
-`findInitialModel(...)` uses this order:
+At startup, the session model is chosen in this order:
 
-1. explicit CLI provider+model
-2. first scoped model (if not resuming)
+1. explicit CLI `--model`
+2. when a model scope is active (`--models` or `enabledModels`) and the session is not being resumed:
+   - if the scope resolves at startup: the configured `default` role when it resolves within the scope; otherwise the first scoped model, except under `enabledModels` with a configured `default` (see the last case)
+   - if a `--models` scope resolves to nothing at startup (its selectors name only models that extension or discovery providers register later): once those providers register, the `--models` selectors are tried in order; the `default` role is not consulted
+   - if an `enabledModels` scope is empty at startup, or the configured `default` does not resolve in it yet: once extensions register, the `default` role is retried within `enabledModels`; when it still does not resolve, the choice falls through to the provider defaults below, restricted to `enabledModels`, which need not be the first listed model
 3. saved default provider/model
 4. known provider defaults (e.g. OpenAI/Anthropic/etc.) among available models; a provider whose discovery marks the account's default model (`isProviderDefault`, e.g. Devin) uses it in place of its bundled `default-model`
 5. first available model
@@ -809,12 +1060,12 @@ Model roles assign model selectors to workloads. Configure them under `modelRole
 
 Built-in roles are grouped in the model picker:
 
-- **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, and `advisor`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
+- **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, `advisor`, and `widget`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
 - **Model-kind roles:** `image`, `web`, `speech`, `dictation`, and `judge`. These select image generation, search/grounded chat, text-to-speech, speech-to-text, and judgment runners respectively. The `judge` role also accepts tiny and chat models.
 
 `vision` and `image` are different workloads: `vision` selects a chat model for image analysis, such as `read screenshot.png?q=...`; `image` selects a model with catalog kind `image` for `generate_image`. Assigning a model to `vision` does not give it image-input support: image questions additionally check that the model can send image input to its provider.
 
-The `tiny` role selects lightweight models for background work such as session titles; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
+The `tiny` role selects lightweight models for background work such as session titles and, when `display.stepSummaries` is on, the one-line step captions built from each step's text and its tool calls and results; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. The `widget` role writes the specs for background jobs' live widgets and resolves through `@smol` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
 
 Assigning a non-default role in `/models` normally saves its selector without switching the active conversation model. A workload uses the role when invoked; assigning `plan` does not itself enter plan mode, and calling `todo` does not itself select the plan model. While plan mode is active, changing the `plan` role reapplies its model. Assigning `default` normally also switches the active model, unless a higher-priority settings layer overrides the edited assignment. The session-only model picker changes the active model without rewriting role assignments.
 
@@ -833,14 +1084,17 @@ If a role points at another role, the target model still inherits normally and a
 
 ### Model presets
 
-A model preset is a named snapshot of every role assignment plus `defaultThinkingLevel`, so you can swap a whole setup at once:
+A model preset is a named set of role assignments plus `defaultThinkingLevel`, so you can swap a whole setup at once:
 
 ```text
 /modelpreset save cheap      # save the current roles and thinking level
 /modelpreset switch deep     # apply a saved preset
 /modelpreset                 # pick one from a list (interactive)
+/modelpreset clear           # leave the preset for the configured roles
 /modelpreset list | delete <name>
 ```
+
+Start a session on a preset with `omp --preset <name>`: the session (a resumed one too) is put on that preset without changing the preset new sessions start on, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. A fresh session on a preset, from `--preset` or `modelPreset`, starts at the preset's `defaultThinkingLevel` over the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
 
 In `/models`, press `s` in the Roles view to save the current setup under a name. Presets live under `modelPresets` in `config.yml`:
 
@@ -850,14 +1104,21 @@ modelPresets:
       modelRoles:
          default: anthropic/claude-opus-4-5:high
          smol: anthropic/claude-sonnet-4-5
+         plan: null # unset, even where config assigns it
       defaultThinkingLevel: high
 ```
 
-Switching writes roles the way the model picker does: into the scope chosen by `modelRoleStorage`, clearing roles the preset leaves out and replacing `--model`/`--smol` session overrides. The preset's `defaultThinkingLevel` is written to the global config. It then switches the active model to the resulting `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed. Roles that another layer still decides — a `--config` file, a project config in `global` storage, or the global config in `project` storage — are listed in the switch message with the layer that wins, instead of being reported as switched. The same goes for a `defaultThinkingLevel` set by a project config or `--config` file: the session still switches to the preset's level, but the message names that layer, whose level returns on the next start.
+A session is on a preset by name, recorded in its session file. The preset's roles, as it is defined now, override `modelRoles` from the global and project config, so editing the preset reaches every session on it. Roles the preset leaves out still come from config, and a `null` role is unset even where config assigns it. Its `defaultThinkingLevel`, when set, replaces the configured one. A `--config` file and the per-role launch flags still win over the preset. A resumed session gets its own preset back. One recorded before presets were kept per session keeps the preset already in use, or starts on `modelPreset` when `omp --resume` opens it.
+
+Switching puts the current session on the preset, drops `--model`/`--smol` session overrides and the session's own edits, and records the preset as `modelPreset`, the one new sessions start on. It writes neither `modelRoles` nor `defaultThinkingLevel`, so a switch in another omp instance never changes a running session or its subagents. It then switches the active model to the preset's `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed.
+
+Assigning or clearing a role in `/models` while on a preset changes only that session, over the preset and any launch flag for that role (with `modelRoleStorage: project`, no project or global scope is asked for); a cleared role stays unset even where the preset or config assigns it. Picking Auto thinking for the default role keeps `:auto` on that role instead of changing `defaultThinkingLevel`. No preset shows as active until `/modelpreset save <name>` writes the preset's roles with those edits (a cleared role as `null`) and puts the session on that preset again; when a project or `--config` file defines a preset of that name, which wins over the saved one, the session keeps its edits instead. A write that would otherwise be hidden behind the preset (a role the preset sets or the preset's `defaultThinkingLevel`, changed through `/settings`, `cfg://` or any other config write from this session) is made the same kind of session edit rather than written to config; removing such a role (a `null` entry in a `cfg://` patch) unsets it for the session, like clearing it in `/models`. Resuming, forking or rewinding a session with unsaved edits shows a warning. A preset only a project config defines routes the session but never widens the per-call model grants only the operator can grant; the edits you make on it do grant.
+
+`/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker) takes the session off its preset: it drops `--model`/`--smol` session overrides and the session's own edits, switches to the configured `default` role, and unsets `modelPreset`, so new sessions start on config `modelRoles` too. A resumed session that left its preset stays off it. Deleting the preset `modelPreset` names unsets `modelPreset` as well.
 
 When several config layers define a preset of the same name, the highest layer (command line, then `--config` file, then project config, then global config) wins whole: entries are never merged across layers, so a project `deep` that only sets `default` applies without the global `deep`'s other roles. A `null` entry in a `--config` file (or a command-line override) hides the preset from lists and switches; a `null` entry in a project config is ignored, so the global preset of that name still applies. Saving always writes the named entry to the global config and reports when a higher layer still takes precedence for that name.
 
-Saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
+On a session with no preset, saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
 
 Related settings:
 
@@ -868,13 +1129,14 @@ Related settings:
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
 - `providers.openaiLiveSteering` (deliver mid-response user messages into GPT-6 responses over the Codex WebSocket)
+- `providers.stencilDeltaTunnel` (omp pass transport, on by default; see [Delta tunnel](#delta-tunnel))
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only
 (Ctrl+P cycling, the startup model, chat roles in `/model`); judge, search, image, and speech
 models stay available for their roles, so entries naming them are accepted but have no effect.
 
-`enabledModels`, `enabledProviders`, and `disabledProviders` entries may also be scoped to a path prefix:
+`enabledModels` and `disabledProviders` entries may also be scoped to a path prefix:
 
 ```yaml
 enabledModels:
@@ -898,6 +1160,7 @@ Both surfaces keep provider-prefixed concrete models visible and selectable.
 - `/model` / `/models` opens the model hub with role assignments and provider catalogs; the session-only picker changes the active model without saving a role assignment.
 - `omp models` (default `ls` action) prints provider-grouped tables of available **chat** models; `--kind <kind>` selects another catalog kind and `--kind all` includes every kind.
 - `omp models find <substring>` filters by provider, id, or name; `omp models refresh` forces an online catalog re-fetch ignoring the model cache TTL; a provider name doubles as an `ls` filter (e.g. `omp models openai-codex`).
+- `ls` and `find` read metadata only: they never run `!command` API keys or headers, so a provider whose key comes from a command is still listed but its catalog is not re-fetched. Only `omp models refresh` runs those commands.
 - Other flags: `--json`, `-e <path>` / `--extension <path>` (repeatable), `--no-extensions` (skip ambient discovery; explicit `-e` still loads), and `--config <overlay>` (repeatable).
 
 JSON includes `provider`, `kind`, `id`, `selector`, `name`, limits, reasoning/thinking metadata,
@@ -987,7 +1250,7 @@ Fields only affect APIs whose resolved compatibility record declares them:
 Request shaping:
 
 - `supportsStore` — emit `store: false` on requests. Default: auto (off for non-standard endpoints).
-- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto.
+- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto. On `openai-responses`, GPT-6.2 and later send `developer` items regardless; turn that off with `uncachedInstructions: false`.
 - `supportsMultipleSystemMessages` — preserve separate leading system/developer messages instead of coalescing them. Default: auto (known OpenAI-compatible hosted APIs preserve; strict-template/local hosts coalesce).
 - `supportsUsageInStreaming` — send `stream_options: { include_usage: true }` to receive token usage on streaming responses. Default: auto (normally on, off for Cerebras hosts).
 - `maxTokensField` — `"max_completion_tokens"` or `"max_tokens"`. Default: auto.
@@ -1002,6 +1265,8 @@ Request shaping:
 - `streamIdleTimeoutMs` — stream-watchdog idle-timeout floor in ms for slow reasoning hosts. Default: auto (GLM coding-plan hosts, direct DeepSeek reasoning).
 - `streamMarkupHealingPattern` — recover leaked stream control markup with the `kimi`, `dsml`, `qwen`, or `thinking` grammar. Default: endpoint/model policy.
 - `cacheControlFormat` — `"anthropic"` to include Anthropic-style prompt-cache markers in chat-completions payloads. Default: auto (OpenRouter `anthropic/*` models).
+- `promptCacheSessionHeader` — request header that carries the prompt-cache key, so the host keeps a conversation on the worker holding its cached prefix (e.g. a runner-hint header on a KV-cache-aware host). Not sent when prompt caching is off. Default: catalog rules (`x-grok-conv-id` on xAI).
+- `sessionHeader` — request header that carries the conversation session id, sent even with prompt caching off. Default: catalog rules (`x-litellm-session-id` on LiteLLM). Setting either header stops the generic `x-session-id` that other OpenAI-compatible hosts receive.
 - `supportsLongPromptCacheRetention` — host honors `prompt_cache_retention: "24h"` on the Responses API. Default: auto (api.openai.com).
 - `supportsImageDetailOriginal` — allow the Responses API's nonstandard `detail: "original"` image
   mode where the endpoint supports it. Default: `true` for OpenAI, Azure OpenAI, and Codex;
@@ -1010,6 +1275,7 @@ Request shaping:
   `compat.supportsImageDetailOriginal: true`. An explicit `false` also overrides the known-host default.
 - `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
 - `supportsSteering` — let the Codex WebSocket transport send `response.steer`, so a message typed while the model responds joins that response instead of waiting for the next request. Default: auto (`true` for the GPT-6 family). Set `false` for proxies that reject the event.
+- `uncachedInstructions` — send system prompts as leading `developer` input items instead of the top-level `instructions` field, which GPT-6.2 and later never prompt-cache. Default: auto (`true` for GPT-6.2+ on every host). Set `false` for `openai-responses` proxies that reject `developer` items; unless `supportsDeveloperRole` is on, system prompts then go in `instructions` and are billed uncached every turn.
 - `extraBody` — extra top-level fields merged into every request body (gateway hints, controller selectors, etc.).
 
 Image handling:
@@ -1029,7 +1295,8 @@ Reasoning / thinking:
 Custom models and overrides may define `thinking` with required `mode` and `efforts`, plus
 `defaultLevel`, `effortMap`, `supportsDisplay`, and `requiresEffort`. Modes are `effort`, `budget`,
 `google-level`, `anthropic-adaptive`, and `anthropic-budget-effort`. Efforts are ordered
-`minimal|low|medium|high|xhigh|max`. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
+`minimal|low|medium|high|xhigh|max`. Supported Codex models can also list `persistent` explicitly;
+a depth range never enables it. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
 `efforts`; explicit `efforts` wins over either.
 `requiresEffort` defaults to auto-detection; set it to `false` only when the
 configured backend has been verified to accept an explicit reasoning-off
@@ -1040,15 +1307,17 @@ has no explicit off payload on `openai-completions`: when `reasoning_effort` is
 sent, it requests the first effort listed in `efforts`, even with
 `requiresEffort: false` (for example, `efforts: [low, medium, high]` sends
 `reasoning_effort: low`), so list efforts lowest-first. Turning reasoning off
-requires a request shape the server treats as off; for example,
+requires a request shape the server treats as off: set the provider `type` to
+the serving engine, or pick the dialect directly; for example,
 `thinkingFormat: qwen-chat-template` sends
 `chat_template_kwargs: { enable_thinking: false }`.
 
 - `supportsReasoningEffort` — accept `reasoning_effort`. Default: endpoint/model policy; supported dialects can vary within a provider.
 - `supportsReasoningParams` — whether request shaping may send reasoning params at all. Default: auto (off for GitHub Copilot chat-completions).
 - `supportsReasoningSummary` — allow Responses reasoning summaries. Default: endpoint/model policy; set `false` for endpoints that reject `reasoning.summary`.
-- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
-- `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"qwen"` (top-level `enable_thinking`), or `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`). Default: endpoint/model policy, normally `"openai"`.
+- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
+- `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"kimi"` (`thinking: { type: "enabled", effort }`), `"qwen"` (top-level `enable_thinking`), `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`), or `"chat-template"` (the vLLM/SGLang template dialect: `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking` together, plus `chat_template_kwargs.reasoning_effort` for the selected effort). Default: endpoint/model policy including the provider `type`, normally `"openai"`.
+- `reasoningDisableMode` — escape hatch for the request `--thinking off` sends, when the one `thinkingFormat` implies does not turn the server's thinking off: `"omit"` or `"lowest-effort"` (no off payload; see above), `"none-effort"` (`reasoning_effort: "none"`), `"openrouter-enabled-false"` / `"cline-enabled-false"` (`reasoning: { enabled: false }`), `"venice-disable-thinking"` (`venice_parameters.disable_thinking`), `"zai-thinking-disabled"` (`thinking: { type: "disabled" }`), `"qwen-enable-thinking-false"` (top-level `enable_thinking: false`), `"qwen-template-false"` (`chat_template_kwargs.enable_thinking: false`), or `"chat-template-thinking-false"` (`chat_template_kwargs: { thinking: false, enable_thinking: false }`). Default: derived from `thinkingFormat`.
 - `qwenTemplateReasoningEffort` — route the selected effort onto the Qwen 3.8+ chat template's `reasoning_effort` kwarg (`chat_template_kwargs.reasoning_effort`, plus the top-level field on the `qwen` dialect). Default: catalog policy (enabled for Qwen 3.8+ on LM Studio, llama.cpp discovery, and vLLM). Set `false` for strict servers that reject unknown `chat_template_kwargs`; effort selections are then not sent for the Qwen dialects and the template runs at its own default.
 - `reasoningContentField` — assistant field carrying chain-of-thought: `"reasoning_content"`, `"reasoning"`, or `"reasoning_text"`. Default: auto.
 - `requiresReasoningContentForToolCalls` — assistant tool-call turns must round-trip the reasoning field. Default: endpoint/model policy (including DeepSeek, Kimi, and reasoning-enabled OpenRouter).
@@ -1079,7 +1348,8 @@ For `anthropic-messages` models the runtime uses a separate `AnthropicCompat` sh
 (`packages/catalog/src/types.ts`). The `models.yml` schema exposes the strict-tools opt-out as a
 top-level provider field; inside `compat` it honors every shared key that also names an
 `AnthropicCompat` field: `supportsContextManagement`, `supportsEagerToolInputStreaming`,
-`supportsForcedToolChoice`, `allowAnthropicHeaderOverrides`, `requiresToolResultId`,
+`supportsForcedToolChoice`, `supportsNoneToolChoice` (`false` sends `toolChoice: "none"` by omitting
+`tools` and `tool_choice`, for endpoints that ignore `{ type: "none" }`), `allowAnthropicHeaderOverrides`, `requiresToolResultId`,
 `replayUnsignedThinking`, `bedrockMessagesApi`, `stripImageInput`, and `streamIdleTimeoutMs`. Other Anthropic-side knobs
 are supplied by built-in catalog metadata and are not configurable here — `applyCompatOverrides`
 drops override keys the resolved shape does not declare.
@@ -1230,10 +1500,10 @@ providers:
               cacheWrite: 3.75
 ```
 
-`disableStrictTools` is a provider-level flag that applies to all models in the provider. It disables the Anthropic `strict` marker only for tools that OMP would otherwise mark strict; it does not change runtime tool argument validation. OMP can automatically retry without strict tools after Anthropic reports a strict-grammar-too-large error before the first streamed token, but proxies that reject the `strict` field for other reasons should set this flag explicitly.
+`disableStrictTools` is a provider-level flag that applies to all models in the provider. It disables the Anthropic `strict` marker only for tools that OMP would otherwise mark strict; it does not change runtime tool argument validation. OMP can automatically retry without strict tools after Anthropic reports a strict-grammar-too-large error before the first streamed token, but proxies that reject the `strict` field for other reasons should set this flag explicitly. Claude on `google-vertex` can also reject strict tools when the GCP organization policy `vertexai.allowedPartnerModelFeatures` disallows `structured_outputs`; OMP retries once without `strict` and pins `strictToolsDisabled` for the session. Set `disableStrictTools: true` for `google-vertex` to skip that failed first request.
 
 Tool schemas going on the wire are normalized by the unified flow in
-`packages/ai/src/utils/schema/normalize.ts` (Google/CCA/MCP dispatchers
+`packages/ai/src/utils/schema/normalize.ts` (Google/MCP dispatchers
 plus the OpenAI strict-mode sanitize+enforce pipeline). See
 [`ai-schema-normalize.md`](./ai-schema-normalize.md) for the strict-mode
 edge cases (local `$ref` inlining, single-item `allOf` collapse,
@@ -1276,20 +1546,20 @@ providers:
       auth: none
 ```
 
-For multiple vLLM endpoints, use arbitrary provider IDs with the generic OpenAI-compatible discovery path. Set `auth: none` for local no-auth servers or `apiKey` for authenticated ones. Generic discovery reads `max_model_len` first and then `context_length` as a generic OpenAI-compatible fallback.
+For multiple vLLM endpoints, use arbitrary provider IDs with `type: vllm` and the generic OpenAI-compatible discovery path, so every discovered model follows vLLM's catalog rules. Set `auth: none` for local no-auth servers or `apiKey` for authenticated ones. Generic discovery reads `max_model_len` first and then `context_length` as a generic OpenAI-compatible fallback.
 
 ```yaml
 providers:
    vllm-fast:
+      type: vllm
       baseUrl: http://host-a:8000/v1
       auth: none
-      api: openai-completions
       discovery:
          type: openai-models-list
    vllm-long:
+      type: vllm
       baseUrl: http://host-b:8000/v1
       auth: none
-      api: openai-completions
       discovery:
          type: openai-models-list
 ```

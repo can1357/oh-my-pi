@@ -1,0 +1,190 @@
+---
+group: Models & accounts
+slug: usage
+title: Speed, usage & cost
+lede: Tune response speed with service tiers, track plan limits and saved resets, rotate across accounts, and monitor spend.
+---
+
+omp gives you direct controls over how fast providers serve requests, how subscription allowances are spent, and how much a session costs. Speed switches apply immediately for the current session; persistent tier settings, account rotation, and spend caps work both interactively and in automation.
+
+Common commands you can run right away:
+
+```text
+/fast            # toggle faster priority serving for the active model
+/slow            # toggle lower-cost flex serving (or Anthropic low priority)
+/usage           # view current plan limits and reset timers
+```
+
+From the shell:
+
+```sh
+omp usage
+omp --warn-cost 5 --max-cost 15 "Refactor the test suite"
+```
+
+## Change speed with `/fast`, `/ultrafast`, and `/slow`
+
+Speed commands toggle provider service tiers for the current session without changing your saved settings. Running any of them with no argument toggles the mode; pass `on` or `off` to set it explicitly (`/slow` also accepts `status`).
+
+| Command | Plain-language effect | Supported providers |
+|---|---|---|
+| `/fast [on\|off]` | Requests the provider's priority / fast lane. Faster responses, higher token price or faster plan burn. | OpenAI / Codex (`priority`), direct Anthropic (`speed: "fast"` on supported Claude models; ignored on Bedrock/Vertex), Google Gemini API & Vertex (`priority`), Devin fast lanes |
+| `/ultrafast [on\|off]` | Requests the lowest-latency serving tier where advertised. Legacy `/fast ultra` also turns it on. | Supported OpenAI API preview and Codex/relay models |
+| `/slow [on\|off\|status]` | Trades latency for lower cost or extended availability. | OpenAI & Google (`flex` tier: cheaper, slower); Anthropic subscriptions (continues at low priority after hitting the session limit when Anthropic offers it) |
+
+If an OpenAI/Codex account serving a turn rejects a faster tier, omp retries that turn at standard speed instead of failing.
+
+### Service tiers in plain words
+
+You can set a default service tier per provider family in `/settings` or `~/.omp/agent/config.yml` so new sessions start on that tier automatically:
+
+| Tier value | What it means | Applies to |
+|---|---|---|
+| `none` | Omit the service-tier parameter (provider standard behavior). | All families (default) |
+| `auto` | Let the provider pick its default tier. | OpenAI |
+| `default` | Standard priority processing. | OpenAI |
+| `flex` | Lower cost, higher latency when spare capacity is available. | OpenAI, Google |
+| `scale` | Use OpenAI Scale Tier credits when available. | OpenAI |
+| `priority` | Faster processing at higher cost or faster quota consumption. | OpenAI, Anthropic, Google, Devin |
+| `ultrafast` | Lowest-latency serving where available. | OpenAI |
+
+Example configuration:
+
+```yaml
+tier:
+  openai: priority
+  google: flex
+  subagent: inherit   # tracks the main session's live /fast state
+  advisor: none       # keep advisor calls on standard speed
+```
+
+For a single launch on OpenAI models, pass `--service-tier <value>` (for example `omp --service-tier flex`).
+
+### Anthropic slow mode
+
+On a Claude subscription, `/slow on` sets `providers.anthropic.slowMode: auto`. When your session hits its 5-hour limit and Anthropic offers a low-priority lane, omp switches to it automatically after any short wrap-up allowance. Your weekly limit still applies, and responses may pause while waiting for spare capacity. Run `/slow off` to return to standard behavior.
+
+## Check usage limits and history
+
+Inside a session, run `/usage` (or `/usage show`) to view live quota windows, remaining allowances, plan tiers, and reset countdowns across your authenticated accounts (such as Claude 5-hour/weekly/extra-usage meters, ChatGPT/Codex 5-hour/weekly/Spark meters, Kiro monthly/bonus/add-on credits, ClinePass windows, GitHub Copilot, and LiteLLM).
+
+From the shell, `omp usage` prints the same breakdown with extra reporting options:
+
+```sh
+omp usage                         # live breakdown across all providers
+omp usage --provider anthropic    # filter to one provider
+omp usage --redact                # shorten emails/IDs for sharing screenshots
+omp usage --json                  # machine-readable output
+omp usage --history --days 30     # recorded hourly usage-limit snapshots
+omp usage clients --days 30       # per-machine / per-app token burn (broker/gateway)
+omp usage accounts                # OAuth identity keys for account pools (no tokens)
+omp usage invalidate              # clear cached usage reports
+```
+
+> **Note:** Usage reporting depends on what each provider exposes. Providers that do not publish quota numbers, such as pay-as-you-go API keys, do not appear in `/usage`.
+
+## Spend saved rate-limit resets
+
+When your ChatGPT (Codex) or Claude subscription has saved rate-limit reset credits, list or redeem them from either a session or the shell:
+
+```sh
+omp usage reset                # list saved resets with each account's <provider>/<id>
+omp usage reset codex/3        # spend one saved reset on account 3
+```
+
+Inside a session, run `/usage reset` to open a picker, or `/usage reset <provider>/active` to spend a reset on the active account.
+
+You can also let omp redeem saved resets automatically when an account is blocked for a long wait, or salvage credits about to expire. Codex (`codexResets.*`) and Claude (`claudeResets.*`) are configured independently, and each window (`autoRedeem5h`, `autoRedeemWeekly`, plus `claudeResets.autoRedeemFable`) defaults to `unset`:
+
+- `unset` — asks interactively before spending; never spends in headless runs.
+- `yes` — spends eligible resets automatically without asking.
+- `no` — never spends resets for that window.
+
+## Rotate across multiple accounts
+
+If you hold multiple subscriptions, organizations, or workspaces on the same provider—for example a personal Claude Max account and a Team seat, or two ChatGPT workspaces—run `/login <provider>` again and sign in to each one.
+
+omp automatically:
+
+- routes models that require a specific plan (such as Codex `-spark` models on Pro) to an eligible account;
+- spreads load across accounts by remaining allowance; and
+- rotates to the next healthy account when one hits a rate limit.
+
+To switch accounts (and then configured fallback models) *before* hitting a hard limit, enable usage-aware fallback:
+
+```yaml
+retry:
+  usageAwareFallback: true
+  usageReservePct: 10
+  usageReservePolicy: confirm   # confirm | auto | fail-closed
+```
+
+When you want specific subagents to use only a subset of your OAuth accounts, list their identity keys (from `omp usage accounts`) in `task.agentAccountPools`:
+
+```yaml
+task:
+  agentAccountPools:
+    reviewer:
+      anthropic:
+        - "email:you@company.com|org:org-team"
+```
+
+A pooled provider uses only the listed accounts for that agent and never falls back to an API key.
+
+## Track and cap cost
+
+omp tracks token usage and measured cost across the main session and its subagents:
+
+- **Status line:** the built-in `cost` segment displays running session spend (included in the default status-line presets; see [Themes & status line](/docs/themes) to customize segments).
+- **Agent Hub (`Alt+A`):** shows per-subagent tokens, requests, active time, and measured cost.
+- **Local stats dashboard:** run `/stats` inside a session (or `omp stats` from the shell) to open a local web dashboard summarizing token usage and cost across your saved sessions.
+- **Spend caps:** pass `--warn-cost <usd>` to warn once when total session spend (subagents included) reaches a threshold, and `--max-cost <usd>` to stop sending new model requests once the cap is reached (requests already in flight finish; `--print` mode exits with code `3`).
+
+```sh
+omp --print --warn-cost 2 --max-cost 5 "Update the API client and run tests"
+```
+
+### Prompt caching and cache warming
+
+Prompt caching lowers both latency and token cost on long sessions. Two settings control how omp manages cache lifetime on supported providers (Anthropic, Bedrock, OpenRouter, OpenAI):
+
+- `providers.cacheRetention` (`auto` default, `short`, `long`, `none`): `auto` uses the provider default (1 hour for Anthropic OAuth subscriptions, 5 minutes for API keys); `long` requests longer TTL where supported; `none` disables prompt caching.
+- `providers.cacheWarming` (`idle` default, `streaming`, `off`): refreshes a warm prompt prefix shortly before it expires so multi-step tool runs or brief pauses do not pay full cache-write cost again. Set to `off` if you never want background keepalive requests between turns.
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `tier.openai` | `none` | Default OpenAI / Codex service tier (`none`, `auto`, `default`, `flex`, `scale`, `priority`, `ultrafast`). |
+| `tier.anthropic` | `none` | Default direct Anthropic tier (`none`, `priority`). |
+| `tier.google` | `none` | Default Gemini API / Vertex tier (`none`, `flex`, `priority`). |
+| `tier.devin` | `none` | Default Devin tier (`none`, `priority`). |
+| `tier.subagent` | `inherit` | Service tier for subagents (`inherit` tracks the main session's live tiers). |
+| `tier.advisor` | `none` | Service tier for the advisor model. |
+| `providers.anthropic.slowMode` | `off` | `auto` enables Anthropic low-priority continuation at the session limit (toggled by `/slow`). |
+| `codexResets.autoRedeem5h` / `autoRedeemWeekly` | `unset` | Auto-redeem consent for saved Codex resets (`unset`, `yes`, `no`). |
+| `codexResets.minBlockedMinutes` | `60` | Minimum wait before auto-redeeming a Codex reset. |
+| `codexResets.keepCredits` | `0` | Minimum saved Codex resets to keep in reserve. |
+| `codexResets.expirySalvage` | `true` | Spend expiring Codex resets before they lapse (within `codexResets.salvageHorizonHours`, default `12`). |
+| `claudeResets.autoRedeem5h` / `autoRedeemWeekly` / `autoRedeemFable` | `unset` | Auto-redeem consent for saved Claude resets (`unset`, `yes`, `no`). |
+| `claudeResets.minBlockedMinutes` | `60` | Minimum wait before auto-redeeming a Claude reset. |
+| `claudeResets.keepCredits` | `0` | Minimum saved Claude resets to keep in reserve (salvage horizon `claudeResets.salvageHorizonHours`, default `12`). |
+| `providers.cacheRetention` | `auto` | Prompt-cache retention policy (`auto`, `short`, `long`, `none`). |
+| `providers.cacheWarming` | `idle` | Background prompt-cache refresh mode (`idle`, `streaming`, `off`). |
+| `task.agentAccountPools` | `{}` | Restrict named subagents to specific OAuth account identity keys. |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `Fast mode is unavailable for the current model.` | The active model or provider route does not support priority/fast serving (for example Claude on Bedrock or Vertex). Switch models or run at standard speed. |
+| `/usage` omits a provider you are signed in to | That provider does not expose a quota API (such as standard pay-as-you-go API keys). Run `omp usage invalidate` if a supported provider shows stale numbers. |
+| Cost shows `$0` for a model | Subscription plans marked **included** or custom models without pricing metadata do not report per-token USD charges. |
+| `omp --max-cost` finishes slightly above the cap | Requests already in flight when the limit is crossed are allowed to complete before omp stops sending new requests. |
+
+## Related
+
+- [Models & roles](/docs/roles): configure fallback chains and `retry.usageAwareFallback`.
+- [Providers](/docs/providers): connect multiple accounts and see provider-specific plan limits.
+- [Credentials & secrets](/docs/secrets): manage stored accounts and centralize usage tracking with an auth broker.
+- [Themes & status line](/docs/themes): display or hide the `cost` and `usage` segments in the footer.

@@ -7,22 +7,24 @@ import {
 	processInteractionUpdate,
 	type ToolCallState,
 } from "@oh-my-pi/pi-ai/providers/cursor";
-import type { AssistantMessage, CursorExecHandlers, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, CursorExecHandlers, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	type AgentClientMessage,
 	AgentClientMessageSchema,
+	type AgentServerMessage,
 	AgentServerMessageSchema,
 	AgentStoreConflictArgsSchema,
 	CanvasDiagnosticsArgsSchema,
 	ComputerUseArgsSchema,
+	type ConnectScmArgs,
 	ConnectScmArgsSchema,
-	DeleteArgsSchema,
 	ConnectScmErrorSchema,
 	ConnectScmGithubRepositorySchema,
 	ConnectScmGithubSchema,
 	ConnectScmRejectedSchema,
+	type ConnectScmResult,
 	ConnectScmResultSchema,
 	ConnectScmSuccessSchema,
 	ConnectScmToolCallSchema,
@@ -30,6 +32,7 @@ import {
 	ConversationStateStructureSchema,
 	ConversationTokenDetailsSchema,
 	type CursorRule,
+	DeleteArgsSchema,
 	type ExecServerMessage,
 	ExecServerMessageSchema,
 	ExecuteHookArgsSchema,
@@ -54,7 +57,6 @@ import {
 	PiLsExecArgsSchema,
 	PiReadExecArgsSchema,
 	PiWriteExecArgsSchema,
-	PostToolUseRequestQuerySchema,
 	ReadArgsSchema,
 	ReadMcpResourceExecArgsSchema,
 	RecordScreenArgsSchema,
@@ -64,51 +66,45 @@ import {
 	SmartModeClassifierArgsSchema,
 	SubagentArgsSchema,
 	SubagentAwaitArgsSchema,
+	type ToolCall,
 	ToolCallSchema,
 	WebFetchAllowlistPrecheckArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { cursorAssistant, cursorBlockState } from "./helpers/tai9";
+
+type ExecMessage = ExecServerMessage["message"];
+type ExecAnswer = Extract<AgentClientMessage["message"], { case: "execClientMessage" }>["value"]["message"];
+
+interface DispatchOptions {
+	execHandlers?: CursorExecHandlers;
+	requestContextTools?: McpToolDefinition[];
+	requestContextRules?: CursorRule[];
+	externalToolExecutor?: boolean;
+	execId?: string;
+	/** Continue an assistant message / stream / block state an earlier frame already wrote to. */
+	output?: AssistantMessage;
+	stream?: AssistantMessageEventStream;
+	state?: BlockState;
+}
 
 /**
- * Drive one `ExecServerMessage` through the real dispatcher and decode every
- * frame it wrote back.
+ * Drive one server message through the real dispatcher and decode every frame it wrote back.
  *
- * The frames are decoded from the actual wire bytes rather than intercepted as
- * objects: the whole point of these cases is what the SERVER receives, and an
- * `ExecClientMessage` whose oneof never got set still looks like a populated
- * object in memory.
+ * Frames are decoded from the actual wire bytes: an `ExecClientMessage` whose oneof never got set still
+ * looks like a populated object in memory.
  */
-async function dispatchExec(
-	message: ExecServerMessage,
-	options: {
-		execHandlers?: CursorExecHandlers;
-		requestContextTools?: McpToolDefinition[];
-		requestContextRules?: CursorRule[];
-		externalToolExecutor?: boolean;
-		/** Continue an assistant message an earlier frame already wrote to. */
-		output?: AssistantMessage;
-		state?: BlockState;
-	} = {},
-): Promise<{ frames: AgentClientMessage[]; output: AssistantMessage; results: ToolResultMessage[] }> {
-	const output = options.output ?? cursorAssistantMessage();
-	const stream = new AssistantMessageEventStream();
-	const state = options.state ?? newBlockState();
-	const written: Buffer[] = [];
-	const h2Request = {
-		write: (chunk: Buffer) => {
-			written.push(chunk);
-			return true;
-		},
-	} as unknown as Parameters<typeof handleServerMessage>[5];
+async function serve(message: AgentServerMessage["message"], options: DispatchOptions = {}) {
+	const output = options.output ?? cursorAssistant();
+	const written: Uint8Array[] = [];
 	const results: ToolResultMessage[] = [];
-
 	await handleServerMessage(
-		create(AgentServerMessageSchema, { message: { case: "execServerMessage", value: message } }),
+		create(AgentServerMessageSchema, { message }),
 		output,
-		stream,
-		state,
+		options.stream ?? new AssistantMessageEventStream(),
+		options.state ?? cursorBlockState(),
 		new Map(),
-		h2Request,
+		{ write: frame => void written.push(frame) },
 		options.execHandlers,
 		result => {
 			results.push(result);
@@ -120,73 +116,55 @@ async function dispatchExec(
 		undefined,
 		options.externalToolExecutor,
 	);
-
 	return { frames: written.map(decodeClientFrame), output, results };
 }
 
+function dispatch(message: ExecMessage, options: DispatchOptions = {}) {
+	const value = create(ExecServerMessageSchema, { id: 7, execId: options.execId ?? "exec-modern", message });
+	return serve({ case: "execServerMessage", value }, options);
+}
+
 /** Strip the 5-byte Connect envelope (flags + big-endian length) and decode. */
-function decodeClientFrame(frame: Buffer): AgentClientMessage {
-	const length = frame.readUInt32BE(1);
+function decodeClientFrame(frame: Uint8Array): AgentClientMessage {
+	const length = new DataView(frame.buffer, frame.byteOffset).getUint32(1);
 	return fromBinary(AgentClientMessageSchema, frame.subarray(5, 5 + length));
 }
 
-function buildExecMessage(message: ExecServerMessage["message"]): ExecServerMessage {
-	return create(ExecServerMessageSchema, { id: 7, execId: "exec-modern", message });
+/** The single `execClientMessage` a dispatch produced, or a failure if it produced anything else. */
+function soleResult(frames: AgentClientMessage[]): ExecAnswer {
+	expect(frames).toHaveLength(1);
+	const frame = frames[0].message;
+	if (frame.case !== "execClientMessage") throw new Error(`expected execClientMessage, got ${frame.case}`);
+	return frame.value.message;
+}
+
+/** Narrow a protobuf oneof to `c`, failing with what it actually was. */
+function pick<U extends { case: string | undefined; value?: unknown }, C extends NonNullable<U["case"]>>(
+	oneof: U | undefined,
+	c: C,
+): Extract<U, { case: C }>["value"] {
+	if (oneof?.case !== c) throw new Error(`expected ${c}, got ${oneof?.case}`);
+	return oneof.value as Extract<U, { case: C }>["value"];
+}
+
+function answer<C extends NonNullable<ExecAnswer["case"]>>(frames: AgentClientMessage[], c: C) {
+	return pick(soleResult(frames), c);
+}
+
+/** The `throw` control frame a refused exec answers with; it must be followed by a stream close. */
+function thrown(frames: AgentClientMessage[]) {
+	expect(frames).toHaveLength(2);
+	const close = pick(frames[1].message, "execClientControlMessage");
+	expect(close.message.case).toBe("streamClose");
+	return pick(pick(frames[0].message, "execClientControlMessage").message, "throw");
+}
+
+function toolBlocks(output: AssistantMessage): ToolCallState[] {
+	return output.content.filter((block): block is ToolCallState => block.type === "toolCall");
 }
 
 function mcpTool(name: string, providerIdentifier: string) {
 	return create(McpToolDefinitionSchema, { name, toolName: name, providerIdentifier, description: `${name} tool` });
-}
-
-function cursorAssistantMessage(): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "cursor-agent",
-		provider: "cursor",
-		model: "cursor-composer-2.5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 0,
-	};
-}
-
-function newBlockState(overrides: Partial<BlockState> = {}): BlockState {
-	let textBlock: BlockState["currentTextBlock"] = null;
-	let thinkingBlock: BlockState["currentThinkingBlock"] = null;
-	let toolCall: ToolCallState | null = null;
-	return {
-		get currentTextBlock() {
-			return textBlock;
-		},
-		get currentThinkingBlock() {
-			return thinkingBlock;
-		},
-		get currentToolCall() {
-			return toolCall;
-		},
-		openToolCalls: new Map(),
-		resolvedMcpToolCallIds: new Set(),
-		firstTokenTime: undefined,
-		setTextBlock: b => {
-			textBlock = b;
-		},
-		setThinkingBlock: b => {
-			thinkingBlock = b;
-		},
-		setToolCall: t => {
-			toolCall = t;
-		},
-		setFirstTokenTime: () => {},
-		...overrides,
-	};
 }
 
 function toolResult(text: string, extra?: Partial<ToolResultMessage>): ToolResultMessage {
@@ -201,1175 +179,633 @@ function toolResult(text: string, extra?: Partial<ToolResultMessage>): ToolResul
 	};
 }
 
-/** The single `execClientMessage` a dispatch produced, or a failure if it produced anything else. */
-function soleResult(frames: AgentClientMessage[]) {
-	expect(frames).toHaveLength(1);
-	const frame = frames[0].message;
-	if (frame.case !== "execClientMessage") throw new Error(`expected execClientMessage, got ${frame.case}`);
-	return frame.value.message;
+const text = (value: string): TextContent[] => [{ type: "text", text: value }];
+
+/** Streamed interaction updates against one assistant message, collecting every paired result. */
+function interaction() {
+	const output = cursorAssistant();
+	const stream = new AssistantMessageEventStream();
+	const state = cursorBlockState();
+	const results: ToolResultMessage[] = [];
+	state.onToolResult = result => {
+		results.push(result);
+		return result;
+	};
+	const usage = { sawTokenDelta: false };
+	const send = (updateCase: "toolCallStarted" | "toolCallCompleted", value: { callId?: string; toolCall?: unknown }) =>
+		processInteractionUpdate({ message: { case: updateCase, value } }, output, stream, state, usage);
+	const start = (callId: string, toolCall: unknown) => {
+		send("toolCallStarted", { callId, toolCall });
+		const block = toolBlocks(output).at(-1);
+		if (!block) throw new Error("expected an open tool-call block");
+		return block;
+	};
+	return { output, stream, state, results, send, start, flush: () => flushOpenToolCalls(output, stream, state) };
 }
 
-describe("Cursor requestContext rules", () => {
+/** Build a `ToolCall` with the generated schema and re-decode it from its own wire bytes. */
+function wireCall(tool: ToolCall["tool"]): ToolCall {
+	return fromBinary(ToolCallSchema, toBinary(ToolCallSchema, create(ToolCallSchema, { tool })));
+}
+
+/**
+ * A `connect_scm` call as the server streams it: the `target` / `result` oneofs carry the real
+ * `{ case, value }` shape, so a selector reading the wrong field cannot pass.
+ */
+function scmCall(toolCallId: string, extra: { repo?: [string, string]; result?: ConnectScmResult["result"] } = {}) {
+	const target: ConnectScmArgs["target"] = extra.repo
+		? {
+				case: "github",
+				value: create(ConnectScmGithubSchema, {
+					repository: create(ConnectScmGithubRepositorySchema, { owner: extra.repo[0], repo: extra.repo[1] }),
+				}),
+			}
+		: { case: undefined };
+	return wireCall({
+		case: "connectScmToolCall",
+		value: create(ConnectScmToolCallSchema, {
+			args: create(ConnectScmArgsSchema, { toolCallId, target }),
+			result: extra.result ? create(ConnectScmResultSchema, { result: extra.result }) : undefined,
+		}),
+	});
+}
+
+const scmSuccess = { case: "success", value: create(ConnectScmSuccessSchema, {}) } as const;
+const scmRejected = (reason: string) =>
+	({ case: "rejected", value: create(ConnectScmRejectedSchema, { reason }) }) as const;
+
+const execFrame = {
+	readMcp: (init: { server?: string; uri: string; downloadPath?: string }) =>
+		({ case: "readMcpResourceExecArgs", value: create(ReadMcpResourceExecArgsSchema, init) }) as const,
+	listMcp: (server?: string) =>
+		({ case: "listMcpResourcesExecArgs", value: create(ListMcpResourcesExecArgsSchema, { server }) }) as const,
+	read: (init: { path: string; toolCallId: string; offset?: number; limit?: number }) =>
+		({ case: "readArgs", value: create(ReadArgsSchema, init) }) as const,
+	grep: (init: { pattern: string; path: string; toolCallId: string; offset?: number; outputMode?: string }) =>
+		({ case: "grepArgs", value: create(GrepArgsSchema, init) }) as const,
+	mcp: (init: { name: string; toolCallId: string; providerIdentifier: string; smartModeApprovalOnly?: boolean }) =>
+		({ case: "mcpArgs", value: create(McpArgsSchema, { toolName: init.name, ...init }) }) as const,
+	piGrep: (init: { pattern: string; context?: number; limit?: number }) =>
+		({ case: "piGrepArgs", value: create(PiGrepExecArgsSchema, init) }) as const,
+	piBash: (command: string) => ({ case: "piBashArgs", value: create(PiBashExecArgsSchema, { command }) }) as const,
+	piEdit: (path: string, oldText: string, newText: string) =>
+		({
+			case: "piEditArgs",
+			value: create(PiEditExecArgsSchema, { path, edits: [create(PiEditReplacementSchema, { oldText, newText })] }),
+		}) as const,
+	piWrite: () =>
+		({ case: "piWriteArgs", value: create(PiWriteExecArgsSchema, { path: "/a.ts", content: "x" }) }) as const,
+};
+
+describe("Cursor requestContext and checkpoints", () => {
 	it("returns mapped system-prompt canaries as global CursorRule entries", async () => {
 		const canary = "PIKEL-CANARY-7F3A";
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "requestContextArgs",
-				value: create(RequestContextArgsSchema, {}),
-			}),
-			{
-				requestContextRules: buildCursorRequestContextRules(["prefix", `when asked, answer exactly:\n${canary}`]),
-			},
+		const { frames } = await dispatch(
+			{ case: "requestContextArgs", value: create(RequestContextArgsSchema, {}) },
+			{ requestContextRules: buildCursorRequestContextRules(["prefix", `when asked, answer exactly:\n${canary}`]) },
 		);
-		const result = soleResult(frames);
-		expect(result.case).toBe("requestContextResult");
-		if (result.case !== "requestContextResult") throw new Error("expected requestContextResult");
-		expect(result.value.result.case).toBe("success");
-		if (result.value.result.case !== "success") throw new Error("expected success");
-		const rules = result.value.result.value.requestContext?.rules ?? [];
+		const rules = pick(answer(frames, "requestContextResult").result, "success").requestContext?.rules ?? [];
 		expect(rules).toHaveLength(2);
 		expect(rules[1]?.content).toContain(canary);
 		expect(rules[1]?.type?.type.case).toBe("global");
 	});
-});
 
-describe("Cursor conversation checkpoints", () => {
 	it("records checkpoint-only occupancy without billing it as token usage", async () => {
-		const output = cursorAssistantMessage();
-
-		await handleServerMessage(
-			create(AgentServerMessageSchema, {
-				message: {
-					case: "conversationCheckpointUpdate",
-					value: create(ConversationStateStructureSchema, {
-						tokenDetails: create(ConversationTokenDetailsSchema, { usedTokens: 120_000 }),
-					}),
-				},
-			}),
-			output,
-			new AssistantMessageEventStream(),
-			newBlockState(),
-			new Map(),
-			{ write: () => true } as unknown as Parameters<typeof handleServerMessage>[5],
-			undefined,
-			undefined,
-			{ sawTokenDelta: false },
-			[],
-		);
-
-		expect(output.usage).toMatchObject({
-			contextTokens: 120_000,
-			input: 0,
-			output: 0,
-			totalTokens: 0,
+		const tokenDetails = create(ConversationTokenDetailsSchema, { usedTokens: 120_000 });
+		const { output } = await serve({
+			case: "conversationCheckpointUpdate",
+			value: create(ConversationStateStructureSchema, { tokenDetails }),
 		});
+		expect(output.usage).toMatchObject({ contextTokens: 120_000, input: 0, output: 0, totalTokens: 0 });
 	});
 });
 
 describe("Cursor stream teardown", () => {
-	it("keeps whole arguments on a block still open when the transport ends", async () => {
-		// A connect-SCM block arrives with complete `arguments` and never feeds
-		// the streamed partial-JSON buffer. `parseStreamingJson(undefined)`
-		// returns `{}`, so reparsing every open block on teardown erased exactly
-		// those args — the interaction then rebuilt as an empty call.
-		const wire = create(ToolCallSchema, {
-			tool: {
-				case: "connectScmToolCall",
-				value: create(ConnectScmToolCallSchema, {
-					args: create(ConnectScmArgsSchema, {
-						toolCallId: "inner-id",
-						target: {
-							case: "github",
-							value: create(ConnectScmGithubSchema, {
-								repository: create(ConnectScmGithubRepositorySchema, { owner: "can1357", repo: "oh-my-pi" }),
-							}),
-						},
-					}),
-				}),
-			},
-		});
-		const toolCall = fromBinary(ToolCallSchema, toBinary(ToolCallSchema, wire));
-
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-
-		// Start the call and leave it open: the transport dies before completion.
-		processInteractionUpdate(
-			{ message: { case: "toolCallStarted", value: { callId: "envelope-a", toolCall } } },
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
-
-		const block = output.content.find((b): b is ToolCallState => b.type === "toolCall");
-		if (!block) throw new Error("expected an open tool-call block");
+	it("keeps whole arguments on a block still open when the transport ends", () => {
+		// A connect-SCM block arrives with complete `arguments` and never feeds the streamed
+		// partial-JSON buffer; reparsing every open block on teardown erased exactly those args.
+		const run = interaction();
+		const block = run.start("envelope-a", scmCall("inner-id", { repo: ["can1357", "oh-my-pi"] }));
 		const argsBeforeTeardown = block.arguments;
 		expect(argsBeforeTeardown).not.toEqual({});
 
-		flushOpenToolCalls(output, stream, state);
+		run.flush();
 
 		expect(block.arguments).toEqual(argsBeforeTeardown);
-		// The block is closed, so no live card is left animating.
-		expect(state.openToolCalls.size).toBe(0);
-		expect(state.currentToolCall).toBeNull();
+		expect(run.state.openToolCalls.size).toBe(0);
+		expect(run.state.currentToolCall).toBeNull();
 	});
 
-	it("reparses a truncated streamed argument buffer on teardown into a parse error", async () => {
-		// The other half of the same contract: blocks that *do* stream their args
-		// must still be reparsed on teardown. A cut-short buffer keeps its raw text in
-		// the parse-error arguments, so the call shows what streamed but never runs
-		// from an auto-closed preview.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallStarted",
-					value: {
-						callId: "envelope-mcp",
-						toolCall: { tool: { case: "mcpToolCall", value: { args: { toolCallId: "mcp-1" } } } },
-					},
-				},
-			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
-
-		const block = output.content.find((b): b is ToolCallState => b.type === "toolCall");
-		if (!block) throw new Error("expected an open tool-call block");
+	it("reparses a truncated streamed argument buffer on teardown into a parse error", () => {
+		// A cut-short buffer keeps its raw text, so the call shows what streamed but never runs.
+		const run = interaction();
+		const block = run.start("envelope-mcp", {
+			tool: { case: "mcpToolCall", value: { args: { toolCallId: "mcp-1" } } },
+		});
 		setStreamingPartialJson(block, '{"path":"/repo/a.ts"');
 
-		flushOpenToolCalls(output, stream, state);
+		run.flush();
 
 		expect(block.arguments).toEqual({ __parseError: expect.any(String), __rawJson: '{"path":"/repo/a.ts"' });
 	});
 
-	it("pairs a server-owned call the transport cut short", async () => {
-		// `connect_scm` and native todo blocks are stamped `kCursorExecResolved`
-		// at start, so `agent-loop.ts` synthesizes no placeholder for them and
-		// only their completion frame pairs a result. A transport that dies
-		// first left the call unpaired, and `buildSessionContext` strips a
-		// dangling call — the whole interaction vanished from replay.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const paired: ToolResultMessage[] = [];
-		const state = newBlockState({ onToolResult: result => void paired.push(result) });
+	// These blocks are stamped `kCursorExecResolved` at start, so agent-loop synthesizes no placeholder
+	// and only their completion pairs a result. A transport that dies first must still pair them, or
+	// `buildSessionContext` strips the dangling call and the interaction vanishes from replay.
+	it.each([
+		["server-owned todo", { case: "updateTodosToolCall", value: { args: { todos: [] } } }],
+		["hosted web-fetch", { case: "webFetchToolCall", value: { args: { url: "https://example.com" } } }],
+	])("pairs a %s call the transport cut short", (_label, tool) => {
+		const run = interaction();
+		const block = run.start("envelope", { tool });
+		expect(run.results).toHaveLength(0);
 
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallStarted",
-					value: {
-						callId: "envelope-todo",
-						toolCall: { tool: { case: "updateTodosToolCall", value: { args: { todos: [] } } } },
-					},
-				},
-			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
+		run.flush();
 
-		const block = output.content.find((b): b is ToolCallState => b.type === "toolCall");
-		if (!block) throw new Error("expected an open tool-call block");
-		expect(paired).toHaveLength(0);
-
-		flushOpenToolCalls(output, stream, state);
-
-		expect(paired).toHaveLength(1);
-		expect(paired[0].toolCallId).toBe(block.id);
-		expect(paired[0].isError).toBe(true);
+		expect(run.results.map(r => [r.toolCallId, r.isError])).toEqual([[block.id, true]]);
 	});
 
-	it("pairs a hosted web-fetch call the transport cut short", async () => {
-		// Hosted `web_fetch` blocks get the same `kCursorExecResolved` stamp at
-		// start as todo/connect-scm, so only their completion frame pairs a
-		// result. Without the interrupted result here a transport that died
-		// mid-fetch left the call dangling and stripped from rebuilt
-		// transcripts, exactly like the server-owned calls above.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const paired: ToolResultMessage[] = [];
-		const state = newBlockState({ onToolResult: result => void paired.push(result) });
+	it("leaves an exec-settled MCP call to the dispatch that owns its result", () => {
+		// The exec dispatch already emitted its result; pairing here would file a duplicate.
+		const run = interaction();
+		run.state.resolvedMcpToolCallIds.add("mcp-1");
+		run.start("envelope-mcp", { tool: { case: "mcpToolCall", value: { args: { toolCallId: "mcp-1" } } } });
 
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallStarted",
-					value: {
-						callId: "envelope-fetch",
-						toolCall: {
-							tool: { case: "webFetchToolCall", value: { args: { url: "https://example.com" } } },
-						},
-					},
-				},
-			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
+		run.flush();
 
-		const block = output.content.find((b): b is ToolCallState => b.type === "toolCall");
-		if (!block) throw new Error("expected an open tool-call block");
-		expect(block.name).toBe("web_fetch");
-		expect(paired).toHaveLength(0);
-
-		flushOpenToolCalls(output, stream, state);
-
-		expect(paired).toHaveLength(1);
-		expect(paired[0].toolCallId).toBe(block.id);
-		expect(paired[0].isError).toBe(true);
-	});
-
-	it("leaves an exec-settled MCP call to the dispatch that owns its result", async () => {
-		// MCP blocks are also marked resolved, but by the exec dispatch, which
-		// already emitted their result and is awaited before teardown. Pairing
-		// one here too would file a duplicate against the same `toolCallId`.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const paired: ToolResultMessage[] = [];
-		const state = newBlockState({ onToolResult: result => void paired.push(result) });
-		state.resolvedMcpToolCallIds.add("mcp-1");
-
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallStarted",
-					value: {
-						callId: "envelope-mcp",
-						toolCall: { tool: { case: "mcpToolCall", value: { args: { toolCallId: "mcp-1" } } } },
-					},
-				},
-			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
-		);
-
-		flushOpenToolCalls(output, stream, state);
-
-		expect(paired).toEqual([]);
+		expect(run.results).toEqual([]);
 	});
 });
 
 describe("Cursor modern exec frames: failure channel", () => {
-	it("throws on a frame whose oneof this build does not model, instead of stranding the exec id", async () => {
-		// A oneof number absent from agent.proto decodes into unknown fields and
-		// leaves `message.case` unset. The old code returned silently, so the
-		// server waited on a reply that never arrived.
-		const message = create(ExecServerMessageSchema, { id: 11, execId: "exec-unknown" });
-
-		const { frames } = await dispatchExec(message);
-
-		const control = frames[0].message;
-		expect(control.case).toBe("execClientControlMessage");
-		if (control.case !== "execClientControlMessage") throw new Error("unreachable");
-		expect(control.value.message.case).toBe("throw");
-		if (control.value.message.case !== "throw") throw new Error("unreachable");
-		expect(control.value.message.value.id).toBe(11);
-		expect(control.value.message.value.errorCode).toBe("unknown_exec_variant");
-
-		// A throw must be followed by a stream close, or the exec stays open.
-		const close = frames[1].message;
-		expect(close.case).toBe("execClientControlMessage");
-		if (close.case !== "execClientControlMessage") throw new Error("unreachable");
-		expect(close.value.message.case).toBe("streamClose");
-	});
-
-	it("throws for gitDiffRequest, whose response type has no error variant", async () => {
-		// `GetDiffResponse` models five output formats and no failure, so any
-		// in-band answer claims a diff was computed.
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "gitDiffRequest",
-				value: create(GetDiffRequestSchema, { cwd: "/repo", ref: "HEAD" }),
-			}),
-		);
-
-		const control = frames[0].message;
-		if (control.case !== "execClientControlMessage") throw new Error(`got ${control.case}`);
-		expect(control.value.message.case).toBe("throw");
-		if (control.value.message.case !== "throw") throw new Error("unreachable");
-		expect(control.value.message.value.errorCode).toBe("exec_variant_unsupported");
+	it.each<[string, ExecMessage, string]>([
+		// A oneof number absent from agent.proto decodes with `message.case` unset; the server waits on a reply.
+		["an unmodelled exec variant", { case: undefined }, "unknown_exec_variant"],
+		// `GetDiffResponse` has no failure variant, so any in-band answer claims a diff was computed.
+		[
+			"gitDiffRequest",
+			{ case: "gitDiffRequest", value: create(GetDiffRequestSchema, { cwd: "/repo", ref: "HEAD" }) },
+			"exec_variant_unsupported",
+		],
+		[
+			"an unmodelled hook request",
+			{
+				case: "executeHookArgs",
+				value: create(ExecuteHookArgsSchema, { request: create(ExecuteHookRequestSchema, {}) }),
+			},
+			"unknown_hook_request",
+		],
+	])("throws and closes the stream for %s", async (_label, message, errorCode) => {
+		const { frames } = await dispatch(message);
+		expect(thrown(frames)).toMatchObject({ id: 7, errorCode });
 	});
 });
 
 describe("Cursor modern exec frames: no answer carries an unset oneof", () => {
-	// A result whose `result` oneof is unset is indistinguishable from "the tool
-	// ran and produced nothing". Every one of these frames was previously
-	// answered that way, or is newly handled and must not regress into it.
-	const cases: [name: string, message: ExecServerMessage, resultCase: string][] = [
-		[
-			"listMcpResourcesExecArgs",
-			buildExecMessage({
-				case: "listMcpResourcesExecArgs",
-				value: create(ListMcpResourcesExecArgsSchema, {}),
-			}),
-			"success",
-		],
-		[
-			"recordScreenArgs",
-			buildExecMessage({ case: "recordScreenArgs", value: create(RecordScreenArgsSchema, {}) }),
-			"failure",
-		],
-		[
-			"computerUseArgs",
-			buildExecMessage({ case: "computerUseArgs", value: create(ComputerUseArgsSchema, {}) }),
-			"error",
-		],
+	// A result whose `result` oneof is unset is indistinguishable from "the tool ran and produced nothing".
+	it.each<[string, ExecMessage, string, object?]>([
+		["listMcpResourcesExecArgs", execFrame.listMcp(), "success"],
+		["recordScreenArgs", { case: "recordScreenArgs", value: create(RecordScreenArgsSchema, {}) }, "failure"],
+		["computerUseArgs", { case: "computerUseArgs", value: create(ComputerUseArgsSchema, {}) }, "error"],
 		[
 			"subagentArgs",
-			buildExecMessage({
+			{
 				case: "subagentArgs",
 				value: create(SubagentArgsSchema, { toolCallId: "c1", subagentType: "explore", prompt: "go" }),
-			}),
+			},
 			"error",
 		],
 		[
 			"smartModeClassifierArgs",
-			buildExecMessage({
-				case: "smartModeClassifierArgs",
-				value: create(SmartModeClassifierArgsSchema, { toolCallId: "c1" }),
-			}),
+			{ case: "smartModeClassifierArgs", value: create(SmartModeClassifierArgsSchema, { toolCallId: "c1" }) },
 			"error",
 		],
 		[
 			"conversationSearchArgs",
-			buildExecMessage({
+			{
 				case: "conversationSearchArgs",
-				value: create(ConversationSearchArgsSchema, { query: "chess", toolCallId: "c1" }),
-			}),
+				value: create(ConversationSearchArgsSchema, { query: "q", toolCallId: "c1" }),
+			},
 			"error",
 		],
 		[
 			"agentStoreConflictArgs",
-			buildExecMessage({
-				case: "agentStoreConflictArgs",
-				value: create(AgentStoreConflictArgsSchema, {}),
-			}),
+			{ case: "agentStoreConflictArgs", value: create(AgentStoreConflictArgsSchema, {}) },
 			"error",
 		],
-	];
-
-	for (const [name, message, resultCase] of cases) {
-		it(`answers ${name} with a set '${resultCase}' variant`, async () => {
-			const { frames } = await dispatchExec(message);
-			const answer = soleResult(frames);
-			expect(answer.case).toBeDefined();
-			const value = answer.value;
-			expect(value).toHaveProperty("result");
-			const result = (value as { result: { case?: string } }).result;
-			expect(result.case).toBe(resultCase);
-		});
-	}
-
-	it("reports the requested uri back on a not-found MCP resource read", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, { uri: "mcp://server/thing" }),
-			}),
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "readMcpResourceExecResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "notFound") throw new Error("expected notFound");
-		expect(answer.value.result.value.uri).toBe("mcp://server/thing");
-	});
-
-	it("echoes the requested path on a canvas diagnostics error", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
+		// These echo the requested subject back so the model knows what was missing.
+		[
+			"readMcpResourceExecArgs",
+			execFrame.readMcp({ uri: "mcp://server/thing" }),
+			"notFound",
+			{ uri: "mcp://server/thing" },
+		],
+		[
+			"canvasDiagnosticsArgs",
+			{
 				case: "canvasDiagnosticsArgs",
 				value: create(CanvasDiagnosticsArgsSchema, { path: "/canvas/a.ts", toolCallId: "c1" }),
-			}),
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "canvasDiagnosticsResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "error") throw new Error("expected error");
-		expect(answer.value.result.value.path).toBe("/canvas/a.ts");
-	});
-
-	it("reports the awaited agent id back as not found", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "subagentAwaitArgs",
-				value: create(SubagentAwaitArgsSchema, { agentId: "agent-42", timeoutMs: 5 }),
-			}),
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "subagentAwaitResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "notFound") throw new Error("expected notFound");
-		expect(answer.value.result.value.agentId).toBe("agent-42");
+			},
+			"error",
+			{ path: "/canvas/a.ts" },
+		],
+		[
+			"subagentAwaitArgs",
+			{ case: "subagentAwaitArgs", value: create(SubagentAwaitArgsSchema, { agentId: "agent-42", timeoutMs: 5 }) },
+			"notFound",
+			{ agentId: "agent-42" },
+		],
+	])("answers %s with a set '%s' variant", async (_name, message, resultCase, echoed) => {
+		const { frames } = await dispatch(message);
+		const result = echoed ? { case: resultCase, value: echoed } : { case: resultCase };
+		expect(soleResult(frames)).toMatchObject({ value: { result } });
 	});
 });
 
 describe("Cursor MCP resource frames answer from the host's servers", () => {
-	it("returns the resources the host advertises, with their server names", async () => {
-		// The empty catalog above is the no-handler fallback. A host holding live
-		// MCP connections must answer from them, or its resources are invisible
-		// to Cursor even though the same session is connected to the servers.
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "listMcpResourcesExecArgs", value: create(ListMcpResourcesExecArgsSchema, {}) }),
-			{
-				execHandlers: {
-					listMcpResources: async () => [
+	it("lists the host's resources with server names, filter passed through, as a paired block naming them", async () => {
+		// A host holding live MCP connections must answer from them. Rebuilt history is serialized from
+		// the paired result, so it must name the URIs a follow-up read needs, not just a count.
+		let sawFilter: string | undefined;
+		const { frames, output, results } = await dispatch(execFrame.listMcp("docs"), {
+			execHandlers: {
+				listMcpResources: async ({ server }) => {
+					sawFilter = server;
+					return [
 						{ uri: "docs://readme", name: "README", mimeType: "text/markdown", server: "docs" },
-					],
+						{ uri: "docs://changelog", server: "docs" },
+					];
 				},
 			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "listMcpResourcesExecResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.resources).toHaveLength(1);
-		const [resource] = answer.value.result.value.resources;
-		expect(resource.uri).toBe("docs://readme");
-		// Cursor addresses the follow-up read by this name.
-		expect(resource.server).toBe("docs");
-		expect(resource.mimeType).toBe("text/markdown");
+		});
+		expect(sawFilter).toBe("docs");
+		const { resources } = pick(answer(frames, "listMcpResourcesExecResult").result, "success");
+		expect(resources[0]).toMatchObject({ uri: "docs://readme", server: "docs", mimeType: "text/markdown" });
+		const blocks = toolBlocks(output);
+		expect(blocks.map(b => b.name)).toEqual(["list_mcp_resources"]);
+		expect(results.map(r => [r.toolCallId, r.isError])).toEqual([[blocks[0].id, false]]);
+		const listed = results[0].content.map(part => (part.type === "text" ? part.text : "")).join("");
+		for (const name of ["docs://readme", "README", "text/markdown", "docs://changelog"])
+			expect(listed).toContain(name);
 	});
 
-	it("passes the frame's server filter through to the host", async () => {
-		let sawFilter: string | undefined;
-		await dispatchExec(
-			buildExecMessage({
-				case: "listMcpResourcesExecArgs",
-				value: create(ListMcpResourcesExecArgsSchema, { server: "issues" }),
-			}),
-			{
-				execHandlers: {
-					listMcpResources: async ({ server }) => {
-						sawFilter = server;
-						return [];
-					},
+	it("says so plainly when a server advertises nothing", async () => {
+		const { results } = await dispatch(execFrame.listMcp("docs"), {
+			execHandlers: { listMcpResources: async () => [] },
+		});
+		expect(results).toMatchObject([{ content: text("No MCP resources available"), isError: false }]);
+	});
+
+	it("reports a failing list as an error, not an empty catalog", async () => {
+		const { frames } = await dispatch(execFrame.listMcp(), {
+			execHandlers: {
+				listMcpResources: async () => {
+					throw new Error("registry unavailable");
 				},
 			},
-		);
-		expect(sawFilter).toBe("issues");
+		});
+		const { error } = pick(answer(frames, "listMcpResourcesExecResult").result, "error");
+		expect(error).toContain("registry unavailable");
+	});
+
+	it.each([
+		["listing", execFrame.listMcp()],
+		["read", execFrame.readMcp({ server: "docs", uri: "docs://readme" })],
+	])("leaves no block for a %s no handler answered", async (_label, message) => {
+		// The no-handler fallback is fixed: nothing executed, so a block would claim work that never happened.
+		const { output, results } = await dispatch(message);
+		expect(toolBlocks(output)).toHaveLength(0);
+		expect(results).toHaveLength(0);
 	});
 
 	it("answers a read with the host's text content", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, { server: "docs", uri: "docs://readme" }),
-			}),
-			{
-				execHandlers: {
-					readMcpResource: async ({ uri }) => ({ uri, mimeType: "text/markdown", text: "# Title" }),
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "readMcpResourceExecResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.content).toEqual({ case: "text", value: "# Title" });
+		const { frames } = await dispatch(execFrame.readMcp({ server: "docs", uri: "docs://readme" }), {
+			execHandlers: { readMcpResource: async ({ uri }) => ({ uri, mimeType: "text/markdown", text: "# Title" }) },
+		});
+		const { content } = pick(answer(frames, "readMcpResourceExecResult").result, "success");
+		expect(content).toEqual({ case: "text", value: "# Title" });
 	});
 
-	it("forwards a download request and answers with the path, not the content", async () => {
-		// `download_path` is a different contract: the host writes the resource
-		// to that workspace-relative path and the model is told where it landed.
-		// Returning content anyway would put the payload back in context, which
-		// is exactly what the download mode exists to avoid.
+	it("forwards a download request, answers with the path only, and records a paired block", async () => {
+		// The host writes the resource to that path; returning content anyway would put the payload
+		// back in context, which download mode exists to avoid.
 		let sawDownloadPath: string | undefined;
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, {
-					server: "files",
-					uri: "files://logo",
-					downloadPath: "assets/logo.png",
-				}),
-			}),
+		const { frames, output, results } = await dispatch(
+			execFrame.readMcp({ server: "docs", uri: "docs://readme", downloadPath: "assets/readme.md" }),
 			{
 				execHandlers: {
 					readMcpResource: async ({ uri, downloadPath }) => {
 						sawDownloadPath = downloadPath;
-						// A host that also has the bytes on hand must still not have
-						// them forwarded: the download path is the whole answer.
-						return { uri, mimeType: "image/png", downloadPath, text: "inline payload" };
+						return { uri, mimeType: "text/markdown", downloadPath, text: "inline payload" };
 					},
 				},
 			},
 		);
-		expect(sawDownloadPath).toBe("assets/logo.png");
-		const answer = soleResult(frames);
-		if (answer.case !== "readMcpResourceExecResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.downloadPath).toBe("assets/logo.png");
-		expect(answer.value.result.value.content.case).toBeUndefined();
-	});
-
-	it("distinguishes a missing resource from a failing host", async () => {
-		// `null` is "no such server or uri", which is `not_found`. A throw is a
-		// real failure and must not masquerade as a missing resource — the model
-		// would retry a different uri instead of surfacing the fault.
-		const missing = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, { server: "docs", uri: "docs://gone" }),
-			}),
-			{ execHandlers: { readMcpResource: async () => null } },
-		);
-		const missingAnswer = soleResult(missing.frames);
-		if (missingAnswer.case !== "readMcpResourceExecResult") throw new Error(`got ${missingAnswer.case}`);
-		expect(missingAnswer.value.result.case).toBe("notFound");
-
-		const broken = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, { server: "docs", uri: "docs://readme" }),
-			}),
+		expect(sawDownloadPath).toBe("assets/readme.md");
+		const success = pick(answer(frames, "readMcpResourceExecResult").result, "success");
+		expect(success.downloadPath).toBe("assets/readme.md");
+		expect(success.content.case).toBeUndefined();
+		// Not `read`: the name drives rendering and prune semantics.
+		const blocks = toolBlocks(output);
+		expect(blocks).toMatchObject([
 			{
-				execHandlers: {
-					readMcpResource: async () => {
-						throw new Error("server disconnected");
-					},
-				},
+				name: "read_mcp_resource",
+				arguments: { server: "docs", uri: "docs://readme", download_path: "assets/readme.md" },
 			},
-		);
-		const brokenAnswer = soleResult(broken.frames);
-		if (brokenAnswer.case !== "readMcpResourceExecResult") throw new Error(`got ${brokenAnswer.case}`);
-		if (brokenAnswer.value.result.case !== "error") throw new Error(`got ${brokenAnswer.value.result.case}`);
-		expect(brokenAnswer.value.result.value.error).toContain("server disconnected");
-	});
-
-	it("records a resource read as a paired transcript block", async () => {
-		// The read runs locally and, in download mode, writes a workspace file.
-		// An exec frame with no synthesized block is invisible in the UI, and an
-		// unpaired call is stripped by `buildSessionContext` — taking the whole
-		// interaction out of every rebuilt transcript.
-		const { output, results } = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, {
-					server: "docs",
-					uri: "docs://readme",
-					downloadPath: "assets/readme.md",
-				}),
-			}),
-			{
-				execHandlers: {
-					readMcpResource: async ({ uri, downloadPath }) => ({ uri, mimeType: "text/markdown", downloadPath }),
-				},
-			},
-		);
-
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
-		expect(blocks).toHaveLength(1);
-		// Not `read`: this is a remote MCP operation, and the name drives
-		// rendering and prune semantics.
-		expect(blocks[0].name).toBe("read_mcp_resource");
-		expect(blocks[0].arguments).toEqual({
-			server: "docs",
-			uri: "docs://readme",
-			download_path: "assets/readme.md",
-		});
-		// Paired under the same id, and a success is not filed as a failure.
-		expect(results.map(r => r.toolCallId)).toEqual([blocks[0].id]);
-		expect(results[0].isError).toBe(false);
-		expect(results[0].content).toEqual([{ type: "text", text: "Downloaded docs://readme to assets/readme.md" }]);
-	});
-
-	it("pairs a failed resource read as an error, still under one block", async () => {
-		// A refused download (no write grant, a path outside the workspace) and
-		// a dead server both land here. The block must resolve — an unpaired
-		// call strips the interaction — and must resolve as an error, or the
-		// transcript shows a read that never happened as having succeeded.
-		const { output, results } = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, { server: "docs", uri: "docs://readme" }),
-			}),
-			{
-				execHandlers: {
-					readMcpResource: async () => {
-						throw new Error("Refusing to download outside the workspace: ../escape");
-					},
-				},
-			},
-		);
-
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
-		expect(blocks).toHaveLength(1);
-		expect(results.map(r => r.toolCallId)).toEqual([blocks[0].id]);
-		expect(results[0].isError).toBe(true);
-		expect(results[0].content).toEqual([
-			{ type: "text", text: "Refusing to download outside the workspace: ../escape" },
+		]);
+		expect(results).toMatchObject([
+			{ toolCallId: blocks[0].id, isError: false, content: text("Downloaded docs://readme to assets/readme.md") },
 		]);
 	});
 
-	it("leaves no block when no handler ran", async () => {
-		// Without a handler the frame is answered from a fixed `not_found` and
-		// nothing executed, so a block would claim work that never happened.
-		const { output, results } = await dispatchExec(
-			buildExecMessage({
-				case: "readMcpResourceExecArgs",
-				value: create(ReadMcpResourceExecArgsSchema, { server: "docs", uri: "docs://readme" }),
-			}),
-		);
-		expect(output.content.filter(block => block.type === "toolCall")).toHaveLength(0);
-		expect(results).toHaveLength(0);
-	});
+	it("distinguishes a missing resource from a failing host, pairing the failure as an error", async () => {
+		// `null` is not_found; a throw is a real failure the model must not retry as a different uri.
+		const missing = await dispatch(execFrame.readMcp({ server: "docs", uri: "docs://gone" }), {
+			execHandlers: { readMcpResource: async () => null },
+		});
+		expect(answer(missing.frames, "readMcpResourceExecResult").result.case).toBe("notFound");
 
-	it("records a handled listing as a block with a paired result", async () => {
-		// The model consumes this catalog: without a block and a paired result
-		// the listing is invisible in the UI and stripped from rebuilt history.
-		const { output, results } = await dispatchExec(
-			buildExecMessage({
-				case: "listMcpResourcesExecArgs",
-				value: create(ListMcpResourcesExecArgsSchema, { server: "docs" }),
-			}),
-			{
-				execHandlers: {
-					listMcpResources: async () => [
-						{ uri: "docs://readme", name: "README", mimeType: "text/markdown", server: "docs" },
-					],
+		const reason = "Refusing to download outside the workspace: ../escape";
+		const broken = await dispatch(execFrame.readMcp({ server: "docs", uri: "docs://readme" }), {
+			execHandlers: {
+				readMcpResource: async () => {
+					throw new Error(reason);
 				},
 			},
-		);
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
+		});
+		expect(pick(answer(broken.frames, "readMcpResourceExecResult").result, "error").error).toContain(reason);
+		const blocks = toolBlocks(broken.output);
 		expect(blocks).toHaveLength(1);
-		expect(blocks[0].name).toBe("list_mcp_resources");
-		expect(results.map(r => r.toolCallId)).toEqual([blocks[0].id]);
-		expect(results[0].isError).toBe(false);
-	});
-
-	it("leaves no block for a listing no handler answered", async () => {
-		// The no-handler fallback is a fixed empty catalog: nothing executed, so
-		// a block would claim work that never happened.
-		const { output, results } = await dispatchExec(
-			buildExecMessage({ case: "listMcpResourcesExecArgs", value: create(ListMcpResourcesExecArgsSchema, {}) }),
-		);
-		expect(output.content.filter(block => block.type === "toolCall")).toHaveLength(0);
-		expect(results).toHaveLength(0);
-	});
-
-	it("reports a failing list as an error, not an empty catalog", async () => {
-		// An empty success says "asked, none exist" — a lie when the lookup
-		// failed, and one the model cannot retry.
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "listMcpResourcesExecArgs", value: create(ListMcpResourcesExecArgsSchema, {}) }),
-			{
-				execHandlers: {
-					listMcpResources: async () => {
-						throw new Error("registry unavailable");
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "listMcpResourcesExecResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "error") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.error).toContain("registry unavailable");
+		expect(broken.results).toMatchObject([{ toolCallId: blocks[0].id, isError: true, content: text(reason) }]);
 	});
 });
 
-describe("Cursor modern exec frames: status and precheck answers", () => {
-	it("reports NOT_FOUND for force-background requests, since nothing runs in the background", async () => {
-		const shell = await dispatchExec(
-			buildExecMessage({
-				case: "forceBackgroundShellArgs",
-				value: create(ForceBackgroundShellArgsSchema, { toolCallId: "c1" }),
-			}),
-		);
-		const shellAnswer = soleResult(shell.frames);
-		if (shellAnswer.case !== "forceBackgroundShellResult") throw new Error(`got ${shellAnswer.case}`);
-		expect(shellAnswer.value.status).toBe(ForceBackgroundShellStatus.NOT_FOUND);
-
-		const subagent = await dispatchExec(
-			buildExecMessage({
+describe("Cursor modern exec frames: status, precheck and hook answers", () => {
+	it.each<[ExecMessage, object]>([
+		// Nothing runs in the background.
+		[
+			{ case: "forceBackgroundShellArgs", value: create(ForceBackgroundShellArgsSchema, { toolCallId: "c1" }) },
+			{ case: "forceBackgroundShellResult", value: { status: ForceBackgroundShellStatus.NOT_FOUND } },
+		],
+		[
+			{
 				case: "forceBackgroundSubagentArgs",
 				value: create(ForceBackgroundSubagentArgsSchema, { toolCallId: "c1" }),
-			}),
-		);
-		const subagentAnswer = soleResult(subagent.frames);
-		if (subagentAnswer.case !== "forceBackgroundSubagentResult") throw new Error(`got ${subagentAnswer.case}`);
-		expect(subagentAnswer.value.status).toBe(ForceBackgroundSubagentStatus.NOT_FOUND);
-	});
-
-	it("declines every allowlist precheck, since no allowlist is configured", async () => {
-		// `true` here would grant an approval bypass that was never configured.
-		const shell = await dispatchExec(
-			buildExecMessage({
+			},
+			{ case: "forceBackgroundSubagentResult", value: { status: ForceBackgroundSubagentStatus.NOT_FOUND } },
+		],
+		// `true` would grant an approval bypass that was never configured.
+		[
+			{
 				case: "shellAllowlistPrecheckArgs",
 				value: create(ShellAllowlistPrecheckArgsSchema, { command: "rm -rf /", workingDirectory: "/" }),
-			}),
-		);
-		const shellAnswer = soleResult(shell.frames);
-		if (shellAnswer.case !== "shellAllowlistPrecheckResult") throw new Error(`got ${shellAnswer.case}`);
-		expect(shellAnswer.value.allowlisted).toBe(false);
-
-		const mcp = await dispatchExec(
-			buildExecMessage({
+			},
+			{ case: "shellAllowlistPrecheckResult", value: { allowlisted: false } },
+		],
+		[
+			{
 				case: "mcpAllowlistPrecheckArgs",
 				value: create(McpAllowlistPrecheckArgsSchema, { providerIdentifier: "pi-agent", toolName: "task" }),
-			}),
-		);
-		const mcpAnswer = soleResult(mcp.frames);
-		if (mcpAnswer.case !== "mcpAllowlistPrecheckResult") throw new Error(`got ${mcpAnswer.case}`);
-		expect(mcpAnswer.value.allowlisted).toBe(false);
-
-		const web = await dispatchExec(
-			buildExecMessage({
-				case: "webFetchAllowlistPrecheckArgs",
-				value: create(WebFetchAllowlistPrecheckArgsSchema, { url: "https://example.com" }),
-			}),
-		);
-		const webAnswer = soleResult(web.frames);
-		if (webAnswer.case !== "webFetchAllowlistPrecheckResult") throw new Error(`got ${webAnswer.case}`);
-		expect(webAnswer.value.allowlisted).toBe(false);
-	});
-});
-
-describe("Cursor modern exec frames: hooks", () => {
-	it("answers a hook query with the matching response case and an empty payload", async () => {
-		// The request and response oneofs are parallel; a response of the wrong
-		// case is read as a different hook entirely.
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "executeHookArgs",
-				value: create(ExecuteHookArgsSchema, {
-					request: create(ExecuteHookRequestSchema, {
-						request: { case: "postToolUse", value: create(PostToolUseRequestQuerySchema, {}) },
-					}),
-				}),
-			}),
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "executeHookResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.response?.response.case).toBe("postToolUse");
-		if (answer.value.response?.response.case !== "postToolUse") throw new Error("unreachable");
-		// Every field is optional; this client runs no hooks, so it contributes none.
-		expect(answer.value.response.response.value.additionalContext).toBeUndefined();
-	});
-
-	it("maps every modelled hook request onto its parallel response case", async () => {
-		// The request and response oneofs are parallel by field number. A single
-		// mis-wired branch answers a different hook than the one asked, which the
-		// server reads as a stalled or misrouted hook — invisible unless every
-		// variant is exercised.
-		const requestCases = [
-			"preCompact",
-			"subagentStart",
-			"subagentStop",
-			"preToolUse",
-			"postToolUse",
-			"postToolUseFailure",
-			"beforeSubmitPrompt",
-			"afterAgentResponse",
-			"afterAgentThought",
-			"stop",
-		] as const;
-
-		for (const requestCase of requestCases) {
-			const request = create(ExecuteHookRequestSchema, {
-				request: { case: requestCase, value: {} },
-			} as never);
-			const { frames } = await dispatchExec(
-				buildExecMessage({ case: "executeHookArgs", value: create(ExecuteHookArgsSchema, { request }) }),
-			);
-
-			const answer = soleResult(frames);
-			if (answer.case !== "executeHookResult") throw new Error(`${requestCase}: got ${answer.case}`);
-			expect(answer.value.response?.response.case).toBe(requestCase);
-		}
-	});
-
-	it("throws for a hook request whose case this build does not model", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "executeHookArgs",
-				value: create(ExecuteHookArgsSchema, { request: create(ExecuteHookRequestSchema, {}) }),
-			}),
-		);
-
-		const control = frames[0].message;
-		if (control.case !== "execClientControlMessage") throw new Error(`got ${control.case}`);
-		expect(control.value.message.case).toBe("throw");
-		if (control.value.message.case !== "throw") throw new Error("unreachable");
-		expect(control.value.message.value.errorCode).toBe("unknown_hook_request");
-	});
-});
-
-describe("Cursor modern exec frames: MCP state", () => {
-	it("regroups the advertised tool catalog by provider identifier", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "mcpStateExecArgs", value: create(McpStateExecArgsSchema, {}) }),
+			},
+			{ case: "mcpAllowlistPrecheckResult", value: { allowlisted: false } },
+		],
+		[
 			{
-				requestContextTools: [
-					mcpTool("task", "pi-agent"),
-					mcpTool("hub", "pi-agent"),
-					mcpTool("mcp__fixture_report", "fixture"),
-				],
+				case: "webFetchAllowlistPrecheckArgs",
+				value: create(WebFetchAllowlistPrecheckArgsSchema, { url: "https://x.y" }),
 			},
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpStateExecResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error("expected success");
-		const servers = answer.value.result.value.servers;
-		expect(servers.map(server => server.serverIdentifier).sort()).toEqual(["fixture", "pi-agent"]);
-		const piAgent = servers.find(server => server.serverIdentifier === "pi-agent");
-		expect(piAgent?.tools.map(t => t.name)).toEqual(["task", "hub"]);
+			{ case: "webFetchAllowlistPrecheckResult", value: { allowlisted: false } },
+		],
+	])("answers %#: %o", async (message, expected) => {
+		expect(soleResult((await dispatch(message)).frames)).toMatchObject(expected);
 	});
 
-	it("restricts the answer to the requested server identifiers", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "mcpStateExecArgs",
-				value: create(McpStateExecArgsSchema, { serverIdentifiers: ["fixture"] }),
-			}),
-			{ requestContextTools: [mcpTool("task", "pi-agent"), mcpTool("mcp__fixture_report", "fixture")] },
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpStateExecResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error("expected success");
-		expect(answer.value.result.value.servers.map(s => s.serverIdentifier)).toEqual(["fixture"]);
+	it.each([
+		"preCompact",
+		"subagentStart",
+		"subagentStop",
+		"preToolUse",
+		"postToolUse",
+		"postToolUseFailure",
+		"beforeSubmitPrompt",
+		"afterAgentResponse",
+		"afterAgentThought",
+		"stop",
+	] as const)("maps hook request %s onto its parallel response case with an empty payload", async requestCase => {
+		// The oneofs are parallel by field number; a mis-wired branch answers a different hook.
+		const request = create(ExecuteHookRequestSchema, { request: { case: requestCase, value: {} } } as never);
+		const { frames } = await dispatch({ case: "executeHookArgs", value: create(ExecuteHookArgsSchema, { request }) });
+		const response = answer(frames, "executeHookResult").response?.response;
+		expect(response?.case).toBe(requestCase);
+		// This client runs no hooks, so it contributes no context.
+		expect((response?.value as { additionalContext?: string } | undefined)?.additionalContext).toBeUndefined();
 	});
-});
 
-describe("Cursor modern exec frames: redacted read", () => {
-	it("refuses redactedRead rather than serving the unredacted file", async () => {
-		// The frame exists so the client can strip secrets first. No redaction is
-		// implemented, so answering with a plain read would leak exactly what the
-		// frame withholds.
-		const readHandler: CursorExecHandlers = {
-			async read() {
-				return toolResult("SECRET=hunter2");
-			},
+	it("regroups the advertised MCP catalog by provider, restricted to requested servers", async () => {
+		const requestContextTools = [
+			mcpTool("task", "pi-agent"),
+			mcpTool("hub", "pi-agent"),
+			mcpTool("report", "fixture"),
+		];
+		const state = async (serverIdentifiers: string[]) => {
+			const { frames } = await dispatch(
+				{ case: "mcpStateExecArgs", value: create(McpStateExecArgsSchema, { serverIdentifiers }) },
+				{ requestContextTools },
+			);
+			return pick(answer(frames, "mcpStateExecResult").result, "success").servers;
 		};
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "redactedReadArgs",
-				value: create(ReadArgsSchema, { path: "/repo/.env", toolCallId: "c1" }),
-			}),
-			{ execHandlers: readHandler },
-		);
+		const all = await state([]);
+		expect(all.map(server => server.serverIdentifier).sort()).toEqual(["fixture", "pi-agent"]);
+		expect(all.find(server => server.serverIdentifier === "pi-agent")?.tools.map(t => t.name)).toEqual([
+			"task",
+			"hub",
+		]);
+		expect((await state(["fixture"])).map(s => s.serverIdentifier)).toEqual(["fixture"]);
+	});
 
-		const answer = soleResult(frames);
-		if (answer.case !== "redactedReadResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("error");
-		if (answer.value.result.case !== "error") throw new Error("unreachable");
-		expect(answer.value.result.value.error).toContain("redaction");
-		expect(JSON.stringify(answer.value)).not.toContain("hunter2");
+	it("refuses redactedRead rather than serving the unredacted file", async () => {
+		// No redaction is implemented, so a plain read would leak exactly what the frame withholds.
+		const { frames } = await dispatch(
+			{ case: "redactedReadArgs", value: create(ReadArgsSchema, { path: "/repo/.env", toolCallId: "c1" }) },
+			{ execHandlers: { read: async () => toolResult("SECRET=hunter2") } },
+		);
+		const result = answer(frames, "redactedReadResult");
+		expect(pick(result.result, "error").error).toContain("redaction");
+		expect(JSON.stringify(result)).not.toContain("hunter2");
 	});
 });
 
 describe("Cursor modern exec frames: Pi tools", () => {
-	it("round-trips piRead through its handler into a typed success", async () => {
-		const { frames, output, results } = await dispatchExec(
-			buildExecMessage({
-				case: "piReadArgs",
-				value: create(PiReadExecArgsSchema, { path: "/repo/a.ts", offset: 5, limit: 20 }),
-			}),
+	it("round-trips piRead through its handler under a minted id, displaying the composed selector", async () => {
+		let mintedId = "";
+		const { frames, output, results } = await dispatch(
+			{ case: "piReadArgs", value: create(PiReadExecArgsSchema, { path: "/repo/a.ts", offset: 5, limit: 20 }) },
 			{
 				execHandlers: {
 					async piRead(call) {
-						expect(call.args.path).toBe("/repo/a.ts");
-						expect(call.args.offset).toBe(5);
+						expect(call.args).toMatchObject({ path: "/repo/a.ts", offset: 5 });
 						// The Pi frames carry no tool_call_id; the dispatcher mints one.
-						expect(call.toolCallId).toBeTruthy();
-						// Like the real bridge, the handler files its result under the id
-						// it was handed.
+						mintedId = call.toolCallId;
 						return toolResult("line one\nline two", { toolCallId: call.toolCallId, toolName: "read" });
 					},
 				},
 			},
 		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "piReadResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error("expected success");
-		expect(answer.value.result.value.output).toBe("line one\nline two");
-
-		// The synthesized block and its paired result must share the minted id, or
-		// the call is stripped as dangling on replay.
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
-		expect(blocks).toHaveLength(1);
-		expect(blocks[0].name).toBe("read");
-		expect(results.map(r => r.toolCallId)).toEqual([blocks[0].id]);
-		// The displayed args must be the operation that actually runs. The bridge
-		// composes offset/limit into `read`'s `:raw:N+K` selector, so a block
-		// showing the bare path claims a whole-file read that never happened.
-		expect(blocks[0].arguments).toEqual({ path: "/repo/a.ts:raw:5+20" });
+		expect(mintedId).toBeTruthy();
+		expect(pick(answer(frames, "piReadResult").result, "success").output).toBe("line one\nline two");
+		// Block and result share the minted id, or the call is stripped as dangling; the displayed args
+		// are the `:raw:N+K` selector that actually runs, not a whole-file read.
+		expect(toolBlocks(output)).toMatchObject([
+			{ id: mintedId, name: "read", arguments: { path: "/repo/a.ts:raw:5+20" } },
+		]);
+		expect(results.map(r => r.toolCallId)).toEqual([mintedId]);
 	});
 
 	it("maps a failing Pi handler onto the frame's own error variant", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piReadArgs", value: create(PiReadExecArgsSchema, { path: "/nope" }) }),
+		const { frames } = await dispatch(
+			{ case: "piReadArgs", value: create(PiReadExecArgsSchema, { path: "/nope" }) },
 			{
 				execHandlers: {
-					async piRead(call) {
-						return toolResult("ENOENT: /nope", { isError: true, toolCallId: call.toolCallId });
-					},
+					piRead: async call => toolResult("ENOENT: /nope", { isError: true, toolCallId: call.toolCallId }),
 				},
 			},
 		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "piReadResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "error") throw new Error("expected error");
-		expect(answer.value.result.value.error).toBe("ENOENT: /nope");
+		expect(pick(answer(frames, "piReadResult").result, "error").error).toBe("ENOENT: /nope");
 	});
 
-	it("rejects a Pi frame with no handler installed instead of faking a success", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piGrepArgs", value: create(PiGrepExecArgsSchema, { pattern: "foo" }) }),
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "piGrepResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("error");
+	// Without a handler nothing may fake a success. Edit and write model refusal separately from
+	// failure: a denial answered as `error` invites a retry of an operation that was never permitted.
+	it.each<[ExecMessage, string, string]>([
+		[execFrame.piGrep({ pattern: "foo" }), "piGrepResult", "error"],
+		[execFrame.piEdit("/a.ts", "x", "y"), "piEditResult", "rejected"],
+		[execFrame.piWrite(), "piWriteResult", "rejected"],
+	])("answers an unhandled Pi frame %#: %s as %s", async (message, answerCase, resultCase) => {
+		const { frames } = await dispatch(message);
+		expect(soleResult(frames)).toMatchObject({ case: answerCase, value: { result: { case: resultCase } } });
 	});
 
-	it("answers an unavailable edit or write with the protocol's rejected variant", async () => {
-		// These two results model refusal and failure as separate oneof cases.
-		// A denial answered as `error` reads as "the tool ran and broke", which
-		// invites a retry of an operation that was never permitted.
-		const edit = soleResult(
-			(
-				await dispatchExec(
-					buildExecMessage({
-						case: "piEditArgs",
-						value: create(PiEditExecArgsSchema, {
-							path: "/a.ts",
-							edits: [create(PiEditReplacementSchema, { oldText: "x", newText: "y" })],
-						}),
-					}),
-				)
-			).frames,
-		);
-		if (edit.case !== "piEditResult") throw new Error(`got ${edit.case}`);
-		expect(edit.value.result.case).toBe("rejected");
-
-		const write = soleResult(
-			(
-				await dispatchExec(
-					buildExecMessage({
-						case: "piWriteArgs",
-						value: create(PiWriteExecArgsSchema, { path: "/a.ts", content: "x" }),
-					}),
-				)
-			).frames,
-		);
-		if (write.case !== "piWriteResult") throw new Error(`got ${write.case}`);
-		expect(write.value.result.case).toBe("rejected");
-	});
-
-	it("carries a truncation summary onto the Pi success payload", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piBashArgs", value: create(PiBashExecArgsSchema, { command: "yes" }) }),
+	it.each<[string, ExecMessage, object, object | undefined, object?]>([
+		[
+			"a top-level truncation summary",
+			execFrame.piBash("yes"),
 			{
-				execHandlers: {
-					async piBash() {
-						return toolResult("out", {
-							details: {
-								truncation: {
-									truncated: true,
-									truncatedBy: "lines",
-									totalLines: 5000,
-									outputLines: 300,
-									outputBytes: 4096,
-								},
-							},
-						});
-					},
+				truncation: {
+					truncated: true,
+					truncatedBy: "lines",
+					totalLines: 5000,
+					outputLines: 300,
+					outputBytes: 4096,
 				},
 			},
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "piBashResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error("expected success");
-		expect(answer.value.result.value.truncation?.truncated).toBe(true);
-		expect(answer.value.result.value.truncation?.truncatedBy).toBe("lines");
-		expect(answer.value.result.value.truncation?.totalLines).toBe(5000);
+			{ truncated: true, truncatedBy: "lines", totalLines: 5000 },
+		],
+		// Real Bash results file `TruncationMeta` here, with no `truncated` flag: presence is the signal.
+		[
+			"the details.meta.truncation shape",
+			execFrame.piBash("yes"),
+			{ meta: { truncation: { direction: "head", truncatedBy: "bytes", totalLines: 5000, outputBytes: 4096 } } },
+			{ truncated: true, truncatedBy: "bytes", totalLines: 5000, outputBytes: 4096 },
+		],
+		// A zeroed optional message would claim the output was trimmed to nothing.
+		[
+			"an untruncated bash run",
+			execFrame.piBash("echo hi"),
+			{ truncation: { truncated: false, totalLines: 1 } },
+			undefined,
+		],
+		// `GrepTool` folds its internal cap into the flat `details.truncated` alone.
+		[
+			"the native grep backend's cap",
+			execFrame.piGrep({ pattern: "hit" }),
+			{ truncated: true },
+			{ truncated: true, truncatedBy: "matches" },
+		],
+		["an uncapped grep", execFrame.piGrep({ pattern: "hit" }), { truncated: false }, undefined],
+		// `perFileLimitReached` already reports the cap with its count; a second record says two caps fired.
+		[
+			"a grep cap that reported itself",
+			execFrame.piGrep({ pattern: "hit" }),
+			{ truncated: true, perFileLimitReached: 20 },
+			undefined,
+			{ matchLimitReached: 20 },
+		],
+	])("carries truncation for %s", async (_label, message, details, truncation, extra) => {
+		const handler = async () => toolResult("out", { details });
+		const { frames } = await dispatch(message, { execHandlers: { piBash: handler, piGrep: handler } });
+		const result = soleResult(frames);
+		if (result.case !== "piBashResult" && result.case !== "piGrepResult") throw new Error(`got ${result.case}`);
+		const success = pick(result.value.result, "success");
+		if (truncation) expect(success.truncation).toMatchObject(truncation);
+		else expect(success.truncation).toBeUndefined();
+		if (extra) expect(success).toMatchObject(extra);
 	});
 
-	it("reads truncation from the `details.meta.truncation` shape real Bash results use", async () => {
-		// `BashTool` files its summary under `details.meta.truncation`
-		// (`TruncationMeta`), which carries no `truncated` flag — its presence is
-		// the signal. Reading only the top-level `TruncationResult` shape handed
-		// Cursor clipped output with no notice that it was clipped.
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piBashArgs", value: create(PiBashExecArgsSchema, { command: "yes" }) }),
-			{
-				execHandlers: {
-					async piBash() {
-						return toolResult("out", {
-							details: {
-								meta: {
-									truncation: {
-										direction: "head",
-										truncatedBy: "bytes",
-										totalLines: 5000,
-										totalBytes: 120000,
-										outputLines: 300,
-										outputBytes: 4096,
-									},
-								},
-							},
-						});
-					},
+	it("passes edit replacements through, surfaces diff/patch, and displays the local edit schema", async () => {
+		const { frames, output } = await dispatch(execFrame.piEdit("/repo/a.ts", "before", "after"), {
+			execHandlers: {
+				async piEdit(call) {
+					expect(call.args.edits[0].oldText).toBe("before");
+					return toolResult("edited", { details: { diff: "-before\n+after", patch: "@@" } });
 				},
 			},
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "piBashResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error("expected success");
-		expect(answer.value.result.value.truncation?.truncated).toBe(true);
-		expect(answer.value.result.value.truncation?.truncatedBy).toBe("bytes");
-		expect(answer.value.result.value.truncation?.totalLines).toBe(5000);
-		expect(answer.value.result.value.truncation?.outputBytes).toBe(4096);
+		});
+		expect(pick(answer(frames, "piEditResult").result, "success")).toMatchObject({
+			diff: "-before\n+after",
+			patch: "@@",
+		});
+		// Any other schema renders empty edits in the rebuilt transcript.
+		expect(toolBlocks(output)).toMatchObject([
+			{ name: "edit", arguments: { path: "/repo/a.ts", old_string: "before", new_string: "after" } },
+		]);
 	});
 
-	it("omits truncation entirely when nothing was truncated", async () => {
-		// `optional PiTruncation` — a zeroed message would claim the output was
-		// trimmed to nothing.
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piBashArgs", value: create(PiBashExecArgsSchema, { command: "echo hi" }) }),
-			{
-				execHandlers: {
-					async piBash() {
-						return toolResult("hi", { details: { truncation: { truncated: false, totalLines: 1 } } });
-					},
-				},
-			},
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "piBashResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error("expected success");
-		expect(answer.value.result.value.truncation).toBeUndefined();
-	});
-
-	it("passes edit replacements through to the handler and surfaces diff/patch", async () => {
-		const { frames, output } = await dispatchExec(
-			buildExecMessage({
-				case: "piEditArgs",
-				value: create(PiEditExecArgsSchema, {
-					path: "/repo/a.ts",
-					edits: [create(PiEditReplacementSchema, { oldText: "before", newText: "after" })],
-				}),
-			}),
-			{
-				execHandlers: {
-					async piEdit(call) {
-						expect(call.args.edits[0].oldText).toBe("before");
-						return toolResult("edited", { details: { diff: "-before\n+after", patch: "@@" } });
-					},
-				},
-			},
-		);
-
-		const answer = soleResult(frames);
-		if (answer.case !== "piEditResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error("expected success");
-		expect(answer.value.result.value.diff).toBe("-before\n+after");
-		expect(answer.value.result.value.patch).toBe("@@");
-
-		// The synthesized display block must use the local edit tool's replace
-		// schema, or the rebuilt transcript renders empty edits.
-		const block = output.content.find((b): b is ToolCallState => b.type === "toolCall");
-		expect(block?.name).toBe("edit");
-		expect(block?.arguments).toEqual({ path: "/repo/a.ts", old_string: "before", new_string: "after" });
-	});
-
-	it("answers each remaining Pi frame with a populated success payload", async () => {
-		// The outer result case alone is not proof: an unset inner oneof reads as
-		// "the tool ran and produced nothing", and dropped output or limit
-		// metadata is invisible at the discriminator level.
+	it.each<[ExecMessage, string, object]>([
+		[execFrame.piWrite(), "piWriteResult", { output: "wrote" }],
+		[
+			execFrame.piGrep({ pattern: "hit" }),
+			"piGrepResult",
+			{ output: "a.ts:1:hit", matchLimitReached: 20, linesTruncated: true },
+		],
+		[
+			{ case: "piFindArgs", value: create(PiFindExecArgsSchema, { pattern: "*.ts" }) },
+			"piFindResult",
+			{ output: "a.ts", resultLimitReached: 200 },
+		],
+		[
+			{ case: "piLsArgs", value: create(PiLsExecArgsSchema, {}) },
+			"piLsResult",
+			{ output: "a.ts\nb.ts", entryLimitReached: 500 },
+		],
+	])("answers Pi frame %#: %s with a populated success payload", async (message, answerCase, success) => {
+		// An unset inner oneof or dropped limit metadata is invisible at the discriminator level.
 		const handlers: CursorExecHandlers = {
-			async piWrite() {
-				return toolResult("wrote");
-			},
-			async piGrep() {
-				return toolResult("a.ts:1:hit", { details: { perFileLimitReached: 20, linesTruncated: true } });
-			},
-			async piFind() {
-				return toolResult("a.ts", { details: { resultLimitReached: 200 } });
-			},
-			async piLs() {
-				return toolResult("a.ts\nb.ts", { details: { resultLimitReached: 500 } });
-			},
+			piWrite: async () => toolResult("wrote"),
+			piGrep: async () => toolResult("a.ts:1:hit", { details: { perFileLimitReached: 20, linesTruncated: true } }),
+			piFind: async () => toolResult("a.ts", { details: { resultLimitReached: 200 } }),
+			piLs: async () => toolResult("a.ts\nb.ts", { details: { resultLimitReached: 500 } }),
 		};
+		const { frames } = await dispatch(message, { execHandlers: handlers });
+		expect(soleResult(frames)).toMatchObject({
+			case: answerCase,
+			value: { result: { case: "success", value: success } },
+		});
+	});
 
-		const write = soleResult(
-			(
-				await dispatchExec(
-					buildExecMessage({
-						case: "piWriteArgs",
-						value: create(PiWriteExecArgsSchema, { path: "/a.ts", content: "x" }),
-					}),
-					{ execHandlers: handlers },
-				)
-			).frames,
-		);
-		if (write.case !== "piWriteResult") throw new Error(`got ${write.case}`);
-		if (write.value.result.case !== "success") throw new Error("expected success");
-		expect(write.value.result.value.output).toBe("wrote");
-
-		const grep = soleResult(
-			(
-				await dispatchExec(
-					buildExecMessage({ case: "piGrepArgs", value: create(PiGrepExecArgsSchema, { pattern: "hit" }) }),
-					{ execHandlers: handlers },
-				)
-			).frames,
-		);
-		if (grep.case !== "piGrepResult") throw new Error(`got ${grep.case}`);
-		if (grep.value.result.case !== "success") throw new Error("expected success");
-		expect(grep.value.result.value.output).toBe("a.ts:1:hit");
-		expect(grep.value.result.value.matchLimitReached).toBe(20);
-		expect(grep.value.result.value.linesTruncated).toBe(true);
-
-		const find = soleResult(
-			(
-				await dispatchExec(
-					buildExecMessage({ case: "piFindArgs", value: create(PiFindExecArgsSchema, { pattern: "*.ts" }) }),
-					{ execHandlers: handlers },
-				)
-			).frames,
-		);
-		if (find.case !== "piFindResult") throw new Error(`got ${find.case}`);
-		if (find.value.result.case !== "success") throw new Error("expected success");
-		expect(find.value.result.value.output).toBe("a.ts");
-		expect(find.value.result.value.resultLimitReached).toBe(200);
-
-		const ls = soleResult(
-			(
-				await dispatchExec(buildExecMessage({ case: "piLsArgs", value: create(PiLsExecArgsSchema, {}) }), {
-					execHandlers: handlers,
-				})
-			).frames,
-		);
-		if (ls.case !== "piLsResult") throw new Error(`got ${ls.case}`);
-		if (ls.value.result.case !== "success") throw new Error("expected success");
-		expect(ls.value.result.value.output).toBe("a.ts\nb.ts");
-		expect(ls.value.result.value.entryLimitReached).toBe(500);
+	it("records the scoped grep's context and cap in the synthesized call", async () => {
+		// Neither is expressible in the `grep` schema; omitting them replays a widened, capped search as plain grep.
+		const { output } = await dispatch(execFrame.piGrep({ pattern: "hit", context: 3, limit: 50 }), {
+			execHandlers: { piGrep: async () => toolResult("a.ts:1:hit") },
+		});
+		expect(toolBlocks(output)).toMatchObject([{ arguments: { pattern: "hit", context: 3, limit: 50 } }]);
 	});
 
 	it("serves miniSweAgentBash from the existing shell handler under its own frame", async () => {
-		// Frame 52 carries the same ShellArgs/ShellResult pair as `shellArgs`, so
-		// the shell handler answers it unchanged — under result field 55.
-		const { frames } = await dispatchExec(
-			buildExecMessage({
+		// Frame 52 carries the same ShellArgs/ShellResult pair as `shellArgs`, answered under result field 55.
+		const { frames } = await dispatch(
+			{
 				case: "miniSweAgentBashArgs",
 				value: create(ShellArgsSchema, { command: "echo hi", workingDirectory: "/repo", toolCallId: "c1" }),
-			}),
+			},
 			{
 				execHandlers: {
 					async shell(args) {
@@ -1379,521 +815,197 @@ describe("Cursor modern exec frames: Pi tools", () => {
 				},
 			},
 		);
-
-		const answer = soleResult(frames);
-		expect(answer.case).toBe("miniSweAgentBashResult");
-		if (answer.case !== "miniSweAgentBashResult") throw new Error("unreachable");
-		expect(answer.value.result.case).toBe("success");
+		expect(answer(frames, "miniSweAgentBashResult").result.case).toBe("success");
 	});
 });
 
 describe("Cursor modern exec frames: server-resolved tool calls leave a paired block", () => {
-	// `buildSessionContext` strips a `toolCall` with no matching `toolResult`,
-	// taking the whole interaction out of every rebuilt transcript. Both of these
-	// variants are refused, but a refusal still has to settle its block.
+	// `buildSessionContext` strips a `toolCall` with no matching `toolResult`, taking the whole
+	// interaction out of every rebuilt transcript. Resolved blocks get no agent-loop placeholder.
 
 	it("pairs the conversationSearch block the exec frame synthesizes", async () => {
-		const { output, results } = await dispatchExec(
-			buildExecMessage({
-				case: "conversationSearchArgs",
-				value: create(ConversationSearchArgsSchema, { query: "chess", toolCallId: "call-search-1", limit: 5 }),
-			}),
-		);
-
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
-		expect(blocks).toHaveLength(1);
-		expect(blocks[0]).toMatchObject({ id: "call-search-1", name: "search_conversations" });
-		// Resolved => agent-loop emits no placeholder, so the pair must come from here.
+		const { output, results } = await dispatch({
+			case: "conversationSearchArgs",
+			value: create(ConversationSearchArgsSchema, { query: "chess", toolCallId: "call-search-1", limit: 5 }),
+		});
+		const blocks = toolBlocks(output);
+		expect(blocks).toMatchObject([{ id: "call-search-1", name: "search_conversations" }]);
 		expect(blocks[0][kCursorExecResolved]).toBe(true);
-		expect(results.map(result => result.toolCallId)).toEqual(["call-search-1"]);
-		expect(results[0].isError).toBe(true);
+		expect(results.map(r => [r.toolCallId, r.isError])).toEqual([["call-search-1", true]]);
 	});
 
-	/**
-	 * Drive a streamed `connect_scm` pair through the interaction decoder.
-	 *
-	 * The `ToolCall` is built with the generated schema and re-decoded from its
-	 * own wire bytes, so the `target` / `result` oneofs carry the real
-	 * `{ case, value }` shape the server sends — a hand-shaped literal would
-	 * silently pass against a selector reading the wrong field.
-	 */
-	function runConnectScm(
-		args: { toolCallId?: string; repository?: { owner: string; repo: string } },
-		result: { case: "success" | "error" | "rejected"; value: Record<string, string> } | undefined,
-		options: { envelopeId?: string; completionCarriesCall?: boolean } = {},
-	): { output: AssistantMessage; results: ToolResultMessage[]; resultsAfterStart: number } {
-		const wire = create(ToolCallSchema, {
-			tool: {
-				case: "connectScmToolCall",
-				value: create(ConnectScmToolCallSchema, {
-					args: create(ConnectScmArgsSchema, {
-						toolCallId: args.toolCallId ?? "",
-						target: args.repository
-							? {
-									case: "github",
-									value: create(ConnectScmGithubSchema, {
-										repository: create(ConnectScmGithubRepositorySchema, args.repository),
-									}),
-								}
-							: { case: undefined },
-					}),
-					result: result
-						? create(ConnectScmResultSchema, {
-								result:
-									result.case === "success"
-										? { case: "success", value: create(ConnectScmSuccessSchema, {}) }
-										: result.case === "error"
-											? { case: "error", value: create(ConnectScmErrorSchema, result.value) }
-											: { case: "rejected", value: create(ConnectScmRejectedSchema, result.value) },
-							})
-						: undefined,
-				}),
-			},
-		});
-		const toolCall = fromBinary(ToolCallSchema, toBinary(ToolCallSchema, wire));
-
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const results: ToolResultMessage[] = [];
-		state.onToolResult = toolResultMessage => {
-			results.push(toolResultMessage);
-			return toolResultMessage;
-		};
-
-		const usage = { sawTokenDelta: false };
-		processInteractionUpdate(
-			{ message: { case: "toolCallStarted", value: { callId: options.envelopeId ?? "", toolCall } } },
-			output,
-			stream,
-			state,
-			usage,
-		);
-		const resultsAfterStart = results.length;
-		processInteractionUpdate(
-			{
-				message: {
-					case: "toolCallCompleted",
-					value: options.completionCarriesCall === false ? {} : { toolCall },
-				},
-			},
-			output,
-			stream,
-			state,
-			usage,
-		);
-		return { output, results, resultsAfterStart };
+	/** Start then complete one connect_scm call; returns the run and how many results the start alone paired. */
+	function connectScm(toolCall: ToolCall, envelopeId = "", completionCarriesCall = true) {
+		const run = interaction();
+		run.send("toolCallStarted", { callId: envelopeId, toolCall });
+		const resultsAfterStart = run.results.length;
+		run.send("toolCallCompleted", completionCarriesCall ? { toolCall } : {});
+		return { ...run, resultsAfterStart };
 	}
 
-	function soleBlock(output: AssistantMessage): ToolCallState {
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
-		expect(blocks).toHaveLength(1);
-		return blocks[0];
-	}
-
-	it("reads the connectScm repository out of the target oneof, not a flat field", async () => {
-		const { output, results } = runConnectScm(
-			{ toolCallId: "call-scm-1", repository: { owner: "can1357", repo: "oh-my-pi" } },
-			{ case: "success", value: {} },
+	it("reads the connectScm repository out of the target oneof, not a flat field", () => {
+		const { output, results } = connectScm(
+			scmCall("call-scm-1", { repo: ["can1357", "oh-my-pi"], result: scmSuccess }),
 		);
-
-		const block = soleBlock(output);
-		expect(block).toMatchObject({
-			id: "call-scm-1",
-			name: "connect_scm",
-			arguments: { owner: "can1357", repo: "oh-my-pi" },
-		});
-		// Resolved => agent-loop runs no local tool, so the decoder owes the pair.
-		expect(block[kCursorExecResolved]).toBe(true);
-		expect(results.map(result => result.toolCallId)).toEqual(["call-scm-1"]);
+		const blocks = toolBlocks(output);
+		expect(blocks).toMatchObject([
+			{ id: "call-scm-1", name: "connect_scm", arguments: { owner: "can1357", repo: "oh-my-pi" } },
+		]);
+		expect(blocks[0][kCursorExecResolved]).toBe(true);
+		expect(results.map(r => r.toolCallId)).toEqual(["call-scm-1"]);
 	});
 
-	it("settles connectScm from the completion's result, never from the announcement", async () => {
-		// The start frame carries no verdict. Answering there would persist a
-		// fabricated outcome before the server reported one.
-		const success = runConnectScm({ toolCallId: "c1" }, { case: "success", value: {} });
-		const failed = runConnectScm({ toolCallId: "c2" }, { case: "error", value: { error: "token expired" } });
-		const rejected = runConnectScm({ toolCallId: "c3" }, { case: "rejected", value: { reason: "user declined" } });
-
-		// The bug this guards: settling at start persisted a hard-coded failure
-		// for every call, including the ones the server went on to accept.
-		expect([success, failed, rejected].map(run => run.resultsAfterStart)).toEqual([0, 0, 0]);
-		expect(success.results.map(r => r.isError)).toEqual([false]);
-		expect(failed.results[0].isError).toBe(true);
-		expect(failed.results[0].content).toEqual([{ type: "text", text: "token expired" }]);
-		expect(rejected.results[0].isError).toBe(true);
-		expect(rejected.results[0].content).toEqual([{ type: "text", text: "user declined" }]);
-	});
-
-	it("still pairs connectScm when the completion carries no tool call at all", async () => {
-		// An unpaired resolved block is stripped along with its whole interaction,
-		// so a resultless completion must settle as a failure rather than stay open.
-		const { output, results } = runConnectScm({ toolCallId: "c4" }, undefined, {
-			completionCarriesCall: false,
-		});
-
-		expect(soleBlock(output).id).toBe("c4");
-		expect(results.map(result => result.toolCallId)).toEqual(["c4"]);
-		expect(results[0].isError).toBe(true);
-	});
-
-	it("falls back to the envelope call id when connectScm args carry none", async () => {
-		const { output, results } = runConnectScm(
-			{ repository: { owner: "o", repo: "r" } },
-			{ case: "success", value: {} },
-			{
-				envelopeId: "envelope-id",
-			},
-		);
-
-		expect(soleBlock(output).id).toBe("envelope-id");
-		expect(results.map(result => result.toolCallId)).toEqual(["envelope-id"]);
-	});
-
-	it("ignores a completion whose envelope id belongs to a different call", async () => {
-		// Server-resolved and parallel calls interleave: a completion for an
-		// unrelated call would otherwise close whichever block is current and pair
-		// it with the wrong verdict — here, marking a pending connect as rejected.
-		//
-		// Correlation is on the envelope id, which is deliberately NOT the block
-		// id: the block persists under the inner `tool_call_id` the transcript
-		// files it under.
-		const wire = create(ToolCallSchema, {
-			tool: {
-				case: "connectScmToolCall",
-				value: create(ConnectScmToolCallSchema, {
-					args: create(ConnectScmArgsSchema, { toolCallId: "inner-id" }),
-					result: create(ConnectScmResultSchema, {
-						result: { case: "rejected", value: create(ConnectScmRejectedSchema, { reason: "other call" }) },
-					}),
+	it("settles connectScm from the completion's result, never from the announcement", () => {
+		// Settling at start persisted a hard-coded failure for every call, including accepted ones.
+		const runs = [
+			connectScm(scmCall("c1", { result: scmSuccess })),
+			connectScm(
+				scmCall("c2", {
+					result: { case: "error", value: create(ConnectScmErrorSchema, { error: "token expired" }) },
 				}),
-			},
-		});
-		const toolCall = fromBinary(ToolCallSchema, toBinary(ToolCallSchema, wire));
-
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const results: ToolResultMessage[] = [];
-		state.onToolResult = result => {
-			results.push(result);
-			return result;
-		};
-		const usage = { sawTokenDelta: false };
-
-		processInteractionUpdate(
-			{ message: { case: "toolCallStarted", value: { callId: "envelope-a", toolCall } } },
-			output,
-			stream,
-			state,
-			usage,
-		);
-		processInteractionUpdate(
-			{ message: { case: "toolCallCompleted", value: { callId: "envelope-b", toolCall } } },
-			output,
-			stream,
-			state,
-			usage,
-		);
-
-		// The block stays open and unpaired; only its own completion settles it.
-		expect(results).toEqual([]);
-
-		processInteractionUpdate(
-			{ message: { case: "toolCallCompleted", value: { callId: "envelope-a", toolCall } } },
-			output,
-			stream,
-			state,
-			usage,
-		);
-
-		expect(results.map(result => result.toolCallId)).toEqual(["inner-id"]);
-		expect(results[0].content).toEqual([{ type: "text", text: "other call" }]);
+			),
+			connectScm(scmCall("c3", { result: scmRejected("user declined") })),
+		];
+		expect(runs.map(run => run.resultsAfterStart)).toEqual([0, 0, 0]);
+		expect(runs.map(run => run.results.map(r => r.isError))).toEqual([[false], [true], [true]]);
+		expect(runs[1].results[0].content).toEqual(text("token expired"));
+		expect(runs[2].results[0].content).toEqual(text("user declined"));
 	});
 
-	it("settles two interleaved calls independently, each with its own result", async () => {
-		// `start A, start B, complete A, complete B` is legal wire order. With a
-		// single "current block" slot, B's start orphaned A: A's completion then
-		// settled B, and A was never paired — so the transcript rebuild dropped
-		// the whole interaction.
-		function scmCall(toolCallId: string, reason: string) {
-			const wire = create(ToolCallSchema, {
-				tool: {
-					case: "connectScmToolCall",
-					value: create(ConnectScmToolCallSchema, {
-						args: create(ConnectScmArgsSchema, { toolCallId }),
-						result: create(ConnectScmResultSchema, {
-							result: { case: "rejected", value: create(ConnectScmRejectedSchema, { reason }) },
-						}),
-					}),
-				},
-			});
-			return fromBinary(ToolCallSchema, toBinary(ToolCallSchema, wire));
-		}
+	it("still pairs connectScm as a failure when the completion carries no tool call", () => {
+		const { output, results } = connectScm(scmCall("c4"), "", false);
+		expect(toolBlocks(output).map(b => b.id)).toEqual(["c4"]);
+		expect(results.map(r => [r.toolCallId, r.isError])).toEqual([["c4", true]]);
+	});
 
-		const callA = scmCall("inner-a", "reason A");
-		const callB = scmCall("inner-b", "reason B");
+	it("falls back to the envelope call id when connectScm args carry none", () => {
+		const { output, results } = connectScm(scmCall("", { repo: ["o", "r"], result: scmSuccess }), "envelope-id");
+		expect(toolBlocks(output).map(b => b.id)).toEqual(["envelope-id"]);
+		expect(results.map(r => r.toolCallId)).toEqual(["envelope-id"]);
+	});
 
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const results: ToolResultMessage[] = [];
-		state.onToolResult = result => {
-			results.push(result);
-			return result;
-		};
-		const usage = { sawTokenDelta: false };
-		const send = (updateCase: string, callId: string, toolCall: unknown) =>
-			processInteractionUpdate(
-				{ message: { case: updateCase, value: { callId, toolCall } } },
-				output,
-				stream,
-				state,
-				usage,
-			);
+	it("ignores a completion whose envelope id belongs to a different call", () => {
+		// Correlation is on the envelope id, deliberately NOT the block id (the inner `tool_call_id`):
+		// a completion for an unrelated call must not close and mis-pair the current block.
+		const run = interaction();
+		const toolCall = scmCall("inner-id", { result: scmRejected("other call") });
+		run.send("toolCallStarted", { callId: "envelope-a", toolCall });
+		run.send("toolCallCompleted", { callId: "envelope-b", toolCall });
+		expect(run.results).toEqual([]);
 
-		send("toolCallStarted", "envelope-a", callA);
-		send("toolCallStarted", "envelope-b", callB);
-		send("toolCallCompleted", "envelope-a", callA);
-		send("toolCallCompleted", "envelope-b", callB);
+		run.send("toolCallCompleted", { callId: "envelope-a", toolCall });
+		expect(run.results).toMatchObject([{ toolCallId: "inner-id", content: text("other call") }]);
+	});
 
-		// Both blocks exist, and each is paired with its OWN verdict.
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
-		expect(blocks.map(block => block.id)).toEqual(["inner-a", "inner-b"]);
-		expect(results.map(result => result.toolCallId)).toEqual(["inner-a", "inner-b"]);
-		expect(results.map(result => result.content)).toEqual([
-			[{ type: "text", text: "reason A" }],
-			[{ type: "text", text: "reason B" }],
+	it("settles two interleaved calls independently, each with its own result", () => {
+		// `start A, start B, complete A, complete B` is legal; a single "current block" slot orphaned A.
+		const run = interaction();
+		const callA = scmCall("inner-a", { result: scmRejected("reason A") });
+		const callB = scmCall("inner-b", { result: scmRejected("reason B") });
+		run.send("toolCallStarted", { callId: "envelope-a", toolCall: callA });
+		run.send("toolCallStarted", { callId: "envelope-b", toolCall: callB });
+		run.send("toolCallCompleted", { callId: "envelope-a", toolCall: callA });
+		run.send("toolCallCompleted", { callId: "envelope-b", toolCall: callB });
+
+		expect(toolBlocks(run.output).map(b => b.id)).toEqual(["inner-a", "inner-b"]);
+		expect(run.results.map(r => [r.toolCallId, r.content])).toEqual([
+			["inner-a", text("reason A")],
+			["inner-b", text("reason B")],
 		]);
 	});
 
-	it("does not double-create a block for a Pi call the exec channel already synthesized", async () => {
-		// Modern builds stream a `pi_*_tool_call` envelope alongside the exec
-		// frame. The exec side owns that block; a second one here would render the
-		// same call twice and leave the duplicate unpaired.
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
+	it("does not double-create a block for a Pi call the exec channel already synthesized", () => {
+		// Modern builds stream a `pi_*_tool_call` envelope alongside the exec frame, which owns the block.
+		const run = interaction();
+		run.send("toolCallStarted", {
+			callId: "call-pi-read",
+			toolCall: { tool: { case: "piReadToolCall", value: { args: { path: "/a.ts" } } } },
+		});
+		expect(toolBlocks(run.output)).toHaveLength(0);
+	});
+});
 
-		processInteractionUpdate(
+describe("Cursor legacy read frame", () => {
+	it("answers a re-sent frame for the same call without recording a second block (#15749)", async () => {
+		// Cursor re-sent `readArgs` with the same `toolCallId` and a new `execId`; recording a second call
+		// made every rebuilt history replay that id twice.
+		let reads = 0;
+		const execHandlers: CursorExecHandlers = {
+			read: async () => (++reads === 1 ? toolResult("not found", { isError: true }) : toolResult("hello")),
+		};
+		const frame = execFrame.read({ path: "/tmp/race.txt", toolCallId: "c1" });
+		const first = await dispatch(frame, { execHandlers, execId: "exec-a" });
+		const second = await dispatch(frame, { execHandlers, execId: "exec-b", output: first.output });
+
+		expect(answer(second.frames, "readResult").result.case).toBe("success");
+		expect(toolBlocks(second.output).map(block => block.id)).toEqual(["c1"]);
+		expect(second.results.map(result => result.content)).toEqual([text("hello")]);
+	});
+
+	it("reports a windowed read's file total, rangeApplied, and composed selector", async () => {
+		// Payload-derived `total_lines` under a window is the window's, which a paginating server reads as
+		// "you have the whole thing". The flat `truncation.totalLines` counts from the window start;
+		// `meta.truncation.totalLines` counts the file. A bare path in the block replays the slice as the file.
+		const { frames, output } = await dispatch(
+			execFrame.read({ path: "/repo/big.ts", toolCallId: "c1", offset: 5, limit: 20 }),
 			{
-				message: {
-					case: "toolCallStarted",
-					value: {
-						callId: "call-pi-read",
-						toolCall: { tool: { case: "piReadToolCall", value: { args: { path: "/a.ts" } } } },
-					},
+				execHandlers: {
+					read: async () =>
+						toolResult("line5\nline6\nline7", {
+							details: {
+								truncation: { truncated: true, totalLines: 97 },
+								meta: { truncation: { totalLines: 101 } },
+								fileSize: 4096,
+							},
+						}),
 				},
 			},
-			output,
-			stream,
-			state,
-			{ sawTokenDelta: false },
 		);
-
-		expect(output.content.filter(block => block.type === "toolCall")).toHaveLength(0);
+		const success = pick(answer(frames, "readResult").result, "success");
+		expect(success).toMatchObject({ totalLines: 101, rangeApplied: true, fileSize: 4096n });
+		expect(toolBlocks(output)).toMatchObject([{ arguments: { path: "/repo/big.ts:raw:5+20" } }]);
 	});
-});
 
-describe("Cursor legacy read frame: re-dispatch", () => {
-	it("answers a re-sent frame for the same call without recording a second block", async () => {
-		// Issue #15749: after a parallel shell created the file, Cursor re-sent
-		// `readArgs` with the same `toolCallId` and a new `execId`. Recording it as
-		// a second call made every rebuilt history replay that id twice.
-		let reads = 0;
-		const handlers: CursorExecHandlers = {
-			async read() {
-				reads++;
-				return reads === 1 ? toolResult("not found", { isError: true }) : toolResult("hello");
-			},
-		};
-		const frame = (execId: string) =>
-			create(ExecServerMessageSchema, {
-				id: 1,
-				execId,
-				message: { case: "readArgs", value: create(ReadArgsSchema, { path: "/tmp/race.txt", toolCallId: "c1" }) },
-			});
-
-		const first = await dispatchExec(frame("exec-a"), { execHandlers: handlers });
-		const second = await dispatchExec(frame("exec-b"), {
-			execHandlers: handlers,
-			output: first.output,
-			state: newBlockState(),
+	it("counts the payload and reports no range when the read returned the file whole", async () => {
+		const { frames } = await dispatch(execFrame.read({ path: "/repo/small.ts", toolCallId: "c1" }), {
+			execHandlers: { read: async () => toolResult("a\nb\nc") },
 		});
-
-		const answer = soleResult(second.frames);
-		if (answer.case !== "readResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("success");
-		expect(second.output.content.filter(block => block.type === "toolCall").map(block => block.id)).toEqual(["c1"]);
-		expect(second.results.map(result => result.content)).toEqual([[{ type: "text", text: "hello" }]]);
+		expect(pick(answer(frames, "readResult").result, "success")).toMatchObject({
+			totalLines: 3,
+			rangeApplied: false,
+		});
 	});
-});
 
-describe("Cursor legacy read frame: range reporting", () => {
-	it("reports rangeApplied only when the frame asked for a window", async () => {
-		// The field reports whether the frame's window was actually composed
-		// onto the read. Reporting true for an unranged whole-file read, or
-		// false for a paginated one, misdescribes what the client did.
-		const handlers: CursorExecHandlers = {
-			async read() {
-				return toolResult("line1\nline2");
-			},
-		};
-
-		const ranged = await dispatchExec(
-			buildExecMessage({
-				case: "readArgs",
-				value: create(ReadArgsSchema, { path: "/repo/big.ts", toolCallId: "c1", offset: 5, limit: 20 }),
-			}),
-			{ execHandlers: handlers },
-		);
-		const rangedAnswer = soleResult(ranged.frames);
-		if (rangedAnswer.case !== "readResult") throw new Error(`got ${rangedAnswer.case}`);
-		if (rangedAnswer.value.result.case !== "success") throw new Error(`got ${rangedAnswer.value.result.case}`);
-		expect(rangedAnswer.value.result.value.rangeApplied).toBe(true);
-
-		const whole = await dispatchExec(
-			buildExecMessage({
-				case: "readArgs",
-				value: create(ReadArgsSchema, { path: "/repo/big.ts", toolCallId: "c2" }),
-			}),
-			{ execHandlers: handlers },
-		);
-		const wholeAnswer = soleResult(whole.frames);
-		if (wholeAnswer.case !== "readResult") throw new Error(`got ${wholeAnswer.case}`);
-		if (wholeAnswer.value.result.case !== "success") throw new Error(`got ${wholeAnswer.value.result.case}`);
-		expect(wholeAnswer.value.result.value.rangeApplied).toBe(false);
-	});
 	it("treats a path-embedded selector as ranged without reporting the slice as the file total", async () => {
 		const slice = Array.from({ length: 55 }, (_, index) => `line ${index + 301}`).join("\n");
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "readArgs",
-				value: create(ReadArgsSchema, {
-					path: "/repo/plan.md:raw:301-",
-					toolCallId: "c-inline",
-				}),
-			}),
-			{
-				execHandlers: {
-					async read() {
-						return toolResult(slice, { details: { fileSize: 21_015 } });
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "readResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.totalLines).toBe(0);
-		expect(answer.value.result.value.rangeApplied).toBe(true);
-		expect(answer.value.result.value.fileSize).toBe(21_015n);
+		const { frames } = await dispatch(execFrame.read({ path: "/repo/plan.md:raw:301-", toolCallId: "c-inline" }), {
+			execHandlers: { read: async () => toolResult(slice, { details: { fileSize: 21_015 } }) },
+		});
+		const success = pick(answer(frames, "readResult").result, "success");
+		expect(success).toMatchObject({ totalLines: 0, rangeApplied: true, fileSize: 21_015n });
 	});
 
-	it("carries the composed selector into the synthesized call", async () => {
-		// A bare path beside a ranged result makes the slice look like the whole
-		// file in every rebuilt transcript.
-		const { output } = await dispatchExec(
-			buildExecMessage({
-				case: "readArgs",
-				value: create(ReadArgsSchema, { path: "/repo/big.ts", toolCallId: "c1", offset: 5, limit: 20 }),
-			}),
-			{
-				execHandlers: {
-					async read() {
-						return toolResult("line1\nline2");
-					},
-				},
-			},
-		);
-		const call = output.content.find(block => block.type === "toolCall");
-		expect(call?.arguments).toMatchObject({ path: "/repo/big.ts:raw:5+20" });
-	});
 	it("records a zero-line read as zero lines, not the whole file", async () => {
-		// `limit: 0` composes no selector — nothing reads zero lines — and the
-		// frame is answered with empty output directly. A bare path in the block
-		// would replay as a whole-file read that came back empty.
-		const { output } = await dispatchExec(
-			buildExecMessage({
-				case: "readArgs",
-				value: create(ReadArgsSchema, { path: "/repo/big.ts", toolCallId: "c1", offset: 5, limit: 0 }),
-			}),
+		// `limit: 0` composes no selector and is answered empty; a bare path would replay as a whole-file read.
+		const { output } = await dispatch(
+			execFrame.read({ path: "/repo/big.ts", toolCallId: "c1", offset: 5, limit: 0 }),
 			{
-				execHandlers: {
-					async read() {
-						return toolResult("");
-					},
-				},
+				execHandlers: { read: async () => toolResult("") },
 			},
 		);
-		const call = output.content.find(block => block.type === "toolCall");
-		expect(call?.arguments).toMatchObject({ path: "/repo/big.ts:raw:5+0" });
+		expect(toolBlocks(output)).toMatchObject([{ arguments: { path: "/repo/big.ts:raw:5+0" } }]);
+	});
+
+	it("reports a missing read path as fileNotFound so Write can create it", async () => {
+		const path = "/repo/new.txt";
+		const { frames } = await dispatch(execFrame.read({ path, toolCallId: "write-probe" }), {
+			execHandlers: { read: async () => toolResult(`Path '${path}' not found`, { isError: true }) },
+		});
+		expect(answer(frames, "readResult").result.case).toBe("fileNotFound");
 	});
 });
 
-describe("Cursor legacy grep frame: offset reporting", () => {
-	it("echoes the frame's offset back as offsetApplied", async () => {
-		// The field reports the offset this client actually applied, so it must
-		// track the frame's request rather than being left unset.
-		const handlers: CursorExecHandlers = {
-			async grep() {
-				return toolResult("*1:needle", { details: { files: ["a.ts"] } });
-			},
-		};
-
-		const paged = await dispatchExec(
-			buildExecMessage({
-				case: "grepArgs",
-				value: create(GrepArgsSchema, { pattern: "needle", path: "src", toolCallId: "c1", offset: 20 }),
-			}),
-			{ execHandlers: handlers },
-		);
-		const pagedAnswer = soleResult(paged.frames);
-		if (pagedAnswer.case !== "grepResult") throw new Error(`got ${pagedAnswer.case}`);
-		if (pagedAnswer.value.result.case !== "success") throw new Error(`got ${pagedAnswer.value.result.case}`);
-		const pagedUnion = pagedAnswer.value.result.value.workspaceResults.src?.result;
-		if (pagedUnion?.case !== "content") throw new Error(`got ${pagedUnion?.case}`);
-		expect(pagedUnion.value.offsetApplied).toBe(20);
-
-		const first = await dispatchExec(
-			buildExecMessage({
-				case: "grepArgs",
-				value: create(GrepArgsSchema, { pattern: "needle", path: "src", toolCallId: "c2" }),
-			}),
-			{ execHandlers: handlers },
-		);
-		const firstAnswer = soleResult(first.frames);
-		if (firstAnswer.case !== "grepResult") throw new Error(`got ${firstAnswer.case}`);
-		if (firstAnswer.value.result.case !== "success") throw new Error(`got ${firstAnswer.value.result.case}`);
-		const firstUnion = firstAnswer.value.result.value.workspaceResults.src?.result;
-		if (firstUnion?.case !== "content") throw new Error(`got ${firstUnion?.case}`);
-		// Absent, not 0: no offset was requested, so none was applied.
-		expect(firstUnion.value.offsetApplied).toBeUndefined();
-	});
-
-	it("carries the executed page into the synthesized call", async () => {
-		// The block is what a reloaded transcript replays. Showing an unskipped
-		// search beside a result taken from a later file window tells the next
-		// turn the wrong thing about what was searched.
-		const { output } = await dispatchExec(
-			buildExecMessage({
-				case: "grepArgs",
-				value: create(GrepArgsSchema, { pattern: "needle", path: "src", toolCallId: "c1", offset: 20 }),
-			}),
-			{
-				execHandlers: {
-					async grep() {
-						return toolResult("*1:needle", { details: { files: ["a.ts"] } });
-					},
-				},
-			},
-		);
-		const call = output.content.find(block => block.type === "toolCall");
-		expect(call?.arguments).toMatchObject({ pattern: "needle", path: "src", skip: 20 });
-	});
-});
-
-describe("Cursor native exec results from local tools", () => {
+describe("Cursor legacy grep frame", () => {
 	const grepText = "# project/\n## calc.ts#31B3\n 2:  before\n*3:  return a + b;\n## greet.py#5EB7\n*4:    return msg";
 	const grepDetails = {
 		files: ["project/calc.ts", "project/greet.py"],
@@ -1903,31 +1015,43 @@ describe("Cursor native exec results from local tools", () => {
 		],
 	};
 
-	it("returns match lines and context under their grouped file paths", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "grepArgs",
-				value: create(GrepArgsSchema, { pattern: "return", path: "project", toolCallId: "grep-content" }),
-			}),
-			{
-				execHandlers: {
-					async grep() {
-						return toolResult(grepText, { details: grepDetails });
-					},
-				},
-			},
+	async function grepUnion(frame: ExecMessage, output: string, details: object, key: string) {
+		const run = await dispatch(frame, { execHandlers: { grep: async () => toolResult(output, { details }) } });
+		return { union: pick(answer(run.frames, "grepResult").result, "success").workspaceResults[key]?.result, run };
+	}
+
+	it("echoes the frame's offset as offsetApplied and carries the executed page into the call", async () => {
+		const paged = await grepUnion(
+			execFrame.grep({ pattern: "needle", path: "src", toolCallId: "c1", offset: 20 }),
+			"*1:needle",
+			{ files: ["a.ts"] },
+			"src",
 		);
-		const answer = soleResult(frames);
-		if (answer.case !== "grepResult" || answer.value.result.case !== "success")
-			throw new Error("expected grep success");
-		const result = answer.value.result.value.workspaceResults.project?.result;
-		if (result?.case !== "content") throw new Error("expected grep content");
-		expect(result.value.totalMatchedLines).toBe(2);
+		expect(pick(paged.union, "content").offsetApplied).toBe(20);
+		// A reloaded transcript replays the block; an unskipped search misdescribes what was searched.
+		expect(toolBlocks(paged.run.output)).toMatchObject([{ arguments: { pattern: "needle", path: "src", skip: 20 } }]);
+
+		const first = await grepUnion(
+			execFrame.grep({ pattern: "needle", path: "src", toolCallId: "c2" }),
+			"*1:needle",
+			{ files: ["a.ts"] },
+			"src",
+		);
+		// Absent, not 0: no offset was requested, so none was applied.
+		expect(pick(first.union, "content").offsetApplied).toBeUndefined();
+	});
+
+	it("returns match lines and context under their grouped file paths", async () => {
+		const { union } = await grepUnion(
+			execFrame.grep({ pattern: "return", path: "project", toolCallId: "g" }),
+			grepText,
+			grepDetails,
+			"project",
+		);
+		const content = pick(union, "content");
+		expect(content.totalMatchedLines).toBe(2);
 		expect(
-			result.value.matches.map(match => [
-				match.file,
-				match.matches.map(line => [line.lineNumber, line.isContextLine, line.content]),
-			]),
+			content.matches.map(m => [m.file, m.matches.map(line => [line.lineNumber, line.isContextLine, line.content])]),
 		).toEqual([
 			[
 				"project/calc.ts",
@@ -1941,554 +1065,137 @@ describe("Cursor native exec results from local tools", () => {
 	});
 
 	it("locates single-file matches beneath a hashline header", async () => {
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "grepArgs",
-				value: create(GrepArgsSchema, { pattern: "return", path: "src/calc.ts", toolCallId: "grep-file" }),
-			}),
-			{
-				execHandlers: {
-					async grep() {
-						return toolResult("[src/calc.ts#31B3]\n*42:  return a + b;", {
-							details: { files: ["src/calc.ts"], fileMatches: [{ path: "src/calc.ts", count: 1 }] },
-						});
-					},
-				},
-			},
+		const { union } = await grepUnion(
+			execFrame.grep({ pattern: "return", path: "src/calc.ts", toolCallId: "g" }),
+			"[src/calc.ts#31B3]\n*42:  return a + b;",
+			{ files: ["src/calc.ts"], fileMatches: [{ path: "src/calc.ts", count: 1 }] },
+			"src/calc.ts",
 		);
-		const answer = soleResult(frames);
-		if (answer.case !== "grepResult" || answer.value.result.case !== "success")
-			throw new Error("expected grep success");
-		const result = answer.value.result.value.workspaceResults["src/calc.ts"]?.result;
-		if (result?.case !== "content") throw new Error("expected grep content");
-		expect(result.value.matches.map(({ file, matches }) => [file, matches[0]?.lineNumber])).toEqual([
+		expect(pick(union, "content").matches.map(({ file, matches }) => [file, matches[0]?.lineNumber])).toEqual([
 			["src/calc.ts", 42],
 		]);
 	});
 
 	it("reports only files and counts recorded by the local grep result", async () => {
-		for (const mode of ["files_with_matches", "count"]) {
-			const { frames } = await dispatchExec(
-				buildExecMessage({
-					case: "grepArgs",
-					value: create(GrepArgsSchema, {
-						pattern: "return",
-						path: "project",
-						toolCallId: mode,
-						outputMode: mode,
-					}),
-				}),
-				{
-					execHandlers: {
-						async grep() {
-							return toolResult(grepText, { details: grepDetails });
-						},
-					},
-				},
+		const grep = (outputMode: string) =>
+			grepUnion(
+				execFrame.grep({ pattern: "return", path: "project", toolCallId: "g", outputMode }),
+				grepText,
+				grepDetails,
+				"project",
 			);
-			const answer = soleResult(frames);
-			if (answer.case !== "grepResult" || answer.value.result.case !== "success")
-				throw new Error(JSON.stringify(answer));
-			const result = answer.value.result.value.workspaceResults.project?.result;
-			if (mode === "count") {
-				if (result?.case !== "count") throw new Error("expected grep counts");
-				expect(result.value.counts.map(({ file, count }) => [file, count])).toEqual([
-					["project/calc.ts", 1],
-					["project/greet.py", 1],
-				]);
-			} else {
-				if (result?.case !== "files") throw new Error("expected grep files");
-				expect(result.value.files).toEqual(["project/calc.ts", "project/greet.py"]);
-			}
-		}
+		const counts = pick((await grep("count")).union, "count").counts;
+		expect(counts.map(({ file, count }) => [file, count])).toEqual([
+			["project/calc.ts", 1],
+			["project/greet.py", 1],
+		]);
+		expect(pick((await grep("files_with_matches")).union, "files").files).toEqual(grepDetails.files);
 	});
+});
 
-	it("reports a missing read path as fileNotFound so Write can create it", async () => {
-		const path = "/repo/new.txt";
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "readArgs", value: create(ReadArgsSchema, { path, toolCallId: "write-probe" }) }),
-			{
-				execHandlers: {
-					async read() {
-						return toolResult(`Path '${path}' not found`, { isError: true });
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "readResult") throw new Error("expected read result");
-		expect(answer.value.result.case).toBe("fileNotFound");
-	});
-
+describe("Cursor native exec results from local tools", () => {
 	it("preserves the bash exit code and deleted file size on the wire", async () => {
-		const shell = await dispatchExec(
-			buildExecMessage({
+		const shell = await dispatch(
+			{
 				case: "shellArgs",
 				value: create(ShellArgsSchema, { command: "exit 3", workingDirectory: "/repo", toolCallId: "shell-3" }),
-			}),
-			{
-				execHandlers: {
-					async shell() {
-						return toolResult("exit 3", { isError: true, details: { exitCode: 3 } });
-					},
-				},
 			},
+			{ execHandlers: { shell: async () => toolResult("exit 3", { isError: true, details: { exitCode: 3 } }) } },
 		);
-		const shellAnswer = soleResult(shell.frames);
-		if (shellAnswer.case !== "shellResult" || shellAnswer.value.result.case !== "failure")
-			throw new Error("expected shell failure");
-		expect(shellAnswer.value.result.value.exitCode).toBe(3);
+		expect(pick(answer(shell.frames, "shellResult").result, "failure").exitCode).toBe(3);
 
-		const deleted = await dispatchExec(
-			buildExecMessage({
-				case: "deleteArgs",
-				value: create(DeleteArgsSchema, { path: "/repo/calc.ts", toolCallId: "delete-file" }),
-			}),
-			{
-				execHandlers: {
-					async delete() {
-						return toolResult("Deleted calc.ts", { details: { fileSize: 123 } });
-					},
-				},
-			},
+		const deleted = await dispatch(
+			{ case: "deleteArgs", value: create(DeleteArgsSchema, { path: "/repo/calc.ts", toolCallId: "delete-file" }) },
+			{ execHandlers: { delete: async () => toolResult("Deleted calc.ts", { details: { fileSize: 123 } }) } },
 		);
-		const deleteAnswer = soleResult(deleted.frames);
-		if (deleteAnswer.case !== "deleteResult" || deleteAnswer.value.result.case !== "success")
-			throw new Error("expected delete success");
-		expect(deleteAnswer.value.result.value.fileSize).toBe(123n);
+		expect(pick(answer(deleted.frames, "deleteResult").result, "success").fileSize).toBe(123n);
 	});
 });
 
 describe("Cursor MCP frame: approval-only probes", () => {
-	it("answers from the host's policy without running the tool", async () => {
-		// The server sends this to resolve a permission decision BEFORE the real
-		// call. Running the tool to answer it fires a side effect the user has
-		// not been asked about, and fires it again when the real frame arrives.
-		// The verdict comes from the host's policy instead.
+	// The probe resolves a permission decision BEFORE the real call: running the tool fires a side
+	// effect the user was not asked about. A missing preflight or a pending prompt (false) must not
+	// approve on the user's behalf; a definite allow must, or a permitted call loses the fast path.
+	it.each([
+		["no preflight handler", undefined, "rejected"],
+		["a preflight that allows", true, "approved"],
+		["a preflight that declines", false, "rejected"],
+	] as const)("answers a probe with %s without running the tool", async (_label, verdict, resultCase) => {
 		let invocations = 0;
-		const handlers: CursorExecHandlers = {
+		const execHandlers: CursorExecHandlers = {
 			async mcp() {
 				invocations += 1;
 				return toolResult("ran");
 			},
 		};
-
-		const { frames, output, results } = await dispatchExec(
-			buildExecMessage({
-				case: "mcpArgs",
-				value: create(McpArgsSchema, {
-					name: "deploy",
-					toolName: "deploy",
-					toolCallId: "c1",
-					providerIdentifier: "ops",
-					smartModeApprovalOnly: true,
-				}),
-			}),
-			{ execHandlers: handlers },
+		if (verdict !== undefined) execHandlers.mcpApprovalPreflight = async () => verdict;
+		const { frames, output, results } = await dispatch(
+			execFrame.mcp({ name: "deploy", toolCallId: "c1", providerIdentifier: "ops", smartModeApprovalOnly: true }),
+			{ execHandlers },
 		);
-
 		expect(invocations).toBe(0);
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		// No preflight handler is registered here: with nothing to decide
-		// against, the probe cannot be approved.
-		expect(answer.value.result.case).toBe("rejected");
-		// Nothing ran, so nothing may appear in the transcript either.
-		expect(output.content.filter(block => block.type === "toolCall")).toHaveLength(0);
+		expect(answer(frames, "mcpResult").result.case).toBe(resultCase);
+		expect(toolBlocks(output)).toHaveLength(0);
 		expect(results).toHaveLength(0);
 	});
 
-	it("approves a probe the host's policy allows", async () => {
-		// A definite allow must still be approved, or a permitted call loses the
-		// fast path on every turn.
+	it("still runs an ordinary MCP frame", async () => {
 		let invocations = 0;
-		const { frames, output } = await dispatchExec(
-			buildExecMessage({
-				case: "mcpArgs",
-				value: create(McpArgsSchema, {
-					name: "lookup",
-					toolName: "lookup",
-					toolCallId: "c1",
-					providerIdentifier: "ops",
-					smartModeApprovalOnly: true,
-				}),
-			}),
+		const { frames } = await dispatch(
+			execFrame.mcp({ name: "deploy", toolCallId: "c2", providerIdentifier: "ops" }),
 			{
 				execHandlers: {
 					async mcp() {
 						invocations += 1;
 						return toolResult("ran");
 					},
-					async mcpApprovalPreflight() {
-						return true;
-					},
 				},
 			},
 		);
-
-		// Approved, but still not executed: the call itself comes later.
-		expect(invocations).toBe(0);
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("approved");
-		expect(output.content.filter(block => block.type === "toolCall")).toHaveLength(0);
-	});
-
-	it("refuses a probe the host declines to approve", async () => {
-		// A pending prompt resolves to false: it can only be answered at
-		// execution time, and approving on the user's behalf pre-authorizes a
-		// call they never saw.
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "mcpArgs",
-				value: create(McpArgsSchema, {
-					name: "deploy",
-					toolName: "deploy",
-					toolCallId: "c1",
-					providerIdentifier: "ops",
-					smartModeApprovalOnly: true,
-				}),
-			}),
-			{
-				execHandlers: {
-					async mcp() {
-						return toolResult("ran");
-					},
-					async mcpApprovalPreflight() {
-						return false;
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("rejected");
-	});
-
-	it("still runs an ordinary MCP frame", async () => {
-		// The guard keys on the flag alone: a normal call must be unaffected.
-		let invocations = 0;
-		const handlers: CursorExecHandlers = {
-			async mcp() {
-				invocations += 1;
-				return toolResult("ran");
-			},
-		};
-
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "mcpArgs",
-				value: create(McpArgsSchema, {
-					name: "deploy",
-					toolName: "deploy",
-					toolCallId: "c2",
-					providerIdentifier: "ops",
-				}),
-			}),
-			{ execHandlers: handlers },
-		);
-
 		expect(invocations).toBe(1);
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("success");
+		expect(answer(frames, "mcpResult").result.case).toBe("success");
 	});
 });
 
 describe("Cursor MCP frame: external executor handoff", () => {
-	function mcpCall() {
-		return buildExecMessage({
-			case: "mcpArgs",
-			value: create(McpArgsSchema, {
-				name: "send_message",
-				toolName: "send_message",
-				toolCallId: "call-external-1",
-				providerIdentifier: "external-client",
-			}),
-		});
-	}
+	const handoff = { name: "send_message", toolCallId: "call-external-1", providerIdentifier: "external-client" };
 
 	it("acknowledges a client-owned tool without claiming it is missing", async () => {
-		const { frames, results } = await dispatchExec(mcpCall(), { externalToolExecutor: true });
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("success");
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		const content = answer.value.result.value.content[0]?.content;
-		expect(content?.case).toBe("text");
-		if (content?.case !== "text") throw new Error(`got ${content?.case}`);
-		expect(content.value.text).toContain("handed off to the external client");
-		expect(content.value.text).toContain("Do not retry");
+		const { frames, results } = await dispatch(execFrame.mcp(handoff), { externalToolExecutor: true });
+		const content = pick(pick(answer(frames, "mcpResult").result, "success").content[0]?.content, "text");
+		expect(content.text).toContain("handed off to the external client");
+		expect(content.text).toContain("Do not retry");
 		expect(results).toEqual([]);
 	});
 
 	it("emits one client-owned tool call across the streamed handoff sequence", async () => {
-		const toolCall = fromBinary(
-			ToolCallSchema,
-			toBinary(
-				ToolCallSchema,
-				create(ToolCallSchema, {
-					tool: {
-						case: "mcpToolCall",
-						value: {
-							args: create(McpArgsSchema, {
-								name: "send_message",
-								toolName: "send_message",
-								toolCallId: "call-external-1",
-								providerIdentifier: "external-client",
-							}),
-						},
-					},
-				}),
-			),
-		);
-		const output = cursorAssistantMessage();
-		const stream = new AssistantMessageEventStream();
-		const state = newBlockState();
-		const usage = { sawTokenDelta: false };
-		const written: Buffer[] = [];
-		const h2Request = {
-			write: (chunk: Buffer) => {
-				written.push(chunk);
-				return true;
-			},
-		} as unknown as Parameters<typeof handleServerMessage>[5];
+		const run = interaction();
+		const toolCall = wireCall({
+			case: "mcpToolCall",
+			value: { args: create(McpArgsSchema, { toolName: handoff.name, ...handoff }) },
+		});
+		run.send("toolCallStarted", { callId: "handoff-envelope", toolCall });
+		const { frames } = await dispatch(execFrame.mcp(handoff), {
+			externalToolExecutor: true,
+			output: run.output,
+			stream: run.stream,
+			state: run.state,
+		});
+		run.send("toolCallCompleted", { callId: "handoff-envelope", toolCall });
 
-		processInteractionUpdate(
-			{ message: { case: "toolCallStarted", value: { callId: "handoff-envelope", toolCall } } },
-			output,
-			stream,
-			state,
-			usage,
-		);
-		await handleServerMessage(
-			create(AgentServerMessageSchema, {
-				message: { case: "execServerMessage", value: mcpCall() },
-			}),
-			output,
-			stream,
-			state,
-			new Map(),
-			h2Request,
-			undefined,
-			undefined,
-			usage,
-			[],
-			[],
-			undefined,
-			true,
-		);
-		processInteractionUpdate(
-			{ message: { case: "toolCallCompleted", value: { callId: "handoff-envelope", toolCall } } },
-			output,
-			stream,
-			state,
-			usage,
-		);
-
-		expect(output.content.filter(block => block.type === "toolCall")).toHaveLength(1);
-		expect(stream.queue.map(event => event.type)).toEqual(["toolcall_start", "toolcall_end"]);
-		const answer = soleResult(written.map(decodeClientFrame));
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("success");
+		expect(toolBlocks(run.output)).toHaveLength(1);
+		expect(run.stream.queue.map(event => event.type)).toEqual(["toolcall_start", "toolcall_end"]);
+		expect(answer(frames, "mcpResult").result.case).toBe("success");
 	});
 
-	it("keeps the local no-handler path available to the outer agent loop", async () => {
-		const { frames } = await dispatchExec(mcpCall());
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("toolNotFound");
-	});
+	it("answers toolNotFound with no handler, or with a handler that returns no result", async () => {
+		// The no-handler path stays available to the outer agent loop.
+		const local = await dispatch(execFrame.mcp(handoff));
+		expect(answer(local.frames, "mcpResult").result.case).toBe("toolNotFound");
 
-	it("still rejects a present handler that returns no result", async () => {
 		const execHandlers: CursorExecHandlers = {};
 		Reflect.set(execHandlers, "mcp", async () => undefined);
-		const { frames } = await dispatchExec(mcpCall(), { execHandlers, externalToolExecutor: true });
-		const answer = soleResult(frames);
-		if (answer.case !== "mcpResult") throw new Error(`got ${answer.case}`);
-		expect(answer.value.result.case).toBe("toolNotFound");
-	});
-});
-
-describe("Cursor exec answers: what the result claims about the work", () => {
-	it("reports the file's own line count for a windowed read", async () => {
-		// `total_lines` derived from the payload is the file's length only when
-		// the payload is the file. Under a composed window it is the window's, so
-		// a 20-line page of a 100-line file answered `total_lines: 20` — which a
-		// paginating server reads as "you have the whole thing".
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "readArgs",
-				value: create(ReadArgsSchema, { path: "/repo/big.ts", toolCallId: "c1", offset: 5, limit: 20 }),
-			}),
-			{
-				execHandlers: {
-					async read() {
-						return toolResult("line5\nline6\nline7", {
-							// The shape `read` records a composed range in: the flat
-							// `truncation.totalLines` counts from the window's start,
-							// `meta.truncation.totalLines` counts the file.
-							details: {
-								truncation: { truncated: true, totalLines: 97 },
-								meta: { truncation: { totalLines: 101 } },
-								fileSize: 4096,
-							},
-						});
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "readResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.totalLines).toBe(101);
-		expect(answer.value.result.value.rangeApplied).toBe(true);
-		expect(answer.value.result.value.fileSize).toBe(4096n);
-	});
-
-	it("counts the payload when the read returned the file whole", async () => {
-		// No window, no recorded total: the payload IS the file, so counting it
-		// is exact and the fallback must stay.
-		const { frames } = await dispatchExec(
-			buildExecMessage({
-				case: "readArgs",
-				value: create(ReadArgsSchema, { path: "/repo/small.ts", toolCallId: "c1" }),
-			}),
-			{
-				execHandlers: {
-					async read() {
-						return toolResult("a\nb\nc");
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "readResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.totalLines).toBe(3);
-	});
-
-	it("signals the native grep backend's internal cap", async () => {
-		// `GrepTool` folds that ceiling into the flat `details.truncated` alone —
-		// no `details.truncation`, no `perFileLimitReached`. Forwarding only the
-		// latter two answered a clipped search as an unqualified success, which
-		// is the one truncation a caller can neither detect nor page around.
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piGrepArgs", value: create(PiGrepExecArgsSchema, { pattern: "hit" }) }),
-			{
-				execHandlers: {
-					async piGrep() {
-						return toolResult("a.ts:1:hit", { details: { truncated: true } });
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "piGrepResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.truncation?.truncated).toBe(true);
-		expect(answer.value.result.value.truncation?.truncatedBy).toBe("matches");
-	});
-
-	it("leaves an untruncated grep unqualified", async () => {
-		// The flat flag is the only signal consulted, so a search that hit no cap
-		// must not acquire one.
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piGrepArgs", value: create(PiGrepExecArgsSchema, { pattern: "hit" }) }),
-			{
-				execHandlers: {
-					async piGrep() {
-						return toolResult("a.ts:1:hit", { details: { truncated: false } });
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "piGrepResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.truncation).toBeUndefined();
-	});
-
-	it("does not restate a cap that already reported itself", async () => {
-		// `perFileLimitReached` carries the count; adding a second, countless
-		// truncation record for the same event tells the server two caps fired.
-		const { frames } = await dispatchExec(
-			buildExecMessage({ case: "piGrepArgs", value: create(PiGrepExecArgsSchema, { pattern: "hit" }) }),
-			{
-				execHandlers: {
-					async piGrep() {
-						return toolResult("a.ts:1:hit", { details: { truncated: true, perFileLimitReached: 20 } });
-					},
-				},
-			},
-		);
-		const answer = soleResult(frames);
-		if (answer.case !== "piGrepResult") throw new Error(`got ${answer.case}`);
-		if (answer.value.result.case !== "success") throw new Error(`got ${answer.value.result.case}`);
-		expect(answer.value.result.value.matchLimitReached).toBe(20);
-		expect(answer.value.result.value.truncation).toBeUndefined();
-	});
-
-	it("records the scoped grep's context and cap in the synthesized call", async () => {
-		// Neither field is expressible in the `grep` schema, so the bridge serves
-		// them by building a scoped tool. A block that omits them replays a
-		// context-widened, capped search as an ordinary grep.
-		const { output } = await dispatchExec(
-			buildExecMessage({
-				case: "piGrepArgs",
-				value: create(PiGrepExecArgsSchema, { pattern: "hit", context: 3, limit: 50 }),
-			}),
-			{
-				execHandlers: {
-					async piGrep() {
-						return toolResult("a.ts:1:hit");
-					},
-				},
-			},
-		);
-		const blocks = output.content.filter((block): block is ToolCallState => block.type === "toolCall");
-		expect(blocks).toHaveLength(1);
-		expect(blocks[0].arguments).toMatchObject({ pattern: "hit", context: 3, limit: 50 });
-	});
-
-	it("names the MCP resources it listed in the paired result", async () => {
-		// Rebuilt history is serialized from the paired result, so recording only
-		// a count leaves the model aware it once saw N resources and unable to
-		// name the URIs a follow-up read needs.
-		const { results } = await dispatchExec(
-			buildExecMessage({
-				case: "listMcpResourcesExecArgs",
-				value: create(ListMcpResourcesExecArgsSchema, { server: "docs" }),
-			}),
-			{
-				execHandlers: {
-					listMcpResources: async () => [
-						{ uri: "docs://readme", name: "README", mimeType: "text/markdown", server: "docs" },
-						{ uri: "docs://changelog", server: "docs" },
-					],
-				},
-			},
-		);
-		expect(results).toHaveLength(1);
-		const text = results[0].content.map(part => (part.type === "text" ? part.text : "")).join("");
-		expect(text).toContain("docs://readme");
-		expect(text).toContain("README");
-		expect(text).toContain("text/markdown");
-		// A resource the server described with nothing but a URI still gets named.
-		expect(text).toContain("docs://changelog");
-	});
-
-	it("says so plainly when a server advertises nothing", async () => {
-		const { results } = await dispatchExec(
-			buildExecMessage({
-				case: "listMcpResourcesExecArgs",
-				value: create(ListMcpResourcesExecArgsSchema, { server: "docs" }),
-			}),
-			{ execHandlers: { listMcpResources: async () => [] } },
-		);
-		expect(results).toHaveLength(1);
-		const text = results[0].content.map(part => (part.type === "text" ? part.text : "")).join("");
-		expect(text).toBe("No MCP resources available");
-		expect(results[0].isError).toBe(false);
+		const empty = await dispatch(execFrame.mcp(handoff), { execHandlers, externalToolExecutor: true });
+		expect(answer(empty.frames, "mcpResult").result.case).toBe("toolNotFound");
 	});
 });

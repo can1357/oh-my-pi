@@ -1,108 +1,79 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import {
+	available,
 	embed,
 	resetEmbeddingProviderForTests,
+	setEmbeddingProviderForTests,
 	setLocalModelInitializerForTests,
 } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { logger } from "@oh-my-pi/pi-utils";
+import { environment, LOCAL_EMBEDDING_ENV } from "./helpers/Umnemopi1";
 
-const ENV_KEYS = [
-	"NODE_ENV",
-	"BUN_ENV",
-	"MNEMOPI_NO_EMBEDDINGS",
-	"MNEMOPI_EMBEDDING_MODEL",
-	"MNEMOPI_EMBEDDING_API_URL",
-	"MNEMOPI_EMBEDDING_API_KEY",
-	"OPENROUTER_BASE_URL",
-	"OPENROUTER_API_KEY",
-	"OPENAI_API_KEY",
-] as const;
+const EMBED_FAILED = "mnemopi: embedding provider failed";
+const LOAD_FAILED = "mnemopi: local embedding model failed to load";
 
-type EnvKey = (typeof ENV_KEYS)[number];
-
-/** Force the local-fastembed path: not a test runtime, local model, no API config. */
-async function withLocalModelEnv<T>(fn: () => Promise<T>): Promise<T> {
-	const snapshot: Partial<Record<EnvKey, string>> = {};
-	for (const key of ENV_KEYS) {
-		const value = process.env[key];
-		if (value !== undefined) snapshot[key] = value;
-		delete process.env[key];
-	}
-	process.env.MNEMOPI_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5";
-	resetEmbeddingProviderForTests();
-	try {
-		return await fn();
-	} finally {
-		for (const key of ENV_KEYS) {
-			const value = snapshot[key];
-			if (value === undefined) {
-				delete process.env[key];
-			} else {
-				process.env[key] = value;
-			}
-		}
-		resetEmbeddingProviderForTests();
-	}
+async function* failingEmbed(): AsyncGenerator<number[][]> {
+	yield* [];
+	throw new Error("provider exploded");
 }
 
-afterEach(() => {
-	resetEmbeddingProviderForTests();
-});
+afterEach(resetEmbeddingProviderForTests);
 
 describe("embedding failure logging (#2322)", () => {
-	it("logs local model load failures at debug level with model context", async () => {
-		const debugSpy = spyOn(logger, "debug").mockImplementation(() => {});
-		const warnSpy = spyOn(logger, "warn").mockImplementation(() => {});
+	it.each([
+		["local load", false, "debug"],
+		["local load", true, "warn"],
+		["runtime provider", false, "debug"],
+		["runtime provider", true, "warn"],
+		["globally installed provider", false, "debug"],
+	] as const)("logs %s failure with debug=%s at %s", async (failure, debug, level) => {
+		using _settings = environment(LOCAL_EMBEDDING_ENV);
+		resetEmbeddingProviderForTests();
+		const logged = spyOn(logger, level).mockImplementation(() => {});
+		const other = spyOn(logger, level === "debug" ? "warn" : "debug").mockImplementation(() => {});
 		try {
-			await withLocalModelEnv(async () => {
+			const local = failure === "local load";
+			if (local)
 				setLocalModelInitializerForTests(async () => {
 					throw new Error("onnx init blew up");
 				});
-
-				expect(await embed(["hello"])).toBeNull();
-
-				expect(debugSpy).toHaveBeenCalledWith(
-					"mnemopi: local embedding model failed to load",
-					expect.objectContaining({
-						model: expect.any(String),
-						error: expect.stringContaining("onnx init blew up"),
-					}),
-				);
-				expect(warnSpy).not.toHaveBeenCalledWith(
-					"mnemopi: local embedding model failed to load",
-					expect.anything(),
-				);
-			});
+			if (failure === "globally installed provider") setEmbeddingProviderForTests({ embed: failingEmbed });
+			const embeddings = failure === "runtime provider" ? { provider: { embed: failingEmbed } } : undefined;
+			expect(await withMnemopiRuntimeOptions({ debug, embeddings }, () => embed(["one", "two"]))).toBeNull();
+			const message = local ? LOAD_FAILED : EMBED_FAILED;
+			expect(logged).toHaveBeenCalledWith(
+				message,
+				expect.objectContaining(
+					local
+						? { model: expect.any(String), error: expect.stringContaining("onnx init blew up") }
+						: { textCount: 2, error: expect.stringContaining("provider exploded") },
+				),
+			);
+			expect(other).not.toHaveBeenCalledWith(message, expect.anything());
 		} finally {
-			debugSpy.mockRestore();
-			warnSpy.mockRestore();
+			logged.mockRestore();
+			other.mockRestore();
 		}
 	});
 
-	it("escalates the same failure to warn when runtime debug is enabled", async () => {
-		const debugSpy = spyOn(logger, "debug").mockImplementation(() => {});
-		const warnSpy = spyOn(logger, "warn").mockImplementation(() => {});
+	it("logs a throwing availability probe and reports the provider unavailable", async () => {
+		using _settings = environment({ MNEMOPI_NO_EMBEDDINGS: undefined });
+		const debug = spyOn(logger, "debug").mockImplementation(() => {});
 		try {
-			await withLocalModelEnv(async () => {
-				setLocalModelInitializerForTests(async () => {
-					throw new Error("onnx init blew up again");
-				});
-
-				expect(await withMnemopiRuntimeOptions({ debug: true }, () => embed(["hello"]))).toBeNull();
-
-				expect(warnSpy).toHaveBeenCalledWith(
-					"mnemopi: local embedding model failed to load",
-					expect.objectContaining({ error: expect.stringContaining("onnx init blew up again") }),
-				);
-				expect(debugSpy).not.toHaveBeenCalledWith(
-					"mnemopi: local embedding model failed to load",
-					expect.anything(),
-				);
+			setEmbeddingProviderForTests({
+				embed: failingEmbed,
+				available: () => {
+					throw new Error("availability probe exploded");
+				},
 			});
+			expect(await available()).toBe(false);
+			expect(debug).toHaveBeenCalledWith(
+				"mnemopi: embedding provider availability check failed",
+				expect.objectContaining({ error: expect.stringContaining("availability probe exploded") }),
+			);
 		} finally {
-			debugSpy.mockRestore();
-			warnSpy.mockRestore();
+			debug.mockRestore();
 		}
 	});
 });

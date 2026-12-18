@@ -2,15 +2,13 @@
  * Idle maintenance owned by one session: the idle recap and idle compaction that run once the
  * session has been quiet for a while and its owner does not hold them back.
  *
- * A stretch of activity ends at `agent_end`. Its recap is armed once the run that produced the
- * `agent_end` has unwound and nothing is admitted, queued or scheduled; background work does not
- * hold it back. Idle compaction also waits until no background job or delivery can wake the
- * session. New activity, compaction, a session transition or disposal invalidates everything
- * captured before it: timers, the settling check and an in-flight recap, so a late reply can never
- * be announced.
+ * A stretch of activity ends at the run's `agent_end` (published once per run, after every wake
+ * source is gone). Recap and idle compaction are armed once that run has unwound and nothing is
+ * admitted, queued or scheduled. New activity, compaction, a session transition or disposal
+ * invalidates everything captured before it: timers, the settling check and an in-flight recap, so
+ * a late reply can never be announced.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { combine } from "../config/registry";
 import { cfgRecap } from "../modes/settings";
@@ -18,13 +16,15 @@ import idleRecapPrompt from "../prompts/system/recap-user.md" with { type: "text
 import { nextActionableTask } from "../tools/todo";
 import type { AgentSession } from "./agent-session";
 import type { AgentSessionEvent } from "./agent-session-events";
-import { getCacheWarmingDelayMs } from "./cache-warmer";
+import { evaluateIdleCompactionGate } from "./compaction";
 import {
+	cfgCompaction,
 	cfgCompactionIdleEnabled,
+	cfgCompactionIdleMethodOrder,
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
-import { isSessionSettled, type SessionSettleHost, waitForSessionSettlement } from "./session-settle";
+import { isSessionSettled, type SessionSettleState } from "./session-settle";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
 export interface IdleMaintenanceOptions {
@@ -37,7 +37,7 @@ export interface IdleMaintenanceOptions {
 }
 
 /** The session surface idle maintenance reads and drives. */
-export type IdleMaintenanceSession = SessionSettleHost &
+export type IdleMaintenanceSession = SessionSettleState &
 	Pick<
 		AgentSession,
 		| "settings"
@@ -47,29 +47,24 @@ export type IdleMaintenanceSession = SessionSettleHost &
 		| "model"
 		| "messages"
 		| "subscribe"
-		| "waitForIdle"
+		| "waitForRunEnd"
 		| "waitForAdmittedSubmissions"
 		| "getContextUsage"
 		| "getGoalModeState"
 		| "getTodoPhases"
 		| "runIdleCompaction"
 		| "promptCacheEntry"
+		| "isSpotlightCompactionAvailable"
 		| "runEphemeralTurn"
 	>;
 
 const RECAP_MIN_SECONDS = 1;
 const RECAP_MAX_SECONDS = 3600;
-const COMPACTION_MIN_SECONDS = 60;
-const COMPACTION_MAX_SECONDS = 3600;
-/**
- * Idle compaction fires this long before the warmer's own refresh point, so the
- * compaction request (not a one-token warm replay) reads the still-warm prefix.
- */
-const COMPACTION_CACHE_LEAD_MS = 5_000;
 
 /** Only the idle-compaction inputs: unrelated `compaction.*` changes must not restart a deadline. */
 const cfgIdleCompaction = combine({
 	enabled: cfgCompactionIdleEnabled,
+	methodOrder: cfgCompactionIdleMethodOrder,
 	thresholdTokens: cfgCompactionIdleThresholdTokens,
 	timeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 });
@@ -165,27 +160,13 @@ export class IdleMaintenance {
 		return this.#options.isBlocked?.() === true || session.isCompacting || session.isSessionTransitioning;
 	}
 
-	/**
-	 * Nothing is live, admitted, queued or scheduled. Background work may still wake the session;
-	 * both recap and idle compaction additionally require {@link #isSettled}.
-	 */
-	#isQuiet(): boolean {
-		const session = this.#session;
-		return (
-			!session.isStreaming &&
-			!session.hasAdmittedSubmission &&
-			session.queuedMessageCount === 0 &&
-			this.#options.scheduledTurn?.() !== true
-		);
-	}
-
-	/** Quiet, and no background job or delivery can wake the session. */
+	/** No run is open, live, admitted, queued or scheduled. */
 	#isSettled(): boolean {
 		return isSessionSettled(this.#session, this.#options.scheduledTurn);
 	}
 
 	#recapWanted(): boolean {
-		return cfgRecap.get(this.#session.settings).enabled && !this.#isBlocked() && this.#isQuiet();
+		return cfgRecap.get(this.#session.settings).enabled && !this.#isBlocked() && this.#isSettled();
 	}
 
 	#contextTokens(): number {
@@ -194,7 +175,7 @@ export class IdleMaintenance {
 
 	/**
 	 * Restart the settling check for the current stretch, replacing any earlier one and the armed timers.
-	 * The check is launched off the caller's stack: the terminal `agent_end` is published while its own
+	 * The check is launched off the caller's stack: the run's `agent_end` is published while its own
 	 * prompt is still admitted, so it must wait for the authoritative barriers before judging the session.
 	 */
 	#schedule(): void {
@@ -209,20 +190,13 @@ export class IdleMaintenance {
 	async #armWhenQuiet(isCurrent: () => boolean): Promise<void> {
 		const session = this.#session;
 		for (;;) {
-			await session.waitForIdle();
+			await session.waitForRunEnd();
 			if (!isCurrent()) return;
 			if (!session.hasAdmittedSubmission) break;
 			await session.waitForAdmittedSubmissions();
 			if (!isCurrent()) return;
 		}
-		if (this.#isBlocked() || !this.#isQuiet()) return;
-		// Both recap and compaction wait for settlement: a background job can still wake the session and
-		// invalidate what either would produce.
-		const settled = await waitForSessionSettlement(session, {
-			isCurrent,
-			scheduledTurn: this.#options.scheduledTurn,
-		});
-		if (!settled || this.#isBlocked()) return;
+		if (this.#isBlocked() || !this.#isSettled()) return;
 		this.#armRecap();
 		this.#armCompaction();
 	}
@@ -237,44 +211,24 @@ export class IdleMaintenance {
 		this.#recapTimer.unref?.();
 	}
 
-	/** Start the idle compaction delay, if this settled stretch still owes it and the context is over the threshold. */
+	/**
+	 * Start the idle compaction delay when the shared idle gate authorizes an
+	 * immediate warm-prefix run. Prefix-free methods (`spotlight`, `shake`,
+	 * `smolscan`, `snapcompact`) skip the idle timer and run on cold resumption.
+	 */
 	#armCompaction(): void {
 		if (!this.#pending?.compaction) return;
-		const idle = cfgIdleCompaction.get(this.#session.settings);
-		if (
-			idle.enabled &&
-			idle.thresholdTokens > 0 &&
-			!this.#promptCachePersistent() &&
-			this.#contextTokens() >= idle.thresholdTokens
-		) {
-			this.#compactionTimer = setTimeout(
-				() => this.#onCompactionDue(),
-				this.#compactionDelayMs(idle.timeoutSeconds),
-			);
-			this.#compactionTimer.unref?.();
-		}
-	}
-
-	/**
-	 * Compact just before a 1h (long-tier) prompt cache entry expires, while the summary request can still read the
-	 * cached prefix; a stretch that settles past that point but before expiry compacts right away. A 5-minute entry
-	 * lapses too soon after a turn for compaction to be worth starting on its schedule, so it, an unknown lifetime, and
-	 * an expired entry all fall back to the configured delay.
-	 * Deliberate cost: the delay counts from the quiet stretch while the entry's TTL counts from the request send
-	 * (`touchedAt`), so with the default 300s delay a short-tier idle summary always runs after the 5-minute entry
-	 * expired and pays a cold full-prefix read. That is the price of never compacting after a short break; do not
-	 * re-time short entries to dodge it.
-	 */
-	#compactionDelayMs(timeoutSeconds: number): number {
-		const entry = this.#session.promptCacheEntry;
-		const now = Date.now();
-		if (entry?.tier === "long" && entry.touchedAt + entry.ttlMs > now) {
-			const refreshDelayMs = getCacheWarmingDelayMs(entry.ttlMs);
-			if (refreshDelayMs !== undefined) {
-				return Math.max(0, entry.touchedAt + refreshDelayMs - COMPACTION_CACHE_LEAD_MS - now);
-			}
-		}
-		return Math.max(COMPACTION_MIN_SECONDS, Math.min(COMPACTION_MAX_SECONDS, timeoutSeconds)) * 1000;
+		const decision = evaluateIdleCompactionGate({
+			mode: "idle-timer",
+			model: this.#session.model,
+			settings: cfgCompaction.get(this.#session.settings),
+			contextTokens: this.#contextTokens(),
+			promptCacheEntry: this.#session.promptCacheEntry,
+			spotlightAvailable: this.#session.isSpotlightCompactionAvailable(),
+		});
+		if (!decision.shouldRun || decision.mode !== "idle-timer") return;
+		this.#compactionTimer = setTimeout(() => this.#onCompactionDue(), decision.delayMs);
+		this.#compactionTimer.unref?.();
 	}
 
 	#onCompactionDue(): void {
@@ -287,28 +241,20 @@ export class IdleMaintenance {
 			this.#schedule();
 			return;
 		}
-		// Pruning may have run since arming and dropped usage back below the threshold.
-		const idle = cfgIdleCompaction.get(this.#session.settings);
-		if (
-			!idle.enabled ||
-			idle.thresholdTokens <= 0 ||
-			this.#promptCachePersistent() ||
-			this.#contextTokens() < idle.thresholdTokens
-		) {
-			return;
-		}
+		// Pruning or auth changes since arming may have moved the session out of the gate.
+		const decision = evaluateIdleCompactionGate({
+			mode: "idle-timer",
+			model: this.#session.model,
+			settings: cfgCompaction.get(this.#session.settings),
+			contextTokens: this.#contextTokens(),
+			promptCacheEntry: this.#session.promptCacheEntry,
+			spotlightAvailable: this.#session.isSpotlightCompactionAvailable(),
+		});
+		if (!decision.shouldRun) return;
 		this.#complete(pending, "compaction");
-		this.#session.runIdleCompaction().catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
-	}
-
-	/**
-	 * A never-expiring prompt cache (logged-in Codex) stays warm across any idle
-	 * gap, so idle compaction would only discard it and force a cold prefix on
-	 * the next turn. Threshold compaction still runs.
-	 */
-	#promptCachePersistent(): boolean {
-		const model = this.#session.model;
-		return model !== undefined && isPromptCachePersistent(model);
+		this.#session
+			.runIdleCompaction({ methods: decision.methods, trigger: "idle-timer" })
+			.catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
 	}
 
 	#onRecapDue(): void {
@@ -343,7 +289,7 @@ export class IdleMaintenance {
 				goal: this.#goalText() ?? "",
 				task: nextActionableTask(session.getTodoPhases())?.content ?? "",
 			});
-			const { replyText } = await session.runEphemeralTurn({ promptText, signal: run.signal });
+			const { replyText } = await session.runEphemeralTurn({ promptText, purpose: "recap", signal: run.signal });
 			if (this.#recapRun !== run || run.signal.aborted) return;
 			if (this.#isBlocked()) return;
 			if (!this.#isSettled()) {

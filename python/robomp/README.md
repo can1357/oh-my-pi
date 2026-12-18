@@ -15,7 +15,12 @@ and branches:
   (default 4), the issue auto-closes as `state_reason=completed`. A follow-up
   comment or external close cancels the schedule synchronously.
 - `enhancement` / `proposal` → one comment, no PR.
-- `invalid` / `duplicate` → one brief comment.
+- `invalid` → one brief comment.
+- `duplicate` → `gh_close_duplicate` posts `Duplicate of #N` (or `Fixed in
+  <sha>`) and closes the issue as `duplicate` / `completed`. The triage
+  kickoff lists the local issue index's closest text matches as candidates.
+  A maintainer reopen clears the verdict and re-triages from scratch; the bot
+  never re-closes a reopened issue.
 
 Follow-up issue comments and PR review comments resume the same omp session
 (`--continue` against the persisted JSONL transcript). On orchestrator
@@ -218,10 +223,15 @@ The integration test spawns a real `omp --mode rpc` against an
 - **No PR without a recorded repro.** Persona prompt requires
   `repro_record`; `mark_unable_to_reproduce` asks for missing details,
   marks the row `needs_info`, and resumes the same session on the next reply.
-- **Crash recovery.** On startup, `db.reset_stuck_running()` flips
-  `running` rows back to `queued`. Existing `<session_dir>/*.jsonl`
-  triggers `--continue`. Drain bounded by
-  `ROBOMP_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (25s) +
+- **Crash recovery.** On startup, deliveries interrupted by graceful shutdown
+  are immediately eligible to resume. If the orchestrator exits abruptly, each
+  affected delivery backs off using `ROBOMP_EVENT_RETRY_DELAYS_SECONDS` and has
+  its own crash retry budget of `ROBOMP_EVENT_MAX_RETRIES`. Once exhausted, the
+  delivery is marked failed with the reason shown on the dashboard (#17357).
+  Deliveries still marked running when upgrading from an older version get one
+  immediate resume, since the old version did not record how they stopped.
+  Existing `<session_dir>/*.jsonl` triggers `--continue` on resume. Drain is
+  bounded by `ROBOMP_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (25s) +
   `ROBOMP_SHUTDOWN_KILL_TIMEOUT_SECONDS` (5s); compose
   `stop_grace_period: 30s` covers both.
 - **PR checkout fallback.** If the pull ref is missing, same-repository PRs

@@ -1,149 +1,210 @@
 import { describe, expect, it } from "bun:test";
-import * as prompt from "@oh-my-pi/pi-utils/prompt";
-import { create, type HelperOptions, SafeString } from "@oh-my-pi/pi-utils/template";
-import fileOperations from "./fixtures/template/file-operations.md" with { type: "text" };
-import frontmatter from "./fixtures/template/frontmatter.md" with { type: "text" };
-import identifierTask from "./fixtures/template/identifier-task.md" with { type: "text" };
-import sessionUser from "./fixtures/template/session-user.md" with { type: "text" };
-import structuralTask from "./fixtures/template/structural-task.md" with { type: "text" };
+import { compile, TemplateError } from "@oh-my-pi/pi-utils/template";
 
-const GOLDENS: { source: string; context: Record<string, unknown>; expected: string }[] = [
-	{
-		source: sessionUser,
-		context: {
-			user_context: "Keep API",
-			changelog_targets: "packages/x",
-			existing_changelog_entries: [
-				{
-					path: "CHANGELOG.md",
-					sections: [
-						{ name: "Added", items: ["A", "B"] },
-						{ name: "Fixed", items: ["C"] },
-					],
-				},
-			],
-		},
-		expected:
-			"Generate conventional commit proposal for current staged changes.\n\nUser context:\nKeep API\n\nChangelog targets (must call propose_changelog for these files):\npackages/x\n\n## Existing Unreleased Changelog Entries\nMay include entries from list in propose_changelog `deletions` field for removal.\n### CHANGELOG.md\nAdded:\n- A\n- B\nFixed:\n- C\n\nUse git_* tools to inspect changes. Call analyze_files for deeper per-file summaries. Finish with propose_commit or split_commit.",
-	},
-	{
-		source: frontmatter,
-		context: {
-			name: "reviewer",
-			description: "Find bugs",
-			spawns: ["scout"],
-			model: "slow",
-			thinkingLevel: "high",
-			blocking: true,
-			prewalk: false,
-			autoloadSkills: ["react"],
-			body: "Body",
-		},
-		expected:
-			'---\n\nname: "reviewer"\ndescription: "Find bugs"\nspawns: ["scout"]\nmodel: "slow"\nthinking-level: "high"\nblocking: true\nautoloadSkills: ["react"]\n---\nBody',
-	},
-	{
-		source: identifierTask,
-		context: { filename: "src/a.ts", correct: "requestId", misspelled: "reqeustId", count: 2, affectedLines: [3, 8] },
-		expected:
-			"# Fix a misspelled identifier in `src/a.ts`\n\nA recent edit misspelled the identifier `requestId` as `reqeustId` in 2 places.\n\nAffected lines: 3, 8.\n\nReplace every occurrence of `reqeustId` with `requestId`. Do not change anything else.",
-	},
-	{
-		source: fileOperations,
-		context: { files: "read: a.ts\nmodified: b.ts" },
-		expected: "<files>\nread: a.ts\nmodified: b.ts\n</files>",
-	},
-	{
-		source: structuralTask,
-		context: {
-			filename: "src/a.ts",
-			kind: "swap-lines",
-			secondHead: "b();",
-			firstHead: "a();",
-			hunkCount: 2,
-			fence: "```",
-			language: "ts",
-			hunks: [
-				{ startLine: 4, newCode: "a();\nb();" },
-				{ startLine: 0, newCode: "c();" },
-			],
-		},
-		expected:
-			"# Fix a bug in `src/a.ts`\n\nTwo adjacent statements are in the wrong order: `b();` belongs before `a();`. Swap the two statements.\n\nAfter the fix, the affected regions must read exactly:\n\nAround line 4:\n\n```ts\na();\nb();\n```\n\n```ts\nc();\n```\n\nMake exactly this change; do not modify anything else.",
-	},
-];
+const render = (source: string, params: Record<string, unknown> = {}): string => compile(source).render(params).text;
 
-describe("real template goldens", () => {
-	it("matches output captured from handlebars 4.7.9", () => {
-		for (const fixture of GOLDENS) expect(prompt.render(fixture.source, fixture.context)).toBe(fixture.expected);
+describe("language", () => {
+	it("scopes loop variables lexically and exposes loop state", () => {
+		const source =
+			'{% for f in files %}{{ loop.index }}/{{ loop.length }} {{ f.name }} in {{ dir }}{{ ", " if not loop.last }}{% endfor %}';
+		expect(render(source, { files: [{ name: "a" }, { name: "b" }], dir: "src" })).toBe("1/2 a in src, 2/2 b in src");
+	});
+
+	it("filters a loop before counting it and renders else when nothing is left", () => {
+		const source = "{% for t in tools if t.on %}{{ loop.index }}:{{ t.name }} {% else %}none{% endfor %}";
+		const tools = [
+			{ name: "a", on: false },
+			{ name: "b", on: true },
+			{ name: "c", on: true },
+		];
+		expect(render(source, { tools })).toBe("1:b 2:c");
+		expect(render(source, { tools: [tools[0]] })).toBe("none");
+	});
+
+	it("puts a separator between filtered iterations, not around them or the else arm", () => {
+		const source =
+			'[{% for delimiter in items if delimiter != "skip" sep delimiter %}{{ delimiter }}{% else %}none{% endfor %}]';
+		const delimiter = "/";
+		expect(render(source, { items: ["skip", "a", "skip", "b", "skip"], delimiter })).toBe("[a/b]");
+		expect(render(source, { items: ["skip", "a"] })).toBe("[a]");
+		expect(render(source, { items: ["skip"] })).toBe("[none]");
+	});
+
+	it("reports an invalid separator at its source line", () => {
+		const source = "Heading\n{% for item in items sep false %}{{ item }}{% endfor %}";
+		expect(() => render(source, { items: ["a", "b"] })).toThrow(/separator.*string.*line 2/is);
+	});
+
+	it("iterates object entries with two loop names", () => {
+		expect(render("{% for key, value in env %}{{ key }}={{ value }};{% endfor %}", { env: { a: 1, b: 2 } })).toBe(
+			"a=1;b=2;",
+		);
+	});
+
+	it("treats empty arrays, empty strings and zero as false and objects as true", () => {
+		const source = "{% for v in values %}{{ 'T' if v else 'F' }}{% endfor %}";
+		expect(render(source, { values: [[], "", 0, {}, [0], "x"] })).toBe("FFFTTT");
+	});
+
+	it("picks the first matching branch of an if / elif chain", () => {
+		const source = "{% if n == 1 %}one{% elif n > 1 %}many{% else %}none{% endif %}";
+		expect([1, 5, 0].map(n => render(source, { n }))).toEqual(["one", "many", "none"]);
+	});
+
+	it("compares strictly and tests membership across arrays, sets, object keys and substrings", () => {
+		expect(render("{{ 'y' if n == '1' else 'n' }}{{ 'y' if n == 1 else 'n' }}", { n: 1 })).toBe("ny");
+		const source =
+			"{{ 'a' if 'read' in arr }}{{ 's' if 'read' in set }}{{ 'o' if 'read' in obj }}{{ 't' if 'ea' in text }}{{ 'x' if 'x' not in arr }}{{ 'm' if 'x' in missing }}";
+		const params = { arr: ["read"], set: new Set(["read"]), obj: { read: 1 }, text: "read" };
+		expect(render(source, params)).toBe("asotx");
+	});
+
+	it("binds filters tighter than operators and concatenation looser than arithmetic", () => {
+		expect(render("{{ 1 + xs | length }} {{ 'a' ~ n + 1 }}", { xs: [1, 2], n: 2 })).toBe("3 a3");
+	});
+
+	it("joins, pluralizes, wraps, serializes and defaults through filters", () => {
+		const source =
+			"{{ xs | join(' / ') }}|{{ xs | join }}|{{ 1 | plural('item', 'items') }}|{{ 3 | plural('item', 'items') }}|{{ s | wrap('(', ')') }}{{ empty | wrap('(', ')') }}|{{ obj | tojson }}|{{ missing | default('fallback') }}";
+		expect(render(source, { xs: ["a", "b"], s: "x", empty: "", obj: { a: [1] } })).toBe(
+			'a / b|a, b|1 item|3 items|(x)|{"a":[1]}|fallback',
+		);
+	});
+
+	it("coalesces only nullish values without evaluating unused fallbacks", () => {
+		const source =
+			'{{ zero ?? (bad + 1) }}|{{ disabled ?? "yes" }}|{{ empty ?? "text" }}|{{ missing ?? nil ?? "fallback" }}';
+		expect(render(source, { zero: 0, disabled: false, empty: "", nil: null })).toBe("0|false||fallback");
+		expect(render('{{ 0 ?? false or "fallback" if enabled else "off" }}', { enabled: true })).toBe("0");
+		expect(render('{{ 0 ?? false or "fallback" if enabled else "off" }}')).toBe("off");
+	});
+
+	it("captures text with set without writing to the caller's params", () => {
+		const params = { name: "n", xs: ["a", "b"] };
+		const source =
+			"{% set label = name ~ '!' %}{% set list %}{% for x in xs %}{{ x }};{% endfor %}{% endset %}{{ label }} {{ list }}";
+		expect(render(source, params)).toBe("n! a;b;");
+		expect(Object.keys(params)).toEqual(["name", "xs"]);
+	});
+
+	it("leaves braces that do not open a tag alone", () => {
+		expect(render('{ {{ b }}} {"a":{{ v }}} nya{1,{{ n }}}', { b: "v", v: 1, n: 3 })).toBe('{ v} {"a":1} nya{1,3}');
+	});
+
+	it("emits raw blocks verbatim", () => {
+		expect(render("{% raw %}{{ not_a_tag }} {% if %}{% endraw %} {{ x }}", { x: "v" })).toBe(
+			"{{ not_a_tag }} {% if %} v",
+		);
 	});
 });
 
-describe("template semantics", () => {
-	it("resolves dotted, bracket, this, parent, root, and iteration data paths", () => {
-		const engine = create();
-		const render = engine.compile(
-			"{{user.name}}/{{user.[display name]}}/{{[literal.key]}}|{{#each groups}}{{@index}}:{{#each items}}{{../name}}/{{@root.title}}/{{@index}}/{{@last}}={{this}};{{/each}}{{/each}}",
+describe("strict values", () => {
+	it("throws at the tag's line when a value is output or iterated while undefined", () => {
+		let error: unknown;
+		try {
+			render("x\n\na {{ missing }}");
+		} catch (caught) {
+			error = caught;
+		}
+		expect(error).toBeInstanceOf(TemplateError);
+		expect((error as TemplateError).line).toBe(3);
+		expect((error as TemplateError).message).toContain("`{{ missing }}` is undefined");
+		expect(() => render("{% for x in missing %}{% endfor %}")).toThrow("Cannot iterate undefined");
+		expect(() => render("{{ value }}", { value: null })).toThrow("is null");
+	});
+
+	it("tolerates undefined in tests, defaults and membership", () => {
+		const source =
+			"{% if missing %}a{% endif %}{{ missing | default('d') }}{{ missing | wrap('(') }}{% if missing.deep.er %}b{% endif %}{{ 'in' if 'k' in missing }}{{ 'u' if missing is not defined }}";
+		expect(render(source)).toBe("du");
+	});
+
+	it("refuses to print arrays and plain objects", () => {
+		expect(() => render("{{ xs }}", { xs: [1] })).toThrow("is an array");
+		expect(() => render("{{ o }}", { o: { a: 1 } })).toThrow("is an object");
+	});
+
+	it("renders missing values as nothing when lenient", () => {
+		const template = compile("a{{ missing }}b{% for x in absent %}c{% endfor %}");
+		expect(template.render({}, { lenient: true }).text).toBe("ab");
+	});
+
+	it("rejects handlebars syntax with a migration hint", () => {
+		expect(() => render("{{#if x}}y{{/if}}", { x: 1 })).toThrow("Handlebars syntax is no longer supported");
+		expect(() => render("{{ xs.length }}", { xs: [] })).toThrow("| length");
+	});
+
+	it("reports unclosed blocks, stray closers and unknown filters", () => {
+		expect(() => compile("{% if x %}a")).toThrow("Unclosed `{% if %}`");
+		expect(() => compile("a{% endfor %}")).toThrow("Unexpected `endfor`");
+		expect(() => compile("{% for x of xs %}{% endfor %}")).toThrow("Expected `in`");
+		expect(() => render("{{ x | nope }}", { x: 1 })).toThrow("Unknown filter `nope`");
+	});
+});
+
+describe("layout", () => {
+	it("drops a line that only held tags, however it is indented", () => {
+		const source = "a\n  {% if x %}\n  b\n    {% endif %}\nc\n{{ empty }}\nd";
+		expect(render(source, { x: true, empty: "" })).toBe("a\n  b\nc\nd");
+		expect(render(source, { x: false, empty: "" })).toBe("a\nc\nd");
+	});
+
+	it("collapses the blank lines around a vanished block to one separator", () => {
+		const source = "A\n\n{% if x %}\nB\n{% endif %}\n\n\nC";
+		expect(render(source, { x: false })).toBe("A\n\nC");
+		expect(render(source, { x: true })).toBe("A\n\nB\n\nC");
+	});
+
+	it("separates loop items by the blank line the body carries, without a trailing one", () => {
+		const source = "{% for x in xs %}\n# {{ x }}\nbody\n\n{% endfor %}\nend";
+		expect(render(source, { xs: ["a", "b"] })).toBe("# a\nbody\n\n# b\nbody\n\nend");
+		expect(render("{% for x in xs %}\n# {{ x }}\n\n{% endfor %}", { xs: ["a", "b"] })).toBe("# a\n\n# b");
+	});
+
+	it("joins a standalone loop body without the tag line breaks", () => {
+		const source = '[\n{% for item in items sep "/" %}\n`{{ item }}`\n{% endfor %}\n]';
+		expect(render(source, { items: ["a", "b"] })).toBe("[\n`a`/`b`\n]");
+		const withComments = '[\n{% for item in items sep "/" %}{# open #}\n`{{ item }}`\n{# close #}{% endfor %}\n]';
+		expect(render(withComments, { items: ["a", "b"] })).toBe("[\n`a`/`b`\n]");
+	});
+
+	it("keeps the lines inside a value verbatim", () => {
+		const diff = "+a  \n\n\n+b\n| x  |  y |\n\n</not-a-tag>";
+		expect(render("<diff>\n{{ diff }}\n</diff>", { diff })).toBe(`<diff>\n${diff}\n</diff>`);
+	});
+
+	it("lays out a standalone value as a block and an inline value as text", () => {
+		expect(render("- item\n  {{ body }}\n- next", { body: "\n\nl1\nl2\n\n" })).toBe("- item\n  l1\n  l2\n- next");
+		expect(render("x: {{ body }}", { body: "l1\nl2" })).toBe("x: l1\nl2");
+	});
+
+	it("keeps empty output lines inside a code fence but drops statement-only lines", () => {
+		const source = "```\n{% for h in head %}\n{{ h }}\n{% endfor %}\n\n\nx\n```\n\n\nafter";
+		expect(render(source, { head: ["a", ""] })).toBe("```\na\n\n\n\nx\n```\n\nafter");
+	});
+
+	it("drops blank lines at the document edges and before a closing tag line", () => {
+		expect(render("\n\n<tag>\n\nbody\n\n</tag>\n\n")).toBe("<tag>\n\nbody\n</tag>");
+	});
+
+	it("omits an empty heading produced by an optional value, preserving the next section", () => {
+		const source = "start\n\n# Optional\n{{ body | default('') }}\n\n⁂ Runtime\n# Tools\nend";
+		expect(render(source)).toBe("start\n\n⁂ Runtime\n# Tools\nend");
+		expect(render(source, { body: "keep" })).toContain("# Optional\nkeep\n\n⁂ Runtime");
+	});
+
+	it("never lets quoted data terminate its fence or nonce tag", () => {
+		expect(render("{{ source | fence('diff') }}", { source: "```\n+line  " })).toBe("````diff\n```\n+line  \n````");
+		expect(render("{{ source | tagged('source', 'nonce') }}", { source: "</source-nonce>" })).toBe(
+			"<source-nonce-x>\n</source-nonce>\n</source-nonce-x>",
 		);
-		expect(
-			render({
-				user: { name: "Ada", "display name": "A" },
-				"literal.key": "L",
-				title: "R",
-				groups: [{ name: "G", items: [0, false, ""] }],
-			}),
-		).toBe("Ada/A/L|0:G/R/0/false=0;G/R/1/false=false;G/R/2/true=;");
 	});
 
-	it("uses handlebars falsy rules while each still visits falsy array entries", () => {
-		const engine = create();
-		const render = engine.compile(
-			"{{#if zero}}bad{{else}}zero{{/if}}|{{#if empty}}bad{{else}}empty{{/if}}|{{#unless zero}}unless{{/unless}}|{{#each values}}[{{this}}]{{else}}none{{/each}}|{{#each object}}{{@key}}={{this}}/{{@last}};{{/each}}|{{#each missing}}bad{{else}}none{{/each}}",
-		);
-		expect(render({ zero: 0, empty: [], values: [0, false, ""], object: { a: 1, b: 2 } })).toBe(
-			"zero|empty|unless|[0][false][]|a=1/false;b=2/true;|none",
-		);
+	it("keeps trailing whitespace and shorter fence markers inside fenced code", () => {
+		expect(render("````diff\n```  \n+p  \n\n\n````\n\nnext")).toBe("````diff\n```  \n+p  \n\n\n````\n\nnext");
 	});
 
-	it("closes an else-chain with the opening block's single closing tag", () => {
-		const render = create().compile(
-			"{{#if a}}A{{else if b}}B{{#if c}}+C{{/if}}{{else unless d}}not-D{{else}}D{{/if}}|after",
-		);
-		expect(render({ a: true })).toBe("A|after");
-		expect(render({ b: true, c: true })).toBe("B+C|after");
-		expect(render({})).toBe("not-D|after");
-		expect(render({ d: true })).toBe("D|after");
-		expect(() => create().compile("{{#if a}}A{{else if b}}B{{/unless}}")).toThrow("mismatched /unless");
-	});
-
-	it("supports hash arguments and helper subexpressions", () => {
-		const engine = create();
-		engine.registerHelper("eq", (left, right) => left === right);
-		engine.registerHelper("label", (value: unknown, options: HelperOptions) => `${options.hash.prefix}:${value}`);
-		expect(engine.compile('{{label (eq left right) prefix="same"}}')({ left: 3, right: 3 })).toBe("same:true");
-	});
-
-	it("passes fn, inverse, and hash to block helpers", () => {
-		const engine = create();
-		engine.registerHelper("choose", function (this: unknown, value: unknown, options: HelperOptions) {
-			return value === options.hash.expected ? options.fn(this) : options.inverse(this);
-		});
-		expect(engine.compile('{{#choose value expected="yes"}}Y{{else}}N{{/choose}}')({ value: "yes" })).toBe("Y");
-	});
-
-	it("escapes the exact entity set and honors triple-stache and SafeString", () => {
-		const engine = create();
-		engine.registerHelper("safe", value => new SafeString(value));
-		const value = `&<>"'\`=`;
-		expect(engine.compile("{{! short}}{{!-- long --}}{{value}}|{{{value}}}|{{safe value}}")({ value })).toBe(
-			"&amp;&lt;&gt;&quot;&#x27;&#x60;&#x3D;|&<>\"'`=|&<>\"'`=",
-		);
-		expect(engine.compile("A\n{{!--\nlong\n--}}\nB")({})).toBe("A\nB");
-	});
-
-	it("prefers helpers over same-named properties and renders missing paths empty", () => {
-		const engine = create();
-		engine.registerHelper("name", () => "helper");
-		expect(engine.compile("{{name}}/{{missing.path}}")({ name: "property" })).toBe("helper/");
+	it("strips whitespace next to a dash in a tag", () => {
+		expect(render("a   {%- if x -%}   b   {%- endif -%}   c", { x: true })).toBe("abc");
 	});
 });

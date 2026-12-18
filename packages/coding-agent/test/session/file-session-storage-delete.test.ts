@@ -1,31 +1,18 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-describe("FileSessionStorage.deleteSessionWithArtifacts", () => {
-	let tmpRoot = "";
+it("deleteSessionWithArtifacts removes the session's own .bak siblings so the picker cannot resurrect it (#11499)", async () => {
+	await using dir = await TempDir.create("omp-delete-bak-");
+	const sessionPath = path.join(dir.path(), "2026-09-21T00-00-00-000Z_abc123.jsonl");
+	const ownBak = `${sessionPath}.999.bak`;
+	const otherBak = path.join(dir.path(), "other.jsonl.111.bak");
+	for (const file of [sessionPath, ownBak, otherBak]) await Bun.write(file, "x");
 
-	afterEach(async () => {
-		if (tmpRoot) await fs.rm(tmpRoot, { recursive: true, force: true });
-		tmpRoot = "";
-	});
+	await new FileSessionStorage().deleteSessionWithArtifacts(sessionPath);
 
-	it("removes stale .bak siblings so the picker cannot resurrect the session (issue #11499)", async () => {
-		tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-delete-bak-"));
-		const sessionPath = path.join(tmpRoot, "2026-09-21T00-00-00-000Z_abc123.jsonl");
-		await Bun.write(sessionPath, '{"type":"session"}\n');
-		const ownBak = `${sessionPath}.999.bak`;
-		const otherBak = path.join(tmpRoot, "other.jsonl.111.bak");
-		await Bun.write(ownBak, "stale backup");
-		await Bun.write(otherBak, "unrelated backup");
-
-		const storage = new FileSessionStorage();
-		await storage.deleteSessionWithArtifacts(sessionPath);
-
-		expect(await Bun.file(sessionPath).exists()).toBe(false);
-		expect(await Bun.file(ownBak).exists()).toBe(false);
-		expect(await Bun.file(otherBak).exists()).toBe(true);
-	});
+	expect(await Bun.file(sessionPath).exists()).toBe(false);
+	expect(await Bun.file(ownBak).exists()).toBe(false);
+	expect(await Bun.file(otherBak).exists()).toBe(true);
 });

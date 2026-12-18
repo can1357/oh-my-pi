@@ -6,24 +6,20 @@ import {
 	resolveOpenAICompatPolicy,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { filterModelsDevCatalogRows } from "@oh-my-pi/pi-catalog/provider-models/models-dev-policies";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { defaultSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { spec } from "./helpers/ucatalog2";
 
-function buildModular(id: string): Model<"openai-completions"> {
-	return buildModel({
-		id,
-		name: id,
-		api: "openai-completions",
-		provider: "modular",
-		baseUrl: "https://api.modular.com/v1",
-		reasoning: true,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 1048576,
-		maxTokens: null,
-	});
-}
+const buildModular = (id: string) =>
+	buildModel(
+		spec("openai-completions", "modular", id, {
+			baseUrl: "https://api.modular.com/v1",
+			reasoning: true,
+			input: ["text", "image"],
+			contextWindow: 1048576,
+		}),
+	);
 
 /** The Chat Completions body omp sends for `id` with thinking at `effort`, or off. */
 function requestBody(id: string, effort: Effort | "off"): Record<string, unknown> {
@@ -55,16 +51,26 @@ describe("Modular reasoning request bodies", () => {
 		expect(requestBody(id, floor!)).toEqual({ reasoning: { effort: "low" } });
 	});
 
-	test("MiniMax M3 and Gemma 4 toggle reasoning.enabled with no leftover effort", () => {
-		for (const id of ["minimax/minimax-m3", "google/gemma-4-31b-it"]) {
-			expect(requestBody(id, Effort.High)).toEqual({ reasoning: { enabled: true } });
-			expect(requestBody(id, "off")).toEqual({ reasoning: { enabled: false } });
-		}
+	test("Gemma 4 toggles reasoning.enabled with no leftover effort", () => {
+		const id = "google/gemma-4-31b-it";
+		expect(requestBody(id, Effort.High)).toEqual({ reasoning: { enabled: true } });
+		expect(requestBody(id, "off")).toEqual({ reasoning: { enabled: false } });
 	});
 
 	test("a model without its own rule, such as DeepSeek V4.1 Flash 1017, uses the provider's reasoning object", () => {
 		const id = "deepseek/deepseek-v4.1-flash-1017";
 		expect(requestBody(id, Effort.High)).toEqual({ reasoning: { effort: "high" } });
 		expect(requestBody(id, "off")).toEqual({ reasoning: { enabled: false } });
+	});
+});
+
+describe("Modular retired models", () => {
+	const retired = ["deepseek/deepseek-v4.1-flash", "minimax/minimax-m3"];
+
+	test("are filtered out of models.dev rows", () => {
+		const rows = [...retired, "deepseek/deepseek-v4.1-flash-1017"].map(id =>
+			spec("openai-completions", "modular", id, { baseUrl: "https://api.modular.com/v1" }),
+		);
+		expect(filterModelsDevCatalogRows(rows).map(model => model.id)).toEqual(["deepseek/deepseek-v4.1-flash-1017"]);
 	});
 });

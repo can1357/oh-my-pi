@@ -21,7 +21,7 @@ import {
 import type { UserMessageStats } from "@oh-my-pi/omp-stats/types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-frustration-");
+installStatsTestIsolation("pi-stats-frustration-");
 
 afterEach(() => {
 	setStatsJudgeProvider(undefined);
@@ -39,9 +39,9 @@ function hashOf(prose: string): string {
 
 function userMessage(
 	prose: string,
-	model: string | null,
-	provider: string | null,
 	signals: Signals = {},
+	model: string | null = "gpt-5.4",
+	provider: string | null = "openai",
 	timestamp = Date.now(),
 ): UserMessageStats {
 	return {
@@ -150,21 +150,21 @@ describe("frustration dashboard", () => {
 		await initDb();
 		insertUserMessageStats([
 			// Regex says at-assistant, the verdict says neutral: the verdict wins.
-			userMessage("no, stop doing that", "gpt-5.4", "openai", { negation: 1 }),
+			userMessage("no, stop doing that", { negation: 1 }),
 			// Regex: yelling + blame → annoyed, at assistant, angry.
-			userMessage("WHY DID YOU DELETE IT", "gpt-5.4", "openai", { yelling: 1, blame: 1 }),
+			userMessage("WHY DID YOU DELETE IT", { yelling: 1, blame: 1 }),
 			// Regex: anguish alone → annoyed, not at the assistant.
-			userMessage("ugh this build tool", "gpt-5.4", "openai", { anguish: 1 }),
+			userMessage("ugh this build tool", { anguish: 1 }),
 			// Regex: profanity without negation/repetition/blame is not aimed at the assistant.
-			userMessage("damn flaky ci", "gpt-5.4", "openai", { profanity: 1 }),
+			userMessage("damn flaky ci", { profanity: 1 }),
 			// Verdict: annoyed at something else, even though it sounds hostile.
-			userMessage("the library is broken", "gpt-5.4", "openai"),
+			userMessage("the library is broken"),
 			// Verdict: annoyed at the assistant but not angry.
-			userMessage("you missed the file again", "gpt-5.4", "openai"),
+			userMessage("you missed the file again"),
 			// No prose (markup only): excluded everywhere.
-			userMessage("", "gpt-5.4", "openai", { yelling: 1 }),
+			userMessage("", { yelling: 1 }),
 			// Never answered: overall only.
-			userMessage("HELLO??? ANYONE", null, null, { yelling: 1 }),
+			userMessage("HELLO??? ANYONE", { yelling: 1 }, null, null),
 		]);
 		verdict("no, stop doing that", 0.1, 0, "none");
 		verdict("the library is broken", 0.9, 0.6, "other");
@@ -189,14 +189,14 @@ describe("frustration dashboard", () => {
 		await initDb();
 		const t = Date.now() - 60_000;
 		insertUserMessageStats([
-			userMessage("a", "weird-model", "custom", {}, t),
-			userMessage("b", "gpt-5.4", "openai", {}, t + 1),
-			userMessage("c", "claude-opus-5-5", "anthropic", {}, t + 2),
-			userMessage("d", "claude-opus-5", "anthropic", {}, t + 3),
-			userMessage("e", "claude-fable-5", "anthropic", {}, t + 4),
-			userMessage("f", "claude-opus-4-8", "anthropic", {}, t + 5),
-			userMessage("g", "claude-opus-4-6", "anthropic", {}, t + 6),
-			userMessage("h", "claude-opus-4.6", "anthropic", {}, t + 7),
+			userMessage("m0", {}, "weird-model", "custom", t),
+			userMessage("m1", {}, "gpt-5.4", "openai", t + 1),
+			userMessage("m2", {}, "claude-opus-5-5", "anthropic", t + 2),
+			userMessage("m3", {}, "claude-opus-5", "anthropic", t + 3),
+			userMessage("m4", {}, "claude-fable-5", "anthropic", t + 4),
+			userMessage("m5", {}, "claude-opus-4-8", "anthropic", t + 5),
+			userMessage("m6", {}, "claude-opus-4-6", "anthropic", t + 6),
+			userMessage("m7", {}, "claude-opus-4.6", "anthropic", t + 7),
 		]);
 
 		const { byModel } = await getFrustrationDashboardStats("all");
@@ -226,15 +226,15 @@ describe("frustration dashboard", () => {
 		await initDb();
 		const t = Date.now() - 60_000;
 		insertUserMessageStats([
-			userMessage("flash free", "deepseek-v4-flash-free", "opencode-zen", {}, t),
-			userMessage("flash openrouter", "deepseek/deepseek-v4-flash-0731", "openrouter", {}, t + 1),
-			userMessage("flash cline", "deepseek-v4-flash", "cline-pass", {}, t + 2),
-			userMessage("flash crofai", "deepseek-v4-flash-0731", "crofai", {}, t + 3),
-			userMessage("flash prefixed", "cline-free/deepseek-v4-flash", "cline-pass", {}, t + 4),
-			userMessage("pro", "deepseek-v4-pro", "cline-pass", {}, t + 5),
-			userMessage("flash v4.1", "deepseek-v4.1-flash", "cline-pass", {}, t + 6),
-			userMessage("flash native alias", "deepseek-flash", "deepseek", {}, t + 7),
-			userMessage("flash opencode alias", "deepseek-flash", "opencode-go", {}, t + 8),
+			userMessage("m0", {}, "deepseek-v4-flash-free", "opencode-zen", t),
+			userMessage("m1", {}, "deepseek/deepseek-v4-flash-0731", "openrouter", t + 1),
+			userMessage("m2", {}, "deepseek-v4-flash", "cline-pass", t + 2),
+			userMessage("m3", {}, "deepseek-v4-flash-0731", "crofai", t + 3),
+			userMessage("m4", {}, "cline-free/deepseek-v4-flash", "cline-pass", t + 4),
+			userMessage("m5", {}, "deepseek-v4-pro", "cline-pass", t + 5),
+			userMessage("m6", {}, "deepseek-v4.1-flash", "cline-pass", t + 6),
+			userMessage("m7", {}, "deepseek-flash", "deepseek", t + 7),
+			userMessage("m8", {}, "deepseek-flash", "opencode-go", t + 8),
 		]);
 
 		const { byModel } = await getFrustrationDashboardStats("all");
@@ -258,12 +258,7 @@ describe("frustration dashboard", () => {
 		const repeated = "why did you do that again";
 		const single = "please rename it";
 		const judged = "already judged text";
-		insertUserMessageStats([
-			userMessage(repeated, "gpt-5.4", "openai"),
-			userMessage(repeated, "gpt-5.4", "openai"),
-			userMessage(single, "gpt-5.4", "openai"),
-			userMessage(judged, "gpt-5.4", "openai"),
-		]);
+		insertUserMessageStats([userMessage(repeated), userMessage(repeated), userMessage(single), userMessage(judged)]);
 		verdict(judged, 0, 0, "none");
 		const judge = new FakeJudge();
 		setStatsJudgeProvider(async () => judge);
@@ -301,7 +296,7 @@ describe("frustration dashboard", () => {
 
 	it("refuses a second run while one is active and cancels in-flight judgments", async () => {
 		await initDb();
-		insertUserMessageStats([userMessage("stop it", "gpt-5.4", "openai")]);
+		insertUserMessageStats([userMessage("stop it")]);
 		const judge = new FakeJudge();
 		const { promise: gate } = Promise.withResolvers<void>();
 		judge.gate = gate;
@@ -323,7 +318,7 @@ describe("frustration dashboard", () => {
 	it("raises concurrency past its starting point, rides out rate limits, and persists every verdict", async () => {
 		await initDb();
 		const texts = Array.from({ length: 400 }, (_, i) => `text number ${i}`);
-		insertUserMessageStats(texts.map(text => userMessage(text, "gpt-5.4", "openai")));
+		insertUserMessageStats(texts.map(text => userMessage(text)));
 		const judge = new FakeJudge();
 		judge.delayMs = 5;
 		judge.capacity = 64;

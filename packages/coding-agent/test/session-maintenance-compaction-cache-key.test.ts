@@ -13,63 +13,33 @@ import { asGlobalFetch } from "./helpers/fetch-mock";
 import { getTestModel } from "./helpers/model-fixtures";
 import { assistantMsg, userMsg } from "./utilities";
 
-/**
- * Regression for PR16988 review thread PRRT_kwDOQxs0bc6wFtDX:
- * session-maintenance compaction must not pass a sessionId fallback as the
- * compaction `promptCacheKey`. V2's header builder treats a truthy
- * `promptCacheKey` as an EXPLICIT cache identity and flips the Go gateway's
- * `x-opencode-session` affinity to the normalized (`pc_`-hash) cache id, even
- * though only the session id is known. Without an explicit key the raw child
- * conversation id must stay on the header while the body `prompt_cache_key`
- * keeps its 64-char-normalized value — both coding compaction paths
- * (manual `#compactWithFallbackModel` and auto `runAutoCompaction`) are
- * separate callsites, so both are exercised through the real session.
- *
- * Explicit-key / empty-key / retention behavior stays covered by the existing
- * direct-helper suites (packages/agent/test/remote-compaction.test.ts,
- * packages/ai/test/opencode-session-header.test.ts); this file adds only the
- * caller-level provenance checks — including the mirror case of thread
- * PRRT_kwDOQxs0bc6wG-Mm, where a Task child's family key exists only in the
- * session header and MUST still reach the compaction request.
- */
+// Regression for PR16988 (PRRT_kwDOQxs0bc6wFtDX, PRRT_kwDOQxs0bc6wG-Mm): manual and auto compaction must not
+// promote the sessionId fallback to an explicit cache key (flipping `x-opencode-session` to the `pc_` hash),
+// yet must forward a Task child's family key that lives only in the session header.
 
-const OPENCODE_SESSION_HEADER = "x-opencode-session";
-/** Raw SDK session id over the 64-char cache-key wire limit (normalizes to pc_…). */
+// Both ids exceed the 64-char wire limit, so the body key normalizes to `pc_…`.
 const RAW_SESSION_ID = `ses_${"0123456789abcdef".repeat(6)}`;
-/** Task-family affinity key persisted in the session header; also over the 64-char wire limit. */
 const FAMILY_CACHE_KEY = `ses_${"fedcba9876543210".repeat(4)}`;
+const RAW_WIRE_KEY = normalizeOpenAIPromptCacheKey(RAW_SESSION_ID)!;
+const FAMILY_WIRE_KEY = normalizeOpenAIPromptCacheKey(FAMILY_CACHE_KEY)!;
 
-interface CapturedCompactionRequest {
-	url: string;
-	sessionHeader: string | null;
-	body: { prompt_cache_key?: string; input: Array<Record<string, unknown>> };
-}
-
-function sseResponse(events: Array<Record<string, unknown>>): Response {
-	const encoder = new TextEncoder();
-	const body = new ReadableStream<Uint8Array>({
-		start(controller) {
-			for (const event of events) {
-				controller.enqueue(encoder.encode(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`));
-			}
-			controller.close();
-		},
-	});
-	return new Response(body, { headers: { "content-type": "text/event-stream" } });
-}
+const COMPACTION_SSE = [
+	{ type: "response.output_item.done", output_index: 0, item: { type: "compaction", encrypted_content: "enc" } },
+	{ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+]
+	.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+	.join("");
 
 describe("session-maintenance V2 compaction cache-key provenance", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
 	let session: AgentSession;
 	let goModel: Model;
-	let compactionRequests: CapturedCompactionRequest[];
+	let requests: Array<{ url: string; sessionHeader: string | null; promptCacheKey?: string }>;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-compaction-provenance-");
-		// Eligible Go model: opted for task-sibling prompt-cache affinity on the
-		// openai-responses lane (opencode-go.kdl), with V2 streaming compaction.
+		tempDir = TempDir.createSync("pi-compaction-provenance-");
+		// Go model opted into task-sibling prompt-cache affinity, with V2 streaming compaction.
 		goModel = {
 			...getTestModel(
 				"opencode-go",
@@ -77,129 +47,70 @@ describe("session-maintenance V2 compaction cache-key provenance", () => {
 			),
 			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
 		};
-		const settings = Settings.isolated({
-			"compaction.autoContinue": false,
-			"compaction.keepRecentTokens": 1,
-			"compaction.methodOrder": ["remote"],
-			"contextPromotion.enabled": false,
-		});
-		const agent = new Agent({
-			initialState: { model: goModel, systemPrompt: ["Test"], tools: [], messages: [] },
-		});
-
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime(goModel.provider, "go-token");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 		session = new AgentSession({
-			agent,
+			agent: new Agent({ initialState: { model: goModel, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
-			settings,
+			settings: Settings.isolated({
+				"compaction.autoContinue": false,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["remote"],
+				"contextPromotion.enabled": false,
+			}),
 			modelRegistry,
-			// Long raw SDK provider session id; no providerPromptCacheKey in the
-			// session header, so agent.promptCacheKey stays undefined.
+			// No providerPromptCacheKey in the header, so agent.promptCacheKey stays undefined.
 			providerSessionId: RAW_SESSION_ID,
 		});
 		session.subscribe(() => {});
-		for (const [userText, assistantText] of [
-			["first question", "first answer"],
-			["second question", "second answer"],
-		] as const) {
-			const user = userMsg(userText);
-			const assistant = assistantMsg(assistantText);
-			session.agent.appendMessage(user);
-			session.sessionManager.appendMessage(user);
-			session.agent.appendMessage(assistant);
-			session.sessionManager.appendMessage(assistant);
+		for (const message of [userMsg("q1"), assistantMsg("a1"), userMsg("q2"), assistantMsg("a2")]) {
+			session.agent.appendMessage(message);
+			session.sessionManager.appendMessage(message);
 		}
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([goModel]);
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 
-		compactionRequests = [];
+		requests = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async (input, init) => {
 				const url = String(input);
-				const body = JSON.parse(String(init?.body ?? "{}")) as CapturedCompactionRequest["body"];
-				if (body.input?.at(-1)?.type === "compaction_trigger") {
-					compactionRequests.push({
-						url,
-						sessionHeader: new Headers(init?.headers).get(OPENCODE_SESSION_HEADER),
-						body,
-					});
-					return sseResponse([
-						{
-							type: "response.output_item.done",
-							output_index: 0,
-							item: { type: "compaction", encrypted_content: "enc" },
-						},
-						{
-							type: "response.completed",
-							response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
-						},
-					]);
-				}
-				throw new Error(`Unexpected request during compaction provenance test: ${url}`);
+				const body = JSON.parse(String(init?.body ?? "{}"));
+				if (body.input?.at(-1)?.type !== "compaction_trigger") throw new Error(`Unexpected request: ${url}`);
+				const sessionHeader = new Headers(init?.headers).get("x-opencode-session");
+				requests.push({ url, sessionHeader, promptCacheKey: body.prompt_cache_key });
+				return new Response(COMPACTION_SSE, { headers: { "content-type": "text/event-stream" } });
 			}),
 		);
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		if (session) {
-			await session.dispose();
-		}
+		await session?.dispose();
 		authStorage?.close();
 		tempDir.removeSync();
 	});
 
-	/**
-	 * The one compaction request that went over the wire must carry:
-	 * - body `prompt_cache_key` = the normalized wire cache id (`pc_…` hash of
-	 *   the long session id) — unchanged by this fix;
-	 * - `x-opencode-session` = the RAW child conversation id, never the derived
-	 *   hash (the session-id-derived cache id must not feed family affinity).
-	 */
-	function expectRawChildHeaderNormalizedBodyKey(): void {
-		expect(session.agent.promptCacheKey).toBeUndefined();
-		expect(compactionRequests).toHaveLength(1);
-		const request = compactionRequests[0];
-		if (!request) throw new Error("Expected a V2 compaction request");
-		const normalized = normalizeOpenAIPromptCacheKey(RAW_SESSION_ID);
-		if (!normalized?.startsWith("pc_")) throw new Error("Expected the long session id to normalize to pc_…");
-		expect(normalized).not.toBe(RAW_SESSION_ID);
-		expect(request.body.prompt_cache_key).toBe(normalized);
-		expect(request.sessionHeader).toBe(RAW_SESSION_ID);
-		expect(request.sessionHeader).not.toBe(request.body.prompt_cache_key);
-		expect(request.url.endsWith("/responses")).toBe(true);
-	}
-
-	it("keeps the raw child session id on manual compaction V2 requests without an explicit cache key", async () => {
-		const result = await session.compact();
-		await session.waitForIdle();
-		expect(result?.shortSummary).toBe("Remote compaction");
-		expectRawChildHeaderNormalizedBodyKey();
-	});
-
-	/** Drive a threshold-crossing assistant turn so `runAutoCompaction` issues its V2 request. */
-	async function triggerAutoCompaction(): Promise<void> {
+	async function compactVia(mode: "manual" | "auto"): Promise<void> {
+		if (mode === "manual") {
+			const result = await session.compact();
+			await session.waitForIdle();
+			expect(result?.shortSummary).toBe("Remote compaction");
+			return;
+		}
+		// Threshold-crossing assistant turn makes runAutoCompaction issue its V2 request.
 		const { promise, resolve } = Promise.withResolvers<void>();
 		session.subscribe(event => {
 			if (event.type === "auto_compaction_end") resolve();
 		});
-		const contextWindow = goModel.contextWindow;
-		if (!contextWindow) throw new Error("Expected current model context window");
+		const base = assistantMsg("threshold reached");
+		const contextWindow = goModel.contextWindow!;
 		const assistant = {
-			...assistantMsg("threshold reached"),
+			...base,
 			api: goModel.api,
 			provider: goModel.provider,
 			model: goModel.id,
-			usage: {
-				input: contextWindow,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: contextWindow + 1,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
+			usage: { ...base.usage, input: contextWindow, totalTokens: contextWindow + 1 },
 		};
 		session.agent.emitExternalEvent({ type: "message_end", message: assistant });
 		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistant] });
@@ -207,72 +118,35 @@ describe("session-maintenance V2 compaction cache-key provenance", () => {
 		await session.waitForIdle();
 	}
 
-	it("keeps the raw child session id on auto-compaction V2 requests without an explicit cache key", async () => {
-		await triggerAutoCompaction();
-		expectRawChildHeaderNormalizedBodyKey();
-	});
+	function expectWire(sessionHeader: string, promptCacheKey: string): void {
+		expect(promptCacheKey.startsWith("pc_")).toBe(true);
+		expect(session.agent.promptCacheKey).toBeUndefined();
+		expect(requests).toEqual([{ url: expect.stringMatching(/\/responses$/), sessionHeader, promptCacheKey }]);
+	}
 
-	/**
-	 * PR16988 review thread PRRT_kwDOQxs0bc6wG-Mm: a Task child keeps its
-	 * affinity ONLY in the session header — `createAgentSession` persists
-	 * `taskPromptCacheKey` while leaving `agent.promptCacheKey` undefined — so a
-	 * compaction that reads the agent field alone sends no family key, and the Go
-	 * gateway warms its cache under the CHILD conversation id instead of the
-	 * family the child's normal turns share. Returns the normalized family cache
-	 * id both wire fields must carry.
-	 */
-	async function seedTaskFamilyAffinity(): Promise<string> {
+	it.each([
+		["manual", false],
+		["auto", false],
+		["manual", true],
+		["auto", true],
+	] as const)("%s compaction (Task family key: %p) sends the right header and body key", async (mode, family) => {
 		// The same header write createAgentSession performs for a Task child.
-		await session.sessionManager.setTaskPromptCacheKey(FAMILY_CACHE_KEY);
-		expect(session.sessionManager.getHeader()?.taskPromptCacheKey).toBe(FAMILY_CACHE_KEY);
-		expect(session.agent.promptCacheKey).toBeUndefined();
-		const normalized = normalizeOpenAIPromptCacheKey(FAMILY_CACHE_KEY);
-		if (normalized === undefined || !normalized.startsWith("pc_")) {
-			throw new Error("Expected the family key to normalize to pc_…");
-		}
-		expect(normalized).not.toBe(RAW_SESSION_ID);
-		return normalized;
-	}
-
-	function expectFamilyKeyOnWire(familyKey: string): void {
-		expect(session.agent.promptCacheKey).toBeUndefined();
-		expect(compactionRequests).toHaveLength(1);
-		const request = compactionRequests[0];
-		if (!request) throw new Error("Expected a V2 compaction request");
-		// The gateway affinity header and the body cache key must both carry the
-		// family identity — never the child conversation id.
-		expect(request.sessionHeader).toBe(familyKey);
-		expect(request.body.prompt_cache_key).toBe(familyKey);
-		expect(request.url.endsWith("/responses")).toBe(true);
-	}
-
-	it("passes the session-header Task family cache key into manual compaction", async () => {
-		const familyKey = await seedTaskFamilyAffinity();
-		const result = await session.compact();
-		await session.waitForIdle();
-		expect(result?.shortSummary).toBe("Remote compaction");
-		expectFamilyKeyOnWire(familyKey);
-	});
-
-	it("passes the session-header Task family cache key into auto compaction", async () => {
-		const familyKey = await seedTaskFamilyAffinity();
-		await triggerAutoCompaction();
-		expectFamilyKeyOnWire(familyKey);
+		if (family) await session.sessionManager.setTaskPromptCacheKey(FAMILY_CACHE_KEY);
+		await compactVia(mode);
+		// Without a family key the raw child id stays on the header while the body keeps its normalized id.
+		if (family) expectWire(FAMILY_WIRE_KEY, FAMILY_WIRE_KEY);
+		else expectWire(RAW_SESSION_ID, RAW_WIRE_KEY);
 	});
 
 	it("gates the remote compaction key on the override target, not the unopted active model", async () => {
-		// Active lane grok-4.7 does not opt into shared prompt caching, but
-		// remote compaction sends the opted Contributor id: the family key must
-		// reach that request even though the live turn would not use it.
+		// Active grok-4.7 does not opt into shared caching, but compaction targets the opted Contributor id.
 		Object.assign(goModel, {
 			id: "grok-4.7",
 			remoteCompaction: { enabled: true, v2StreamingEnabled: true, model: "muse-spark-1.2-contributor" },
 		});
-		const familyKey = await seedTaskFamilyAffinity();
+		await session.sessionManager.setTaskPromptCacheKey(FAMILY_CACHE_KEY);
 		expect(session.getPromptCacheKeyForModel(goModel)).toBeUndefined();
-		const result = await session.compact();
-		await session.waitForIdle();
-		expect(result?.shortSummary).toBe("Remote compaction");
-		expectFamilyKeyOnWire(familyKey);
+		await compactVia("manual");
+		expectWire(FAMILY_WIRE_KEY, FAMILY_WIRE_KEY);
 	});
 });

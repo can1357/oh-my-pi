@@ -1,7 +1,7 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Model } from "../../types";
+import type { Model, ReasoningSummary } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
 import {
 	mapOpenAIReasoningEffort,
@@ -14,7 +14,7 @@ import {
 export type CodexReasoningContext = "auto" | "current_turn" | "all_turns";
 
 /** User-facing effort levels accepted by Codex request options. */
-type CodexCallerEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type CodexCallerEffort = `${Effort}`;
 
 /** Caller literal → catalog `Effort` bridge (the enum is nominal). */
 const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
@@ -24,11 +24,12 @@ const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
 	high: Effort.High,
 	xhigh: Effort.XHigh,
 	max: Effort.Max,
+	persistent: Effort.Persistent,
 };
 
 export interface ReasoningConfig {
-	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	summary?: "auto" | "concise" | "detailed";
+	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled";
+	summary?: ReasoningSummary;
 	context?: CodexReasoningContext;
 	/** Pro reasoning serving mode (gpt-5.6+ catalog pro aliases). */
 	mode?: "pro";
@@ -58,6 +59,8 @@ export interface InputItem {
 	content?: unknown;
 	internal_chat_message_metadata_passthrough?: unknown;
 	call_id?: string | null;
+	execution?: "client" | "server" | string | null;
+	status?: string | null;
 	name?: string;
 	output?: unknown;
 	arguments?: unknown;
@@ -102,10 +105,11 @@ export interface RequestBody {
 /**
  * Resolve whether a Codex request explicitly opts into Responses Lite.
  *
- * Provider-native compaction passes the model's `useResponsesLite` flag as an
- * explicit option; normal inference defaults to the full Responses contract.
+ * Normal inference defaults to the full Responses contract unless
+ * `PI_CODEX_RESPONSES_LITE` opts in; provider-native compaction resolves the
+ * same way so its request shares the normal turn's cached prefix.
  */
-export function resolveCodexResponsesLite(requested: boolean | undefined): boolean {
+export function resolveCodexResponsesLite(requested?: boolean): boolean {
 	if (requested !== undefined) return requested;
 	const env = $env.PI_CODEX_RESPONSES_LITE?.trim().toLowerCase();
 	if (env === "1" || env === "true") return true;
@@ -131,18 +135,24 @@ function concurrentSummariesEnabled(): boolean {
 
 /** Wire tier of the model's lowest effort, which a `minimizeEffort` request runs at. */
 export function lowestCodexWireEffort(model: Model<"openai-codex-responses">): ReasoningConfig["effort"] | undefined {
-	const lowest = model.thinking?.efforts[0];
+	const lowest = minimumSupportedEffort(model);
 	return lowest === undefined ? undefined : codexWireEffort(model, lowest);
 }
 
 /**
- * Remap a supported effort to the wire tier. User efforts map 1:1 onto wire
- * tiers; the effort map only covers host quirks where a wire tier genuinely
- * does not exist (e.g. `minimal→none`). A mapped value outside the Codex wire
+ * Remap a supported effort to the wire tier. Persistent is a local selector
+ * for `disabled`, distinct from reasoning off (`none`). A mapped value outside the Codex wire
  * vocabulary is a broken compat/model effort map — fail loudly rather than
  * silently sending a different tier.
  */
 function codexWireEffort(model: Model<"openai-codex-responses">, effort: Effort): ReasoningConfig["effort"] {
+	if (effort === Effort.Persistent) {
+		const mapped = model.thinking?.effortMap?.[effort];
+		if (mapped !== "disabled") {
+			throw new Error(`Missing persistent reasoning mapping for ${model.provider}/${model.id}`);
+		}
+		return mapped;
+	}
 	const mapped = mapOpenAIReasoningEffort(model, model.compat, effort);
 	switch (mapped) {
 		case "none":
@@ -189,7 +199,12 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 		.map(item =>
 			stripOpenAIResponsesInternalMetadataForReplay(
 				item,
-				item.type !== "computer_call" && item.id != null ? "drop-id" : "preserve",
+				item.type !== "computer_call" &&
+					item.type !== "video_metadata_call" &&
+					item.type !== "video_read_call" &&
+					item.id != null
+					? "drop-id"
+					: "preserve",
 			),
 		);
 }
@@ -298,6 +313,25 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
 				});
 				continue;
 			}
+			if (callKind === "video_metadata") {
+				repaired.push(item, {
+					type: "video_metadata_call_output",
+					execution: "client",
+					call_id: callId,
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
+				});
+				continue;
+			}
+			if (callKind === "video_read") {
+				repaired.push(item, {
+					type: "video_read_call_output",
+					execution: "client",
+					call_id: callId,
+					status: "completed",
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
+				});
+				continue;
+			}
 			repaired.push(item, {
 				type: callKind === "custom" ? "custom_tool_call_output" : "function_call_output",
 				call_id: callId,
@@ -338,18 +372,67 @@ function stripImageDetails(input: unknown[]): void {
  */
 export interface CodexLiteShapedBody {
 	instructions?: unknown;
+	prompt_cache_key?: unknown;
 	tools?: unknown;
 	tool_choice?: unknown;
 	input?: unknown;
 	parallel_tool_calls?: unknown;
 }
 
+/** Request fields codex-rs serializes ahead of `input` (`ResponsesApiRequest`, `ResponseCreateWsRequest`). */
+const CODEX_ROUTING_FIELDS = ["type", "model", "stream", "service_tier", "previous_response_id"] as const;
+
+/**
+ * Returns a shallow copy whose routing fields lead in codex-rs order; every
+ * other field keeps its position. Since 0.161 (openai/codex#49675) codex-rs
+ * serializes `model`, `stream` and `service_tier` before a potentially
+ * multi-megabyte `input`, so gateways can route on the leading bytes.
+ * WebSocket frames keep `type` first, as serde's tagged enum does.
+ */
+export function withCodexRoutingFieldsFirst<T extends object>(body: T): T {
+	const ordered: Record<string, unknown> = {};
+	for (const key of CODEX_ROUTING_FIELDS) {
+		if (Object.hasOwn(body, key)) ordered[key] = (body as Record<string, unknown>)[key];
+	}
+	for (const [key, value] of Object.entries(body)) {
+		if (!Object.hasOwn(ordered, key)) ordered[key] = value;
+	}
+	return ordered as T;
+}
+
+/** Content-item kind codex-rs tags its base-instructions developer message with. */
+const CODEX_BASE_INSTRUCTIONS_KIND = "model.base_instructions";
+
+/**
+ * Moves top-level `instructions` into a leading developer message in place, as
+ * codex-rs has done for every Responses and `/responses/compact` request since
+ * 0.162 (openai/codex#51156): `BaseInstructionsFragment`, tagged
+ * `model.base_instructions`, with id `msg_<uuidv5(uuidv5(OID, thread), text)>`.
+ * The thread is the prompt cache key, so the id stays stable across retries and
+ * resumed sessions; without one the id is omitted. Empty instructions are
+ * dropped, matching codex-rs.
+ */
+export function moveCodexInstructionsToInput(body: CodexLiteShapedBody): void {
+	const text = body.instructions;
+	delete body.instructions;
+	if (typeof text !== "string" || text.length === 0) return;
+	const thread = typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : "";
+	const item: InputItem = {
+		...(thread ? { id: `msg_${Bun.randomUUIDv5(text, Bun.randomUUIDv5(thread, "oid"))}` } : {}),
+		type: "message",
+		role: "developer",
+		content: [{ type: "input_text", text }],
+		internal_chat_message_metadata_passthrough: { content_item_kinds: [CODEX_BASE_INSTRUCTIONS_KIND] },
+	};
+	body.input = [item, ...(Array.isArray(body.input) ? body.input : [])];
+}
+
 /**
  * Applies the Responses Lite body contract in place (codex-rs
  * `build_responses_request` with `use_responses_lite`): strips pinned image
  * detail, forces parallel tool calling off, moves tools into a leading
- * `additional_tools` developer item and the base instructions into a
- * developer message, then omits top-level `instructions`/`tools`. Because the
+ * `additional_tools` developer item ahead of the base-instructions message
+ * ({@link moveCodexInstructionsToInput}), then omits top-level `tools`. Because the
  * rewrite removes top-level `tools`, a forced hosted-tool choice (e.g.
  * `{ type: "web_search" }`) would leave the backend unable to validate the
  * choice against a tools collection and it rejects the request with HTTP 400
@@ -360,6 +443,7 @@ export interface CodexLiteShapedBody {
  * paths — codex-rs routes `/responses/compact` through the same builder.
  */
 export function applyCodexResponsesLiteShape(body: CodexLiteShapedBody): void {
+	moveCodexInstructionsToInput(body);
 	const input = Array.isArray(body.input) ? body.input : [];
 	stripImageDetails(input);
 	sanitizeInputCallIds(input as InputItem[]);
@@ -385,19 +469,10 @@ export function applyCodexResponsesLiteShape(body: CodexLiteShapedBody): void {
 			body.tool_choice = "required";
 		}
 	}
-	const prefix: InputItem[] = [{ type: "additional_tools", role: "developer", tools: additionalTools }];
-	if (typeof body.instructions === "string" && body.instructions.length > 0) {
-		prefix.push({
-			type: "message",
-			role: "developer",
-			content: [{ type: "input_text", text: body.instructions }],
-		});
-	}
-	body.input = [...prefix, ...input];
+	body.input = [{ type: "additional_tools", role: "developer", tools: additionalTools }, ...input];
 	if (body.tool_choice !== "none" && body.tool_choice !== "required") {
 		body.tool_choice = "auto";
 	}
-	delete body.instructions;
 	delete body.tools;
 }
 
@@ -475,17 +550,21 @@ export async function transformRequestBody(
 		}
 	}
 
+	moveCodexInstructionsToInput(body);
 	const responsesLite = resolveCodexResponsesLite(options.responsesLite);
 	if (responsesLite) {
 		applyCodexResponsesLiteShape(body);
 	}
 
-	if (options.reasoningOff || options.reasoningEffort !== undefined || responsesLite) {
+	const summary = model.compat.supportsReasoningSummary ? options.reasoningSummary : undefined;
+	if (options.reasoningOff || options.reasoningEffort !== undefined || summary || responsesLite) {
 		const reasoningConfig: Partial<ReasoningConfig> = options.reasoningOff
 			? { effort: "none" }
 			: options.reasoningEffort !== undefined
 				? getReasoningConfig(model, options.reasoningEffort, options)
-				: {};
+				: summary
+					? { summary }
+					: {};
 		body.reasoning = {
 			...body.reasoning,
 			...reasoningConfig,

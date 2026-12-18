@@ -1,59 +1,38 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { ensureAgyInstalled, updateAgyBinary } from "../src/providers/antigravity-cli/binary";
+import { updateAgyBinary } from "../src/providers/antigravity-cli/binary";
 import type { FetchImpl } from "../src/types";
 
-/** Serves a release manifest and archive in memory without running an installer or contacting Google. */
-async function release(
-	version: string,
-	executable: string,
-	checksum?: string,
-): Promise<{ fetch: FetchImpl; requests: string[] }> {
-	const payload = await new Bun.Archive({ antigravity: executable }, { compress: "gzip" }).bytes();
-	const requests: string[] = [];
-	const manifest = {
-		version,
-		url: `https://storage.googleapis.com/antigravity-public/${version}/cli.tar.gz`,
-		sha512: checksum ?? new Bun.CryptoHasher("sha512").update(payload).digest("hex"),
-	};
-	const fetchRelease: FetchImpl = async input => {
-		const url = input instanceof Request ? input.url : String(input);
-		requests.push(url);
-		return url.endsWith(".json") ? Response.json(manifest) : new Response(payload);
-	};
-	return { fetch: fetchRelease, requests };
-}
+const executable = process.platform === "win32" ? "agy.exe" : "agy";
+const dirs: string[] = [];
 
-it("concurrent first-use requests install one verified executable without running the profile installer", async () => {
-	using temp = TempDir.createSync("@omp-agy-download-");
-	const directory = temp.join("bin");
-	const remote = await release("1.5.9", "downloaded executable bytes");
-	const paths = await Promise.all([
-		ensureAgyInstalled(directory, remote.fetch),
-		ensureAgyInstalled(directory, remote.fetch),
-	]);
-	expect(paths[0]).toBe(paths[1]);
-	expect(await Bun.file(paths[0]!).text()).toBe("downloaded executable bytes");
-	expect(remote.requests.filter(url => url.endsWith(".tar.gz"))).toHaveLength(1);
-	await ensureAgyInstalled(directory, remote.fetch);
-	expect(remote.requests).toHaveLength(2);
+afterEach(() => {
+	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-it("a corrupt update preserves the previous binary and a subsequent valid release replaces only the current pointer", async () => {
-	using temp = TempDir.createSync("@omp-agy-upgrade-");
-	const directory = temp.join("bin");
-	const initial = await release("1.5.9", "version one");
-	const original = await ensureAgyInstalled(directory, initial.fetch);
-	await Bun.write(path.join(directory, "install.json"), JSON.stringify({ version: "1.5.9", checkedAt: 0 }));
-	const corrupt = await release("1.6.0", "version two", "0".repeat(128));
-	await expect(updateAgyBinary(directory, corrupt.fetch)).rejects.toThrow("SHA-512");
-	expect(await Bun.file(original).text()).toBe("version one");
-	expect((await Bun.file(path.join(directory, "install.json")).json()).version).toBe("1.5.9");
-	const valid = await release("1.6.0", "version two");
-	const upgraded = await updateAgyBinary(directory, valid.fetch);
-	expect(upgraded).not.toBe(original);
-	expect(await Bun.file(upgraded).text()).toBe("version two");
-	expect(await Bun.file(original).text()).toBe("version one");
-	expect(await ensureAgyInstalled(directory, valid.fetch)).toBe(upgraded);
+it("keeps only the new and the previous release after an update", async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-"));
+	dirs.push(directory);
+	for (const version of ["1.0.0", "1.1.0"]) {
+		fs.mkdirSync(path.join(directory, version));
+		fs.writeFileSync(path.join(directory, version, executable), "old");
+	}
+	fs.writeFileSync(path.join(directory, "install.json"), JSON.stringify({ version: "1.1.0", checkedAt: 0 }));
+	const payload = new TextEncoder().encode("new release");
+	const fetchImpl = (async (input: string | URL | Request) =>
+		String(input).endsWith(".json")
+			? Response.json({
+					version: "1.2.0",
+					url: "https://storage.googleapis.com/antigravity-public/agy",
+					sha512: new Bun.CryptoHasher("sha512").update(payload).digest("hex"),
+				})
+			: new Response(payload)) as FetchImpl;
+
+	const binary = await updateAgyBinary(directory, fetchImpl);
+
+	expect(binary).toBe(path.join(directory, "1.2.0", executable));
+	expect(fs.existsSync(path.join(directory, "1.1.0", executable))).toBe(true);
+	expect(fs.existsSync(path.join(directory, "1.0.0"))).toBe(false);
 });

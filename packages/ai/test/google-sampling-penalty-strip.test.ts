@@ -1,17 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { fetchGeminiModels } from "@oh-my-pi/pi-catalog/discovery/gemini";
+import { modelFixture, userContext } from "./helpers/uai9";
 
-// Regression for #12784: the Gemini API (public, Vertex, and Cloud Code
-// Assist) has no `minP`/`repetitionPenalty` fields in `generationConfig`, so
+// Regression for #12784: the Gemini API (public and Vertex) has no
+// `minP`/`repetitionPenalty` fields in `generationConfig`, so
 // forwarding a global `repetitionPenalty` (or `minP`) produced
 // `400 Unknown name "repetitionPenalty" ... Cannot find field`. Supported
 // knobs (temperature/topP/topK/presencePenalty) must still be forwarded.
 
-const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+const context: Context = userContext("hi", 1);
 
 function sseStop(): Response {
 	const chunk = {
@@ -24,73 +25,52 @@ function sseStop(): Response {
 	});
 }
 
-async function drain(stream: AsyncIterable<AssistantMessageEvent>): Promise<void> {
-	for await (const _ of stream) {
-		// consume
-	}
-}
-
-const geminiModel: Model<"google-generative-ai"> = buildModel({
+const geminiModel: Model<"google-generative-ai"> = modelFixture({
 	id: "gemini-3-flash",
 	name: "Gemini 3 Flash",
 	api: "google-generative-ai",
 	provider: "google",
 	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
 	maxTokens: 32_000,
-});
-
-const geminiCliModel: Model<"google-gemini-cli"> = buildModel({
-	id: "gemini-3-flash",
-	name: "Gemini 3 Flash (CLI)",
-	api: "google-gemini-cli",
-	provider: "google-gemini-cli",
-	baseUrl: "https://cloudcode-pa.googleapis.com",
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 1_000_000,
-	maxTokens: 65_536,
 });
 
 const sampling = { temperature: 1.0, topP: 0.95, topK: 40, minP: 0.05, presencePenalty: 0.1, repetitionPenalty: 1.05 };
 
+async function captureGenerationConfig(model: Model<"google-generative-ai">) {
+	let body: { generationConfig?: Record<string, unknown> } | undefined;
+	const fetch: FetchImpl = async (_url, init) => {
+		body = JSON.parse(String(init?.body ?? "{}"));
+		return sseStop();
+	};
+	await streamGoogle(model, context, { apiKey: "k", fetch, ...sampling }).result();
+	if (!body?.generationConfig) throw new Error("Gemini did not send generationConfig");
+	return body.generationConfig;
+}
+
 describe("Google transports drop Gemini-unsupported sampling fields (#12784)", () => {
+	it("omits topK when ListModels reports no top-k default", async () => {
+		const specs = await fetchGeminiModels({
+			apiKey: "test-key",
+			fetch: async () =>
+				Response.json({
+					models: [{ name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] }],
+				}),
+		});
+		const spec = specs?.[0];
+		if (!spec) throw new Error("Gemini returned no usable model");
+		const gen = await captureGenerationConfig(buildModel(spec));
+		expect(gen).toMatchObject({ temperature: 1, topP: 0.95 });
+		expect(gen).not.toHaveProperty("topK");
+	});
+
 	it("public Gemini API omits minP/repetitionPenalty but keeps supported knobs", async () => {
-		let body: Record<string, unknown> = {};
-		const fetch: FetchImpl = async (_url, init) => {
-			body = JSON.parse(String(init?.body ?? "{}"));
-			return sseStop();
-		};
-		await drain(streamGoogle(geminiModel, context, { apiKey: "k", fetch, ...sampling }));
-		const gen = body.generationConfig as Record<string, unknown>;
+		const gen = await captureGenerationConfig(geminiModel);
 		expect(gen.repetitionPenalty).toBeUndefined();
 		expect(gen.minP).toBeUndefined();
 		expect(gen.temperature).toBe(1.0);
 		expect(gen.topP).toBe(0.95);
 		expect(gen.topK).toBe(40);
-		expect(gen.presencePenalty).toBe(0.1);
-	});
-
-	it("Cloud Code Assist (gemini-cli/antigravity) omits minP/repetitionPenalty", async () => {
-		let body: { request?: { generationConfig?: Record<string, unknown> } } = {};
-		const fetch: FetchImpl = async (_url, init) => {
-			body = JSON.parse(String(init?.body ?? "{}"));
-			return sseStop();
-		};
-		await streamSimple(geminiCliModel, context, {
-			apiKey: JSON.stringify({ token: "t", projectId: "proj-123" }),
-			fetch,
-			...sampling,
-		}).result();
-		const gen = body.request?.generationConfig ?? {};
-		expect(gen.repetitionPenalty).toBeUndefined();
-		expect(gen.minP).toBeUndefined();
-		expect(gen.temperature).toBe(1.0);
-		expect(gen.topP).toBe(0.95);
 		expect(gen.presencePenalty).toBe(0.1);
 	});
 });

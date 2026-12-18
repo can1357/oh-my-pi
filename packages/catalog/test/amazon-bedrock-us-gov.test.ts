@@ -1,62 +1,55 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { MODELS_DEV_PROVIDER_DESCRIPTORS, mapModelsDevToModels } from "@oh-my-pi/pi-catalog/provider-models";
 
-/**
- * Contract: bare Anthropic Claude foundation rows from models.dev/stencil.so
- * must produce a `us-gov.<foundation-id>` Bedrock inference-profile selector.
- * GovCloud accounts expose system profiles under that geo prefix; without it,
- * `omp --model amazon-bedrock/us-gov.…` fails model resolution even though
- * AWS CLI and ARN-based selectors work.
- */
-const CLAUDE_FOUNDATION_ID = "anthropic.claude-sonnet-4-5-20250929-v1:0";
-
-const BEDROCK_CLAUDE_FIXTURE = {
-	"amazon-bedrock": {
-		models: {
-			[CLAUDE_FOUNDATION_ID]: {
-				name: "Claude Sonnet 4.5",
-				tool_call: true,
-				reasoning: true,
-				limit: { context: 200_000, output: 64_000 },
-				cost: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
-				modalities: { input: ["text", "image"] },
-			},
-			// Non-Claude Bedrock model must not get a us-gov sibling from the Claude transform.
-			"amazon.nova-pro-v1:0": {
-				name: "Nova Pro",
-				tool_call: true,
-				reasoning: false,
-				limit: { context: 300_000, output: 10_000 },
-				cost: { input: 0.8, output: 3.2, cache_read: 0, cache_write: 0 },
-				modalities: { input: ["text", "image"] },
+// GovCloud needs a synthesized inference-profile selector for bare Claude IDs, not Nova.
+test("adds the GovCloud and EU Claude foundation profiles without synthesizing a Nova one", () => {
+	const claude = "anthropic.claude-sonnet-4-5-20250929-v1:0";
+	const nova = "amazon.nova-pro-v1:0";
+	const source = {
+		"amazon-bedrock": {
+			models: {
+				[claude]: { name: "Claude Sonnet 4.5", tool_call: true, reasoning: true },
+				[nova]: { name: "Nova Pro", tool_call: true, reasoning: false },
 			},
 		},
-	},
-};
-
-describe("Amazon Bedrock GovCloud (us-gov) catalog mapping", () => {
-	test("bare Claude foundation ids emit a us-gov geo inference-profile selector", () => {
-		const mapped = mapModelsDevToModels(BEDROCK_CLAUDE_FIXTURE, MODELS_DEV_PROVIDER_DESCRIPTORS).filter(
-			model => model.provider === "amazon-bedrock",
-		);
-		const ids = mapped.map(model => model.id);
-
-		expect(ids).toContain(`us-gov.${CLAUDE_FOUNDATION_ID}`);
-		expect(ids).toContain(`eu.${CLAUDE_FOUNDATION_ID}`);
-
-		const gov = mapped.find(model => model.id === `us-gov.${CLAUDE_FOUNDATION_ID}`);
-		expect(gov).toBeDefined();
-		expect(gov?.api).toBe("bedrock-converse-stream");
-		expect(gov?.name).toContain("GovCloud");
+	};
+	const models = mapModelsDevToModels(source, MODELS_DEV_PROVIDER_DESCRIPTORS).filter(
+		model => model.provider === "amazon-bedrock",
+	);
+	const ids = models.map(model => model.id);
+	expect(ids).toContain(`eu.${claude}`);
+	expect(ids).toContain(`us.${nova}`);
+	expect(ids.filter(id => id.startsWith("us-gov."))).toEqual([`us-gov.${claude}`]);
+	expect(models.find(model => model.id === `us-gov.${claude}`)).toMatchObject({
+		api: "bedrock-converse-stream",
+		name: expect.stringContaining("GovCloud"),
 	});
+});
 
-	test("non-Claude Bedrock models do not receive synthesized us-gov variants", () => {
-		const mapped = mapModelsDevToModels(BEDROCK_CLAUDE_FIXTURE, MODELS_DEV_PROVIDER_DESCRIPTORS).filter(
-			model => model.provider === "amazon-bedrock",
-		);
-		const ids = mapped.map(model => model.id);
-
-		expect(ids.some(id => id.startsWith("us-gov.amazon."))).toBe(false);
-		expect(ids).not.toContain("us-gov.amazon.nova-pro-v1:0");
+// models.dev spells one geo several ways; every profile renders as `<model> (<GEO>)`.
+test("names every geo inference profile with one suffix convention", () => {
+	const source = {
+		"amazon-bedrock": {
+			models: {
+				"au.anthropic.claude-opus-4-6-v1": { name: "AU Anthropic Claude Opus 4.6", tool_call: true },
+				"ca.anthropic.claude-haiku-5-5": { name: "Claude Haiku 5.5 (CA)", tool_call: true },
+				"eu.mistral.pixtral-large-2502-v1:0": { name: "Pixtral Large (25.02) (EU)", tool_call: true },
+				"anthropic.claude-haiku-4-5-20251001-v1:0": { name: "Claude Haiku 4.5", tool_call: true },
+			},
+		},
+	};
+	const names = Object.fromEntries(
+		mapModelsDevToModels(source, MODELS_DEV_PROVIDER_DESCRIPTORS)
+			.filter(model => model.provider === "amazon-bedrock")
+			.map(model => [model.id, model.name]),
+	);
+	expect(names).toEqual({
+		"au.anthropic.claude-opus-4-6-v1": "Claude Opus 4.6 (AU)",
+		"ca.anthropic.claude-haiku-5-5": "Claude Haiku 5.5 (Canada)",
+		"eu.mistral.pixtral-large-2502-v1:0": "Pixtral Large (25.02) (EU)",
+		// The bare id is rewritten onto its global profile, which carries the label.
+		"global.anthropic.claude-haiku-4-5-20251001-v1:0": "Claude Haiku 4.5 (Global)",
+		"eu.anthropic.claude-haiku-4-5-20251001-v1:0": "Claude Haiku 4.5 (EU)",
+		"us-gov.anthropic.claude-haiku-4-5-20251001-v1:0": "Claude Haiku 4.5 (GovCloud)",
 	});
 });

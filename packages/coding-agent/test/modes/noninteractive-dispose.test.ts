@@ -1,83 +1,69 @@
-/**
- * Contract: non-interactive shutdown MUST await `session.dispose()` before the
- * process exits. This releases owned resources and lets an interrupted agent
- * finalize its partial assistant message into the session journal.
- *
- * Contract (issue #11498): `runPrintMode` no longer terminates the process; it
- * disposes, reports terminal and persistence failures, and RETURNS the exit
- * code the caller passes to `postmortem.quit`.
- */
 import * as path from "node:path";
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { runPrintMode } from "../../src/modes/print-mode";
 import type { AgentSession } from "../../src/session/agent-session";
+import { SessionManager } from "../../src/session/session-manager";
 import * as telemetryExport from "../../src/telemetry-export";
 
-describe("print mode disposes the session before terminating", () => {
+function session(message: AssistantMessage, overrides: Partial<AgentSession>) {
+	return {
+		subscribe: () => {},
+		settings: Settings.isolated(),
+		sessionManager: SessionManager.inMemory(),
+		getLastAssistantMessage: () => message,
+		disableStopTimeTodoReminders: () => {},
+		waitForRunEnd: async () => {},
+		prepareForHeadlessAdvisorDrain: () => {},
+		waitForIdle: async () => {},
+		setTextOutputCommitted: () => {},
+		waitForAdvisorCatchup: async () => true,
+		prompt: async () => {},
+		...overrides,
+	} as unknown as AgentSession;
+}
+
+const terminalMessage: Omit<AssistantMessage, "stopReason"> = {
+	role: "assistant",
+	api: "openai-responses",
+	provider: "openai",
+	model: "gpt-test",
+	content: [],
+	timestamp: 1,
+	usage: {} as AssistantMessage["usage"],
+};
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+describe("print mode shutdown (#11498)", () => {
 	it("disposes on the assistant-error path before returning exit code 1", async () => {
 		const order: string[] = [];
-		const errorMsg: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: "openai-responses",
-			provider: "openai",
-			model: "gpt-test",
-			usage: {} as AssistantMessage["usage"],
-			stopReason: "error",
-			errorMessage: "boom",
-			timestamp: 1,
-		};
-		const session = {
-			extensionRunner: undefined,
-			subscribe: () => {},
-			settings: Settings.isolated(),
-			sessionManager: {
-				buildSessionContext: () => ({ messages: [] }),
-				getEntries: () => [],
-				// Print mode subscribes to store failures (issue #11493) and session moves.
-				onPersistenceError: () => () => {},
-				onPersistenceNotice: () => () => {},
+		const failed = session(
+			{ ...terminalMessage, stopReason: "error", errorMessage: "boom" },
+			{
+				waitForAdvisorCatchup: async () => {
+					order.push("catchup");
+					return true;
+				},
+				dispose: async () => {
+					order.push("dispose");
+				},
 			},
-			// A prompt must be admitted for the persisted assistant error to count
-			// as this run's terminal failure; print mode no longer reuses the
-			// previous turn's outcome when every input was consumed locally.
-			prompt: async () => {},
-			state: { messages: [errorMsg] },
-			getLastAssistantMessage: () => errorMsg,
-			disableStopTimeTodoReminders: () => {},
-			prepareForHeadlessAdvisorDrain: () => {},
-			waitForIdle: async () => {},
-			setTextOutputCommitted: () => {},
-			waitForAdvisorCatchup: async () => {
-				order.push("catchup");
-				return true;
-			},
-			dispose: async () => {
-				order.push("dispose");
-			},
-		} as unknown as AgentSession;
-
-		const flushSpy = spyOn(telemetryExport, "flushTelemetryExport").mockImplementation(async () => {
+		);
+		spyOn(telemetryExport, "flushTelemetryExport").mockImplementation(async () => {
 			order.push("flush");
 		});
 		const stderrLines: string[] = [];
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+		spyOn(process.stderr, "write").mockImplementation(chunk => {
 			order.push("stderr");
 			stderrLines.push(String(chunk));
 			return true;
-		}) as never);
-
-		try {
-			// No `process.exit` spy: the contract is that runPrintMode never exits
-			// the process itself, it returns the code for the caller to use.
-			expect(await runPrintMode(session, { mode: "text", messages: ["continue"] })).toBe(1);
-		} finally {
-			stderrSpy.mockRestore();
-			flushSpy.mockRestore();
-		}
+		});
+		expect(await runPrintMode(failed, { mode: "text", messages: ["continue"] })).toBe(1);
 
 		// "Working..." (the text-mode admission indicator) precedes the
 		// terminal error line; dispose still lands before the error stderr.
@@ -87,7 +73,7 @@ describe("print mode disposes the session before terminating", () => {
 
 	// Windows cannot deliver a catchable SIGTERM via process.kill: libuv terminates the process outright.
 	it.skipIf(process.platform === "win32")("disposes an active print session before SIGTERM exits", async () => {
-		using tempDir = TempDir.createSync("@omp-print-signal-");
+		using tempDir = TempDir.createSync("omp-print-signal-");
 		const marker = tempDir.join("disposed");
 		const fixture = path.join(import.meta.dir, "..", "fixtures", "print-mode-signal.js");
 		const child = Bun.spawn([process.execPath, fixture, marker], {
@@ -105,61 +91,26 @@ describe("print mode disposes the session before terminating", () => {
 	});
 
 	it("defers to signal shutdown instead of reporting an ordinary failure when a signal aborts the turn", async () => {
-		const abortedMsg: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: "cursor-agent",
-			provider: "cursor",
-			model: "cursor-grok-4.6",
-			usage: {} as AssistantMessage["usage"],
-			stopReason: "aborted",
-			errorMessage: "Request aborted",
-			timestamp: 1,
-		};
-
 		let signalCallback: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
 		let disposeReason: postmortem.Reason | "dispose" | undefined;
-		const session = {
-			extensionRunner: undefined,
-			subscribe: () => {},
-			settings: Settings.isolated(),
-			sessionManager: {
-				buildSessionContext: () => ({ messages: [] }),
-				getEntries: () => [],
-				onPersistenceError: () => () => {},
-				onPersistenceNotice: () => () => {},
-			},
-			getLastAssistantMessage: () => abortedMsg,
-			disableStopTimeTodoReminders: () => {},
-			prepareForHeadlessAdvisorDrain: () => {},
-			waitForIdle: async () => {},
-			setTextOutputCommitted: () => {},
-			waitForAdvisorCatchup: async () => true,
-			// Mimic a real mid-turn signal: the postmortem teardown fires (which
-			// disposes and aborts the agent), and only then does the awaited turn
-			// settle with an aborted assistant message.
-			prompt: async () => {
-				await signalCallback?.(postmortem.Reason.SIGTERM);
-			},
-			dispose: async (options: { reason?: postmortem.Reason } = {}) => {
-				disposeReason ??= options.reason ?? "dispose";
-			},
-		} as unknown as AgentSession;
-
-		const registerSpy = spyOn(postmortem, "register").mockImplementation(
-			(_id: string, cb: (reason: postmortem.Reason) => void | Promise<void>) => {
-				signalCallback = cb;
-				return () => {};
+		const aborted = session(
+			{ ...terminalMessage, stopReason: "aborted", errorMessage: "Request aborted" },
+			{
+				prompt: async () => {
+					await signalCallback!(postmortem.Reason.SIGTERM);
+					return true;
+				},
+				dispose: async options => {
+					disposeReason ??= options?.reason ?? "dispose";
+				},
 			},
 		);
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation((() => true) as never);
-
-		try {
-			expect(await runPrintMode(session, { mode: "text", initialMessage: "go" })).toBe(0);
-		} finally {
-			registerSpy.mockRestore();
-			stderrSpy.mockRestore();
-		}
+		spyOn(postmortem, "register").mockImplementation((_id, callback) => {
+			signalCallback = callback;
+			return () => {};
+		});
+		spyOn(process.stderr, "write").mockReturnValue(true);
+		expect(await runPrintMode(aborted, { mode: "text", initialMessage: "go" })).toBe(0);
 
 		expect(disposeReason).toBe(postmortem.Reason.SIGTERM);
 	});

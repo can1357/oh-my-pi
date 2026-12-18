@@ -1,52 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import {
-	type AuthCredential,
-	type AuthCredentialStore,
-	AuthStorage,
-	type StoredAuthCredential,
-} from "@oh-my-pi/pi-ai/auth-storage";
+import { type AuthCredential, AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
-
-interface ObservableStore extends AuthCredentialStore {
-	cache: Map<string, { value: string; expiresAtSec: number }>;
-}
-
-function makeStore(rows: StoredAuthCredential[]): ObservableStore {
-	const cache = new Map<string, { value: string; expiresAtSec: number }>();
-	return {
-		cache,
-		close() {},
-		listAuthCredentials() {
-			return rows;
-		},
-		updateAuthCredential() {},
-		async deleteAuthCredential() {
-			return false;
-		},
-		tryDisableAuthCredentialIfMatches() {
-			return false;
-		},
-		async replaceAuthCredentials() {
-			return rows;
-		},
-		async upsertAuthCredential() {
-			return rows;
-		},
-		async deleteAuthCredentials() {},
-		getCache(key) {
-			const entry = cache.get(key);
-			if (!entry) return null;
-			if (entry.expiresAtSec * 1000 <= Date.now()) return null;
-			return entry.value;
-		},
-		setCache(key, value, expiresAtSec) {
-			cache.set(key, { value, expiresAtSec });
-		},
-		cleanExpiredCache() {},
-	};
-}
+import { type SeededAuthStore, seededAuthStore } from "./helpers/uai1";
 
 function oauthRow(id: number, email: string, provider = "anthropic"): StoredAuthCredential {
 	const credential: AuthCredential = {
@@ -127,11 +84,15 @@ function withSharedUsage(report: UsageReport, windowId: "5h" | "7d", usedFractio
 }
 
 describe("AuthStorage Claude Fable tier fallback", () => {
-	let store: ObservableStore;
+	let store: SeededAuthStore;
 	let storage: AuthStorage;
 
 	beforeEach(async () => {
-		store = makeStore([oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com"), oauthRow(3, "c@example.com")]);
+		store = seededAuthStore([
+			oauthRow(1, "a@example.com"),
+			oauthRow(2, "b@example.com"),
+			oauthRow(3, "c@example.com"),
+		]);
 		storage = new AuthStorage(store, {
 			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
 		});
@@ -143,162 +104,64 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("does not block OAuth credentials just because the Fable tier is not reported", async () => {
-		// All three credentials lack a Fable-specific bucket. Unknown headroom is
-		// not treated as exhausted; the selector still picks the first credential
-		// in hashed order and lets the live request decide if the account can
-		// serve Fable.
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": baseReport("a@example.com"),
-			"oat-2": baseReport("b@example.com"),
-			"oat-3": baseReport("c@example.com"),
-		};
+	const model = { modelId: "claude-fable-5" };
+	const session = "session-3";
+	const accounts = ["a@example.com", "b@example.com", "c@example.com"];
+	const hour = 3_600_000;
 
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
+	function mockReports(...reports: UsageReport[]): Record<string, UsageReport> {
+		const byAccess = Object.fromEntries(reports.map((report, i) => [`oat-${i + 1}`, report]));
+		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async ({ credential }) => {
+			return byAccess[credential.accessToken ?? ""] ?? null;
 		});
+		return byAccess;
+	}
 
-		// Unknown Fable headroom is not a proactive hard block.
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
+	type Meter = [used: number, resetOffset?: number, status?: UsageLimit["status"]];
+	const full: Meter = [1, hour];
+	const healthy: Meter = [0.4, hour];
+	const scenarios: { name: string; meters: (Meter | undefined)[]; selected: number }[] = [
+		{ name: "no tier rows", meters: [], selected: 1 },
+		{ name: "full tier with a future reset", meters: [full, healthy, healthy], selected: 2 },
+		{ name: "full tier without a reset", meters: [[1], full, full], selected: 1 },
+		{ name: "full tier with an elapsed reset", meters: [[1, -1], full, full], selected: 1 },
+		{ name: "near cap with a future reset", meters: [[0.97, hour], full, full], selected: 1 },
+		{
+			name: "explicit exhaustion with a future reset",
+			meters: [[0.97, hour, "exhausted"], healthy, healthy],
+			selected: 2,
+		},
+		{ name: "unconfirmed exhaustion as a ranking hint", meters: [[1], [1], [0.5]], selected: 3 },
+	];
 
-		expect(key).toBe("oat-1");
-	});
-
-	it("skips a Fable credential only when the exhausted tier row has a future reset", async () => {
+	it.each(scenarios)("routes Fable with $name", async ({ meters, selected }) => {
 		const now = Date.now();
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 1.0, { resetsAt: now + 3_600_000 }),
-			"oat-2": withFable(baseReport("b@example.com"), 0.4, { resetsAt: now + 3_600_000 }),
-			"oat-3": withFable(baseReport("c@example.com"), 0.4, { resetsAt: now + 3_600_000 }),
-		};
-
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
-
-		expect(key).toBe("oat-2");
-	});
-
-	it("keeps a full Fable tier row eligible when the reset timestamp is missing", async () => {
-		const now = Date.now();
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 1.0),
-			"oat-2": withFable(baseReport("b@example.com"), 1.0, { resetsAt: now + 3_600_000 }),
-			"oat-3": withFable(baseReport("c@example.com"), 1.0, { resetsAt: now + 3_600_000 }),
-		};
-
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
-
-		expect(key).toBe("oat-1");
-	});
-
-	it("keeps a full Fable tier row eligible when the reset timestamp is already elapsed", async () => {
-		const now = Date.now();
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 1.0, { resetsAt: now - 1 }),
-			"oat-2": withFable(baseReport("b@example.com"), 1.0, { resetsAt: now + 3_600_000 }),
-			"oat-3": withFable(baseReport("c@example.com"), 1.0, { resetsAt: now + 3_600_000 }),
-		};
-
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
-
-		expect(key).toBe("oat-1");
-	});
-
-	it("keeps a near-cap Fable tier row eligible even with a future reset timestamp", async () => {
-		const now = Date.now();
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 0.97, { resetsAt: now + 3_600_000 }),
-			"oat-2": withFable(baseReport("b@example.com"), 1.0, { resetsAt: now + 3_600_000 }),
-			"oat-3": withFable(baseReport("c@example.com"), 1.0, { resetsAt: now + 3_600_000 }),
-		};
-
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
-
-		expect(key).toBe("oat-1");
-	});
-
-	it("treats exhausted status plus a future reset as a confirmed Fable hard block", async () => {
-		const now = Date.now();
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 0.97, { resetsAt: now + 3_600_000, status: "exhausted" }),
-			"oat-2": withFable(baseReport("b@example.com"), 0.4, { resetsAt: now + 3_600_000 }),
-			"oat-3": withFable(baseReport("c@example.com"), 0.4, { resetsAt: now + 3_600_000 }),
-		};
-
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
-
-		expect(key).toBe("oat-2");
-	});
-
-	it("uses unconfirmed exhausted Fable tier rows as ranking hints instead of hard blockers", async () => {
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 1.0),
-			"oat-2": withFable(baseReport("b@example.com"), 1.0),
-			"oat-3": withFable(baseReport("c@example.com"), 0.5),
-		};
-
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
-
-		expect(key).toBe("oat-3");
+		mockReports(
+			...accounts.map((email, i) => {
+				const base = baseReport(email);
+				const meter = meters[i];
+				if (!meter) return base;
+				const [used, offset, status] = meter;
+				return withFable(base, used, { resetsAt: offset === undefined ? undefined : now + offset, status });
+			}),
+		);
+		expect(await storage.keys.get("anthropic", session, model)).toBe(`oat-${selected}`);
 	});
 
 	it("rotates after a live Fable 429 when sibling Fable tier rows are unconfirmed", async () => {
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 1.0),
-			"oat-2": withFable(baseReport("b@example.com"), 1.0),
-			"oat-3": withFable(baseReport("c@example.com"), 1.0),
-		};
+		mockReports(
+			withFable(baseReport("a@example.com"), 1.0),
+			withFable(baseReport("b@example.com"), 1.0),
+			withFable(baseReport("c@example.com"), 1.0),
+		);
 
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const firstKey = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
+		const firstKey = await storage.keys.get("anthropic", session, model);
 		expect(firstKey).toBe("oat-1");
 
-		const result = await storage.limits.markReached("anthropic", "session-3", { modelId: "claude-fable-5" });
+		const result = await storage.limits.markReached("anthropic", session, model);
 		expect(result.switched).toBe(true);
 
-		const retryKey = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
+		const retryKey = await storage.keys.get("anthropic", session, model);
 		expect(retryKey).not.toBe(firstKey);
 		expect(["oat-2", "oat-3"]).toContain(retryKey as string);
 	});
@@ -311,9 +174,9 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 			const email = access === "oat-1" ? "a@example.com" : access === "oat-2" ? "b@example.com" : "c@example.com";
 			return withFable(baseReport(email), 0.2);
 		});
-		const deniedKey = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
+		const deniedKey = await storage.keys.get("anthropic", session, model);
 		expect(deniedKey).toBe("oat-1");
-		await storage.limits.rotate("anthropic", "session-3", {
+		await storage.limits.rotate("anthropic", session, {
 			apiKey: deniedKey,
 			modelId: "claude-fable-5",
 			error: new ProviderHttpError("OAuth authentication is currently not allowed for this organization.", 403, {
@@ -321,10 +184,10 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 			}),
 		});
 
-		expect(await storage.keys.get("anthropic", "session-3", { modelId: "claude-sonnet-4-5" })).toBe("oat-2");
+		expect(await storage.keys.get("anthropic", session, { modelId: "claude-sonnet-4-5" })).toBe("oat-2");
 		vi.spyOn(Date, "now").mockReturnValue(now + 6 * 60_000);
 		store.cache.clear();
-		expect(await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" })).toBe("oat-2");
+		expect(await storage.keys.get("anthropic", session, model)).toBe("oat-2");
 	});
 
 	it("aborts a local usage lookup before marking the credential blocked", async () => {
@@ -337,11 +200,11 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 			return releaseUsage.promise;
 		});
 
-		const firstKey = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
+		const firstKey = await storage.keys.get("anthropic", session, model);
 		store.cache.clear();
 		blockUsage = true;
 		const controller = new AbortController();
-		const marking = storage.limits.markReached("anthropic", "session-3", {
+		const marking = storage.limits.markReached("anthropic", session, {
 			modelId: "claude-fable-5",
 			signal: controller.signal,
 		});
@@ -363,13 +226,13 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 
 		expect(rejectedQuickly).toBe(true);
 		expect(String(rejection)).toContain("usage fetch aborted");
-		expect(await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" })).toBe(firstKey);
+		expect(await storage.keys.get("anthropic", session, model)).toBe(firstKey);
 	});
 
 	it("does not mark a credential when aborted during target resolution", async () => {
 		storage.close();
 		const provider = "no-usage-provider";
-		store = makeStore([oauthRow(1, "a@example.com", provider)]);
+		store = seededAuthStore([oauthRow(1, "a@example.com", provider)]);
 		storage = new AuthStorage(store);
 		await storage.credentials.reload();
 		const firstKey = await storage.keys.get(provider, "session-3");
@@ -389,22 +252,16 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 		let now = startNow;
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		const fableReset = startNow + 10 * 60_000;
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withFable(baseReport("a@example.com"), 1.0, { resetsAt: fableReset }),
-			"oat-2": withFable(baseReport("b@example.com"), 0.2, { resetsAt: fableReset }),
-			"oat-3": withFable(baseReport("c@example.com"), 0.2, { resetsAt: fableReset }),
-		};
+		const reportsByAccess = mockReports(
+			withFable(baseReport("a@example.com"), 1.0, { resetsAt: fableReset }),
+			withFable(baseReport("b@example.com"), 0.2, { resetsAt: fableReset }),
+			withFable(baseReport("c@example.com"), 0.2, { resetsAt: fableReset }),
+		);
 
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const firstKey = await storage.keys.get("anthropic", "session-3");
+		const firstKey = await storage.keys.get("anthropic", session);
 		expect(firstKey).toBe("oat-1");
 
-		const result = await storage.limits.markReached("anthropic", "session-3", {
+		const result = await storage.limits.markReached("anthropic", session, {
 			modelId: "claude-fable-5",
 			retryAfterMs: 1_000,
 		});
@@ -414,24 +271,18 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 		store.cache.clear();
 		now = startNow + 60_001;
 
-		const retryKey = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
+		const retryKey = await storage.keys.get("anthropic", session, model);
 		expect(retryKey).toBe("oat-2");
 	});
 
 	it("still blocks OAuth credentials with exhausted shared Anthropic limits", async () => {
-		const reportsByAccess: Record<string, UsageReport> = {
-			"oat-1": withSharedUsage(withFable(baseReport("a@example.com"), 0.1), "7d", 1.0),
-			"oat-2": withSharedUsage(withFable(baseReport("b@example.com"), 0.1), "7d", 1.0),
-			"oat-3": withFable(baseReport("c@example.com"), 1.0),
-		};
+		mockReports(
+			withSharedUsage(withFable(baseReport("a@example.com"), 0.1), "7d", 1.0),
+			withSharedUsage(withFable(baseReport("b@example.com"), 0.1), "7d", 1.0),
+			withFable(baseReport("c@example.com"), 1.0),
+		);
 
-		vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async params => {
-			const access = params.credential.type === "oauth" ? params.credential.accessToken : undefined;
-			if (!access) return null;
-			return reportsByAccess[access] ?? null;
-		});
-
-		const key = await storage.keys.get("anthropic", "session-3", { modelId: "claude-fable-5" });
+		const key = await storage.keys.get("anthropic", session, model);
 
 		expect(key).toBe("oat-3");
 	});

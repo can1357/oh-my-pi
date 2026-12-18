@@ -3,15 +3,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Shell } from "@oh-my-pi/pi-natives";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import type { ReadToolDetails } from "./details/read";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	truncateHead,
+	truncateHeadBytes,
 	truncateMiddle,
 	truncateTail,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+} from "./streaming-output";
+import { ToolError } from "./tool-errors";
 import {
 	IMAGE_METADATA_HEADER_BYTES,
 	isEnoent,
@@ -23,6 +24,7 @@ import {
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import type { ToolSession } from "../sdk";
 import { quotePosixArgument } from "../utils/shell-quote";
+import { resolveArtifactSpillThreshold } from "./output-meta";
 import { resolveReadPath } from "./path-utils";
 import { buildInMemorySelectorResult, prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
 import {
@@ -400,6 +402,32 @@ export type ResolvedJsonReadResource = {
 	content: string;
 } & (ResolvedJsonReadPath | { url: string; selector: JsonSelector });
 
+async function isJsonQueryFile(filePath: string): Promise<boolean> {
+	const stat = await Bun.file(filePath).stat();
+	if (!stat.isFile()) return false;
+	// JSON names always admit; other names must open like JSON, so media keeps its vision-question route.
+	const jsonName = JSON_FILE_PATTERN.test(filePath);
+	return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
+		if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
+		return jsonName || opensLikeJson(header);
+	});
+}
+
+/** Whether text read from `name` (a path or URL) takes a JSON selector: a JSON name, or content opening like JSON. */
+export function isJsonQueryText(name: string, content: string): boolean {
+	return (
+		JSON_FILE_PATTERN.test(name) || opensLikeJson(Buffer.from(content.slice(0, IMAGE_METADATA_HEADER_BYTES), "utf-8"))
+	);
+}
+
+/** Admit a file already located by a URL, without interpreting its literal path as a selector. */
+export async function resolveLocatedJsonReadPath(
+	absolutePath: string,
+	selector: JsonSelector,
+): Promise<ResolvedJsonReadPath | null> {
+	return (await isJsonQueryFile(absolutePath)) ? { absolutePath, selector } : null;
+}
+
 /**
  * Resolves `file?q=…` to an existing non-image file, falling back to a unique
  * workspace suffix match; null when the path is not a JSON query or no file exists.
@@ -415,21 +443,9 @@ export async function resolveJsonReadPath(
 	const selector = parseJsonSelector(target.queryString);
 	if (!selector) return null;
 
-	const absolutePath = resolveReadPath(target.jsonPath, session.cwd);
-	// A `.json`/`.jsonl`/`.ndjson` name always admits; any other name (a backup, an
-	// extensionless file) admits only when it opens like JSON, so `?q=` on a video,
-	// SVG, PDF or raster image keeps its vision-question route.
-	const resolved = async (filePath: string): Promise<boolean> => {
-		const stat = await Bun.file(filePath).stat();
-		if (!stat.isFile()) return false;
-		const jsonName = JSON_FILE_PATTERN.test(filePath);
-		return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
-			if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
-			return jsonName || opensLikeJson(header);
-		});
-	};
+	const absolutePath = await resolveReadPath(target.jsonPath, session.cwd);
 	try {
-		return (await resolved(absolutePath)) ? { absolutePath, selector } : null;
+		return await resolveLocatedJsonReadPath(absolutePath, selector);
 	} catch (error) {
 		if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) return null;
 	}
@@ -437,7 +453,7 @@ export async function resolveJsonReadPath(
 	const suffixMatch = await findSuffixMatchCached(session, suffixCache, target.jsonPath, signal);
 	if (!suffixMatch) return null;
 	try {
-		if (!(await resolved(suffixMatch.absolutePath))) return null;
+		if (!(await isJsonQueryFile(suffixMatch.absolutePath))) return null;
 	} catch (error) {
 		if (isNotFoundError(error)) return null;
 		throw error;
@@ -455,6 +471,7 @@ export async function readJson(
 	resolvedJsonPath: ResolvedJsonReadPath | ResolvedJsonReadResource,
 	lineSelector?: string,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 
@@ -467,7 +484,7 @@ export async function readJson(
 
 	let queryOutput: string;
 	if ("content" in resolvedJsonPath) {
-		await using scratch = await TempDir.create("@omp-read-json-");
+		await using scratch = await TempDir.create("omp-read-json-");
 		const inputPath = scratch.join("input.json");
 		await Bun.write(inputPath, resolvedJsonPath.content);
 		queryOutput = await executeJsonQuery(inputPath, resolvedJsonPath.selector, signal);
@@ -485,18 +502,35 @@ export async function readJson(
 				sourcePath: file?.absolutePath,
 				sourceInternal: resource?.url,
 				entityLabel: "JSON query output",
+				programmatic,
 				immutable: true,
 			});
 		}
 	}
 
-	const truncation = truncateHead(output, { maxLines: DEFAULT_MAX_LINES });
+	// A spill of an already-cut preview would advertise the prefix as the full query result.
+	const maxBytes = Math.min(DEFAULT_MAX_BYTES, resolveArtifactSpillThreshold(session.settings));
+	let truncation = truncateHead(output, { maxLines: DEFAULT_MAX_LINES, maxBytes });
+	if (truncation.firstLineExceedsLimit) {
+		// truncateHead keeps nothing when the first line alone is over budget; show its
+		// UTF-8-safe byte prefix as one partial line instead of an empty result.
+		const newline = output.indexOf("\n");
+		const firstLine = newline === -1 ? output : output.slice(0, newline);
+		const snippet = truncateHeadBytes(firstLine, maxBytes);
+		truncation = {
+			...truncation,
+			content: snippet.text,
+			totalBytes: Buffer.byteLength(firstLine, "utf-8"),
+			outputLines: snippet.bytes > 0 ? 1 : 0,
+			outputBytes: snippet.bytes,
+		};
+	}
 	details.truncation = truncation.truncated ? toReadTruncationStats(truncation) : undefined;
 	const resultBuilder = toolResult<ReadToolDetails>(details).text(truncation.content);
 	if (resource) resultBuilder.sourceInternal(resource.url);
 	else if (file) resultBuilder.sourcePath(file.absolutePath);
 	if (truncation.truncated) {
-		resultBuilder.truncation(truncation, { direction: "head", maxBytes: DEFAULT_MAX_BYTES });
+		resultBuilder.truncation(truncation, { direction: "head", maxBytes });
 	}
 
 	return resultBuilder.done();

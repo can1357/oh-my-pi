@@ -9,14 +9,20 @@
  * the full status. omp only writes the root record; teardown and opting out
  * send `state=clear` so no stale record outlives the session.
  */
-import { writeTerminalSequence } from "@oh-my-pi/pi-tui";
-import { setPromptZonesEnabled } from "@oh-my-pi/pi-tui/chat/user-message";
-import { truncateLineBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { truncateLineBytes } from "../tools/streaming-output";
 import { APP_NAME, isTerminalHeadless, sanitizeText } from "@oh-my-pi/pi-utils";
 import { setTerminalTitleState, type TerminalTitleState } from "./title-generator";
+import { type Accessor, signal } from "@oh-my-pi/pi-tui";
+import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 
 /** What a blocked run waits on: an approval (`permission`) or an answer (`question`). */
 export type BlockedKind = "permission" | "question";
+
+/**
+ * What an open dialog waits on: a {@link BlockedKind} reports the run `blocked`; `user`, a dialog the
+ * user opened themselves (a paste, a command, a key), reports nothing, since they are already there.
+ */
+export type DialogKind = BlockedKind | "user";
 
 /** A dialog waiting on the user; `msg` says for what. */
 export type BlockedStatus = { readonly state: "blocked"; readonly kind: BlockedKind; readonly msg?: string };
@@ -123,16 +129,21 @@ function clear(): void {
 	writeTerminalSequence(CLEAR_REPORT);
 }
 
+const promptZones = signal(true);
+
 /**
- * Keep OSC 133 prompt marks off the screen while a confirmed OSC 7501 receiver
- * holds a `working` or `blocked` record: a mark drops it on every redraw
- * (#17307). Unknown terminals keep their prompt navigation.
+ * Whether user messages mark OSC 133 prompt zones (reactive; the transcript's
+ * user-message models read it). Off while a confirmed OSC 7501 receiver holds a
+ * `working` or `blocked` record: emitting a mark drops it (#17307).
+ * Unknown terminals keep their prompt navigation.
  */
+export const promptZonesEnabled: Accessor<boolean> = () => promptZones();
+
 function syncPromptZones(): void {
 	const { state } = shownStatus();
 	const hasDroppableRecord =
 		runtime.reported !== undefined && runtime.supported && (state === "working" || state === "blocked");
-	setPromptZonesEnabled(!hasDroppableRecord);
+	promptZones.set(!hasDroppableRecord);
 }
 
 /**
@@ -143,6 +154,22 @@ function syncPromptZones(): void {
 export function setRunStatus(status: RunFlowStatus): void {
 	runtime.status = status;
 	publish();
+}
+
+/**
+ * Report `working` for a prompt the UI accepted, ahead of the `agent_start` its
+ * preparation (input hooks, `before_agent_start`, pre-prompt compaction) delays.
+ * The returned settle goes back to `idle` unless a later transition replaced the
+ * hold, so a prompt withdrawn, failed, or consumed without a turn does not stay
+ * `working`. A status already `working` is left to whatever reported it.
+ */
+export function holdAcceptedRun(): () => void {
+	if (runtime.status.state === "working") return () => {};
+	const held: RunFlowStatus = { state: "working" };
+	setRunStatus(held);
+	return () => {
+		if (runtime.status === held) setRunStatus({ state: "idle" });
+	};
 }
 
 /**

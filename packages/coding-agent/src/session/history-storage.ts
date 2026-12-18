@@ -2,14 +2,20 @@ import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	AsyncDrain,
 	checkpointWal,
 	getHistoryDbPath,
+	isSqliteCorruptionError,
 	logger,
 	openSqliteDatabaseSync,
 	postmortem,
 	readSalvageableRows,
+	type SqliteFileIdentity,
+	sqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
+import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
+import { inWindow, type TimeWindow } from "./time-window";
 
 /** A unique prompt with provenance from its most recent submission. */
 export interface HistoryEntry {
@@ -33,6 +39,8 @@ export interface HistoryFilter {
 	cwd?: string;
 	/** Exact session id of the prompt's latest submission. */
 	sessionId?: string;
+	/** Window holding the prompt's latest submission. */
+	window?: TimeWindow;
 }
 
 type HistoryRow = {
@@ -44,6 +52,24 @@ type HistoryRow = {
 	use_count: number;
 };
 
+/** A submitted prompt awaiting the deferred write, with its provenance bound at submission. */
+interface QueuedPrompt {
+	prompt: string;
+	cwd: string | undefined;
+	sessionId: string | undefined;
+	/** Unix seconds at submission, written as `created_at` so the row keeps its submission time. */
+	createdAt: number;
+}
+
+/**
+ * Delay before submitted prompts are written. The write is a disk-bound
+ * transaction; deferring it past the submit keystroke lets the frame answering
+ * Enter paint first and coalesces prompts submitted in quick succession.
+ * {@link HistoryStorage.close} and the exit-only postmortem hook flush the
+ * queue, so only a hard kill inside this window loses a prompt.
+ */
+const HISTORY_FLUSH_DELAY_MS = 100;
+
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /**
@@ -52,9 +78,23 @@ const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
  * `table` qualifies the columns (`"h."`) when the statement joins.
  */
 function historyFilterClause(table: string, first: number): string {
-	const session = first + 1;
-	return `(?${first} IS NULL OR ${table}cwd = ?${first}) AND (?${session} IS NULL OR ${table}session_id = ?${session})`;
+	const [session, since, until] = [first + 1, first + 2, first + 3];
+	return `(?${first} IS NULL OR ${table}cwd = ?${first}) AND (?${session} IS NULL OR ${table}session_id = ?${session}) AND (?${since} IS NULL OR ${table}created_at >= ?${since}) AND (?${until} IS NULL OR ${table}created_at < ?${until})`;
 }
+
+/** Bindings for the parameters {@link historyFilterClause} reads, in order; window bounds become Unix seconds. */
+function historyFilterParams(filter: HistoryFilter): SQLQueryBindings[] {
+	const { since, until } = filter.window ?? {};
+	return [
+		filter.cwd ?? null,
+		filter.sessionId ?? null,
+		since === undefined ? null : since / 1000,
+		until === undefined ? null : until / 1000,
+	];
+}
+
+/** Parameters {@link historyFilterClause} reads. */
+const HISTORY_FILTER_PARAMS = 4;
 
 /**
  * Rows a reader may hand to callers. A damaged page cross-linked into
@@ -65,15 +105,42 @@ function readableRowClause(table: string): string {
 	return `typeof(${table}prompt) = 'text' AND typeof(${table}created_at) = 'integer' AND typeof(${table}use_count) = 'integer'`;
 }
 
-/** A query term's letter and digit runs, as FTS5's unicode61 tokenizer splits stored prompts. */
-function ftsTokens(term: string): string[] {
-	return term.split(/[^\p{L}\p{N}]+/u).filter(token => token.length > 0);
+/**
+ * Whether a queued `prompt` answers a query as {@link HistoryStorage.search}
+ * matches stored rows: every term as an FTS phrase prefix (`words`), or every
+ * term as a literal substring under LIKE's ASCII-only case folding.
+ */
+function promptMatchesTerms(prompt: string, terms: string[], words: WordQuery): boolean {
+	const likeText = prompt.replace(/[A-Z]+/g, run => run.toLowerCase());
+	return terms.every(term => likeText.includes(term)) || words.test(prompt);
 }
 
 // Escape LIKE wildcards so user input is treated as literal text.
 // Matches the `ESCAPE '\\'` clause used by substring-search statements.
 function escapeLikePattern(text: string): string {
 	return text.replace(/[\\%_]/g, "\\$&");
+}
+
+/**
+ * Ids of the first `limit` matches `stmt` (a {@link HistoryStorage} search
+ * scan) returns, yielding at every beat. Stopping early, by `limit` or by the
+ * caller's `return()`, resets the statement, which releases its read snapshot.
+ */
+function* scanIds(
+	stmt: Statement<ScanRow, SQLQueryBindings[]>,
+	params: SQLQueryBindings[],
+	limit: number,
+): Generator<void, number[], void> {
+	const ids: number[] = [];
+	for (const row of stmt.iterate(...params)) {
+		if (!row.hit) {
+			yield;
+			continue;
+		}
+		ids.push(row.id);
+		if (ids.length === limit) break;
+	}
+	return ids;
 }
 
 /**
@@ -111,7 +178,48 @@ CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
 /** Rows {@link HistoryStorage.getRecent} reads first; checked on open for decoded foreign rows. */
 const RECENT_WINDOW = 100;
 
+/**
+ * Stored prompts a {@link HistoryStorage.searchSteps} scan reads between two
+ * steps, give or take: every prompt whose id it divides comes back as a beat,
+ * so a scan matching nothing still returns control while it reads.
+ */
+const SCAN_BEAT = 256;
+
+/** A row of a {@link HistoryStorage.searchSteps} scan: a match (`hit` 1) or a beat. */
+type ScanRow = { id: number; hit: number };
+
 let cancelExitCleanup: (() => void) | undefined;
+
+/** An integrity-check failure as SQLITE_CORRUPT, which hands the store to quarantine and salvage. */
+function corruptStoreError(detail: string): Error {
+	return Object.assign(new Error(`database disk image is malformed (${detail})`), { code: "SQLITE_CORRUPT" });
+}
+
+/**
+ * Rebuilds `history`'s b-tree indexes: quick_check does not compare index entries with the table, so a
+ * stale index passes it and fails the next write that updates its row. A stale unique index can also
+ * have let a prompt in twice; rebuilding then fails, and the store goes to quarantine, whose salvage
+ * merges the copies.
+ */
+function reindexHistory(db: Database): void {
+	try {
+		db.run("REINDEX main.history");
+	} catch (error) {
+		const constraint =
+			error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_CONSTRAINT");
+		if (!constraint) throw error;
+		throw corruptStoreError(error.message);
+	}
+}
+
+/** Statements prepared on one connection; replaced together when the store is repaired. */
+interface HistoryStatements {
+	upsertRow: Statement;
+	recent: Statement;
+	search: Statement;
+	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
+	row: Statement<HistoryRow, [number]>;
+}
 
 /** Stores searchable prompts with only their latest project and session metadata. */
 export class HistoryStorage {
@@ -121,17 +229,34 @@ export class HistoryStorage {
 	#addListener?: () => void;
 	#errorListener?: (error: unknown) => void;
 	#writeFailureReported = false;
+	/** Prompts accepted by {@link add} and not yet written, oldest first: always the drain's pending batch. */
+	#queued: QueuedPrompt[] = [];
+	/** Coalesces submitted prompts into one deferred transaction off the submit keystroke. */
+	#drain = new AsyncDrain<QueuedPrompt>(HISTORY_FLUSH_DELAY_MS, { unref: true });
+	/** Negative stand-in ids handed out for queued prompts without a stored row, keyed by prompt. */
+	#provisionalIds = new Map<string, number>();
 
-	// Prepared statements
-	#upsertRowStmt: Statement;
-	#recentStmt: Statement;
-	#searchStmt: Statement;
-	// Cache substring-fallback prepared statements keyed by token count.
-	#substringStmts = new Map<number, Statement>();
+	readonly #dbPath: string;
+	/** Whether `#db` and `#stmts` are open; false after a repair that could not reattach to any store. */
+	#connected = false;
+	/** The file `#db` was opened on; another process's quarantine replaces the file behind `#dbPath`. */
+	#identity: SqliteFileIdentity = undefined;
 
-	private constructor(db: Database) {
+	// Prepared statements, made by #attach for each connection
+	#stmts: HistoryStatements;
+	// Search scans by whether they query the full-text index and by term count ({@link #scanStmt}).
+	#scanStmts = new Map<string, Statement<ScanRow, SQLQueryBindings[]>>();
+
+	private constructor(db: Database, dbPath: string) {
+		this.#dbPath = dbPath;
 		this.#db = db;
+		this.#stmts = this.#attach();
+		this.#connected = true;
+	}
 
+	/** Initializes the schema on the current connection and prepares this store's statements on it. */
+	#attach(): HistoryStatements {
+		this.#identity = sqliteFileIdentity(this.#dbPath);
 		// One-shot statements go through the query cache, which close() finalizes; a
 		// stray prepare() would turn close() into a zombie that keeps the files open.
 		const hadFts = this.#db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get();
@@ -165,21 +290,32 @@ END;
 			}
 		}
 		this.#assertRecentWindowReadable();
-		this.#recentStmt = this.#db.prepare(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", 1)} ORDER BY created_at DESC, id DESC LIMIT ?3`,
+		const recent = this.#db.prepare(
+			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", 1)} ORDER BY created_at DESC, id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 1}`,
 		);
-		this.#searchStmt = this.#db.prepare(
-			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?4`,
+		const search = this.#db.prepare(
+			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 2}`,
 		);
-		this.#upsertRowStmt = this.#db.prepare(`
+		const sessionMatches = this.#db.prepare<{ id: number; session_id: string; created_at: number }, [string]>(`
+			SELECT h.id, h.session_id, h.created_at
+			FROM history_fts JOIN history h ON h.id = history_fts.rowid
+			WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")}
+				AND typeof(h.session_id) = 'text' AND h.session_id != ''
+			ORDER BY h.created_at DESC, h.id DESC
+		`);
+		const upsertRow = this.#db.prepare(`
 INSERT INTO history (prompt, created_at, cwd, session_id)
-VALUES (?, ${SQLITE_NOW_EPOCH}, ?, ?)
+VALUES (?, ?, ?, ?)
 ON CONFLICT(prompt) DO UPDATE SET
 	created_at = excluded.created_at,
 	cwd = excluded.cwd,
 	session_id = excluded.session_id,
 	use_count = history.use_count + 1
 		`);
+		const row = this.#db.prepare<HistoryRow, [number]>(
+			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = ?1 AND ${readableRowClause("")}`,
+		);
+		return { upsertRow, recent, search, sessionMatches, row };
 	}
 
 	/**
@@ -194,32 +330,37 @@ ON CONFLICT(prompt) DO UPDATE SET
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 		// Windows cannot move history.db aside while the session index holds it open.
 		closeSessionIndex();
-		let backupPath = undefined as string | undefined;
-		const instance = openSqliteDatabaseSync(
-			dbPath,
-			db => {
-				const instance = new HistoryStorage(db);
-				// Exit-only: a keep-alive cleanup leaves the handle valid so the editor can
-				// keep submitting prompts; the real exit closes. Register before publishing
-				// so a real-exit-in-progress late registration cannot close this instance.
-				cancelExitCleanup = postmortem.register("history-storage", () => HistoryStorage.close(), {
-					exitOnly: true,
-				});
-				HistoryStorage.#instance = instance;
-				return instance;
-			},
-			{
-				recoverCorruption: true,
-				onCorruptionPreserved: preserved => {
-					backupPath = preserved;
-				},
-			},
-		);
+		const { result: instance, backupPath } = HistoryStorage.#openRecovering(dbPath, db => {
+			const instance = new HistoryStorage(db, dbPath);
+			// Exit-only: a keep-alive cleanup leaves the handle valid so the editor can
+			// keep submitting prompts; the real exit closes. Register before publishing
+			// so a real-exit-in-progress late registration cannot close this instance.
+			cancelExitCleanup = postmortem.register("history-storage", () => HistoryStorage.close(), {
+				exitOnly: true,
+			});
+			HistoryStorage.#instance = instance;
+			return instance;
+		});
 		if (backupPath) instance.#salvage(backupPath);
 		return instance;
 	}
 
-	/** Checkpoints and closes the process-wide database, and permits reopening it. */
+	/**
+	 * Opens `dbPath` through the open-time recovery: a damaged store is quarantined and `init` runs
+	 * on its replacement. Returns what `init` returned and the quarantined copy, if one was made.
+	 */
+	static #openRecovering<T>(dbPath: string, init: (db: Database) => T): { result: T; backupPath?: string } {
+		let backupPath: string | undefined;
+		const result = openSqliteDatabaseSync(dbPath, init, {
+			recoverCorruption: true,
+			onCorruptionPreserved: preserved => {
+				backupPath = preserved;
+			},
+		});
+		return { result, backupPath };
+	}
+
+	/** Writes queued prompts, checkpoints and closes the process-wide database, and permits reopening it. */
 	static close(): void {
 		const instance = HistoryStorage.#instance;
 		HistoryStorage.#instance = undefined;
@@ -229,21 +370,121 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	#close(): void {
+		// The drain handler runs synchronously, so queued prompts are committed
+		// before the checkpoint and before their statement is finalized, including
+		// in process.on("exit").
+		void this.#drain.flush();
+		if (!this.#connected) return;
 		checkpointWal(this.#db);
-		for (const stmt of this.#substringStmts.values()) stmt.finalize();
-		this.#substringStmts.clear();
-		this.#upsertRowStmt.finalize();
-		this.#recentStmt.finalize();
-		this.#searchStmt.finalize();
+		this.#closeConnection();
+	}
+
+	/** Finalizes the prepared statements and closes the connection, if one is open. */
+	#closeConnection(): void {
+		if (!this.#connected) return;
+		this.#connected = false;
+		for (const stmt of this.#scanStmts.values()) stmt.finalize();
+		this.#scanStmts.clear();
+		this.#stmts.upsertRow.finalize();
+		this.#stmts.recent.finalize();
+		this.#stmts.search.finalize();
+		this.#stmts.sessionMatches.finalize();
+		this.#stmts.row.finalize();
 		this.#db.close();
 	}
 
-	#insertBatch(rows: Array<Pick<HistoryEntry, "prompt" | "cwd" | "sessionId">>): void {
-		this.#db.transaction((rows: Array<Pick<HistoryEntry, "prompt" | "cwd" | "sessionId">>) => {
+	#insertBatch(rows: QueuedPrompt[]): void {
+		this.#db.transaction((rows: QueuedPrompt[]) => {
 			for (const row of rows) {
-				this.#upsertRowStmt.run(row.prompt, row.cwd ?? null, row.sessionId ?? null);
+				this.#stmts.upsertRow.run(row.prompt, row.createdAt, row.cwd ?? null, row.sessionId ?? null);
 			}
 		})(rows);
+	}
+
+	/** Writes one drained batch in a single transaction; failures are logged and reported once per outage. */
+	#write(rows: QueuedPrompt[]): void {
+		this.#queued = [];
+		// Another process quarantined the store and recreated it at the same path (POSIX keeps this
+		// handle on the moved-aside file): writing there would lose the batch.
+		if (this.#connected) {
+			const identity = sqliteFileIdentity(this.#dbPath);
+			if (identity !== undefined && this.#identity !== undefined && identity !== this.#identity) {
+				this.#closeConnection();
+				this.#reopenUnrepaired();
+			}
+		}
+		// A store left without a connection by a failed repair is repaired again, like a damaged one.
+		let error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
+		if (!this.#connected || isSqliteCorruptionError(error))
+			error = this.#reopenRepaired() ?? this.#tryInsertBatch(rows);
+		if (error !== undefined) {
+			logger.error("HistoryStorage add failed", { error: String(error) });
+			if (!this.#writeFailureReported) {
+				this.#writeFailureReported = true;
+				this.#errorListener?.(error);
+			}
+			return;
+		}
+		this.#writeFailureReported = false;
+		this.#addListener?.();
+	}
+
+	/** The error writing `rows` failed with, or undefined once they are stored. */
+	#tryInsertBatch(rows: QueuedPrompt[]): unknown {
+		try {
+			this.#insertBatch(rows);
+			return undefined;
+		} catch (error) {
+			return error;
+		}
+	}
+
+	/**
+	 * A write found the store damaged where opening it does not look, such as the
+	 * full-text index. Reopens it through the open-time recovery, made to run an
+	 * integrity check first: a damaged store is quarantined and its readable rows
+	 * are copied into the replacement. Returns the error when the store could not be
+	 * repaired; the instance then reopens the store as it is, so recall keeps working.
+	 */
+	#reopenRepaired(): unknown {
+		// Closed first: Windows cannot move history.db aside while this handle holds it.
+		this.#closeConnection();
+		// Windows cannot move history.db aside while the session index holds it open.
+		closeSessionIndex();
+		let backupPath: string | undefined;
+		try {
+			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
+				const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
+				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
+				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").get()) reindexHistory(db);
+				// quick_check passes some full-text index damage (a lost averages record) that fails every
+				// insert; the index is derived from `history`, so rebuild it.
+				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
+					db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
+				this.#db = db;
+				this.#stmts = this.#attach();
+				this.#connected = true;
+			}));
+		} catch (error) {
+			logger.error("HistoryStorage could not reopen the damaged store", { error: String(error) });
+			this.#reopenUnrepaired();
+			return error;
+		}
+		if (backupPath) this.#salvage(backupPath);
+		return undefined;
+	}
+
+	/** Reattaches to the store left in place by a failed repair, as {@link open} would. */
+	#reopenUnrepaired(): void {
+		try {
+			openSqliteDatabaseSync(this.#dbPath, db => {
+				this.#db = db;
+				this.#stmts = this.#attach();
+				this.#connected = true;
+			});
+		} catch (error) {
+			logger.error("HistoryStorage could not reopen the store", { error: String(error) });
+		}
 	}
 
 	/**
@@ -255,7 +496,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#sessionResolver = resolver;
 	}
 
-	/** Register a callback run after each successful {@link add}, once the row is durable. */
+	/** Register a callback run after each successful write of queued prompts, once their rows are durable. */
 	setAddListener(listener: () => void): void {
 		this.#addListener = listener;
 	}
@@ -268,33 +509,55 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/**
 	 * Stores a prompt, replaces its provenance with the latest submission, and
 	 * bumps its use count on resubmission.
-	 * The write is synchronous: prompt submission is human-paced, not a hot
-	 * path. On success the row is durable the moment `add()` returns and cannot
-	 * be lost to an exit racing a deferred flush. Failures are logged, not thrown;
-	 * the error listener is notified once per outage until a write succeeds.
+	 * Recall and search see the prompt as soon as `add()` returns, but the write
+	 * is queued so the submit keystroke never waits on disk: queued prompts are
+	 * written in one transaction {@link HISTORY_FLUSH_DELAY_MS} later, or at once
+	 * by {@link flush}, {@link delete}, {@link HistoryStorage.close}, and the
+	 * exit-only postmortem hook. Resolves once the write is done. Failures are
+	 * logged, not thrown; the error listener is notified once per outage until a
+	 * write succeeds.
 	 */
 	add(prompt: string, cwd?: string, sessionId?: string): Promise<void> {
 		const trimmed = normalizePrompt(prompt);
 		if (!trimmed) return Promise.resolve();
 		const session = sessionId ?? this.#sessionResolver?.();
-		try {
-			this.#insertBatch([{ prompt: trimmed, cwd: cwd ?? undefined, sessionId: session || undefined }]);
-		} catch (error) {
-			logger.error("HistoryStorage add failed", { error: String(error) });
-			if (!this.#writeFailureReported) {
-				this.#writeFailureReported = true;
-				this.#errorListener?.(error);
-			}
-			return Promise.resolve();
-		}
-		this.#writeFailureReported = false;
-		this.#addListener?.();
-		return Promise.resolve();
+		const row: QueuedPrompt = {
+			prompt: trimmed,
+			cwd,
+			sessionId: session || undefined,
+			createdAt: Math.floor(Date.now() / 1000),
+		};
+		this.#queued.push(row);
+		return this.#drain.push(row, rows => this.#write(rows));
 	}
 
-	/** Deletes a stored prompt and its search index entry. */
+	/** Writes every queued prompt now; resolves once they are persisted or their failure is reported. */
+	flush(): Promise<void> {
+		return this.#drain.flush();
+	}
+
+	/**
+	 * Deletes a stored prompt and its search index entry. Queued prompts are
+	 * written first, so a queued resubmission cannot re-insert the prompt, and a
+	 * provisional id from {@link getRecent} or {@link search} deletes the row its
+	 * queued write created.
+	 */
 	delete(id: number): void {
-		this.#db.query("DELETE FROM history WHERE id = ?").run(id);
+		void this.#drain.flush();
+		// A failed repair leaves no store to delete from; the next write repairs it again.
+		if (!this.#connected) {
+			logger.warn("HistoryStorage delete skipped: the store is not open", { id });
+			return;
+		}
+		if (id >= 0) {
+			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
+			return;
+		}
+		for (const [prompt, provisional] of this.#provisionalIds) {
+			if (provisional !== id) continue;
+			this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+			return;
+		}
 	}
 
 	/** Returns unique prompts ordered by their most recent submission. */
@@ -303,84 +566,262 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (safeLimit === 0) return [];
 
 		try {
-			const rows = this.#recentStmt.all(filter.cwd ?? null, filter.sessionId ?? null, safeLimit) as HistoryRow[];
-			return rows.map(row => this.#toEntry(row));
+			const queued = this.#queuedEntries();
+			// Each queued prompt can displace its own stored row, so read that many more.
+			const rows = this.#stmts.recent.all(...historyFilterParams(filter), safeLimit + queued.length) as HistoryRow[];
+			return this.#withQueued(queued, rows, filter, safeLimit);
 		} catch (error) {
 			logger.error("HistoryStorage getRecent failed", { error: String(error) });
 			return [];
 		}
 	}
 
-	/** Finds unique prompts matching every whitespace-delimited query term, newest first. */
+	/**
+	 * Finds unique prompts matching every whitespace-delimited query term, newest
+	 * first: each term as a literal substring (so "mit" finds "commit"), or every
+	 * term as a word prefix in the full-text index (which folds case and accents).
+	 */
 	search(query: string, limit: number, filter: HistoryFilter = {}): HistoryEntry[] {
+		const steps = this.searchSteps(query, limit, filter);
+		for (;;) {
+			const step = steps.next();
+			if (step.done) return step.value;
+		}
+	}
+
+	/**
+	 * {@link search} in steps, for a caller that keeps its event loop responsive
+	 * while a scan reads a large history: each `next()` reads about
+	 * {@link SCAN_BEAT} stored prompts or fetches one matching row, and the last
+	 * returns the result. `return()` abandons the scan; so does starting another,
+	 * whose statement it shares.
+	 */
+	*searchSteps(query: string, limit: number, filter: HistoryFilter = {}): Generator<void, HistoryEntry[], void> {
 		const safeLimit = this.#normalizeLimit(limit);
 		if (safeLimit === 0) return [];
 
 		const terms = this.#terms(query);
-		if (terms.length === 0) return [];
-
-		// 1. FTS5 prefix match (term AND). Each term is one phrase of its letter
-		//    and digit runs, split the way the unicode61 tokenizer indexed the
-		//    stored text, so "git-commit" -> "git commit"*: the runs must be
-		//    adjacent tokens, not two words anywhere in the prompt.
-		const ftsQuery = terms.map(term => `"${ftsTokens(term).join(" ")}"*`).join(" ");
-		let ftsRows: HistoryRow[] = [];
+		// Both drop the terms without a letter or digit.
+		const words = wordQuery(query);
+		if (terms.length === 0 || !words) return [];
+		const queued = this.#queuedEntries().filter(entry => promptMatchesTerms(entry.prompt, terms, words));
+		// Each matching queued prompt can displace its own stored row, so read that many more.
+		const ids = yield* this.#scanMatches(terms, words, safeLimit + queued.length, filter);
+		// The scan read only ids: whole prompts (some megabytes) are fetched for the winners alone.
+		const rows: HistoryRow[] = [];
 		try {
-			ftsRows = this.#searchStmt.all(
-				ftsQuery,
-				filter.cwd ?? null,
-				filter.sessionId ?? null,
-				safeLimit,
-			) as HistoryRow[];
+			for (const id of ids) {
+				yield;
+				const row = this.#stmts.row.get(id);
+				if (row) rows.push(row);
+			}
 		} catch (error) {
-			// Malformed FTS expression - fall through to substring path.
-			logger.debug("HistoryStorage FTS query failed, using substring only", { error: String(error) });
+			logger.error("HistoryStorage search row fetch failed", { error: String(error) });
 		}
-
-		// 2. Substring fallback (term-AND LIKE, each term literal). Catches infix
-		//    matches FTS5's prefix-only wildcard cannot reach (e.g. "mit" ->
-		//    "commit"). Bounded by safeLimit, ordered by recency - no full-table
-		//    load into JS.
-		let subRows: HistoryRow[] = [];
-		try {
-			subRows = this.#searchSubstring(terms, safeLimit, filter);
-		} catch (error) {
-			logger.error("HistoryStorage substring search failed", { error: String(error) });
-		}
-
-		if (ftsRows.length === 0) {
-			return subRows.map(row => this.#toEntry(row));
-		}
-
-		const rowsById = new Map<number, HistoryRow>();
-		for (const row of ftsRows) {
-			rowsById.set(row.id, row);
-		}
-		for (const row of subRows) {
-			if (!rowsById.has(row.id)) rowsById.set(row.id, row);
-		}
-
-		return [...rowsById.values()]
-			.sort((a, b) => b.created_at - a.created_at || b.id - a.id)
-			.slice(0, safeLimit)
-			.map(row => this.#toEntry(row));
+		return this.#withQueued(queued, rows, filter, safeLimit);
 	}
 
 	/**
-	 * IDs of the sessions whose stored prompts match `query`, ordered by prompt
-	 * recency and de-duplicated. Used to augment session ranking in the resume
-	 * picker with prompts that the 4KB session-list prefix never sees.
+	 * Ids of the newest `limit` stored prompts matching every term as a substring
+	 * or `words` in the full-text index, newest first. A failed full-text query
+	 * (a damaged index) leaves the substring scan alone.
 	 */
-	matchingSessionIds(query: string, limit = 500): string[] {
-		const seen = new Set<string>();
-		const ids: string[] = [];
-		for (const entry of this.search(query, limit)) {
-			const id = entry.sessionId;
-			if (!id || seen.has(id)) continue;
-			seen.add(id);
-			ids.push(id);
+	*#scanMatches(
+		terms: string[],
+		words: WordQuery,
+		limit: number,
+		filter: HistoryFilter,
+	): Generator<void, number[], void> {
+		const likes = terms.map(term => `%${escapeLikePattern(term)}%`);
+		const filterParams = historyFilterParams(filter);
+		try {
+			return yield* scanIds(this.#scanStmt(terms.length, true), [words.match, ...likes, ...filterParams], limit);
+		} catch (error) {
+			logger.debug("HistoryStorage full-text scan failed", { error: String(error) });
 		}
-		return ids;
+		try {
+			return yield* scanIds(this.#scanStmt(terms.length, false), [...likes, ...filterParams], limit);
+		} catch (error) {
+			logger.error("HistoryStorage substring scan failed", { error: String(error) });
+			return [];
+		}
+	}
+
+	/**
+	 * Finds unique prompts holding every query term as words ({@link WordQuery}),
+	 * newest first. Unlike {@link search} it never matches inside a word ("mit"
+	 * misses "commit"), so the full-text index answers it alone instead of a
+	 * scan over every stored prompt.
+	 */
+	searchWords(words: WordQuery, limit: number, filter: HistoryFilter = {}): HistoryEntry[] {
+		const safeLimit = this.#normalizeLimit(limit);
+		if (safeLimit === 0) return [];
+		const queued = this.#queuedEntries().filter(entry => words.test(entry.prompt));
+		// Each matching queued prompt can displace its own stored row, so read that many more.
+		const rows = this.#ftsRows(words, safeLimit + queued.length, filter);
+		return this.#withQueued(queued, rows, filter, safeLimit);
+	}
+
+	/** Stored rows matching `words` in the full-text index, newest first; a failed query yields none. */
+	#ftsRows(words: WordQuery, limit: number, filter: HistoryFilter): HistoryRow[] {
+		try {
+			return this.#stmts.search.all(words.match, ...historyFilterParams(filter), limit) as HistoryRow[];
+		} catch (error) {
+			logger.debug("HistoryStorage FTS query failed", { error: String(error) });
+			return [];
+		}
+	}
+
+	/**
+	 * Queued prompts as recall lists them once written: one entry per prompt,
+	 * newest submission first, with its latest provenance and its stored use
+	 * count plus the queued submissions. A prompt without a stored row gets a
+	 * negative provisional id that {@link delete} accepts.
+	 */
+	#queuedEntries(): HistoryEntry[] {
+		const entries = new Map<string, HistoryEntry>();
+		for (let index = this.#queued.length - 1; index >= 0; index--) {
+			const row = this.#queued[index];
+			const entry = entries.get(row.prompt);
+			if (entry) {
+				entry.useCount++;
+				continue;
+			}
+			const stored = this.#storedRow(row.prompt);
+			entries.set(row.prompt, {
+				id: stored?.id ?? this.#provisionalId(row.prompt),
+				prompt: row.prompt,
+				created_at: row.createdAt,
+				cwd: row.cwd,
+				sessionId: row.sessionId,
+				useCount: (stored?.use_count ?? 0) + 1,
+			});
+		}
+		return [...entries.values()];
+	}
+
+	/** Id and use count of the readable stored row for `prompt`, which the queued upsert will update in place. */
+	#storedRow(prompt: string): { id: number; use_count: number } | null {
+		try {
+			return this.#db
+				.query<{ id: number; use_count: number }, [string]>(
+					"SELECT id, use_count FROM history WHERE prompt = ?1 AND typeof(use_count) = 'integer'",
+				)
+				.get(prompt);
+		} catch (error) {
+			logger.debug("HistoryStorage stored-row lookup failed", { error: String(error) });
+			return null;
+		}
+	}
+
+	#provisionalId(prompt: string): number {
+		let id = this.#provisionalIds.get(prompt);
+		if (id === undefined) {
+			id = -(this.#provisionalIds.size + 1);
+			this.#provisionalIds.set(prompt, id);
+		}
+		return id;
+	}
+
+	/**
+	 * Stored `rows` (newest first) with the `queued` entries merged in as their
+	 * write will leave them: a queued prompt replaces its stored row, which drops
+	 * out even when the queued provenance no longer matches `filter`.
+	 */
+	#withQueued(queued: HistoryEntry[], rows: HistoryRow[], filter: HistoryFilter, limit: number): HistoryEntry[] {
+		if (queued.length === 0) return rows.slice(0, limit).map(row => this.#toEntry(row));
+		const queuedPrompts = new Set<string>();
+		const entries: HistoryEntry[] = [];
+		for (const entry of queued) {
+			queuedPrompts.add(entry.prompt);
+			// The JS form of historyFilterClause: an omitted field matches every prompt.
+			if (
+				(filter.cwd === undefined || entry.cwd === filter.cwd) &&
+				(filter.sessionId === undefined || entry.sessionId === filter.sessionId) &&
+				inWindow(entry.created_at * 1000, filter.window)
+			) {
+				entries.push(entry);
+			}
+		}
+		for (const row of rows) {
+			if (!queuedPrompts.has(row.prompt)) entries.push(this.#toEntry(row));
+		}
+		// Stable sort: within one second, queued submissions stay ahead of stored rows.
+		return entries.sort((a, b) => b.created_at - a.created_at).slice(0, limit);
+	}
+
+	/**
+	 * The newest distinct sessions with a prompt holding every query term as words.
+	 * Uses the FTS5 prefix index (never {@link search}'s infix scan), optionally
+	 * limited to `sessionIds` so folder-scoped pickers never read prompts from
+	 * other projects, then fetches only the winning rows by primary key.
+	 */
+	matchingSessionExcerpts(query: string, limit = 500, sessionIds?: ReadonlySet<string>): Map<string, string> {
+		const excerpts = new Map<string, string>();
+		const safeLimit = this.#normalizeLimit(limit);
+		if (!safeLimit || sessionIds?.size === 0) return excerpts;
+		const words = wordQuery(query);
+		if (!words) return excerpts;
+
+		const queued = this.#queued.length
+			? this.#queuedEntries()
+					.filter(
+						entry =>
+							(!sessionIds || (entry.sessionId !== undefined && sessionIds.has(entry.sessionId))) &&
+							words.test(entry.prompt),
+					)
+					.sort((a, b) => b.created_at - a.created_at)
+			: [];
+		const overridden = queued.length ? new Set(queued.map(entry => entry.id)) : undefined;
+		// A queued passage or the rowid of the newest matching stored prompt, in rank order.
+		const winners = new Map<string, number | string>();
+		const stored: number[] = [];
+		let next = 0;
+		// Equal timestamps favor pending submissions, in reverse submission order.
+		const takeQueuedSince = (since: number) => {
+			while (next < queued.length && queued[next].created_at >= since && winners.size < safeLimit) {
+				const { sessionId, prompt } = queued[next++];
+				if (sessionId && !winners.has(sessionId)) winners.set(sessionId, matchingExcerpt(prompt, words));
+			}
+		};
+		try {
+			for (const row of this.#stmts.sessionMatches.iterate(words.match)) {
+				takeQueuedSince(row.created_at);
+				if (
+					winners.size < safeLimit &&
+					(!sessionIds || sessionIds.has(row.session_id)) &&
+					!overridden?.has(row.id) &&
+					!winners.has(row.session_id)
+				) {
+					winners.set(row.session_id, row.id);
+					stored.push(row.id);
+				}
+				if (winners.size === safeLimit) break;
+			}
+		} catch (error) {
+			logger.debug("HistoryStorage matching session lookup failed", { error: String(error) });
+		}
+		takeQueuedSince(-Infinity);
+		const snippets = new Map<number, string>();
+		if (stored.length) {
+			try {
+				// Look up winning rows by primary key; FTS5 `snippet()` with a subquery
+				// `rowid IN (...)` cannot seek and rescans/retokenizes every FTS match.
+				const stmt = this.#db.query<{ id: number; prompt: string }, [string]>(
+					"SELECT id, prompt FROM history WHERE id IN (SELECT value FROM json_each(?1))",
+				);
+				for (const row of stmt.iterate(JSON.stringify(stored))) {
+					snippets.set(row.id, matchingExcerpt(row.prompt, words));
+				}
+			} catch (error) {
+				logger.debug("HistoryStorage matching passage lookup failed", { error: String(error) });
+			}
+		}
+		for (const [sessionId, winner] of winners) {
+			const text = typeof winner === "string" ? winner : snippets.get(winner);
+			if (text !== undefined) excerpts.set(sessionId, text);
+		}
+		return excerpts;
 	}
 
 	#historySchemaHasColumn(column: string): boolean {
@@ -471,13 +912,11 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (window.foreign_rows === 0) return;
 		const check = this.#db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 		if (check.quick_check === "ok") return;
-		throw Object.assign(new Error(`database disk image is malformed (${check.quick_check})`), {
-			code: "SQLITE_CORRUPT",
-		});
+		throw corruptStoreError(check.quick_check);
 	}
 
 	/**
-	 * Copies every prompt, session title, and recap the quarantined store at
+	 * Copies every prompt, session title, recap, and prediction the quarantined store at
 	 * `backupPath` can still decode into this replacement. Runs once per
 	 * quarantine; a peer that wrote to the replacement first keeps its rows, and
 	 * a prompt both hold merges like a resubmission. Best-effort: the backup
@@ -561,25 +1000,30 @@ ON CONFLICT(prompt) DO UPDATE SET
 			.filter(term => /[\p{L}\p{N}]/u.test(term));
 	}
 
-	#searchSubstring(terms: string[], limit: number, filter: HistoryFilter): HistoryRow[] {
-		const stmt = this.#getSubstringStmt(terms.length);
-		const params: SQLQueryBindings[] = terms.map(term => `%${escapeLikePattern(term)}%`);
-		params.push(filter.cwd ?? null, filter.sessionId ?? null, limit);
-		return stmt.all(...params) as HistoryRow[];
-	}
-
-	#getSubstringStmt(tokenCount: number): Statement {
-		let stmt = this.#substringStmts.get(tokenCount);
+	/**
+	 * The newest-first scan of {@link #scanMatches}: `termCount` substring terms
+	 * from `?1` (`?2` with `fts`, whose `?1` is the full-text query), then the
+	 * {@link historyFilterClause} parameters. It returns the matches and the
+	 * {@link SCAN_BEAT} beats, never whole prompts; the full-text matches are
+	 * materialized once, on the first prompt no substring term finds.
+	 */
+	#scanStmt(termCount: number, fts: boolean): Statement<ScanRow, SQLQueryBindings[]> {
+		const key = `${fts ? "fts" : "like"}:${termCount}`;
+		let stmt = this.#scanStmts.get(key);
 		if (stmt) return stmt;
-		const tokenClauses = Array.from(
-			{ length: tokenCount },
-			(_, index) => `prompt LIKE ?${index + 1} ESCAPE '\\' COLLATE NOCASE`,
+		const first = fts ? 2 : 1;
+		const likes = Array.from(
+			{ length: termCount },
+			(_, index) => `prompt LIKE ?${first + index} ESCAPE '\\' COLLATE NOCASE`,
+		).join(" AND ");
+		const hit = fts ? `((${likes}) OR id IN fts)` : `(${likes})`;
+		const matches = fts
+			? "WITH fts(id) AS MATERIALIZED (SELECT rowid FROM history_fts WHERE history_fts MATCH ?1) "
+			: "";
+		stmt = this.#db.prepare<ScanRow, SQLQueryBindings[]>(
+			`${matches}SELECT id, ${hit} AS hit FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", first + termCount)} AND (${hit} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`,
 		);
-		const whereClause = [...tokenClauses, historyFilterClause("", tokenCount + 1)].join(" AND ");
-		stmt = this.#db.prepare(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${whereClause} ORDER BY created_at DESC, id DESC LIMIT ?${tokenCount + 3}`,
-		);
-		this.#substringStmts.set(tokenCount, stmt);
+		this.#scanStmts.set(key, stmt);
 		return stmt;
 	}
 

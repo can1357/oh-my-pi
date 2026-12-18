@@ -1,3 +1,4 @@
+import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 
 export interface ParsedSubcommand {
@@ -20,19 +21,8 @@ export interface NamedScopeArgs {
  * `/foo bar` and `/foo:bar` map to `{ name: "foo", args: "bar" }`.
  */
 export function parseSlashCommand(text: string): ParsedSlashCommand | null {
-	if (!text.startsWith("/")) return null;
-	const body = text.slice(1);
-	if (!body) return null;
-	const firstWhitespace = body.search(/\s/);
-	const firstColon = body.indexOf(":");
-	const firstSeparator =
-		firstWhitespace === -1 ? firstColon : firstColon === -1 ? firstWhitespace : Math.min(firstWhitespace, firstColon);
-	if (firstSeparator === -1) return { name: body, args: "", text };
-	return {
-		name: body.slice(0, firstSeparator),
-		args: body.slice(firstSeparator + 1).trim(),
-		text,
-	};
+	const name = slashCommandName(text);
+	return name === undefined ? null : { name, args: text.slice(name.length + 2).trim(), text };
 }
 
 /**
@@ -68,7 +58,8 @@ export function commandConsumed(options?: { agentInvoked?: boolean; failed?: boo
  * automation does not treat a failed builtin as success.
  */
 export async function usage(text: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	await runtime.output(text);
+	if (runtime.warn) runtime.warn(text);
+	else await runtime.output(text);
 	return commandConsumed({ failed: true });
 }
 
@@ -81,17 +72,12 @@ export function parseSubcommand(input: string): ParsedSubcommand {
 	return { verb: trimmed.slice(0, spaceIdx).toLowerCase(), rest: trimmed.slice(spaceIdx + 1).trim() };
 }
 
-export function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 /**
- * Parse `<name?> [--scope project|user]`-style argument strings used by
- * remove/rm-style subcommands. `name` is optional so callers can surface
- * "name required" diagnostics with their own messaging.
+ * Parse the `<name?> [--scope project|user]` tokens of remove/rm-style
+ * subcommands; callers tokenize the way their command line does. `name` is
+ * optional so callers can surface "name required" diagnostics with their own messaging.
  */
-export function parseNamedScopeArgs(rest: string, invalidScopeMessage: string): NamedScopeArgs {
-	const tokens = rest.split(/\s+/).filter(Boolean);
+export function parseNamedScopeArgs(tokens: string[]): NamedScopeArgs {
 	let name: string | undefined;
 	let scope: ConfigScope = "project";
 	let i = 0;
@@ -103,7 +89,9 @@ export function parseNamedScopeArgs(rest: string, invalidScopeMessage: string): 
 		const token = tokens[i]!;
 		if (token !== "--scope") return { scope, error: `Unknown option: ${token}` };
 		const value = tokens[i + 1];
-		if (!value || (value !== "project" && value !== "user")) return { scope, error: invalidScopeMessage };
+		if (!value || (value !== "project" && value !== "user")) {
+			return { scope, error: "Invalid --scope value. Use project or user." };
+		}
 		scope = value;
 		i += 2;
 	}

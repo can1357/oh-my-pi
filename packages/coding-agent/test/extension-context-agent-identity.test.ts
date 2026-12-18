@@ -77,33 +77,30 @@ describe("ExtensionContext.agent", () => {
 		}
 	}
 
-	test("a top-level session reports itself as the main agent", async () => {
-		expect(await agentSeenByExtensions({})).toEqual({ kind: "main", id: "Main", name: "main", depth: 0 });
-	});
+	const MAIN: ExtensionAgentIdentity = { kind: "main", id: "Main", name: "main", depth: 0 };
 
-	test("a subagent session reports its kind, id, definition name, depth and parent", async () => {
-		expect(
-			await agentSeenByExtensions({
+	test.each<[string, Partial<CreateAgentSessionOptions>, ExtensionAgentIdentity]>([
+		["a top-level session reports itself as the main agent", {}, MAIN],
+		[
+			"a subagent session reports its kind, id, definition name, depth and parent",
+			{
 				taskDepth: 2,
 				parentTaskPrefix: "0-Explore",
 				agentId: "0-Explore",
 				agentDisplayName: "Explore",
 				agentName: "Explore",
 				parentAgentId: "Main",
-			}),
-		).toEqual({ kind: "sub", id: "0-Explore", name: "explore", depth: 2, parentId: "Main" });
-	});
-
-	test("a spawned session outside the task tool is a subagent at depth 0", async () => {
-		// `/tan` clones pass a parent prefix but no task depth or agent definition.
-		expect(
-			await agentSeenByExtensions({
-				parentTaskPrefix: "Main-tan-1",
-				agentId: "Main-tan-1",
-				agentDisplayName: "tan",
-				parentAgentId: "Main",
-			}),
-		).toEqual({ kind: "sub", id: "Main-tan-1", name: "sub", depth: 0, parentId: "Main" });
+			},
+			{ kind: "sub", id: "0-Explore", name: "explore", depth: 2, parentId: "Main" },
+		],
+		[
+			// `/tan` clones pass a parent prefix but no task depth or agent definition.
+			"a spawned session outside the task tool is a subagent at depth 0",
+			{ parentTaskPrefix: "Main-tan-1", agentId: "Main-tan-1", agentDisplayName: "tan", parentAgentId: "Main" },
+			{ kind: "sub", id: "Main-tan-1", name: "sub", depth: 0, parentId: "Main" },
+		],
+	])("%s", async (_name, options, expected) => {
+		expect(await agentSeenByExtensions(options)).toEqual(expected);
 	});
 
 	// Advisors share the session's runner for approval enforcement; an extension scoping
@@ -149,12 +146,11 @@ describe("ExtensionContext.agent", () => {
 			depth: 0,
 			parentId: "Main",
 		};
-		const main: ExtensionAgentIdentity = { kind: "main", id: "Main", name: "main", depth: 0 };
 		expect(seen).toEqual([
 			{ event: "tool_call", toolCallId: "advisor-call", agent: advisor },
 			{ event: "tool_result", toolCallId: "advisor-call", agent: advisor },
-			{ event: "tool_call", toolCallId: "main-call", agent: main },
-			{ event: "tool_result", toolCallId: "main-call", agent: main },
+			{ event: "tool_call", toolCallId: "main-call", agent: MAIN },
+			{ event: "tool_result", toolCallId: "main-call", agent: MAIN },
 		]);
 	});
 });

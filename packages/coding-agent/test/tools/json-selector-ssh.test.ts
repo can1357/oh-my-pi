@@ -5,17 +5,10 @@ import { ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as capability from "../../src/capability";
 import type { CapabilityResult } from "../../src/capability/types";
-import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/sdk";
 import * as fileTransfer from "../../src/ssh/file-transfer";
 import { ReadTool } from "../../src/tools/read";
-
-function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(block => block.type === "text")
-		.map(block => block.text ?? "")
-		.join("\n");
-}
+import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
 describe("JSON selectors over SSH resources", () => {
 	let tool: ReadTool;
@@ -24,14 +17,10 @@ describe("JSON selectors over SSH resources", () => {
 		const hosts: CapabilityResult<unknown> = { items: [], all: [], warnings: [], providers: [] };
 		vi.spyOn(capability, "loadCapability").mockResolvedValue(hosts);
 		vi.spyOn(fileTransfer, "statRemotePath").mockResolvedValue("file");
-		const session: ToolSession = {
-			cwd: os.tmpdir(),
-			hasUI: false,
+		const session: ToolSession = toolSession(os.tmpdir(), {
 			enableLsp: false,
-			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-		};
+		});
 		tool = new ReadTool(session);
 	});
 
@@ -112,7 +101,7 @@ describe("JSON selectors over SSH resources", () => {
 			bytes: new TextEncoder().encode('{"ok":'),
 			truncated: false,
 		});
-		await using scratch = await TempDir.create("@omp-json-error-test-");
+		await using scratch = await TempDir.create("omp-json-error-test-");
 		vi.spyOn(TempDir, "create").mockResolvedValue(scratch);
 		await expect(tool.execute("ssh-invalid-json", { path: "ssh://HOST/tmp/a.json?q=." })).rejects.toThrow(
 			/Failed to execute JSON query: jq: parse error:/,

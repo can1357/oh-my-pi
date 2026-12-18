@@ -1,11 +1,10 @@
 /**
  * Anthropic Web Search Provider
  *
- * Uses Claude's built-in web_search_20250305 tool to search the web.
+ * Uses Claude's server-side web_search tool (web_search_20250305) to search the web.
  * Returns synthesized answers with citations and source metadata.
  */
 import {
-	type AnthropicAuthConfig,
 	type AnthropicSystemBlock,
 	type Api,
 	type ApiKey,
@@ -19,16 +18,35 @@ import {
 	stripClaudeToolPrefix,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
-import { buildAnthropicSystemBlocks, wrapFetchForCch } from "@oh-my-pi/pi-ai/providers/anthropic";
+import {
+	buildAnthropicSystemBlocks,
+	buildGitHubCopilotAnthropicHeaders,
+	wrapFetchForCch,
+} from "@oh-my-pi/pi-ai/providers/anthropic";
+import { normalizeAnthropicBaseUrl } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import {
+	buildCopilotDynamicHeaders,
+	getCachedCopilotIntegrationId,
+	getCopilotIntegrationCacheKey,
+	resolveCopilotRequestIdentity,
+	resolveGitHubCopilotBaseUrl,
+	wrapFetchForCopilotFallback,
+} from "@oh-my-pi/pi-ai/providers/github-copilot-headers";
 import {
 	anthropicApiVersionAcceptsSamplingParams,
+	isOfficialAnthropicApiUrl,
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
+import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $env } from "@oh-my-pi/pi-utils";
+// The model decides whether to search and answers from its weights when a query
+// reads as stable knowledge; a search backend must always search.
+import searchInstruction from "../../../prompts/system/web-search-anthropic.md" with { type: "text" };
 import type { AnthropicApiResponse, AnthropicCitation } from "../../../web/search/types";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
-import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
+import { parseSearchQuery, type StructuredQuery } from "../query";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
@@ -36,22 +54,13 @@ import { classifyProviderHttpError, withHardTimeout } from "./utils";
 const DEFAULT_MAX_TOKENS = 4096;
 const WEB_SEARCH_TOOL_NAME = "web_search";
 const WEB_SEARCH_TOOL_TYPE = "web_search_20250305";
-
 /**
- * Claude's search backend understands common Google-style operators, so most
- * directives are re-emitted as query text. `site:` is intentionally absent:
- * site includes/excludes map onto the web_search tool's native
- * `allowed_domains`/`blocked_domains` parameters instead.
+ * Server-side refusal fallback (`fallbacks: "default"`): when a model's safety
+ * classifier declines, the API retries on the model Anthropic recommends for
+ * the refusal category and returns that model's answer in the same response
+ * (https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback).
  */
-const ANTHROPIC_QUERY_SYNTAX: QuerySyntax = {
-	phrases: true,
-	negation: true,
-	or: true,
-	inUrl: true,
-	inTitle: true,
-	filetype: true,
-	dateRange: true,
-};
+const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
 
 /** Upstream request shape derived from the parsed query. */
 interface AnthropicQueryPlan {
@@ -61,13 +70,13 @@ interface AnthropicQueryPlan {
 }
 
 /**
- * Map parsed directives onto the request: `site:` includes become
- * `allowed_domains`, `-site:` exclusions become `blocked_domains` (the two are
- * mutually exclusive on the API, so exclusions are only sent when there are no
- * includes), and remaining directives are re-emitted as query syntax.
- * Directive-free queries pass through byte-identical. Anthropic domain
- * filters take bare hosts (subdomains included automatically); any path part
- * of a `site:` value is enforced by the central constraint filter.
+ * Map `site:` includes onto `allowed_domains` and `-site:` exclusions onto
+ * `blocked_domains` (mutually exclusive on the API, so exclusions are only
+ * sent when there are no includes). Filters take bare hosts (subdomains
+ * included automatically); any path part of a `site:` value is enforced by the
+ * central constraint filter. The query text itself goes to Claude unchanged:
+ * it writes its own searches, and stripping `site:` would hide what the query
+ * is about (`site:github.com/org/repo/file.c "fn"` would reach it as `"fn"`).
  */
 function planQuery(rawQuery: string, parsed: StructuredQuery): AnthropicQueryPlan {
 	if (!parsed.hasDirectives) return { query: rawQuery };
@@ -83,7 +92,7 @@ function planQuery(rawQuery: string, parsed: StructuredQuery): AnthropicQueryPla
 	const allowed = hosts(parsed.sites);
 	const blocked = allowed.length === 0 ? hosts(parsed.excludedSites) : [];
 	return {
-		query: formatQuery(parsed, ANTHROPIC_QUERY_SYNTAX),
+		query: rawQuery,
 		allowedDomains: allowed.length > 0 ? allowed : undefined,
 		blockedDomains: blocked.length > 0 ? blocked : undefined,
 	};
@@ -91,20 +100,22 @@ function planQuery(rawQuery: string, parsed: StructuredQuery): AnthropicQueryPla
 
 /**
  * Builds system instruction blocks for the Anthropic API request.
- * @param auth - Authentication configuration
+ * @param isOAuth - Whether the request uses Claude Code OAuth shaping
  * @param injectClaudeCodeInstruction - Catalog policy for OAuth system fingerprinting
  * @param systemPrompt - Optional system prompt for guiding response style
  * @returns Array of system blocks for the API request
  */
 function buildSystemBlocks(
-	auth: AnthropicAuthConfig,
+	isOAuth: boolean,
 	injectClaudeCodeInstruction: boolean,
 	systemPrompt?: string,
 ): AnthropicSystemBlock[] | undefined {
 	// Match the streaming path: the CC billing header + system instruction are
 	// an OAuth fingerprint and must not be claimed on API-key requests.
-	const includeClaudeCode = auth.isOAuth && injectClaudeCodeInstruction;
-	const extraInstructions = auth.isOAuth ? ["You are a helpful AI assistant with web search capabilities."] : [];
+	const includeClaudeCode = isOAuth && injectClaudeCodeInstruction;
+	const extraInstructions = isOAuth
+		? ["You are a helpful AI assistant with web search capabilities.", searchInstruction]
+		: [searchInstruction];
 
 	return buildAnthropicSystemBlocks(systemPrompt ? [systemPrompt] : undefined, {
 		includeClaudeCodeInstruction: includeClaudeCode,
@@ -112,9 +123,103 @@ function buildSystemBlocks(
 	});
 }
 
+/** Where and how one search request is sent for the selected model's backend. */
+interface AnthropicSearchEndpoint {
+	url: string;
+	/** Effective base URL; selects the API version that gates sampling parameters. */
+	baseUrl: string;
+	headers: Record<string, string>;
+	/** Claude Code OAuth shaping: system fingerprint and metadata.user_id. */
+	isOAuth: boolean;
+	/** Runs Anthropic's server-side refusal fallback chain. */
+	serverSideFallback: boolean;
+	fetch: FetchImpl;
+}
+
+/**
+ * Resolve the endpoint, headers and fetch for a search request. GitHub Copilot
+ * goes through the streaming path's Copilot helpers: its OAuth key is a JSON
+ * envelope carrying the token and the (enterprise) API endpoint, and its proxy
+ * rejects Anthropic's beta set and Claude Code fingerprint headers.
+ */
+function resolveSearchEndpoint(
+	key: string,
+	model: Model<Api>,
+	configuredHeaders: Record<string, string> | undefined,
+	query: string,
+	sessionId: string | undefined,
+	fetchImpl: FetchImpl,
+): AnthropicSearchEndpoint {
+	if (model.provider === "github-copilot") {
+		const baseUrl =
+			normalizeAnthropicBaseUrl(resolveGitHubCopilotBaseUrl(model.baseUrl, key) ?? model.baseUrl) ?? model.baseUrl;
+		const cacheKey = getCopilotIntegrationCacheKey(key, baseUrl);
+		const cachedIntegrationId = getCachedCopilotIntegrationId(cacheKey);
+		const integrationId = resolveCopilotRequestIdentity();
+		// A search is a tool call the agent made, not a user turn.
+		const dynamicHeaders = buildCopilotDynamicHeaders({
+			messages: [{ role: "user", content: query }],
+			hasImages: false,
+			premiumMultiplier: model.premiumMultiplier,
+			headers: configuredHeaders,
+			integrationId,
+			initiatorOverride: "agent",
+			enterpriseUrl: parseGitHubCopilotApiKey(key).enterpriseUrl,
+			cachedIntegrationId,
+		});
+		return {
+			url: `${baseUrl}/v1/messages`,
+			baseUrl,
+			// The model's configured headers sit below the dynamic Copilot headers, as in
+			// streaming, so a catalog `Copilot-Integration-Id` cannot override the resolved one.
+			headers: buildGitHubCopilotAnthropicHeaders({
+				model: { ...model, headers: configuredHeaders },
+				apiKey: key,
+				baseUrl,
+				stream: false,
+				dynamicHeaders: dynamicHeaders.headers,
+				sessionId,
+			}),
+			isOAuth: false,
+			serverSideFallback: false,
+			fetch: wrapFetchForCopilotFallback(fetchImpl, true, integrationId, cacheKey, cachedIntegrationId ?? null),
+		};
+	}
+
+	const auth = buildAnthropicAuthConfig(key, model.baseUrl, { isOAuth: model.isOAuth });
+	// Only Anthropic's own endpoint runs the fallback chain, and only models with
+	// a refusal classifier have targets to fall back to (Haiku 5.5 has none).
+	const serverSideFallback = isOfficialAnthropicApiUrl(auth.baseUrl) && fallbackCreditTargets(model).length > 0;
+	const headers = buildAnthropicSearchHeaders(auth, {
+		modelHeaders: configuredHeaders,
+		allowAnthropicHeaderOverrides:
+			model.compat !== undefined &&
+			"allowAnthropicHeaderOverrides" in model.compat &&
+			model.compat.allowAnthropicHeaderOverrides === true,
+		extraBetas: serverSideFallback ? [SERVER_SIDE_FALLBACK_BETA] : undefined,
+		provider: model.provider,
+		providerType: model.providerType,
+		additiveSessionHeader:
+			model.compat !== undefined && "additiveSessionHeader" in model.compat
+				? model.compat.additiveSessionHeader
+				: undefined,
+		sessionId,
+	});
+	return {
+		url: buildAnthropicUrl(auth),
+		baseUrl: auth.baseUrl,
+		headers,
+		isOAuth: auth.isOAuth,
+		serverSideFallback,
+		// OAuth requests inject the CC billing header (buildSystemBlocks); patch its
+		// cch attestation like the streaming path instead of shipping `cch=00000`.
+		fetch: auth.isOAuth ? wrapFetchForCch(fetchImpl) : fetchImpl,
+	};
+}
+
 /**
  * Calls the Anthropic API with web search tool enabled.
- * @param auth - Authentication configuration (API key or OAuth)
+ * @param endpoint - Resolved endpoint, headers and fetch for the selected backend
  * @param model - Selected catalog model
  * @param plan - Query text plus native domain filters derived from parsed directives
  * @param metadataUserId - Optional Anthropic Messages metadata.user_id (already shaped for OAuth)
@@ -123,8 +228,7 @@ function buildSystemBlocks(
  * @throws {SearchProviderError} If the API request fails
  */
 async function callSearch(
-	auth: AnthropicAuthConfig,
-	configuredHeaders: Record<string, string> | undefined,
+	endpoint: AnthropicSearchEndpoint,
 	model: Model<Api>,
 	plan: AnthropicQueryPlan,
 	metadataUserId?: string,
@@ -132,23 +236,14 @@ async function callSearch(
 	maxTokens?: number,
 	temperature?: number,
 	signal?: AbortSignal,
-	fetchImpl: FetchImpl = fetch,
 	timeoutMs?: number,
 ): Promise<AnthropicApiResponse> {
-	const url = buildAnthropicUrl(auth);
-	const headers = buildAnthropicSearchHeaders(auth, {
-		modelHeaders: configuredHeaders,
-		allowAnthropicHeaderOverrides:
-			model.compat !== undefined &&
-			"allowAnthropicHeaderOverrides" in model.compat &&
-			model.compat.allowAnthropicHeaderOverrides === true,
-	});
-
+	const { url, headers, serverSideFallback } = endpoint;
 	const injectClaudeCodeInstruction =
 		model.compat === undefined ||
 		!("injectClaudeCodeInstruction" in model.compat) ||
 		model.compat.injectClaudeCodeInstruction !== false;
-	const systemBlocks = buildSystemBlocks(auth, injectClaudeCodeInstruction, systemPrompt);
+	const systemBlocks = buildSystemBlocks(endpoint.isOAuth, injectClaudeCodeInstruction, systemPrompt);
 
 	const body: Record<string, unknown> = {
 		model: model.id,
@@ -163,6 +258,7 @@ async function callSearch(
 			},
 		],
 	};
+	if (serverSideFallback) body.fallbacks = "default";
 
 	if (metadataUserId) {
 		body.metadata = { user_id: metadataUserId };
@@ -175,7 +271,7 @@ async function callSearch(
 		(model.compat === undefined ||
 			!("supportsSamplingParams" in model.compat) ||
 			model.compat.supportsSamplingParams !== false) &&
-		anthropicApiVersionAcceptsSamplingParams(resolveAnthropicApiVersion(auth.baseUrl))
+		anthropicApiVersionAcceptsSamplingParams(resolveAnthropicApiVersion(endpoint.baseUrl))
 	) {
 		body.temperature = temperature;
 	}
@@ -184,10 +280,7 @@ async function callSearch(
 		body.system = systemBlocks;
 	}
 
-	// OAuth requests inject the CC billing header (buildSystemBlocks); patch its
-	// cch attestation like the streaming path instead of shipping `cch=00000`.
-	const doFetch = auth.isOAuth ? wrapFetchForCch(fetchImpl) : fetchImpl;
-	const response = await doFetch(url, {
+	const response = await endpoint.fetch(url, {
 		method: "POST",
 		headers,
 		body: JSON.stringify(body),
@@ -248,6 +341,8 @@ function parsePageAge(pageAge: string | null | undefined): number | undefined {
  * Parses the Anthropic API response into a unified SearchResponse.
  * @param response - Raw API response containing content blocks
  * @returns Normalized response with answer, sources, citations, and usage
+ * @throws {SearchProviderError} When no results came back because the safety
+ *   classifier declined the query or every search failed
  */
 function parseResponse(response: AnthropicApiResponse): SearchResponse {
 	// Citations split continuous text into adjacent text blocks; insert a paragraph
@@ -257,6 +352,7 @@ function parseResponse(response: AnthropicApiResponse): SearchResponse {
 	const searchQueries: string[] = [];
 	const sources: SearchSource[] = [];
 	const citations: SearchCitation[] = [];
+	const toolErrors = new Set<string>();
 
 	for (const block of response.content) {
 		if (block.type !== "text") previousWasText = false;
@@ -270,7 +366,11 @@ function parseResponse(response: AnthropicApiResponse): SearchResponse {
 				searchQueries.push(block.input.query);
 			}
 		} else if (block.type === "web_search_tool_result" && block.content) {
-			// Search results
+			// A failed search carries one error object instead of a result list.
+			if (!Array.isArray(block.content)) {
+				toolErrors.add(block.content.error_code);
+				continue;
+			}
 			for (const result of block.content) {
 				if (result.type === "web_search_result") {
 					sources.push({
@@ -299,6 +399,31 @@ function parseResponse(response: AnthropicApiResponse): SearchResponse {
 		}
 	}
 
+	// A classifier decline (before or mid-output) leaves any text incomplete;
+	// Anthropic says to discard it. Results it already searched stay usable, and
+	// the answer says why it is missing.
+	if (response.stop_reason === "refusal") {
+		const category = response.stop_details?.category ?? "uncategorized";
+		const explanation = response.stop_details?.explanation;
+		const refusal = `${response.model} declined the query (${category} safety classifier)${explanation ? `: ${explanation}` : "."}`;
+		if (sources.length === 0) throw new SearchProviderError("anthropic", refusal);
+		answer = `${refusal} The results it found before declining follow.`;
+		citations.length = 0;
+	} else if (sources.length === 0 && toolErrors.size > 0) {
+		throw new SearchProviderError("anthropic", `Anthropic web search failed: ${[...toolErrors].join(", ")}.`);
+	}
+
+	// Top-level usage counts only the attempt that served the turn; a refusal
+	// fallback's declined attempt appears only in `iterations`.
+	const iterations = response.usage.iterations;
+	const usage =
+		iterations && iterations.length > 0
+			? {
+					input: iterations.reduce((sum, entry) => sum + entry.input_tokens, 0),
+					output: iterations.reduce((sum, entry) => sum + entry.output_tokens, 0),
+				}
+			: { input: response.usage.input_tokens, output: response.usage.output_tokens };
+
 	return {
 		provider: "anthropic",
 		answer: answer || undefined,
@@ -306,8 +431,8 @@ function parseResponse(response: AnthropicApiResponse): SearchResponse {
 		citations: citations.length > 0 ? citations : undefined,
 		searchQueries: searchQueries.length > 0 ? searchQueries : undefined,
 		usage: {
-			inputTokens: response.usage.input_tokens,
-			outputTokens: response.usage.output_tokens,
+			inputTokens: usage.input,
+			outputTokens: usage.output,
 			searchRequests: response.usage.server_tool_use?.web_search_requests,
 		},
 		model: response.model,
@@ -336,8 +461,15 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 	const response = await withAuth(
 		keyOrResolver,
 		async key => {
-			const auth = buildAnthropicAuthConfig(key, params.model.baseUrl, { isOAuth: params.model.isOAuth });
 			const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+			const endpoint = resolveSearchEndpoint(
+				key,
+				params.model,
+				configuredHeaders,
+				plan.query,
+				params.sessionId,
+				params.fetch ?? fetch,
+			);
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the
 			// CC billing header + system fingerprint installed by
@@ -346,13 +478,12 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 			// forward the raw session id verbatim.
 			const metadataUserId = resolveAnthropicMetadataUserId(
 				params.sessionId,
-				auth.isOAuth,
+				endpoint.isOAuth,
 				params.sessionId,
 				accountId,
 			);
 			return callSearch(
-				auth,
-				configuredHeaders,
+				endpoint,
 				params.model,
 				plan,
 				metadataUserId,
@@ -360,7 +491,6 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				params.maxOutputTokens,
 				params.temperature,
 				params.signal,
-				params.fetch,
 				params.timeoutMs,
 			);
 		},

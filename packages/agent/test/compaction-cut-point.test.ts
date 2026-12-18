@@ -20,64 +20,41 @@ function base(type: string) {
 	return { id, parentId: null, timestamp: new Date().toISOString(), type };
 }
 
-function assistantEntry(text: string): SessionMessageEntry {
-	return {
-		...base("message"),
-		type: "message",
-		message: createAssistantMessage([{ type: "text", text }]),
-	};
-}
+const message = (content: SessionMessageEntry["message"]): SessionMessageEntry => ({
+	...base("message"),
+	type: "message",
+	message: content,
+});
+const assistantEntry = (text: string) => message(createAssistantMessage([{ type: "text", text }]));
 
-function customMessageEntry(content: string): CustomMessageEntry {
-	return {
-		...base("custom_message"),
-		type: "custom_message",
-		customType: "test",
-		content,
-		display: true,
-	};
-}
-
-function branchSummaryEntry(summary: string): BranchSummaryEntry {
-	return {
-		...base("branch_summary"),
-		type: "branch_summary",
-		fromId: "branch-root",
-		summary,
-	};
-}
+const customMessageEntry = (content: string): CustomMessageEntry => ({
+	...base("custom_message"),
+	type: "custom_message",
+	customType: "test",
+	content,
+	display: true,
+});
+const branchSummaryEntry = (summary: string): BranchSummaryEntry => ({
+	...base("branch_summary"),
+	type: "branch_summary",
+	fromId: "branch-root",
+	summary,
+});
 
 describe("findCutPoint backward scan boundaries", () => {
-	test("does not re-admit an oversized custom_message during backward scan", () => {
-		const custom = customMessageEntry("x".repeat(100_000));
+	test.each([
+		["custom_message", () => customMessageEntry("x".repeat(100_000))],
+		["branch_summary", () => branchSummaryEntry("s".repeat(100_000))],
+	])("does not re-admit an oversized %s during backward scan", (_type, oversized) => {
 		const assistant = assistantEntry("small answer");
-		const entries = [custom, assistant];
+		const entries = [oversized(), assistant];
 
 		const cut = findCutPoint(entries, tokenizer, 0, entries.length, 20_000);
-		expect(cut.firstKeptEntryIndex).toBe(1);
-		expect(cut.isSplitTurn).toBe(true);
-		expect(cut.turnStartIndex).toBe(0);
+		expect(cut).toMatchObject({ firstKeptEntryIndex: 1, isSplitTurn: true, turnStartIndex: 0 });
 
 		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 20_000 });
 		expect(preparation?.firstKeptEntryId).toBe(assistant.id);
 		expect(preparation?.recentMessages).toEqual([assistant.message]);
-		expect(tokenizer.countMessages(preparation!.recentMessages)).toBeLessThanOrEqual(20_000);
-	});
-
-	test("does not re-admit an oversized branch_summary during backward scan", () => {
-		const branch = branchSummaryEntry("s".repeat(100_000));
-		const assistant = assistantEntry("small answer");
-		const entries = [branch, assistant];
-
-		const cut = findCutPoint(entries, tokenizer, 0, entries.length, 20_000);
-		expect(cut.firstKeptEntryIndex).toBe(1);
-		expect(cut.isSplitTurn).toBe(true);
-		expect(cut.turnStartIndex).toBe(0);
-
-		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 20_000 });
-		expect(preparation?.firstKeptEntryId).toBe(assistant.id);
-		expect(preparation?.recentMessages).toEqual([assistant.message]);
-		expect(tokenizer.countMessages(preparation!.recentMessages)).toBeLessThanOrEqual(20_000);
 	});
 
 	test("retains fitting custom_message without marking a split turn", () => {
@@ -87,9 +64,7 @@ describe("findCutPoint backward scan boundaries", () => {
 		const entries = [oldAssistant, custom, assistant];
 
 		const cut = findCutPoint(entries, tokenizer, 0, entries.length, 20_000);
-		expect(cut.firstKeptEntryIndex).toBe(1);
-		expect(cut.isSplitTurn).toBe(false);
-		expect(cut.turnStartIndex).toBe(-1);
+		expect(cut).toMatchObject({ firstKeptEntryIndex: 1, isSplitTurn: false, turnStartIndex: -1 });
 
 		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 20_000 });
 		expect(preparation?.firstKeptEntryId).toBe(custom.id);
@@ -108,11 +83,6 @@ describe("findCutPoint backward scan boundaries", () => {
 			api: opus.api,
 			provider: opus.provider,
 			model: opus.id,
-		});
-		const message = (content: SessionMessageEntry["message"]): SessionMessageEntry => ({
-			...base("message"),
-			type: "message",
-			message: content,
 		});
 		const abandoned = (): SessionMessageEntry => {
 			const latest = fromOpus(

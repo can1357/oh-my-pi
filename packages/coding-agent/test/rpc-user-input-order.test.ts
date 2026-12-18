@@ -37,24 +37,18 @@ test("an abort accepted while an earlier frame is blocked invalidates a prompt a
 	await steerDone;
 });
 
-test("a prompt accepted after abort stays current", () => {
-	const gate = new RpcUserInputGate();
-	gate.accept({ type: "abort" });
-	const prompt = { type: "prompt", message: "after" } as const;
-	gate.accept(prompt);
-	expect(gate.isCurrent(prompt)).toBe(true);
-});
-
-test("abort_and_restore_queue invalidates input accepted before it, like abort", () => {
-	const gate = new RpcUserInputGate();
-	const before = { type: "steer", message: "still admitting" } as const;
-	gate.accept(before);
-	gate.accept({ type: "abort_and_restore_queue" });
-	const after = { type: "prompt", message: "after" } as const;
-	gate.accept(after);
-	expect(gate.isCurrent(before)).toBe(false);
-	expect(gate.isCurrent(after)).toBe(true);
-});
+test.each(["abort", "abort_and_restore_queue"] as const)(
+	"%s invalidates input accepted before it, never input accepted after it",
+	type => {
+		const gate = new RpcUserInputGate();
+		const before = { type: "steer", message: "still admitting" } as const;
+		gate.accept(before);
+		gate.accept({ type });
+		const after = { type: "prompt", message: "after" } as const;
+		gate.accept(after);
+		expect([gate.isCurrent(before), gate.isCurrent(after)]).toEqual([false, true]);
+	},
+);
 
 test("later input does not start until the earlier submission's work settles", async () => {
 	const gate = new RpcUserInputGate();
@@ -112,22 +106,15 @@ test("abort starts immediately and is not stuck behind steer waiting on an admit
 					await visionDescription.promise;
 					executionOrder.push("prompt-admitted");
 				});
-				return { id: command.id, type: "response", command: "prompt", success: true } as RpcResponse;
-			}
-			if (command.type === "steer") {
-				await gate.enqueue(async () => {
-					executionOrder.push("steer");
-				});
-				return { id: command.id, type: "response", command: "steer", success: true } as RpcResponse;
-			}
-			if (command.type === "abort") {
-				executionOrder.push("abort");
+			} else if (command.type === "steer") {
+				await gate.enqueue(async () => void executionOrder.push("steer"));
+			} else {
+				executionOrder.push(command.type);
 				abortReceived.resolve();
-				// Abort cuts the vision description short:
+				// Abort cuts the vision description short.
 				visionDescription.resolve();
-				return { id: command.id, type: "response", command: "abort", success: true } as RpcResponse;
 			}
-			throw new Error(`unexpected command ${command.type}`);
+			return { id: command.id, type: "response", command: command.type, success: true } as RpcResponse;
 		}),
 		acceptInput: command => gate.accept(command),
 	});
@@ -157,32 +144,20 @@ test("untrusted command types like constructor do not invalidate accepted input"
 	expect(gate.isCurrent({ type: "constructor" } as unknown as RpcCommand)).toBe(false);
 });
 
-test("a session change invalidates earlier input only once it commits, never input pipelined after it", () => {
+test.each([
+	{ id: "change", type: "new_session" },
+	{ id: "change", type: "fork", entryId: "entry-1" },
+] as const)("a $type invalidates earlier input only once it commits, never input pipelined after it", change => {
 	const gate = new RpcUserInputGate();
 	const before = { id: "before", type: "prompt", message: "before" } as const;
-	const change = { id: "change", type: "new_session" } as const;
 	const after = { id: "after", type: "prompt", message: "after" } as const;
 	gate.accept(before);
 	gate.accept(change);
 	gate.accept(after);
 	// Accepted but not yet committed (or vetoed): nothing is invalidated.
-	expect(gate.isCurrent(before)).toBe(true);
-	expect(gate.isCurrent(after)).toBe(true);
-
+	expect([gate.isCurrent(before), gate.isCurrent(after)]).toEqual([true, true]);
 	gate.commitSessionChange(change);
-	expect(gate.isCurrent(before)).toBe(false);
-	expect(gate.isCurrent(after)).toBe(true);
-});
-
-test("a committed fork invalidates input accepted before it", () => {
-	const gate = new RpcUserInputGate();
-	const before = { id: "before", type: "prompt", message: "before" } as const;
-	const fork = { id: "fork", type: "fork", entryId: "entry-1" } as const;
-	gate.accept(before);
-	gate.accept(fork);
-
-	gate.commitSessionChange(fork);
-	expect(gate.isCurrent(before)).toBe(false);
+	expect([gate.isCurrent(before), gate.isCurrent(after)]).toEqual([false, true]);
 });
 
 test("an abort accepted after a session change keeps its own boundary when the change commits", () => {

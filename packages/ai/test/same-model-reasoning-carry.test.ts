@@ -1,15 +1,3 @@
-/**
- * Reasoning carry between hosts of the same model.
- *
- * An earlier turn's reasoning replays natively on a different host when the
- * family declares `portable-reasoning` in KDL, both hosts classify to the same
- * class/family/revision, the target's encoder already replays its own
- * reasoning natively, and the stored text is the trace rather than a
- * provider-written summary. Everything else keeps today's demotion to visible
- * `<think>` text.
- *
- * Models are built from specs so the KDL rules, not baked rows, decide.
- */
 import { describe, expect, it } from "bun:test";
 import { gunzipSync } from "node:zlib";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
@@ -17,7 +5,10 @@ import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { stream } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { testModel } from "./helpers/uai2";
+import { mockFetch } from "./helpers/fetch-mock";
+import { assistant } from "./helpers/tai7";
+import { deltaChunk, sseResponse } from "./helpers/tai8";
 import {
 	GetChatMessageRequestSchema,
 	GetChatMessageResponseSchema,
@@ -29,29 +20,16 @@ const TRACE = "Earlier reasoning: read foo.ts, then patch bar().";
 const THINK = `<think>\n${TRACE}\n</think>`;
 const DEMOTED = `${THINK}\nPatched.`;
 
-const zeroUsage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
 type Source = Pick<AssistantMessage, "provider" | "api" | "model">;
 
 function priorTurn(source: Source, thinking: { thinkingSignature?: string; summary?: boolean } = {}): AssistantMessage {
-	return {
-		role: "assistant",
-		...source,
-		content: [
+	return assistant(
+		[
 			{ type: "thinking", thinking: TRACE, summary: false, ...thinking },
 			{ type: "text", text: "Patched." },
 		],
-		usage: zeroUsage,
-		stopReason: "stop",
-		timestamp: 1,
-	};
+		{ ...source, timestamp: 1 },
+	);
 }
 
 function history(prior: AssistantMessage): Message[] {
@@ -68,19 +46,12 @@ function target<TApi extends Api>(
 	id: string,
 	compat?: ModelSpec<TApi>["compat"],
 ): Model<TApi> {
-	return buildModel({
-		id,
-		name: id,
-		api,
-		provider,
+	return testModel(api, provider, id, {
 		baseUrl: "https://example.invalid/v1",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 262_144,
 		maxTokens: 32_768,
-		...(compat && { compat }),
-	} as ModelSpec<TApi>);
+		compat,
+	});
 }
 
 function completionsAssistant(model: Model<"openai-completions">, messages: Message[]): Record<string, unknown> {
@@ -259,51 +230,25 @@ describe("same-model reasoning carry", () => {
 		expect(wire.content).toBe(DEMOTED);
 	});
 
-	describe("reasoning recorded before parsers confirmed the trace stays text", () => {
-		const source: Source = { provider: "openrouter", api: "openrouter", model: "moonshotai/kimi-k3" };
-		const summaryItem = {
-			id: "rs_legacy",
-			type: "reasoning",
-			summary: [{ type: "summary_text", text: TRACE }],
-		};
-		const unconfirmed = { summary: undefined };
-
-		it("with its item in the signature", () => {
-			const prior = JSON.parse(
-				JSON.stringify(priorTurn(source, { ...unconfirmed, thinkingSignature: JSON.stringify(summaryItem) })),
-			) as AssistantMessage;
-
-			const wire = completionsAssistant(moonshotK3(), history(prior));
-
+	it.each(["signature", "item id", "native history only", "reparented"] as const)(
+		"demotes unconfirmed legacy reasoning stored as %s",
+		where => {
+			const source: Source = { provider: "openrouter", api: "openrouter", model: "moonshotai/kimi-k3" };
+			const summaryItem = { id: "rs_legacy", type: "reasoning", summary: [{ type: "summary_text", text: TRACE }] };
+			const prior = priorTurn(source, {
+				summary: undefined,
+				thinkingSignature: where === "signature" ? JSON.stringify(summaryItem) : undefined,
+			});
+			if (where === "item id") prior.content[0] = { type: "thinking", thinking: TRACE, itemId: summaryItem.id };
+			if (where === "item id" || where === "native history only") {
+				prior.providerPayload = { type: "openaiResponsesHistory", items: [summaryItem] };
+			}
+			const replay = JSON.parse(JSON.stringify(prior)) as AssistantMessage;
+			const wire = completionsAssistant(moonshotK3(), history(replay));
 			expect(wire.reasoning_content).not.toBe(TRACE);
 			expect(wire.content).toBe(DEMOTED);
-		});
-
-		it("keyed by item id", () => {
-			const prior = priorTurn(source);
-			prior.content[0] = { type: "thinking", thinking: TRACE, itemId: summaryItem.id };
-			prior.providerPayload = { type: "openaiResponsesHistory", items: [summaryItem] };
-
-			const wire = completionsAssistant(moonshotK3(), history(prior));
-
-			expect(wire.content).toBe(DEMOTED);
-		});
-
-		it("with no item id, its summary only in the native-history payload", () => {
-			const prior = priorTurn(source, unconfirmed);
-			prior.providerPayload = { type: "openaiResponsesHistory", items: [summaryItem] };
-
-			const wire = completionsAssistant(moonshotK3(), history(prior));
-
-			expect(wire.content).toBe(DEMOTED);
-		});
-
-		it("already reparented, with neither signature nor payload", () => {
-			const wire = completionsAssistant(moonshotK3(), history(priorTurn(source, unconfirmed)));
-
-			expect(wire.content).toBe(DEMOTED);
-		});
-	});
+		},
+	);
 
 	it("keeps an errored turn's reasoning as text on a Responses host", async () => {
 		const prior = priorTurn(factoryK3, fieldSignature);
@@ -323,28 +268,18 @@ describe("same-model reasoning carry", () => {
 		expect(completionsAssistant(moonshotK3(), history(servedByK3)).reasoning_content).toBe(TRACE);
 	});
 
-	it("carries the same DeepSeek revision between hosts", () => {
-		const source: Source = { provider: "openrouter", api: "openrouter", model: "deepseek/deepseek-v4-flash" };
-
-		const wire = completionsAssistant(
-			target("openai-completions", "deepseek", "deepseek-v4-flash"),
-			history(priorTurn(source, fieldSignature)),
-		);
-
-		expect(wire.reasoning_content).toBe(TRACE);
-		expect(wire.content).toBe("Patched.");
-	});
-
-	it("still demotes reasoning from a different revision of the family", () => {
-		const source: Source = { provider: "openrouter", api: "openrouter", model: "deepseek/deepseek-v4-flash" };
-
+	it.each([
+		["deepseek/deepseek-v4.1-flash", true],
+		["deepseek/deepseek-v4-flash", false],
+	] as const)("carries DeepSeek reasoning from %s only on the same revision", (model, same) => {
+		const source: Source = { provider: "openrouter", api: "openrouter", model };
 		const wire = completionsAssistant(
 			target("openai-completions", "deepseek", "deepseek-v4.1-flash"),
 			history(priorTurn(source, fieldSignature)),
 		);
-
-		expect(wire.reasoning_content).not.toBe(TRACE);
-		expect(wire.content).toBe(DEMOTED);
+		expect(wire.content).toBe(same ? "Patched." : DEMOTED);
+		if (same) expect(wire.reasoning_content).toBe(TRACE);
+		else expect(wire.reasoning_content).not.toBe(TRACE);
 	});
 
 	it("keeps demoting a family that is not declared portable, even with a matching identity", async () => {
@@ -389,14 +324,9 @@ describe("Responses reasoning provenance is recorded at parse time", () => {
 			},
 			{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
 		];
-		const body = all.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-		const fetchImpl = Object.assign(
-			async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
-			{ preconnect: fetch.preconnect },
-		);
-		return stream(openRouterK3(), { messages: [] }, { apiKey: "test-key", fetch: fetchImpl }).result();
+		const fetch = mockFetch(() => sseResponse(all, false));
+		return stream(openRouterK3(), { messages: [] }, { apiKey: "test-key", fetch }).result();
 	}
-	const parseReasoning = async (events: Record<string, unknown>[]) => (await parseTurn(events)).content[0];
 	const done = (item: Record<string, unknown>) => ({
 		type: "response.output_item.done",
 		output_index: 0,
@@ -411,69 +341,37 @@ describe("Responses reasoning provenance is recorded at parse time", () => {
 		delta: text,
 	});
 
-	it("marks summary_text reasoning as a summary", async () => {
-		const block = await parseReasoning([
-			delta("response.reasoning_summary_text.delta", TRACE),
-			done({ summary: [{ type: "summary_text", text: TRACE }] }),
+	it.each([
+		[true, true],
+		[false, true],
+		[true, false],
+		[false, false],
+	] as const)("records summary=%s provenance with final reasoning text present=%s", async (summary, includesText) => {
+		const prior = await parseTurn([
+			delta(summary ? "response.reasoning_summary_text.delta" : "response.reasoning_text.delta", TRACE),
+			done({
+				summary: summary && includesText ? [{ type: "summary_text", text: TRACE }] : [],
+				content: !summary && includesText ? [{ type: "reasoning_text", text: TRACE }] : undefined,
+			}),
 		]);
-
-		expect(block).toMatchObject({ type: "thinking", thinking: TRACE, summary: true });
-	});
-
-	it("marks reasoning_text content as the confirmed trace", async () => {
-		const block = await parseReasoning([
-			delta("response.reasoning_text.delta", TRACE),
-			done({ summary: [], content: [{ type: "reasoning_text", text: TRACE }] }),
-		]);
-
-		expect(block).toMatchObject({ type: "thinking", thinking: TRACE, summary: false });
-	});
-
-	it("keeps a streamed summary out of the next host's reasoning field", async () => {
-		const prior = await parseTurn([delta("response.reasoning_summary_text.delta", TRACE), done({ summary: [] })]);
-
+		expect(prior.content[0]).toMatchObject({ type: "thinking", thinking: TRACE, summary });
 		const wire = completionsAssistant(moonshotK3(), history(prior));
-
-		expect(wire.reasoning_content).not.toBe(TRACE);
-		expect(wire.content).toBe(DEMOTED);
-	});
-
-	it("judges a done item without text by the streamed event type", async () => {
-		const trace = await parseReasoning([delta("response.reasoning_text.delta", TRACE), done({ summary: [] })]);
-		const summary = await parseReasoning([
-			delta("response.reasoning_summary_text.delta", TRACE),
-			done({ summary: [] }),
-		]);
-
-		expect(trace).toMatchObject({ type: "thinking", thinking: TRACE, summary: false });
-		expect(summary).toMatchObject({ type: "thinking", thinking: TRACE, summary: true });
-	});
-
-	it("carries a parsed trace whose done item omits the text to another host", async () => {
-		const prior = await parseTurn([delta("response.reasoning_text.delta", TRACE), done({ summary: [] })]);
-
-		const wire = completionsAssistant(moonshotK3(), history(prior));
-
-		expect(wire.reasoning_content).toBe(TRACE);
-		expect(wire.content).toBe("Patched.");
+		expect(wire.content).toBe(summary ? DEMOTED : "Patched.");
+		if (summary) expect(wire.reasoning_content).not.toBe(TRACE);
+		else expect(wire.reasoning_content).toBe(TRACE);
 	});
 });
 
 describe("chat-completions and Devin parsers confirm their reasoning as the trace", () => {
 	it("carries a Moonshot reasoning_content turn to OpenRouter", async () => {
-		const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
-			`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 0, model: "kimi-k3", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-		const body = [
-			chunk({ role: "assistant", reasoning_content: TRACE }),
-			chunk({ content: "Patched." }),
-			chunk({}, "stop"),
-			"data: [DONE]\n\n",
-		].join("");
-		const fetchImpl = Object.assign(
-			async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
-			{ preconnect: fetch.preconnect },
+		const fetch = mockFetch(() =>
+			sseResponse([
+				deltaChunk({ role: "assistant", reasoning_content: TRACE }),
+				deltaChunk({ content: "Patched." }),
+				deltaChunk({}, "stop"),
+			]),
 		);
-		const prior = await stream(moonshotK3(), { messages: [] }, { apiKey: "test-key", fetch: fetchImpl }).result();
+		const prior = await stream(moonshotK3(), { messages: [] }, { apiKey: "test-key", fetch }).result();
 
 		expect(prior.content[0]).toMatchObject({ type: "thinking", thinking: TRACE, summary: false });
 		const items = await responsesAssistantItems(openRouterK3(), history(prior));

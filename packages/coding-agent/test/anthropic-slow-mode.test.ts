@@ -43,15 +43,20 @@ describe("AnthropicSlowModeController", () => {
 	});
 	const hooks = (canAutoAccept?: () => boolean | Promise<boolean>) =>
 		lanes.hooks({ canAutoAccept, notify: (_level, message) => notices.push(message) });
+	const start = (at = nowSec() + 3_600) => hooks().onFailure(wall(at));
+	const failSlow = (details: Partial<AnthropicSlowModeFailure>) => hooks().onFailure(slowFailure(details));
 
 	it("auto-accepts a treatment offer at the session-limit wall and resends immediately", async () => {
 		const resetsAt = nowSec() + 3_600;
-		const retry = await hooks().onFailure(wall(resetsAt));
+		const retry = await start(resetsAt);
 
 		expect(retry).toEqual({ delayMs: 0, capacityWait: false });
 		expect(controller.isActive()).toBe(true);
 		expect(controller.activeResetsAtSec()).toBe(resetsAt);
 		expect(notices[0]).toContain("Claude session limit reached — continuing at low priority");
+		hooks().observe(signal({ status: "active", budgetUtilization: 0.38 }), LANE);
+		// Structured state, no host-formatted time.
+		expect(controller.status()).toEqual({ stage: "low_priority", resetsAtSec: resetsAt, allowanceLeftPercent: 62 });
 	});
 
 	it("keeps each Claude account's lane separate", async () => {
@@ -60,7 +65,7 @@ describe("AnthropicSlowModeController", () => {
 		expect(hooks().isActive(OTHER_LANE)).toBe(false);
 
 		// The other account's terminal status must not end this account's lane.
-		await hooks().onFailure(slowFailure({ lane: OTHER_LANE, signal: signal({ status: "weekly_limit" }) }));
+		await failSlow({ lane: OTHER_LANE, signal: signal({ status: "weekly_limit" }) });
 		expect(hooks().isActive(LANE)).toBe(true);
 	});
 
@@ -81,78 +86,57 @@ describe("AnthropicSlowModeController", () => {
 		const resetsAt = nowSec() + 3_600;
 		const gate = Promise.withResolvers<boolean>();
 		const slow = hooks(() => gate.promise).onFailure(wall(resetsAt));
-		expect(await hooks().onFailure(wall(resetsAt))).toEqual({ delayMs: 0, capacityWait: false });
+		expect(await start(resetsAt)).toEqual({ delayMs: 0, capacityWait: false });
 		gate.resolve(true);
 		expect(await slow).toEqual({ delayMs: 0, capacityWait: false });
 	});
 
-	it("paces slot_busy retries on the server interval and ends the lane past max-wait", async () => {
-		await hooks().onFailure(wall(nowSec() + 3_600));
+	it("paces slot_busy and pre-content 529 retries as capacity waits within max-wait, then ends the lane", async () => {
+		await start();
+		expect(await failSlow({ httpStatus: 529, overloaded: true })).toMatchObject({ capacityWait: true });
 		const busy = signal({ status: "slot_busy", retryAfterMs: 10_000, maxWaitMs: 120_000 });
 
-		const retry = await hooks().onFailure(slowFailure({ signal: busy }));
+		const retry = await failSlow({ signal: busy });
 		expect(retry?.capacityWait).toBe(true);
 		expect(retry?.delayMs).toBeGreaterThanOrEqual(7_000);
 		expect(retry?.delayMs).toBeLessThanOrEqual(13_000);
+		// Never scheduled past the remaining budget.
+		const long = signal({ status: "slot_busy", retryAfterMs: 600_000, maxWaitMs: 120_000 });
+		expect(await failSlow({ signal: long, waitedMs: 119_000, attempts: 3 })).toEqual({
+			delayMs: 1_000,
+			capacityWait: true,
+		});
 
-		expect(await hooks().onFailure(slowFailure({ signal: busy, waitedMs: 120_000, attempts: 6 }))).toBeUndefined();
+		expect(await failSlow({ signal: busy, waitedMs: 120_000, attempts: 6 })).toBeUndefined();
 		expect(controller.isActive()).toBe(false);
 		const availability = controller.availability();
 		expect(availability.kind).toBe("unavailable");
 		expect(availability.kind === "unavailable" && availability.reason).toContain("taking a break");
 	});
 
-	it("never schedules a capacity wait past the remaining max-wait budget", async () => {
-		await hooks().onFailure(wall(nowSec() + 3_600));
-		const busy = signal({ status: "slot_busy", retryAfterMs: 600_000, maxWaitMs: 60_000 });
-		const retry = await hooks().onFailure(slowFailure({ signal: busy, waitedMs: 59_000, attempts: 3 }));
-		expect(retry).toEqual({ delayMs: 1_000, capacityWait: true });
-	});
-
-	it("treats a pre-content 529 as a capacity wait while active", async () => {
-		await hooks().onFailure(wall(nowSec() + 3_600));
-		const retry = await hooks().onFailure(slowFailure({ httpStatus: 529, overloaded: true }));
-		expect(retry?.capacityWait).toBe(true);
-		expect(controller.isActive()).toBe(true);
-	});
-
-	it("blocks re-entry after weekly and budget exhaustion until their reset", async () => {
+	it.each([
+		["weekly_limit", "weekly Claude limit"],
+		["budget_exhausted", "allowance is used up"],
+		["off", ""],
+		["ineligible", ""],
+	] as const)("ends the lane when the server reports %s", async (status, reason) => {
 		const resetsAt = nowSec() + 3_600;
-		await hooks().onFailure(wall(resetsAt));
-		const weeklyReset = nowSec() + 86_400;
-		await hooks().onFailure(
-			slowFailure({ signal: signal({ status: "weekly_limit", weeklyResetAtSec: weeklyReset }) }),
-		);
+		const tomorrow = nowSec() + 86_400;
+		await start(resetsAt);
+		await failSlow({ signal: signal({ status, weeklyResetAtSec: tomorrow, budgetResetAtSec: tomorrow }) });
 		expect(controller.isActive()).toBe(false);
-		const weekly = controller.accept();
-		expect(weekly.kind === "unavailable" && weekly.reason).toContain("weekly Claude limit");
+		expect(controller.accept()).toMatchObject({ kind: "unavailable", reason: expect.stringContaining(reason) });
 		expect(controller.isActive()).toBe(false);
-
-		const budgetLanes = new AnthropicSlowModeLanes();
-		const budgetHooks = budgetLanes.hooks({});
-		await budgetHooks.onFailure(wall(resetsAt));
-		await budgetHooks.onFailure(
-			slowFailure({ signal: signal({ status: "budget_exhausted", budgetResetAtSec: nowSec() + 86_400 }) }),
-		);
-		expect(await budgetHooks.onFailure(wall(resetsAt))).toBeUndefined();
-		const budget = budgetLanes.lane(LANE).availability();
-		expect(budget.kind === "unavailable" && budget.reason).toContain("allowance is used up");
-	});
-
-	it.each(["off", "ineligible"] as const)("drops the offer when the server ends the lane with %s", async status => {
-		await hooks().onFailure(wall(nowSec() + 3_600));
-		await hooks().onFailure(slowFailure({ signal: signal({ status }) }));
-		expect(controller.isActive()).toBe(false);
-		expect(controller.accept().kind).toBe("unavailable");
-		expect(controller.isActive()).toBe(false);
+		// A weekly or budget wall also refuses the next session-limit offer.
+		if (reason) expect(await start(resetsAt)).toBeUndefined();
 	});
 
 	it("honors a user stop for the rest of that window but lets /slow on resume it", async () => {
 		const resetsAt = nowSec() + 3_600;
-		await hooks().onFailure(wall(resetsAt));
+		await start(resetsAt);
 		expect(controller.stop("user")).toBe(true);
 
-		expect(await hooks().onFailure(wall(resetsAt))).toBeUndefined();
+		expect(await start(resetsAt)).toBeUndefined();
 		expect(controller.isActive()).toBe(false);
 		expect(controller.accept()).toEqual({ kind: "available", resetsAtSec: resetsAt, resume: true });
 		expect(controller.isActive()).toBe(true);
@@ -160,22 +144,12 @@ describe("AnthropicSlowModeController", () => {
 
 	it("ends when the 5-hour window rolls over or the accepted reset passes", async () => {
 		const resetsAt = nowSec() + 3_600;
-		await hooks().onFailure(wall(resetsAt));
+		await start(resetsAt);
 		hooks().observe(signal({ status: "active", fiveHourResetAtSec: resetsAt + 18_000 }), LANE);
 		expect(controller.isActive()).toBe(false);
 
 		await hooks().onFailure(wall(nowSec() + 7_200));
 		expect(controller.isActive(Date.now() + 7_300_000)).toBe(false);
-	});
-
-	it("reports structured low-priority state without host-formatted time", async () => {
-		await hooks().onFailure(wall(nowSec() + 3_600));
-		hooks().observe(signal({ status: "active", budgetUtilization: 0.38 }), LANE);
-		expect(controller.status()).toEqual({
-			stage: "low_priority",
-			resetsAtSec: expect.any(Number),
-			allowanceLeftPercent: 62,
-		});
 	});
 
 	describe("wrap-up allowance", () => {
@@ -223,7 +197,7 @@ describe("AnthropicSlowModeController", () => {
 			expect(formatUsageLimitLabel(controller.status())).toBeUndefined();
 
 			hooks().observe(graceSignal(), LANE);
-			await hooks().onFailure(wall(nowSec() + 3_600));
+			await start();
 			expect(controller.isActive()).toBe(true);
 			expect(controller.wrapUpHintKey(false)).toBeUndefined();
 			expect(notices.at(-1)).toContain("Wrap-up allowance used — continuing at low priority");
@@ -265,24 +239,18 @@ describe("createSettingsAwareStreamFn slow-mode wiring", () => {
 		return { calls, lanes, seenLanes };
 	}
 
-	it("attaches hooks to every anthropic request; the mode gates only the low-priority lane", async () => {
-		const auto = capture("auto").calls;
-		expect(auto[0]?.hooks).toBeDefined();
-		expect(auto[1]?.hooks).toBeUndefined();
-
-		for (const mode of [undefined, "off"] as const) {
-			const off = capture(mode);
-			const hooks = off.calls[0]?.hooks;
-			expect(hooks).toBeDefined();
-			expect(await hooks?.onFailure(wall(nowSec() + 3_600))).toBeUndefined();
-			expect(off.lanes.lane(LANE).isActive()).toBe(false);
-		}
-	});
-
-	it("auto switches to the slow lane at the limit and reports the lane", async () => {
-		const auto = capture("auto");
-		await auto.calls[0]?.hooks?.onFailure(wall(nowSec() + 3_600));
-		expect(auto.lanes.lane(LANE).isActive()).toBe(true);
-		expect(auto.seenLanes).toEqual([LANE]);
-	});
+	it.each([undefined, "off", "auto"] as const)(
+		"observes Claude limits and enters the lane only in auto mode (%s)",
+		async mode => {
+			const { calls, lanes, seenLanes } = capture(mode);
+			expect(calls[1]?.hooks).toBeUndefined();
+			const hooks = calls[0]?.hooks;
+			if (!hooks) throw new Error("Expected Claude's observation hook");
+			const retry = await hooks.onFailure(wall(nowSec() + 3_600));
+			const active = mode === "auto";
+			expect(retry).toEqual(active ? { delayMs: 0, capacityWait: false } : undefined);
+			expect(lanes.lane(LANE).isActive()).toBe(active);
+			if (active) expect(seenLanes).toEqual([LANE]);
+		},
+	);
 });

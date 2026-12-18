@@ -1,5 +1,5 @@
 import { readShellWord } from "../tools/shell-tokenize";
-import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/status-line/loop";
+import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 
 export type LoopLimitConfig =
 	| {
@@ -221,13 +221,6 @@ export function isLoopLimitExhausted(limit: LoopLimitRuntime | undefined, nowMs 
 	if (!limit) return false;
 	if (limit.kind === "duration") return nowMs >= limit.deadlineMs;
 	return limit.remaining <= 0;
-}
-
-export function describeLoopLimit(config: LoopLimitConfig): string {
-	if (config.kind === "iterations") {
-		return `${config.iterations} ${config.iterations === 1 ? "iteration" : "iterations"}`;
-	}
-	return formatLoopBudget(config.durationMs);
 }
 
 export function describeLoopLimitRuntime(limit: LoopLimitRuntime): string {

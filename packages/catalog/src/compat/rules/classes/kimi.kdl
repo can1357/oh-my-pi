@@ -16,7 +16,7 @@ class "kimi" {
 		}
 	}
 	// Replaces Moonshot-native K3 and K2.7 Code stream-idle branches.
-	on "kimi-code" "moonshot" {
+	on "kimi-code" "kimi-code-global" "moonshot" {
 		family "k3" {
 			stream-idle-timeout-ms 300000
 		}
@@ -44,7 +44,7 @@ class "kimi" {
 			max "max"
 		}
 	}
-	on "alibaba-coding-plan" "cursor" "kimi-code" "moonshot" "ollama-cloud" "openrouter" {
+	on "alibaba-coding-plan" "cursor" "kimi-code" "kimi-code-global" "moonshot" "ollama-cloud" "openrouter" {
 		family "k2.5" {
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
@@ -106,11 +106,16 @@ class "kimi" {
 		}
 	}
 	// K2 chat templates can leak native section/tool-call tokens on hosted and
-	// local OpenAI-compatible transports.
+	// local OpenAI-compatible transports (see the DSML rule in deepseek.kdl).
 	models "*kimi*k2*" {
 		stream-markup-healing-pattern "kimi"
 	}
-	on "kimi-code" "moonshot" {
+	// Ollama's own API serves that template for every Kimi model. The priority
+	// breaks the tie with the rule above.
+	on-api "ollama-chat" priority=10 {
+		stream-markup-healing-pattern "kimi"
+	}
+	on "kimi-code" "kimi-code-global" "moonshot" {
 		family "k3" {
 			native-kimi-k3-reasoning #true
 			clamp-output-to-model-max #true
@@ -131,4 +136,11 @@ class "kimi" {
 	family "k3" {
 		portable-reasoning #true
 	}
+}
+
+// Snapcompact frames: kimi-k3 chunked bench: `8on22-bw` scored f1 .915 @ $0.66
+// vs .813 on `8on16-bw` ($0.70); 1568 wins on chars/$ (image processor
+// downscales past 1792px).
+class "kimi" {
+	snapcompact-variant "8on22-bw"
 }

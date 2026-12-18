@@ -1,7 +1,8 @@
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { puppeteerTimeoutError } from "./launch";
+import { urlPattern } from "./network";
 
 /** Whether `requested` is the address `current` already shows (`https://a.test` is `https://a.test/`). */
 export function sameAddress(requested: string, current: string): boolean {
@@ -14,13 +15,15 @@ export function sameAddress(requested: string, current: string): boolean {
 }
 
 /**
- * Throw a {@link ToolError} unless `pattern` is what `tab.waitForUrl()` takes on every backend: a string the URL
- * contains, or a RegExp it matches. A predicate function, among others, is refused before anything waits.
+ * `tab.waitForUrl()`'s pattern as every backend tests it ({@link urlPattern}): a RegExp, a `*` glob compiled to one,
+ * or a substring. A predicate function, among others, is refused with a {@link ToolError} before anything waits.
  */
-export function assertUrlPattern(pattern: unknown): asserts pattern is string | RegExp {
-	if (typeof pattern === "string" || pattern instanceof RegExp) return;
+export function parseUrlPattern(pattern: unknown): string | RegExp {
+	if (typeof pattern === "string" || pattern instanceof RegExp) return urlPattern(pattern);
 	const given = pattern === null ? "null" : typeof pattern === "function" ? "a function" : typeof pattern;
-	throw new ToolError(`tab.waitForUrl() takes a string the URL contains or a RegExp it matches, not ${given}`);
+	throw new ToolError(
+		`tab.waitForUrl() takes a string the URL contains, a glob with * (**/path), or a RegExp it matches, not ${given}`,
+	);
 }
 
 declare module "puppeteer-core" {
@@ -37,6 +40,8 @@ export type NavigationWaitUntil = "load" | "domcontentloaded" | "networkidle0" |
 const MAIN_FRAME_LIFECYCLE_EVENTS = { load: "load", domcontentloaded: "DOMContentLoaded" } as const;
 /** How often the main-frame wait re-reads the frame's lifecycle events. */
 const MAIN_FRAME_POLL_MS = 50;
+const NAVIGATED_CONTEXT_ERROR =
+	/Execution context was destroyed|Cannot find context with specified id|should belong to the same JavaScript world/;
 
 interface PageNavigationGlobal {
 	next?: { router?: { push?: (target: string) => unknown } };
@@ -86,12 +91,7 @@ export function readyStateInPage(): string {
  * it targeted: the context was destroyed, was already gone, or a handle belongs to the replaced document's world.
  */
 export function isNavigatedContextError(error: unknown): boolean {
-	return (
-		error instanceof Error &&
-		(error.message.includes("Execution context was destroyed") ||
-			error.message.includes("Cannot find context with specified id") ||
-			error.message.includes("should belong to the same JavaScript world"))
-	);
+	return error instanceof Error && NAVIGATED_CONTEXT_ERROR.test(error.message);
 }
 
 /**
@@ -176,10 +176,10 @@ export async function navigateMainFrame(
 	await untilAborted(signal, () => navigate({ waitUntil: [], timeout }));
 	const event = MAIN_FRAME_LIFECYCLE_EVENTS[waitUntil];
 	for (;;) {
-		if (page.isClosed() || !page.browser().connected) throw new Error("Navigating frame was detached");
-		const frame = page.mainFrame();
-		if (frame.detached) throw new Error("Navigating frame was detached");
-		if (frame._lifecycleEvents.has(event)) return;
+		if (page.isClosed() || !page.browser().connected || page.mainFrame().detached) {
+			throw new Error("Navigating frame was detached");
+		}
+		if (page.mainFrame()._lifecycleEvents.has(event)) return;
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw puppeteerTimeoutError(`Navigation timeout of ${timeout} ms exceeded`);
 		// The last read lands on the deadline, so an event that arrives after it is a timeout.

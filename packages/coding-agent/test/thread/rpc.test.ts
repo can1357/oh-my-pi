@@ -13,6 +13,7 @@ import {
 	rpcLossy,
 	rpcSync,
 } from "../../src/thread/rpc";
+import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
 
 class FixtureFailure extends Error {
 	constructor(message: string) {
@@ -27,6 +28,11 @@ class Token {
 }
 
 class Counter {
+	count = 0;
+}
+
+/** Exported under its own kind, so the worker builds a `remoteClass` proxy for it. */
+class Tally {
 	count = 0;
 }
 
@@ -68,31 +74,12 @@ async function startFixture(): Promise<{
 	log: string[];
 	tokens: Map<string, Token>;
 }> {
-	const spawned = new Worker(new URL("../fixtures/rpc-link-worker.ts", import.meta.url).href, { type: "module" });
-	worker = spawned;
-	const channel = new MessageChannel();
-	const counter = new SharedArrayBuffer(4);
-	const { promise: ready, resolve } = Promise.withResolvers<void>();
-	const onReady = (event: MessageEvent): void => {
-		if (event.data?.ready) {
-			spawned.removeEventListener("message", onReady);
-			resolve();
-		}
-	};
-	spawned.addEventListener("message", onReady);
-	spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
-	await ready;
-	const link = new RpcLink<FixtureMainApi, FixtureWorkerApi>(
-		{
-			send: frame => spawned.postMessage(frame),
-			listen: handler => {
-				const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
-				spawned.addEventListener("message", listener);
-				return () => spawned.removeEventListener("message", listener);
-			},
-		},
-		{ name: "test", syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
+	const spawned = await spawnLinkedWorker<FixtureMainApi, FixtureWorkerApi>(
+		new URL("../fixtures/rpc-link-worker.ts", import.meta.url),
+		"test",
 	);
+	worker = spawned.worker;
+	const link = spawned.link;
 	const log: string[] = [];
 	const tokens = new Map<string, Token>();
 	link.codec<Token>({
@@ -133,32 +120,23 @@ async function startFixture(): Promise<{
 }
 
 describe("RpcLink", () => {
-	it("serves a worker's sync call after every notification it sent earlier", async () => {
+	it("round-trips worker calls: sync after notifications, error classes, abort reasons, callbacks, codecs", async () => {
 		const { link } = await startFixture();
+		// A worker's sync call is served after every notification it sent earlier.
 		expect(await link.call("syncAfterNotify")).toEqual(["first", "second"]);
 		expect(await link.call("syncAdd", 2, 40)).toBe(42);
-	});
-
-	it("rebuilds registered error classes thrown by the remote handler", async () => {
-		const { link } = await startFixture();
+		// Registered error classes thrown by the remote handler are rebuilt, hidden id included.
 		expect(await link.call("callMainFailure")).toEqual({
 			name: "FixtureFailure",
 			message: "main refused",
 			errorId: 7,
 			idEnumerable: false,
 		});
-	});
-
-	it("mirrors an abort and its reason onto the remote signal", async () => {
-		const { link } = await startFixture();
 		const controller = new AbortController();
 		const observed = link.call("waitForAbort", controller.signal);
 		controller.abort(new DOMException("stop now", "AbortError"));
 		expect(await observed).toEqual({ name: "AbortError", message: "stop now" });
-	});
-
-	it("lets a worker call a main function synchronously only when it is marked sync", async () => {
-		const { link } = await startFixture();
+		// A worker calls a main function synchronously only when it is marked sync.
 		expect(
 			await link.call(
 				"callbackKind",
@@ -166,15 +144,8 @@ describe("RpcLink", () => {
 			),
 		).toBe("sync");
 		expect(await link.call("callbackKind", (value: number) => value + 1)).toBe("async");
-	});
-
-	it("invokes worker callbacks from the main thread", async () => {
-		const { link } = await startFixture();
 		expect(await link.call("passCallback")).toBe(40);
-	});
-
-	it("decodes a codec value back to the sender's canonical object", async () => {
-		const { link } = await startFixture();
+		// A codec value decodes back to the sender's canonical object.
 		expect(await link.call("tokenRoundTrip")).toBe(true);
 	});
 
@@ -192,14 +163,24 @@ describe("RpcLink", () => {
 		expect(counter.count).toBe(5);
 	});
 
-	it("returns a main function sent to the worker as the same function object", async () => {
+	it("forwards remoteClass members in link order, reads getters live, and keeps the handle private", async () => {
+		const { link } = await startFixture();
+		link.exportClass<Tally, CounterProtocol>("forwarded-counter", (value): value is Tally => value instanceof Tally, {
+			increment: (counter, by) => {
+				counter.count += by;
+			},
+			value: counter => counter.count,
+		});
+		const counter = new Tally();
+		// The getter sees the notification sent just before it; nothing on the proxy exposes the remote.
+		expect(await link.call("bumpForwarded", counter)).toEqual({ before: 5, after: 6, exposesRemote: false });
+		expect(counter.count).toBe(6);
+	});
+
+	it("returns a main function as the same object and refuses class instances without a codec", async () => {
 		const { link } = await startFixture();
 		const fn = (): number => 1;
 		expect(await link.call("returnArg", fn)).toBe(fn);
-	});
-
-	it("refuses class instances without a codec at the sender", async () => {
-		const { link } = await startFixture();
 		class Live {
 			readonly handle = 1;
 		}

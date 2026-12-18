@@ -1,58 +1,32 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import {
-	type AuthCredentialStore,
-	AuthStorage,
-	REMOTE_REFRESH_SENTINEL,
-	SqliteAuthCredentialStore,
-} from "@oh-my-pi/pi-ai/auth-storage";
+import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { removeWithRetries } from "../../utils/src/temp";
+import { diskAuthFixture } from "./helpers/uai1";
 
 describe("AuthStorage broker sentinel refresh", () => {
-	let tempDir = "";
-	let store: AuthCredentialStore | undefined;
-	let authStorage: AuthStorage | undefined;
 	let brokerRefreshCalls = 0;
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-broker-no-sentinel-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+	const fixture = diskAuthFixture({
+		refreshOAuthCredential: async (_provider, credentialId, credential) => {
+			brokerRefreshCalls += 1;
+			expect(credentialId).toBe(1);
+			expect(credential.refresh).toBe(REMOTE_REFRESH_SENTINEL);
+			return {
+				access: "broker-access-rotated",
+				refresh: REMOTE_REFRESH_SENTINEL,
+				expires: Date.now() + 60 * 60_000,
+				accountId: "broker-account",
+				email: "broker@example.com",
+				projectId: "broker-project",
+			};
+		},
+	});
+	beforeEach(() => {
 		brokerRefreshCalls = 0;
-		authStorage = new AuthStorage(store, {
-			refreshOAuthCredential: async (_provider, credentialId, credential) => {
-				brokerRefreshCalls += 1;
-				expect(credentialId).toBe(1);
-				expect(credential.refresh).toBe(REMOTE_REFRESH_SENTINEL);
-				return {
-					access: "broker-access-rotated",
-					refresh: REMOTE_REFRESH_SENTINEL,
-					expires: Date.now() + 60 * 60_000,
-					accountId: "broker-account",
-					email: "broker@example.com",
-					projectId: "broker-project",
-				};
-			},
-		});
 	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		store?.close();
-		store = undefined;
-		authStorage = undefined;
-		if (tempDir) {
-			await removeWithRetries(tempDir);
-			tempDir = "";
-		}
-	});
+	afterEach(() => vi.restoreAllMocks());
 
 	test("getOAuthAccess refreshes expired broker credentials through the store hook only", async () => {
-		if (!authStorage || !store) throw new Error("test setup failed");
-
-		await authStorage.credentials.set("anthropic", [
+		await fixture.auth.credentials.set("anthropic", [
 			{
 				type: "oauth",
 				access: "broker-access-stale",
@@ -66,7 +40,7 @@ describe("AuthStorage broker sentinel refresh", () => {
 			throw new Error("provider-direct refresh must not be called");
 		});
 
-		const access = await authStorage.oauth.access("anthropic", "broker-session");
+		const access = await fixture.auth.oauth.access("anthropic", "broker-session");
 
 		expect(access).toEqual({
 			accessToken: "broker-access-rotated",
@@ -78,7 +52,7 @@ describe("AuthStorage broker sentinel refresh", () => {
 		});
 		expect(brokerRefreshCalls).toBe(1);
 		expect(providerRefresh).not.toHaveBeenCalled();
-		const persisted = store.listAuthCredentials("anthropic");
+		const persisted = fixture.store.listAuthCredentials("anthropic");
 		expect(persisted).toHaveLength(1);
 		expect(persisted[0]?.credential.type).toBe("oauth");
 		if (persisted[0]?.credential.type === "oauth") {

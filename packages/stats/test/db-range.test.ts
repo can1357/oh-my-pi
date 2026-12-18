@@ -4,7 +4,7 @@ import { initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-db-range-");
+installStatsTestIsolation("pi-stats-db-range-");
 
 function makeMessage(timestamp: number, entryId: string, folder = "/tmp/project"): MessageStats {
 	return {
@@ -58,6 +58,22 @@ describe("getDashboardStats time range", () => {
 
 		const allStats = await getDashboardStats("all");
 		expect(allStats.overall.totalRequests).toBe(2);
+	});
+
+	it("gives 2d and 3d their own windows rather than the 24h fallback", async () => {
+		await initDb();
+
+		const hour = 60 * 60 * 1000;
+		const now = Date.now();
+		insertMessageStats([
+			makeMessage(now, "now"),
+			makeMessage(now - 36 * hour, "36h-ago"),
+			makeMessage(now - 60 * hour, "60h-ago"),
+		]);
+
+		expect((await getDashboardStats("24h")).overall.totalRequests).toBe(1);
+		expect((await getDashboardStats("2d")).overall.totalRequests).toBe(2);
+		expect((await getDashboardStats("3d")).overall.totalRequests).toBe(3);
 	});
 
 	it("falls back to 24h for unknown range", async () => {

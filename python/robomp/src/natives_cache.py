@@ -33,8 +33,8 @@ log = logging.getLogger(__name__)
 # Paths whose git tree-hash feeds the cache key. Order is significant — the
 # hash incorporates the (path, tree_hash) pairs in this exact order so a
 # different ordering would produce a different key. Cover every input the
-# napi build reads: all workspace crates (pi-natives transitively depends on
-# pi-ast/pi-iso/pi-shell), the workspace Cargo manifest + lock, the rust
+# napi build reads: all workspace crates (omp-natives transitively depends on
+# omp-ast/pi-iso/pi-shell), the workspace Cargo manifest + lock, the rust
 # toolchain pin, and the natives package itself (build script + scripts/* +
 # package.json with napi config).
 CACHE_KEY_PATHS: tuple[str, ...] = (
@@ -85,19 +85,8 @@ def _normalize_arch() -> str:
 
 
 def target_triple() -> str:
-    """``<platform>-<arch>[-<variant>]`` matching the napi addon basename.
-
-    ``TARGET_VARIANT`` is honored only on x64 (the build script enforces the
-    same restriction). On x64 hosts that leave the variant unset we encode
-    ``host`` to keep the key stable across workspaces on the same machine
-    without trying to autodetect AVX2 from Python.
-    """
-    plat = _normalize_platform()
-    arch = _normalize_arch()
-    if arch != "x64":
-        return f"{plat}-{arch}"
-    variant = os.environ.get("TARGET_VARIANT", "").strip() or "host"
-    return f"{plat}-{arch}-{variant}"
+    """``<platform>-<arch>`` matching the napi addon basename."""
+    return f"{_normalize_platform()}-{_normalize_arch()}"
 
 
 def _git_safe_directory_env(repo_dir: Path) -> dict[str, str]:
@@ -267,7 +256,7 @@ class CacheHit:
 
 
 class NativesCache:
-    """Per-repo content-addressed cache of pi-natives build outputs."""
+    """Per-repo content-addressed cache of omp-natives build outputs."""
 
     def __init__(
         self,

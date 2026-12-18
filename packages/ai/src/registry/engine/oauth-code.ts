@@ -4,6 +4,7 @@
  * exchange, credential projection, userinfo enrichment and after-exchange hook.
  */
 import type { CompiledAuthProvider, CompiledCallback, CompiledOAuthCodeLogin } from "@oh-my-pi/pi-catalog/compat/types";
+import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
 import { validateApiKeyAgainstModelsEndpoint } from "../api-key-validation";
@@ -27,6 +28,30 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 /**
+ * Set on the remote command by `auth-broker login --via` to the one port its SSH tunnel forwards:
+ * a configurable listener binds it, and no login moves to another port.
+ */
+export const BROKER_CALLBACK_PORT_ENV = "OMP_AUTH_BROKER_CALLBACK_PORT";
+
+function portFromEnv(name: string | undefined, provider: string, min: number): number | undefined {
+	const raw = name && $env[name]?.trim();
+	if (!raw) return undefined;
+	const port = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+	if (!(port >= min && port <= 65535)) {
+		throw new AIError.OAuthError(`${name} must be a port number between ${min} and 65535, got: ${raw}`, {
+			kind: "configuration",
+			provider,
+		});
+	}
+	return port;
+}
+
+/** Rule port, or the `port-env` override when set (`0` binds a random free port for a local login). */
+export function resolveCallbackPort(callback: CompiledCallback, provider: string): number {
+	return portFromEnv(callback.portEnv, provider, 0) ?? callback.port;
+}
+
+/**
  * Callback-server options for a rule. A `redirect-uri-env` override is
  * advertised verbatim with random-port fallback disabled; HTTP loopback
  * overrides also bind the listener to the URI's host/port/path.
@@ -36,11 +61,14 @@ export async function resolveCallbackOptions(
 	provider: string,
 	signal?: AbortSignal,
 ): Promise<OAuthCallbackFlowOptions> {
+	const tunnelledPort = portFromEnv(BROKER_CALLBACK_PORT_ENV, provider, 1);
+	const forwardedPort = callback.portEnv ? tunnelledPort : undefined;
 	const base: OAuthCallbackFlowOptions = {
-		preferredPort: callback.port,
+		preferredPort: forwardedPort ?? resolveCallbackPort(callback, provider),
 		callbackPath: callback.path,
 		callbackHostname: callback.hostname,
-		allowPortFallback: callback.portFallback,
+		allowPortFallback: tunnelledPort === undefined && callback.portFallback,
+		fallbackPort: tunnelledPort === undefined ? callback.fallbackPort : undefined,
 		manualInputOnly: callback.manualOnly,
 		nativeScheme: callback.nativeScheme,
 	};

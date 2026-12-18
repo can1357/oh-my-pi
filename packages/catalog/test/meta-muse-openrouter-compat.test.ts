@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { fixtureModel } from "./helpers/ucatalog1";
 import { resolveModelPolicy } from "../src/compat/resolve";
 import type { ModelSpec } from "../src/types";
 
@@ -11,18 +12,12 @@ import type { ModelSpec } from "../src/types";
  * already get. Covers both the base and -contributor billing variants.
  */
 function spec(id: string): ModelSpec<"openrouter"> {
-	return {
-		id,
-		name: id,
-		api: "openrouter",
-		provider: "openrouter",
+	return fixtureModel(id, "openrouter", "openrouter", {
 		baseUrl: "https://openrouter.ai/api/v1",
-		reasoning: true,
 		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1_048_576,
 		maxTokens: 64_000,
-	};
+	});
 }
 
 describe("meta muse on openrouter responses: filter reasoning history", () => {

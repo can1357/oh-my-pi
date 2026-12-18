@@ -3,67 +3,21 @@
  * executor finishes startup and dispatches the assignment. A message that lands in that window
  * must not start a turn the assignment never reaches (#17587).
  */
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { expect, it, vi } from "bun:test";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "EarlyIrc";
 const IRC_BODY = "which files do you own?";
 const ASSIGNMENT = "Target: src/gate.ts. Change: add the ownership gate.";
 const MOCK_API_SOURCE = "test/subagent-irc-before-assignment";
-const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-let savedEnv: Record<string, string | undefined> = {};
-let root: string;
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
-	}
-	process.env[key] = value;
-	Bun.env[key] = value;
-}
-
-beforeEach(async () => {
-	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-irc-before-assignment-"));
-	const home = path.join(root, "home");
-	await fs.mkdir(home, { recursive: true });
-	restoreEnvValue("HOME", home);
-	vi.spyOn(os, "homedir").mockReturnValue(home);
-	setAgentDir(path.join(home, ".omp", "agent"));
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	registerMockApi(MOCK_API_SOURCE);
-});
-
-afterEach(async () => {
-	await AgentLifecycleManager.global().dispose();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	unregisterCustomApis(MOCK_API_SOURCE);
-	vi.restoreAllMocks();
-	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
-	AgentStorage.close();
-	closeModelCache();
-	await removeWithRetries(root);
-});
+const workspace = useMockWorkspace("omp-irc-before-assignment-", MOCK_API_SOURCE);
 
 it.each([
 	{ label: "the parent", from: MAIN_AGENT_ID, ownTurn: false },
@@ -71,10 +25,8 @@ it.each([
 ])(
 	"delivers the assignment when $label messages the subagent during startup",
 	async ({ from, ownTurn }) => {
-		const cwd = path.join(root, "home", "work");
-		const artifactsDir = path.join(root, "artifacts");
-		await fs.mkdir(cwd, { recursive: true });
-		await fs.mkdir(artifactsDir, { recursive: true });
+		const cwd = workspace.join("home", "work");
+		const artifactsDir = workspace.join("artifacts");
 
 		// `session_start` runs after the session is IRC-routable and before the assignment dispatches;
 		// a slow extension start widens that window the way a slow MCP/plugin start does.
@@ -109,14 +61,8 @@ it.each([
 		});
 		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
-		const settings = Settings.isolated({
-			"task.agentIdleTtlMs": 0,
-			"async.enabled": false,
-			"compaction.enabled": false,
-			"retry.enabled": false,
+		const settings = quietWorkerSettings({
 			"todo.enabled": false,
-			"todo.reminders": false,
-			"advisor.enabled": false,
 			modelRoles: { default: "mock/mock-model" },
 		});
 

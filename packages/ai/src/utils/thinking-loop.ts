@@ -8,12 +8,17 @@
  * or answering. The runaway is *not* byte-identical, so a cheap verbatim
  * tail-repeat check alone misses it.
  *
- * This guard watches streamed deltas and, on a match, terminates the stream with
- * a synthetic `error` {@link AssistantMessage} whose terminal content is empty.
- * Deltas emitted before enough evidence accumulates may already be observable to
- * a live streaming consumer; the empty terminal prevents the failed attempt from
- * being committed or replayed. Tagged with `AIError.Flag.ThinkingLoop`, the
- * result lets `AgentSession` discard the runaway and re-sample.
+ * This guard watches streamed deltas and, on a match, cuts the attempt off and
+ * continues the turn: a follow-up request, with the same options and context
+ * so the provider's prompt cache and response chain still apply, appends what
+ * the model wrote before the loop began, as its own reply, plus a notice to act
+ * on it now. The follow-up streams on in
+ * the same stream behind a restart `start` event; its message leads with the
+ * kept reasoning and bills both requests. A follow-up that loops too ends the
+ * stream with a synthetic `error` {@link AssistantMessage} whose content is
+ * empty, so no runaway is committed or replayed. Tagged with
+ * `AIError.Flag.ThinkingLoop`, that error lets `AgentSession` discard the turn
+ * and re-sample.
  *
  * Four failure shapes are detected:
  * 1. **Exact suffix cycles** — a byte-identical unit repeated back-to-back,
@@ -33,12 +38,20 @@
  *    vocabulary and name nothing concrete. Caught by a run of low-novelty,
  *    anchor-free segments; a segment naming a path/identifier resets the run, so
  *    genuine but vocabulary-repetitive work (per-file templates) is spared.
- * 4. **Gemini summary-header runaway** — handled separately by
- *    {@link GeminiHeaderRunDetector}.
+ * 4. **Gemini summary-header runaway** — distinct titled thoughts with no tool
+ *    call ({@link GeminiHeaderRunDetector}). Nothing repeats, so the cut keeps
+ *    all the reasoning and the notice asks for a tool call instead. Gemini
+ *    only, on the first attempt of a request; `loopGuard.toolCallReminder:
+ *    false` turns it off.
  *
  * The semantic heuristics (2, 3) judge prose only: code-shaped lines are dropped
  * before analysis because legitimate code repeats one keyword skeleton with
  * different literals, and numeric tokens are stripped during normalization.
+ * Scripts written without word spaces (CJK, Thai, …) are tokenized as character
+ * bigrams so reasoning in those languages is measured like space-delimited prose.
+ * Segments that are recognisably structured rows (pipe-delimited table rows and
+ * JSON key/value records, including fragments the chunker cut from them) are
+ * skipped too; see {@link isStructuredSegment}.
  *
  * Scope: the `thinking-loop-guard` catalog axis picks the level per model line
  * ({@link loopGuardLevel}): exact cycles by default, plus semantic heuristics
@@ -47,16 +60,27 @@
  * `toolcall_start`, and those deltas count as stream progress so the idle
  * watchdog never fires. Visible assistant text still latches the thinking
  * detector off. Native thinking is checked first; assistant text can also be
- * checked for providers that surface reasoning as visible prose. On a hit the
- * failed turn is emitted as an empty retryable stream-stall error;
- * result-awaiting callers (`complete`, `completeSimple`) re-sample at most
- * three guarded attempts and then fail closed. Disable detection with
- * `PI_NO_THINKING_LOOP_GUARD=1`.
+ * checked for providers that surface reasoning as visible prose. A repetition
+ * stop the provider reports itself (a `ThinkingLoop`-flagged error) is
+ * continued the same way, with nothing carried over. This guard is the only
+ * layer that recovers from loops; its stall error is an ordinary retryable
+ * failure to callers. Disable detection with `PI_NO_THINKING_LOOP_GUARD=1`.
  */
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { Api, AssistantMessage, Model, StreamOptions } from "../types";
+import continuationPrompt from "../prompts/thinking-loop-continuation.md" with { type: "text" };
+import planningPrompt from "../prompts/thinking-planning-continuation.md" with { type: "text" };
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Model,
+	StreamOptions,
+	ThinkingContent,
+	Usage,
+} from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
 
 /** Stable lead phrase of the guard's error message; exported for tests. The
@@ -97,6 +121,47 @@ const SEGMENT_SIMILARITY = 0.8;
 const SEGMENT_MIN_COUNT = 8;
 /** Near-duplicate cluster size (current + matches) that trips the loop. */
 const SEGMENT_MIN_CLUSTER = 4;
+
+/** The tail of a JSON string that the chunker cut at the segment start: the text up to
+ *  its closing quote, which a JSON delimiter follows. It is masked to `""` first, so the
+ *  first real token after it is read as an opener. */
+const JSON_STRING_TAIL = /^[^"\n]*"(?=\s*[,}\]:])/;
+/** A JSON string value whose opening quote starts the segment: the `:` or `,` that
+ *  introduced it landed at the end of the previous chunk, so the delimiter lookbehind
+ *  of {@link JSON_STRING} is outside the segment and {@link JSON_STRING_TAIL} cannot
+ *  cross the opening quote to find a closing one. The value may run to the segment
+ *  end with no closing quote (`"?`); it is masked to `""` like any other string. */
+const JSON_STRING_LEAD = /^\s*"(?:\\.|[^"\\\n])*"?(?=\s*[,}\]:]|$)/;
+/** A JSON key or value string, closed or cut off at the segment end. It is masked to
+ *  `""` before the record check, so a long descriptive value cannot hide the record
+ *  around it. Anchored after `{`, `[`, `,` or `:` so a closing quote that the chunker
+ *  left at a segment start is never read as an opener; a string whose opening quote
+ *  starts the segment is {@link JSON_STRING_LEAD}'s case. */
+const JSON_STRING = /(?<=[{[,:]\s*)"(?:\\.|[^"\\\n])*"?/g;
+/** A scalar JSON value on masked text: a masked string, a number, or a literal. */
+const JSON_SCALAR = /""|-?\d[\d.eE+-]*|true|false|null/;
+/** A flat JSON array of scalar values on masked text, possibly empty. */
+const JSON_SCALAR_ARRAY = new RegExp(
+	`\\[\\s*(?:(?:${JSON_SCALAR.source})(?:\\s*,\\s*(?:${JSON_SCALAR.source}))*)?\\s*\\]`,
+);
+/** A JSON record field on masked text: `"key": value` after a `{` or `,` delimiter,
+ *  with a masked key and a masked, number, literal, or flat-array value — or a leading
+ *  masked value whose `:` the chunker cut off at the previous segment boundary. Global
+ *  flag: collected with matchAll, never used with the stateful test(). */
+const JSON_FIELD = new RegExp(
+	`(?:^|[{,])\\s*""\\s*:\\s*(?:${JSON_SCALAR.source}|${JSON_SCALAR_ARRAY.source})|^\\s*""(?=\\s*[,}\\]])`,
+	"gm",
+);
+/** JSON fields a segment needs before its field text can make it a record. */
+const JSON_MIN_FIELDS = 2;
+/** Least share of a segment's characters that must be JSON field text. */
+const JSON_MIN_FIELD_SHARE = 0.5;
+/** Pipe count at which a line is a markdown table row. */
+const TABLE_ROW_MIN_PIPES = 2;
+/** Non-blank lines a segment needs before its rows can make it a table. */
+const TABLE_MIN_LINES = 2;
+/** Least share of a segment's non-blank lines that must be table rows. */
+const TABLE_ROW_MIN_SHARE = 0.6;
 
 /** Recent segments whose pooled unigram vocabulary is the novelty baseline for
  *  progress-lexicon stall detection. */
@@ -140,13 +205,14 @@ export type LoopGuardLevel = "off" | "exact" | "semantic";
 
 /**
  * Loop-guard level for a model stream. `PI_NO_THINKING_LOOP_GUARD=1` and
- * `loopGuard.enabled: false` turn it off; otherwise the model line's
- * `thinking-loop-guard` catalog axis decides, and unassigned lines get `exact`.
+ * `loopGuard.enabled: false` turn it off. The model line's catalog policy
+ * decides otherwise; `loopGuard.exactOnly` can downgrade `semantic` to `exact`.
  */
 export function loopGuardLevel(model: Model<Api>, options?: StreamOptions): LoopGuardLevel {
 	if (process.env.PI_NO_THINKING_LOOP_GUARD === "1" || options?.loopGuard?.enabled === false) return "off";
 	const level = resolveCatalogPolicy(model).thinkingLoopGuard;
-	return level === "off" || level === "semantic" ? level : "exact";
+	if (level === "off") return "off";
+	return level === "semantic" && !options?.loopGuard?.exactOnly ? "semantic" : "exact";
 }
 
 /**
@@ -174,11 +240,31 @@ export class ThinkingLoopDetector {
 	 *  only broken by a *new* reference, so filler repeating one fixed
 	 *  path/identifier every paragraph is still caught. */
 	#anchorWindow: Set<string>[] = [];
+	/** Characters fed so far; offsets below index into the fed text. */
+	#fed = 0;
+	/** Where each windowed segment starts (parallel to `#window`). */
+	#windowAt: number[] = [];
+	/** Where the current low-information run's first segment starts. */
+	#stallAt = 0;
+	/** Where the detected loop's earliest evidence starts. */
+	#loopStart = 0;
+	/** Where the bare titles since the last segment start: they head the next paragraph. */
+	#titleAt: number | undefined;
 
 	constructor(private readonly semanticHeuristics = true) {}
 
+	/**
+	 * Offset in the fed text where the detected loop's earliest evidence starts;
+	 * the text before it is the model's last progress. Read after `push` or
+	 * `flush` reports a loop.
+	 */
+	get loopStart(): number {
+		return this.#loopStart;
+	}
+
 	push(delta: string): string | null {
 		if (!delta) return null;
+		this.#fed += delta.length;
 
 		// 1. Exact suffix cycles. Scan at a bounded cadence rather than doing
 		// quadratic work for every token-sized delta.
@@ -188,10 +274,7 @@ export class ThinkingLoopDetector {
 		if (this.#exactScannedAt >= EXACT_CHECK_STRIDE || delta.length >= EXACT_CHECK_STRIDE) {
 			this.#exactScannedAt = 0;
 			const exact = detectExactSuffixCycle(this.#tail);
-			if (exact) {
-				const [unit, times] = exact;
-				return `repeated an exact ${unit.length}-character cycle ${times}× back-to-back`;
-			}
+			if (exact) return this.#exactCycle(exact);
 		}
 
 		if (!this.semanticHeuristics) return null;
@@ -200,6 +283,7 @@ export class ThinkingLoopDetector {
 		this.#pending += delta;
 		while (true) {
 			const boundary = /\n\s*\n/.exec(this.#pending);
+			const at = this.#fed - this.#pending.length;
 			let raw: string;
 			if (boundary) {
 				raw = this.#pending.slice(0, boundary.index);
@@ -211,13 +295,8 @@ export class ThinkingLoopDetector {
 			} else {
 				return null;
 			}
-			// An over-long segment is chunked so each piece stays comparable.
-			for (let rest = raw; rest.length > 0;) {
-				const chunk = rest.length > SEGMENT_CHAR_CAP ? rest.slice(0, SEGMENT_CHAR_CAP) : rest;
-				rest = rest.slice(chunk.length);
-				const hit = this.#consumeSegment(chunk);
-				if (hit) return hit;
-			}
+			const hit = this.#consumeChunks(raw, at);
+			if (hit) return hit;
 		}
 	}
 
@@ -228,41 +307,60 @@ export class ThinkingLoopDetector {
 		// A stream can end before the next cadence boundary. Force one final exact
 		// check even when semantic heuristics are disabled and #pending is empty.
 		const exact = detectExactSuffixCycle(this.#tail);
-		if (exact) {
-			const [unit, times] = exact;
-			return `repeated an exact ${unit.length}-character cycle ${times}× back-to-back`;
-		}
+		if (exact) return this.#exactCycle(exact);
 		if (!this.semanticHeuristics || !this.#pending) return null;
-		let rest = this.#pending;
+		const raw = this.#pending;
 		this.#pending = "";
-		while (rest.length > 0) {
-			const chunk = rest.length > SEGMENT_CHAR_CAP ? rest.slice(0, SEGMENT_CHAR_CAP) : rest;
-			rest = rest.slice(chunk.length);
-			const hit = this.#consumeSegment(chunk);
+		return this.#consumeChunks(raw, this.#fed - raw.length);
+	}
+
+	/** Report an exact suffix cycle; the loop starts where the periodic run does. */
+	#exactCycle([unit, times, run]: [unit: string, count: number, run: number]): string {
+		this.#loopStart = this.#fed - run;
+		return `repeated an exact ${unit.length}-character cycle ${times}× back-to-back`;
+	}
+
+	/** Consume a segment starting at fed offset `at`, chunked so each piece stays comparable. */
+	#consumeChunks(raw: string, at: number): string | null {
+		for (let start = 0; start < raw.length; start += SEGMENT_CHAR_CAP) {
+			const hit = this.#consumeSegment(raw.slice(start, start + SEGMENT_CHAR_CAP), at + start);
 			if (hit) return hit;
 		}
 		return null;
 	}
 
-	#consumeSegment(raw: string): string | null {
+	#consumeSegment(raw: string, at: number): string | null {
 		// Reasoning-summarizer titles ("**Maintaining Momentum**", "## Heading")
 		// are per-thought formatting, not chain-of-thought; their ever-changing
 		// wording would otherwise mask a loop by inflating novelty. Strip them and
 		// code lines before analysis (a title- or code-only segment then falls below
 		// the length gate).
-		const segment = raw
-			.replace(CODE_LINE, "")
-			.replace(/^[ \t]*#{1,6}[ \t].*$/gm, "")
-			.replace(/^[ \t]*\*{2,3}.+?\*{2,3}[ \t]*$/gm, "");
+		const untitled = raw.replace(/^[ \t]*#{1,6}[ \t].*$/gm, "").replace(/^[ \t]*\*{2,3}.+?\*{2,3}[ \t]*$/gm, "");
+		if (untitled.trim() === "") {
+			// A bare title heads the next paragraph: a loop starting there starts at its title.
+			this.#titleAt ??= at;
+			return null;
+		}
+		const titleAt = this.#titleAt;
+		this.#titleAt = undefined;
+		const segment = untitled.replace(CODE_LINE, "");
 		const normalized = normalizeSegment(segment);
 		if (normalized.length < SEGMENT_MIN_NORM_CHARS) return null;
+		// Structured answer content is not reasoning. Its rows differ only in data that
+		// normalization drops, so they would cluster like a loop. Skipping it leaves
+		// the cluster count and the stall run untouched.
+		if (isStructuredSegment(segment)) return null;
+		const start = titleAt ?? at;
 
 		// (a) Near-duplicate trigram cluster: the same paragraph reused with
 		// cosmetic wording drift (high word-trigram overlap).
 		const fingerprint = trigramShingles(normalized);
 		let cluster = 1;
-		for (const prev of this.#window) {
-			if (jaccard(fingerprint, prev) >= SEGMENT_SIMILARITY) cluster++;
+		let clusterAt = start;
+		for (let i = 0; i < this.#window.length; i++) {
+			if (jaccard(fingerprint, this.#window[i]) < SEGMENT_SIMILARITY) continue;
+			if (cluster === 1) clusterAt = this.#windowAt[i];
+			cluster++;
 		}
 
 		// (b) Progress-lexicon stall: paragraphs that recycle the recent
@@ -293,13 +391,17 @@ export class ThinkingLoopDetector {
 		}
 
 		if (novelty <= LEX_STALL_NOVELTY_FLOOR && !newAnchor) {
-			this.#lexStallRun++;
+			if (this.#lexStallRun++ === 0) this.#stallAt = start;
 		} else {
 			this.#lexStallRun = 0;
 		}
 
 		this.#window.push(fingerprint);
-		if (this.#window.length > SEGMENT_WINDOW) this.#window.shift();
+		this.#windowAt.push(start);
+		if (this.#window.length > SEGMENT_WINDOW) {
+			this.#window.shift();
+			this.#windowAt.shift();
+		}
 		this.#wordWindow.push(words);
 		if (this.#wordWindow.length > LEX_NOVELTY_WINDOW) this.#wordWindow.shift();
 		this.#anchorWindow.push(anchors);
@@ -308,9 +410,11 @@ export class ThinkingLoopDetector {
 
 		if (this.#count >= SEGMENT_MIN_COUNT) {
 			if (cluster >= SEGMENT_MIN_CLUSTER) {
+				this.#loopStart = clusterAt;
 				return `${cluster} near-identical segments within the last ${SEGMENT_WINDOW}`;
 			}
 			if (this.#lexStallRun >= LEX_STALL_MIN_RUN) {
+				this.#loopStart = this.#stallAt;
 				return `${this.#lexStallRun} low-information segments recycling recent wording`;
 			}
 		}
@@ -329,11 +433,11 @@ export class ThinkingLoopDetector {
  *
  * Set well above legitimate hard-problem depth: a capable model can emit ~10
  * distinct, progressing hypotheses in a single reasoning block before acting (and
- * a false trip is costly — the interrupt discards the whole reasoning turn). A
+ * a false trip still costs a follow-up request that ends the reasoning early). A
  * real narration runaway burns dozens-to-hundreds of titles, so this still trips
  * fast on the actual pathology.
  */
-export const GEMINI_HEADER_RUNAWAY_THRESHOLD = 36;
+export const GEMINI_HEADER_RUNAWAY_THRESHOLD = 64;
 
 /**
  * True when a single trimmed line is a Gemini reasoning-summary title: a markdown
@@ -393,141 +497,352 @@ export class GeminiHeaderRunDetector {
 	}
 }
 
-/**
- * Wrap a provider stream with the loop guard. `controller` is the guard's own
- * abort handle: aborting it (after wiring it into the provider's signal via
- * {@link withThinkingLoopGuard}) tears down the upstream once a loop
- * trips.
- */
-export function guardThinkingLoopStream(
-	inner: AssistantMessageEventStream,
-	model: Model<Api>,
-	controller: AbortController,
-	options?: StreamOptions,
-): AssistantMessageEventStream {
-	const outer = new AssistantMessageEventStream();
-	const semanticHeuristics = loopGuardLevel(model, options) === "semantic";
-	const thinkingDetector = new ThinkingLoopDetector(semanticHeuristics);
-	const textDetector = new ThinkingLoopDetector(semanticHeuristics);
-	const checkAssistantContent = options?.loopGuard?.checkAssistantContent !== false;
+/** Loop-guard settings for one request. */
+interface GuardConfig {
+	/** Run the near-duplicate and progress-lexicon heuristics, not only exact cycles. */
+	semantic: boolean;
+	/** Watch visible assistant text as well as native thinking. */
+	checkText: boolean;
+	/** Cut a Gemini planning-header runaway on the first attempt. */
+	headerRunaway: boolean;
+}
 
+/** Where a guarded attempt stopped making progress. */
+interface LoopCut {
+	/** The loop's shape, for logs and the error message. */
+	detail: string;
+	/** What the looping channel produced before the loop began. */
+	progress: string;
+	/** The loop ran in native thinking rather than visible text. */
+	inThinking: boolean;
+	/** What the continuation tells the model, after its progress. */
+	notice: string;
+	/** The provider's latest snapshot of the attempt. */
+	snapshot: AssistantMessage | undefined;
+	/** Wall-clock time of the attempt's first delta. */
+	firstDeltaAt: number | undefined;
+}
+
+/** A cut attempt, as its continuation's message carries it. */
+interface CutAttempt {
+	/** The attempt's loop error: its spend and timing. */
+	failed: AssistantMessage;
+	/** Reasoning from before the loop; leads the continuation's reply. */
+	reasoning: ThinkingContent | undefined;
+}
+
+/**
+ * Run a request under the loop guard at the model's {@link loopGuardLevel};
+ * `off` dispatches unwrapped. Each attempt gets its own abort signal, so a
+ * detected loop tears down only that upstream. The first loop is cut and the
+ * turn continues: `dispatch` runs again with the same options on
+ * {@link continuationContext}, which only appends to `context`, and its events
+ * stream on behind a restart `start`. A loop in the continuation ends the stream with the empty stall
+ * error.
+ */
+export function withThinkingLoopGuard<
+	O extends { signal?: AbortSignal; loopGuard?: StreamOptions["loopGuard"] } | undefined,
+>(
+	model: Model<Api>,
+	context: Context,
+	options: O,
+	dispatch: (context: Context, options: O) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const level = loopGuardLevel(model, options);
+	if (level === "off") return dispatch(context, options);
+	const config: GuardConfig = {
+		semantic: level === "semantic",
+		checkText: options?.loopGuard?.checkAssistantContent !== false,
+		headerRunaway: options?.loopGuard?.toolCallReminder !== false && model.identity.class === "gemini",
+	};
+	const caller = options?.signal;
+	const launch = (attemptContext: Context, attemptOptions: O) => {
+		const controller = new AbortController();
+		const signal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
+		return { controller, events: dispatch(attemptContext, { ...attemptOptions, signal } as O) };
+	};
+	const outer = new AssistantMessageEventStream();
+	// Dispatched synchronously: a request that fails to build still throws to the caller.
+	const first = launch(context, options);
 	void (async () => {
-		let thinkingArmed = true;
-		let textArmed = checkAssistantContent;
-		let textStarted = false;
-		// The provider's latest snapshot of this attempt, and when (wall clock,
-		// like its `timestamp`) its first delta arrived: the guard reports the
-		// attempt that tripped, not the wrapper's lifetime around retries. The
-		// attempt's start is kept as a value: providers that retry may reset
-		// the same output object's `timestamp` in place.
-		let snapshot: AssistantMessage | undefined;
-		let attemptStart: number | undefined;
-		let firstDeltaAt: number | undefined;
 		try {
-			for await (const event of inner) {
-				const next = "partial" in event ? event.partial : event.type === "done" ? event.message : undefined;
-				if (next) {
-					if (next.timestamp !== attemptStart) {
-						attemptStart = next.timestamp;
-						firstDeltaAt = undefined;
-					}
-					snapshot = next;
-				}
-				if (
-					firstDeltaAt === undefined &&
-					(event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta")
-				) {
-					firstDeltaAt = Date.now();
-				}
-				let detail: string | null = null;
-				if (event.type === "thinking_delta") {
-					// Re-arm after thinking_end / toolcall_start unless visible answer
-					// text has already latched the detector off. Grok/xAI Responses can
-					// keep reasoning after the first toolcall_start; those deltas still
-					// count as stream progress while the TUI sits on a streamed preview.
-					if (!textStarted) {
-						thinkingArmed = true;
-						detail = thinkingDetector.push(event.delta);
-					}
-				} else if (event.type === "thinking_end") {
-					if (thinkingArmed) {
-						detail = thinkingDetector.flush();
-					}
-				} else if (event.type === "text_start") {
-					// Responses emits this as soon as an empty message item is added.
-					// No visible answer text yet — do not latch the thinking detector.
-				} else if (event.type === "text_delta") {
-					if (event.delta.length > 0) {
-						thinkingArmed = false;
-						textStarted = true;
-					}
-					if (textArmed) {
-						detail = textDetector.push(event.delta);
-					}
-				} else if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
-					textArmed = false;
-				} else if (event.type === "done") {
-					if (thinkingArmed) {
-						detail = thinkingDetector.flush();
-					}
-					if (textArmed) {
-						detail = detail || textDetector.flush();
-					}
-				}
-				if (detail) {
-					logger.warn("Thinking loop detected; aborting stream for retry.", {
-						model: model.id,
-						provider: model.provider,
-						detail,
-					});
-					controller.abort(
-						AIError.attach(new Error(THINKING_LOOP_ERROR_MARKER), AIError.create(AIError.Flag.ThinkingLoop)),
-					);
-					outer.push({
-						type: "error",
-						reason: "error",
-						error: buildThinkingLoopError(model, detail, snapshot, firstDeltaAt),
-					});
-					return;
-				}
-				outer.push(event);
-				if (outer.done) return;
+			const cut = await pumpAttempt(first.events, outer, config);
+			if (!cut) return;
+			const prior = abandon(first.controller, model, cut);
+			if (caller?.aborted) {
+				outer.push({ type: "error", reason: "error", error: prior.failed });
+				return;
 			}
-			if (!outer.done) {
-				try {
-					outer.end(await inner.result());
-				} catch (err) {
-					outer.fail(err);
-				}
-			}
+			logger.warn("Loop guard cut the reasoning; continuing from the progress before it.", {
+				model: model.id,
+				provider: model.provider,
+				detail: cut.detail,
+			});
+			const next = launch(continuationContext(model, context, cut), options);
+			const again = await pumpAttempt(next.events, outer, config, prior);
+			if (!again) return;
+			logger.warn("Thinking loop detected again after continuing; failing the stream for retry.", {
+				model: model.id,
+				provider: model.provider,
+				detail: again.detail,
+			});
+			outer.push({
+				type: "error",
+				reason: "error",
+				error: foldCut(abandon(next.controller, model, again).failed, prior),
+			});
 		} catch (err) {
 			if (!outer.done) outer.fail(err);
 		}
 	})();
-
 	return outer;
 }
 
 /**
- * Apply the loop guard around a provider dispatch at the model's
- * {@link loopGuardLevel}; `off` dispatches unwrapped. The guard injects an
- * abort signal into the provider call so a detected loop tears down the
- * upstream, then wraps the returned stream. Bounding result-path re-samples
- * lives in the result-awaiting caller.
+ * Forward one attempt's events to `outer` until it ends or loops. A loop is
+ * returned, never forwarded. A continuation's events (`prior` set) are shifted
+ * behind the cut attempt by {@link behindCut}, so `outer` reads as one message.
  */
-export function withThinkingLoopGuard<
-	O extends { signal?: AbortSignal; loopGuard?: { enabled?: boolean; checkAssistantContent?: boolean } },
->(
-	model: Model<Api>,
-	options: O | undefined,
-	dispatch: (options: O | undefined) => AssistantMessageEventStream,
-): AssistantMessageEventStream {
-	if (loopGuardLevel(model, options) === "off") return dispatch(options);
-	const controller = new AbortController();
-	const caller = options?.signal;
-	const signal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
-	const merged = { ...options, signal } as O;
-	return guardThinkingLoopStream(dispatch(merged), model, controller, options);
+async function pumpAttempt(
+	inner: AssistantMessageEventStream,
+	outer: AssistantMessageEventStream,
+	config: GuardConfig,
+	prior?: CutAttempt,
+): Promise<LoopCut | undefined> {
+	const thinkingDetector = new ThinkingLoopDetector(config.semantic);
+	const textDetector = new ThinkingLoopDetector(config.semantic);
+	// A continuation is already the reminder: tripping again would only restart a long reasoning pass.
+	const headerDetector = config.headerRunaway && !prior ? new GeminiHeaderRunDetector() : undefined;
+	let thinkingArmed = true;
+	let textArmed = config.checkText;
+	let textStarted = false;
+	// What each detector was fed; its `loopStart` indexes into it.
+	let thinking = "";
+	let text = "";
+	// The provider's latest snapshot of this attempt, and when (wall clock,
+	// like its `timestamp`) its first delta arrived: the guard reports the
+	// attempt that tripped, not the wrapper's lifetime around retries. The
+	// attempt's start is kept as a value: providers that retry may reset
+	// the same output object's `timestamp` in place.
+	let snapshot: AssistantMessage | undefined;
+	let attemptStart: number | undefined;
+	let firstDeltaAt: number | undefined;
+	for await (const event of inner) {
+		const next = "partial" in event ? event.partial : event.type === "done" ? event.message : undefined;
+		if (next) {
+			if (next.timestamp !== attemptStart) {
+				attemptStart = next.timestamp;
+				firstDeltaAt = undefined;
+			}
+			snapshot = next;
+		}
+		if (
+			firstDeltaAt === undefined &&
+			(event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta")
+		) {
+			firstDeltaAt = Date.now();
+		}
+		if (event.type === "error" && AIError.is(event.error.errorId, AIError.Flag.ThinkingLoop)) {
+			// The provider stopped a repetition itself; where it began is unknown, so nothing carries over.
+			const detail = event.error.errorMessage ?? "provider reported a repetition stop";
+			const notice = prompt.render(continuationPrompt, { progress: false });
+			return { detail, progress: "", inThinking: true, notice, snapshot: event.error, firstDeltaAt };
+		}
+		if (headerDetector) {
+			// Leaving the reasoning channel ends a run of titled thoughts.
+			if (event.type === "thinking_start" || event.type === "text_start" || event.type === "toolcall_start") {
+				headerDetector.reset();
+			} else if (event.type === "thinking_delta" && !textStarted && headerDetector.push(event.delta)) {
+				const count = headerDetector.count;
+				const progress = `${thinking}${event.delta}`.trimEnd();
+				return {
+					detail: `${count} consecutive planning headers without a tool call`,
+					progress,
+					inThinking: true,
+					notice: prompt.render(planningPrompt, { count, progress: progress !== "" }),
+					snapshot,
+					firstDeltaAt,
+				};
+			}
+		}
+		let detail: string | null = null;
+		let inThinking = true;
+		if (event.type === "thinking_delta") {
+			// Re-arm after thinking_end / toolcall_start unless visible answer
+			// text has already latched the detector off. Grok/xAI Responses can
+			// keep reasoning after the first toolcall_start; those deltas still
+			// count as stream progress while the TUI sits on a streamed preview.
+			if (!textStarted) {
+				thinkingArmed = true;
+				thinking += event.delta;
+				detail = thinkingDetector.push(event.delta);
+			}
+		} else if (event.type === "thinking_end") {
+			if (thinkingArmed) {
+				detail = thinkingDetector.flush();
+			}
+		} else if (event.type === "text_start") {
+			// Responses emits this as soon as an empty message item is added.
+			// No visible answer text yet — do not latch the thinking detector.
+		} else if (event.type === "text_delta") {
+			if (event.delta.length > 0) {
+				thinkingArmed = false;
+				textStarted = true;
+			}
+			if (textArmed) {
+				text += event.delta;
+				detail = textDetector.push(event.delta);
+				inThinking = false;
+			}
+		} else if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
+			textArmed = false;
+		} else if (event.type === "done") {
+			if (thinkingArmed) {
+				detail = thinkingDetector.flush();
+			}
+			if (!detail && textArmed) {
+				detail = textDetector.flush();
+				inThinking = false;
+			}
+		}
+		if (detail) {
+			const progress = (
+				inThinking ? thinking.slice(0, thinkingDetector.loopStart) : text.slice(0, textDetector.loopStart)
+			).trimEnd();
+			const notice = prompt.render(continuationPrompt, { progress: progress !== "" });
+			return { detail, progress, inThinking, notice, snapshot, firstDeltaAt };
+		}
+		outer.push(prior ? behindCut(event, prior) : event);
+		if (outer.done) return undefined;
+	}
+	if (!outer.done) {
+		const result = await inner.result();
+		outer.end(prior ? foldCut(result, prior) : result);
+	}
+	return undefined;
+}
+
+/** Abort a looping attempt, keeping its loop error and the reasoning before the loop. */
+function abandon(controller: AbortController, model: Model<Api>, cut: LoopCut): CutAttempt {
+	// Built before the abort: the provider keeps mutating its output while it tears down.
+	const failed = buildThinkingLoopError(model, cut.detail, cut.snapshot, cut.firstDeltaAt);
+	controller.abort(AIError.attach(new Error(THINKING_LOOP_ERROR_MARKER), AIError.create(AIError.Flag.ThinkingLoop)));
+	if (!cut.inThinking || !cut.progress) return { failed, reasoning: undefined };
+	const summary = cut.snapshot?.content.find((block): block is ThinkingContent => block.type === "thinking")?.summary;
+	return {
+		failed,
+		reasoning: { type: "thinking", thinking: cut.progress, ...(summary !== undefined && { summary }) },
+	};
+}
+
+/**
+ * The cut attempt's request, continued: its progress before the loop as the
+ * model's own reply (plain text replays on every provider), then a notice to
+ * act on it now instead of deliberating again.
+ */
+function continuationContext(model: Model<Api>, context: Context, cut: LoopCut): Context {
+	const timestamp = Date.now();
+	const messages = [...context.messages];
+	if (cut.progress) {
+		messages.push({
+			role: "assistant",
+			content: [{ type: "text", text: cut.progress }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: zeroUsage(),
+			stopReason: "stop",
+			timestamp,
+		});
+	}
+	messages.push({ role: "user", content: cut.notice, attribution: "agent", timestamp });
+	return { ...context, messages };
+}
+
+/**
+ * A continuation's event as part of the whole turn: block indices shifted past
+ * the kept reasoning, snapshots led by it, terminals folded by {@link foldCut}.
+ */
+function behindCut(event: AssistantMessageEvent, prior: CutAttempt): AssistantMessageEvent {
+	const { reasoning } = prior;
+	switch (event.type) {
+		case "done":
+			return { ...event, message: foldCut(event.message, prior) };
+		case "error":
+			return { ...event, error: foldCut(event.error, prior) };
+		case "start":
+			return reasoning ? { ...event, partial: ledBy(reasoning, event.partial) } : event;
+		default:
+			return reasoning
+				? { ...event, contentIndex: event.contentIndex + 1, partial: ledBy(reasoning, event.partial) }
+				: event;
+	}
+}
+
+function ledBy(reasoning: ThinkingContent, message: AssistantMessage): AssistantMessage {
+	return { ...message, content: [reasoning, ...message.content] };
+}
+
+/**
+ * A continuation's message as the whole turn: the cut attempt's spend added,
+ * timed from the cut attempt's start, and led by its kept reasoning. An error
+ * keeps only its own content: retry classifiers read an empty error as
+ * replay-safe.
+ */
+function foldCut(message: AssistantMessage, prior: CutAttempt): AssistantMessage {
+	const { failed, reasoning } = prior;
+	const end = message.duration === undefined ? undefined : message.timestamp + message.duration;
+	return {
+		...message,
+		content: reasoning && message.stopReason !== "error" ? [reasoning, ...message.content] : message.content,
+		usage: addUsage(failed.usage, message.usage),
+		timestamp: failed.timestamp,
+		...(failed.ttft !== undefined && { ttft: failed.ttft }),
+		...(end !== undefined && { duration: end - failed.timestamp }),
+	};
+}
+
+/**
+ * Spend of two requests billed as one turn. Counters and charges add; reported
+ * state (context size) and per-request breakdowns follow `b`.
+ */
+function addUsage(a: Usage, b: Usage): Usage {
+	const reasoningTokens = addOptional(a.reasoningTokens, b.reasoningTokens);
+	const premiumRequests = addOptional(a.premiumRequests, b.premiumRequests);
+	return {
+		...b,
+		input: a.input + b.input,
+		output: a.output + b.output,
+		cacheRead: a.cacheRead + b.cacheRead,
+		cacheWrite: a.cacheWrite + b.cacheWrite,
+		totalTokens: a.totalTokens + b.totalTokens,
+		cost: {
+			input: a.cost.input + b.cost.input,
+			output: a.cost.output + b.cost.output,
+			cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+			cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+			total: a.cost.total + b.cost.total,
+		},
+		...(reasoningTokens !== undefined && { reasoningTokens }),
+		...(premiumRequests !== undefined && { premiumRequests }),
+		...(a.aiu && { aiu: { nano: a.aiu.nano + (b.aiu?.nano ?? 0) } }),
+	};
+}
+
+/** Sum of two optional counters; unknown only when both are. */
+function addOptional(a: number | undefined, b: number | undefined): number | undefined {
+	return a === undefined ? b : b === undefined ? a : a + b;
+}
+
+function zeroUsage(): Usage {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
 }
 
 /**
@@ -558,16 +873,7 @@ function buildThinkingLoopError(
 		provider: model.provider,
 		model: model.id,
 		// Cloned: the provider keeps mutating its output while it tears down.
-		usage: snapshot?.usage
-			? structuredClone(snapshot.usage)
-			: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
+		usage: snapshot?.usage ? structuredClone(snapshot.usage) : zeroUsage(),
 		stopReason: "error",
 		// "stream stall" makes the transport/session retry classifiers treat this
 		// as a transient (retryable) failure with no bespoke rule.
@@ -584,7 +890,9 @@ function buildThinkingLoopError(
 const exactZ = new Uint16Array(EXACT_MAX_UNIT + 1);
 
 /**
- * Detect an exact cycle at the text suffix. A Z-array over the reversed tail
+ * Detect an exact cycle at the text suffix: its unit, whole repeats, and the
+ * length of the periodic run (where repetition began, partial unit included).
+ * A Z-array over the reversed tail
  * finds every possible suffix period in linear time without substring churn.
  * The reversal is virtual (indexed from the end) and only `z[1..maxUnit]` is
  * computed — the period check reads nothing past it, and each `z[i]` reads
@@ -599,11 +907,21 @@ const exactZ = new Uint16Array(EXACT_MAX_UNIT + 1);
  * when it holds only digits and whitespace: padding, indentation and zero-filled
  * hexdumps or literals are ordinary output at any length.
  */
-function detectExactSuffixCycle(text: string): [unit: string, count: number] | null {
+function detectExactSuffixCycle(text: string): [unit: string, count: number, run: number] | null {
 	const n = text.length;
 	if (n < EXACT_SHORT_MIN_REPEATED_CHARS) return null;
-	const last = n - 1;
 	const maxUnit = Math.min(EXACT_MAX_UNIT, Math.floor(n / 3));
+	// Every match requires `z[len] >= min(EXACT_SHORT_MIN_REPEATED_CHARS - EXACT_SHORT_MAX_UNIT,
+	// 2 * (EXACT_SHORT_MAX_UNIT + 1))` = 120, so the last 32 chars must recur at `n - 32 - len`
+	// for some `len` in `[2, maxUnit]`. Forward `indexOf` from `needleEnd - maxUnit` scans at
+	// most `maxUnit` chars in native SIMD and rejects non-repeating tails while preserving the
+	// O(n) Z-array fallback for repeating/whitespace tails.
+	const needleLen = 32;
+	const needleEnd = n - needleLen;
+	const hit = text.indexOf(text.slice(needleEnd), needleEnd - maxUnit);
+	if (hit === -1 || hit > needleEnd - 2) return null;
+
+	const last = n - 1;
 	const z = exactZ;
 	let left = 0;
 	let right = 0;
@@ -611,7 +929,7 @@ function detectExactSuffixCycle(text: string): [unit: string, count: number] | n
 		let zi = i <= right ? Math.min(right - i + 1, z[i - left]) : 0;
 		while (i + zi < n && text.charCodeAt(last - zi) === text.charCodeAt(last - i - zi)) zi++;
 		z[i] = zi;
-		if (i + zi - 1 > right) {
+		if (zi > 0 && i + zi - 1 > right) {
 			left = i;
 			right = i + zi - 1;
 		}
@@ -628,25 +946,67 @@ function detectExactSuffixCycle(text: string): [unit: string, count: number] | n
 				len <= EXACT_SHORT_MAX_UNIT && !unit.includes("\n")
 					? EXACT_SHORT_MIN_REPEATED_CHARS
 					: EXACT_LONG_MIN_REPEATED_CHARS;
-			if (len * count >= minChars) return [unit, count];
+			if (len * count >= minChars) return [unit, count, len + z[len]];
 			continue;
 		}
 		if (/^[\p{N}\s]*$/u.test(unit)) continue;
-		if (len * count >= EXACT_PUNCTUATION_MIN_REPEATED_CHARS) return [unit, count];
+		if (len * count >= EXACT_PUNCTUATION_MIN_REPEATED_CHARS) return [unit, count, len + z[len]];
 	}
 	return null;
 }
 
-/** Lowercase and tokenize prose plus code/path payloads, dropping pure numbers. */
+/** Structured answer content: a segment whose text is mostly JSON key/value fields
+ *  (a record, or a fragment of one cut mid-line), or whose non-blank lines are mostly
+ *  markdown table rows. A table row leads with a pipe: prose that merely contains two
+ *  pipes (a union type such as `A | B`, a shell pipeline such as `cat f | grep x`) is
+ *  reasoning and must still trip. Bullet and numbered lists are not structured here. */
+function isStructuredSegment(segment: string): boolean {
+	const masked = segment.replace(JSON_STRING_TAIL, '""').replace(JSON_STRING_LEAD, '""').replace(JSON_STRING, '""');
+	let fields = 0;
+	let fieldChars = 0;
+	for (const match of masked.matchAll(JSON_FIELD)) {
+		fields++;
+		fieldChars += match[0].length;
+	}
+	if (fields >= JSON_MIN_FIELDS && fieldChars >= masked.trim().length * JSON_MIN_FIELD_SHARE) return true;
+	const lines = segment.split("\n").filter(line => line.trim() !== "");
+	if (lines.length < TABLE_MIN_LINES) return false;
+	// A table row leads with a pipe (GFM). A line that only contains two pipes is prose —
+	// a union type or a shell pipeline — and counts as reasoning, not as a table row.
+	const tableRows = lines.filter(
+		line => /^\s*\|/.test(line) && (line.match(/\|/g)?.length ?? 0) >= TABLE_ROW_MIN_PIPES,
+	).length;
+	return tableRows >= lines.length * TABLE_ROW_MIN_SHARE;
+}
+
+/** One segment token: group 1 is a run of a script written without spaces
+ *  between words (Han, kana, Thai, Lao, Khmer, Myanmar, plus the katakana
+ *  prolonged-sound mark); otherwise a letter/mark/digit run in any other
+ *  script. The second branch excludes the first's scripts so `tool调用` splits
+ *  in two. */
+const SEGMENT_TOKEN =
+	/([\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\p{sc=Thai}\p{sc=Laoo}\p{sc=Khmr}\p{sc=Mymr}\u30FC]+)|[[\p{L}\p{M}\p{N}]--[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\p{sc=Thai}\p{sc=Laoo}\p{sc=Khmr}\p{sc=Mymr}\u30FC]]+/gv;
+
+/**
+ * Lowercase and tokenize prose plus code/path payloads into space-joined
+ * words, dropping pure numbers. Space-delimited scripts split on word
+ * boundaries; runs of unspaced scripts (CJK, Thai, …) become overlapping
+ * character bigrams, the word-sized unit the novelty and trigram signals
+ * compare, so text in those scripts is measured rather than discarded
+ * (issue #20096).
+ */
 function normalizeSegment(segment: string): string {
-	return segment
-		.toLowerCase()
-		.replace(/`([^`]*)`/g, " $1 ")
-		.replace(/[^a-z0-9]+/g, " ")
-		.split(/\s+/)
-		.filter(token => /[a-z]/.test(token))
-		.join(" ")
-		.trim();
+	const tokens: string[] = [];
+	for (const [token, unspaced] of segment.toLowerCase().matchAll(SEGMENT_TOKEN)) {
+		if (unspaced) {
+			const chars = Array.from(unspaced);
+			if (chars.length === 1) tokens.push(unspaced);
+			for (let i = 1; i < chars.length; i++) tokens.push(chars[i - 1] + chars[i]);
+		} else if (/\p{L}/u.test(token)) {
+			tokens.push(token);
+		}
+	}
+	return tokens.join(" ");
 }
 
 /** Word-trigram shingle set of a normalized segment. */

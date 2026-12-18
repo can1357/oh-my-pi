@@ -21,15 +21,9 @@ import {
 	cfgTierSubagent,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 
-function requiredBundledModel(provider: "openai-codex" | "anthropic" | "google", id: string) {
-	const model = getBundledModel(provider, id);
-	if (!model) throw new Error(`Expected bundled model ${provider}/${id}`);
-	return model;
-}
-
-const openAIModel = requiredBundledModel("openai-codex", "gpt-5.6-sol");
-const anthropicModel = requiredBundledModel("anthropic", "claude-sonnet-4-5");
-const googleModel = requiredBundledModel("google", "gemini-2.5-flash");
+const openAIModel = getBundledModel("openai-codex", "gpt-5.6-sol");
+const anthropicModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+const googleModel = getBundledModel("google", "gemini-2.5-flash");
 
 // Locks the back-compat migration of the legacy single `serviceTier` enum (with
 // scoped `openai-only`/`claude-only` sentinels) plus `serviceTierSubagent`/
@@ -42,7 +36,7 @@ describe("serviceTier → tier.* settings migration", () => {
 
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
-		tempDir = TempDir.createSync("@test-service-tier-migration-");
+		tempDir = TempDir.createSync("test-service-tier-migration-");
 		agentDir = path.join(tempDir.path(), "agent");
 		projectDir = path.join(tempDir.path(), "project");
 		fs.mkdirSync(agentDir, { recursive: true });
@@ -53,9 +47,7 @@ describe("serviceTier → tier.* settings migration", () => {
 		AgentStorage.close();
 		restoreSettingsTestState(settingsState);
 		settingsState = undefined;
-		try {
-			await tempDir.remove();
-		} catch {}
+		await tempDir.remove().catch(() => {});
 	});
 
 	async function loadWith(raw: Record<string, unknown>): Promise<Settings> {
@@ -64,37 +56,29 @@ describe("serviceTier → tier.* settings migration", () => {
 		return Settings.init({ cwd: projectDir, agentDir });
 	}
 
-	it("expands unscoped priority to every family", async () => {
-		const settings = await loadWith({ serviceTier: "priority" });
-		expect(cfgTierOpenai.get(settings)).toBe("priority");
-		expect(cfgTierAnthropic.get(settings)).toBe("priority");
-		expect(cfgTierGoogle.get(settings)).toBe("priority");
-	});
-
-	it("scopes openai-only/claude-only to a single family", async () => {
-		const openai = await loadWith({ serviceTier: "openai-only" });
-		expect(cfgTierOpenai.get(openai)).toBe("priority");
-		expect(cfgTierAnthropic.get(openai)).toBe("none");
-		expect(cfgTierGoogle.get(openai)).toBe("none");
-
-		const claude = await loadWith({ serviceTier: "claude-only" });
-		expect(cfgTierAnthropic.get(claude)).toBe("priority");
-		expect(cfgTierOpenai.get(claude)).toBe("none");
-	});
-
-	it("maps plain OpenAI tiers onto the OpenAI family", async () => {
-		const settings = await loadWith({ serviceTier: "flex" });
-		expect(cfgTierOpenai.get(settings)).toBe("flex");
-		expect(cfgTierAnthropic.get(settings)).toBe("none");
-	});
-
-	it("carries subagent/advisor over and drops scoped sentinels", async () => {
-		const settings = await loadWith({
-			serviceTierSubagent: "claude-only",
-			serviceTierAdvisor: "flex",
-		});
-		expect(cfgTierSubagent.get(settings)).toBe("priority"); // claude-only → priority
-		expect(cfgTierAdvisor.get(settings)).toBe("flex");
+	it.each<[Record<string, unknown>, Record<string, string>]>([
+		[{ serviceTier: "priority" }, { openai: "priority", anthropic: "priority", google: "priority" }],
+		[{ serviceTier: "openai-only" }, { openai: "priority", anthropic: "none", google: "none" }],
+		[{ serviceTier: "claude-only" }, { openai: "none", anthropic: "priority" }],
+		[{ serviceTier: "flex" }, { openai: "flex", anthropic: "none" }],
+		// Subagent/advisor carry over; scoped sentinels collapse to priority.
+		[
+			{ serviceTierSubagent: "claude-only", serviceTierAdvisor: "flex" },
+			{ subagent: "priority", advisor: "flex" },
+		],
+	])("migrates %j", async (raw, expected) => {
+		const settings = await loadWith(raw);
+		const tiers = {
+			openai: cfgTierOpenai,
+			anthropic: cfgTierAnthropic,
+			google: cfgTierGoogle,
+			subagent: cfgTierSubagent,
+			advisor: cfgTierAdvisor,
+		};
+		const actual: Record<string, string> = Object.fromEntries(
+			Object.keys(expected).map(key => [key, tiers[key as keyof typeof tiers].get(settings)]),
+		);
+		expect(actual).toEqual(expected);
 	});
 });
 
@@ -104,19 +88,14 @@ describe("task.agentServiceTierOverrides", () => {
 
 		expect(resolveAgentServiceTierOverride("inherit", openAIModel, parentTiers)).toEqual(parentTiers);
 		expect(resolveAgentServiceTierOverride("none", openAIModel, parentTiers)).toEqual({});
-		expect(resolveAgentServiceTierOverride("auto", openAIModel, parentTiers)).toEqual({ openai: "auto" });
-		expect(resolveAgentServiceTierOverride("default", openAIModel, parentTiers)).toEqual({ openai: "default" });
-		expect(resolveAgentServiceTierOverride("flex", openAIModel, parentTiers)).toEqual({ openai: "flex" });
-		expect(resolveAgentServiceTierOverride("scale", openAIModel, parentTiers)).toEqual({ openai: "scale" });
-		expect(resolveAgentServiceTierOverride("priority", openAIModel, parentTiers)).toEqual({ openai: "priority" });
+		for (const tier of ["auto", "default", "flex", "scale", "priority"] as const) {
+			expect(resolveAgentServiceTierOverride(tier, openAIModel, parentTiers)).toEqual({ openai: tier });
+		}
 	});
 
 	it("rejects values outside the documented service-tier set during settings load", async () => {
 		await expect(
-			Settings.loadIsolated({
-				inMemory: true,
-				overrides: { "task.agentServiceTierOverrides": { scout: "turbo" } },
-			}),
+			Settings.loadIsolated({ inMemory: true, overrides: { "task.agentServiceTierOverrides": { scout: "turbo" } } }),
 		).rejects.toThrow(
 			"Invalid service tier for task.agentServiceTierOverrides.scout: turbo. Expected one of: inherit, none, auto, default, flex, scale, priority, ultrafast.",
 		);
@@ -124,10 +103,7 @@ describe("task.agentServiceTierOverrides", () => {
 
 	it("rejects a scalar or array container during settings load instead of disabling every override", async () => {
 		await expect(
-			Settings.loadIsolated({
-				inMemory: true,
-				overrides: { "task.agentServiceTierOverrides": "priority" },
-			}),
+			Settings.loadIsolated({ inMemory: true, overrides: { "task.agentServiceTierOverrides": "priority" } }),
 		).rejects.toThrow(
 			"Invalid task.agentServiceTierOverrides: expected a map of agent name to service tier, got a string.",
 		);

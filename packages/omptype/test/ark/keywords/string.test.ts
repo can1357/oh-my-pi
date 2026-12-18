@@ -1,69 +1,41 @@
 import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
+import { err, expectOutcome } from "../../helpers/tomptype1";
 
-it("alpha", () => {
-	const Alpha = type("string.alpha");
-	expect(Alpha("user")).toBe("user");
-	expect(String(Alpha("user123"))).toBe('must be only letters (was "user123")');
-});
+const validCC = "5489582921773376";
 
-it("alphanumeric", () => {
-	const Alphanumeric = type("string.alphanumeric");
-	expect(Alphanumeric("user123")).toBe("user123");
-	expect(Alphanumeric("user")).toBe("user");
-	expect(Alphanumeric("123")).toBe("123");
-	expect(String(Alphanumeric("abc@123"))).toBe('must be only letters and digits 0-9 (was "abc@123")');
-});
-
-it("hex", () => {
-	const Hex = type("string.hex");
-	expect(Hex("1fA3")).toBe("1fA3");
-	expect(String(Hex("0x1A3"))).toBe('must be hex characters only (was "0x1A3")');
-	expect(String(Hex("V29.yZA"))).toBe('must be hex characters only (was "V29.yZA")');
-	expect(String(Hex("fn5-"))).toBe('must be hex characters only (was "fn5-")');
-});
-
-it("base64", () => {
-	const B64 = type("string.base64");
-	expect(B64("fn5+")).toBe("fn5+");
-	expect(B64("V29yZA==")).toBe("V29yZA==");
-	expect(String(B64("V29yZA"))).toBe('must be base64-encoded (was "V29yZA")');
-	expect(String(B64("V29.yZA"))).toBe('must be base64-encoded (was "V29.yZA")');
-	expect(String(B64("fn5-"))).toBe('must be base64-encoded (was "fn5-")');
-
-	const B64url = type("string.base64.url");
-	expect(B64url("fn5-")).toBe("fn5-");
-	expect(B64url("V29yZA")).toBe("V29yZA");
-	expect(B64url("V29yZA==")).toBe("V29yZA==");
-	expect(B64url("V29yZA%3D%3D")).toBe("V29yZA%3D%3D");
-	expect(String(B64url("V29.yZA"))).toBe('must be base64url-encoded (was "V29.yZA")');
-	expect(String(B64url("fn5+"))).toBe('must be base64url-encoded (was "fn5+")');
-});
-
-it("digits", () => {
-	const Digits = type("string.digits");
-	expect(Digits("123")).toBe("123");
-	expect(String(Digits("user123"))).toBe('must be only digits 0-9 (was "user123")');
-});
-
-it("email", () => {
-	const Email = type("string.email");
-	expect(Email("shawn@mail.com")).toBe("shawn@mail.com");
-	expect(String(Email("shawn@email"))).toBe('must be an email address (was "shawn@email")');
-});
-
-it("credit card", () => {
-	const validCC = "5489582921773376";
-	expect(type.string.creditCard(validCC)).toEqual(validCC);
-	// Regex validation
-	expect(String(type.string.creditCard("0".repeat(16)))).toBe('must be a credit card number (was "0000000000000000")');
+it.each([
+	["string.alpha", "user", "user"],
+	["string.alpha", "user123", err('must be only letters (was "user123")')],
+	["string.alphanumeric", "user123", "user123"],
+	["string.alphanumeric", "abc@123", err('must be only letters and digits 0-9 (was "abc@123")')],
+	["string.hex", "1fA3", "1fA3"],
+	["string.hex", "0x1A3", err('must be hex characters only (was "0x1A3")')],
+	["string.hex", "fn5-", err('must be hex characters only (was "fn5-")')],
+	["string.base64", "fn5+", "fn5+"],
+	["string.base64", "V29yZA==", "V29yZA=="],
+	["string.base64", "V29yZA", err('must be base64-encoded (was "V29yZA")')],
+	["string.base64", "fn5-", err('must be base64-encoded (was "fn5-")')],
+	["string.base64.url", "fn5-", "fn5-"],
+	["string.base64.url", "V29yZA", "V29yZA"],
+	["string.base64.url", "V29yZA==", "V29yZA=="],
+	["string.base64.url", "V29yZA%3D%3D", "V29yZA%3D%3D"],
+	["string.base64.url", "V29.yZA", err('must be base64url-encoded (was "V29.yZA")')],
+	["string.base64.url", "fn5+", err('must be base64url-encoded (was "fn5+")')],
+	["string.digits", "123", "123"],
+	["string.digits", "user123", err('must be only digits 0-9 (was "user123")')],
+	["string.email", "shawn@mail.com", "shawn@mail.com"],
+	["string.email", "shawn@email", err('must be an email address (was "shawn@email")')],
+	["string.creditCard", validCC, validCC],
+	// regex validation
+	["string.creditCard", "0".repeat(16), err('must be a credit card number (was "0000000000000000")')],
 	// Luhn validation
-	expect(String(type.string.creditCard(`${validCC.slice(0, -1)}0`))).toBe(
-		'must be a credit card number (was "5489582921773370")',
-	);
-});
+	["string.creditCard", `${validCC.slice(0, -1)}0`, err('must be a credit card number (was "5489582921773370")')],
+	["string.semver", "1.0.0", "1.0.0"],
+	["string.semver", "-1.0.0", err('must be a semantic version (was "-1.0.0")')],
+] as const)("%s(%p)", expectOutcome);
 
-it("semver", () => {
-	expect(type.string.semver("1.0.0")).toBe("1.0.0");
+it("keyword accessors match string definitions", () => {
+	expect(type.string.creditCard(validCC)).toEqual(validCC);
 	expect(String(type.string.semver("-1.0.0"))).toBe('must be a semantic version (was "-1.0.0")');
 });

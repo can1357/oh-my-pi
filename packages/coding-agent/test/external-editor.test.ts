@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { getEditorCommand, getEditorName, openInEditor, resolveEditorSpawnCommand } from "../src/utils/external-editor";
+import {
+	editInEditorLive,
+	getEditorCommand,
+	openInEditor,
+	resolveEditorSpawnCommand,
+} from "../src/utils/external-editor";
 
 interface MutableProcess {
 	platform: NodeJS.Platform;
@@ -25,61 +30,70 @@ describe("getEditorCommand", () => {
 		else Bun.env.EDITOR = originalEditor;
 	});
 
-	it("prefers $VISUAL over $EDITOR and the platform default", () => {
-		Bun.env.VISUAL = "nvim";
-		Bun.env.EDITOR = "nano";
-		setPlatform("win32");
-		expect(getEditorCommand()).toBe("nvim");
-	});
-
-	it("falls back to $EDITOR when $VISUAL is unset", () => {
-		delete Bun.env.VISUAL;
-		Bun.env.EDITOR = "nano";
-		expect(getEditorCommand()).toBe("nano");
-	});
-
-	it("trims whitespace so an accidentally padded value still works", () => {
-		Bun.env.VISUAL = "  code --wait  ";
-		delete Bun.env.EDITOR;
-		expect(getEditorCommand()).toBe("code --wait");
-	});
-
-	it("treats a whitespace-only $VISUAL as unset and consults $EDITOR", () => {
-		Bun.env.VISUAL = "   ";
-		Bun.env.EDITOR = "vim";
-		expect(getEditorCommand()).toBe("vim");
-	});
-
-	it("defaults to notepad on Windows when neither variable is set", () => {
-		delete Bun.env.VISUAL;
-		delete Bun.env.EDITOR;
-		setPlatform("win32");
-		expect(getEditorCommand()).toBe("notepad");
-	});
-
-	it("returns undefined on POSIX when neither variable is set", () => {
-		delete Bun.env.VISUAL;
-		delete Bun.env.EDITOR;
-		setPlatform("linux");
-		expect(getEditorCommand()).toBeUndefined();
+	it.each([
+		["VISUAL beats EDITOR", "nvim", "nano", "win32", "nvim"],
+		["EDITOR without VISUAL", undefined, "nano", "linux", "nano"],
+		["trims a padded command", "  code --wait  ", undefined, "linux", "code --wait"],
+		["blank VISUAL falls back", "   ", "vim", "linux", "vim"],
+		["Windows default", undefined, undefined, "win32", "notepad"],
+		["no POSIX default", undefined, undefined, "linux", undefined],
+	] as const)("%s", (_name, visual, editor, platform, command) => {
+		if (visual === undefined) delete Bun.env.VISUAL;
+		else Bun.env.VISUAL = visual;
+		if (editor === undefined) delete Bun.env.EDITOR;
+		else Bun.env.EDITOR = editor;
+		setPlatform(platform);
+		expect(getEditorCommand()).toBe(command);
 	});
 });
 
-describe("getEditorName", () => {
-	it("names Windows' default editor Notepad", () => {
-		expect(getEditorName("notepad")).toBe("Notepad");
-		expect(getEditorName("C:\\Windows\\System32\\notepad.exe")).toBe("Notepad");
+describe("editInEditorLive", () => {
+	it("hands over each save while the editor is open, including one that replaces the file", async () => {
+		const tempDir = TempDir.createSync("live-editor-");
+		try {
+			// An editor that saves, waits until omp has taken that save, then saves again by replacing the file.
+			const marker = path.join(tempDir.path(), "taken");
+			const editor = path.join(tempDir.path(), "editor.ts");
+			await Bun.write(
+				editor,
+				[
+					'import * as fs from "node:fs";',
+					"const file = process.argv[2];",
+					'fs.writeFileSync(file, "first\\n");',
+					`const marker = ${JSON.stringify(marker)};`,
+					"const deadline = Date.now() + 10_000;",
+					"while (!fs.existsSync(marker) && Date.now() < deadline) await Bun.sleep(10);",
+					'fs.writeFileSync(file + ".tmp", "second");',
+					'fs.renameSync(file + ".tmp", file);',
+				].join("\n"),
+			);
+			const saves: string[] = [];
+			await editInEditorLive(
+				`"${process.execPath}" "${editor}"`,
+				"original",
+				text => {
+					saves.push(text);
+					fs.writeFileSync(marker, "");
+				},
+				{ extension: ".txt" },
+			);
+			expect(saves).toEqual(["first", "second"]);
+		} finally {
+			await tempDir.remove();
+		}
 	});
 
-	it("names the program, without its directory, quotes, arguments or extension", () => {
-		expect(getEditorName("nvim")).toBe("nvim");
-		expect(getEditorName("code --wait")).toBe("code");
-		expect(getEditorName('"C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd" --wait')).toBe("code");
-		expect(getEditorName("'/opt/My Editors/subl' -w")).toBe("subl");
-	});
-
-	it("is undefined without an editor", () => {
-		expect(getEditorName("")).toBeUndefined();
+	it("hands over nothing when the editor closes without a change, even for text ending in a newline", async () => {
+		const tempDir = TempDir.createSync("live-editor-");
+		try {
+			const editor = path.join(tempDir.path(), "editor.ts");
+			await Bun.write(editor, "process.exit(0);");
+			const saves: string[] = [];
+			await editInEditorLive(`"${process.execPath}" "${editor}"`, "line\n", text => saves.push(text));
+			expect(saves).toEqual([]);
+		} finally {
+			await tempDir.remove();
+		}
 	});
 });
 
@@ -121,7 +135,7 @@ describe("openInEditor", () => {
 	});
 
 	it.skipIf(process.platform === "win32")("supports quoted editor paths containing spaces", async () => {
-		const tempDir = TempDir.createSync("@external-editor-");
+		const tempDir = TempDir.createSync("external-editor-");
 		try {
 			const editorPath = path.join(tempDir.path(), "My Editor", "edit");
 			fs.mkdirSync(path.dirname(editorPath), { recursive: true });

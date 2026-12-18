@@ -89,6 +89,7 @@ export const sharpshooterBackend: MemoryBackend = {
 				modelRegistry,
 				sessionId: session.sessionId,
 				getSessionProvider: () => session.model?.provider,
+				usageLedger: session.sessionManager,
 			});
 			try {
 				const unsubscribe = session.subscribe(event => {
@@ -135,7 +136,7 @@ export const sharpshooterBackend: MemoryBackend = {
 	// `model`, `minPromptLength`, and `intervalMinutes` are read per extraction/scheduler
 	// tick; only the prompt-injected budget needs a rebuild to take effect.
 	async applySettings(session, changed): Promise<void> {
-		if (changed.includes("sharpshooter.injectionTokenLimit")) await session.refreshBaseSystemPrompt();
+		if (changed.includes("sharpshooter.injectionTokenLimit")) await session.proposeHeadRefresh();
 	},
 
 	async enqueue(agentDir, cwd, session): Promise<void> {
@@ -151,6 +152,7 @@ export const sharpshooterBackend: MemoryBackend = {
 			sessionId: session.sessionId,
 			getSessionProvider: () => session.model?.provider,
 			force: true,
+			usageLedger: session.sessionManager,
 		});
 	},
 

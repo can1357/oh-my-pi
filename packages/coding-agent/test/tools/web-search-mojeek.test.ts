@@ -1,18 +1,12 @@
 import { afterAll, describe, expect, it, vi } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchMojeek } from "@oh-my-pi/pi-coding-agent/web/search/providers/mojeek";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { searchFixture } from "../helpers/ucodingagen7";
 
 const authStorage = createInMemoryAuthStorage();
-const { modelRegistry, model: mojeekModel } = (() => {
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("web", "mojeek");
-	if (!model) throw new Error("Expected bundled web/mojeek model");
-	return { modelRegistry, model };
-})();
+const params = searchFixture("mojeek", authStorage);
 
 const getApiKeySpy = vi.spyOn(authStorage.keys, "get").mockImplementation(() => {
 	throw new Error("Mojeek search must not request API keys");
@@ -31,15 +25,8 @@ afterAll(() => {
 	authStorage.close();
 });
 
-function makeParams(query: string, fetch: FetchImpl): SearchParams {
-	return {
-		query,
-		authStorage,
-		model: mojeekModel,
-		modelRegistry,
-		systemPrompt: "Mojeek search test prompt",
-		fetch,
-	};
+function makeParams(query: string, fetch: FetchImpl) {
+	return { ...params(query), fetch };
 }
 
 /** One organic result row in the shape Mojeek's results page renders live. */
@@ -94,31 +81,17 @@ describe("Mojeek web search provider", () => {
 		]);
 	});
 
-	it("omits the since filter and requests the default count when recency is absent", async () => {
-		let capturedUrl = "";
-		const fetchMock: FetchImpl = input => {
-			capturedUrl = typeof input === "string" ? input : input.toString();
-			return Promise.resolve(new Response(resultsPage(""), { status: 200 }));
-		};
-
-		await searchMojeek(makeParams("plain query", fetchMock));
-
-		const url = new URL(capturedUrl);
-		expect(url.searchParams.get("t")).toBe("10");
-		expect(url.searchParams.get("since")).toBeNull();
-	});
-
-	it("re-emits supported operators (phrases, -, site:) and strips unsupported date bounds from the query", async () => {
-		let capturedUrl = "";
-		const fetchMock: FetchImpl = input => {
-			capturedUrl = typeof input === "string" ? input : input.toString();
-			return Promise.resolve(new Response(resultsPage(""), { status: 200 }));
-		};
-
-		await searchMojeek(makeParams("independent index site:mojeek.com after:2024", fetchMock));
-
-		const url = new URL(capturedUrl);
-		expect(url.searchParams.get("q")).toBe("independent index site:mojeek.com");
+	it("uses the default count without a recency filter and strips unsupported date bounds", async () => {
+		let url: URL | undefined;
+		await searchMojeek(
+			makeParams("independent index site:mojeek.com after:2024", async input => {
+				url = new URL(String(input));
+				return new Response(resultsPage(""));
+			}),
+		);
+		expect(url?.searchParams.get("q")).toBe("independent index site:mojeek.com");
+		expect(url?.searchParams.get("t")).toBe("10");
+		expect(url?.searchParams.get("since")).toBeNull();
 	});
 
 	it("parses result rows, deduplicates targets, and skips junk and intra-Mojeek rows", async () => {
@@ -162,30 +135,22 @@ describe("Mojeek web search provider", () => {
 		]);
 	});
 
-	it("surfaces the ALTCHA captcha interstitial as a provider-tagged 429", async () => {
-		const captcha = `<!DOCTYPE html><html><head><title>Captcha</title></head><body><div class="captcha-wrap"><div class="captcha-box"><h1>Verification required</h1><p>Please complete the challenge to continue.</p><form id="altcha-form" method="post" action="/captcha/verify"><altcha-widget id="altcha-widget" challenge="/captcha/challenge" name="altcha"></altcha-widget></form></div></div></body></html>`;
-		const fetchMock: FetchImpl = () => Promise.resolve(new Response(captcha, { status: 200 }));
-
-		try {
-			await searchMojeek(makeParams("blocked", fetchMock));
-			expect.unreachable("Mojeek captcha interstitial should reject");
-		} catch (error) {
-			expect(error).toBeInstanceOf(SearchProviderError);
-			expect(error).toMatchObject({ provider: "mojeek", status: 429 });
-			expect((error as SearchProviderError).message).toContain("Mojeek");
-		}
-	});
-
-	it("maps the 403 automated-queries wall to the robot 429 rather than a generic 403", async () => {
-		const refusal = `<!DOCTYPE html><html><head><title>403 - Forbidden</title></head><body><h1>403 - Forbidden</h1><h2>Sorry your network appears to be sending automated queries so we can't process your search at this time.</h2></body></html>`;
-		const fetchMock: FetchImpl = () => Promise.resolve(new Response(refusal, { status: 403 }));
-
-		try {
-			await searchMojeek(makeParams("rate limited", fetchMock));
-			expect.unreachable("Mojeek automated-queries wall should reject");
-		} catch (error) {
-			expect(error).toBeInstanceOf(SearchProviderError);
-			expect(error).toMatchObject({ provider: "mojeek", status: 429 });
-		}
+	it.each([
+		[
+			"ALTCHA challenge",
+			200,
+			'<title>Captcha</title><h1>Verification required</h1><form id="altcha-form" action="/captcha/verify"><altcha-widget></altcha-widget></form>',
+		],
+		[
+			"automated query refusal",
+			403,
+			"<title>403 - Forbidden</title><h2>Sorry your network appears to be sending automated queries so we can't process your search at this time.</h2>",
+		],
+	] as const)("maps %s to the provider's robot wall error", async (_, status, html) => {
+		const error = await searchMojeek(makeParams("query", async () => new Response(html, { status }))).catch(
+			(failure: unknown) => failure,
+		);
+		expect(error).toBeInstanceOf(SearchProviderError);
+		expect(error).toMatchObject({ provider: "mojeek", status: 429 });
 	});
 });

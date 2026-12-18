@@ -2,16 +2,17 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	concreteThinkingLevel,
-	resolveThinkingLevelForModel,
-} from "@oh-my-pi/pi-tui/thinking";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue, revisionSpellingKey } from "../config/model-resolver";
+	resolveConfiguredModelPatterns,
+	resolveModelRoleValue,
+	resolveRoutedModelSelector,
+	revisionSpellingKey,
+} from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
@@ -84,6 +85,22 @@ export interface ServingModel {
 	 * instead of the one the run started on.
 	 */
 	contextWindow?: number | null;
+	/**
+	 * A model explicitly picked since (model selector, `/switch`, `agent://<id>/model`) that has
+	 * not answered a turn yet. The fields above keep naming the model that served the last turn,
+	 * so observers show the pick without crediting it with that model's work.
+	 */
+	picked?: PickedModel;
+}
+
+/** An explicit model pick awaiting its first turn; see {@link ServingModel.picked}. */
+export interface PickedModel {
+	/** Full selector including routing and thinking level. */
+	selector: string;
+	/** Provider/id including routing, with no added thinking suffix. */
+	modelIdentity: string;
+	/** Thinking level the session runs the pick at. */
+	thinkingLevel?: ThinkingLevel;
 }
 
 const RETRY_BACKOFF_MAX_DELAY_MS = 8_000;
@@ -294,7 +311,7 @@ export function validateRetryFallbackChains(
 				if (!parsedKey) {
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
 				} else if (
-					!modelRegistry.find(parsedKey.provider, parsedKey.id) &&
+					!resolveRoutedModelSelector(modelRegistry, parsedKey.raw) &&
 					!isDiscoveryPending(parsedKey.provider)
 				) {
 					report(`retry.fallbackChains key references unknown model: ${key}`);
@@ -351,7 +368,7 @@ export function validateRetryFallbackChains(
 				report(`Invalid fallback selector format in ${keyKind} '${key}': ${selectorStr}`);
 				continue;
 			}
-			if (!modelRegistry.find(parsed.provider, parsed.id) && !isDiscoveryPending(parsed.provider)) {
+			if (!resolveRoutedModelSelector(modelRegistry, parsed.raw) && !isDiscoveryPending(parsed.provider)) {
 				report(`Fallback chain for ${keyKind} '${key}' references unknown model: ${selectorStr}`);
 			}
 		}
@@ -548,9 +565,9 @@ export function resolveRetryFallbackChainKey(
 
 /**
  * Parse one configured chain entry. A `provider/*` entry keeps the failing
- * model's id and swaps the provider (google-antigravity/x → google/x); an
+ * model's id and swaps the provider (openrouter/x → google/x); an
  * id-prefixed `provider/prefix/*` entry re-prefixes the failing model's
- * bare id instead (openrouter/google/* : google-antigravity/x →
+ * bare id instead (openrouter/google/* : google-vertex/x →
  * openrouter/google/x). Ids the target provider lacks are skipped by the
  * candidate loop's registry lookup.
  */

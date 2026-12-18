@@ -1,12 +1,11 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** `lsp` settings turn LSP on for the session; without them its writes bypass LSP. */
 function createSession(cwd: string, lsp?: Record<string, unknown>): ToolSession {
@@ -29,119 +28,60 @@ function resultText(result: { content: { type: string; text?: string }[] }): str
 		.join("\n");
 }
 
-function details(result: { details?: { madeExecutable?: boolean } }): { madeExecutable?: boolean } {
-	return result.details ?? {};
-}
-
 describe("write tool shebang chmod", () => {
-	let tmpDir: string;
-
+	const notice = "[Notice: Made executable via chmod +x]";
+	const script = "#!/bin/sh\necho hi\n";
 	beforeAll(async () => {
 		await Settings.init({ inMemory: true });
 	});
+	afterEach(() => vi.restoreAllMocks());
 
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "write-shebang-test-"));
+	async function write(path: string, cwd: string, content: string, lsp?: Record<string, unknown>) {
+		const result = await new WriteTool(createSession(cwd, lsp)).execute("write", { path, content });
+		return { madeExecutable: result.details?.madeExecutable, text: resultText(result) };
+	}
+
+	it.each([
+		["ordinary write", undefined],
+		["LSP without a server", {}],
+		["LSP without format or diagnostics", { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false }],
+	] as const)("adds executable bits for a shebang on %s", async (_name, lsp) => {
+		if (lsp) {
+			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
+		}
+		await using dir = await TempDir.create("omp-write-shebang-");
+		const file = dir.join("run.sh");
+		const result = await write(file, dir.path(), script, lsp);
+		if (process.platform === "win32") {
+			expect(result.madeExecutable).toBeUndefined();
+			expect(result.text).not.toContain(notice);
+		} else {
+			expect((await fs.stat(file)).mode & 0o111).toBe(0o111);
+			expect(result.madeExecutable).toBe(true);
+			expect(result.text).toContain(notice);
+		}
 	});
 
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		await removeWithRetries(tmpDir);
+	it("does not chmod a plain file", async () => {
+		await using dir = await TempDir.create("omp-write-shebang-");
+		const file = dir.join("data.txt");
+		expect((await write(file, dir.path(), "plain text\n")).madeExecutable).toBeUndefined();
+		expect((await fs.stat(file)).mode & 0o111).toBe(0);
 	});
 
-	// POSIX execute bits: Windows accepts chmod but keeps no execute bits.
-	const posixIt = it.skipIf(process.platform === "win32");
-
-	posixIt("marks files starting with #! as executable and flags the result", async () => {
-		const filePath = path.join(tmpDir, "run.sh");
-		const tool = new WriteTool(createSession(tmpDir));
-
-		const result = await tool.execute("call-1", {
-			path: filePath,
-			content: "#!/bin/sh\necho hi\n",
-		});
-
-		const stat = await fs.stat(filePath);
-		// All three execute bits flipped on (chmod a+x semantics).
-		expect(stat.mode & 0o111).toBe(0o111);
-		// Notice remains model-facing so callers see that chmod changed the file mode.
-		expect(details(result).madeExecutable).toBe(true);
-		expect(resultText(result)).toContain("[Notice: Made executable via chmod +x]");
-	});
-
-	// LSP on, yet nothing to format or diagnose: the writethrough commits without servers.
-	posixIt.each([
-		["has no server for the file", {}],
-		["neither formats nor diagnoses writes", { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false }],
-	] as const)("marks a shebang file executable when LSP %s", async (_condition, lsp) => {
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
-		const filePath = path.join(tmpDir, "run.sh");
-		const tool = new WriteTool(createSession(tmpDir, lsp));
-
-		const result = await tool.execute("call-lsp", { path: filePath, content: "#!/bin/sh\necho hi\n" });
-
-		expect((await fs.stat(filePath)).mode & 0o111).toBe(0o111);
-		expect(details(result).madeExecutable).toBe(true);
-	});
-
-	it.skipIf(process.platform !== "win32")("does not claim chmod +x where execute bits cannot stick", async () => {
-		const filePath = path.join(tmpDir, "run.sh");
-		const tool = new WriteTool(createSession(tmpDir));
-
-		const result = await tool.execute("call-win", {
-			path: filePath,
-			content: "#!/bin/sh\necho hi\n",
-		});
-
-		expect(details(result).madeExecutable).toBeUndefined();
-		expect(resultText(result)).not.toContain("[Notice: Made executable via chmod +x]");
-	});
-
-	it("does not chmod files without a shebang", async () => {
-		const filePath = path.join(tmpDir, "data.txt");
-		const tool = new WriteTool(createSession(tmpDir));
-
-		const result = await tool.execute("call-2", {
-			path: filePath,
-			content: "no shebang here\n",
-		});
-
-		const stat = await fs.stat(filePath);
-		expect(stat.mode & 0o111).toBe(0);
-		expect(details(result).madeExecutable).toBeUndefined();
-	});
-
-	posixIt("preserves mode for Rust inner attributes without an executable notice", async () => {
-		const filePath = path.join(tmpDir, "lib.rs");
-		await fs.writeFile(filePath, "fn main() {}\n");
-		await fs.chmod(filePath, 0o644);
-
-		const tool = new WriteTool(createSession(tmpDir));
-		const result = await tool.execute("call-rust", {
-			path: filePath,
-			content: "#![allow(dead_code)]\nfn main() {}\n",
-		});
-
-		expect((await fs.stat(filePath)).mode & 0o777).toBe(0o644);
-		expect(details(result).madeExecutable).toBeUndefined();
-		expect(resultText(result)).not.toContain("[Notice: Made executable via chmod +x]");
-	});
-
-	posixIt("does not re-flag when file is already executable", async () => {
-		const filePath = path.join(tmpDir, "preexec.sh");
-		await fs.writeFile(filePath, "#!/bin/sh\nold\n");
-		await fs.chmod(filePath, 0o755);
-
-		const tool = new WriteTool(createSession(tmpDir));
-		const result = await tool.execute("call-3", {
-			path: filePath,
-			content: "#!/usr/bin/env python3\nprint('hi')\n",
-		});
-
-		const stat = await fs.stat(filePath);
-		expect(stat.mode & 0o111).toBe(0o111);
-		// Mode didn't change, so no flag.
-		expect(details(result).madeExecutable).toBeUndefined();
+	const posix = it.skipIf(process.platform === "win32");
+	posix.each([
+		["Rust inner attribute", "lib.rs", "#![allow(dead_code)]\nfn main() {}\n", 0o644],
+		["already executable script", "run.sh", script, 0o755],
+	] as const)("keeps the existing mode for a %s without a chmod notice", async (_name, basename, content, mode) => {
+		await using dir = await TempDir.create("omp-write-shebang-");
+		const file = dir.join(basename);
+		await Bun.write(file, "old\n");
+		await fs.chmod(file, mode);
+		const result = await write(file, dir.path(), content);
+		expect((await fs.stat(file)).mode & 0o777).toBe(mode);
+		expect(result.madeExecutable).toBeUndefined();
+		expect(result.text).not.toContain(notice);
 	});
 });

@@ -9,21 +9,31 @@ import { describe, expect, it } from "bun:test";
 import { parseCompletionEstimate } from "@oh-my-pi/pi-coding-agent/task/completion-probe";
 
 describe("parseCompletionEstimate", () => {
-	it("reads the contract JSON line", () => {
-		expect(
-			parseCompletionEstimate(
-				'{"pct": 40, "stage": "benchmarking the decoder", "watch": "BENCH lines in bg_2 pipe:1, tok_s higher is better"}',
-			),
-		).toEqual({
-			percent: 40,
-			stage: "benchmarking the decoder",
-			watch: "BENCH lines in bg_2 pipe:1, tok_s higher is better",
-		});
-	});
-
-	it("finds the object inside a code fence surrounded by prose, keeping braces inside strings", () => {
-		const reply = 'Here is my estimate:\n```json\n{"pct": "65%", "stage": "wiring {tap} into the job"}\n```\nThanks.';
-		expect(parseCompletionEstimate(reply)).toEqual({ percent: 65, stage: "wiring {tap} into the job" });
+	it.each([
+		// The contract JSON line.
+		[
+			'{"pct": 40, "stage": "benchmarking the decoder", "watch": "BENCH lines in bg_2 pipe:1, tok_s higher is better"}',
+			{
+				percent: 40,
+				stage: "benchmarking the decoder",
+				watch: "BENCH lines in bg_2 pipe:1, tok_s higher is better",
+			},
+		],
+		// An object inside a code fence surrounded by prose, keeping braces inside strings.
+		[
+			'Here is my estimate:\n```json\n{"pct": "65%", "stage": "wiring {tap} into the job"}\n```\nThanks.',
+			{ percent: 65, stage: "wiring {tap} into the job" },
+		],
+		['{"pct": -5}', { percent: 0 }],
+		// A plain percentage, keeping a stage from JSON that lacked a usable pct.
+		["Roughly 70%.", { percent: 70 }],
+		['{"pct": "most", "stage": "running tests"} so about 85%', { percent: 85, stage: "running tests" }],
+		// Malformed JSON without any percentage.
+		['{"pct": 40, "stage": "unterminated', undefined],
+		['{"stage": "no number"}', undefined],
+		["I cannot tell yet.", undefined],
+	])("parses %p", (reply, expected) => {
+		expect(parseCompletionEstimate(reply)).toEqual(expected);
 	});
 
 	it("clamps and rounds pct, flattens and caps stage and watch, and drops non-string fields", () => {
@@ -32,23 +42,8 @@ describe("parseCompletionEstimate", () => {
 		);
 		expect(estimate?.percent).toBe(100);
 		expect(estimate?.watch).toBeUndefined();
-		expect(estimate?.stage?.startsWith("line one line two x")).toBe(true);
-		expect(estimate?.stage?.length).toBe(80);
-		expect(estimate?.stage?.endsWith("…")).toBe(true);
-		expect(parseCompletionEstimate('{"pct": -5}')).toEqual({ percent: 0 });
-	});
-
-	it("falls back to a plain percentage, keeping a stage from JSON that lacked a usable pct", () => {
-		expect(parseCompletionEstimate("Roughly 70%.")).toEqual({ percent: 70 });
-		expect(parseCompletionEstimate('{"pct": "most", "stage": "running tests"} so about 85%')).toEqual({
-			percent: 85,
-			stage: "running tests",
-		});
-	});
-
-	it("returns undefined for malformed JSON without any percentage", () => {
-		expect(parseCompletionEstimate('{"pct": 40, "stage": "unterminated')).toBeUndefined();
-		expect(parseCompletionEstimate('{"stage": "no number"}')).toBeUndefined();
-		expect(parseCompletionEstimate("I cannot tell yet.")).toBeUndefined();
+		expect(estimate?.stage).toStartWith("line one line two x");
+		expect(estimate?.stage).toHaveLength(80);
+		expect(estimate?.stage).toEndWith("…");
 	});
 });

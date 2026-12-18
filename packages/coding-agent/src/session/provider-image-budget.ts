@@ -8,9 +8,11 @@ import type {
 	TextContent,
 	ToolResultMessage,
 	ToolResultProviderMetadata,
+	UserContentBlock,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
+import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { adoptFactoryReplay, toGeminiTools } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
@@ -18,15 +20,21 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@oh-my-pi/snapcompact";
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
-import { imageDecodeFailureReason } from "@oh-my-pi/pi-tui/chat/image-loading";
+import { imageDecodeFailureReason } from "../utils/image-input";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
-	text: "[image omitted: provider image limit]",
+	text: PROVIDER_IMAGE_OMISSION_TEXT,
 };
+
+/** Says `count` images were dropped from a message that keeps other content. */
+function omittedImages(count: number): TextContent {
+	return { type: "text", text: formatProviderImageOmission(count) };
+}
 
 /**
  * Body bytes added after the clamp sees the context: injected reminders, the provider's own system prompt, and
@@ -132,11 +140,9 @@ function needsImageDrop(state: ImageBudgetState): boolean {
 	return state.remainingDrops > 0 || state.inlineBytes > state.byteBudget;
 }
 
-function clampContent(
-	content: readonly (TextContent | ImageContent)[],
-	state: ImageBudgetState,
-): (TextContent | ImageContent)[] | undefined {
-	let clamped: (TextContent | ImageContent)[] | undefined;
+function clampContent(content: readonly UserContentBlock[], state: ImageBudgetState): UserContentBlock[] | undefined {
+	let clamped: UserContentBlock[] | undefined;
+	let dropped = 0;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
 		if (part.type === "image" && needsImageDrop(state)) {
@@ -145,14 +151,19 @@ function clampContent(
 				clamped ??= content.slice(0, index);
 				if (state.remainingDrops > 0) state.remainingDrops--;
 				state.inlineBytes -= bytes;
+				dropped++;
 				continue;
 			}
 		}
 		clamped?.push(part);
 	}
+	if (!clamped) return undefined;
 	// An image-only message would otherwise go out empty; converters skip
 	// zero-block messages, silently losing the turn (e.g. an oversized pasted image).
-	return clamped && clamped.length === 0 ? [IMAGE_OMISSION] : clamped;
+	if (clamped.length === 0) return [IMAGE_OMISSION];
+	// Kept text must not read as the whole result: say images were there.
+	clamped.push(omittedImages(dropped));
+	return clamped;
 }
 
 function clampUserMessage(message: UserMessage, state: ImageBudgetState): UserMessage {
@@ -176,9 +187,10 @@ const COMPUTER_FALLBACK_TEXT_CHARS = 16_000;
 
 /**
  * Where the route sends a computer result's metadata screenshot, the result is that one image, never its content:
- * evicting it drops the metadata (and the unsent content images), and the result goes out as its remaining text, as
- * for an unreadable screenshot in {@link dropUnreadableContextImages}; the bytes of that newly sent text accrue to
- * `state.fallbackTextBytes`. Elsewhere the content is what is sent and clamped, and the unsent metadata stays.
+ * evicting it drops the metadata (and the unsent content images), and the result goes out as its remaining text led by
+ * the omission note, as for an unreadable screenshot in {@link dropUnreadableContextImages}; the bytes of that newly
+ * sent text accrue to `state.fallbackTextBytes`. Elsewhere the content is what is sent and clamped, and the unsent
+ * metadata stays.
  */
 function clampToolResultMessage(message: ToolResultMessage, state: ImageBudgetState): ToolResultMessage {
 	if (!needsImageDrop(state)) return message;
@@ -192,15 +204,17 @@ function clampToolResultMessage(message: ToolResultMessage, state: ImageBudgetSt
 	if (state.remainingDrops > 0) state.remainingDrops--;
 	state.inlineBytes -= bytes;
 	const text = message.content.filter(part => part.type === "text");
+	// The note leads: the route sends this text truncated from the end.
+	const content = text.length > 0 ? [omittedImages(1), ...text] : [IMAGE_OMISSION];
 	if (state.fallbackTextBytes !== undefined) {
-		const sent = text
+		const sent = content
 			.map(part => part.text)
 			.join("\n")
 			.slice(0, COMPUTER_FALLBACK_TEXT_CHARS);
 		// The note's prefix, call id and truncation marker.
 		state.fallbackTextBytes += Buffer.byteLength(JSON.stringify(sent)) + 256;
 	}
-	return { ...message, content: text.length > 0 ? text : [IMAGE_OMISSION], providerMetadata: undefined };
+	return { ...message, content, providerMetadata: undefined };
 }
 
 function clampImages(context: Context, state: ImageBudgetState): Context {
@@ -221,19 +235,39 @@ function clampImages(context: Context, state: ImageBudgetState): Context {
 	return { ...context, messages };
 }
 
+/** Default {@link steppedExcess} step: a quarter of the budget (`images.evictionStep`). */
+export const DEFAULT_EVICTION_STEP_PERCENT = 25;
+
 /**
- * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap.
+ * How much to evict for an `excess` over `budget`: rounded up to steps of `stepPercent` of the
+ * budget. The clamps drop the oldest images, so while new images add less than a step the same
+ * prefix stays dropped and every request extends the previous one; the sent prefix moves once per
+ * step instead of once per image. `0` evicts exactly the excess.
+ */
+export function steppedExcess(excess: number, budget: number, stepPercent = DEFAULT_EVICTION_STEP_PERCENT): number {
+	const step = Math.max(1, Math.floor((budget * Math.max(0, stepPercent)) / 100));
+	return Math.ceil(excess / step) * step;
+}
+
+/**
+ * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap,
+ * evicting in {@link steppedExcess} steps.
  *
  * {@link countImages} counts exactly the roles {@link clampImages} can drop, so the
  * budget is always fully spendable and the clamp never evicts an input image
  * on behalf of a model output.
  */
-export function clampProviderContextImages(context: Context, model: Model): Context {
+export function clampProviderContextImages(
+	context: Context,
+	model: Model,
+	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
+): Context {
 	if (!model.input.includes("image")) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
 	const totalImages = countImages(context, metadataWire);
-	const remainingDrops = totalImages - providerImageBudget(model);
-	if (remainingDrops <= 0) return context;
+	const budget = providerImageBudget(model);
+	if (totalImages <= budget) return context;
+	const remainingDrops = Math.min(totalImages, steppedExcess(totalImages - budget, budget, evictionStepPercent));
 	return clampImages(context, {
 		remainingDrops,
 		inlineBytes: 0,
@@ -281,7 +315,10 @@ function newestImageMessages(
  * `stringArguments` (the Responses and Chat Completions wires), each tool call's arguments as the JSON string that
  * wire sends, whose quotes and backslashes the body escapes again. The Anthropic and Gemini wires send an object.
  */
-function measuredContent<T extends { type: string }>(content: readonly T[], stringArguments: boolean): readonly T[] {
+function measuredContent(
+	content: ReadonlyArray<{ type: string; data?: string; arguments?: unknown }>,
+	stringArguments: boolean,
+): ReadonlyArray<{ type: string; data?: string; arguments?: unknown }> {
 	if (!content.some(part => part.type === "image" || (stringArguments && part.type === "toolCall"))) return content;
 	return content.map(part => {
 		if (part.type === "image") return { ...part, data: "" };
@@ -318,7 +355,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 		const message = gemini ? adoptFactoryReplay(original, gemini, nativeReplay) : original;
 		if (message.role === "toolResult") {
 			const metadata = message.providerMetadata;
-			if (!metadata || sentScreenshotBytes(message, metadataWire) === undefined) {
+			if (metadata?.type !== "computer" || sentScreenshotBytes(message, metadataWire) === undefined) {
 				return {
 					...message,
 					content: measuredContent(message.content, stringArguments),
@@ -371,7 +408,11 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
  * budget and, where the host sets a `request-body-byte-limit`, what the request's other bytes leave of that limit.
  * Runs after URL/provider-file decoration: blocks the provider receives as references carry no inline bytes.
  */
-export function clampProviderContextImageBytes(context: Context, model: Model): Context {
+export function clampProviderContextImageBytes(
+	context: Context,
+	model: Model,
+	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
+): Context {
 	if (!model.input.includes("image")) return context;
 	const budgetedHost = reachesBudgetedHost(model);
 	const byteBudget = resolveInlineImageByteBudget(model, budgetedHost);
@@ -386,7 +427,11 @@ export function clampProviderContextImageBytes(context: Context, model: Model): 
 	const bodyLimit = resolveRequestBodyByteLimit(model, budgetedHost);
 	if (bodyLimit === undefined) {
 		if (inlineBytes <= byteBudget) return context;
-		return clampImages(context, { remainingDrops: 0, inlineBytes, byteBudget, model, metadataWire });
+		const target = Math.max(
+			0,
+			inlineBytes - steppedExcess(inlineBytes - byteBudget, byteBudget, evictionStepPercent),
+		);
+		return clampImages(context, { remainingDrops: 0, inlineBytes, byteBudget: target, model, metadataWire });
 	}
 	// Only what the other bytes leave of the body limit may hold images, whatever the image budget allows.
 	let imageRoom = bodyLimit - REQUEST_ENVELOPE_BYTES - otherRequestBytes(context, model, metadataWire);
@@ -398,7 +443,7 @@ export function clampProviderContextImageBytes(context: Context, model: Model): 
 		const state: ImageBudgetState = {
 			remainingDrops: 0,
 			inlineBytes,
-			byteBudget: budget,
+			byteBudget: Math.max(0, inlineBytes - steppedExcess(inlineBytes - budget, budget, evictionStepPercent)),
 			model,
 			metadataWire,
 			kept,
@@ -445,6 +490,10 @@ const IMAGE_DECODE_CACHE_MAX_ENTRIES = 512;
 const imageDecodeFailures = new LRUCache<string, string | null>({ max: IMAGE_DECODE_CACHE_MAX_ENTRIES });
 
 async function unreadableImageReason(image: ImageContent): Promise<string | null> {
+	// Fast-path unresolved blob references before the cache-key hash: decoding
+	// their text payload is meaningless, and the reason must say what the block
+	// actually is.
+	if (isUnresolvedBlobRef(image.data)) return "unresolved blob reference";
 	const key = `${image.mimeType}:${image.data.length}:${String(Bun.hash(image.data))}`;
 	const cached = imageDecodeFailures.get(key);
 	if (cached !== undefined) return cached;
@@ -491,12 +540,7 @@ function sendsInlineImageBytes(image: ImageContent, model: Model): boolean {
 				if (reference.id && model.api === "anthropic-messages") return false;
 				break;
 			case "google":
-				if (
-					reference.uri &&
-					(model.api === "google-generative-ai" ||
-						model.api === "google-gemini-cli" ||
-						model.api === "google-vertex")
-				) {
+				if (reference.uri && (model.api === "google-generative-ai" || model.api === "google-vertex")) {
 					return false;
 				}
 				break;
@@ -527,10 +571,10 @@ function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
 
 /** `undefined` when every image decodes, so callers can keep the original array. */
 async function replaceUnreadableContent(
-	content: readonly (TextContent | ImageContent)[],
+	content: readonly UserContentBlock[],
 	model: Model,
-): Promise<(TextContent | ImageContent)[] | undefined> {
-	let replaced: (TextContent | ImageContent)[] | undefined;
+): Promise<UserContentBlock[] | undefined> {
+	let replaced: UserContentBlock[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
 		if (part.type !== "image" || !sendsInlineImageBytes(part, model)) continue;
@@ -553,6 +597,12 @@ async function replaceUnreadableContent(
  */
 async function replaceUnreadableNativePart(part: unknown): Promise<Record<string, unknown> | undefined> {
 	if (!isRecord(part) || part.type !== "input_image") return undefined;
+	// `resolveImageDataUrl` leaves a bare `blob:sha256:` ref when the blob is
+	// missing. `inlineImageFromDataUri` only decodes `data:` URLs, so that
+	// replayed `image_url` would otherwise go to the provider unchanged.
+	if (typeof part.image_url === "string" && isUnresolvedBlobRef(part.image_url)) {
+		return { type: "input_text", text: `[image omitted: undecodable image data (unresolved blob reference)]` };
+	}
 	const image = inlineImageFromDataUri(part.image_url);
 	if (!image) return undefined;
 	const reason = await unreadableImageReason(image);
@@ -621,6 +671,9 @@ async function unreadableComputerScreenshotReason(
 	metadata: ToolResultProviderMetadata | undefined,
 ): Promise<string | null> {
 	if (metadata?.type !== "computer") return null;
+	if (typeof metadata.screenshot.image_url === "string" && isUnresolvedBlobRef(metadata.screenshot.image_url)) {
+		return "unresolved blob reference";
+	}
 	const image = inlineImageFromDataUri(metadata.screenshot.image_url);
 	return image ? await unreadableImageReason(image) : null;
 }

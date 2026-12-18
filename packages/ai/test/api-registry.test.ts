@@ -21,22 +21,14 @@ describe("custom API registry", () => {
 		);
 	});
 
-	test("unregisterCustomApis removes only matching source registrations", () => {
+	test("unregisters one source without losing the other, then clears all custom registrations", () => {
 		registerCustomApi("custom-a", streamSimple, "ext-a");
 		registerCustomApi("custom-b", streamSimple, "ext-b");
-
 		unregisterCustomApis("ext-a");
-
 		expect(getCustomApi("custom-a")).toBeUndefined();
-		expect(getCustomApi("custom-b")).toBeDefined();
-	});
-
-	test("clearCustomApis removes all custom APIs", () => {
+		expect(getCustomApi("custom-b")).toMatchObject({ streamSimple });
 		registerCustomApi("custom-a", streamSimple, "ext-a");
-		registerCustomApi("custom-b", streamSimple, "ext-b");
-
 		clearCustomApis();
-
 		expect(getCustomApi("custom-a")).toBeUndefined();
 		expect(getCustomApi("custom-b")).toBeUndefined();
 	});

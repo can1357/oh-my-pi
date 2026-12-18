@@ -1,7 +1,10 @@
 // oxlint-disable no-template-curly-in-string -- sample source-code strings intentionally contain literal placeholders.
 // Gallery fixtures for the filesystem tools (read, write, glob).
 import type { Usage } from "@oh-my-pi/pi-ai";
-import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
+import { USAGE_ITEMS, type UsageItem } from "../../modes/view-model/overlays/usage-row";
+import { printRows } from "../../ui/print-rows";
+import "../../ui/styles/transcript/read-group";
+import { ReadGroup, ReadGroupBlock } from "../../ui/transcript/read-group";
 import type { GalleryFixture, GalleryFixtureState, GalleryResult } from "./types";
 
 const readSnippet = [
@@ -57,17 +60,28 @@ const GROUPED_READ_USAGE: Usage = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+const ALL_USAGE_ITEMS: ReadonlySet<UsageItem> = new Set(USAGE_ITEMS);
+
+const RANGES_USAGE = {
+	usage: GROUPED_READ_USAGE,
+	durationMs: 4700,
+	ttftMs: 1900,
+	timestamp: new Date(2026, 6, 28, 21, 5, 52).getTime(),
+	items: ALL_USAGE_ITEMS,
+};
+
 function textResult(text: string, details?: unknown, isError?: boolean): GalleryResult {
 	return { content: [{ type: "text", text }], details, isError };
 }
 
-function addGroupedReadArgs(component: ReadToolGroupComponent): void {
+function addGroupedReadArgs(component: ReadGroup): void {
 	component.updateArgs({ path: groupedReadDelimitedPath }, "read-delimited");
 	component.updateArgs({ path: groupedReadRepeatedRanges }, "read-ranges");
 }
 
 function renderReadGroupFixtureState(state: GalleryFixtureState, width: number, expanded: boolean): readonly string[] {
-	const component = new ReadToolGroupComponent();
+	const component = new ReadGroup();
+	const render = (): readonly string[] => printRows(() => ReadGroupBlock({ group: component }), width);
 	component.setExpanded(expanded);
 
 	if (state === "streaming") {
@@ -80,24 +94,24 @@ function renderReadGroupFixtureState(state: GalleryFixtureState, width: number, 
 			},
 			"read-delimited",
 		);
-		return component.render(width);
+		return render();
 	}
 
 	addGroupedReadArgs(component);
-	if (state === "progress") return component.render(width);
+	if (state === "progress") return render();
 
 	component.updateResult(
 		textResult("Read three focused test ranges.", { displayReadTargets: groupedReadTargets }),
 		false,
 		"read-delimited",
 	);
-	component.attachUsage(
-		["read-delimited"],
-		GROUPED_READ_USAGE,
-		5300,
-		2200,
-		new Date(2026, 6, 28, 21, 5, 47).getTime(),
-	);
+	component.attachUsage(["read-delimited"], {
+		usage: GROUPED_READ_USAGE,
+		durationMs: 5300,
+		ttftMs: 2200,
+		timestamp: new Date(2026, 6, 28, 21, 5, 47).getTime(),
+		items: ALL_USAGE_ITEMS,
+	});
 
 	if (state === "error") {
 		component.updateResult(
@@ -105,19 +119,13 @@ function renderReadGroupFixtureState(state: GalleryFixtureState, width: number, 
 			false,
 			"read-ranges",
 		);
-		component.attachUsage(
-			["read-ranges"],
-			GROUPED_READ_USAGE,
-			4700,
-			1900,
-			new Date(2026, 6, 28, 21, 5, 52).getTime(),
-		);
-		return component.render(width);
+		component.attachUsage(["read-ranges"], RANGES_USAGE);
+		return render();
 	}
 
 	component.updateResult(textResult("Read four render.ts ranges."), false, "read-ranges");
-	component.attachUsage(["read-ranges"], GROUPED_READ_USAGE, 4700, 1900, new Date(2026, 6, 28, 21, 5, 52).getTime());
-	return component.render(width);
+	component.attachUsage(["read-ranges"], RANGES_USAGE);
+	return render();
 }
 
 export const fsFixtures: Record<string, GalleryFixture> = {

@@ -1,37 +1,23 @@
 /**
- * Regression tests for print-mode dispatched builtins that schedule model
- * turns (`/retry`) and for the `/stats` exclusion:
- *
- * - A `/retry`-started turn must get `promptTurn`'s pre-turn prep — MCP
- *   readiness binding and the strict `OMP_MCP_REQUIRE_READY` gate — BEFORE
- *   `session.retry()` schedules the continuation, or strict automation
- *   passes on a run it should fail and the retried turn streams without the
- *   tools turn one gets.
- * - `/retry` must hold the dispatch open until the retried turn streams
- *   (`keepTurnOpenUntilIdle`), or the next CLI message races the
- *   just-scheduled continuation.
- * - `/stats` stays undispatched: its in-process dashboard server cannot
- *   outlive the one-shot run, so the literal text reaches the model like
- *   every undispatched command.
+ * Print-mode dispatched builtins that schedule model turns:
+ * - `/retry` gets promptTurn's pre-turn prep (MCP readiness binding and the strict
+ *   `OMP_MCP_REQUIRE_READY` gate) BEFORE `session.retry()` schedules the continuation,
+ *   and holds the dispatch open until the retried turn streams.
+ * - `/stats` stays undispatched (its dashboard server cannot outlive a one-shot run).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
 
-interface RetryPrepSpies {
-	prompt: ReturnType<typeof vi.fn>;
-	retry: ReturnType<typeof vi.fn>;
-	refreshMCPTools: ReturnType<typeof vi.fn>;
-	waitForIdle: ReturnType<typeof vi.fn>;
-	order: string[];
-}
-
-function createMockSession(): { session: AgentSession; spies: RetryPrepSpies } {
+/** A session recording the order of prompt/retry/refreshMCPTools/waitForIdle calls. */
+function createMockSession() {
 	const order: string[] = [];
-	const spies: RetryPrepSpies = {
-		order,
+	const record = (name: string) =>
+		vi.fn(async () => {
+			order.push(name);
+		});
+	const spies = {
 		prompt: vi.fn(async (text: string) => {
 			order.push(`prompt:${text}`);
 		}),
@@ -39,55 +25,17 @@ function createMockSession(): { session: AgentSession; spies: RetryPrepSpies } {
 			order.push("retry");
 			return true;
 		}),
-		refreshMCPTools: vi.fn(async () => {
-			order.push("refreshMCPTools");
-		}),
-		waitForIdle: vi.fn(async () => {
-			order.push("waitForIdle");
-		}),
+		refreshMCPTools: record("refreshMCPTools"),
+		waitForIdle: record("waitForIdle"),
 	};
-	const session = {
-		state: { messages: [] },
-		getLastAssistantMessage: () => undefined,
-		settings: Settings.isolated(),
-		sessionManager: {
-			getCwd: () => "/tmp",
-			onPersistenceError: () => () => {},
-			onPersistenceNotice: () => () => {},
-		},
-		isStreaming: false,
-		subscribe: () => () => {},
-		prompt: spies.prompt,
-		retry: spies.retry,
-		refreshMCPTools: spies.refreshMCPTools,
-		waitForIdle: spies.waitForIdle,
-		disableStopTimeTodoReminders: () => {},
-		prepareForHeadlessAdvisorDrain: () => {},
-		setTextOutputCommitted: () => {},
-		waitForAdvisorCatchup: async () => true,
-		dispose: async () => {},
-	} as unknown as AgentSession;
-	return { session, spies };
-}
-
-function failingManager(): MCPManager {
-	return {
-		waitForStartup: async () => ({ pending: [], failed: [{ name: "srv", error: "boom" }] }),
-		getTools: () => [],
-	} as unknown as MCPManager;
+	return { session: fakePrintSession(spies), spies, order };
 }
 
 describe("print-mode dispatched builtins", () => {
-	let stderrOutput: string[];
-
+	let stdio: CapturedStdio;
 	beforeEach(() => {
-		stderrOutput = [];
-		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
-			stderrOutput.push(String(chunk));
-			return true;
-		}) as typeof process.stderr.write);
+		stdio = captureStdio();
 	});
-
 	afterEach(() => {
 		delete process.env.OMP_MCP_REQUIRE_READY;
 		vi.restoreAllMocks();
@@ -96,46 +44,32 @@ describe("print-mode dispatched builtins", () => {
 	it("refuses a /retry under the strict gate before session.retry() schedules the continuation", async () => {
 		process.env.OMP_MCP_REQUIRE_READY = "1";
 		const { session, spies } = createMockSession();
+		const mcpManager = {
+			waitForStartup: async () => ({ pending: [], failed: [{ name: "srv", error: "boom" }] }),
+			getTools: () => [],
+		} as unknown as MCPManager;
 
-		const exitCode = await runPrintMode(session, {
-			mode: "text",
-			messages: ["/retry"],
-			mcpManager: failingManager(),
-		});
-
-		// The strict gate refuses the turn /retry would schedule: reported,
-		// the command consumed unexecuted, exit non-zero.
-		expect(exitCode).toBe(1);
-		expect(stderrOutput.join("")).toContain("MCP servers not ready: srv");
-		// Readiness ran (waitForStartup + the tool binding), but the
-		// continuation was never scheduled.
+		expect(await runPrintMode(session, { mode: "text", messages: ["/retry"], mcpManager })).toBe(1);
+		expect(stdio.err()).toContain("MCP servers not ready: srv");
+		// Readiness ran, but the continuation was never scheduled.
 		expect(spies.refreshMCPTools).toHaveBeenCalledTimes(1);
 		expect(spies.retry).not.toHaveBeenCalled();
 		expect(spies.prompt).not.toHaveBeenCalled();
 	});
 
-	it("binds readiness before /retry and holds the dispatch open until the retried turn streams", async () => {
-		const { session, spies } = createMockSession();
-
-		const exitCode = await runPrintMode(session, { mode: "text", messages: ["/retry", "next question"] });
-
-		expect(exitCode).toBe(0);
+	it("holds the /retry dispatch open until the retried turn streams", async () => {
+		const { session, spies, order } = createMockSession();
+		expect(await runPrintMode(session, { mode: "text", messages: ["/retry", "next question"] })).toBe(0);
 		expect(spies.retry).toHaveBeenCalledTimes(1);
-		// The dispatch of /retry awaited idle before the next CLI message
-		// prompted, so the two never race.
-		expect(spies.order.indexOf("waitForIdle")).toBeGreaterThan(spies.order.indexOf("retry"));
-		expect(spies.order.indexOf("waitForIdle")).toBeLessThan(spies.order.indexOf("prompt:next question"));
+		expect(order.indexOf("waitForIdle")).toBeGreaterThan(order.indexOf("retry"));
+		expect(order.indexOf("waitForIdle")).toBeLessThan(order.indexOf("prompt:next question"));
 	});
 
 	it("leaves /stats undispatched so its literal text reaches the model", async () => {
 		const { session, spies } = createMockSession();
-
-		const exitCode = await runPrintMode(session, { mode: "text", messages: ["/stats"] });
-
-		// No dashboard launched in this one-shot process: the historic
-		// undispatched behavior prompts the model with the literal text.
-		expect(exitCode).toBe(0);
-		expect(spies.prompt).toHaveBeenCalledWith("/stats");
+		expect(await runPrintMode(session, { mode: "text", messages: ["/stats"] })).toBe(0);
+		expect(spies.prompt).toHaveBeenCalledTimes(1);
+		expect(spies.prompt.mock.calls[0]?.[0]).toBe("/stats");
 		expect(spies.retry).not.toHaveBeenCalled();
 	});
 });

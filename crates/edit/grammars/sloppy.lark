@@ -1,0 +1,20 @@
+// A file header must be followed by @@:find; past that, any row may be text,
+// blank or any header, and the payload may stop after any row. Text shares
+// every header's prefix, so a constrained sampler commits to `@@:find` before
+// it learns whether that row may end there: a header forbidden where text is
+// legal gets junk spliced onto it (`@@:find protocol????`), and a forbidden
+// stop loops body rows until the output budget runs out. The parser rejects
+// misplaced headers, empty anchors and insertions, and unanswered finds with a
+// message instead. pi-ai admits a trailing Codex closer row on the wire and
+// removes it before the parser sees the payload.
+start: section (LF section)*
+section: EDIT_HEADER LF FIND_HEADER (LF row?)*
+row: TEXT | FIND_HEADER | REPLACE_HEADER | INSERT_HEADER
+
+EDIT_HEADER: /@@:open [^\r\n]+/
+REPLACE_HEADER: "@@:rep" | "@@:repn"
+FIND_HEADER: "@@:find"
+INSERT_HEADER: "@@:before" | "@@:after"
+RESERVED: "@@:open"
+TEXT: /[^\r\n]+/ & ~(EDIT_HEADER | REPLACE_HEADER | FIND_HEADER | INSERT_HEADER | RESERVED)
+%import common.LF

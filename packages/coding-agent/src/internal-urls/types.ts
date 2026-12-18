@@ -13,33 +13,34 @@ import type {
 	ToolApprovalDecision,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { ShellFsDirEntry } from "@oh-my-pi/pi-natives";
 import type { Settings } from "../config/settings";
 import type { Rule } from "../capability/rule";
 import type { Skill } from "../extensibility/skills";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { LocalProtocolOptions } from "./local-protocol";
+import type { MCPElicitHandler } from "../mcp/types";
 import type { SessionEntry } from "../session/session-entries";
+import type { SessionStorage } from "../session/session-storage";
 import type { ToolSession } from "../tools";
-import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
-import type { ProcReadDetails, ProcWriteDetails } from "@oh-my-pi/pi-tui/tools/proc-render";
-import type { CfgReadDetails, CfgWriteDetails } from "@oh-my-pi/pi-tui/tools/cfg-render";
-import type { XdevRenderDispatch } from "@oh-my-pi/pi-tui/tools/xdev";
-import type { SchemeWriteScope } from "@oh-my-pi/pi-tui/tools/url-scheme-host";
+import type { ParsedSelector } from "../tools/read-selector";
+import type { CoordinationDetails } from "../tools/details/wait";
+import type { ProcReadDetails, ProcWriteDetails } from "../tools/details/proc-render";
+import type { CfgReadDetails, CfgWriteDetails } from "../tools/details/cfg-render";
+import type { SchemeWriteScope } from "./url-scheme";
 
 /** Render state and prewalk facts a handler write attaches to the `write` tool result. */
 export interface InternalWriteDetails {
 	message?: CoordinationDetails;
 	proc?: ProcWriteDetails;
 	cfg?: CfgWriteDetails;
-	xdev?: XdevRenderDispatch;
 	/** Absolute file the write landed in, for the transcript card's file link (conflict://). */
 	resolvedPath?: string;
 	/**
 	 * The write changed no files (process stdin, service mode), so the prewalk gate must not read
-	 * it as implementation work. Unlike {@link SchemeWritePolicy.cancels}, the plan-mode and
-	 * device-only gates still apply.
+	 * it as implementation work. Unlike {@link SchemeWritePolicy.cancels}, the plan-mode
+	 * gate still applies.
 	 */
 	touchesNoFiles?: true;
 }
@@ -49,7 +50,7 @@ export interface InternalWriteDetails {
  * default "Successfully wrote N bytes" result verbatim.
  */
 export interface InternalWriteResult {
-	content: Array<TextContent | ImageContent>;
+	content: UserContentBlock[];
 	details?: InternalWriteDetails;
 	isError?: boolean;
 	useless?: boolean;
@@ -61,13 +62,13 @@ export interface InternalWriteResult {
  *   returns; `read` routes located URLs through its filesystem pipeline (paging, images, sqlite, archives).
  * - `virtual`: content is rendered by the handler (it may still `locate` a backing file for search/bash).
  * - `remote`: content lives on another host or service; never locatable.
- * - `device`: session-bound control surface (processes, tool devices).
+ * - `device`: session-bound control surface (processes, replies to the user).
  */
 export type SchemeBacking = "file" | "virtual" | "remote" | "device";
 
 /**
  * Read-selector grammar after the URL.
- * - `lines`: any trailing `:<selector>` chain is a read selector (`artifact://3:raw:1-50`).
+ * - `lines`: any trailing `:<selector>` chain is a read selector (`local://3.log:raw:1-50`).
  * - `none`: never peel; the URL is passed through as written.
  * - `opaque`: server-defined URIs that may legitimately end in selector-shaped tails (mcp://).
  */
@@ -80,7 +81,8 @@ export interface SchemeWritePolicy {
 	 * - `file`: tools (`write`, `edit`, `ast_edit`) write the file {@link ProtocolHandler.locate}
 	 *   returns with `{ create: true }`; the handler has no `write` hook.
 	 * - `handler`: {@link ProtocolHandler.write} performs it (messages, stdin, settings, remote
-	 *   hosts, devices); file-editing tools refuse the URL even when it locates a backing file.
+	 *   hosts) for `write` and for bash redirects, which deliver a handle's bytes as one
+	 *   write on close; file-editing tools refuse the URL even when it locates a backing file.
 	 */
 	via: "file" | "handler";
 	/**
@@ -93,14 +95,26 @@ export interface SchemeWritePolicy {
 	scope: SchemeWriteScope;
 	/** Approval tier for `write`/`edit`/`ast_edit` targeting this URL. `session` is absent when approval is evaluated outside a tool session. */
 	tier(url: InternalUrl, content: string | undefined, session: ToolSession | undefined): ToolApprovalDecision;
-	/** Largest payload in UTF-8 bytes the scheme accepts; the shell refuses writes past it (EFBIG). Default: unbounded. */
-	maxBytes?: number;
+	/**
+	 * File-editing tools may patch this remote text through a local mirror, updating
+	 * existing files in place only: `edit` refuses creating, deleting, or moving such a
+	 * URL before its preview. Requires `via: "handler"`, `payload: "text"`, `backing:
+	 * "remote"`, and the handler's {@link ProtocolHandler.edit} hooks.
+	 */
+	edits?: "update";
 	/**
 	 * True when this URL's write only cancels background work (`proc://<id>/kill`), so it
-	 * passes the plan-mode and device-only gates like a `coordination`-scoped write. Approval
+	 * passes the plan-mode gate like a `coordination`-scoped write. Approval
 	 * still follows {@link SchemeWritePolicy.tier}.
 	 */
 	cancels?(url: InternalUrl): boolean;
+	/**
+	 * The local file a handler write of this URL rewrites (`conflict://3` splices the file block 3 lives in), so
+	 * `read` and `write` order batch calls on this URL with other calls on that file instead of running them side
+	 * by side and losing rewrites or reading stale blocks. `undefined` when the file is not known: the call then
+	 * waits for every earlier conflicting call of the batch.
+	 */
+	rewrites?(url: InternalUrl, session: ToolSession | undefined): string | undefined;
 }
 
 /**
@@ -116,15 +130,18 @@ export interface SchemeSpec {
 	pathAuthority?: true;
 	/** Default immutability of resolved resources; a resource may override it per URL. */
 	immutable: boolean;
-	/** Resources are session artifact storage (artifact://); located read pages skip the artifact spill. */
-	artifactStore?: true;
+	/**
+	 * Located read pages get the full line-scaled byte budget and never spill: the file is already
+	 * session storage (`local://N.log` spills) that selectors re-read, so a spill would only copy it.
+	 */
+	unspilledPages?: true;
 	/** Approval tier for reading/searching this scheme. Default `read`; ssh:// is `exec`. */
 	readTier?: ToolTier;
 	/** Read output bypasses result truncation limits (skill:// instructions). */
 	unbounded?: boolean;
 	/** Renderers may call `locate` to hyperlink these URLs: locate is local, cheap, never spawns or fetches. */
 	linkable?: boolean;
-	/** Transcript read cards collapse like plain files instead of expanding (xd://). */
+	/** Transcript read cards collapse like plain files instead of expanding (help://). */
 	compactTranscript?: boolean;
 	/** `read` peels a trailing `?q=<question>` as an image question (local://, attachment://); other schemes own their query. */
 	imageQuestion?: true;
@@ -158,30 +175,47 @@ export interface SchemeHost {
 	securityEnabled: boolean;
 	/** The user approves `cfg://` writes for this session (top-level TUI session). */
 	settingsApproval: boolean;
-	/** `out://` writes reach the user as transcript replies: `out.enabled` is on in the top-level TUI session. */
-	outReplies: boolean;
+	/** Advertise PID-qualified agent URLs and same-folder peer discovery. */
+	crossInstanceAgents?: boolean;
 	/** The session is a subagent: `agent://all` broadcasts are refused, so they go unadvertised. */
 	subagent: boolean;
+	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
+	agentMessaging?: boolean;
+	/** The session may read MCP resources; false (an agent with `mcp: none`) hides `mcp://`. Default: true. */
+	mcpUriAccess?: boolean;
 }
 
 /**
  * Raw resource payload returned by protocol handlers. The router defaults
  * `immutable` from {@link SchemeSpec.immutable}, so handlers set it only to
  * override the scheme default for a specific URL.
+ *
+ * `Content` is text for most handlers; a handler that can serve binary
+ * (`mcp://` blobs) resolves `InternalResource<string | Buffer>`, which is also
+ * what {@link ProtocolHandler.resolve} and the router return.
  */
-export interface InternalResource {
+export interface InternalResource<Content extends string | Buffer = string> {
 	/** Canonical URL that was resolved */
 	url: string;
-	/** Resolved text content */
-	content: string;
-	/** MIME type: text/markdown, application/json, or text/plain */
-	contentType: "text/markdown" | "application/json" | "text/plain";
+	/**
+	 * Resolved text, or the raw bytes of a binary resource. `read` treats bytes
+	 * like a file of the same name and type (image, document, binary notice);
+	 * byte-oriented consumers (the bash URL filesystem) take them verbatim.
+	 */
+	content: Content;
+	/**
+	 * MIME type: text/markdown, application/json, or text/plain for text; the
+	 * reported type of byte `content` (`application/pdf`), when known.
+	 */
+	contentType: string;
 	/** Content size in bytes */
 	size?: number;
 	/** Underlying filesystem path (for debugging, not exposed to agent) */
 	sourcePath?: string;
 	/** First source-file line of an excerpt; selectors remain relative to `content`. */
 	sourceStartLine?: number;
+	/** A handler applied the requested selector to a live, absolute line address space. */
+	linePage?: { totalLines: number };
 	/** Additional notes about resolution */
 	notes?: string[];
 	/** Structured snapshots used only for transcript rendering. */
@@ -264,8 +298,12 @@ export interface InternalUrl extends URL {
  * happens to be registered first in the global `AgentRegistry`.
  */
 export interface ResolveContext {
+	/** A line-indexed device can page at the source instead of materializing its entire contents. */
+	linePage?: { selector: ParsedSelector; maxLines: number; numbered: boolean };
 	/** Working directory of the calling session. */
 	cwd?: string;
+	/** Session-selected child checkout for implicit repository URLs; absence means use `cwd`. */
+	activeRepoRoot?: string;
 	/**
 	 * Calling session's session file. Handlers that resolve agent ids which may
 	 * be parked (`history://<id>`, `agent://<id>`) refresh the caller's
@@ -275,6 +313,8 @@ export interface ResolveContext {
 	 * file: those handlers keep their existing in-memory behavior.
 	 */
 	sessionFile?: string;
+	/** Backend of the caller's session transcript and its task transcripts. */
+	sessionStorage?: SessionStorage;
 	/**
 	 * Calling session's stable session-manager id. Sessions that have no
 	 * session file yet (SDK, embedded, `-p`) are only addressable by this id,
@@ -282,18 +322,18 @@ export interface ResolveContext {
 	 * as a second exact identity alongside {@link sessionFile}.
 	 */
 	sessionId?: string;
-	/**
-	 * Source artifacts dir of a seance caller (editor completion binding).
-	 * History completions may use this scalar without constructing a tool
-	 * session; tool resolution reads {@link session}.seanceSourceArtifactsDir.
-	 */
-	seanceSourceArtifactsDir?: string;
 	/** Registry that owns the calling session; defaults to the process-wide registry. */
 	agentRegistry?: AgentRegistryApi;
 	/** Settings of the calling session (used by `issue://`/`pr://` for cache TTLs). */
 	settings?: Settings;
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
+	/**
+	 * Puts an MCP server's elicitation to the user while `mcp://` reads the
+	 * resource. Only a caller that can show the user a form sets it; without it
+	 * the read declares no elicitation.
+	 */
+	elicit?: MCPElicitHandler;
 	/**
 	 * Whether experimental context-management resources are enabled for this
 	 * caller. This is passed explicitly so resource resolution cannot infer a
@@ -331,7 +371,7 @@ export interface ResolveContext {
 	 */
 	rules?: readonly Rule[];
 	/**
-	 * Calling tool session. Session-bound schemes (`proc://`, `xd://`) require it
+	 * Calling tool session. Session-bound schemes (`proc://`) require it
 	 * and throw when it is absent.
 	 */
 	session?: ToolSession;
@@ -357,10 +397,10 @@ export interface WriteContext {
 	localProtocolOptions?: LocalProtocolOptions;
 	/**
 	 * Calling tool session. Session-bound writes (`agent://` messages,
-	 * `proc://` stdin/stop/mode, `xd://` devices) require it and throw when it is absent.
+	 * `proc://` stdin/stop/mode) require it and throw when it is absent.
 	 */
 	session?: ToolSession;
-	/** The `write` tool call dispatching this write; device dispatch (`xd://`) forwards it to the wrapped tool. */
+	/** The tool call dispatching this write (`write`, or a bash command redirecting into the URL). */
 	toolCall?: {
 		id: string;
 		onUpdate?: AgentToolUpdateCallback;
@@ -369,7 +409,61 @@ export interface WriteContext {
 }
 
 /**
- * Handler for a specific internal URL scheme (e.g., agent://, memory://, skill://, xd://).
+ * Where a remote file an edit targets lives: the destination its URL resolved
+ * to and the absolute path there (together the mirror's key), plus the canonical
+ * URL `read` shows in its tag and `edit` writes back through.
+ */
+export interface RemoteEditLocation {
+	/** `scheme://authority/<absolute path>`, the authority as written. */
+	url: string;
+	/**
+	 * Identity of the resolved destination (host, account, port, key), so one
+	 * URL that resolves to different hosts (per-project aliases) never shares a mirror,
+	 * and spellings that resolve to one destination (`Prod`, `prod`) always do.
+	 */
+	target: string;
+	/** Absolute path of the file on {@link target}. */
+	path: string;
+}
+
+/** Remote text fetched for an edit. */
+export interface RemoteEditSource extends RemoteEditLocation {
+	content: string;
+	/** Checksum of exactly the fetched bytes; {@link RemoteEditHooks.update} writes only while the file still matches it. */
+	checksum: string;
+}
+
+/**
+ * Hooks for remote text that `edit` patches through a local mirror
+ * (`spec.write.edits`). The mirror is keyed by the {@link RemoteEditLocation},
+ * so every spelling of one remote file shares its mirror and snapshot tag.
+ */
+export interface RemoteEditHooks {
+	/**
+	 * The file's {@link RemoteEditLocation}. With `localOnly`, never touches the
+	 * remote host and returns `undefined` when the answer would need it (a
+	 * home-relative path whose HOME is not cached yet).
+	 */
+	locate(
+		url: InternalUrl,
+		context?: ResolveContext,
+		options?: { localOnly?: boolean },
+	): Promise<RemoteEditLocation | undefined>;
+	/**
+	 * Fetch an existing regular file's text for an edit. Refuses a symbolic link
+	 * (naming it), a directory, a special file, binary content, and a missing
+	 * path (`RemoteEditMissingError`).
+	 */
+	fetch(url: InternalUrl, context?: ResolveContext): Promise<RemoteEditSource>;
+	/**
+	 * Replace the file's text in one remote operation, only while its bytes still
+	 * match `checksum` (`RemoteEditConflictError` otherwise; nothing is written).
+	 */
+	update(url: InternalUrl, content: string, checksum: string, context?: WriteContext): Promise<void>;
+}
+
+/**
+ * Handler for a specific internal URL scheme (e.g., agent://, memory://, skill://).
  */
 export interface ProtocolHandler {
 	/** The scheme this handler processes (without trailing ://) */
@@ -386,7 +480,7 @@ export interface ProtocolHandler {
 	 *   preference to global state.
 	 * @throws Error with user-friendly message if resolution fails
 	 */
-	resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource>;
+	resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>>;
 	/**
 	 * Handler-owned write hook: present exactly when `spec.write.via` is
 	 * `"handler"` (the router enforces this at registration). The write tool
@@ -397,6 +491,8 @@ export interface ProtocolHandler {
 	 * N bytes" result and may carry transcript-only display details.
 	 */
 	write?(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult | void>;
+	/** Mirror-edit hooks: present exactly when `spec.write.edits` is set (the router enforces this at registration). */
+	readonly edit?: RemoteEditHooks;
 	/**
 	 * Optional autocomplete hook. Returns candidate completions for the
 	 * host/path portion of a `scheme://` URL while the user composes a prompt.
@@ -448,7 +544,7 @@ export interface ProtocolHandler {
 	/**
 	 * Sub-path, query and limit grammar the {@link promptDoc} line leaves out
 	 * (rendered from `prompts/internal-urls/<scheme>-reference.md`), served on demand
-	 * at `xd://read/urls`. Reads cheap process facts only; `undefined` omits the scheme.
+	 * at `help://read/urls`. Reads cheap process facts only; `undefined` omits the scheme.
 	 */
 	promptReference?(): string | undefined;
 }

@@ -78,17 +78,10 @@ function spawnHelper(args: string[], env?: Record<string, string | undefined>): 
 
 afterEach(async () => {
 	for (const child of liveChildren.splice(0)) {
-		try {
-			child.kill("SIGKILL");
-			await child.exited;
-		} catch {
-			// Already gone.
-		}
+		child.kill("SIGKILL");
+		await child.exited;
 	}
-	while (cleanupDirs.length > 0) {
-		const dir = cleanupDirs.pop();
-		if (dir) await fs.rm(dir, { recursive: true, force: true });
-	}
+	for (const dir of cleanupDirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
 
 describe("collab host registry (two-process smoke)", () => {
@@ -105,19 +98,20 @@ describe("collab host registry (two-process smoke)", () => {
 		expect(hosts).toHaveLength(1);
 		expect(hosts[0]).toMatchObject({ instanceId, pid: child.pid, sessionId: `session-${marker}` });
 		expect(hosts[0]).not.toHaveProperty("url");
-		expect(JSON.stringify(hosts)).not.toContain(`https://collab.example/control/${marker}`);
-		expect(JSON.stringify(hosts)).not.toContain(`https://collab.example/view/${marker}`);
+		for (const access of ["control", "view"]) {
+			expect(JSON.stringify(hosts)).not.toContain(`https://collab.example/${access}/${marker}`);
+		}
 
 		// SIGKILL cannot run shutdown hooks; the next list must prune the endpoint.
 		child.kill("SIGKILL");
 		await child.exited;
 
-		const pruned = await waitUntil(async () => {
-			const remaining = await listCollabHosts({ dir });
-			if (remaining.length !== 0) return false;
-			const entries = await fs.readdir(dir);
-			return !entries.some(name => name.endsWith(".json"));
-		}, CLEANUP_TIMEOUT_MS);
+		const pruned = await waitUntil(
+			async () =>
+				(await listCollabHosts({ dir })).length === 0 &&
+				!(await fs.readdir(dir)).some(name => name.endsWith(".json")),
+			CLEANUP_TIMEOUT_MS,
+		);
 		expect(pruned).toBe(true);
 	}, 40_000);
 
@@ -136,10 +130,7 @@ describe("collab host registry (two-process smoke)", () => {
 			OMP_SMOKE_MARKER: marker,
 			OMP_SMOKE_INSTANCE_ID: instanceId,
 		};
-		delete env.PI_CONFIG_DIR;
-		delete env.PI_PROFILE;
-		delete env.OMP_PROFILE;
-		delete env.PI_CODING_AGENT_DIR;
+		for (const key of ["PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE", "PI_CODING_AGENT_DIR"]) delete env[key];
 
 		const { child, stderr } = spawnHelper([], env);
 		const ready = await readUntil(child.stdout, "READY", READY_TIMEOUT_MS);
@@ -170,8 +161,7 @@ describe("collab host registry (two-process smoke)", () => {
 		expect(listJson.hosts).toHaveLength(1);
 		expect(listJson.hosts[0]).toMatchObject({ instanceId, pid: child.pid });
 		expect(listJson.hosts[0]).not.toHaveProperty("url");
-		expect(listed.stdout).not.toContain(controlUrl);
-		expect(listed.stdout).not.toContain(viewUrl);
+		for (const url of [controlUrl, viewUrl]) expect(listed.stdout).not.toContain(url);
 
 		const control = await runCli(["link", instanceId, "--json"]);
 		expect({ code: control.code, stderr: control.stderr }).toEqual({ code: 0, stderr: "" });
@@ -185,10 +175,11 @@ describe("collab host registry (two-process smoke)", () => {
 		const view = await runCli(["link", String(child.pid), "--view"]);
 		expect(view).toEqual({ code: 0, stdout: `${viewUrl}\n`, stderr: "" });
 
-		const missing = await runCli(["link", "missing-host"]);
-		expect(missing.code).toBe(1);
-		expect(missing.stdout).toBe("");
-		expect(missing.stderr).toMatch(/^error: [^\n]*missing-host\n$/);
+		expect(await runCli(["link", "missing-host"])).toEqual({
+			code: 1,
+			stdout: "",
+			stderr: expect.stringMatching(/^error: [^\n]*missing-host\n$/),
+		});
 
 		// SIGTERM allows clean withdrawal, unlike the crash path above. Windows cannot deliver a
 		// catchable SIGTERM (kill() terminates the process), so there only crash pruning applies.

@@ -109,8 +109,30 @@
 				"clientOmit": []
 			},
 			{
+				"name": "abort_and_deliver_queue",
+				"doc": "Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.",
+				"params": null,
+				"result": "AbortAndDeliverQueueResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "resume",
+				"doc": "Continue the agent (the TUI's `.`/`c` shortcut), interrupting a running turn first; queued input continues the run in place of the continue directive. Acknowledged once the continuation is under way.",
+				"params": null,
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "new_session",
-				"doc": "Start a new session.",
+				"doc": "Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.",
 				"params": "NewSessionParams",
 				"result": "CancellationResult",
 				"nullable": false,
@@ -120,8 +142,19 @@
 				"clientOmit": []
 			},
 			{
+				"name": "clear_context",
+				"doc": "Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.",
+				"params": null,
+				"result": "ClearContextResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "open_session",
-				"doc": "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
+				"doc": "Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
 				"params": "OpenSessionParams",
 				"result": "OpenSessionResult",
 				"nullable": false,
@@ -321,7 +354,7 @@
 			},
 			{
 				"name": "live_start",
-				"doc": "Start a live voice session bound to this session; returns the voice in use.",
+				"doc": "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 				"params": "LiveStartParams",
 				"result": "LiveStartResult",
 				"nullable": false,
@@ -414,6 +447,17 @@
 				"result": "GetAvailableModelsResult",
 				"nullable": false,
 				"unwrap": "models",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_model_picker",
+				"doc": "Model picker rows ordered and ranked as omp's session model picker shows them; a query starting with `@` lists quick roles.",
+				"params": "GetModelPickerParams",
+				"result": "ModelPickerResult",
+				"nullable": false,
+				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
@@ -596,7 +640,7 @@
 			},
 			{
 				"name": "switch_session",
-				"doc": "Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
+				"doc": "Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
 				"params": "SwitchSessionParams",
 				"result": "CancellationResult",
 				"nullable": false,
@@ -761,7 +805,7 @@
 			},
 			{
 				"name": "logout",
-				"doc": "Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies.",
+				"doc": "Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless).",
 				"params": "LogoutParams",
 				"result": "LogoutResult",
 				"nullable": false,
@@ -946,6 +990,40 @@
 			"description": "Inline image; also the shape hosts send with prompts.",
 			"x-open": true
 		},
+		"AudioContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "audio"
+				},
+				"data": {
+					"type": "string",
+					"description": "Base64-encoded audio bytes."
+				},
+				"mimeType": {
+					"type": "string"
+				},
+				"format": {
+					"type": "string"
+				},
+				"sampleRate": {
+					"type": "number"
+				},
+				"durationSeconds": {
+					"type": "number"
+				},
+				"sourcePath": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"data",
+				"mimeType"
+			],
+			"description": "Inline audio attachment carried in user or tool-result messages.",
+			"x-open": true
+		},
 		"ToolCall": {
 			"type": "object",
 			"properties": {
@@ -1039,6 +1117,9 @@
 				},
 				{
 					"$ref": "#/$defs/ImageContent"
+				},
+				{
+					"$ref": "#/$defs/AudioContent"
 				}
 			]
 		},
@@ -1158,6 +1239,19 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"aiu": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				},
+				"aiuMissing": {
+					"type": "boolean",
+					"description": "The model reports AI credits and this call's billing frame never arrived."
+				},
+				"tokensMissing": {
+					"type": "boolean",
+					"description": "The provider reported no token counts: they and `cost` are unknown, not zero."
 				}
 			},
 			"required": [
@@ -1374,6 +1468,9 @@
 				},
 				"useless": {
 					"type": "boolean"
+				},
+				"noop": {
+					"type": "boolean"
 				}
 			},
 			"required": [
@@ -1499,6 +1596,9 @@
 				"details": {},
 				"attribution": {
 					"$ref": "#/$defs/Attribution"
+				},
+				"excludeFromContext": {
+					"type": "boolean"
 				}
 			},
 			"required": [
@@ -2041,7 +2141,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string"
 		},
@@ -2054,7 +2155,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "Thinking selector; `inherit` defers to a higher-level selector."
@@ -2069,7 +2171,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"type": "string",
 			"description": "User-configured thinking selector, including automatic selection."
@@ -2436,7 +2539,7 @@
 				},
 				"liveSteered": {
 					"type": "integer",
-					"description": "Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.",
+					"description": "Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.",
 					"default": 0
 				}
 			},
@@ -2444,7 +2547,7 @@
 				"steering",
 				"followUp"
 			],
-			"description": "Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`."
+			"description": "Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."
 		},
 		"ToolDescriptor": {
 			"type": "object",
@@ -2623,6 +2726,53 @@
 			],
 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
 		},
+		"AdvisorStatus": {
+			"enum": [
+				"running",
+				"paused",
+				"quota_exhausted",
+				"error",
+				"no_model"
+			],
+			"type": "string",
+			"description": "`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."
+		},
+		"AdvisorModel": {
+			"type": "object",
+			"properties": {
+				"provider": {
+					"type": "string"
+				},
+				"id": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"provider",
+				"id"
+			],
+			"description": "The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."
+		},
+		"AdvisorInfo": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"$ref": "#/$defs/AdvisorStatus"
+				},
+				"model": {
+					"$ref": "#/$defs/AdvisorModel",
+					"description": "The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."
+				}
+			},
+			"required": [
+				"name",
+				"status"
+			],
+			"description": "One configured advisor: its name, runtime status, and resolved model."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -2634,6 +2784,17 @@
 				},
 				"thinkingLevel": {
 					"$ref": "#/$defs/ThinkingLevel"
+				},
+				"configuredThinkingLevel": {
+					"$ref": "#/$defs/ConfiguredThinkingLevel",
+					"description": "The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`."
+				},
+				"thinkingLevels": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ConfiguredThinkingLevel"
+					},
+					"description": "Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts."
 				},
 				"isStreaming": {
 					"type": "boolean",
@@ -2655,6 +2816,13 @@
 					"$ref": "#/$defs/InterruptMode",
 					"default": "immediate"
 				},
+				"continueShortcuts": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`."
+				},
 				"sessionFile": {
 					"type": "string"
 				},
@@ -2671,6 +2839,25 @@
 				},
 				"fastModeActive": {
 					"type": "boolean",
+					"default": false
+				},
+				"planModeEnabled": {
+					"type": "boolean",
+					"description": "Plan mode is on; `/plan on` and `/plan off` switch it.",
+					"default": false
+				},
+				"fastModeSupported": {
+					"type": "boolean",
+					"description": "Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."
+				},
+				"extendedContextEnabled": {
+					"type": "boolean",
+					"description": "Larger context windows are on (`/extended-context`).",
+					"default": false
+				},
+				"computerActive": {
+					"type": "boolean",
+					"description": "Computer use is loaded in this session (`/computer`).",
 					"default": false
 				},
 				"slowModeSupported": {
@@ -2690,6 +2877,19 @@
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState",
 					"description": "Usage-limit stage of the active model's account; absent outside wrap-up and low priority."
+				},
+				"advisorEnabled": {
+					"type": "boolean",
+					"description": "The advisor setting is on for this session, even when no advisor model resolved.",
+					"default": false
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AdvisorInfo"
+					},
+					"description": "Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+					"default": []
 				},
 				"tokensPerSecond": {
 					"anyOf": [
@@ -2712,7 +2912,7 @@
 				},
 				"hasPendingAsyncWork": {
 					"type": "boolean",
-					"description": "Background jobs or deliveries can still inject a follow-up and wake the session.",
+					"description": "Background jobs, their deliveries, child agents or queued peer messages can still wake the session.",
 					"default": false
 				},
 				"isSettled": {
@@ -2771,6 +2971,39 @@
 				"sessionId"
 			]
 		},
+		"PublishedShellJob": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"token": {
+					"type": "integer"
+				},
+				"label": {
+					"type": "string"
+				},
+				"observeOnly": {
+					"type": "boolean"
+				},
+				"streams": {
+					"type": "boolean"
+				},
+				"pid": {
+					"type": "integer"
+				},
+				"deadlineAt": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"id",
+				"token",
+				"label",
+				"observeOnly",
+				"streams"
+			]
+		},
 		"BashResult": {
 			"type": "object",
 			"properties": {
@@ -2795,11 +3028,22 @@
 				"outputBytes": {
 					"type": "integer"
 				},
+				"backgroundJobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/PublishedShellJob"
+					},
+					"description": "Jobs the command left running, independent of its own exit code."
+				},
 				"exitCode": {
 					"type": "integer"
 				},
 				"timedOut": {
 					"type": "boolean"
+				},
+				"outputIncomplete": {
+					"type": "boolean",
+					"description": "The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."
 				},
 				"artifactId": {
 					"type": "string"
@@ -2844,6 +3088,18 @@
 				"workingDir": {
 					"type": "string"
 				},
+				"movedCwd": {
+					"type": "boolean",
+					"description": "The command ended in another directory than it started in; the next command starts in its own cwd."
+				},
+				"errexit": {
+					"type": "boolean",
+					"description": "The command ended with `set -e` on; the next command starts with it off."
+				},
+				"exited": {
+					"type": "boolean",
+					"description": "The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."
+				},
 				"images": {
 					"type": "array",
 					"items": {
@@ -2855,6 +3111,10 @@
 					"properties": {},
 					"additionalProperties": {},
 					"description": "The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."
+				},
+				"fork": {
+					"$ref": "#/$defs/ShellForkOutcome",
+					"description": "Set when the command overlapped another one on the session's persistent shell and ran in a fork of it."
 				}
 			},
 			"required": [
@@ -2865,6 +3125,23 @@
 				"totalBytes",
 				"outputLines",
 				"outputBytes"
+			]
+		},
+		"ShellForkOutcome": {
+			"type": "object",
+			"properties": {
+				"carried": {
+					"type": "boolean",
+					"description": "What the command set carried back into the session's shell; `false`: it stayed in the fork."
+				},
+				"jobs": {
+					"type": "boolean",
+					"description": "It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them."
+				}
+			},
+			"required": [
+				"carried",
+				"jobs"
 			]
 		},
 		"LineRange": {
@@ -2926,6 +3203,101 @@
 				"summary",
 				"firstKeptEntryId",
 				"tokensBefore"
+			]
+		},
+		"ModelPickerRole": {
+			"type": "object",
+			"properties": {
+				"role": {
+					"type": "string"
+				},
+				"label": {
+					"type": "string",
+					"description": "The role's display tag."
+				},
+				"auto": {
+					"type": "boolean",
+					"description": "Auto-selected: the role has no configured model."
+				}
+			},
+			"required": [
+				"role",
+				"label"
+			],
+			"description": "A role a model holds, as picker rows chip it."
+		},
+		"ModelPickerRow": {
+			"type": "object",
+			"properties": {
+				"provider": {
+					"type": "string"
+				},
+				"id": {
+					"type": "string"
+				},
+				"name": {
+					"type": "string"
+				},
+				"role": {
+					"type": "string",
+					"description": "The quick role this row applies (`@` search); pass it to `set_model`."
+				},
+				"roles": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ModelPickerRole"
+					},
+					"description": "Visible roles the model holds, built-in order first."
+				},
+				"thinking": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ConfiguredThinkingLevel"
+					},
+					"description": "Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick."
+				},
+				"thinkingLevel": {
+					"$ref": "#/$defs/ConfiguredThinkingLevel",
+					"description": "Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry."
+				},
+				"overContext": {
+					"type": "boolean",
+					"description": "The session's context exceeds the model's window."
+				},
+				"current": {
+					"type": "boolean",
+					"description": "The session runs this row: its model, or under `@` its active quick role."
+				}
+			},
+			"required": [
+				"provider",
+				"id",
+				"name"
+			],
+			"description": "One row of omp's session model picker."
+		},
+		"ModelPickerResult": {
+			"type": "object",
+			"properties": {
+				"rows": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ModelPickerRow"
+					}
+				},
+				"recent": {
+					"type": "integer",
+					"description": "Leading rows that are recently used or role-held (the picker's Recent block); 0 when there is no such split."
+				},
+				"total": {
+					"type": "integer",
+					"description": "Matching rows before `limit`."
+				}
+			},
+			"required": [
+				"rows",
+				"recent",
+				"total"
 			]
 		},
 		"ModelCycleResult": {
@@ -3030,10 +3402,17 @@
 				"text": {
 					"type": "string"
 				},
+				"richText": {},
 				"images": {
 					"type": "array",
 					"items": {
 						"$ref": "#/$defs/ImageContent"
+					}
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
 					}
 				}
 			},
@@ -3171,6 +3550,23 @@
 				"acuCost"
 			]
 		},
+		"SessionAiu": {
+			"type": "object",
+			"properties": {
+				"nano": {
+					"type": "number",
+					"description": "Reported charge in nano-AIU (1e9 = 1 AI credit)."
+				},
+				"unknownCalls": {
+					"type": "integer",
+					"description": "Calls whose billing frame never arrived; positive makes `nano` a lower bound."
+				}
+			},
+			"required": [
+				"nano",
+				"unknownCalls"
+			]
+		},
 		"SessionStats": {
 			"type": "object",
 			"properties": {
@@ -3206,6 +3602,14 @@
 				},
 				"credits": {
 					"$ref": "#/$defs/SessionCredits"
+				},
+				"tokensMissingCalls": {
+					"type": "integer",
+					"description": "Calls whose provider reported no token counts: `tokens` and `cost` undercount them."
+				},
+				"aiu": {
+					"$ref": "#/$defs/SessionAiu",
+					"description": "Server-reported AI credits of the session and its subagent tree."
 				},
 				"routedModels": {
 					"type": "object",
@@ -3623,6 +4027,10 @@
 				},
 				"active": {
 					"type": "boolean"
+				},
+				"connection": {
+					"$ref": "#/$defs/LogoutAccountConnection",
+					"description": "Present when signing out can also disconnect the account at the provider."
 				}
 			},
 			"required": [
@@ -3634,6 +4042,37 @@
 				"active"
 			],
 			"description": "A stored credential `logout` can remove; `active` marks credentials the session may be using."
+		},
+		"LogoutAccountConnection": {
+			"type": "object",
+			"properties": {
+				"disconnectLabel": {
+					"type": "string",
+					"description": "Label for the action that disconnects the account at the provider."
+				},
+				"manage": {
+					"$ref": "#/$defs/LogoutAccountLink",
+					"description": "Provider page where the connection can be managed."
+				}
+			},
+			"required": [
+				"disconnectLabel"
+			]
+		},
+		"LogoutAccountLink": {
+			"type": "object",
+			"properties": {
+				"label": {
+					"type": "string"
+				},
+				"url": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"label",
+				"url"
+			]
 		},
 		"HandoffResult": {
 			"type": "object",
@@ -3667,6 +4106,8 @@
 				"remote",
 				"handoff",
 				"shake",
+				"spotlight",
+				"smolscan",
 				"snapcompact"
 			],
 			"type": "string"
@@ -3675,6 +4116,13 @@
 			"enum": [
 				"streaming",
 				"idle"
+			],
+			"type": "string"
+		},
+		"CacheWarmingMethod": {
+			"enum": [
+				"prewarm",
+				"replay"
 			],
 			"type": "string"
 		},
@@ -4005,7 +4453,7 @@
 			"required": [
 				"type"
 			],
-			"description": "A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted."
+			"description": "A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle."
 		},
 		"ManualCompactionEndEvent": {
 			"type": "object",
@@ -4106,6 +4554,9 @@
 				"phase": {
 					"$ref": "#/$defs/CacheWarmingPhase"
 				},
+				"method": {
+					"$ref": "#/$defs/CacheWarmingMethod"
+				},
 				"provider": {
 					"type": "string"
 				},
@@ -4116,6 +4567,7 @@
 			"required": [
 				"type",
 				"phase",
+				"method",
 				"provider",
 				"model"
 			],
@@ -4129,6 +4581,9 @@
 				},
 				"phase": {
 					"$ref": "#/$defs/CacheWarmingPhase"
+				},
+				"method": {
+					"$ref": "#/$defs/CacheWarmingMethod"
 				},
 				"provider": {
 					"type": "string"
@@ -4151,6 +4606,7 @@
 			"required": [
 				"type",
 				"phase",
+				"method",
 				"provider",
 				"model",
 				"outcome"
@@ -4245,6 +4701,38 @@
 			"required": [
 				"type"
 			]
+		},
+		"AdvisorCatchupStartEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_start"
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Named advisors being waited on; the default advisor is not listed."
+				}
+			},
+			"required": [
+				"type",
+				"advisors"
+			],
+			"description": "The primary loop is parked at a turn boundary until its advisors catch up on review."
+		},
+		"AdvisorCatchupEndEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_end"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "The wait announced by the matching `advisor_catchup_start` ended."
 		},
 		"TtsrTriggeredEvent": {
 			"type": "object",
@@ -4410,7 +4898,7 @@
 				},
 				"liveSteered": {
 					"type": "integer",
-					"description": "Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.",
+					"description": "Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.",
 					"default": 0
 				}
 			},
@@ -4497,6 +4985,12 @@
 				},
 				{
 					"$ref": "#/$defs/AdvisorYieldedEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupStartEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupEndEvent"
 				},
 				{
 					"$ref": "#/$defs/TtsrTriggeredEvent"
@@ -5026,6 +5520,10 @@
 				},
 				"record": {
 					"$ref": "#/$defs/BtwHistoryRecord"
+				},
+				"inject": {
+					"type": "string",
+					"description": "Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."
 				}
 			},
 			"required": [
@@ -5224,6 +5722,22 @@
 					"type": "integer",
 					"description": "Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."
 				},
+				"approval": {
+					"type": "boolean",
+					"description": "The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."
+				},
+				"toolCallId": {
+					"type": "string",
+					"description": "On a tool approval: the id of the tool call it gates."
+				},
+				"parentToolCallId": {
+					"type": "string",
+					"description": "On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."
+				},
+				"planFilePath": {
+					"type": "string",
+					"description": "Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."
+				},
 				"timeout": {
 					"type": "integer"
 				}
@@ -5356,6 +5870,33 @@
 				"questions"
 			],
 			"description": "Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it."
+		},
+		"FormUiRequest": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_request"
+				},
+				"id": {
+					"type": "string"
+				},
+				"method": {
+					"const": "form"
+				},
+				"html": {
+					"type": "string"
+				},
+				"timeout": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"method",
+				"html"
+			],
+			"description": "The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required."
 		},
 		"CancelUiRequest": {
 			"type": "object",
@@ -5559,6 +6100,9 @@
 					"$ref": "#/$defs/AskUiRequest"
 				},
 				{
+					"$ref": "#/$defs/FormUiRequest"
+				},
+				{
 					"$ref": "#/$defs/CancelUiRequest"
 				},
 				{
@@ -5665,7 +6209,7 @@
 				"id",
 				"cancelled"
 			],
-			"description": "Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers)."
+			"description": "Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers, a `form` its defaults)."
 		},
 		"AnswersUiResponse": {
 			"type": "object",
@@ -5690,6 +6234,29 @@
 			],
 			"description": "Answers an `ask` request: one `AskAnswer` per question, in question order."
 		},
+		"DataUiResponse": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_response"
+				},
+				"id": {
+					"type": "string"
+				},
+				"data": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {},
+					"description": "Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted)."
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"data"
+			],
+			"description": "Answers a `form` request with the submitted form data."
+		},
 		"ExtensionUiResponse": {
 			"anyOf": [
 				{
@@ -5703,6 +6270,9 @@
 				},
 				{
 					"$ref": "#/$defs/AnswersUiResponse"
+				},
+				{
+					"$ref": "#/$defs/DataUiResponse"
 				}
 			],
 			"description": "Host reply to an extension UI request; variants share `type` and differ by their payload key."
@@ -5769,6 +6339,9 @@
 					"type": "boolean"
 				},
 				"useless": {
+					"type": "boolean"
+				},
+				"noop": {
 					"type": "boolean"
 				},
 				"providerMetadata": {
@@ -6261,18 +6834,46 @@
 				"message"
 			]
 		},
+		"AbortAndDeliverQueueResult": {
+			"type": "object",
+			"properties": {
+				"aborted": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"aborted"
+			]
+		},
 		"NewSessionParams": {
 			"type": "object",
 			"properties": {
 				"parentSession": {
 					"type": "string"
+				},
+				"sessionId": {
+					"type": "string"
 				}
 			}
+		},
+		"ClearContextResult": {
+			"type": "object",
+			"properties": {
+				"droppedCount": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"droppedCount"
+			]
 		},
 		"OpenSessionParams": {
 			"type": "object",
 			"properties": {
 				"sessionDir": {
+					"type": "string"
+				},
+				"sessionId": {
 					"type": "string"
 				},
 				"provider": {
@@ -6281,10 +6882,7 @@
 				"modelId": {
 					"type": "string"
 				}
-			},
-			"required": [
-				"sessionDir"
-			]
+			}
 		},
 		"SetFastModeParams": {
 			"type": "object",
@@ -6616,10 +7214,7 @@
 				"voice": {
 					"type": "string"
 				}
-			},
-			"required": [
-				"voice"
-			]
+			}
 		},
 		"LiveConnectParams": {
 			"type": "object",
@@ -6641,15 +7236,14 @@
 		"LiveConnectResult": {
 			"type": "object",
 			"properties": {
-				"voice": {
+				"sdpAnswer": {
 					"type": "string"
 				},
-				"sdpAnswer": {
+				"voice": {
 					"type": "string"
 				}
 			},
 			"required": [
-				"voice",
 				"sdpAnswer"
 			]
 		},
@@ -6702,6 +7296,14 @@
 				},
 				"modelId": {
 					"type": "string"
+				},
+				"thinkingLevel": {
+					"$ref": "#/$defs/ConfiguredThinkingLevel",
+					"description": "Thinking level to run the model at, clamped to it; omitted re-applies the session's level."
+				},
+				"role": {
+					"type": "string",
+					"description": "Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted."
 				}
 			},
 			"required": [
@@ -6723,11 +7325,25 @@
 				"models"
 			]
 		},
+		"GetModelPickerParams": {
+			"type": "object",
+			"properties": {
+				"query": {
+					"type": "string",
+					"description": "Search text; blank browses every model, `provider/` limits matches to a provider."
+				},
+				"limit": {
+					"type": "integer",
+					"description": "Most rows to return; default 100."
+				}
+			}
+		},
 		"SetThinkingLevelParams": {
 			"type": "object",
 			"properties": {
 				"level": {
-					"$ref": "#/$defs/ThinkingLevel"
+					"$ref": "#/$defs/ConfiguredThinkingLevel",
+					"description": "`auto` lets omp pick the effort per turn."
 				}
 			},
 			"required": [
@@ -6907,16 +7523,16 @@
 				"sessionPath": {
 					"type": "string"
 				},
+				"sessionId": {
+					"type": "string"
+				},
 				"provider": {
 					"type": "string"
 				},
 				"modelId": {
 					"type": "string"
 				}
-			},
-			"required": [
-				"sessionPath"
-			]
+			}
 		},
 		"BranchParams": {
 			"type": "object",
@@ -7127,6 +7743,9 @@
 			"properties": {
 				"remainingSource": {
 					"type": "string"
+				},
+				"signOutError": {
+					"type": "string"
 				}
 			}
 		},
@@ -7194,6 +7813,10 @@
 				},
 				"recordId": {
 					"type": "string"
+				},
+				"inject": {
+					"type": "boolean",
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
 				}
 			},
 			"required": [

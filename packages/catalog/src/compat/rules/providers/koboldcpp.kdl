@@ -1,0 +1,30 @@
+// Provider-wire compat for the "koboldcpp" engine's OpenAI-compatible
+// endpoint. Rules-only: custom providers select it with models.yml
+// `type: koboldcpp`.
+//
+// Top-level `reasoning_effort` (none/minimal/low/medium/high) sets a thinking
+// token budget as a share of the generation length, whatever the model; the
+// template kwargs are honored only under `--jinja`. priority=-1: the engine
+// ladder is a generic fallback, so a class-lineage ladder (DeepSeek V4
+// low/high/max) wins equal-rank ties instead of erroring; the effort map then
+// clamps efforts the engine does not know.
+
+provider "koboldcpp" priority=-1 {
+	endpoint-type "engine" {
+		// Not the `extra/version` route: Sonar impersonates its `result: "KoboldCpp"`.
+		// Nor `/api/version` (fakes Ollama) or `/props` (mirrors llama.cpp).
+		detect server="KoboldCppServer"
+		detect owned-by="koboldcpp"
+	}
+	thinking-efforts "minimal" "low" "medium" "high"
+
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		thinking-format "openai"
+		reasoning-disable-mode "none-effort"
+		reasoning-effort-map {
+			xhigh "high"
+			max "high"
+		}
+	}
+}

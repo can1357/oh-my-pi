@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { ResetCreditAccountStatus, ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
+import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -11,10 +11,7 @@ import { createAcpExtensionUiContext } from "@oh-my-pi/pi-coding-agent/modes/acp
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import {
-	type CodexAutoRedeemCoordinator,
-	createCodexAutoRedeemCoordinator,
-} from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
+import { createCodexAutoRedeemCoordinator } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, CreateElicitationRequest } from "@oh-my-pi/pi-utils/acp";
@@ -22,60 +19,29 @@ import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { getTestModel } from "./helpers/model-fixtures";
 
 const EMAIL = "user@example.com";
+const ACCOUNT_ID = "acct-a";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const CODEX_USAGE_LIMIT_ERROR =
 	'429 {"type":"error","error":{"type":"rate_limit_error","message":"usage_limit_reached"}} retry-after-ms=259200000';
+const NO_UI_NOTICE = "auto-redeem is unset and no prompt UI is available";
 
-interface CodexAccount {
-	accountId: string;
-	credentialId: number;
-	weeklyUsed: number;
-	limitReached: boolean;
-	creditExpiresInMs: number;
-}
-
-function codexReport(account: CodexAccount): UsageReport {
+/** A weekly-exhausted, limit-reached Codex account. */
+function codexReport(): UsageReport {
 	const now = Date.now();
-	const scope = { provider: "openai-codex", accountId: account.accountId };
+	const scope = { provider: "openai-codex", accountId: ACCOUNT_ID };
+	const limit = (id: string, windowId: string, label: string, resetsInMs: number, usedFraction: number) => ({
+		id: `openai-codex:${id}`,
+		label,
+		scope,
+		window: { id: windowId, label, resetsAt: now + resetsInMs },
+		amount: { usedFraction, unit: "percent" as const },
+	});
 	return {
 		provider: "openai-codex",
 		fetchedAt: now,
-		limits: [
-			{
-				id: "openai-codex:primary",
-				label: "5 Hour",
-				scope,
-				window: { id: "5h", label: "5 Hour", resetsAt: now + 2 * HOUR },
-				amount: { usedFraction: 0.1, unit: "percent" },
-			},
-			{
-				id: "openai-codex:secondary",
-				label: "Weekly",
-				scope,
-				window: { id: "7d", label: "Weekly", resetsAt: now + 3 * 24 * HOUR },
-				amount: { usedFraction: account.weeklyUsed, unit: "percent" },
-			},
-		],
-		metadata: { accountId: account.accountId, email: EMAIL, limitReached: account.limitReached },
-	};
-}
-
-function liveCreditStatus(account: CodexAccount, active: boolean): ResetCreditAccountStatus {
-	return {
-		provider: "openai-codex",
-		credentialId: account.credentialId,
-		accountId: account.accountId,
-		email: EMAIL,
-		active,
-		availableCount: 1,
-		credits: [
-			{
-				id: `credit-${account.credentialId}`,
-				status: "available",
-				expiresAt: new Date(Date.now() + account.creditExpiresInMs).toISOString(),
-			},
-		],
+		limits: [limit("primary", "5h", "5 Hour", 2 * HOUR, 0.1), limit("secondary", "7d", "Weekly", 72 * HOUR, 1)],
+		metadata: { accountId: ACCOUNT_ID, email: EMAIL, limitReached: true },
 	};
 }
 
@@ -95,43 +61,41 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		sessions = [];
 		managers = [];
-		tempDir = TempDir.createSync("@pi-codex-reset-");
+		tempDir = TempDir.createSync("pi-codex-reset-");
 	});
 
 	afterEach(async () => {
-		for (const session of sessions.splice(0).reverse()) {
-			await session.dispose();
-		}
-		for (const manager of managers.splice(0).reverse()) {
-			await manager.close();
-		}
+		for (const session of sessions.splice(0).reverse()) await session.dispose();
+		for (const manager of managers.splice(0).reverse()) await manager.close();
 		tempDir.removeSync();
 		vi.restoreAllMocks();
 	});
 
-	afterAll(() => {
-		authStorage.close();
-	});
+	afterAll(() => authStorage.close());
 
-	function buildSession(options: {
-		accounts: CodexAccount[];
-		streamErrorFirst?: boolean;
-		/** Builds the session the way ACP does for a client with or without form elicitation. */
-		acpForm?: boolean;
-	}): {
-		session: AgentSession;
-		coordinator: CodexAutoRedeemCoordinator;
-		targets: ResetCreditTarget[];
-		notices: string[];
-	} {
+	/** Session whose first turn hits a Codex usage limit; `acpForm` builds it the way ACP does. */
+	function buildSession(creditExpiresInMs: number, acpForm?: boolean) {
 		const model = getTestModel("openai-codex", candidate => !candidate.id.includes("-spark"));
-		const [active] = options.accounts;
 		authStorage.keys.setRuntime("openai-codex", "test-key");
-		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: active.accountId, email: EMAIL });
-		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => options.accounts.map(codexReport));
-		vi.spyOn(authStorage.resets, "list").mockImplementation(async () =>
-			options.accounts.map(account => liveCreditStatus(account, account === active)),
-		);
+		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: ACCOUNT_ID, email: EMAIL });
+		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => [codexReport()]);
+		vi.spyOn(authStorage.resets, "list").mockImplementation(async () => [
+			{
+				provider: "openai-codex",
+				credentialId: 1,
+				accountId: ACCOUNT_ID,
+				email: EMAIL,
+				active: true,
+				availableCount: 1,
+				credits: [
+					{
+						id: "credit-1",
+						status: "available",
+						expiresAt: new Date(Date.now() + creditExpiresInMs).toISOString(),
+					},
+				],
+			},
+		]);
 		const targets: ResetCreditTarget[] = [];
 		vi.spyOn(authStorage.resets, "redeem").mockImplementation(async request => {
 			targets.push(request.target);
@@ -144,8 +108,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: (requestedModel, context, streamOptions) => {
-				calls++;
-				if (options.streamErrorFirst && calls === 1) mock.push({ throw: CODEX_USAGE_LIMIT_ERROR });
+				if (++calls === 1) mock.push({ throw: CODEX_USAGE_LIMIT_ERROR });
 				else mock.push({ content: ["recovered after reset redemption"], stopReason: "stop" });
 				return mock.stream(requestedModel, context, streamOptions);
 			},
@@ -170,17 +133,17 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			modelRegistry,
 			codexResetCoordinator: coordinator,
 			extensionRunner:
-				options.acpForm === undefined
+				acpForm === undefined
 					? undefined
 					: new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry),
-			interactivePrompts: options.acpForm,
+			interactivePrompts: acpForm,
 		});
 		sessions.push(session);
 		const notices: string[] = [];
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(event.message);
 		});
-		return { session, coordinator, targets, notices };
+		return { session, targets, notices };
 	}
 
 	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
@@ -205,63 +168,38 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		return elicitations;
 	}
 
+	async function trigger(session: AgentSession) {
+		mockSchedulerWaitWithClock();
+		await session.prompt("trigger a codex usage limit");
+		await session.waitForIdle();
+	}
+
 	it.each([4 * MINUTE, 6 * HOUR])(
 		"never spends a reset expiring in %i ms without a prompt UI while auto-redeem is unset",
 		async creditExpiresInMs => {
-			const account = { accountId: "acct-a", credentialId: 1, weeklyUsed: 1, limitReached: true, creditExpiresInMs };
-			const { session, targets, notices } = buildSession({ accounts: [account], streamErrorFirst: true });
-			mockSchedulerWaitWithClock();
-
-			await session.prompt("trigger a codex usage limit");
-			await session.waitForIdle();
-
+			const { session, targets, notices } = buildSession(creditExpiresInMs);
+			await trigger(session);
 			expect(targets).toEqual([]);
-			expect(notices).toContainEqual(expect.stringContaining("auto-redeem is unset and no prompt UI is available"));
+			expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
 			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
 		},
 	);
 
 	it("never spends for an ACP client without form elicitation while auto-redeem is unset", async () => {
-		const account = {
-			accountId: "acct-a",
-			credentialId: 1,
-			weeklyUsed: 1,
-			limitReached: true,
-			creditExpiresInMs: 4 * MINUTE,
-		};
-		const { session, targets, notices } = buildSession({
-			accounts: [account],
-			streamErrorFirst: true,
-			acpForm: false,
-		});
+		const { session, targets, notices } = buildSession(4 * MINUTE, false);
 		const elicitations = await attachAcpClient(session, false);
-		mockSchedulerWaitWithClock();
-
-		await session.prompt("trigger a codex usage limit");
-		await session.waitForIdle();
-
+		await trigger(session);
 		// Extensions keep ACP's UI context; only the consent prompt knows it cannot reach anyone.
 		expect(session.extensionRunner?.hasUI()).toBe(true);
 		expect(elicitations).toEqual([]);
 		expect(targets).toEqual([]);
-		expect(notices).toContainEqual(expect.stringContaining("auto-redeem is unset and no prompt UI is available"));
+		expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
 	});
 
 	it("still asks an ACP client with form elicitation about a reset about to expire", async () => {
-		const account = {
-			accountId: "acct-a",
-			credentialId: 1,
-			weeklyUsed: 1,
-			limitReached: true,
-			creditExpiresInMs: 4 * MINUTE,
-		};
-		const { session, targets } = buildSession({ accounts: [account], streamErrorFirst: true, acpForm: true });
+		const { session, targets } = buildSession(4 * MINUTE, true);
 		const elicitations = await attachAcpClient(session, true);
-		mockSchedulerWaitWithClock();
-
-		await session.prompt("trigger a codex usage limit");
-		await session.waitForIdle();
-
+		await trigger(session);
 		expect(elicitations).toEqual([expect.stringContaining("Spend a saved Codex rate-limit reset?")]);
 		expect(targets).toEqual([]);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });

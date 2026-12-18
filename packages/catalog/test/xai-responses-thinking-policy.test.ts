@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
@@ -6,143 +6,62 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { applyGeneratedModelPolicies } from "../scripts/generated-policies";
 
-const XAI_MODELS_DEV_FIXTURE = {
-	xai: {
-		models: {
-			"grok-4.5": {
-				name: "Grok 4.5",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text", "image"] },
-				limit: { context: 500_000, output: 500_000 },
-				cost: { input: 2, output: 6, cache_read: 0.3 },
-			},
-			"grok-4.6": {
-				name: "Grok 4.6",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text", "image"] },
-				limit: { context: 500_000, output: 500_000 },
-				cost: { input: 2, output: 6, cache_read: 0.5 },
-			},
-			"grok-code-fast-1": {
-				name: "Grok Code Fast 1",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text"] },
-				limit: { context: 256_000, output: 10_000 },
-				cost: { input: 0.2, output: 1.5 },
-			},
-			"grok-build-0.1": {
-				name: "Grok Build 0.1",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text", "image"] },
-				limit: { context: 256_000, output: 256_000 },
-				cost: { input: 0, output: 0 },
-			},
-			"grok-4.20-0309-reasoning": {
-				name: "Grok 4.20 (Reasoning)",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text", "image"] },
-				limit: { context: 2_000_000, output: 64_000 },
-				cost: { input: 2, output: 6 },
-			},
-			"grok-2": {
-				name: "Grok 2",
-				tool_call: true,
-				reasoning: false,
-				modalities: { input: ["text"] },
-				limit: { context: 131_072, output: 8192 },
-				cost: { input: 2, output: 10 },
-			},
-			"grok-4.20-multi-agent-beta-latest": {
-				name: "Grok 4.20 (Multi-Agent)",
-				tool_call: true,
-				reasoning: true,
-				modalities: { input: ["text"] },
-				limit: { context: 2_000_000, output: 64_000 },
-				cost: { input: 2, output: 6 },
-			},
-		},
-	},
-};
+const base = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
+const extended = [...base, Effort.XHigh];
+const allowed = [
+	["grok-4.5", base],
+	["grok-4.6", extended],
+	["grok-4.20-multi-agent-beta-latest", extended],
+] as const;
+const excluded = [
+	["grok-code-fast-1", true],
+	["grok-build-0.1", true],
+	["grok-4.20-0309-reasoning", true],
+	["grok-2", false],
+] as const;
+const effortMap = { minimal: "low" };
 
-describe("paid xAI Responses thinking policy", () => {
-	it("bakes the effort-dial allowlist on stencil.so → openai-responses mapping", () => {
-		const mapped = mapModelsDevToModels(XAI_MODELS_DEV_FIXTURE, MODELS_DEV_PROVIDER_DESCRIPTORS).filter(
-			model => model.provider === "xai",
-		);
-		const byId = Object.fromEntries(mapped.map(model => [model.id, model]));
+it("maps paid xAI to Responses and preserves only the wire-supported effort dials through generation", () => {
+	const rows = Object.fromEntries([
+		...allowed.map(([id]) => [id, { tool_call: true, reasoning: true }]),
+		...excluded.map(([id, reasoning]) => [id, { tool_call: true, reasoning }]),
+	]);
+	const mapped = mapModelsDevToModels({ xai: { models: rows } }, MODELS_DEV_PROVIDER_DESCRIPTORS).filter(
+		model => model.provider === "xai",
+	);
+	const get = (id: string) => {
+		const model = mapped.find(candidate => candidate.id === id);
+		if (!model) throw new Error(`xAI mapper dropped ${id}`);
+		return model;
+	};
+	for (const [id, reasoning] of excluded) {
+		const model = get(id);
+		expect(model).toMatchObject({
+			api: "openai-responses",
+			reasoning,
+			compat: { supportsReasoningEffort: false, omitReasoningEffort: true },
+		});
+		expect(model.compat).not.toHaveProperty("reasoningEffortMap");
+	}
+	for (const [id] of allowed) {
+		expect(get(id)).toMatchObject({
+			api: "openai-responses",
+			compat: { supportsReasoningEffort: true, omitReasoningEffort: false },
+		});
+	}
 
-		expect(byId["grok-4.5"]?.api).toBe("openai-responses");
-		expect(byId["grok-4.5"]?.compat).toMatchObject({
-			supportsReasoningEffort: true,
-			omitReasoningEffort: false,
-			reasoningEffortMap: { minimal: "low" },
-		});
-		for (const id of ["grok-code-fast-1", "grok-build-0.1", "grok-4.20-0309-reasoning"] as const) {
-			expect(byId[id]?.reasoning, id).toBe(true);
-			expect(byId[id]?.compat, id).toMatchObject({
-				supportsReasoningEffort: false,
-				omitReasoningEffort: true,
-			});
-			expect(byId[id]?.compat, id).not.toHaveProperty("reasoningEffortMap");
-		}
-		expect(byId["grok-2"]?.compat).toMatchObject({
-			supportsReasoningEffort: false,
-			omitReasoningEffort: true,
-		});
-		expect(byId["grok-2"]?.compat).not.toHaveProperty("reasoningEffortMap");
-	});
-
-	it("strips stale thinking dials from off-allowlist paid xAI reasoners during generation", () => {
-		const mapped = mapModelsDevToModels(XAI_MODELS_DEV_FIXTURE, MODELS_DEV_PROVIDER_DESCRIPTORS).filter(
-			model => model.provider === "xai",
-		);
-		// Snapshot-era Completions rows still carry a default effort ladder after the
-		// api flip; the generator must not re-emit that dial for Responses.
-		const snapshotStale = mapped.find(model => model.id === "grok-code-fast-1");
-		expect(snapshotStale).toBeDefined();
-		snapshotStale!.thinking = { mode: "effort", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] };
-
-		applyGeneratedModelPolicies(mapped);
-		const byId = Object.fromEntries(mapped.map(model => [model.id, model]));
-
-		expect(byId["grok-4.5"]?.thinking).toEqual({
-			mode: "effort",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
-			effortMap: { minimal: "low" },
-		});
-		expect(byId["grok-4.6"]?.thinking).toEqual({
-			mode: "effort",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			effortMap: { minimal: "low" },
-		});
-		expect(byId["grok-4.6"]?.compat).toMatchObject({
-			supportsReasoningEffort: true,
-			reasoningEffortMap: { minimal: "low" },
-		});
-		expect(byId["grok-4.6"]?.compat).not.toMatchObject({
-			reasoningEffortMap: { xhigh: "high" },
-		});
-		expect(byId["grok-4.20-multi-agent-beta-latest"]?.thinking).toEqual({
-			mode: "effort",
-			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			effortMap: { minimal: "low" },
-		});
-		expect(byId["grok-4.20-multi-agent-beta-latest"]?.compat).toMatchObject({
-			supportsReasoningEffort: true,
-			reasoningEffortMap: { minimal: "low" },
-		});
-		expect(byId["grok-4.20-multi-agent-beta-latest"]?.compat).not.toMatchObject({
-			reasoningEffortMap: { xhigh: "high" },
-		});
-		for (const id of ["grok-code-fast-1", "grok-build-0.1", "grok-4.20-0309-reasoning"] as const) {
-			expect(byId[id]?.reasoning, id).toBe(true);
-			expect(byId[id]?.thinking, id).toBeUndefined();
-			expect(byId[id]?.compat, id).toMatchObject({ supportsReasoningEffort: false });
-		}
-	});
+	// The old Completions snapshot had an effort dial even for off-allowlist rows.
+	get("grok-code-fast-1").thinking = { mode: "effort", efforts: base };
+	applyGeneratedModelPolicies(mapped);
+	for (const [id, efforts] of allowed) {
+		const model = get(id);
+		expect(model.thinking).toEqual({ mode: "effort", efforts, effortMap });
+		expect(model.compat).toMatchObject({ supportsReasoningEffort: true, reasoningEffortMap: effortMap });
+		if (efforts === extended) expect(model.compat).not.toMatchObject({ reasoningEffortMap: { xhigh: "high" } });
+	}
+	for (const [id, reasoning] of excluded) {
+		const model = get(id);
+		expect(model.reasoning).toBe(reasoning);
+		expect(model.thinking).toBeUndefined();
+	}
 });

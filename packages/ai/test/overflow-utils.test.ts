@@ -113,110 +113,37 @@ describe("isContextOverflow - model_context_window_exceeded", () => {
 	});
 });
 
-describe("isContextOverflow/isPayloadRejection - HTTP 413 variants", () => {
-	it("classifies byte/media-driven 413s as payload rejection, not overflow (#9235)", () => {
-		const message = createErrorMessage("413 Request Entity Too Large: payload too large for request body");
-		expect(isContextOverflow(message)).toBe(false);
-		expect(isPayloadRejection(message)).toBe(true);
-	});
-
-	it("classifies ninfer-style param=request_too_large bodies as payload rejection (#9235)", () => {
-		const message = createErrorMessage(
+describe("overflow and payload rejection wording (#9235)", () => {
+	it.each([
+		["413 Request Entity Too Large: payload too large for request body", false, true, undefined],
+		[
 			"413 request body exceeds the configured payload limit (type=invalid_request_error param=request_too_large)",
-		);
-		expect(isContextOverflow(message)).toBe(false);
-		expect(isPayloadRejection(message)).toBe(true);
-	});
-
-	it("keeps media-budget numeric limits carrying a payload flag (#9235 review)", () => {
-		const message = createErrorMessage("request_too_large: image count exceeds the limit of 20");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(true);
-	});
-
-	it("keeps plain numeric-limit bodies without payload phrases classified as overflow", () => {
-		const message = createErrorMessage("input exceeds the limit of 200000");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(false);
-	});
-
-	it("classifies provider chat-history count limits as overflow, not payload rejection", () => {
-		const message = createErrorMessage("413 Chat history exceeds the 800-message limit");
-		message.errorStatus = 413;
-		AIError.classifyMessage(message);
-
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(false);
-	});
-
-	it("keeps request_too_large carrying token-count evidence classified as overflow", () => {
-		const message = createErrorMessage("request_too_large: prompt is too long: 300000 tokens > 200000 maximum");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(false);
-	});
-
-	it("keeps request_too_large with evidence-BEFORE token counts classified as overflow", () => {
-		const message = createErrorMessage("300000 tokens exceeds the context window: request_too_large");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(false);
-	});
-
-	it("keeps other payload phrases with token-count evidence classified as overflow", () => {
-		const message = createErrorMessage("413 Payload too large: maximum context length is 100 tokens");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(false);
-	});
-
-	it("keeps entity-too-large with token limit digits classified as overflow", () => {
-		const message = createErrorMessage("entity too large: exceeds the limit of 200000 tokens");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(false);
-	});
-
-	it("flags Anthropic 'maximum size' wording as payload rejection", () => {
-		const message = createErrorMessage("Request exceeds the maximum size allowed by this model");
-		expect(isPayloadRejection(message)).toBe(true);
-	});
-
-	it("does not classify unrelated 413 errors as overflow or payload rejection", () => {
-		const message = createErrorMessage("413 Forbidden");
-		expect(isContextOverflow(message)).toBe(false);
-		expect(isPayloadRejection(message)).toBe(false);
-	});
-});
-describe("isContextOverflow - 400/413 no-body (Cerebras, Mistral, proxy wrappers)", () => {
-	it("detects '400 (no body)' without 'status code' word", () => {
-		expect(isContextOverflow(createErrorMessage("400 (no body)"))).toBe(true);
-	});
-
-	// Regression: api.synthetic.new wraps upstream HF 400-no-body in a JSON envelope.
-	// finalizeErrorMessage transforms the response to "400 status code: {JSON}" where
-	// the JSON value contains the inner "400 status code (no body)" text.
-	it('detects wrapped proxy envelope: \'400 status code: {"error":"... 400 status code (no body)"}\'', () => {
-		const errorMessage = '400 status code: {"error":"Error from inference backend: 400 status code (no body)"}';
-		expect(isContextOverflow(createErrorMessage(errorMessage))).toBe(true);
-	});
-
-	it("does not classify unrelated 400 errors as overflow", () => {
-		expect(isContextOverflow(createErrorMessage("400 Bad Request: invalid API key"))).toBe(false);
-	});
-
-	it("does not classify 429 (rate limit) as overflow", () => {
-		expect(isContextOverflow(createErrorMessage("429 status code (no body)"))).toBe(false);
-	});
-});
-
-describe("isPayloadRejection - ambiguous no-body statuses", () => {
-	it("co-flags bare '413 status code (no body)' as payload rejection while staying overflow", () => {
-		const message = createErrorMessage("413 status code (no body)");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(true);
-	});
-
-	it("does not co-flag bare '400 status code (no body)'", () => {
-		const message = createErrorMessage("400 status code (no body)");
-		expect(isContextOverflow(message)).toBe(true);
-		expect(isPayloadRejection(message)).toBe(false);
+			false,
+			true,
+			undefined,
+		],
+		["request_too_large: image count exceeds the limit of 20", true, true, undefined],
+		["input exceeds the limit of 200000", true, false, undefined],
+		["413 Chat history exceeds the 800-message limit", true, false, 413],
+		["request_too_large: prompt is too long: 300000 tokens > 200000 maximum", true, false, undefined],
+		["300000 tokens exceeds the context window: request_too_large", true, false, undefined],
+		["413 Payload too large: maximum context length is 100 tokens", true, false, undefined],
+		["entity too large: exceeds the limit of 200000 tokens", true, false, undefined],
+		["Request exceeds the maximum size allowed by this model", false, true, undefined],
+		// Vertex AI's 30 MB request cap, relayed by OpenRouter for Muse Spark.
+		["invalid_prompt: The message size (33281689 bytes) exceeds 30.000MB limit.", false, true, 400],
+		["413 Forbidden", false, false, undefined],
+		["400 (no body)", true, false, undefined],
+		['400 status code: {"error":"Error from inference backend: 400 status code (no body)"}', true, false, undefined],
+		["400 Bad Request: invalid API key", false, false, undefined],
+		["429 status code (no body)", false, false, undefined],
+		["413 status code (no body)", true, true, undefined],
+		["400 status code (no body)", true, false, undefined],
+	] as const)("classifies %s", (errorMessage, overflow, payloadRejected, errorStatus?) => {
+		const message = { ...createErrorMessage(errorMessage), errorStatus };
+		if (errorStatus) AIError.classifyMessage(message);
+		expect(isContextOverflow(message)).toBe(overflow);
+		expect(isPayloadRejection(message)).toBe(payloadRejected);
 	});
 });
 
@@ -235,112 +162,48 @@ describe("retriable - transient-wrapped payload rejections (#9235 review)", () =
 	});
 });
 
-describe("classifyMessage - status-only 413 responses (#9235 review)", () => {
-	it("classifies a bare 413 status with an opaque reason phrase as payload rejection", () => {
-		const id = AIError.classifyMessage({ errorStatus: 413, errorMessage: "Content Too Large" });
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(false);
-		expect(AIError.retriable(id)).toBe(false);
+describe("HTTP 413 status fallback (#9235)", () => {
+	it.each([
+		[413, "Content Too Large", false, true],
+		[413, undefined, false, true],
+		[400, "Content Too Large", false, false],
+		[413, "maximum context length is 128000 tokens", true, false],
+		[413, "image count exceeds the limit of 20", true, true],
+		[413, "request body exceeds the limit of 10 MB", undefined, true],
+	] as const)("classifies %s %s", (errorStatus, errorMessage, overflow, payloadRejected) => {
+		const id = AIError.classifyMessage({ errorStatus, errorMessage });
+		if (overflow !== undefined) expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(overflow);
+		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(payloadRejected);
+		if (payloadRejected) expect(AIError.retriable(id)).toBe(false);
 	});
 
-	it("classifies a completely body-less 413 as payload rejection", () => {
-		const id = AIError.classifyMessage({ errorStatus: 413 });
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(true);
+	it.each([
+		["Error: maximum context length is 128000 tokens", true, false],
+		["Content Too Large", false, true],
+	] as const)("arbitrates status fallback across a cause link: %s", (detail, overflow, payloadRejected) => {
+		const cause = Object.assign(new Error(detail), { status: 413 });
+		const id = AIError.classify(new Error("Provider returned error", { cause }));
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(overflow);
+		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(payloadRejected);
 	});
 
-	it("does not promote other statuses to payload rejection", () => {
-		const id = AIError.classifyMessage({ errorStatus: 400, errorMessage: "Content Too Large" });
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(false);
-	});
-
-	it("keeps token-context evidence outranking the status fallback", () => {
-		const id = AIError.classifyMessage({
-			errorStatus: 413,
-			errorMessage: "maximum context length is 128000 tokens",
-		});
+	it.each([
+		["maximum context length is 128000 tokens", false],
+		["image count exceeds the limit of 20", true],
+	] as const)("arbitrates the early payload flag after the body arrives: %s", (detail, payloadRejected) => {
+		const prefix = "HTTP 413 from http://localhost:11434/api/chat";
+		const errorId = AIError.classify(new AIError.OllamaApiError(prefix, 413));
+		expect(AIError.is(errorId, AIError.Flag.PayloadRejected)).toBe(true);
+		const id = AIError.classifyMessage({ errorId, errorMessage: `${prefix}\n${detail}`, errorStatus: 413 });
 		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(false);
-	});
-	it("keeps the payload flag for a status-413 media-budget body", () => {
-		const id = AIError.classifyMessage({
-			errorStatus: 413,
-			errorMessage: "image count exceeds the limit of 20",
-		});
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
-		expect(AIError.retriable(id)).toBe(false);
-	});
-
-	it("keeps the payload flag for a status-413 byte-size body", () => {
-		const id = AIError.classifyMessage({
-			errorStatus: 413,
-			errorMessage: "request body exceeds the limit of 10 MB",
-		});
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(true);
-	});
-});
-
-describe("classify - token evidence arbitrates the status fallback across cause links (#9235 review)", () => {
-	it("keeps a wrapped token overflow pure when the wrapper's status comes from a nested 413", () => {
-		const inner = Object.assign(new Error("Error: maximum context length is 128000 tokens"), { status: 413 });
-		const id = AIError.classify(new Error("Provider returned error", { cause: inner }));
-		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(false);
-	});
-
-	it("keeps the status-derived payload flag for an opaque nested 413", () => {
-		const inner = Object.assign(new Error("Content Too Large"), { status: 413 });
-		const id = AIError.classify(new Error("Provider returned error", { cause: inner }));
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(true);
-	});
-});
-
-describe("classifyMessage - final text clears the status-inferred payload bit (#9235 review)", () => {
-	it("drops the pre-body payload inference once formatting attaches a token-overflow body", () => {
-		const error = new AIError.OllamaApiError("HTTP 413 from http://localhost:11434/api/chat", 413);
-		const earlyId = AIError.classify(error);
-		expect(AIError.is(earlyId, AIError.Flag.PayloadRejected)).toBe(true);
-		const id = AIError.classifyMessage({
-			errorId: earlyId,
-			errorMessage: "HTTP 413 from http://localhost:11434/api/chat\nmaximum context length is 128000 tokens",
-			errorStatus: 413,
-		});
-		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(false);
-	});
-
-	it("keeps the payload flag when the attached body names a media budget", () => {
-		const error = new AIError.OllamaApiError("HTTP 413 from http://localhost:11434/api/chat", 413);
-		const id = AIError.classifyMessage({
-			errorId: AIError.classify(error),
-			errorMessage: "HTTP 413 from http://localhost:11434/api/chat\nimage count exceeds the limit of 20",
-			errorStatus: 413,
-		});
-		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(true);
-		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(payloadRejected);
 	});
 });
 
 describe("isTextAmbiguousContextOverflow - dual-flag arbitration shared by fallback callers (#9235 review)", () => {
-	function mediaBudgetMessage(usage?: { input: number }) {
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: image count exceeds the limit of 20",
-			usage: {
-				input: usage?.input ?? 1_000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: usage?.input ?? 1_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		};
+	function mediaBudgetMessage(input = 1_000) {
+		const message = createErrorMessage("request_too_large: image count exceeds the limit of 20");
+		message.usage.input = message.usage.totalTokens = input;
 		AIError.classifyMessage(message);
 		return message;
 	}
@@ -353,7 +216,7 @@ describe("isTextAmbiguousContextOverflow - dual-flag arbitration shared by fallb
 	});
 
 	it("never treats a provider-reported token excess as ambiguous", () => {
-		const message = mediaBudgetMessage({ input: 250_000 });
+		const message = mediaBudgetMessage(250_000);
 		expect(AIError.isUsageBackedContextOverflow(message, 200_000)).toBe(true);
 		expect(AIError.isTextAmbiguousContextOverflow(AIError.classifyMessage(message), message, 200_000)).toBe(false);
 	});
@@ -377,5 +240,45 @@ describe("isTextAmbiguousContextOverflow - dual-flag arbitration shared by fallb
 		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(true);
 		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
 		expect(AIError.isTextAmbiguousContextOverflow(id, undefined, 200_000)).toBe(true);
+	});
+
+	it.each([
+		[400, true],
+		[413, true],
+		[429, false],
+		[402, false],
+	] as const)("classifies status %s carrying an overflow code", async (status, overflow) => {
+		const error = new AIError.ProviderHttpError("request was rejected by the upstream gateway", status, {
+			code: "context_length_exceeded",
+		});
+		const {
+			id,
+			status: errorStatus,
+			message: errorMessage,
+		} = await AIError.finalize(error, { api: "openai-responses" });
+		const message = { ...createErrorMessage(errorMessage), errorId: id, errorStatus };
+		expect(isContextOverflow(message)).toBe(overflow);
+		if (status === 413) expect(isPayloadRejection(message)).toBe(false);
+	});
+
+	for (const httpStatus of [429, 402]) {
+		it(`does not read a usage limit carried by a ${httpStatus} response with an overflow code as context overflow`, async () => {
+			const error = Object.assign(new Error("You have exceeded your usage limit for this billing period"), {
+				code: "context_length_exceeded",
+			});
+			const finalized = await AIError.finalize(error, {
+				api: "openai-responses",
+				capturedErrorResponse: { status: httpStatus },
+			});
+			expect(finalized.status).toBe(httpStatus);
+			expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(false);
+		});
+	}
+
+	it("does not read a 429 wrapper whose status-less cause carries an overflow code as context overflow", () => {
+		const error = new AIError.ProviderHttpError("Too Many Requests", 429, {
+			cause: Object.assign(new Error("request failed"), { code: "context_length_exceeded" }),
+		});
+		expect(AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)).toBe(false);
 	});
 });

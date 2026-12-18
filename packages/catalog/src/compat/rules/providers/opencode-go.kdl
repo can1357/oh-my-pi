@@ -147,6 +147,13 @@ provider "opencode-go" {
 	models "space-bunny-free" {
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
 	}
+	// residue: the gateway's /models row and models.dev publish low/high/max for
+	// the free Savant SKU, so the generic ladder silently downgraded max to
+	// xhigh; high is the gateway's advertised default (issue #22272).
+	models "subq-savant-1.4-free" {
+		thinking-efforts "low" "high" "max"
+		thinking-default-level "high"
+	}
 	// residue: taxonomy ranks and exact globs do not isolate these models.
 	models "glm-5" "glm-5.1" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
@@ -188,5 +195,21 @@ provider "opencode-go" {
 			high "adaptive"
 		}
 		thinking-mode "anthropic-adaptive"
+	}
+	// Go's roster has no System One models, but a Go key is a Console key: the
+	// Console System One endpoint serves the limited-time free Jev to it
+	// (opencode.ai/docs/console/models#jev). The Go gateway path is not that
+	// endpoint, so this row keeps its own base URL.
+	seed api="typesafe" bundle="always" base-url="https://opencode.ai/inference/systemone" {
+		model "jev-1.13-free" name="Jev 1.13 Free" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+	}
+	models "jev-1.13-free" {
+		kind "judge"
 	}
 }

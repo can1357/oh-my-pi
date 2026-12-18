@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type ArchiveLimits, extractArchive } from "./ar";
 import { withFileLock } from "./file-lock";
+import { isEnoent, pathExists } from "./fs-error";
 
 const CHROME_FOR_TESTING_BASE_URL = "https://storage.googleapis.com/chrome-for-testing-public";
 // Installation is outside browser/Eval operation deadlines, but a stalled CDN
@@ -22,6 +23,12 @@ export const BROWSER_ARCHIVE_LIMITS: Partial<ArchiveLimits> = {
 	maxMemberSize: 1024 * 1024 * 1024,
 	maxInMemorySize: 1024 * 1024 * 1024,
 };
+
+/**
+ * Name prefix of the partial archive `install()` keeps in the cache directory while a build downloads. It
+ * survives an interrupted download so the next install resumes it; other `.browser-*` entries are scratch.
+ */
+export const PARTIAL_BROWSER_DOWNLOAD_PREFIX = ".browser-partial-";
 
 /** Browser download platform identifiers. */
 export enum BrowserPlatform {
@@ -135,26 +142,34 @@ export async function install(options: InstallOptions): Promise<InstalledBrowser
 			// The in-process launch promise cannot serialize separate OMP sessions.
 			// Recheck under the OS lock: never replace a winner's running Chrome.
 			if (!(await pathExists(executablePath))) {
-				const nonce = `${process.pid}-${crypto.randomUUID()}`;
-				const archivePath = path.join(options.cacheDir, `.browser-${nonce}.zip`);
-				const stagingPath = path.join(options.cacheDir, `.browser-${nonce}`);
+				// One partial archive per build, written only under this lock: an interrupted download
+				// (timeout, or the process exiting) is resumed by the next install instead of restarted.
+				const archivePath = path.join(
+					options.cacheDir,
+					`${PARTIAL_BROWSER_DOWNLOAD_PREFIX}${platform}-${options.buildId}.zip`,
+				);
+				const stagingPath = path.join(options.cacheDir, `.browser-${process.pid}-${crypto.randomUUID()}`);
 				try {
 					await downloadArchive(
 						getDownloadUrl(platform, options.buildId, options.baseUrl),
 						archivePath,
 						options.downloadProgressCallback,
 					);
-					await extractArchive(archivePath, stagingPath, { limits: BROWSER_ARCHIVE_LIMITS });
-					if (!(await pathExists(path.join(stagingPath, path.relative(installPath, executablePath))))) {
-						throw new Error(`Browser archive did not contain its expected executable: ${executablePath}`);
+					try {
+						await extractArchive(archivePath, stagingPath, { limits: BROWSER_ARCHIVE_LIMITS });
+						if (!(await pathExists(path.join(stagingPath, path.relative(installPath, executablePath))))) {
+							throw new Error(`Browser archive did not contain its expected executable: ${executablePath}`);
+						}
+					} catch (err) {
+						// A complete but unusable archive: download it afresh next time.
+						await fsp.rm(archivePath, { force: true }).catch(() => {});
+						throw err;
 					}
 					await fsp.rm(installPath, { recursive: true, force: true });
 					await fsp.rename(stagingPath, installPath);
+					await fsp.rm(archivePath, { force: true }).catch(() => {});
 				} finally {
-					await Promise.all([
-						fsp.rm(archivePath, { force: true }).catch(() => {}),
-						fsp.rm(stagingPath, { recursive: true, force: true }).catch(() => {}),
-					]);
+					await fsp.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
 				}
 			}
 			return { buildId: options.buildId, platform, path: installPath, executablePath };
@@ -182,32 +197,38 @@ function installationDir(cacheDir: string, platform: BrowserPlatform, buildId: s
 	return path.join(cacheDir, "chrome", `${platform}-${buildId}`);
 }
 
-function isMissingPath(error: unknown): boolean {
-	return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
-async function pathExists(filePath: string): Promise<boolean> {
-	try {
-		await fsp.access(filePath);
-		return true;
-	} catch (error) {
-		if (isMissingPath(error)) return false;
-		throw error;
-	}
-}
-
 async function downloadArchive(
 	url: URL,
 	destination: string,
 	onProgress: ((progress: BrowserDownloadProgress) => void) | undefined,
 ): Promise<void> {
-	const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+	let offset = 0;
+	try {
+		offset = (await fsp.stat(destination)).size;
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
+	}
+	const response = await fetch(url, {
+		signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+		headers: offset > 0 ? { Range: `bytes=${offset}-` } : undefined,
+	});
+	// The partial archive already holds every byte.
+	if (offset > 0 && response.status === 416) return;
 	if (!response.ok || !response.body) {
 		throw new Error(`Browser download failed (${response.status} ${response.statusText}) from ${url}`);
 	}
-	const totalBytes = Number(response.headers.get("content-length") ?? 0);
-	const file = await fsp.open(destination, "wx");
-	let downloadedBytes = 0;
+	// A server that ignores the range sends the whole archive: start over.
+	const resumed = response.status === 206;
+	if (resumed && response.headers.get("content-range")?.match(/^bytes (\d+)-/)?.[1] !== String(offset)) {
+		await response.body.cancel();
+		await fsp.rm(destination, { force: true });
+		throw new Error(`Browser download resumed at the wrong offset from ${url}`);
+	}
+	if (!resumed) offset = 0;
+	const contentLength = Number(response.headers.get("content-length") ?? 0);
+	const totalBytes = contentLength > 0 ? offset + contentLength : 0;
+	const file = await fsp.open(destination, resumed ? "a" : "w");
+	let downloadedBytes = offset;
 	try {
 		const reader = response.body.getReader();
 		for (;;) {

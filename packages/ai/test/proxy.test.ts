@@ -15,6 +15,8 @@ import {
 	shouldBypassProxy,
 	wrapFetchForProxy,
 } from "@oh-my-pi/pi-ai/utils/proxy";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const PROXY = "http://127.0.0.1:24560";
 
@@ -68,34 +70,16 @@ async function waitForSocketClose(socket: net.Socket): Promise<void> {
 	socket.once("close", () => closed.resolve());
 	await closed.promise;
 }
-const isProxyEnvKey = (k: string): boolean =>
-	k.startsWith("PI_PROXY") ||
-	k === "HTTP_PROXY" ||
-	k === "http_proxy" ||
-	k === "HTTPS_PROXY" ||
-	k === "https_proxy" ||
-	k === "ALL_PROXY" ||
-	k === "all_proxy" ||
-	k === "NO_PROXY" ||
-	k === "no_proxy";
-
-// Standard proxy variables set at runtime can be readable but hidden from Bun.env
-// enumeration, so the sweep must name them explicitly instead of relying on for..in.
-const HIDDEN_PROXY_KEYS = [
-	"HTTP_PROXY",
-	"http_proxy",
-	"HTTPS_PROXY",
-	"https_proxy",
-	"ALL_PROXY",
-	"all_proxy",
-	"NO_PROXY",
-	"no_proxy",
-];
+// Bun may hide standard proxy variables from enumeration.
+const HIDDEN_PROXY_KEYS = ["HTTP", "HTTPS", "ALL", "NO"].flatMap(prefix => [
+	`${prefix}_PROXY`,
+	`${prefix.toLowerCase()}_proxy`,
+]);
 
 function proxyEnvKeys(): Set<string> {
 	const keys = new Set(HIDDEN_PROXY_KEYS);
 	for (const key in Bun.env) {
-		if (isProxyEnvKey(key)) keys.add(key);
+		if (key.startsWith("PI_PROXY")) keys.add(key);
 	}
 	return keys;
 }
@@ -127,29 +111,15 @@ afterEach(() => {
 });
 
 describe("getProxyForProvider", () => {
-	it("reads the provider-specific PI_PROXY_<PROVIDER> variable", () => {
-		Bun.env.PI_PROXY_SAKANA = PROXY;
-		expect(getProxyForProvider("sakana")).toBe(PROXY);
-	});
-
-	it("normalizes hyphenated provider ids to underscores", () => {
-		Bun.env.PI_PROXY_GITHUB_COPILOT = PROXY;
-		expect(getProxyForProvider("github-copilot")).toBe(PROXY);
-	});
-
-	it("falls back to the generic PI_PROXY when no provider-specific var is set", () => {
-		Bun.env.PI_PROXY = PROXY;
-		expect(getProxyForProvider("prov-fallback")).toBe(PROXY);
-	});
-
-	it("prefers the provider-specific var over the generic fallback", () => {
-		Bun.env.PI_PROXY = "http://fallback:1";
-		Bun.env.PI_PROXY_PREC_PROV = PROXY;
-		expect(getProxyForProvider("prec-prov")).toBe(PROXY);
-	});
-
-	it("returns undefined when neither var is set", () => {
-		expect(getProxyForProvider("none-prov")).toBeUndefined();
+	it.each([
+		["sakana", { PI_PROXY_SAKANA: PROXY }, PROXY],
+		["github-copilot", { PI_PROXY_GITHUB_COPILOT: PROXY }, PROXY],
+		["fallback", { PI_PROXY: PROXY }, PROXY],
+		["specific", { PI_PROXY: "http://fallback:1", PI_PROXY_SPECIFIC: PROXY }, PROXY],
+		["unset", {}, undefined],
+	] as const)("resolves the proxy for %s", (provider, env, expected) => {
+		Object.assign(Bun.env, env);
+		expect(getProxyForProvider(provider)).toBe(expected);
 	});
 });
 
@@ -180,8 +150,50 @@ describe("getProxyForUrl", () => {
 	});
 });
 
-describe("isLocalOrMetadataHost / shouldBypassProxy hard-coded ranges", () => {
-	const bypassed = [
+describe("Anthropic inference proxy", () => {
+	it.each(["HTTPS_PROXY", "https_proxy", "ALL_PROXY"])("sends CONNECT to %s for the dispatched URL", async key => {
+		const model = buildModel({
+			id: "proxy-test",
+			name: "Proxy test",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			baseUrl: "http://configured.invalid",
+			input: ["text"],
+			contextWindow: 4096,
+			maxTokens: 256,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		let connectRequest = "";
+		const proxy = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket, chunk) {
+					connectRequest += chunk.toString();
+					if (connectRequest.includes("\r\n\r\n")) {
+						socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+					}
+				},
+			},
+		});
+		try {
+			Bun.env[key] = `http://127.0.0.1:${proxy.port}`;
+			const response = transportFetch(model, undefined)("https://anthropic-proxy.invalid/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: "{}",
+				signal: AbortSignal.timeout(1500),
+			});
+			await expect(response).rejects.toThrow("407 Proxy Authentication Required");
+			expect(connectRequest.split("\r\n", 1)[0]).toBe("CONNECT anthropic-proxy.invalid:443 HTTP/1.1");
+		} finally {
+			proxy.stop(true);
+		}
+	});
+});
+
+describe("proxy bypass rules", () => {
+	const local = [
 		"localhost",
 		"app.localhost",
 		"127.5.5.5",
@@ -189,131 +201,69 @@ describe("isLocalOrMetadataHost / shouldBypassProxy hard-coded ranges", () => {
 		"192.168.1.1",
 		"172.16.0.1",
 		"172.31.255.255",
-		"169.254.169.254", // EC2 IMDS
-		"169.254.170.2", // ECS task credentials
+		"169.254.169.254",
+		"169.254.170.2",
 		"metadata.google.internal",
+		"::1",
+		"fd00:ec2::254",
+		"fe80::1",
 	];
-	for (const host of bypassed) {
-		it(`bypasses ${host}`, () => {
-			expect(isLocalOrMetadataHost(host)).toBe(true);
-			expect(shouldBypassProxy(new URL(`http://${host}/x`))).toBe(true);
-		});
-	}
+	const publicHosts = ["api.sakana.ai", "172.15.0.1", "172.32.0.1", "11.0.0.1"];
+	const hosts = [...local.map(host => [host, true] as const), ...publicHosts.map(host => [host, false] as const)];
+	it.each(hosts)("classifies host %s bypass=%s", (host, bypass) => {
+		const hostname = host.includes(":") ? `[${host}]` : host;
+		expect(isLocalOrMetadataHost(host)).toBe(bypass);
+		expect(shouldBypassProxy(new URL(`https://${hostname}/`))).toBe(bypass);
+	});
 
-	// IPv6 hosts need bracket form inside a URL.
-	const bypassedV6 = ["::1", "fd00:ec2::254", "fe80::1"];
-	for (const host of bypassedV6) {
-		it(`bypasses [${host}]`, () => {
-			expect(isLocalOrMetadataHost(host)).toBe(true);
-			expect(shouldBypassProxy(new URL(`http://[${host}]/x`))).toBe(true);
-		});
-	}
-
-	const proxied = [
-		"api.sakana.ai",
-		"172.15.0.1", // just below the 172.16/12 block
-		"172.32.0.1", // just above the 172.16/12 block
-		"11.0.0.1", // not RFC1918
-	];
-	for (const host of proxied) {
-		it(`does not bypass ${host}`, () => {
-			expect(isLocalOrMetadataHost(host)).toBe(false);
-			expect(shouldBypassProxy(new URL(`https://${host}/x`))).toBe(false);
-		});
-	}
+	it.each([
+		["api.sakana.ai", "https://api.sakana.ai/v1", true],
+		["api.sakana.ai", "https://api.openai.com/v1", false],
+		[".sakana.ai", "https://api.sakana.ai/v1", true],
+		[".sakana.ai", "https://sakana.ai/v1", true],
+		["sakana.ai", "https://api.sakana.ai/v1", true],
+		["*", "https://api.openai.com/v1", true],
+		["api.sakana.ai:8080", "https://api.sakana.ai/v1", false],
+		["api.sakana.ai:8080", "http://api.sakana.ai:8080/v1", true],
+		["api.sakana.ai:443", "wss://api.sakana.ai/v1", true],
+	] as const)("applies NO_PROXY=%s to %s", (rule, url, bypass) => {
+		Bun.env.NO_PROXY = rule;
+		expect(shouldBypassProxy(new URL(url))).toBe(bypass);
+	});
 });
 
-describe("shouldBypassProxy NO_PROXY rules", () => {
-	it("matches an exact host", () => {
-		Bun.env.NO_PROXY = "api.sakana.ai";
-		expect(shouldBypassProxy(new URL("https://api.sakana.ai/v1"))).toBe(true);
-		expect(shouldBypassProxy(new URL("https://api.openai.com/v1"))).toBe(false);
-	});
-
-	it("matches a leading-dot suffix and the bare domain", () => {
-		Bun.env.NO_PROXY = ".sakana.ai";
-		expect(shouldBypassProxy(new URL("https://api.sakana.ai/v1"))).toBe(true);
-		expect(shouldBypassProxy(new URL("https://sakana.ai/v1"))).toBe(true);
-	});
-
-	it("treats a bare domain as a suffix for subdomains", () => {
-		Bun.env.NO_PROXY = "sakana.ai";
-		expect(shouldBypassProxy(new URL("https://api.sakana.ai/v1"))).toBe(true);
-	});
-
-	it("bypasses everything for the wildcard rule", () => {
-		Bun.env.NO_PROXY = "*";
-		expect(shouldBypassProxy(new URL("https://api.openai.com/v1"))).toBe(true);
-	});
-
-	it("honors a port qualifier on the rule", () => {
-		Bun.env.NO_PROXY = "api.sakana.ai:8080";
-		// Target is https (port 443) → port mismatch → not bypassed.
-		expect(shouldBypassProxy(new URL("https://api.sakana.ai/v1"))).toBe(false);
-		expect(shouldBypassProxy(new URL("http://api.sakana.ai:8080/v1"))).toBe(true);
-	});
-
-	it("uses port 443 for secure websocket targets", () => {
-		Bun.env.NO_PROXY = "api.sakana.ai:443";
-		expect(shouldBypassProxy(new URL("wss://api.sakana.ai/v1"))).toBe(true);
-	});
-});
+type FetchCall = { url: string; proxy: unknown };
+function captureFetch(calls: FetchCall[]): FetchImpl {
+	return async (input, init) => {
+		calls.push({
+			url: input instanceof Request ? input.url : String(input),
+			proxy: (init as { proxy?: unknown } | undefined)?.proxy,
+		});
+		return new Response("ok");
+	};
+}
 
 describe("wrapFetchForProxy", () => {
-	function makeCapture(): { fetch: FetchImpl; calls: Array<{ url: string; proxy: unknown }> } {
-		const calls: Array<{ url: string; proxy: unknown }> = [];
-		const fetch: FetchImpl = async (input, init) => {
-			const url = input instanceof Request ? input.url : input.toString();
-			calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
-			return new Response("ok");
-		};
-		return { fetch, calls };
-	}
-
-	it("injects init.proxy for a proxied host when configured", async () => {
-		Bun.env.PI_PROXY_WRAP_INJECT = PROXY;
-		const { fetch, calls } = makeCapture();
-		await wrapFetchForProxy(fetch, "wrap-inject")("https://api.sakana.ai/v1/responses");
-		expect(calls).toHaveLength(1);
-		expect(calls[0].proxy).toBe(PROXY);
-	});
-
-	it("does not inject a proxy for a bypassed (loopback) host", async () => {
-		Bun.env.PI_PROXY_WRAP_BYPASS = PROXY;
-		const { fetch, calls } = makeCapture();
-		await wrapFetchForProxy(fetch, "wrap-bypass")("http://127.0.0.1:11434/api/chat");
-		expect(calls[0].proxy).toBeUndefined();
-	});
-
-	it("does not route one provider's request through another provider's proxy", async () => {
+	it.each([
+		["https://api.sakana.ai/v1/responses", "sakana", PROXY],
+		["http://127.0.0.1:11434/api/chat", "sakana", undefined],
+		["https://api.openai.com/v1", "openai", undefined],
+		["not a url", "sakana", undefined],
+	] as const)("forwards %s for %s", async (url, provider, proxy) => {
 		Bun.env.PI_PROXY_SAKANA = PROXY;
-		const { fetch, calls } = makeCapture();
-		await wrapFetchForProxy(fetch, "wrap-other")("https://api.openai.com/v1");
-		expect(calls[0].proxy).toBeUndefined();
-	});
-
-	it("passes through an unparseable URL without throwing", async () => {
-		Bun.env.PI_PROXY_WRAP_BADURL = PROXY;
-		const { fetch, calls } = makeCapture();
-		await wrapFetchForProxy(fetch, "wrap-badurl")("not a url");
-		expect(calls).toHaveLength(1);
-		expect(calls[0].proxy).toBeUndefined();
+		const calls: FetchCall[] = [];
+		await wrapFetchForProxy(captureFetch(calls), provider)(url);
+		expect(calls).toEqual([{ url, proxy }]);
 	});
 });
 
 describe("installGlobalProxyFetch", () => {
 	const nativeFetch = globalThis.fetch;
-	let calls: Array<{ url: string; proxy: unknown }>;
+	let calls: FetchCall[];
 
 	beforeEach(() => {
 		calls = [];
-		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			calls.push({
-				url: input instanceof Request ? input.url : String(input),
-				proxy: (init as { proxy?: unknown } | undefined)?.proxy,
-			});
-			return new Response("ok");
-		}) as typeof globalThis.fetch;
+		globalThis.fetch = Object.assign(captureFetch(calls), { preconnect: nativeFetch.preconnect });
 	});
 
 	afterEach(() => {
@@ -397,40 +347,20 @@ describe("installGlobalProxyFetch", () => {
 });
 
 describe("connectProxiedSocket", () => {
-	it("times out and closes a proxy tunnel that never sends a CONNECT response", async () => {
-		const proxy = await createSilentProxyServer();
-		try {
-			const result = await connectProxiedSocket(proxy.url, "https://cursor.example", { timeoutMs: 20 }).then(
-				() => "resolved",
-				error => error,
-			);
-
-			expect(result).toBeInstanceOf(AIError.StreamTimeoutError);
-			const socket = await proxy.accepted;
-			await waitForSocketClose(socket);
-			expect(socket.destroyed).toBe(true);
-		} finally {
-			await proxy.close();
-		}
-	});
-
-	it("aborts and closes an in-progress proxy tunnel when the caller aborts", async () => {
+	it.each([
+		["times out", false, AIError.StreamTimeoutError],
+		["aborts", true, AIError.AbortError],
+	] as const)("closes an unresponsive CONNECT tunnel when it %s", async (_label, abort, ErrorClass) => {
 		const proxy = await createSilentProxyServer();
 		try {
 			const controller = new AbortController();
 			const pending = connectProxiedSocket(proxy.url, "https://cursor.example", {
 				signal: controller.signal,
-				timeoutMs: 1_000,
-			}).then(
-				() => "resolved",
-				error => error,
-			);
+				timeoutMs: abort ? 1_000 : 20,
+			}).catch((error: unknown) => error);
 			const socket = await proxy.accepted;
-
-			controller.abort();
-			const result = await pending;
-
-			expect(result).toBeInstanceOf(AIError.AbortError);
+			if (abort) controller.abort();
+			expect(await pending).toBeInstanceOf(ErrorClass);
 			await waitForSocketClose(socket);
 			expect(socket.destroyed).toBe(true);
 		} finally {

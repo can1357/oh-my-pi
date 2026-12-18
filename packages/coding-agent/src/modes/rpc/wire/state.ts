@@ -45,12 +45,12 @@ export const stateDefs = {
 			liveSteered: absentAs(
 				doc(
 					"number.integer",
-					"Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.",
+					"Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.",
 				),
 				0,
 			),
 		},
-		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`.",
+		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.",
 	),
 	ToolDescriptor: { name: "string", description: "string", "parameters?": "unknown", "examples?": "unknown[]" },
 	Goal: doc(
@@ -101,20 +101,58 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	AdvisorStatus: doc(
+		"'running' | 'paused' | 'quota_exhausted' | 'error' | 'no_model'",
+		"`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.",
+	),
+	AdvisorModel: doc(
+		{ provider: "string", id: "string" },
+		"The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.",
+	),
+	AdvisorInfo: doc(
+		{
+			name: "string",
+			status: "AdvisorStatus",
+			"model?": doc(
+				"AdvisorModel",
+				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.",
+			),
+		},
+		"One configured advisor: its name, runtime status, and resolved model.",
+	),
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
+		"configuredThinkingLevel?": doc(
+			"ConfiguredThinkingLevel",
+			"The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.",
+		),
+		"thinkingLevels?": doc(
+			"ConfiguredThinkingLevel[]",
+			"Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.",
+		),
 		isStreaming: absentAs("boolean", false),
 		isCompacting: absentAs("boolean", false),
 		steeringMode: absentAs("QueueMode", "one-at-a-time"),
 		followUpMode: absentAs("QueueMode", "one-at-a-time"),
 		interruptMode: absentAs("InterruptMode", "immediate"),
+		"continueShortcuts?": doc(
+			"string[]",
+			"Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`.",
+		),
 		"sessionFile?": "string",
 		sessionId: "string",
 		"sessionName?": "string",
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),
 		fastModeActive: absentAs("boolean", false),
+		planModeEnabled: absentAs(doc("boolean", "Plan mode is on; `/plan on` and `/plan off` switch it."), false),
+		"fastModeSupported?": doc(
+			"boolean",
+			"Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.",
+		),
+		extendedContextEnabled: absentAs(doc("boolean", "Larger context windows are on (`/extended-context`)."), false),
+		computerActive: absentAs(doc("boolean", "Computer use is loaded in this session (`/computer`)."), false),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(
 			doc("boolean", "`/slow` is on for the active model; always `false` when `slowModeSupported` is `false`."),
@@ -125,11 +163,25 @@ export const stateDefs = {
 			"UsageLimitState",
 			"Usage-limit stage of the active model's account; absent outside wrap-up and low priority.",
 		),
+		advisorEnabled: absentAs(
+			doc("boolean", "The advisor setting is on for this session, even when no advisor model resolved."),
+			false,
+		),
+		advisors: absentAs(
+			doc(
+				"AdvisorInfo[]",
+				"Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+			),
+			[],
+		),
 		tokensPerSecond: absentAs("number | null", null),
 		messageCount: absentAs("number.integer", 0),
 		queuedMessageCount: absentAs("number.integer", 0),
 		hasPendingAsyncWork: absentAs(
-			doc("boolean", "Background jobs or deliveries can still inject a follow-up and wake the session."),
+			doc(
+				"boolean",
+				"Background jobs, their deliveries, child agents or queued peer messages can still wake the session.",
+			),
 			false,
 		),
 		isSettled: absentAs(
@@ -144,11 +196,25 @@ export const stateDefs = {
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 	},
 
+	PublishedShellJob: {
+		id: "string",
+		token: "number.integer",
+		label: "string",
+		"pid?": "number.integer",
+		"deadlineAt?": "number",
+		observeOnly: "boolean",
+		streams: "boolean",
+	},
 	BashResult: {
+		"backgroundJobs?": doc("PublishedShellJob[]", "Jobs the command left running, independent of its own exit code."),
 		output: "string",
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
 		"timedOut?": "boolean",
+		"outputIncomplete?": doc(
+			"boolean",
+			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",
@@ -177,10 +243,33 @@ export const stateDefs = {
 		"artifactError?": JSON_OBJECT,
 		"minimized?": JSON_OBJECT,
 		"workingDir?": "string",
+		"movedCwd?": doc(
+			"boolean",
+			"The command ended in another directory than it started in; the next command starts in its own cwd.",
+		),
+		"errexit?": doc("boolean", "The command ended with `set -e` on; the next command starts with it off."),
+		"exited?": doc(
+			"boolean",
+			"The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.",
+		),
 		"images?": "ImageContent[]",
 		"trace?": doc(
 			JSON_OBJECT,
 			"The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.",
+		),
+		"fork?": doc(
+			"ShellForkOutcome",
+			"Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.",
+		),
+	},
+	ShellForkOutcome: {
+		carried: doc(
+			"boolean",
+			"What the command set carried back into the session's shell; `false`: it stayed in the fork.",
+		),
+		jobs: doc(
+			"boolean",
+			"It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them.",
 		),
 	},
 	LineRange: { first: "number.integer", last: "number.integer" },
@@ -193,6 +282,42 @@ export const stateDefs = {
 		"details?": "unknown",
 		"preserveData?": JSON_OBJECT,
 		"providerReplayThroughEntryId?": "string",
+	},
+	ModelPickerRole: doc(
+		{
+			role: "string",
+			label: doc("string", "The role's display tag."),
+			"auto?": doc("boolean", "Auto-selected: the role has no configured model."),
+		},
+		"A role a model holds, as picker rows chip it.",
+	),
+	ModelPickerRow: doc(
+		{
+			provider: "string",
+			id: "string",
+			name: "string",
+			"role?": doc("string", "The quick role this row applies (`@` search); pass it to `set_model`."),
+			"roles?": doc("ModelPickerRole[]", "Visible roles the model holds, built-in order first."),
+			"thinking?": doc(
+				"ConfiguredThinkingLevel[]",
+				"Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick.",
+			),
+			"thinkingLevel?": doc(
+				"ConfiguredThinkingLevel",
+				"Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry.",
+			),
+			"overContext?": doc("boolean", "The session's context exceeds the model's window."),
+			"current?": doc("boolean", "The session runs this row: its model, or under `@` its active quick role."),
+		},
+		"One row of omp's session model picker.",
+	),
+	ModelPickerResult: {
+		rows: "ModelPickerRow[]",
+		recent: doc(
+			"number.integer",
+			"Leading rows that are recently used or role-held (the picker's Recent block); 0 when there is no such split.",
+		),
+		total: doc("number.integer", "Matching rows before `limit`."),
 	},
 	ModelCycleResult: { model: "ModelInfo", "thinkingLevel?": "ThinkingLevel", isScoped: "boolean" },
 	ThinkingLevelCycleResult: { level: "Effort" },
@@ -211,7 +336,7 @@ export const stateDefs = {
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "images?": "ImageContent[]" },
+		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]", "audios?": "AudioContent[]" },
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(
@@ -248,6 +373,13 @@ export const stateDefs = {
 		total: "number.integer",
 	},
 	SessionCredits: { cost: "number", committedCost: "number", acuCost: "number" },
+	SessionAiu: {
+		nano: doc("number", "Reported charge in nano-AIU (1e9 = 1 AI credit)."),
+		unknownCalls: doc(
+			"number.integer",
+			"Calls whose billing frame never arrived; positive makes `nano` a lower bound.",
+		),
+	},
 	SessionStats: {
 		"sessionFile?": "string",
 		sessionId: "string",
@@ -260,6 +392,11 @@ export const stateDefs = {
 		premiumRequests: "number",
 		cost: "number",
 		"credits?": "SessionCredits",
+		"tokensMissingCalls?": doc(
+			"number.integer",
+			"Calls whose provider reported no token counts: `tokens` and `cost` undercount them.",
+		),
+		"aiu?": doc("SessionAiu", "Server-reported AI credits of the session and its subagent tree."),
 		"routedModels?": "Record<string, number>",
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
@@ -349,9 +486,18 @@ export const stateDefs = {
 			detail: "string",
 			type: "'api_key' | 'oauth'",
 			active: "boolean",
+			"connection?": doc(
+				"LogoutAccountConnection",
+				"Present when signing out can also disconnect the account at the provider.",
+			),
 		},
 		"A stored credential `logout` can remove; `active` marks credentials the session may be using.",
 	),
+	LogoutAccountConnection: {
+		disconnectLabel: doc("string", "Label for the action that disconnects the account at the provider."),
+		"manage?": doc("LogoutAccountLink", "Provider page where the connection can be managed."),
+	},
+	LogoutAccountLink: { label: "string", url: "string" },
 	HandoffResult: { "savedPath?": "string" },
 	PromptAck: doc(
 		{ "agentInvoked?": "boolean" },

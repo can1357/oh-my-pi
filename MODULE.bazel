@@ -75,40 +75,40 @@ rust.toolchain(
     # version bump: for each `<tool>-nightly-<triple>` below, take the value
     # from https://static.rust-lang.org/dist/<date>/<file>.tar.xz.sha256.
     sha256s = {
-        "2026-11-08/cargo-nightly-aarch64-apple-darwin.tar.xz": "a6830e8340f7076be4f07412a4e40aa210c4226f13a89a3ebe4dc724f101f1fc",
-        "2026-11-08/cargo-nightly-aarch64-unknown-linux-gnu.tar.xz": "c419030d0b5fefcfc6a587633c975d0c13bbe27a69051a5057aa601fa97fce25",
-        "2026-11-08/cargo-nightly-x86_64-apple-darwin.tar.xz": "9abf042effbd4877c8e706ed16ece07926edae75510b9f4128f992e87308bba9",
-        "2026-11-08/cargo-nightly-x86_64-unknown-linux-gnu.tar.xz": "933f57c1ca9ab478f29b04ed536a3c12ec500124165b2865b4de551aaa35e8a2",
-        "2026-11-08/clippy-nightly-aarch64-apple-darwin.tar.xz": "21a27c0db5589324ee7a8d123fc628d412f000a81548fb9f74ff7f43656d7886",
-        "2026-11-08/clippy-nightly-aarch64-unknown-linux-gnu.tar.xz": "fdaebed71e8f9a78486c80ef72216571d01317044b515814ddc8f1be52ecca4d",
-        "2026-11-08/clippy-nightly-x86_64-apple-darwin.tar.xz": "4af645bb989689427b99f6c01d7c171bf46c160d98b02d18489913e487a0995f",
-        "2026-11-08/clippy-nightly-x86_64-unknown-linux-gnu.tar.xz": "380a5f277e882e9cc095a85183f924babce167b54ad8b87f52726ce92a3bea2c",
-        "2026-11-08/llvm-tools-nightly-aarch64-apple-darwin.tar.xz": "82deac4f030550078a346d0c08e87e66130cde150275ac9548afbf0195febaa8",
-        "2026-11-08/llvm-tools-nightly-aarch64-unknown-linux-gnu.tar.xz": "1af51afec11bece5554bc60941b1d7dcbc9581ad27e5c4abf3e2dc850f95106c",
-        "2026-11-08/llvm-tools-nightly-x86_64-apple-darwin.tar.xz": "28e47e4a116aad9c09ffe30322e33971a53fc74cbea566030baeb5d2eeaa200c",
-        "2026-11-08/llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.xz": "18f2eb0b8f48c85eb9104996f43d25ca9d632581fb9fae9d70f1d806091621ce",
-        "2026-11-08/rust-src-nightly.tar.xz": "141d8e767382cd839feff84c7cf6937656c53de8997a313c3bbf56b03cae3c45",
-        "2026-11-08/rust-std-nightly-aarch64-pc-windows-msvc.tar.xz": "76c1a9ab1e9efbbb77bd179f1fe365952daecfbc1796bbb19ee90754221bfcfb",
-        "2026-11-08/rust-std-nightly-aarch64-apple-darwin.tar.xz": "b281bdc8c8d0217d3d8aafbe77f763246014fd925068f41c20a6efed57e62b8c",
-        "2026-11-08/rust-std-nightly-aarch64-unknown-linux-gnu.tar.xz": "dccff165f3cbb7fe622c11c6efdb9b18a37d38eaf2663d8c402e321f301dc178",
-        "2026-11-08/rust-std-nightly-aarch64-unknown-linux-musl.tar.xz": "3af90e6db4580f3b9d526cf5ee76d9cd231dc26984c9227678bbdbd8ffd2de19",
-        "2026-11-08/rust-std-nightly-x86_64-apple-darwin.tar.xz": "6b459120e0d47e01729bb91c63492c07e70ef6f6fe081721a09d8c4886e5f16c",
-        "2026-11-08/rust-std-nightly-x86_64-pc-windows-msvc.tar.xz": "d1d26602d89f981f07e0607be5b4f35764e0f8b2413801c294f4b682b335d314",
-        "2026-11-08/rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz": "db82d4ea1684d490eb3a49666676e9a8793d271dfeb8c2998342f4b41d16c46d",
-        "2026-11-08/rust-std-nightly-x86_64-unknown-linux-musl.tar.xz": "a603626f29e4e338c2a7ed4ecc7f5ee04271274d7f5f78a87ce6bc64367001bb",
-        "2026-11-08/rustc-nightly-aarch64-apple-darwin.tar.xz": "c47e0efb800c2f19ead41dc57b4c09f3a708d9d260a7e498ef10124415cd8150",
-        "2026-11-08/rustc-nightly-aarch64-unknown-linux-gnu.tar.xz": "9d9017dced5afaf38cbcb1ee875372b9e3fa527f56879b700542b2e08ada15e8",
-        "2026-11-08/rustc-nightly-x86_64-apple-darwin.tar.xz": "e4a52857f7e205e17f91a1d13e0ee9132c23b2c9e0950f91fbe71cb4886f55fe",
-        "2026-11-08/rustc-nightly-x86_64-unknown-linux-gnu.tar.xz": "9c7cf72535dd83b68e920ff9235466dd613d844f531f41b6478175491315d4a7",
-        "2026-11-08/rustfmt-nightly-aarch64-apple-darwin.tar.xz": "c1007e511d6c2910bd81ad0bf3fd7da5fdd1eb751f15ebaf65078c0068f09012",
-        "2026-11-08/rustfmt-nightly-aarch64-unknown-linux-gnu.tar.xz": "eba54ca81357c3b75589a71a814e70909de22ec38628b4dc94912c9c32be9c41",
-        "2026-11-08/rustfmt-nightly-x86_64-apple-darwin.tar.xz": "a583905d6499432c53f58ab42ce057539cb43a8f2abf326a6841dd4b070c972e",
-        "2026-11-08/rustfmt-nightly-x86_64-unknown-linux-gnu.tar.xz": "b3bd6de853e05c30a3803e2e3b06660a3d20e2195cd419ddc7df3ef70ee99b16",
+        "2026-12-14/cargo-nightly-aarch64-apple-darwin.tar.xz": "0b2c4631ebeb829e1823d1c250e1c9b30450f292d316476ae83c038322e1a856",
+        "2026-12-14/cargo-nightly-aarch64-unknown-linux-gnu.tar.xz": "c411ccae5b9fe03f770a00f5c2fbfebd8d6c43e76244d759240062227c2a3cb9",
+        "2026-12-14/cargo-nightly-x86_64-apple-darwin.tar.xz": "71b14941e0fd743ad55cb53f178bc35a7d1d584f7ef56ec389983a5584db5b1b",
+        "2026-12-14/cargo-nightly-x86_64-unknown-linux-gnu.tar.xz": "3e8492b1f4a39d5b0281c0beb61968c5112d04f467d40006378885d899810d0e",
+        "2026-12-14/clippy-nightly-aarch64-apple-darwin.tar.xz": "60e0f5ef32e2e5a265004e851f025af359478da3ad77960e6c17f1cd284c19d3",
+        "2026-12-14/clippy-nightly-aarch64-unknown-linux-gnu.tar.xz": "6a25f9af429d807c85fff5f1a14a6f4d1b981e1eba8ba65592df7c783f69d4a7",
+        "2026-12-14/clippy-nightly-x86_64-apple-darwin.tar.xz": "611f2acfa57eaf7967ba511950e59a907b06ba1470890039295f5a2a7e7b5d9b",
+        "2026-12-14/clippy-nightly-x86_64-unknown-linux-gnu.tar.xz": "c15758cfd71c37f8e42a7303f3d0b9b49f174dab1ce41f8c06e8a55102505532",
+        "2026-12-14/llvm-tools-nightly-aarch64-apple-darwin.tar.xz": "246b6663fe776ae32445598fc3ae3015977190a0d47388ea50b716e66c44a484",
+        "2026-12-14/llvm-tools-nightly-aarch64-unknown-linux-gnu.tar.xz": "941b1065c258fe6438c21abec66781f98ce7cc2bcda170eba30bf0137813b195",
+        "2026-12-14/llvm-tools-nightly-x86_64-apple-darwin.tar.xz": "939c2f129283419cc31929abee2df18f121c2d3c8fc5f29582b25b9d45583356",
+        "2026-12-14/llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.xz": "ef121aa55fb0a3b43aa4de6d60f8d2fe8a95d10026f707bbd5ca5d38e4509296",
+        "2026-12-14/rust-src-nightly.tar.xz": "4010e1cca8ec03a2cecc64bbab18020ea634678a07bfe5faf88498a73bf364ed",
+        "2026-12-14/rust-std-nightly-aarch64-pc-windows-msvc.tar.xz": "58115aa8bc814a67358912afae06b9ebfea96aaccfb6c15e25f568ba6f1013b2",
+        "2026-12-14/rust-std-nightly-aarch64-apple-darwin.tar.xz": "7d5e9deb567aa1fae5982dfe9db7286e6267cd3467354bc20fcc808a91e1f191",
+        "2026-12-14/rust-std-nightly-aarch64-unknown-linux-gnu.tar.xz": "8084fc4e1230a7b5191d2685b87421b6867f30d22d2fdf66a0db73335aec4cf8",
+        "2026-12-14/rust-std-nightly-aarch64-unknown-linux-musl.tar.xz": "9f8b7aba1af5bd47170337181f042fa57ed1049218e3163b666b14f0ffc5a361",
+        "2026-12-14/rust-std-nightly-x86_64-apple-darwin.tar.xz": "925a5ecc0c590c34a9abb13aeced35225f632f6076d9e4510676b827619947a0",
+        "2026-12-14/rust-std-nightly-x86_64-pc-windows-msvc.tar.xz": "a34c93e410fbb4e84843fa092e77dc32494712901b8fa7f596ed6bf7d22dfda4",
+        "2026-12-14/rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz": "7cc59620ec6bb70730186c0a5414950b467feb840fe31477f7a774984b060662",
+        "2026-12-14/rust-std-nightly-x86_64-unknown-linux-musl.tar.xz": "63e06b53024baa77ffbe830f0e963d7c21e7bbccc1e948d9a2d07592cee19fc5",
+        "2026-12-14/rustc-nightly-aarch64-apple-darwin.tar.xz": "f897b185ba0f60ad5038572762c64a0e9dd79d226def8d4caf4950160ea4e561",
+        "2026-12-14/rustc-nightly-aarch64-unknown-linux-gnu.tar.xz": "19d2879de6f4b0a84c9617ec6cb04b03709b5e54ca8704ee869496b5e33183f0",
+        "2026-12-14/rustc-nightly-x86_64-apple-darwin.tar.xz": "3bc83b77b23e51351ad26c12a3e5d5663bdd590b9de0cba4f8811a249e391c83",
+        "2026-12-14/rustc-nightly-x86_64-unknown-linux-gnu.tar.xz": "5906692598525abe4a3e5bfa022aeec9dee0de0b825401b547b4f17b099bb38f",
+        "2026-12-14/rustfmt-nightly-aarch64-apple-darwin.tar.xz": "823ec6a7ac2a7e5d57d0a44d27dbbecd4a0c9dc6de73197a0b6d2a627f567109",
+        "2026-12-14/rustfmt-nightly-aarch64-unknown-linux-gnu.tar.xz": "1a0c40f162d02db1a56a78976fd7f42ecf78b665845fdd96246e1d88bf55be9f",
+        "2026-12-14/rustfmt-nightly-x86_64-apple-darwin.tar.xz": "822bf720604e163d65273dd6e64fa55597624b5f8767931e769fdb4912934087",
+        "2026-12-14/rustfmt-nightly-x86_64-unknown-linux-gnu.tar.xz": "378a465a699deb9cdbd328d2d6c4a68a212054597f13f67b26e2d0263d6cb42b",
     },
     # rules_rust otherwise fetches rustfmt at its own DEFAULT_NIGHTLY_VERSION,
     # which drifts from the toolchain (and from `cargo fmt`) on every bump.
-    rustfmt_version = "nightly/2026-11-08",
-    versions = ["nightly/2026-11-08"],
+    rustfmt_version = "nightly/2026-12-14",
+    versions = ["nightly/2026-12-14"],
 )
 use_repo(
     rust,
@@ -156,7 +156,7 @@ register_toolchains(
 rust_host_tools = use_extension("@rules_rust//rust:extensions.bzl", "rust_host_tools")
 rust_host_tools.host_tools(
     name = "rust_host_tools_nightly",
-    version = "nightly/2026-11-08",
+    version = "nightly/2026-12-14",
 )
 use_repo(rust_host_tools, "rust_host_tools_nightly")
 
@@ -207,7 +207,7 @@ crate.annotation(
     # CMake explicitly installs to lib; the upstream host-Linux lib64 search
     # points at a nonexistent directory even when cross-compiling for macOS.
     patches = ["//bazel/patches:opusic-sys-install-libdir.patch"],
-    version = "0.7.5",
+    version = "0.7.7",
 )
 
 # wasmtime-c-api-impl (tree-sitter's `wasm` feature) runs `cmake -P` to install
@@ -229,17 +229,20 @@ crate.annotation(
     crate = "tree-sitter",
 )
 
-# cargo-bazel omits workspace-local build dependencies from generated registry
-# build scripts; restore nix 0.28's edge to the patched cfg_aliases crate.
-crate.annotation(
-    build_script_deps = ["@@//crates/vendor/cfg_aliases:cfg_aliases"],
-    crate = "nix",
-    version = "0.28.0",
-)
+# cargo-bazel drops edges from registry crates to workspace-local patches.
+[
+    crate.annotation(
+        crate = name,
+        deps = ["@@//crates/vendor/candle-metal-kernels:candle-metal-kernels"],
+        version = "0.9.2",
+    )
+    for name in ["candle-core", "candle-nn"]
+]
 
-# Same for normal dependencies: grep-printer's edge to the vendored
-# grep-searcher (a workspace member via [patch.crates-io]) is dropped, so its
-# rustc invocation has no `--extern grep_searcher`.
+# cargo-bazel omits workspace-local dependencies from generated registry
+# crates: grep-printer's edge to the vendored grep-searcher (a workspace
+# member via [patch.crates-io]) is dropped, so its rustc invocation has no
+# `--extern grep_searcher`. Restore it.
 crate.annotation(
     crate = "grep-printer",
     deps = ["@@//crates/vendor/grep-searcher:grep-searcher"],
@@ -318,16 +321,6 @@ crate.annotation(
     },
     crate = "ring",
 )
-# psm (via wasmtime and stacker) assembles windows-aarch64 from its GAS source
-# off a Windows host, but preprocesses that source only for GNU-style
-# compilers; under clang-cl its GLOBL/FUNCTION macros stay unexpanded. Hand it
-# @msvc_cc_arm64's GNU-driver clang (see the ring note). Absent elsewhere.
-crate.annotation(
-    build_script_env = {
-        "CC_aarch64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc_arm64/bin/clang",
-    },
-    crate = "psm",
-)
 # --- end msvc cross toolchain ---------------------------------------------------
 
 # --- darwin cross toolchain (owned by bazel/toolchains/darwin) -----------------
@@ -337,7 +330,7 @@ crate.annotation(
 # linux). Split like the msvc toolchain so flag iteration in cc.bzl never
 # invalidates the downloads:
 #   @llvm_darwin_tools      pruned LLVM 23.1.3 (clang, ld64.lld, llvm-ar, ...)
-#   @macos_sdk              MacOSX27.0.sdk from Apple's software update CDN
+#   @macos_sdk              MacOSX27.2.sdk from Apple's software update CDN
 #   @darwin_cc_{arm64,x64}  wrappers + macOS-flavored cc_toolchain
 llvm_darwin_tools = use_repo_rule("//bazel/toolchains:llvm.bzl", "llvm_darwin_tools_repository")
 
@@ -359,7 +352,7 @@ darwin_cc(
     arch = "x86_64",
 )
 
-# Swift toolchains for the Apple Foundation Models bridge in pi-natives: the
+# Swift toolchains for the Apple Foundation Models bridge in omp-natives: the
 # host probe for mac exec hosts, the pinned swift.org release for linux ones.
 applefm_swift = use_repo_rule("//bazel/toolchains/swift:applefm.bzl", "applefm_swift_repository")
 

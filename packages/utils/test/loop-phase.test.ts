@@ -34,18 +34,14 @@ function window(start = 250) {
 
 describe("loop phase stack", () => {
 	test("push/pop expose the top label in strict LIFO order through nested phases", () => {
-		pushLoopPhase("render");
-		expect(currentLoopPhase()).toBe("render");
-		pushLoopPhase("layout");
-		expect(currentLoopPhase()).toBe("layout");
-		pushLoopPhase("paint");
-		expect(currentLoopPhase()).toBe("paint");
-		popLoopPhase();
-		expect(currentLoopPhase()).toBe("layout");
-		popLoopPhase();
-		expect(currentLoopPhase()).toBe("render");
-		popLoopPhase();
-		expect(currentLoopPhase()).toBeUndefined();
+		for (const phase of ["render", "layout", "paint"]) {
+			pushLoopPhase(phase);
+			expect(currentLoopPhase()).toBe(phase);
+		}
+		for (const phase of ["layout", "render", undefined]) {
+			popLoopPhase();
+			expect(currentLoopPhase()).toBe(phase);
+		}
 	});
 
 	test("popping an already-empty stack stays undefined without underflow", () => {
@@ -106,46 +102,42 @@ describe("loop phase late-window attribution", () => {
 		expect(takeLoopPhaseAttribution()).toBeUndefined();
 	});
 
-	test("clips a span crossing the deadline to the late window", () => {
-		window().span("A", 200, 900);
-		expect(takeLoopPhaseAttribution(900)).toEqual({ label: "A", ms: 650 });
-	});
-
-	test("a short later span does not steal a longer late span's attribution", () => {
-		const h = window();
-		h.span("A", 200, 900);
-		h.span("B", 900, 901);
-		expect(takeLoopPhaseAttribution(901)).toEqual({ label: "A", ms: 650 });
-	});
-
-	test("late-window overlap reverses the winner of whole-span duration", () => {
-		const h = window();
-		h.span("A", 0, 600);
-		h.span("B", 600, 1000);
-		expect(takeLoopPhaseAttribution(1000)).toEqual({ label: "B", ms: 400 });
-	});
-
-	test("ignores pre-deadline work when choosing among later labels", () => {
-		const h = window();
-		h.span("A", 0, 240);
-		h.span("B", 250, 420);
-		h.span("C", 420, 610);
-		expect(takeLoopPhaseAttribution(610)).toEqual({ label: "C", ms: 190 });
-	});
-
-	test("a tiny pre-deadline label cannot name a long unlabeled block", () => {
-		window().span("A", 200, 201);
-		expect(takeLoopPhaseAttribution(951)).toBeUndefined();
-	});
-
-	test("a tiny late label cannot outweigh a long unlabeled block", () => {
-		window().span("A", 950, 951);
-		expect(takeLoopPhaseAttribution(951)).toBeUndefined();
-	});
-
-	test("a label tied with unlabeled time leaves attribution unknown", () => {
-		window().span("A", 250, 350);
-		expect(takeLoopPhaseAttribution(450)).toBeUndefined();
+	test.each([
+		[
+			"clips long work",
+			901,
+			["A", 650],
+			[
+				["A", 200, 900],
+				["B", 900, 901],
+			],
+		],
+		[
+			"reverses the winner",
+			1000,
+			["B", 400],
+			[
+				["A", 0, 600],
+				["B", 600, 1000],
+			],
+		],
+		[
+			"ignores early work",
+			610,
+			["C", 190],
+			[
+				["A", 0, 240],
+				["B", 250, 420],
+				["C", 420, 610],
+			],
+		],
+		["ends at deadline", 250, undefined, [["A", 200, 250]]],
+		["trails unlabeled time", 951, undefined, [["A", 950, 951]]],
+		["ties unlabeled time", 450, undefined, [["A", 250, 350]]],
+	] as const)("attributes (or omits) a late label when the window %s", (_label, deadline, expected, spans) => {
+		const clock = window();
+		for (const [phase, start, stop] of spans) clock.span(phase, start, stop);
+		expect(takeLoopPhaseAttribution(deadline)).toEqual(expected && { label: expected[0], ms: expected[1] });
 	});
 
 	test("charges nested time exclusively to the innermost label", () => {
@@ -165,11 +157,6 @@ describe("loop phase late-window attribution", () => {
 		const h = window();
 		for (let i = 0; i < 5; i++) h.span("X", 250 + i * 110, 350 + i * 110);
 		expect(takeLoopPhaseAttribution(790)).toEqual({ label: "X", ms: 500 });
-	});
-
-	test("a span ending exactly at the deadline contributes no time", () => {
-		window().span("A", 200, 250);
-		expect(takeLoopPhaseAttribution(250)).toBeUndefined();
 	});
 
 	test("taking a window disarms it so a second take cannot reuse attribution", () => {

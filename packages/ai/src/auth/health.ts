@@ -1,3 +1,4 @@
+import { getProviderDefinition } from "../registry";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
 import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
@@ -16,7 +17,7 @@ import type { CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool, StoredCredential } from "./pool";
-import type { OAuthRefresher } from "./refresh";
+import { mergeRefreshedCredential, type OAuthRefresher } from "./refresh";
 import type { AuthCredentialStore } from "./store";
 import type {
 	CheckCredentialsOptions,
@@ -62,7 +63,7 @@ export class CredentialHealth implements HealthApi {
 	 * credential lacks any usable bearer bytes (e.g. an API-key row with an
 	 * empty key, or an OAuth row that never had an `access` token written).
 	 */
-	#buildCompletionProbeCredential(credential: UsageCredential): CompletionProbeCredential | null {
+	#buildCompletionProbeCredential(credential: UsageCredential, apiKey?: string): CompletionProbeCredential | null {
 		if (credential.type === "api_key") {
 			return credential.apiKey ? { type: "api_key", apiKey: credential.apiKey } : null;
 		}
@@ -70,6 +71,7 @@ export class CredentialHealth implements HealthApi {
 		return {
 			type: "oauth",
 			accessToken: credential.accessToken,
+			...(apiKey !== undefined ? { apiKey } : {}),
 			refreshToken: credential.refreshToken,
 			expiresAt: credential.expiresAt,
 			accountId: credential.accountId,
@@ -147,10 +149,10 @@ export class CredentialHealth implements HealthApi {
 				const credentialType = entry.credential.type;
 				const providerKey = providerTypeKey(provider, credentialType);
 				let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
-				// A block under a scope the strategy can vouch for must still fetch
-				// a probe report, or it outlives the recovery that report would
-				// prove: no report means no reconciliation, so the credential idles
-				// until the clock runs out even after quota is restored.
+				// A block under a scope the strategy can vouch for must still read
+				// its report: the refresh that read starts reconciles the block, or
+				// the credential idles until the clock runs out even after quota
+				// is restored.
 				if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes)) {
 					return {
 						credentialId: entry.id,
@@ -163,11 +165,7 @@ export class CredentialHealth implements HealthApi {
 				let report: UsageReport | null;
 				try {
 					report = await raceSignal(
-						this.#deps.usage.report(provider, entry.credential, {
-							baseUrl: options.baseUrl,
-							timeoutMs: this.#deps.usage.requestTimeoutMs,
-							signal: options.signal,
-						}),
+						this.#deps.usage.known(provider, entry.credential, options),
 						options.signal,
 						"usage fetch aborted",
 					);
@@ -192,17 +190,10 @@ export class CredentialHealth implements HealthApi {
 				}
 				if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
 
+				// `known` already dropped limits whose window reset after the report was fetched.
 				const limits = reserveUsageLimits(strategy, report, rankingContext);
 				if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
-
-				const currentLimits = limits.filter(limit => {
-					const resetsAt = limit.window?.resetsAt;
-					return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
-				});
-				if (currentLimits.length === 0) {
-					return { credentialId: entry.id, credentialType, state: "unknown" };
-				}
-				const activeExhausted = currentLimits.filter(limit => isUsageLimitExhausted(limit));
+				const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
 				if (activeExhausted.length > 0) {
 					const futureResets = activeExhausted
 						.map(limit => limit.window?.resetsAt)
@@ -215,7 +206,7 @@ export class CredentialHealth implements HealthApi {
 					};
 				}
 
-				const usedFractions = currentLimits
+				const usedFractions = limits
 					.map(resolveUsedFraction)
 					.filter((fraction): fraction is number => fraction !== undefined);
 				if (usedFractions.length === 0) {
@@ -326,6 +317,8 @@ export class CredentialHealth implements HealthApi {
 				signal: probeSignal,
 			};
 			let refreshError: string | undefined;
+			// The stored OAuth row, refreshed below when expired: a provider `getApiKey` hook builds the probe key from it.
+			let oauthCredential = cred.type === "oauth" ? cred : undefined;
 
 			// Refresh expired OAuth before probing — without this an expired access
 			// token reports as `false` when the credential is actually healthy
@@ -349,6 +342,7 @@ export class CredentialHealth implements HealthApi {
 							probeSignal,
 						);
 						const refreshedCredential = mergeRefreshedUsageCredential(initialRequest.credential, refreshed);
+						oauthCredential = mergeRefreshedCredential(cred, refreshed);
 						this.#deps.usage.persistRefreshedCredential(
 							row.provider as Provider,
 							initialRequest.credential,
@@ -403,30 +397,29 @@ export class CredentialHealth implements HealthApi {
 			}
 
 			if (completionProbe) {
-				const probeCred = this.#buildCompletionProbeCredential(params.credential);
-				if (!probeCred) {
+				const completionTimeoutSignal = AbortSignal.timeout(completionTimeoutMs);
+				const completionSignal = options?.signal
+					? AbortSignal.any([options.signal, completionTimeoutSignal])
+					: completionTimeoutSignal;
+				try {
+					// A provider `getApiKey` hook may reject an incomplete row; that surfaces as a failed probe.
+					const probeCred = this.#buildCompletionProbeCredential(
+						params.credential,
+						oauthCredential && getProviderDefinition(row.provider)?.getApiKey?.(oauthCredential),
+					);
+					base.completion = probeCred
+						? await completionProbe({
+								provider: row.provider as Provider,
+								credentialId: row.id,
+								credential: probeCred,
+								signal: completionSignal,
+							})
+						: { ok: null, reason: `no bearer bytes available for ${row.credential.type} credential` };
+				} catch (error) {
 					base.completion = {
-						ok: null,
-						reason: `no bearer bytes available for ${row.credential.type} credential`,
+						ok: false,
+						reason: error instanceof Error ? error.message : String(error),
 					};
-				} else {
-					const completionTimeoutSignal = AbortSignal.timeout(completionTimeoutMs);
-					const completionSignal = options?.signal
-						? AbortSignal.any([options.signal, completionTimeoutSignal])
-						: completionTimeoutSignal;
-					try {
-						base.completion = await completionProbe({
-							provider: row.provider as Provider,
-							credentialId: row.id,
-							credential: probeCred,
-							signal: completionSignal,
-						});
-					} catch (error) {
-						base.completion = {
-							ok: false,
-							reason: error instanceof Error ? error.message : String(error),
-						};
-					}
 				}
 			}
 

@@ -1,4 +1,5 @@
 import type { IR, PropIR } from "./ir";
+import { subschemaKind } from "./jsonschema/subschema-keywords";
 
 export interface JsonSchemaOptions {
 	description?: string;
@@ -51,27 +52,31 @@ function fallback(schema: JsonSchema, ctx: EmitCtx): JsonSchema {
 	return typeof replacement === "object" && replacement !== null ? (replacement as JsonSchema) : schema;
 }
 
+function isSchemaObject(value: unknown): value is JsonSchema {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function toDraft7Subschema(value: unknown): unknown {
+	return isSchemaObject(value) ? toDraft7(value) : value;
+}
+
 function toDraft7(schema: JsonSchema): JsonSchema {
 	const converted: JsonSchema = {};
-	for (const key in schema) {
-		const value = schema[key];
+	for (const [key, value] of Object.entries(schema)) {
+		const kind = subschemaKind(key);
 		if (key === "$ref" && typeof value === "string") {
 			converted.$ref = value.replace("#/$defs/", "#/definitions/");
-		} else if (key === "$defs") {
-			converted.definitions = toDraft7(value as JsonSchema);
 		} else if (key === "prefixItems" && Array.isArray(value)) {
-			converted.items = value.map(item =>
-				typeof item === "object" && item !== null ? toDraft7(item as JsonSchema) : item,
+			converted.items = value.map(toDraft7Subschema);
+		} else if (key === "items" && Array.isArray(schema.prefixItems)) {
+			converted.additionalItems = toDraft7Subschema(value);
+		} else if (kind === "map" && isSchemaObject(value)) {
+			// Map entries are user-defined names, not schema keywords.
+			converted[key === "$defs" ? "definitions" : key] = Object.fromEntries(
+				Object.entries(value).map(([name, child]) => [name, toDraft7Subschema(child)]),
 			);
-		} else if (key === "items" && "prefixItems" in schema) {
-			converted.additionalItems =
-				typeof value === "object" && value !== null ? toDraft7(value as JsonSchema) : value;
-		} else if (Array.isArray(value)) {
-			converted[key] = value.map(item =>
-				typeof item === "object" && item !== null ? toDraft7(item as JsonSchema) : item,
-			);
-		} else if (typeof value === "object" && value !== null) {
-			converted[key] = toDraft7(value as JsonSchema);
+		} else if (kind === "schemas") {
+			converted[key] = Array.isArray(value) ? value.map(toDraft7Subschema) : toDraft7Subschema(value);
 		} else {
 			converted[key] = value;
 		}
@@ -233,14 +238,31 @@ function emitUnion(members: IR[], ctx: EmitCtx): JsonSchema {
 	const defined = members.filter(member => member.k !== "undefined");
 	if (defined.length === 0) return {};
 	if (defined.length === 1) return emit(defined[0], ctx);
-	if (defined.every(member => member.k === "lit" && isJsonValue(member.v))) {
-		const values = defined.map(member => (member as Extract<IR, { k: "lit" }>).v);
-		const schema: JsonSchema = { enum: values };
-		const scalarType = homogeneousScalarType(values);
-		if (scalarType !== undefined) schema.type = scalarType;
-		return schema;
+	// Literals with an authored description keep their own `const` branch so the description survives.
+	const collapsible = defined.filter(
+		(member): member is LiteralIR =>
+			member.k === "lit" && isJsonValue(member.v) && (member.desc === undefined || member.descAuto === true),
+	);
+	if (collapsible.length === defined.length) return emitEnum(collapsible);
+	if (collapsible.length < 2) return { anyOf: defined.map(member => emit(member, ctx)) };
+	// One `enum` branch, where the first collapsible literal stood, instead of a `const` branch per literal.
+	const anyOf: JsonSchema[] = [];
+	const collapsed = new Set<IR>(collapsible);
+	for (const member of defined) {
+		if (member === collapsible[0]) anyOf.push(emitEnum(collapsible));
+		else if (!collapsed.has(member)) anyOf.push(emit(member, ctx));
 	}
-	return { anyOf: defined.map(member => emit(member, ctx)) };
+	return { anyOf };
+}
+
+type LiteralIR = Extract<IR, { k: "lit" }>;
+
+function emitEnum(literals: LiteralIR[]): JsonSchema {
+	const values = literals.map(member => member.v);
+	const schema: JsonSchema = { enum: values };
+	const scalarType = homogeneousScalarType(values);
+	if (scalarType !== undefined) schema.type = scalarType;
+	return schema;
 }
 
 function homogeneousScalarType(values: unknown[]): string | undefined {

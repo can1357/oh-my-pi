@@ -1,5 +1,6 @@
 auth "xiaomi-token-plan-sgp" {
 	name "Xiaomi Token Plan (Singapore)"
+	logo "xiaomi"
 	login "api-key" {
 		auth-url "https://platform.xiaomimimo.com/console/plan-manage"
 		instructions "Copy your token-plan API key for the Singapore region"

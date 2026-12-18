@@ -7,23 +7,14 @@ import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-q
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { resolveToCwd } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { resultText as getText, toolSession } from "../helpers/ucodingagen7";
 
 function createTestSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
+	return toolSession(cwd, {
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "astGrep.enabled": true, "astEdit.enabled": true, "tools.xdev": false }),
+		settings: Settings.isolated({ "astGrep.enabled": true, "astEdit.enabled": true, "tools.commands": false }),
 		...overrides,
-	};
-}
-
-function getText(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(entry => entry.type === "text")
-		.map(entry => entry.text ?? "")
-		.join("\n");
+	});
 }
 
 describe("tool path root alias", () => {
@@ -66,83 +57,23 @@ describe("tool path root alias", () => {
 		},
 	);
 
-	it("rejects local:/ (single-slash) as an internal URL", () => {
-		expect(() => resolveToCwd("local:/PLAN.md", tempDir)).toThrow("internal scheme");
+	it.each(["local:/", "local://", "@local:/", "@local://"])("rejects %s as a filesystem path", prefix => {
+		expect(() => resolveToCwd(`${prefix}PLAN.md`, tempDir)).toThrow("internal scheme");
 	});
 
-	it("rejects local:// as an internal URL", () => {
-		expect(() => resolveToCwd("local://PLAN.md", tempDir)).toThrow("internal scheme");
-	});
-
-	it("rejects @local:/ (at-prefix single-slash) as an internal URL", () => {
-		expect(() => resolveToCwd("@local:/PLAN.md", tempDir)).toThrow("internal scheme");
-	});
-
-	it("rejects @local:// (at-prefix double-slash) as an internal URL", () => {
-		expect(() => resolveToCwd("@local://PLAN.md", tempDir)).toThrow("internal scheme");
-	});
-
-	it("searches from cwd when path is slash", async () => {
+	it.each([
+		["grep", { pattern: "root-alias-needle", path: "/" }, ["search.txt"]],
+		["read", { path: "/" }, ["search.txt", "sample.ts"]],
+		["glob", { path: "/" }, ["search.txt", "sample.ts"]],
+		["ast_grep", { pat: "rootAliasSymbol", path: "/**/*.ts" }, ["sample.ts"]],
+	] as const)("%s uses the session cwd for a slash-rooted path", async (name, args, files) => {
 		const tools = await createTools(createTestSession(tempDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-		if (!tool) throw new Error("Missing search tool");
-
-		const result = await tool.execute("search-root-alias", {
-			pattern: "root-alias-needle",
-			path: "/",
-		});
-		const details = result.details as { scopePath?: string } | undefined;
-
-		expect(getText(result)).toContain("search.txt");
-		expect(details?.scopePath).toBe(".");
-	});
-
-	it("reads cwd when path is slash", async () => {
-		const tools = await createTools(createTestSession(tempDir));
-		const tool = tools.find(entry => entry.name === "read");
-		expect(tool).toBeDefined();
-		if (!tool) throw new Error("Missing read tool");
-
-		const result = await tool.execute("read-root-alias", {
-			path: "/",
-		});
+		const tool = tools.find(entry => entry.name === name);
+		if (!tool) throw new Error(`Missing ${name} tool`);
+		const result = await tool.execute("root-alias", args);
 		const text = getText(result);
-		expect(text).toContain("search.txt");
-		expect(text).toContain("sample.ts");
-	});
-
-	it("finds from cwd when pattern is slash", async () => {
-		const tools = await createTools(createTestSession(tempDir));
-		const tool = tools.find(entry => entry.name === "glob");
-		expect(tool).toBeDefined();
-		if (!tool) throw new Error("Missing find tool");
-
-		const result = await tool.execute("find-root-alias", {
-			path: "/",
-		});
-		const details = result.details as { scopePath?: string } | undefined;
-		const text = getText(result);
-
-		expect(details?.scopePath).toBe(".");
-		expect(text).toContain("search.txt");
-		expect(text).toContain("sample.ts");
-	});
-
-	it("ast_grep searches cwd when path is slash", async () => {
-		const tools = await createTools(createTestSession(tempDir));
-		const tool = tools.find(entry => entry.name === "ast_grep");
-		expect(tool).toBeDefined();
-		if (!tool) throw new Error("Missing ast_grep tool");
-
-		const result = await tool.execute("ast-grep-root-alias", {
-			pat: "rootAliasSymbol",
-			path: "/**/*.ts",
-		});
-		const details = result.details as { scopePath?: string } | undefined;
-
-		expect(getText(result)).toContain("sample.ts");
-		expect(details?.scopePath).toBe(".");
+		for (const file of files) expect(text).toContain(file);
+		if (name !== "read") expect(result.details).toMatchObject({ scopePath: "." });
 	});
 
 	it("ast_edit rewrites within cwd when path is slash", async () => {
@@ -155,7 +86,6 @@ describe("tool path root alias", () => {
 			}),
 		);
 		const tool = tools.find(entry => entry.name === "ast_edit");
-		expect(tool).toBeDefined();
 		if (!tool) throw new Error("Missing ast_edit tool");
 
 		const preview = await tool.execute("ast-edit-root-alias", {
@@ -168,8 +98,8 @@ describe("tool path root alias", () => {
 		expect(details?.scopePath).toBe(".");
 		expect(details?.totalReplacements).toBe(1);
 
-		const invoker = queue.peekPendingInvoker()!;
-		expect(invoker).toBeDefined();
+		const invoker = queue.peekPendingInvoker();
+		if (!invoker) throw new Error("Expected an apply choice");
 		await invoker({ action: "apply", reason: "apply root alias rewrite" });
 
 		expect(await Bun.file(path.join(tempDir, "sample.ts")).text()).toContain(

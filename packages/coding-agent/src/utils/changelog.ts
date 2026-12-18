@@ -56,6 +56,12 @@ export interface RenderedChangelog {
 	truncated: boolean;
 }
 
+/** One `###` category of release notes: its top-level list items as Markdown, newest release first. */
+export interface ChangelogGroup {
+	name: string;
+	items: string[];
+}
+
 /** Automatic startup changelog decision, including whether the marker should advance. */
 export interface StartupChangelogSelection {
 	markdown: string | undefined;
@@ -64,8 +70,8 @@ export interface StartupChangelogSelection {
 	selectedEntries: number;
 	totalUnseenEntries: number;
 	latestVersion: string | undefined;
-	changeCount: number;
-	categoryCounts: Record<string, number>;
+	/** The selected releases' notes by category, in release-notes order (see {@link groupChangelogEntries}). */
+	groups: ChangelogGroup[];
 }
 
 const CHANGELOG_CATEGORY_ORDER = [
@@ -86,24 +92,29 @@ function emptyStartupSelection(persistCurrentVersion: boolean): StartupChangelog
 		selectedEntries: 0,
 		totalUnseenEntries: 0,
 		latestVersion: undefined,
-		changeCount: 0,
-		categoryCounts: {},
+		groups: [],
 	};
 }
 
 /** Bucket for release bullets written above any `###` category heading, so the breakdown never loses them. */
 const UNCATEGORIZED_CHANGELOG_CATEGORY = "Other";
 
-function summarizeChangelogEntries(entries: readonly ChangelogEntry[]): {
-	changeCount: number;
-	categoryCounts: Record<string, number>;
-} {
-	const categoryCounts: Record<string, number> = {};
-	let changeCount = 0;
+/** Sort rank of a category: its place in {@link CHANGELOG_CATEGORY_ORDER}, unknown ones after every known one. */
+function categoryRank(category: string): number {
+	const rank = (CHANGELOG_CATEGORY_ORDER as readonly string[]).indexOf(category);
+	return rank < 0 ? CHANGELOG_CATEGORY_ORDER.length : rank;
+}
 
+/**
+ * The notes of `entries` (newest first) by category: the top-level list items the renderer shows under each `###`
+ * heading, bullets above any heading under `Other`. Known categories come in {@link CHANGELOG_CATEGORY_ORDER}, the
+ * rest after them by name.
+ */
+export function groupChangelogEntries(entries: readonly ChangelogEntry[]): ChangelogGroup[] {
+	const groups = new Map<string, string[]>();
 	for (const entry of entries) {
 		let category = UNCATEGORIZED_CHANGELOG_CATEGORY;
-		// Count what the renderer shows: top-level list items per `###` section, straight
+		// Group what the renderer shows: top-level list items per `###` section, straight
 		// from the shared lexer. There is no parallel list grammar left here to drift.
 		for (const token of Lexer.lex(entry.content)) {
 			if (token.type === "heading" && token.depth === 3) {
@@ -115,13 +126,15 @@ function summarizeChangelogEntries(entries: readonly ChangelogEntry[]): {
 			for (const item of token.items) {
 				// A bare marker renders an empty item; it announces no change.
 				if (!item.task && item.text.trim() === "") continue;
-				categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
-				changeCount++;
+				let items = groups.get(category);
+				if (!items) groups.set(category, (items = []));
+				items.push(item.raw.trim());
 			}
 		}
 	}
-
-	return { changeCount, categoryCounts };
+	return [...groups]
+		.sort(([a], [b]) => categoryRank(a) - categoryRank(b) || (a < b ? -1 : a > b ? 1 : 0))
+		.map(([name, items]) => ({ name, items }));
 }
 
 function categoryLabel(category: string, count: number): string {
@@ -139,7 +152,7 @@ export function formatStartupChangelogSummary(selection: StartupChangelogSelecti
 	}
 
 	const releaseCount = selection.selectedEntries;
-	const changeCount = selection.changeCount;
+	const changeCount = selection.groups.reduce((count, group) => count + group.items.length, 0);
 	const releaseWord = releaseCount === 1 ? "release" : "releases";
 	const changeWord = changeCount === 1 ? "change" : "changes";
 	const firstLine =
@@ -147,17 +160,8 @@ export function formatStartupChangelogSummary(selection: StartupChangelogSelecti
 			? `Updated to v${latestVersion} · ${changeCount} ${changeWord} in 1 release`
 			: `Updated to v${latestVersion} · ${changeCount} ${changeWord} across ${releaseCount} ${releaseWord}`;
 
-	const orderedCategories = [
-		...CHANGELOG_CATEGORY_ORDER.filter(category => selection.categoryCounts[category]),
-		...Object.keys(selection.categoryCounts)
-			.filter(category => !(CHANGELOG_CATEGORY_ORDER as readonly string[]).includes(category))
-			.sort(),
-	];
-	const breakdown = orderedCategories
-		.map(
-			category =>
-				`${selection.categoryCounts[category]} ${categoryLabel(category, selection.categoryCounts[category])}`,
-		)
+	const breakdown = selection.groups
+		.map(group => `${group.items.length} ${categoryLabel(group.name, group.items.length)}`)
 		.join(" · ");
 	const omittedReleases = selection.totalUnseenEntries - selection.selectedEntries;
 	const detailHint =
@@ -399,7 +403,6 @@ function selectStartupChangelogEntries(
 		maxBytes: STARTUP_CHANGELOG_MAX_BYTES,
 		truncationHint: STARTUP_CHANGELOG_FULL_HINT,
 	});
-	const summary = summarizeChangelogEntries(newEntries);
 	const latestEntry = newEntries[0];
 	return {
 		markdown: rendered.markdown,
@@ -408,7 +411,7 @@ function selectStartupChangelogEntries(
 		selectedEntries: newEntries.length,
 		totalUnseenEntries,
 		latestVersion: latestEntry ? `${latestEntry.major}.${latestEntry.minor}.${latestEntry.patch}` : undefined,
-		...summary,
+		groups: groupChangelogEntries(newEntries),
 	};
 }
 

@@ -21,14 +21,6 @@ export interface PromptTemplate {
 	source: string; // e.g., "(user)", "(project)", "(project:frontend)"
 }
 
-prompt.registerHelper("jtdToTypeScript", (schema: unknown): string => {
-	try {
-		return jtdToTypeScript(schema);
-	} catch {
-		return "unknown";
-	}
-});
-
 /**
  * Render a subagent output schema inside the `yield` tool's `{ data: … }`
  * argument shape so the model sees the exact call it must make, not just the
@@ -36,7 +28,7 @@ prompt.registerHelper("jtdToTypeScript", (schema: unknown): string => {
  * interface and puts schema fields at the top level of the call, tripping
  * schema validation repeatedly.
  */
-prompt.registerHelper("renderYieldSchema", (schema: unknown): string => {
+prompt.filter("yield_schema", (schema: unknown): string => {
 	let ts: string;
 	try {
 		ts = jtdToTypeScript(schema);
@@ -50,25 +42,63 @@ prompt.registerHelper("renderYieldSchema", (schema: unknown): string => {
 });
 
 const INLINE_ARG_SHELL_PATTERN = /\$(?:ARGUMENTS|@(?:\[\d+(?::\d*)?\])?|\d+)/;
-const INLINE_ARG_TEMPLATE_PATTERN = /\{\{[\s\S]*?(?:\b(?:arguments|ARGUMENTS|args)\b|\barg\s+[^}]+)[\s\S]*?\}\}/;
+const SHELL_ARG_PLACEHOLDERS = new RegExp(INLINE_ARG_SHELL_PATTERN, "g");
 
 /**
  * Keep the check source-level and cheap: if the template text contains any explicit
  * inline-arg placeholder syntax, do not append the fallback text again.
  */
-export function templateUsesInlineArgPlaceholders(templateSource: string): boolean {
-	return INLINE_ARG_SHELL_PATTERN.test(templateSource) || INLINE_ARG_TEMPLATE_PATTERN.test(templateSource);
+function templateUsesInlineArgPlaceholders(templateSource: string): boolean {
+	if (INLINE_ARG_SHELL_PATTERN.test(templateSource)) return true;
+	const names = prompt.parameters(templateSource);
+	return names.has("args") || names.has("arguments") || names.has("ARGUMENTS");
 }
 
-export function appendInlineArgsFallback(
-	rendered: string,
-	argsText: string,
-	usesInlineArgPlaceholders: boolean,
-): string {
+function appendInlineArgsFallback(rendered: string, argsText: string, usesInlineArgPlaceholders: boolean): string {
 	if (argsText.length === 0 || usesInlineArgPlaceholders) return rendered;
 	if (rendered.length === 0) return argsText;
 
 	return `${rendered}\n\n${argsText}`;
+}
+
+/**
+ * Render a user-authored command template with its arguments.
+ *
+ * Shell-style placeholders (`$1`, `$@`, `$ARGUMENTS`) and the template variables `args`,
+ * `ARGUMENTS` and `arguments` all resolve to values, so argument text is never parsed as template
+ * syntax. Arguments are appended when the template names none of them.
+ *
+ * @throws {prompt.TemplateError} on a malformed template.
+ */
+export function renderArgTemplate(content: string, args: string[], name: string): string {
+	const argsText = args.join(" ");
+	const rendered = prompt.render(
+		content,
+		{ args, ARGUMENTS: argsText, arguments: argsText },
+		{
+			lenient: true,
+			name,
+			*substituteText(literal) {
+				let cursor = 0;
+				for (const match of literal.matchAll(SHELL_ARG_PLACEHOLDERS)) {
+					const start = match.index;
+					if (start > cursor) yield literal.slice(cursor, start);
+					yield { value: substituteArgs(match[0], args) };
+					cursor = start + match[0].length;
+				}
+				if (cursor < literal.length) yield literal.slice(cursor);
+			},
+		},
+	);
+	return appendInlineArgsFallback(rendered, argsText, templateUsesInlineArgPlaceholders(content));
+}
+
+/** A template's description: `frontmatterDescription`, else its first non-empty body line clipped to 60 chars; shared with slash commands. */
+export function templateDescription(frontmatterDescription: string, body: string): string {
+	if (frontmatterDescription) return frontmatterDescription;
+	const firstLine = body.split("\n").find(line => line.trim());
+	if (!firstLine) return "";
+	return firstLine.length > 60 ? `${firstLine.slice(0, 60)}...` : firstLine;
 }
 
 /**
@@ -115,19 +145,8 @@ async function loadTemplatesFromDir(
 						sourceStr = fullSubdir ? `(project:${fullSubdir})` : "(project)";
 					}
 
-					// Get description from frontmatter or first non-empty line
-					let description = String(frontmatter.description || "");
-					if (!description) {
-						const firstLine = body.split("\n").find(line => line.trim());
-						if (firstLine) {
-							// Truncate if too long
-							description = firstLine.slice(0, 60);
-							if (firstLine.length > 60) description += "...";
-						}
-					}
-
-					// Append source to description
-					description = description ? `${description} ${sourceStr}` : sourceStr;
+					const summary = templateDescription(String(frontmatter.description || ""), body);
+					const description = summary ? `${summary} ${sourceStr}` : sourceStr;
 
 					templates.push({
 						name,
@@ -192,14 +211,5 @@ export function expandPromptTemplate(text: string, templates: PromptTemplate[]):
 	const argsString = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
 	const template = templates.find(t => t.name === templateName);
-	if (template) {
-		const args = parseCommandArgs(argsString);
-		const argsText = args.join(" ");
-		const usesInlineArgPlaceholders = templateUsesInlineArgPlaceholders(template.content);
-		const substituted = substituteArgs(template.content, args);
-		const rendered = prompt.render(substituted, { args, ARGUMENTS: argsText, arguments: argsText });
-		return appendInlineArgsFallback(rendered, argsText, usesInlineArgPlaceholders);
-	}
-
-	return text;
+	return template ? renderArgTemplate(template.content, parseCommandArgs(argsString), `/${template.name}`) : text;
 }

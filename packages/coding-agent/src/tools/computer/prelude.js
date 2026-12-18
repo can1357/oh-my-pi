@@ -1,24 +1,18 @@
 {
 	/* COMPUTER_OPTION_VALIDATOR */
-	const validateOptions = (label, options) => {
-		if (options === undefined) return {};
-		if (options === null || typeof options !== "object" || Array.isArray(options)) {
-			throw new TypeError(`${label}() expects an options object`);
-		}
-		return options;
-	};
-	const serializeFunction = (label, fn) => {
-		const source = String(fn);
-		if (source.includes("[native code]")) {
-			throw new TypeError(
-				`${label} cannot serialize a native or bound function; pass an arrow or function expression`,
-			);
-		}
-		return source;
-	};
+	/* PRELUDE_ARGUMENTS */
+	const MARKER_KEYS = ["__omp_fn", "__omp_re", "__omp_lit"];
 	const encodeArg = (label, value) => {
 		if (typeof value === "function") return { __omp_fn: serializeFunction(label, value) };
 		if (value instanceof RegExp) return { __omp_re: { source: value.source, flags: value.flags } };
+		if (Array.isArray(value)) return value.map(item => encodeArg(label, item));
+		const prototype = value !== null && typeof value === "object" ? Object.getPrototypeOf(value) : undefined;
+		if (prototype === Object.prototype || prototype === null) {
+			const encoded = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encodeArg(label, item)]));
+			// An object already shaped like a marker (screen or page data can be) is sent as a literal, never run.
+			const keys = Object.keys(encoded);
+			return keys.length === 1 && MARKER_KEYS.includes(keys[0]) ? { __omp_lit: encoded } : encoded;
+		}
 		return value;
 	};
 	const encodeArgs = (label, args) => {
@@ -28,8 +22,16 @@
 	};
 	const invoke = async (action, options) => {
 		const response = await globalThis.__omp_prelude__("computer", { ...options, action });
-		if (response && typeof response.text === "string" && response.text.length > 0) {
-			globalThis.__omp_log__("log", response.text);
+		const failure = response?.hasError ? response.details?.error : undefined;
+		let text = typeof response?.text === "string" ? response.text : "";
+		// The result ends with the failure's `name: message` line for direct calls; the error thrown below carries it here.
+		const failureLine = failure ? `${failure.name}: ${failure.message}` : undefined;
+		if (failureLine && text.endsWith(failureLine)) text = text.slice(0, -failureLine.length);
+		if (text.length > 0) globalThis.__omp_log__("log", text);
+		if (response?.hasError) {
+			const error = new Error(response.details?.error?.message ?? response.text);
+			error.name = response.details?.error?.name ?? "Error";
+			throw error;
 		}
 		return response && typeof response.details === "object" && response.details !== null ? response.details : {};
 	};
@@ -47,6 +49,7 @@
 	};
 
 	const windowFields = ["id", "app", "title", "pid", "bounds", "focused"];
+	const frameMethods = ["captureScoped", "frames", "canvas", "canvases", "renderCanvas", "presentCanvas"];
 	const windowValueMethods = [
 		"screenshot",
 		"zoom",
@@ -62,6 +65,15 @@
 		"holdKeys",
 		"holdMouse",
 		"bringToCurrentSpace",
+		...frameMethods,
+		"axDelta",
+		"gesture",
+		"startGesture",
+		"advanceGesture",
+		"refreshGesture",
+		"finishGesture",
+		"paste",
+		"viewerScreenshot",
 	];
 	const elementFields = ["ref", "role", "nativeRole", "title", "description", "enabled", "focused", "childCount"];
 	const elementValueMethods = [
@@ -155,12 +167,46 @@
 		defineElementMethods(handle, ref);
 		return Object.freeze(handle);
 	};
+	// Option names each intent helper (`win.act`, `win.expect`) takes, mapped to the host call's parameter names.
+	const intentOptions = {
+		act: { type: "type", setValue: "setValue", threshold: "threshold", dryRun: "dry_run" },
+		expect: { threshold: "threshold" },
+	};
+	const intentCall = async (method, window, field, text, options) => {
+		const label = `win.${method}`;
+		if (typeof text !== "string" || text.trim() === "") {
+			throw new TypeError(`${label}() expects a non-empty ${field} string`);
+		}
+		const opts = validateOptions(label, options);
+		const message = unknownOptionsMessage(opts, Object.keys(intentOptions[method]), label);
+		if (message) {
+			const error = new Error(message);
+			error.name = "ToolError";
+			throw error;
+		}
+		const parameters = { window, [field]: text };
+		for (const key in opts) if (opts[key] !== undefined) parameters[intentOptions[method][key]] = opts[key];
+		const details = await invoke(method, parameters);
+		return details.value;
+	};
+	// When observe emitted the AX text, leave it accessible without logging it a second time.
+	const defineObserve = (target, via) =>
+		defineMethod(target, "observe", async options => {
+			const silent = Boolean(options?.silent);
+			const observation = await callValue(via(step("observe", [options])));
+			if (!silent && typeof observation?.ax === "string")
+				Object.defineProperty(observation, "ax", { enumerable: false });
+			return observation;
+		});
 	const makeWindow = snapshot => {
 		const win = {};
 		copyFields(win, windowFields, snapshot);
 		defineMethod(win, "toString", () => `<window ${snapshot.id} ${snapshot.app}>`);
 		const via = next => [step("window", [snapshot.id]), next];
 		defineValueMethods(win, windowValueMethods, via);
+		defineMethod(win, "canvasBasis", () =>
+			callValue(via(step("canvasBasis", [{ windowId: win.id, pid: win.pid, app: win.app, title: win.title }]))),
+		);
 		for (const [namespace, methods] of [["menu", ["items", "select"]]]) {
 			const nested = {};
 			// Separate menu titles travel as one array, so a trailing undefined title is not trimmed away.
@@ -173,17 +219,12 @@
 		defineMethod(win, "find", async query =>
 			foundElements((await callValue(via(step("find", [query])))).map(makeElement)),
 		);
-		// A non-silent observe() already printed its tree; `ax` stays readable but is left out
-		// of printing, spread and serialization, so a trailing `await win.observe()` shows it once.
-		defineMethod(win, "observe", async options => {
-			const silent = Boolean(options?.silent);
-			const observation = await callValue(via(step("observe", [options])));
-			if (!silent && typeof observation?.ax === "string") {
-				Object.defineProperty(observation, "ax", { enumerable: false });
-			}
-			return observation;
-		});
+		defineObserve(win, via);
 		defineMethod(win, "ref", makeRef);
+		defineMethod(win, "act", (intent, options) => intentCall("act", snapshot.id, "intent", intent, options));
+		defineMethod(win, "expect", (condition, options) =>
+			intentCall("expect", snapshot.id, "condition", condition, options),
+		);
 		return Object.freeze(win);
 	};
 	const resolveWindow = async chain => {
@@ -197,17 +238,19 @@
 		const via = next => [step("display", [snapshot.id]), next];
 		defineValueMethods(
 			target,
-			desktopValueMethods.filter(method => method !== "displays" && method !== "windows"),
+			[...frameMethods, ...desktopValueMethods.filter(method => method !== "displays" && method !== "windows")],
 			via,
 		);
+		defineObserve(target, via);
 		return Object.freeze(target);
 	};
 
 	const computer = {};
-	defineValueMethods(computer, desktopValueMethods, next => [next]);
+	defineValueMethods(computer, [...desktopValueMethods, "features", "dismissCanvas"], next => [next]);
 	computer.display = async selector => makeDisplay(await callValue([step("display", [selector])]));
 	for (const [namespace, methods] of [
 		["apps", ["list"]],
+		["systemAudio", ["backend", "record", "stop"]],
 		["control", ["acquire", "release", "state"]],
 	]) {
 		const nested = {};

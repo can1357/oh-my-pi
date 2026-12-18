@@ -4,8 +4,8 @@
  * Handles `omp stats` subcommand for viewing AI usage statistics.
  */
 
-import { formatKeyHint } from "@oh-my-pi/pi-tui/key-hint-format";
-import { truncateToWidth } from "@oh-my-pi/pi-tui/utils";
+import { formatKeyHint } from "../ui/keys/hints";
+import { truncateToWidth } from "../utils/text-width";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { openStandaloneJudge } from "../judgment/standalone";
@@ -16,7 +16,7 @@ import { openPath } from "../utils/open";
  * Single-line TTY progress bar. On a non-TTY stream we just stay quiet -
  * the final "Synced ..." summary still prints either way.
  */
-function createSyncProgressReporter(): {
+export function createSyncProgressReporter(): {
 	onProgress: (event: { current: number; total: number; sessionFile: string }) => void;
 	finish: () => void;
 } {

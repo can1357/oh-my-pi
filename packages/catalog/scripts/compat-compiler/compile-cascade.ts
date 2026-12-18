@@ -8,10 +8,11 @@
  * emitted keyed by resolved camelCase field. Duplicate axes in one block and
  * misplaced selectors are hard errors.
  */
+import type { RuleAxes } from "../../src/compat/axes";
 import { parseRevisionConstraint } from "../../src/compat/revision";
 import type { CompiledCascade, CompiledRule, CompiledSelector } from "../../src/compat/types";
-import { collectAxis, type RuleAxes } from "./compile-axes";
-import { PROVIDER_CATALOG_NODES } from "./compile-providers";
+import { collectAxis } from "./compile-axes";
+import { ENDPOINT_TYPE_NODE, PROVIDER_CATALOG_NODES } from "./compile-providers";
 import { type KdlNodeView, malformed, parseKdl, unexpected } from "./kdl-reader";
 
 const CHILD_ON = 1 << 0;
@@ -82,13 +83,13 @@ function stringArguments(node: KdlNodeView): string[] {
 function parseScope(node: KdlNodeView, scope: RuleScope, allowed: number, rules: CompiledRule[]): void {
 	const priority = nodePriority(node);
 	const axes: RuleAxes = { wire: {}, thinking: {}, catalog: {} };
-	// Catalog-entry nodes (`default-model`, `env`, `seed`, …) share the root
-	// provider block with the cascade; `compile-providers.ts` owns them. Only a
-	// provider root skips them — a root `on-api` scope rejects them like any
-	// other non-axis directive.
+	// Catalog-entry nodes (`default-model`, `env`, `seed`, …) and the
+	// `endpoint-type` marker share the root provider block with the cascade;
+	// `compile-providers.ts` owns them. Only a provider root skips them — a root
+	// `on-api` scope rejects them like any other non-axis directive.
 	const isProviderRoot = scope.providers !== undefined && allowed === PROVIDER_CHILDREN;
 	for (const child of node.children ?? []) {
-		if (isProviderRoot && PROVIDER_CATALOG_NODES.has(child.name)) continue;
+		if (isProviderRoot && (PROVIDER_CATALOG_NODES.has(child.name) || child.name === ENDPOINT_TYPE_NODE)) continue;
 		let kind: number;
 		let nextAllowed: number;
 		switch (child.name) {

@@ -38,6 +38,8 @@ export interface AggregatedStats {
 	unpricedRequests: number;
 	/** Total premium requests */
 	totalPremiumRequests: number;
+	/** Server-reported Copilot AI credits in nano-AIU; null when no request in the range reported any. */
+	totalAiuNano: number | null;
 	/** Average duration in ms */
 	avgDuration: number | null;
 	/** Average TTFT in ms */
@@ -158,6 +160,7 @@ export interface DashboardStats {
 	byModel: ModelStats[];
 	byFolder: FolderStats[];
 	byAgentType: AgentTypeStats[];
+	bySideChannel: SideChannelStats[];
 	timeSeries: TimeSeriesPoint[];
 	modelSeries: ModelTimeSeriesPoint[];
 	modelPerformanceSeries: ModelPerformancePoint[];
@@ -173,12 +176,12 @@ export interface DashboardStats {
 export type AgentType = "main" | "subagent" | "advisor";
 
 /**
- * Token usage aggregated by {@link AgentType} over the active range. Token
- * columns are explicit so the dashboard's share denominator matches the
- * counts it renders (input + output + cache read + cache write).
+ * Request, token and cost totals of one usage-attribution group over the
+ * active range. Token columns are explicit so the dashboard's share
+ * denominator matches the counts it renders (input + output + cache read +
+ * cache write).
  */
-export interface AgentTypeStats {
-	agentType: AgentType;
+export interface UsageAttributionTotals {
 	/** Total number of requests */
 	totalRequests: number;
 	/** Total input tokens */
@@ -191,6 +194,28 @@ export interface AgentTypeStats {
 	totalCacheWriteTokens: number;
 	/** Total cost */
 	totalCost: number;
+}
+
+/**
+ * Usage of conversation turns (assistant messages, discarded ones included)
+ * aggregated by {@link AgentType}. Off-transcript model calls are not in here:
+ * see {@link SideChannelStats}.
+ */
+export interface AgentTypeStats extends UsageAttributionTotals {
+	agentType: AgentType;
+}
+
+/**
+ * Usage of side channels (model calls that are not conversation turns: title
+ * generation, job captions, judge queries, …) aggregated per use case, apart
+ * for calls served by a decision model and calls served by a language model.
+ * Busiest group first.
+ */
+export interface SideChannelStats extends UsageAttributionTotals {
+	/** Use case, such as `title` or `progress`; a purpose without a known category is its own. */
+	category: string;
+	/** Whether the calls ran on a decision model (an api that answers judgments natively). */
+	decision: boolean;
 }
 
 /**
@@ -297,13 +322,17 @@ export interface GainSourceTotals {
 	reductionPercent: number | null;
 }
 
-/** Per-source breakdown. */
-export type GainSource = "snapcompact";
+/**
+ * Per-source breakdown: `snapcompact` is tool results snapcompact sent as images,
+ * `compaction` is the context snapcompact compactions freed.
+ */
+export type GainSource = "snapcompact" | "compaction";
 
 /** Time-series point for gain (daily bucket). */
 export interface GainTimeSeriesPoint {
 	date: string;
 	snapcompact: number;
+	compaction: number;
 	total: number;
 }
 
@@ -335,7 +364,7 @@ export interface SpotlightToolRow extends SpotlightToolTotals {
 
 /**
  * How the model got back output a shortened result hid:
- * - `artifact`: a later call read or searched an artifact the shortened result named (`artifact://N`);
+ * - `artifact`: a later call read or searched a spill the shortened result named (`local://N.log`, or `artifact://N` in older transcripts);
  * - `reread`: a later `read` of the same file whose selection overlaps the hidden lines, or the whole file again;
  * - `rerun`: a later call of the same tool repeating the shortened one: a bash command with a pipe, redirect or
  *   changed flags; any other tool with near-identical arguments (same tool, argument tokens' Jaccard ≥ 0.6).
@@ -600,8 +629,11 @@ export interface SpotlightOverhead {
 
 /**
  * The net once fetch-backs that would have happened anyway are taken out: held-out results (the model saw them
- * unshaped) show how much of a would-be cut's output the agent reads again regardless, per tool; only recoveries
- * beyond that baseline are the cut's cost. A tool's baseline is thin while it has fewer than `minHoldouts`.
+ * unshaped) show how much of a would-be cut's output the agent reads again regardless, per tool and capped side
+ * (whether `plain` capped the result: a capped result's cut hides lines beyond plain's page, which the agent fetches
+ * under plain as well); only recoveries beyond that baseline are the cut's cost. While a capped side with cuts has
+ * fewer than `minHoldouts` holdouts, all of the tool's cuts take its pooled rate. A tool's baseline is thin while it
+ * has fewer than `minHoldouts`.
  */
 export interface SpotlightAdjustedTool {
 	tool: SpotlightTool;
@@ -610,9 +642,15 @@ export interface SpotlightAdjustedTool {
 	recoveredTokens: number;
 	/** Held-out would-be cuts the baseline is measured on. */
 	holdouts: number;
-	/** Recovered tokens per held-out would-be cut, over all the tool's holdouts (session-clustered bootstrap). */
+	/**
+	 * Recovered tokens per held-out would-be cut, pooled over all the tool's holdouts (session-clustered bootstrap).
+	 */
 	baselinePerCut: SpotlightEstimate;
-	/** max(0, recovered − baseline per cut × cuts). */
+	/**
+	 * max(0, recovered − expected): Σ capped sides' cuts × their own holdouts' per-cut rate when every side with cuts
+	 * has `minHoldouts` of them, else cuts × `baselinePerCut` (a thin side beside the other's own rate would misprice
+	 * it). The step rows charge each cut the same rate.
+	 */
 	excessTokens: SpotlightEstimate;
 }
 
@@ -623,7 +661,11 @@ export interface SpotlightAdjusted {
 	excessTokens: SpotlightEstimate;
 	/** gross.savedTokens − excessTokens. */
 	netTokens: SpotlightEstimate;
-	/** compounding.savedUsd − recoveryUsd × (excess / recovered) − spotlightUsd. */
+	/**
+	 * compounding.savedUsd − the cuts' recovery $ × (excess / recovered) − spotlightUsd. The cuts' recovery $ is the
+	 * carried cost of recoveries of cuts plus extra turns whose every call recovered a cut; fetch-backs of results
+	 * shaping left whole are excluded.
+	 */
 	netUsd: SpotlightEstimate;
 	/** Holdouts per tool below which its baseline is too thin to trust (the UI marks the tool). */
 	minHoldouts: number;
@@ -861,6 +903,8 @@ export interface ProviderAggregate {
 	/** Requests excluded because no public-equivalent subscription price exists. */
 	unpricedRequests: number;
 	totalPremiumRequests: number;
+	/** Server-reported Copilot AI credits in nano-AIU; null when no request in the range reported any. */
+	totalAiuNano: number | null;
 	avgTokensPerSecond: number | null;
 }
 
@@ -1128,4 +1172,147 @@ export interface SessionTrace {
 	/** DFS order, main first. */
 	tracks: TraceTrack[];
 	summary: TraceSummary;
+}
+
+/** A run of consecutive local calendar days (`YYYY-MM-DD`, inclusive). */
+export interface WrappedSpan {
+	from: string;
+	to: string;
+	days: number;
+}
+
+/** One local calendar day (`YYYY-MM-DD`) and a count on it. */
+export interface WrappedDayCount {
+	day: string;
+	count: number;
+}
+
+/**
+ * One year of omp, for the Wrapped presentation: every figure a card shows, computed from the stats database
+ * (and history.db titles). "Prompts" are human-typed prompts only: subagent task assignments, temp/test sessions
+ * and other machine-written user messages are excluded. All day keys are local calendar days.
+ */
+export interface WrappedReport {
+	year: number;
+	/** Local midnight of Jan 1 (ms). */
+	start: number;
+	/** Last activity counted in the year (ms). */
+	end: number;
+	/** Calendar days from Jan 1 through `end`'s local day. */
+	days: number;
+	time: WrappedTime;
+	voice: WrappedVoice;
+	models: WrappedModels;
+	agent: WrappedAgent;
+	projects: WrappedProjects;
+}
+
+/** When the user spent time with omp. */
+export interface WrappedTime {
+	/** Wall-clock hours: main-agent conversation activity and prompts on one timeline, 15-minute idle gaps. */
+	hours: number;
+	/** `hours` by local month (12 entries, January first). */
+	hoursByMonth: number[];
+	/** Local days with at least one prompt. */
+	activeDays: number;
+	longestStreak: WrappedSpan | null;
+	/** The streak ending on `end`'s local day, when there is one. */
+	currentStreak: WrappedSpan | null;
+	/** Prompts per active day, oldest first (`count` = prompts). */
+	daily: WrappedDayCount[];
+	/** Prompts per local hour of day (24 entries, midnight first). */
+	promptsByHour: number[];
+	/** The prompt sitting that started in the evening and ended latest the next morning. */
+	latestNight: { start: number; end: number; prompts: number } | null;
+}
+
+/** What the user typed. */
+export interface WrappedVoice {
+	prompts: number;
+	/** Words in prompts of at most 1,000 characters (pastes excluded). */
+	typedWords: number;
+	/** Characters in prompts longer than 1,000 characters. */
+	pastedChars: number;
+	/** Median words per prompt by local month (12 entries); null for a month with under 20 prompts. */
+	medianWordsByMonth: (number | null)[];
+	/** Profanity hits (the `user_messages.profanity` signal). */
+	swears: number;
+	/** Most-used swear words, at most 3, uncensored (the UI censors them). */
+	topSwears: { word: string; count: number }[];
+	/** Prompts saying please / thanks / sorry. */
+	please: number;
+	thanks: number;
+	sorry: number;
+	/** Main conversation turns the user aborted (Esc). */
+	esc: number;
+	escPeak: WrappedDayCount | null;
+	/** The year's first prompt; `text` is null when it is long or looks sensitive. */
+	first: { at: number; text: string | null } | null;
+}
+
+/** The models the user explored. */
+export interface WrappedModels {
+	/** Distinct models across all traffic, one per model whatever the provider. */
+	models: number;
+	providers: number;
+	/** Distinct models that answered a prompt. */
+	prompted: number;
+	/** The model that answered the most prompts. `met` is the day of its first prompt; `shareSince` its share of prompts from then on; `daysSince` the active days from `met` on and `daysWith` how many of them it answered a prompt. */
+	top: {
+		model: string;
+		prompts: number;
+		share: number;
+		met: string;
+		shareSince: number;
+		daysSince: number;
+		daysWith: number;
+	} | null;
+	/** Each month's most-prompted model, consecutive months of the same model merged (`from`/`to` are months 1–12; `share` of the era's prompts). */
+	eras: { model: string; from: number; to: number; share: number }[];
+	/** Models and prompts per vendor lineage (catalog class), most prompts first. */
+	labs: { lab: string; models: number; prompts: number }[];
+	/** Models that were some day's most-prompted model, and how many got there within 2 days of their first prompt. */
+	champions: number;
+	quickChampions: number;
+	/** Longest run of consecutive days with `top` as the day's most-prompted model. */
+	topRun: WrappedSpan | null;
+	/** API-price estimate of the year's usage (not a bill), and what prompt caching took off it. */
+	apiCost: number;
+	cacheSaved: number;
+	/** Cache reads / (input + cache reads), 0–1. */
+	cacheHitRate: number;
+	requests: number;
+}
+
+/** What omp did for the user. */
+export interface WrappedAgent {
+	toolCalls: number;
+	/** Characters of tool output omp read. */
+	toolOutputChars: number;
+	/** Most-called tools, at most 5. */
+	topTools: { name: string; calls: number }[];
+	subagents: number;
+	/** The session that spawned the most subagents. */
+	swarm: { size: number; title: string | null; at: number } | null;
+	/** The main session with the most tool calls. */
+	marathon: { toolCalls: number; title: string | null; at: number; hours: number; tokens: number } | null;
+}
+
+/** Where the user worked, and the year's arc. */
+export interface WrappedProjects {
+	/** Prompt milestones (1st, 1,000th, 10,000th, …, and the latest), oldest first; `text` only when short and safe. */
+	milestones: { n: number; at: number; text: string | null }[];
+	/** Projects with prompts on at least 2 days. */
+	projects: number;
+	/** Projects by active days, at most 5. */
+	top: { name: string; days: number; prompts: number }[];
+	/** The top project's share of project prompts, 0–1. */
+	topShare: number;
+	/** The most-prompted titled session of each month (12 entries); null for a month without one. */
+	titles: (string | null)[];
+	/** The longest gap between two active days of one project. */
+	comeback: { project: string; from: string; to: string; days: number } | null;
+	/** Requests and prompts by local month (12 entries each). */
+	requestsByMonth: number[];
+	promptsByMonth: number[];
 }

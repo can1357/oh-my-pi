@@ -4,20 +4,14 @@ import { APP_NAME, getActiveProfile, setProfile } from "@oh-my-pi/pi-utils/dirs"
 
 describe("resumeCommand", () => {
 	const originalProfile = getActiveProfile();
+	afterEach(() => setProfile(originalProfile));
 
-	afterEach(() => {
-		setProfile(originalProfile);
-	});
-
-	it("omits the profile flag in the default profile", () => {
-		setProfile(undefined);
-		expect(resumeCommand("abc123")).toBe(`${APP_NAME} --resume abc123`);
-	});
-
-	it("carries the active profile so the emitted hint is runnable verbatim", () => {
-		// Profile sessions live in ~/.omp/profiles/<name>/agent, so a resume hint
-		// without --profile fails with "Session not found" (issue #9018).
-		setProfile("personal");
-		expect(resumeCommand("abc123")).toBe(`${APP_NAME} --profile personal --resume abc123`);
+	// Profile sessions live under the profile's agent dir, so the hint must carry --profile (#9018).
+	it.each([
+		[undefined, `${APP_NAME} --resume abc123`],
+		["personal", `${APP_NAME} --profile personal --resume abc123`],
+	])("emits a runnable hint in profile %p", (profile, command) => {
+		setProfile(profile);
+		expect(resumeCommand("abc123")).toBe(command);
 	});
 });

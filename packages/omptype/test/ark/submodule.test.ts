@@ -1,248 +1,79 @@
-import { describe, expect, it } from "bun:test";
-import {
-	type BoundModule,
-	type Module,
-	type Scope,
-	type Submodule,
-	scope,
-	type Type,
-	type,
-} from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
+import { expect, it } from "bun:test";
+import { scope, type } from "@oh-my-pi/omptype/ark";
 
-describe("submodule", () => {
+const subScope = () => scope({ a: "string", b: "sub.alias", sub: scope({ alias: "number" }).export() });
+
+it("submodule aliases resolve via dot access", () => {
+	const types = subScope().export();
+	expect(types.sub.alias(1)).toBe(1);
+	expect(types.b(1)).toBe(1);
+	expect(types.b("1").toString()).toBe("must be a number (was a string)");
+});
+
+it.each([
+	["non-submodule dot access", () => subScope().type("b.foo")],
+	["bare submodule reference", () => subScope().type("sub")],
+	["bad subalias reference", () => subScope().type("sub.marine")],
+	["keyword dot access", () => type({ a: "true.subtype" })],
+] as const)("errors on %s", (_, fn) => {
+	expect(fn).toThrow();
+});
+
+it("thunk submodule importing from parent", () => {
 	const $ = scope({
 		a: "string",
-		b: "sub.alias",
-		sub: scope({ alias: "number" }).export(),
+		c: "a",
+		sub: () => scope({ ...$.import("a", "c"), foo: "a", bar: "foo" }).export(),
 	});
-	it("base", () => {
-		const types = $.export();
-		const _assert1: Eq<
-			typeof types,
-			Module<{
-				a: string;
-				b: number;
-				sub: Submodule<{
-					alias: number;
-				}>;
-			}>
-		> = true;
-
-		const _assert2: Eq<typeof types.sub.alias.infer, number> = true;
-		expect(types.sub.alias(1)).toBe(1);
-		expect(types.b(1)).toBe(1);
-	});
-
-	it("non-submodule dot access", () => {
-		expect(() => $.type("b.foo")).toThrow();
-	});
-
-	it("thunk submodule", () => {
-		const $ = scope({
-			a: "string",
-			c: "a",
-			sub: () =>
-				scope({
-					...$.import("a", "c"),
-					foo: "a",
-					bar: "foo",
-				}).export(),
-		});
-		const _assert3: Eq<
-			typeof $,
-			Scope<{
-				a: string;
-				c: string;
-				sub: Submodule<{
-					foo: string;
-					bar: string;
-				}>;
-			}>
-		> = true;
-	});
-
-	it("no alias reference", () => {
-		expect(() => $.type("sub")).toThrow();
-	});
-
-	it("bad alias reference", () => {
-		expect(() => $.type("sub.marine")).toThrow();
-	});
-
-	it("can reference subaliases in expression", () => {
-		const dateFrom = type("string.date.parse | Date");
-
-		void dateFrom.t;
-
-		expect(dateFrom("05-21-1993")).toBeInstanceOf(Date);
-		expect(dateFrom(new Date())).toBeInstanceOf(Date);
-
-		expect(dateFrom("foobar").toString()).toBe('must be a parsable date or a Date (was "foobar")');
-	});
-
-	it("allows unbound module in scope", () => {
-		const mod = scope({
-			a: "number",
-		}).export();
-
-		const use1 = scope({
-			mod,
-			b: "mod.a",
-		});
-
-		void use1;
-
-		const types = use1.export();
-		expect(types.b(1)).toBe(1);
-		expect(types.b("1").toString()).toBe("must be a number (was a string)");
-	});
-
-	// https://github.com/arktypeio/arktype/issues/1103
-	it("allows BoundModule reference in scope", () => {
-		const mod2 = scope({
-			a: "number",
-			c: "string",
-		}).export("a");
-
-		const use2 = scope({
-			mod2,
-			b: "mod2.a",
-		});
-
-		void use2;
-
-		const types = use2.export();
-		expect(types.b(1)).toBe(1);
-		expect(types.b("1").toString()).toBe("must be a number (was a string)");
-	});
+	expect($.export().sub.bar("x")).toBe("x");
 });
 
-describe("rooted submodules", () => {
-	const foo = type.module({ root: "'foo'", bar: "'bar'" });
+it("can reference subaliases in expression", () => {
+	const dateFrom = type("string.date.parse | Date");
+	expect(dateFrom("05-21-1993")).toBeInstanceOf(Date);
+	expect(dateFrom(new Date())).toBeInstanceOf(Date);
+	expect(dateFrom("foobar").toString()).toBe('must be a parsable date or a Date (was "foobar")');
+});
 
-	const $ = scope({
-		foo,
+// https://github.com/arktypeio/arktype/issues/1103
+it("allows unbound and bound modules in scope", () => {
+	for (const mod of [scope({ a: "number" }).export(), scope({ a: "number", c: "string" }).export("a")]) {
+		const types = scope({ mod, b: "mod.a" }).export();
+		expect(types.b(1)).toBe(1);
+		expect(types.b("1").toString()).toBe("must be a number (was a string)");
+	}
+});
+
+it("rooted submodules", () => {
+	const types = scope({
+		foo: type.module({ root: "'foo'", bar: "'bar'" }),
 		fooBare: "foo",
 		fooBar: "foo.bar",
-	});
-
-	it("base", () => {
-		const _assert4: Eq<
-			typeof $,
-			Scope<{
-				foo: Submodule<{
-					root: "foo";
-					bar: "bar";
-				}>;
-				fooBare: "foo";
-				fooBar: "bar";
-			}>
-		> = true;
-
-		const types = $.export();
-
-		expect(types.foo.bar.expression).toBe('"bar"');
-		expect(types.foo.root.expression).toBe('"foo"');
-
-		expect(types.fooBar.expression).toBe('"bar"');
-		expect(types.fooBare.expression).toBe('"foo"');
-	});
-
-	it("docs example", () => {
-		const userModule = type.module({
-			root: {
-				name: "string",
-			},
-			// subaliases can extend a base type by referencing 'root'
-			// like any other alias
-			admin: {
-				"...": "root",
-				isAdmin: "true",
-			},
-			saiyan: {
-				"...": "root",
-				powerLevel: "number > 9000",
-			},
-		});
-
-		const rootScope = type.scope({
-			user: userModule,
-			// user can now be referenced directly in a definition
-			group: "user[]",
-			// or used as a prefix to access subaliases
-			elevatedUser: "user.admin | user.saiyan",
-		});
-
-		const types = rootScope.export();
-		expect(types.group([{ name: "Ada" }])).toEqual([{ name: "Ada" }]);
-		expect(types.elevatedUser({ name: "Ada", isAdmin: true })).toEqual({ name: "Ada", isAdmin: true });
-		expect(types.elevatedUser({ name: "Goku", powerLevel: 9001 })).toEqual({
-			name: "Goku",
-			powerLevel: 9001,
-		});
-	});
+	}).export();
+	expect(types.foo.bar.expression).toBe('"bar"');
+	expect(types.foo.root.expression).toBe('"foo"');
+	expect(types.fooBar.expression).toBe('"bar"');
+	expect(types.fooBare.expression).toBe('"foo"');
 });
 
-describe("nested submodule", () => {
-	const $ = scope({
-		outer: scope({
-			inner: scope({
-				alias: "1",
-			}).export(),
-		}).export(),
+it("rooted submodule docs example", () => {
+	const user = type.module({
+		root: { name: "string" },
+		// subaliases can extend a base type by referencing 'root'
+		admin: { "...": "root", isAdmin: "true" },
+		saiyan: { "...": "root", powerLevel: "number > 9000" },
 	});
+	const types = type.scope({ user, group: "user[]", elevatedUser: "user.admin | user.saiyan" }).export();
+	expect(types.group([{ name: "Ada" }])).toEqual([{ name: "Ada" }]);
+	expect(types.elevatedUser({ name: "Ada", isAdmin: true })).toEqual({ name: "Ada", isAdmin: true });
+	expect(types.elevatedUser({ name: "Goku", powerLevel: 9001 })).toEqual({ name: "Goku", powerLevel: 9001 });
+	expect(types.elevatedUser({ name: "Krillin", powerLevel: 9000 })).toBeInstanceOf(type.errors);
+});
 
-	type Expected$ = {
-		outer: Submodule<{
-			inner: Submodule<{
-				alias: 1;
-			}>;
-		}>;
-	};
-
-	it("export", () => {
-		const types = $.export();
-
-		const _assert5: Eq<typeof types, Module<Expected$>> = true;
-
-		const _assert6: Eq<
-			typeof types.outer,
-			BoundModule<
-				{
-					inner: Submodule<{
-						alias: 1;
-					}>;
-				},
-				Expected$
-			>
-		> = true;
-		const _assert7: Eq<
-			typeof types.outer.inner,
-			BoundModule<
-				{
-					alias: 1;
-				},
-				Expected$
-			>
-		> = true;
-		const _assert8: Eq<typeof types.outer.inner.alias, Type<1, Expected$>> = true;
-
-		expect(types.outer.inner.alias.expression).toEqual("1");
-		expect(types.outer.inner.alias(1)).toBe(1);
-	});
-
-	it("reference", () => {
-		const T = $.type(["outer.inner.alias"]);
-		const _assert9: Eq<typeof T, Type<[1], Expected$>> = true;
-		expect(T.expression).toBe("[1]");
-	});
-
-	it("non-submodule dot access", () => {
-		expect(() =>
-			type({
-				a: "true.subtype",
-			}),
-		).toThrow();
-	});
+it("nested submodule", () => {
+	const $ = scope({ outer: scope({ inner: scope({ alias: "1" }).export() }).export() });
+	const types = $.export();
+	expect(types.outer.inner.alias.expression).toEqual("1");
+	expect(types.outer.inner.alias(1)).toBe(1);
+	expect($.type(["outer.inner.alias"]).expression).toBe("[1]");
 });

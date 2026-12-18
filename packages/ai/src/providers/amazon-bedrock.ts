@@ -12,10 +12,10 @@
  * only AWS's own regional host is re-pointed at the resolved region. SigV4 unaffected.
  */
 
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { $flag, fetchWithRetry, logger, parseStreamingJsonThrottled, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $flag, fetchWithRetry, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -26,6 +26,8 @@ import type {
 	CacheRetention,
 	Context,
 	Model,
+	ReasoningSummary,
+	RedactedThinkingContent,
 	StopReason,
 	StreamFunction,
 	StreamOptions,
@@ -43,11 +45,13 @@ import {
 	kStreamingBlockIndex,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	appendStreamingArguments,
 } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { signRequest } from "./aws-sigv4";
@@ -60,6 +64,8 @@ import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } fr
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
 import { transformMessages } from "./transform-messages";
+import { flattenFallbackMediaBlocks } from "./vision-guard";
+import { failStream, finishStream } from "./assistant-stream";
 
 /**
  * Headers SigV4 generates for itself. A caller cannot be allowed to supply these:
@@ -134,7 +140,7 @@ export interface BedrockOptions extends StreamOptions {
 	guardrailTrace?: BedrockGuardrailTrace;
 	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
 	/* See https://docs.aws.amazon.com/bedrock/latest/userguide/inference-reasoning.html for supported models. */
-	reasoning?: Effort;
+	reasoning?: StandardEffort;
 	/* Custom token budgets per thinking level. Overrides default budgets. */
 	thinkingBudgets?: ThinkingBudgets;
 	/* Only supported by Claude 4.x models, see https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-extended-thinking.html#claude-messages-extended-thinking-tool-use-interleaved */
@@ -153,6 +159,11 @@ export interface BedrockOptions extends StreamOptions {
 	 * we omit it for them.
 	 */
 	thinkingDisplay?: BedrockThinkingDisplay;
+	/**
+	 * Controls `reasoning.summary` for models that support it (e.g. Amazon Ergo).
+	 * `null` suppresses the field; otherwise the catalog default (`"auto"`) applies.
+	 */
+	reasoningSummary?: ReasoningSummary | null;
 	/**
 	 * Per-request Bedrock invocation-log tags. Merged over `model.requestMetadata`
 	 * (per-call entries win on key collision). AWS caps the result at 16 entries;
@@ -309,6 +320,7 @@ async function sendBedrockRequest(
 			signal: watchdog.signal,
 			fetch: options.fetch,
 			timeout: false,
+			onRetry: retry => notifyProviderRetry(options, model, retry),
 		});
 		if (!response.ok && endpoint === "invoke-with-response-stream")
 			responseBody = await response.text().catch(() => "");
@@ -409,10 +421,18 @@ function resolveBedrockRegion(model: Model<"bedrock-converse-stream">, options: 
 	return ambient || guardrailRegion || baseUrlRegion || "us-east-1";
 }
 
-type Block = (TextContent | ThinkingContent | ToolCall) & {
+type RedactedBlock = RedactedThinkingContent & {
+	[kStreamingBlockIndex]?: number;
+	[kStreamingRedactedChunks]?: string[];
+};
+
+type Block = (TextContent | ThinkingContent | RedactedThinkingContent | ToolCall) & {
 	[kStreamingBlockIndex]?: number;
 	[kStreamingPartialJson]?: string;
 	[kStreamingLastParseLen]?: number;
+	[kStreamingRedactedChunks]?: string[];
+	[kStreamingReasoningSibling]?: Block;
+	[kStreamingReasoningSiblingIndex]?: number;
 };
 
 // ---------- Bedrock wire-format types ----------
@@ -444,7 +464,69 @@ interface ToolResultBlockWire {
 	};
 }
 interface ReasoningBlockWire {
-	reasoningContent: { reasoningText: { text: string; signature?: string } };
+	reasoningContent:
+		| { reasoningText: { text: string; signature?: string }; redactedContent?: never }
+		| { redactedContent: string; reasoningText?: never };
+}
+
+/** Base64 `redactedContent` chunks accumulated until the block is finalized. */
+const kStreamingRedactedChunks = Symbol("provider.block.redactedChunks");
+/** Sibling created when a provider puts both reasoning forms on one content index. */
+const kStreamingReasoningSibling = Symbol("provider.block.reasoningSibling");
+/** Content index of a sibling sharing its wire block index. */
+const kStreamingReasoningSiblingIndex = Symbol("provider.block.reasoningSiblingIndex");
+
+/**
+ * Join the base64 blobs Bedrock streamed as one logical blob. Each delta is
+ * independently padded, so decode before joining and re-encode once; the
+ * original bytes must survive verbatim for a later same-model replay.
+ */
+function flushRedactedContent(block: RedactedBlock): void {
+	const chunks = block[kStreamingRedactedChunks];
+	if (!chunks?.length) return;
+	block[kStreamingRedactedChunks] = undefined;
+	const decoded = chunks.map(chunk => Buffer.from(chunk, "base64"));
+	block.data = Buffer.concat(decoded).toString("base64");
+}
+
+/** Flushes every encrypted reasoning block's accumulated payload. */
+function finalizeRedactedReasoning(blocks: Block[]): void {
+	for (const block of blocks) {
+		if (block.type === "redactedThinking") flushRedactedContent(block);
+	}
+}
+
+/**
+ * Returns the sibling block for a content index that carries both a readable
+ * summary and encrypted reasoning, appending it at the next content index the
+ * first time it is needed. The caller keeps the original block at its index.
+ */
+function reasoningSibling(
+	block: Block,
+	contentBlockIndex: number,
+	blocks: Block[],
+	model: Model<"bedrock-converse-stream">,
+): Block {
+	const existing = block[kStreamingReasoningSibling];
+	if (existing) return existing;
+	const sibling: Block =
+		block.type === "thinking"
+			? {
+					type: "redactedThinking",
+					data: "",
+					[kStreamingBlockIndex]: contentBlockIndex,
+				}
+			: {
+					type: "thinking",
+					thinking: "",
+					thinkingSignature: "",
+					...(model.compat.supportsReasoningSummary ? { summary: true } : {}),
+					[kStreamingBlockIndex]: contentBlockIndex,
+				};
+	block[kStreamingReasoningSibling] = sibling;
+	sibling[kStreamingReasoningSiblingIndex] = blocks.length;
+	blocks.push(sibling);
+	return sibling;
 }
 
 type UserContent = TextBlockWire | ImageBlockWire | ToolResultBlockWire | CachePoint;
@@ -521,7 +603,7 @@ interface ContentBlockDeltaEvent {
 	delta?: {
 		text?: string;
 		toolUse?: { input?: string };
-		reasoningContent?: { text?: string; signature?: string };
+		reasoningContent?: { text?: string; signature?: string; redactedContent?: string };
 	};
 }
 interface ContentBlockStopEvent {
@@ -781,13 +863,13 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			},
 			anthropicOptions => {
 				const reasoning = options.reasoning;
-				const reasoningLevel = reasoning === undefined ? undefined : requireSupportedEffort(model, reasoning);
+				if (reasoning !== undefined) requireSupportedEffort(model, reasoning);
 				const effort = reasoning === undefined ? undefined : mapEffortToAnthropicAdaptiveEffort(model, reasoning);
 				const thinkingBudgetTokens =
-					reasoningLevel !== undefined &&
+					reasoning !== undefined &&
 					model.thinking?.mode !== "anthropic-adaptive" &&
 					model.thinking?.mode !== "effort"
-						? (options.thinkingBudgets?.[reasoningLevel] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoningLevel])
+						? (options.thinkingBudgets?.[reasoning] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoning])
 						: undefined;
 				return {
 					...anthropicOptions,
@@ -992,6 +1074,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 							contentIndexByBlockIndex,
 							output,
 							stream,
+							model,
 						);
 						break;
 					}
@@ -1072,13 +1155,15 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					handleContentBlockStop({ contentBlockIndex }, blocks, contentIndexByBlockIndex, output, stream);
 				}
 			}
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			finalizeRedactedReasoning(blocks);
+			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
-			for (const block of output.content) {
-				if (block.type === "toolCall") clearStreamingPartialJson(block);
+			for (let i = blocks.length - 1; i >= 0; i--) {
+				const block = blocks[i];
+				if (block?.type === "toolCall") clearStreamingPartialJson(block);
+				// A partially streamed encrypted payload cannot be replayed as a
+				// complete reasoning block; drop it with the rest of the aborted turn.
+				else if (block?.type === "redactedThinking") blocks.splice(i, 1);
 			}
 			let baseMessage: string;
 			try {
@@ -1107,14 +1192,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				}
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message + diagnostics;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
 		}
 	})();
 
@@ -1184,6 +1262,7 @@ function handleContentBlockDelta(
 	contentIndexByBlockIndex: Map<number, number>,
 	output: AssistantMessage,
 	stream: AssistantMessageEventStream,
+	model: Model<"bedrock-converse-stream">,
 ): void {
 	const contentBlockIndex = event.contentBlockIndex;
 	const delta = event.delta;
@@ -1203,22 +1282,50 @@ function handleContentBlockDelta(
 			stream.push({ type: "text_delta", contentIndex: index, delta: delta.text, partial: output });
 		}
 	} else if (delta?.toolUse && block?.type === "toolCall") {
-		block[kStreamingPartialJson] = (block[kStreamingPartialJson] || "") + (delta.toolUse.input || "");
-		const throttled = parseStreamingJsonThrottled(block[kStreamingPartialJson], block[kStreamingLastParseLen] ?? 0);
-		if (throttled) {
-			block.arguments = throttled.value;
-			block[kStreamingLastParseLen] = throttled.parsedLen;
-		}
+		appendStreamingArguments(block, delta.toolUse.input || "");
 		stream.push({ type: "toolcall_delta", contentIndex: index, delta: delta.toolUse.input || "", partial: output });
 	} else if (delta?.reasoningContent) {
+		const reasoning = delta.reasoningContent;
+		if (reasoning.redactedContent) {
+			// Bedrock emits the reasoning of models such as Amazon Ergo as opaque
+			// `redactedContent` unless a readable summary was requested. Preserve
+			// it verbatim for same-model replay; there is no text to render.
+			let encrypted: RedactedBlock;
+			if (!block) {
+				encrypted = {
+					type: "redactedThinking",
+					data: "",
+					[kStreamingBlockIndex]: contentBlockIndex,
+				};
+				pushStreamBlock(blocks, contentIndexByBlockIndex, encrypted, contentBlockIndex);
+			} else if (block.type === "redactedThinking") {
+				encrypted = block;
+			} else {
+				const sibling = reasoningSibling(block, contentBlockIndex, blocks, model);
+				if (sibling.type !== "redactedThinking") throw new Error("Bedrock reasoning sibling mismatch");
+				encrypted = sibling;
+			}
+			(encrypted[kStreamingRedactedChunks] ??= []).push(reasoning.redactedContent);
+			return;
+		}
+
 		let thinkingBlock = block;
 		let thinkingIndex = index;
 
-		if (!thinkingBlock) {
+		if (thinkingBlock?.type === "redactedThinking") {
+			const sibling = reasoningSibling(thinkingBlock, contentBlockIndex, blocks, model);
+			if (sibling.type !== "thinking") throw new Error("Bedrock reasoning sibling mismatch");
+			thinkingIndex = sibling[kStreamingReasoningSiblingIndex]!;
+			if (sibling.thinking.length === 0) {
+				stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: output });
+			}
+			thinkingBlock = sibling;
+		} else if (!thinkingBlock) {
 			const newBlock: Block = {
 				type: "thinking",
 				thinking: "",
 				thinkingSignature: "",
+				...(model.compat.supportsReasoningSummary ? { summary: true } : {}),
 				[kStreamingBlockIndex]: contentBlockIndex,
 			};
 			thinkingIndex = pushStreamBlock(blocks, contentIndexByBlockIndex, newBlock, contentBlockIndex);
@@ -1227,18 +1334,17 @@ function handleContentBlockDelta(
 		}
 
 		if (thinkingBlock?.type === "thinking") {
-			if (delta.reasoningContent.text) {
-				thinkingBlock.thinking += delta.reasoningContent.text;
+			if (reasoning.text) {
+				thinkingBlock.thinking += reasoning.text;
 				stream.push({
 					type: "thinking_delta",
 					contentIndex: thinkingIndex,
-					delta: delta.reasoningContent.text,
+					delta: reasoning.text,
 					partial: output,
 				});
 			}
-			if (delta.reasoningContent.signature) {
-				thinkingBlock.thinkingSignature =
-					(thinkingBlock.thinkingSignature || "") + delta.reasoningContent.signature;
+			if (reasoning.signature) {
+				thinkingBlock.thinkingSignature = (thinkingBlock.thinkingSignature || "") + reasoning.signature;
 			}
 		}
 	}
@@ -1275,6 +1381,19 @@ function handleContentBlockStop(
 			if (block.thinkingSignature && isAnthropicNarrationSignature(block.thinkingSignature)) block.narration = true;
 			stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: output });
 			break;
+		case "redactedThinking": {
+			flushRedactedContent(block);
+			const sibling = block[kStreamingReasoningSibling];
+			if (sibling?.type === "thinking") {
+				stream.push({
+					type: "thinking_end",
+					contentIndex: sibling[kStreamingReasoningSiblingIndex]!,
+					content: sibling.thinking,
+					partial: output,
+				});
+			}
+			break;
+		}
 		case "toolCall":
 			block.arguments = parseToolCallArguments(block[kStreamingPartialJson]);
 			clearStreamingPartialJson(block);
@@ -1355,7 +1474,7 @@ function buildToolResultBlock(
 	// rule sets it). Mirrors anthropic.ts buildToolResultBlock. Re-serializing a
 	// previously-persisted poisoned result on a later turn repairs it in place.
 	const hoistImages = message.isError || model.requiresToolResultImageHoisting;
-	for (const block of message.content) {
+	for (const block of flattenFallbackMediaBlocks(message.content)) {
 		if (block.type === "image") {
 			const image: ImageBlockWire = { image: createImageBlock(block.mimeType, block.data) };
 			if (hoistImages) {
@@ -1397,7 +1516,7 @@ function convertMessages(
 					result.push({ role: "user", content: [{ text: m.content.toWellFormed() }] });
 				} else {
 					const contentBlocks: UserContent[] = [];
-					for (const c of m.content) {
+					for (const c of flattenFallbackMediaBlocks(m.content)) {
 						switch (c.type) {
 							case "text": {
 								const text = c.text.toWellFormed();
@@ -1422,6 +1541,11 @@ function convertMessages(
 				// Bedrock rejects messages with empty content arrays
 				if (m.content.length === 0) continue;
 				const contentBlocks: AssistantContent[] = [];
+				// A turn can carry both a readable summary and an encrypted reasoning
+				// block for the same reasoning (Ergo does). Replay the native encrypted
+				// form instead of also sending the summary: an unsigned summary is
+				// demoted to text, and sending both suppresses the model's answer.
+				const replayRedacted = m.content.some(block => block.type === "redactedThinking" && block.data.length > 0);
 				for (const c of m.content) {
 					switch (c.type) {
 						case "text":
@@ -1438,7 +1562,14 @@ function convertMessages(
 								},
 							});
 							break;
+						case "redactedThinking":
+							contentBlocks.push({ reasoningContent: { redactedContent: c.data } });
+							break;
 						case "thinking":
+							// The encrypted sibling is the canonical replay form; do not also
+							// send the summary as text or signed reasoningText. Unsigned
+							// thinking cannot replay natively either, so it goes too.
+							if (replayRedacted && (c.summary === true || !c.thinkingSignature)) continue;
 							// Hidden thinking has empty display text but a load-bearing signature.
 							if (c.thinking.trim().length === 0 && !c.thinkingSignature) continue;
 							// A captured signature is authoritative even when the model id is an opaque ARN:
@@ -1631,7 +1762,7 @@ function applyBedrockThinkingBinding(
 	return result;
 }
 
-const DEFAULT_BEDROCK_THINKING_BUDGETS: Record<Effort, number> = {
+const DEFAULT_BEDROCK_THINKING_BUDGETS: Record<StandardEffort, number> = {
 	minimal: 1024,
 	low: 2048,
 	medium: 8192,
@@ -1675,13 +1806,25 @@ function buildAdditionalModelRequestFields(
 		// OpenAI-schema models on Bedrock (the GPT-5.x SKUs) reject the
 		// Anthropic budget block with `unknown_parameter: 'thinking'` and take
 		// `reasoning.effort` instead — same effort vocabulary the catalog
-		// already bakes (low/medium/high/xhigh/max).
+		// already bakes (low/medium/high/xhigh/max). Models that advertise
+		// `supportsReasoningSummary` (Amazon Ergo) also take `reasoning.summary`;
+		// without it Ergo returns only encrypted reasoning.
 		const level = requireSupportedEffort(model, reasoning);
-		return { reasoning: { effort: model.thinking?.effortMap?.[level] ?? level } };
+		const result: { reasoning: { effort: string; summary?: ReasoningSummary } } = {
+			reasoning: { effort: model.thinking?.effortMap?.[level] ?? level },
+		};
+		const summary =
+			options.reasoningSummary === undefined
+				? model.compat.supportsReasoningSummary
+					? "auto"
+					: undefined
+				: options.reasoningSummary;
+		if (summary) result.reasoning.summary = summary;
+		return result;
 	}
 
-	const level = requireSupportedEffort(model, reasoning);
-	const budget = options.thinkingBudgets?.[level] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[level];
+	requireSupportedEffort(model, reasoning);
+	const budget = options.thinkingBudgets?.[reasoning] ?? DEFAULT_BEDROCK_THINKING_BUDGETS[reasoning];
 
 	const result: Record<string, unknown> = {
 		thinking: {

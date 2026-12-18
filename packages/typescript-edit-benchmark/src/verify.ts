@@ -199,43 +199,48 @@ function computeDiffStats(expected: string, actual: string): DiffStats {
 	return { linesChanged, charsChanged };
 }
 
-function computeIndentDistanceForDiff(expected: string, actual: string): number {
-	const changes = diffLines(expected, actual);
-	let totalDistance = 0;
-	let samples = 0;
-	let pendingRemoved: string[] = [];
-	let pendingAdded: string[] = [];
-
+/**
+ * Walks the line diff from `expected` to `actual`, handing each run of removed and added lines to
+ * `onChangeRun` once an unchanged block (or the end) closes it, then each unchanged block to `onUnchanged`.
+ */
+function forEachChangeRun(
+	expected: string,
+	actual: string,
+	onChangeRun: (removed: string[], added: string[]) => void,
+	onUnchanged?: (lines: string[]) => void,
+): void {
+	let removed: string[] = [];
+	let added: string[] = [];
 	const flush = () => {
-		const max = Math.max(pendingRemoved.length, pendingAdded.length);
-		for (let i = 0; i < max; i++) {
-			const removedLine = pendingRemoved[i] ?? "";
-			const addedLine = pendingAdded[i] ?? "";
-			totalDistance += Math.abs(countIndent(removedLine) - countIndent(addedLine));
-			samples += 1;
-		}
-		pendingRemoved = [];
-		pendingAdded = [];
+		if (removed.length === 0 && added.length === 0) return;
+		onChangeRun(removed, added);
+		removed = [];
+		added = [];
 	};
-
-	for (const change of changes) {
+	for (const change of diffLines(expected, actual)) {
 		const lines = splitLines(change.value);
 		if (change.removed) {
-			pendingRemoved.push(...lines);
-			continue;
-		}
-		if (change.added) {
-			pendingAdded.push(...lines);
-			continue;
-		}
-		if (pendingRemoved.length > 0 || pendingAdded.length > 0) {
+			removed.push(...lines);
+		} else if (change.added) {
+			added.push(...lines);
+		} else {
 			flush();
+			onUnchanged?.(lines);
 		}
 	}
-	if (pendingRemoved.length > 0 || pendingAdded.length > 0) {
-		flush();
-	}
+	flush();
+}
 
+function computeIndentDistanceForDiff(expected: string, actual: string): number {
+	let totalDistance = 0;
+	let samples = 0;
+	forEachChangeRun(expected, actual, (removed, added) => {
+		const max = Math.max(removed.length, added.length);
+		for (let i = 0; i < max; i++) {
+			totalDistance += Math.abs(countIndent(removed[i] ?? "") - countIndent(added[i] ?? ""));
+			samples += 1;
+		}
+	});
 	return samples > 0 ? totalDistance / samples : 0;
 }
 
@@ -271,43 +276,27 @@ function stripBlankLines(text: string): string {
 }
 
 function restoreWhitespaceOnlyLineDiffs(expected: string, actual: string): string {
-	const changes = diffLines(expected, actual);
 	const out: string[] = [];
-	let pendingRemoved: string[] = [];
-	let pendingAdded: string[] = [];
-
-	const flush = () => {
-		const pairs = Math.min(pendingRemoved.length, pendingAdded.length);
-		for (let i = 0; i < pairs; i++) {
-			const removedLine = pendingRemoved[i]!;
-			const addedLine = pendingAdded[i]!;
-			out.push(
-				removedLine !== addedLine && equalsIgnoringWhitespace(removedLine, addedLine) ? removedLine : addedLine,
-			);
-		}
-		// Unmatched added lines (insertions beyond the removal window) stay as-is.
-		for (let i = pairs; i < pendingAdded.length; i++) {
-			out.push(pendingAdded[i]!);
-		}
-		// Unmatched removed lines have no counterpart in actual — drop them.
-		pendingRemoved = [];
-		pendingAdded = [];
-	};
-
-	for (const change of changes) {
-		const lines = splitLines(change.value);
-		if (change.removed) {
-			pendingRemoved.push(...lines);
-			continue;
-		}
-		if (change.added) {
-			pendingAdded.push(...lines);
-			continue;
-		}
-		flush();
-		out.push(...lines);
-	}
-	flush();
+	forEachChangeRun(
+		expected,
+		actual,
+		(removed, added) => {
+			const pairs = Math.min(removed.length, added.length);
+			for (let i = 0; i < pairs; i++) {
+				const removedLine = removed[i]!;
+				const addedLine = added[i]!;
+				out.push(
+					removedLine !== addedLine && equalsIgnoringWhitespace(removedLine, addedLine) ? removedLine : addedLine,
+				);
+			}
+			// Unmatched added lines (insertions beyond the removal window) stay as-is;
+			// unmatched removed lines have no counterpart in actual and are dropped.
+			for (let i = pairs; i < added.length; i++) {
+				out.push(added[i]!);
+			}
+		},
+		lines => out.push(...lines),
+	);
 
 	// Preserve trailing newline semantics: rejoin with "\n" and add a trailing
 	// newline iff actual originally ended with one.

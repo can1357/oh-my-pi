@@ -8,7 +8,7 @@
  * bundled, and a successful discovery is authoritative.
  */
 import { type EffortVariantFamily, reviewedCollapseTable } from "../compat/collapse";
-import { hasLocalLoopbackBaseUrl } from "../compat/resolve";
+import { hasLocalLoopbackBaseUrl } from "../hosts";
 import { classifyModel } from "../compat/taxonomy";
 import { DiscoveryAuthRejectionError } from "../discovery/auth-rejection";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";

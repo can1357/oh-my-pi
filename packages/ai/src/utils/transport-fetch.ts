@@ -1,9 +1,37 @@
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
-import { coworkFetch } from "../providers/cowork-fetch";
+import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+
+// Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
+// off CLI startup until an Anthropic Messages request actually runs.
+let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
+const lazyCoworkFetch: FetchImpl = async (input, init) => {
+	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
+	const fn = await coworkFetchPromise;
+	return fn(input, init);
+};
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
+import type * as TunnelFetchModule from "./tunnel-fetch";
+
+// Lazy loader: the delta tunnel brings node:zlib and the WebSocket channel, which only an
+// opted-in request needs.
+let tunnelFetchPromise: Promise<typeof TunnelFetchModule.tunnelFetch> | undefined;
+function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetchTarget): FetchImpl {
+	let tunneled: FetchImpl | undefined;
+	const fetch: FetchImpl = async (input, init) => {
+		if (!tunneled) {
+			tunnelFetchPromise ??= import("./tunnel-fetch").then(m => m.tunnelFetch);
+			tunneled = (await tunnelFetchPromise)(direct, target);
+		}
+		return tunneled(input, init);
+	};
+	if (direct.preconnect) fetch.preconnect = direct.preconnect;
+	return fetch;
+}
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -13,11 +41,17 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
 /**
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
- * per-provider proxy, and `PI_REQ_DEBUG` request/response recording — then
+ * proxy, and `PI_REQ_DEBUG` request/response recording — then
  * calls `fetchImpl` (or the model's default fetch) exactly once.
  *
- * `beforeDispatch` runs for every HTTP attempt, including retries, before
- * dispatch bookkeeping; a thrown refusal prevents that attempt.
+ * A request whose signal already aborted is refused with the signal's reason,
+ * as `fetch` refuses it, before `beforeDispatch` and without calling
+ * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
+ * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
+ *
+ * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
+ * the provider's inference POSTs through its WebSocket delta tunnel when the
+ * catalog marks one; without it no socket is ever opened.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
@@ -28,14 +62,28 @@ export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch?: () => void,
+	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
 	if (given?.[TRANSPORT_FETCH]) return given;
-	const base =
-		given ?? (model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : globalThis.fetch);
+	const direct =
+		given ??
+		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
+	// Cowork uses node:https, which does not read the standard proxy variables.
+	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
+	// Only Stencil Cloud's rule marks a tunnel, so its wire module names the route. The tunnel sits
+	// below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
+	const base =
+		deltaTunnel && resolveCatalogPolicy(model).supportsDeltaTunnel === true
+			? lazyTunnelFetch(direct, { url: stencilCloudTunnelUrl(model.baseUrl), sessionId: deltaTunnel.sessionId })
+			: direct;
 
 	const fetch: TransportFetch = async (input, init) => {
+		// A wrapper above the transport (body compression) can still be preparing
+		// when the caller aborts; a fetch that ignores the signal would send anyway.
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+		signal?.throwIfAborted();
 		beforeDispatch?.();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
@@ -43,7 +91,7 @@ export function transportFetch(
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
-		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		if (!isRequestDebugEnabled()) return base(input, init);
 		const session = await createFetchRequestDebugSession(input, init);
 		return session.wrapResponse(await base(input, init));
@@ -88,7 +136,15 @@ export function resetDispatchOriginsForTesting(): void {
 }
 
 /** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl }>(model: Model<Api>, options: T): T {
-	const fetch = transportFetch(model, options.fetch);
+export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
+	model: Model<Api>,
+	options: T,
+): T {
+	const fetch = transportFetch(
+		model,
+		options.fetch,
+		undefined,
+		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
+	);
 	return fetch === options.fetch ? options : { ...options, fetch };
 }
