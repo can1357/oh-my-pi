@@ -28,7 +28,6 @@ export type CompatRecordName =
 	| "devin"
 	| "google"
 	| "google-interactions"
-	| "request"
 	| "ollama";
 
 /** One axis definition: resolved key, namespace, shape, and applicability. */
@@ -98,38 +97,6 @@ function wire(
  * blocks.
  */
 export const AXES: Readonly<Record<string, AxisDef>> = {
-	// Selected-route request shaping, resolved alongside shared adapter compat.
-	"completions-reasoning-mode": wire("completionsReasoningMode", ["request"], "scalar", [
-		"none",
-		"effort",
-		"opt-in",
-		"forced-on",
-	]),
-	"completions-reasoning-history": wire("completionsReasoningHistory", ["request"], "scalar", [
-		"omit",
-		"preserved",
-		"interleaved",
-	]),
-	"completions-allow-missing-thinking": wire("completionsAllowMissingThinking", ["request"]),
-	"anthropic-thinking": wire("anthropicThinking", ["request"], "scalar", [
-		"adaptive",
-		"adaptive-summarized",
-		"budget-interleaved",
-		"budget-effort",
-	]),
-	"anthropic-tool-streaming-beta": wire("anthropicToolStreamingBeta", ["request"]),
-	"openai-platform-header": wire("openaiPlatformHeader", ["request"]),
-	"responses-cache-retention": wire("responsesCacheRetention", ["request"]),
-	"responses-verbosity": wire("responsesVerbosity", ["request"], "scalar", ["low"]),
-	"responses-service-tier": wire("responsesServiceTier", ["request"], "scalar", ["priority", "ultrafast"]),
-	"responses-parallel-tool-calls": wire("responsesParallelToolCalls", ["request"]),
-	"responses-safety-identifier": wire("responsesSafetyIdentifier", ["request"]),
-	"responses-tool-choice-auto": wire("responsesToolChoiceAuto", ["request"]),
-	"routing-session-lock": wire("routingSessionLock", ["request"]),
-	"google-thinking": wire("googleThinking", ["request"], "scalar", ["level", "level-medium"]),
-	"google-omit-sampling": wire("googleOmitSampling", ["request"]),
-	"google-pin-max-output-tokens": wire("googlePinMaxOutputTokens", ["request"]),
-	"google-native-replay": wire("googleNativeReplay", ["request"]),
 	// ── wire: OpenAI-compatible surfaces (chat completions + Responses) ──
 	"allows-synthetic-reasoning-content-for-tool-calls": wire("allowsSyntheticReasoningContentForToolCalls", OAI),
 	"always-send-max-tokens": wire("alwaysSendMaxTokens", OAI),
@@ -181,7 +148,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"reasoning-effort-map": wire("reasoningEffortMap", OAI, "object"),
 	"reasoning-opaque-replay": wire("reasoningOpaqueReplay", ["openai"]),
 	"replay-reasoning-content": wire("replayReasoningContent", ["openai"]),
-	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
 	"fold-user-after-tool-result": wire("foldUserAfterToolResult", OAI),
 	"wrap-tool-result-json": wire("wrapToolResultJson", OAI),
@@ -272,7 +238,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"adaptive",
 		"between-tools",
 	]),
-	"effort-beta": wire("effortBeta", ["anthropic"]),
 	"escape-builtin-tool-names": wire("escapeBuiltinToolNames", ["anthropic"]),
 	"extended-cache-ttl-beta": wire("extendedCacheTtlBeta", ["anthropic"]),
 	"fast-mode": wire("fastMode", ["anthropic"]),

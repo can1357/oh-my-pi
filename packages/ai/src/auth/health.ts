@@ -81,7 +81,6 @@ export class CredentialHealth implements HealthApi {
 			apiEndpoint: credential.apiEndpoint,
 			orgId: credential.orgId,
 			region: credential.region,
-			inferenceRegion: credential.inferenceRegion,
 		};
 	}
 

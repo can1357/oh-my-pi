@@ -33,10 +33,6 @@ export type OAuthCredentials = {
 	 * API region the login routes to.
 	 */
 	region?: string;
-	/** Organization inference scope, independent of account residency. */
-	inferenceRegion?: "global" | "eu" | "us";
-	/** WorkOS selected organization; never sent as a provider API organization header. */
-	activeOrganizationId?: string;
 	/**
 	 * Kiro AWS SSO-OIDC client binding (IAM Identity Center / Builder ID). Refresh
 	 * must reuse the registered client at `oidc.{kiroOidcRegion}`; a row without

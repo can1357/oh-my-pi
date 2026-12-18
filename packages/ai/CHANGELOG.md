@@ -19,7 +19,7 @@
 
 ### Removed
 
-- Removed the Factory Droid provider (`factory-droid`): its device-code login, `factory-droid-agent` transport and image generation, usage reports, the `normalizeSchemaForFactoryDroid` schema projection, the `geminiNativeContent` provider payload and the `disableServerSideFallback` stream option. Factory's usage policy check now rejects requests that declare omp's built-in tool names (`403 content_policy_rejected`) ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
+- Removed the Factory Droid provider (`factory-droid`): its device-code login, `factory-droid-agent` transport and image generation, usage reports, the `normalizeSchemaForFactoryDroid` schema projection, the `geminiNativeContent` provider payload, the `disableServerSideFallback` stream option and the `inferenceRegion`/`activeOrganizationId` OAuth credential fields. Factory's usage policy check now rejects requests that declare omp's built-in tool names (`403 content_policy_rejected`) ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.2] - 2026-12-18
 

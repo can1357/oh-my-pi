@@ -3016,10 +3016,8 @@ export function convertMessages(
 			}
 			// Tier 2: When the provider requires reasoning_content but there are genuinely no
 			// thinking blocks at all (e.g. proxy stripped reasoning_content from the response),
-			// emit the configured fallback (empty string by default — the most honest
-			// representation of "no reasoning was captured"). Providers that validate
-			// the exact value opt in via `syntheticReasoningContentFallback` (for
-			// example a single space).
+			// emit an empty string, the most honest representation of "no reasoning
+			// was captured".
 			if (
 				needsReasoningField &&
 				!hasReasoningField &&
@@ -3027,7 +3025,7 @@ export function convertMessages(
 				!compat.allowsSyntheticReasoningContentForToolCalls
 			) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				assistantMsg[reasoningField] = compat.syntheticReasoningContentFallback ?? "";
+				assistantMsg[reasoningField] = "";
 				hasReasoningField = true;
 			}
 			// Tier 3: For providers that accept synthetic placeholders (Kimi, OpenRouter).

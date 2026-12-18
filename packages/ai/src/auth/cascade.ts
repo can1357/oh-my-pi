@@ -598,7 +598,6 @@ export class KeyCascade implements KeysApi {
 				accountId: credential.accountId,
 				orgId: credential.orgId,
 				region: credential.region,
-				inferenceRegion: credential.inferenceRegion,
 			};
 			return {
 				apiKey: oauthResolved.apiKey,

@@ -221,7 +221,6 @@ export type CompletionProbeCredential =
 			apiEndpoint?: string;
 			orgId?: string;
 			region?: string;
-			inferenceRegion?: "global" | "eu" | "us";
 	  };
 
 /**
@@ -571,7 +570,6 @@ export interface OAuthRequestIdentity {
 	accountId?: string;
 	orgId?: string;
 	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**
@@ -594,7 +592,6 @@ export interface OAuthAccess {
 	orgId?: string;
 	orgName?: string;
 	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**

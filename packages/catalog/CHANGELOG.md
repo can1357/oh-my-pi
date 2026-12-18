@@ -17,7 +17,7 @@
 
 ### Removed
 
-- Removed the Factory Droid provider (`factory-droid`): its discovery, wire helpers, registry, compat rules and routed-subscription axes (`upstream-rotation`, `region-upstreams-*`, `region-limits-eu`, `credit-rates`, `list-price-from`, `routing-family`, `policy-aliases`, `entitlement`, `default-reasoning-off`), `getFactoryDroidCreditRate`, the Factory model fields and the `alwaysRefetchDynamicModels` model-manager option ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
+- Removed the Factory Droid provider (`factory-droid`): its discovery, wire helpers, registry, compat rules and routed-subscription axes (`upstream-rotation`, `region-upstreams-*`, `region-limits-eu`, `credit-rates`, `list-price-from`, `routing-family`, `policy-aliases`, `entitlement`, `default-reasoning-off`), the route-scoped request policy (`resolveModelPolicy(...).request`, its 17 request axes and the `on-upstream` selector), the `effort-beta` and `synthetic-reasoning-content-fallback` axes, `getFactoryDroidCreditRate`, the Factory model fields and the `alwaysRefetchDynamicModels` model-manager option ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.2] - 2026-12-18
 

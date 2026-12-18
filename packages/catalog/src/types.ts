@@ -421,13 +421,6 @@ export interface OpenAICompat {
 	/** Whether the provider accepts a synthetic placeholder (e.g. ".") for missing reasoning_content on tool-call turns. Default: true. Set to false for providers like DeepSeek that validate the exact reasoning_content value. */
 	allowsSyntheticReasoningContentForToolCalls?: boolean;
 	/**
-	 * Value emitted for the reasoning field on tool-call turns when the provider
-	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". Some upstreams validate the exact value (for
-	 * example a single space).
-	 */
-	syntheticReasoningContentFallback?: string;
-	/**
 	 * Replay preserved thinking blocks as `reasoning_content` (or the configured
 	 * `reasoningContentField`) on EVERY assistant turn that carried reasoning,
 	 * regardless of whether the upstream provider validates the field. Local
@@ -917,11 +910,6 @@ export interface AnthropicCompat {
 	 */
 	stripThinkingHistory?: boolean;
 	/**
-	 * Send the `effort-2025-11-24` beta exactly when `output_config.effort`
-	 * rides the request. Unset keeps the transport's legacy heuristic.
-	 */
-	effortBeta?: boolean;
-	/**
 	 * Wire form of a disabled-thinking turn: omit the field, send
 	 * `{ type: "disabled" }`, keep adaptive thinking, or send
 	 * `{ type: "between_tools" }`. Unset keeps the direct-provider behavior.
@@ -1093,8 +1081,6 @@ export interface ResolvedOpenAISharedCompat {
 	requiresReasoningContentForToolCalls: boolean;
 	requiresReasoningContentForAllAssistantTurns: boolean;
 	allowsSyntheticReasoningContentForToolCalls: boolean;
-	/** See {@link OpenAICompat.syntheticReasoningContentFallback}. */
-	syntheticReasoningContentFallback?: string;
 	replayReasoningContent: boolean;
 	qwenPreserveThinking: boolean;
 	qwenTemplateReasoningEffort: boolean;
@@ -1197,7 +1183,6 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresReasoningContentForToolCalls"
 			| "requiresReasoningContentForAllAssistantTurns"
 			| "allowsSyntheticReasoningContentForToolCalls"
-			| "syntheticReasoningContentFallback"
 			| "replayReasoningContent"
 			| "qwenPreserveThinking"
 			| "qwenTemplateReasoningEffort"
@@ -1371,7 +1356,6 @@ export type ResolvedAnthropicCompat = Required<
 		AnthropicCompat,
 		| "streamIdleTimeoutMs"
 		| "bedrockMessagesApi"
-		| "effortBeta"
 		| "extendedCacheTtlBeta"
 		| "disabledThinking"
 		| "betweenToolsEffort"
@@ -1383,8 +1367,6 @@ export type ResolvedAnthropicCompat = Required<
 		| "supportsNoneToolChoice"
 	>
 > & {
-	/** Effort-beta override; undefined keeps the transport's legacy heuristic. */
-	effortBeta?: AnthropicCompat["effortBeta"];
 	/** Extended-cache-ttl beta opt-out; undefined sends it where a 1h breakpoint needs it. */
 	extendedCacheTtlBeta?: AnthropicCompat["extendedCacheTtlBeta"];
 	/** Disabled-thinking wire form; undefined keeps the direct-provider behavior. */

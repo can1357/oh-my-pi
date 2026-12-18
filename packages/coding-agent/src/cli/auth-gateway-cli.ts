@@ -740,7 +740,6 @@ export function createStrictCompletionProbe(): CompletionProbe {
 						accountId: input.credential.accountId,
 						orgId: input.credential.orgId,
 						region: input.credential.region,
-						inferenceRegion: input.credential.inferenceRegion,
 					}
 				: undefined;
 		let lastFailure: CredentialCompletionResult | undefined;
