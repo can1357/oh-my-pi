@@ -69,6 +69,9 @@
 
 - `/fast` and `/ultrafast` now switch to an eligible account before falling back to standard speed while account checks are pending. Concurrent Fast refusals no longer disable the selected speed setting.
 - OpenAI Codex requests over WebSocket now fail after the pong timeout (60 seconds by default) if the connection stops responding to pings, instead of hanging indefinitely.
+### Fixed
+
+- Antigravity CLI now reports an oversized conversation replay as a context-overflow error, so automatic compaction starts instead of the turn failing ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.1] - 2026-12-17
 

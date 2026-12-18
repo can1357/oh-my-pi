@@ -92,6 +92,7 @@ import autoHandoffThresholdFocusPrompt from "./prompts/auto-handoff-threshold-fo
 import compactionShortSummaryPrompt from "./prompts/compaction-short-summary.md" with { type: "text" };
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
+import compactionTurnPrefixUpdatePrompt from "./prompts/compaction-turn-prefix-update.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
@@ -643,6 +644,25 @@ const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt)
 
 const SHORT_SUMMARY_PROMPT = prompt.render(compactionShortSummaryPrompt);
 
+/** Prompts and failure wording for one summarization fold. */
+interface SummaryPromptProfile {
+	/** Prompt for the first window. */
+	readonly initialPrompt: string;
+	/** Prompt for later windows, which carry a previous summary. */
+	readonly updatePrompt: string;
+	readonly oneshotKind: string;
+	readonly errorPrefix: string;
+	/** Try a lone oversized window untrimmed before clamping it. */
+	readonly retryLoneWindowUntrimmed?: boolean;
+}
+
+const HISTORY_SUMMARY_PROFILE: SummaryPromptProfile = {
+	initialPrompt: SUMMARIZATION_PROMPT,
+	updatePrompt: UPDATE_SUMMARIZATION_PROMPT,
+	oneshotKind: "compaction_summary",
+	errorPrefix: "Summarization failed",
+};
+
 const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
 
 export const AUTO_HANDOFF_THRESHOLD_FOCUS = prompt.render(autoHandoffThresholdFocusPrompt);
@@ -690,9 +710,9 @@ function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort |
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+	const error =
+		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -924,6 +944,17 @@ function minSummaryInputTokens(model: Model): number {
 }
 
 /**
+ * Next input budget after a provider overflow rejection: half of what was
+ * actually sent, never below the model's summary floor. Rethrows failures that
+ * shrinking cannot clear.
+ */
+function shrinkSummaryInputBudget(error: unknown, sent: number, model: Model): number {
+	const floor = minSummaryInputTokens(model);
+	if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) || sent <= floor) throw error;
+	return Math.max(floor, Math.floor(sent / 2));
+}
+
+/**
  * Input available for the conversation and carried summary together, after
  * reserving output and discounting the window for prompt scaffolding and
  * differences between provider and local tokenizer counts.
@@ -964,6 +995,31 @@ export async function generateSummary(
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
+	return foldConversationSummary(
+		llmMessages,
+		model,
+		maxTokens,
+		apiKey,
+		signal,
+		customInstructions,
+		previousSummary,
+		options,
+		HISTORY_SUMMARY_PROFILE,
+	);
+}
+
+/** Fold a converted conversation into one summary, shrinking a window the provider rejects. */
+async function foldConversationSummary(
+	llmMessages: Message[],
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	previousSummary: string | undefined,
+	options: SummaryOptions | undefined,
+	profile: SummaryPromptProfile,
+): Promise<string> {
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
@@ -972,6 +1028,7 @@ export async function generateSummary(
 	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
 	let inputBudget = catalogBudget;
 	let messageTokens: number[] | undefined;
+	let trimLoneWindow = false;
 	function nextWindow(budgetTokens: number) {
 		// Most histories fit without a per-message sizing pass.
 		if (start === 0 && inputBudget === catalogBudget) {
@@ -1009,9 +1066,12 @@ export async function generateSummary(
 		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
 		const { text, budget, end } = nextWindow(budgetTokens);
+		const loneWindow = end - start === 1;
 		try {
 			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
+				budget.fits || (loneWindow && profile.retryLoneWindowUntrimmed && !trimLoneWindow)
+					? text
+					: clampConversationToBudget(text, budgetTokens, budget.tokens),
 				escapedSummary,
 				model,
 				maxTokens,
@@ -1019,6 +1079,7 @@ export async function generateSummary(
 				signal,
 				customInstructions,
 				options,
+				profile,
 			);
 		} catch (error) {
 			// The catalog window can overstate what the provider actually accepts:
@@ -1033,16 +1094,12 @@ export async function generateSummary(
 			// one tokenization is nothing against the provider round trip already lost.
 			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
-			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
-			) {
-				throw error;
-			}
-			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+			if (loneWindow && profile.retryLoneWindowUntrimmed && !trimLoneWindow) trimLoneWindow = true;
+			inputBudget = carriedTokens + shrinkSummaryInputBudget(error, sent, model);
 			continue;
 		}
 		start = end;
+		trimLoneWindow = false;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
 }
@@ -1119,9 +1176,10 @@ async function summarizeConversationWindow(
 	signal: AbortSignal | undefined,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
+	profile: SummaryPromptProfile,
 ): Promise<string> {
 	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	let basePrompt = escapedPreviousSummary ? profile.updatePrompt : profile.initialPrompt;
 	if (options?.promptOverride) {
 		basePrompt = options.promptOverride;
 	}
@@ -1148,7 +1206,7 @@ async function summarizeConversationWindow(
 		apiKey,
 		signal,
 		options,
-		"compaction_summary",
+		profile.oneshotKind,
 	);
 
 	// Providers report cancellation as a resolved message with partial output.
@@ -1157,10 +1215,10 @@ async function summarizeConversationWindow(
 		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
 	}
 	if (response.stopReason === "error") {
-		throw createSummarizationError("Summarization failed", response);
+		throw createSummarizationError(profile.errorPrefix, response);
 	}
 	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Summarization failed"));
+		throw new Error(incompleteOutputError(profile.errorPrefix));
 	}
 
 	return joinTextContent(response.content);
@@ -1745,6 +1803,16 @@ function prepareCompactionUnlabeled(
 // ============================================================================
 
 const TURN_PREFIX_SUMMARIZATION_PROMPT = prompt.render(compactionTurnPrefixPrompt);
+
+const TURN_PREFIX_UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionTurnPrefixUpdatePrompt);
+
+const TURN_PREFIX_SUMMARY_PROFILE: SummaryPromptProfile = {
+	initialPrompt: TURN_PREFIX_SUMMARIZATION_PROMPT,
+	updatePrompt: TURN_PREFIX_UPDATE_SUMMARIZATION_PROMPT,
+	oneshotKind: "compaction_turn_prefix",
+	errorPrefix: "Turn prefix summarization failed",
+	retryLoneWindowUntrimmed: true,
+};
 function isCodexResponsesModel(model: Model): model is Model<"openai-codex-responses"> {
 	return model.api === "openai-codex-responses";
 }
@@ -2659,28 +2727,18 @@ async function generateTurnPrefixSummary(
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
-	const conversationText = serializeConversationForSummary(
+	// The turn prefix can be larger than the provider accepts even though the
+	// catalog window says it fits. Fold it like the history summary, shrinking
+	// only a message too large to fit alone, instead of dropping later messages.
+	return foldConversationSummary(
 		llmMessages,
-		preferredDialect(model.id),
-		resolveCatalogPolicy(model).classifierCotExtraction === true,
-	);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const response = await completeSummaryPrompt(
-		promptText,
 		model,
 		maxTokens,
 		apiKey,
 		signal,
-		options,
-		"compaction_turn_prefix",
+		undefined,
+		undefined,
+		options && { ...options, promptOverride: undefined, remoteEndpoint: undefined },
+		TURN_PREFIX_SUMMARY_PROFILE,
 	);
-
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
-	}
-
-	return joinTextContent(response.content);
 }
