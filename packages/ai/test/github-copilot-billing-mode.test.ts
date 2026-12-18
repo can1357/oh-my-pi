@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { githubCopilotUsageProvider } from "@oh-my-pi/pi-ai/usage/github-copilot";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import {
 	discoverGitHubCopilotAccount,
@@ -13,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 
 const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+const PROXY = "http://127.0.0.1:24563";
 
 /** `copilot_internal/user` for an account with the given account-level billing flag. */
 function quotaBody(tokenBasedBilling: boolean | undefined) {
@@ -28,12 +30,14 @@ function quotaBody(tokenBasedBilling: boolean | undefined) {
 
 /** A GitHub API stub that counts `copilot_internal/user` calls; `internal` is its status. */
 function githubFetch(tokenBasedBilling: boolean | undefined, internal = 200) {
-	const calls = { internal: 0, urls: [] as string[] };
+	const calls = { internal: 0, urls: [] as string[], proxy: undefined as Bun.FetchProxyOption | undefined };
 	const fetchImpl = Object.assign(
-		async (input: string | URL | Request) => {
-			calls.urls.push(String(input));
-			if (!String(input).endsWith("/copilot_internal/user")) return Response.json({ login: "octocat" });
+		async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			calls.urls.push(url);
+			if (!url.endsWith("/copilot_internal/user")) return Response.json({ login: "octocat" });
 			calls.internal++;
+			calls.proxy = (init as { proxy?: Bun.FetchProxyOption } | undefined)?.proxy;
 			return internal === 200
 				? Response.json(quotaBody(tokenBasedBilling))
 				: new Response("nope", { status: internal });
@@ -166,6 +170,31 @@ describe("GitHub Copilot billing mode on the stored login", () => {
 			expect(await requestBilling(storage)).toBeUndefined();
 			expect(calls.internal).toBe(1);
 		});
+	});
+
+	it("probes an older login's unknown mode through PI_PROXY_GITHUB_COPILOT", async () => {
+		const previousProxy = Bun.env.PI_PROXY_GITHUB_COPILOT;
+		const previousNoProxy = Bun.env.NO_PROXY;
+		Bun.env.PI_PROXY_GITHUB_COPILOT = PROXY;
+		// Non-empty NO_PROXY outranks no_proxy; a non-matching host leaves the probe proxied.
+		Bun.env.NO_PROXY = "bypass.invalid";
+		try {
+			__resetProxyCache();
+			const { fetchImpl, calls } = githubFetch(true);
+			const store = await storeWithLogin("ghu_proxy_probe");
+			await withStorage(store, fetchImpl, async storage => {
+				await requestBilling(storage);
+				await store.rewritten.promise;
+			});
+			expect(calls.urls).toEqual(["https://api.github.com/copilot_internal/user"]);
+			expect(calls.proxy).toBe(PROXY);
+		} finally {
+			if (previousProxy === undefined) delete Bun.env.PI_PROXY_GITHUB_COPILOT;
+			else Bun.env.PI_PROXY_GITHUB_COPILOT = previousProxy;
+			if (previousNoProxy === undefined) delete Bun.env.NO_PROXY;
+			else Bun.env.NO_PROXY = previousNoProxy;
+			__resetProxyCache();
+		}
 	});
 
 	it("probes a GitHub Enterprise login on its own API host, never on public github.com", async () => {
