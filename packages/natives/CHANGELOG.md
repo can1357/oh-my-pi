@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The Linux window matcher now accepts AT-SPI frame titles that append a ` - <suffix>` (Chromium multi-profile) to the native X11 title, pairing both frames to the same window instead of failing the match (#23202).
+
 ### Fixed
 
 - Fixed macOS looping on a "pi_natives.darwin-*.node Not Opened" alert when the Chrome extension's native host was the first to start a newly updated `omp` ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria))

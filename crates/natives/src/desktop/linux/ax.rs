@@ -1638,19 +1638,49 @@ async fn numeric_value(
 	value.is_finite().then(|| bounded_number(value))
 }
 
-fn native_window_for_frame(windows: &[DesktopWindow], pid: u32, title: &str) -> CoreResult<String> {
-	let mut matches = windows.iter().filter(|window| {
-		!window.id.starts_with("atspi:") && window.pid == Some(pid) && window.title == title
-	});
-	let first = matches.next().ok_or_else(|| {
-		DesktopError::window_not_found("AT-SPI frame has no matching native window")
-	})?;
-	if matches.next().is_some() {
-		return Err(DesktopError::ax_failed(
-			"AT-SPI frame matches multiple native windows; refusing ambiguous input ownership",
-		));
+/// How an AT-SPI frame title and a native window title relate: `Exact` when
+/// they are equal, `Suffixed` when the frame appends ` - <suffix>` to the
+/// native title. Chromium with more than one profile names its frames this
+/// way (the profile name) while leaving the X11 title untouched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitleMatch {
+	Exact,
+	Suffixed,
+}
+
+fn title_match(frame_title: &str, window_title: &str) -> Option<TitleMatch> {
+	if frame_title == window_title {
+		return Some(TitleMatch::Exact);
 	}
-	Ok(first.id.clone())
+	frame_title
+		.strip_prefix(window_title)
+		.and_then(|rest| rest.strip_prefix(" - "))
+		.filter(|suffix| !suffix.trim().is_empty())
+		.map(|_| TitleMatch::Suffixed)
+}
+
+fn native_window_for_frame(windows: &[DesktopWindow], pid: u32, title: &str) -> CoreResult<String> {
+	// An exact title wins; otherwise one frame that only appends a suffix
+	// (` - <profile>`) still identifies its window, while several do not.
+	for kind in [TitleMatch::Exact, TitleMatch::Suffixed] {
+		let mut matches = windows.iter().filter(|window| {
+			!window.id.starts_with("atspi:")
+				&& window.pid == Some(pid)
+				&& title_match(title, &window.title) == Some(kind)
+		});
+		let Some(first) = matches.next() else {
+			continue;
+		};
+		if matches.next().is_some() {
+			return Err(DesktopError::ax_failed(
+				"AT-SPI frame matches multiple native windows; refusing ambiguous input ownership",
+			));
+		}
+		return Ok(first.id.clone());
+	}
+	Err(DesktopError::window_not_found(
+		"AT-SPI frame has no matching native window",
+	))
 }
 
 /// Whether `role` marks a top-level window: `Frame`, `Dialog` and `Window`
@@ -1765,7 +1795,17 @@ impl AxBackend for AtSpiAx {
 				let app = self.app_for_window(win).await?;
 				let frames =
 					Self::frames(&self.connection, &app, self.reply_timeout, self.alert_windows).await?;
-				let mut matches = Vec::new();
+				// Chromium with more than one profile appends ` - <profile>` to
+				// the frame's name only, so keep one candidate per match kind
+				// instead of collecting every frame.
+				#[derive(Default)]
+				struct FrameMatches {
+					exact: Option<ObjectRefOwned>,
+					exact_count: usize,
+					suffixed: Option<ObjectRefOwned>,
+					suffixed_count: usize,
+				}
+				let mut matches = FrameMatches::default();
 				for frame in frames {
 					let id = atspi_window_id(&frame);
 					if win.id.starts_with("atspi:") {
@@ -1778,22 +1818,40 @@ impl AxBackend for AtSpiAx {
 						.reply(frame.as_accessible_proxy(&self.connection))
 						.await?
 						.map_err(|err| failed(err.to_string()))?;
-					if self
-						.reply(proxy.name())
-						.await?
-						.map_err(|err| failed(err.to_string()))?
-						== win.title
-					{
-						matches.push(frame);
+					let slot = match title_match(
+						&self
+							.reply(proxy.name())
+							.await?
+							.map_err(|err| failed(err.to_string()))?,
+						&win.title,
+					) {
+						Some(TitleMatch::Exact) => (
+							&mut matches.exact,
+							&mut matches.exact_count,
+						),
+						Some(TitleMatch::Suffixed) => (
+							&mut matches.suffixed,
+							&mut matches.suffixed_count,
+						),
+						None => continue,
+					};
+					if slot.0.is_none() {
+						*slot.0 = Some(frame);
 					}
+					*slot.1 += 1;
 				}
-				if matches.len() == 1 {
-					Ok(matches.remove(0))
+				// One suffixed frame still identifies the window, while several
+				// leave the match ambiguous; keep the remaining ambiguity
+				// fail-closed rather than disambiguating by geometry.
+				if matches.exact_count == 1 {
+					Ok(matches.exact.expect("counted exact frame"))
+				} else if matches.exact_count == 0 && matches.suffixed_count == 1 {
+					Ok(matches.suffixed.expect("counted suffixed frame"))
 				} else {
 					Err(failed(format!(
 						"window '{}' has {} matching AT-SPI frames",
 						win.title,
-						matches.len()
+						matches.exact_count + matches.suffixed_count
 					)))
 				}
 			})?
@@ -3028,6 +3086,54 @@ mod tests {
 		assert!(native_window_for_frame(&windows, 30, "Document").is_err());
 		windows.push(window("3", 20));
 		assert!(native_window_for_frame(&windows, 20, "Document").is_err());
+	}
+
+	#[test]
+	fn title_match_accepts_one_chromium_profile_suffix() {
+		assert_eq!(title_match("Doc - Alex", "Doc"), Some(TitleMatch::Suffixed));
+		assert_eq!(title_match("Doc", "Doc"), Some(TitleMatch::Exact));
+		// A bare prefix or an empty suffix is not a profile suffix.
+		assert_eq!(title_match("Document", "Doc"), None);
+		assert_eq!(title_match("Doc - ", "Doc"), None);
+		assert_eq!(title_match("Doc", "Other"), None);
+	}
+
+	#[test]
+	fn a_chromium_profile_suffixed_frame_matches_its_window() {
+		let window = |id: &str, pid: u32, title: &str| DesktopWindow {
+			id:      id.to_owned(),
+			pid:     Some(pid),
+			title:   title.into(),
+			app:     "Google Chrome".into(),
+			x:       0,
+			y:       0,
+			width:   100,
+			height:  100,
+			focused: false,
+		};
+		// Two Chrome windows of the same process; the frame's name carries
+		// the profile suffix the X11 title does not.
+		let windows = vec![
+			window("1", 20, "Search - Google Chrome"),
+			window("2", 20, "Amazon DCV - Google Chrome"),
+		];
+		assert_eq!(
+			native_window_for_frame(&windows, 20, "Amazon DCV - Google Chrome - Alex").unwrap(),
+			"2"
+		);
+		assert_eq!(
+			native_window_for_frame(&windows, 20, "Search - Google Chrome - Work").unwrap(),
+			"1"
+		);
+		// Two suffixed frames may not collapse onto one window.
+		assert!(native_window_for_frame(&windows, 20, "Google Chrome - Alex").is_err());
+		// An exact match still wins over a suffixed one.
+		let mut windows = windows;
+		windows.push(window("3", 20, "Amazon DCV - Google Chrome - Alex"));
+		assert_eq!(
+			native_window_for_frame(&windows, 20, "Amazon DCV - Google Chrome - Alex").unwrap(),
+			"3"
+		);
 	}
 
 	#[test]
