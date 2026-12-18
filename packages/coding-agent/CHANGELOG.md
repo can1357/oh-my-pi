@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The todo tool now accepts an operation whose JSON was encoded into its `op` argument instead of rejecting it as an invalid op value ([#23332](https://github.com/can1357/oh-my-pi/pull/23332) by [@Jayvinz](https://github.com/Jayvinz))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
