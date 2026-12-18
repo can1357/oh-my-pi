@@ -74,7 +74,7 @@ export function getExtraHelpText(): string {
   BRAVE_API_KEY              - Brave web search
   PERPLEXITY_API_KEY         - Perplexity web search API key (optional; anonymous fallback)
   PERPLEXITY_COOKIES         - Perplexity web search (session cookie)
-  TAVILY_API_KEY             - Tavily web search
+  TAVILY_API_KEY             - Tavily web search (optional; keyless when selected explicitly)
   TINYFISH_API_KEY           - TinyFish web search
   KEENABLE_API_KEY           - Keenable web search (optional; keyless public fallback)
   SOFYA_API_KEY              - Sofya web search
