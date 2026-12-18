@@ -1,5 +1,6 @@
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import type { ThemePreferences } from "../ui/theme/service";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
@@ -143,6 +144,16 @@ export const cfgColorBlindMode = register({
 	},
 });
 effect(cfgColorBlindMode, setColorBlindMode);
+
+/** The theme preferences `settings` holds, for standalone commands that start the theme themselves. */
+export function themePreferences(settings: Settings): ThemePreferences {
+	return {
+		symbolPreset: cfgSymbolPreset.get(settings),
+		colorBlindMode: cfgColorBlindMode.get(settings),
+		dark: cfgThemeDark.get(settings),
+		light: cfgThemeLight.get(settings),
+	};
+}
 
 // Composer
 export const cfgComposerShape = register({
@@ -1226,6 +1237,20 @@ export const cfgBtwInject = register({
 		label: "/btw Steering Inject",
 		description:
 			"When you ask /btw for a steering prompt, it drafts one in <inject> tags, highlighted in the answer; Alt+I (app.btw.inject) sends it to the main session",
+	},
+});
+
+export const cfgSteeringTarget = register({
+	id: "steeringTarget",
+	type: "enum",
+	values: ["steer", "aside"] as const,
+	default: "steer",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Steering Target",
+		description:
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
 	},
 });
 

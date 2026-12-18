@@ -236,8 +236,8 @@ keeping the conversation you can see.
   abort it first.
 - Closes every cached provider-session state entry (server-side conversation /
   prompt-cache handles) and reports how many were pruned.
-- Mints a fresh provider session id, re-keys memory state, and invalidates the
-  append-only context so the next turn rebuilds from the local conversation.
+- Mints a fresh provider session id and re-keys memory state, so the next turn
+  rebuilds from the local conversation.
 - Leaves the local transcript, session file, and OMP session-manager identity
   unchanged; the provider-facing `AgentSession.sessionId` changes.
 
@@ -260,9 +260,9 @@ command aborts it and waits for it to stop before resetting.
   state, checkpoint/rewind and deferred tool state, and session-stop
   continuation state. It also cancels this agent's queued continuation work and
   async bash/task jobs.
-- Rotates provider-side session state, re-primes advisors, invalidates
-  append-only model context, and resets memory promotion so the next turn
-  rebuilds from the base system prompt and current project instructions.
+- Rotates provider-side session state, re-primes advisors, and resets memory
+  promotion so the next turn rebuilds from the base system prompt and current
+  project instructions.
 - Retains the session id, title, cwd, model, settings, active plan path, and
   transcript file.
 - Appends `reset_boundary` through the normal persistence pipeline. For an

@@ -354,7 +354,7 @@
 			},
 			{
 				"name": "live_start",
-				"doc": "Start a live voice session bound to this session; returns the voice in use.",
+				"doc": "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 				"params": "LiveStartParams",
 				"result": "LiveStartResult",
 				"nullable": false,
@@ -2726,6 +2726,53 @@
 			],
 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
 		},
+		"AdvisorStatus": {
+			"enum": [
+				"running",
+				"paused",
+				"quota_exhausted",
+				"error",
+				"no_model"
+			],
+			"type": "string",
+			"description": "`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."
+		},
+		"AdvisorModel": {
+			"type": "object",
+			"properties": {
+				"provider": {
+					"type": "string"
+				},
+				"id": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"provider",
+				"id"
+			],
+			"description": "The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."
+		},
+		"AdvisorInfo": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"$ref": "#/$defs/AdvisorStatus"
+				},
+				"model": {
+					"$ref": "#/$defs/AdvisorModel",
+					"description": "The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."
+				}
+			},
+			"required": [
+				"name",
+				"status"
+			],
+			"description": "One configured advisor: its name, runtime status, and resolved model."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -2794,6 +2841,25 @@
 					"type": "boolean",
 					"default": false
 				},
+				"planModeEnabled": {
+					"type": "boolean",
+					"description": "Plan mode is on; `/plan on` and `/plan off` switch it.",
+					"default": false
+				},
+				"fastModeSupported": {
+					"type": "boolean",
+					"description": "Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."
+				},
+				"extendedContextEnabled": {
+					"type": "boolean",
+					"description": "Larger context windows are on (`/extended-context`).",
+					"default": false
+				},
+				"computerActive": {
+					"type": "boolean",
+					"description": "Computer use is loaded in this session (`/computer`).",
+					"default": false
+				},
 				"slowModeSupported": {
 					"type": "boolean",
 					"description": "`/slow` applies to the active model.",
@@ -2811,6 +2877,19 @@
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState",
 					"description": "Usage-limit stage of the active model's account; absent outside wrap-up and low priority."
+				},
+				"advisorEnabled": {
+					"type": "boolean",
+					"description": "The advisor setting is on for this session, even when no advisor model resolved.",
+					"default": false
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AdvisorInfo"
+					},
+					"description": "Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+					"default": []
 				},
 				"tokensPerSecond": {
 					"anyOf": [
@@ -5647,6 +5726,18 @@
 					"type": "boolean",
 					"description": "The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."
 				},
+				"toolCallId": {
+					"type": "string",
+					"description": "On a tool approval: the id of the tool call it gates."
+				},
+				"parentToolCallId": {
+					"type": "string",
+					"description": "On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."
+				},
+				"planFilePath": {
+					"type": "string",
+					"description": "Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."
+				},
 				"timeout": {
 					"type": "integer"
 				}
@@ -7123,10 +7214,7 @@
 				"voice": {
 					"type": "string"
 				}
-			},
-			"required": [
-				"voice"
-			]
+			}
 		},
 		"LiveConnectParams": {
 			"type": "object",
@@ -7148,15 +7236,14 @@
 		"LiveConnectResult": {
 			"type": "object",
 			"properties": {
-				"voice": {
+				"sdpAnswer": {
 					"type": "string"
 				},
-				"sdpAnswer": {
+				"voice": {
 					"type": "string"
 				}
 			},
 			"required": [
-				"voice",
 				"sdpAnswer"
 			]
 		},
@@ -7729,7 +7816,7 @@
 				},
 				"inject": {
 					"type": "boolean",
-					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn."
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
 				}
 			},
 			"required": [
