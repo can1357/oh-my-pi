@@ -403,14 +403,22 @@ fn expand_path(value: &str, home: &Path) -> String {
 	if value == "~" {
 		return home.to_string_lossy().into_owned();
 	}
+	// The joined path is new: move it into the String unless it is not UTF-8.
+	let joined = |rest: &str| {
+		home
+			.join(rest)
+			.into_os_string()
+			.into_string()
+			.unwrap_or_else(|path| path.to_string_lossy().into_owned())
+	};
 	if let Some(rest) = value
 		.strip_prefix("~/")
 		.or_else(|| value.strip_prefix("~\\"))
 	{
-		return home.join(rest).to_string_lossy().into_owned();
+		return joined(rest);
 	}
 	if let Some(rest) = value.strip_prefix('~') {
-		return home.join(rest).to_string_lossy().into_owned();
+		return joined(rest);
 	}
 	value
 }
