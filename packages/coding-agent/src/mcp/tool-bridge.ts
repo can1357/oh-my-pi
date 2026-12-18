@@ -120,28 +120,21 @@ function normalizeToolArgs(value: unknown): MCPToolArgs {
 
 /**
  * Whether the property's schema accepts `""` as an intentional value rather
- * than a harness placeholder. Validation runs first (#23182): `minLength`, a
- * `pattern` rejecting `""`, an `enum` without `""`, or a non-string type all
- * reject `""` exactly like the model-side placeholder pruning does, and a
- * broken server-supplied pattern flags the schema instead of throwing a
- * `RegExp` compile error out of argument preparation. Only a schema that
- * explicitly pins `""` (enum, const, or a matching pattern) turns it into
- * data; an unconstrained string cannot distinguish a placeholder from an
- * intentional clear, so `""` stays a dropped placeholder there (#3302).
+ * than a harness placeholder. Only a schema that pins `""` (an `enum`, a
+ * `const`, or a non-empty `pattern`) can make it data; an unconstrained string
+ * cannot tell a placeholder from an intentional clear, so `""` stays a dropped
+ * placeholder there (#3302). The pinning schema must then validate `""` as a
+ * whole (#23182): an `enum` without `""`, a `pattern` rejecting it, a
+ * `minLength`, or a non-string type all reject it, and a broken server-supplied
+ * pattern fails validation instead of throwing out of argument preparation.
  */
 function schemaAcceptsEmptyString(propertySchema: unknown, inputSchema: MCPToolDefinition["inputSchema"]): boolean {
-	if (!isJsonSchemaValueValid(propertySchema, "", inputSchema)) return false;
 	if (!isRecord(propertySchema)) return false;
-	if (Array.isArray(propertySchema.enum)) return propertySchema.enum.includes("");
-	if (propertySchema.const === "") return true;
-	if (typeof propertySchema.pattern === "string" && propertySchema.pattern !== "") {
-		try {
-			return new RegExp(propertySchema.pattern).test("");
-		} catch {
-			return false;
-		}
-	}
-	return false;
+	const pinned =
+		Array.isArray(propertySchema.enum) ||
+		propertySchema.const === "" ||
+		(typeof propertySchema.pattern === "string" && propertySchema.pattern !== "");
+	return pinned && isJsonSchemaValueValid(propertySchema, "", inputSchema);
 }
 
 function isUnusedOptionalPlaceholder(
