@@ -325,15 +325,16 @@ fn is_failure_line(line: &str) -> bool {
 }
 
 fn is_dotnet_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("build failed")
-		|| lower.starts_with("restore failed")
-		|| lower.starts_with("build succeeded")
-		|| lower.starts_with("restore succeeded")
-		|| lower.starts_with("time elapsed")
-		|| lower.contains(" error(s)")
-		|| lower.contains(" warning(s)")
-		|| lower.contains(" -> ")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("build failed")
+			|| lower.starts_with("restore failed")
+			|| lower.starts_with("build succeeded")
+			|| lower.starts_with("restore succeeded")
+			|| lower.starts_with("time elapsed")
+			|| lower.contains(" error(s)")
+			|| lower.contains(" warning(s)")
+			|| lower.contains(" -> ")
+	})
 }
 
 fn is_test_summary(line: &str) -> bool {
