@@ -8,6 +8,14 @@
 - Added the `web/serpapi` search engine (`SERPAPI_API_KEY` or `/login serpapi`): Google results through SerpApi, kept out of the default `web` chain because each request spends a search of the plan ([#22067](https://github.com/can1357/oh-my-pi/pull/22067) by [@Xytronix](https://github.com/Xytronix))
 - Added SerpApi as a `lookup` backend (`SERPAPI_API_KEY` or `/login serpapi`), adding the jobs, events, news and trends kinds and Google Maps reviews and Amazon search ([#22089](https://github.com/can1357/oh-my-pi/pull/22089) by [@Xytronix](https://github.com/Xytronix))
 
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
