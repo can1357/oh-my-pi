@@ -6,6 +6,15 @@
 
 - xAI-compatible models quarantine tools whose object-typed root still carries an object-branch `anyOf`/`oneOf`, instead of failing the whole turn with HTTP 400 ([#23277](https://github.com/can1357/oh-my-pi/issues/23277), [#23308](https://github.com/can1357/oh-my-pi/pull/23308) by [@azharpratama](https://github.com/azharpratama)).
 
+### Added
+
+- Added a `steerTimeoutMs` option to the Antigravity CLI host: steering acceptance gets its own timeout (default 120s) that is independent of the startup timeout and of the parked tool's hold limit.
+
+### Fixed
+
+- Antigravity CLI steering no longer gives up after the 5s cancellation timeout or the 60s startup timeout while the previous model call settles; the steer acceptance wait now uses `steerTimeoutMs` only.
+
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
