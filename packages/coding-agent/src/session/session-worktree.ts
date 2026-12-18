@@ -99,11 +99,35 @@ export async function cleanSourceCheckoutIfConfigured(
 const HOOK_OUTPUT_TAIL_BYTES = 4096;
 
 /**
- * Runs the `post-checkout` hook of a worktree `/wt` created, a linked git worktree or an ovnfs
- * checkout, with the arguments `git worktree add` gives it, then has `session` rediscover skills and
- * slash commands so it sees what the hook added. An ovnfs checkout has its own git dir without
- * `hooks/`, so there only a hook found through `core.hooksPath` runs. Never throws: a failing hook
- * keeps the worktree and comes back as a display-ready warning.
+ * Runs the `post-checkout` hook of a new worktree, a linked git worktree or an ovnfs checkout, with
+ * the arguments `git worktree add` gives it. An ovnfs checkout has its own git dir without `hooks/`,
+ * so there only a hook found through `core.hooksPath` runs. Never throws. Resolves to why the hook
+ * failed (`exited with N: <last output line>` or `could not run: <message>`), or `undefined` when it
+ * exited 0 or there is no hook. The caller checks that a `git` executable exists first: without one
+ * this reports `could not run`.
+ */
+export async function runNewWorktreeHook(worktreePath: string, head: string): Promise<string | undefined> {
+	try {
+		const hook = await vcs.runPostCheckoutHook(worktreePath, head);
+		if (hook.exitCode === 0) return undefined;
+		// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
+		// them apart, and stderr's last line wins.
+		const tails = [hook.stdout, hook.stderr].map(bytes =>
+			new TextDecoder().decode(bytes.subarray(-HOOK_OUTPUT_TAIL_BYTES)),
+		);
+		const lastLine = sanitizeDisplayLines(tails.join("\n"))
+			.map(line => line.trim())
+			.findLast(Boolean);
+		return `exited with ${hook.exitCode}${lastLine ? `: ${lastLine}` : ""}`;
+	} catch (error) {
+		return `could not run: ${error instanceof Error ? error.message : String(error)}`;
+	}
+}
+
+/**
+ * Runs the `post-checkout` hook of a worktree `/wt` created ({@link runNewWorktreeHook}), then has
+ * `session` rediscover skills and slash commands so it sees what the hook added. Never throws: a
+ * failing hook keeps the worktree and comes back as a display-ready warning.
  */
 export async function runSessionWorktreeHook(
 	worktree: SessionWorktree,
@@ -112,22 +136,8 @@ export async function runSessionWorktreeHook(
 	// Without a `git` executable no hook can run: stay silent, as `/wt` was before it ran hooks.
 	if (!$which("git")) return [];
 	const warnings: string[] = [];
-	try {
-		const hook = await vcs.runPostCheckoutHook(worktree.path, worktree.baseCommit);
-		if (hook.exitCode !== 0) {
-			// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
-			// them apart, and stderr's last line wins.
-			const tails = [hook.stdout, hook.stderr].map(bytes =>
-				new TextDecoder().decode(bytes.subarray(-HOOK_OUTPUT_TAIL_BYTES)),
-			);
-			const lastLine = sanitizeDisplayLines(tails.join("\n"))
-				.map(line => line.trim())
-				.findLast(Boolean);
-			warnings.push(`post-checkout hook exited with ${hook.exitCode}${lastLine ? `: ${lastLine}` : ""}`);
-		}
-	} catch (error) {
-		warnings.push(`post-checkout hook could not run: ${error instanceof Error ? error.message : String(error)}`);
-	}
+	const failure = await runNewWorktreeHook(worktree.path, worktree.baseCommit);
+	if (failure) warnings.push(`post-checkout hook ${failure}`);
 	// The session can end while the hook runs.
 	if (!session.isDisposed) {
 		try {
