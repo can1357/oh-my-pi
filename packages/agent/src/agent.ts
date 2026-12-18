@@ -549,6 +549,8 @@ export class Agent {
 
 	streamFn: StreamFn;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
+	/** Resolve the prepared model for each provider call without changing the selected model. */
+	resolveRequestModel?: (selected: Model) => Model;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
 	/**
@@ -2286,6 +2288,7 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
+		let dispatchModel: Model | undefined;
 		// The wire head taken with the system prompt and executable roster before each model call, so a
 		// roster change during the request's awaited preparation cannot pair a new declaration with them.
 		let requestWire: { wire: WireTools | undefined } | undefined;
@@ -2320,10 +2323,11 @@ export class Agent {
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
-				const syncModel = this.#state.model ?? model;
-				context.tools = this.#toolsForModel(syncModel);
+				requestModel = this.#state.model ?? model;
+				dispatchModel = this.resolveRequestModel?.(requestModel) ?? requestModel;
+				context.tools = this.#toolsForModel(dispatchModel);
 				context.standbyTools = this.#standbyTools;
-				requestWire = { wire: this.#wireToolsFor(syncModel) };
+				requestWire = { wire: this.#wireToolsFor(dispatchModel) };
 			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
@@ -2390,10 +2394,7 @@ export class Agent {
 			onToolChoiceRejected: () => {
 				if (claimedToolChoice !== undefined) this.#deferredToolChoice = claimedToolChoice;
 			},
-			getModel: () => {
-				requestModel = this.#state.model ?? model;
-				return requestModel;
-			},
+			getModel: () => dispatchModel ?? this.#state.model ?? model,
 			getReasoning: () => {
 				const override = firstRequestEffort;
 				firstRequestEffort = undefined;

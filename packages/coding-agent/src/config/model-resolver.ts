@@ -3,6 +3,7 @@ import {
 	parseThinkingSuffix,
 	splitThinkingSuffix,
 	parseModelString,
+	revisionSpellingKey,
 	splitSpeedSuffix,
 	splitUpstreamRouting,
 } from "./model-selector";
@@ -420,16 +421,6 @@ type ModelsWithProviderIndex = readonly Model<Api>[] & {
 		byId: Map<string, Model<Api>>;
 	};
 };
-
-/**
- * Collapse the dotted revision spelling aggregators use (`claude-fable-5.1`,
- * `gpt-4.1`) onto the dashed spelling first-party ids use (`claude-fable-5-1`,
- * `gpt-4-1`). Only digit-bounded dots are separators; anything else stays
- * verbatim so unrelated punctuation never coalesces.
- */
-export function revisionSpellingKey(id: string): string {
-	return id.toLowerCase().replace(/(?<=\d)\.(?=\d)/g, "-");
-}
 
 interface ModelPoolIndexes {
 	rows: readonly Model<Api>[];

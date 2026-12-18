@@ -8,9 +8,9 @@ const MODELS = [
 	{ provider: "openai", id: "gpt-5.2", contextWindow: 400_000 },
 ];
 
-const harness = () =>
+const harness = (settings = Settings.isolated()) =>
 	tuiSlash({
-		settings: Settings.isolated(),
+		settings,
 		session: { scopedModels: [], modelRegistry: { getAll: () => MODELS, getAvailable: () => MODELS } },
 		showModelSelector: vi.fn(),
 		switchSessionModel: vi.fn(async () => {}),
@@ -43,6 +43,16 @@ describe("/model and /switch slash commands", () => {
 		expect(h.showError).not.toHaveBeenCalled();
 		expect(h.switchSessionModel).toHaveBeenCalledWith(model, thinking, speed);
 		expect(h.showModelSelector).not.toHaveBeenCalled();
+	});
+
+	it("keeps the parent role on a typed quota-alias switch", async () => {
+		const h = harness(
+			Settings.isolated({
+				modelRoles: { first: "openai/gpt-5.2", second: "other/gpt-5.2", pair: { "@first": 70, "@second": 40 } },
+			}),
+		);
+		await h.run("/switch @pair");
+		expect(h.switchSessionModel).toHaveBeenCalledWith(MODELS[2], undefined, undefined, "pair");
 	});
 
 	it("refuses a speed the model cannot run without switching", async () => {

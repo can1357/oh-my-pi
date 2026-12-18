@@ -1078,6 +1078,30 @@ chain rather than inheriting the active conversation model.
 
 If a role points at another role, the target model still inherits normally and any explicit suffix on the referring role wins for that role-specific use.
 
+### Share a model across providers
+
+In `config.yml`, group two or more chat aliases for the same model on different providers. Each percentage caps the share of **that provider's own allowance** available through the parent. Use numbers greater than 0 and at most 100. They need not add up to 100.
+
+```yaml
+modelRoles:
+  deepseek-opencode: opencode-go/deepseek-v4-pro
+  deepseek-spark: spark/deepseek-v4-pro
+  deepseek:
+    "@deepseek-opencode": 70
+    "@deepseek-spark": 40
+  luna: openai-codex/gpt-6-luna
+  default: "@deepseek"
+retry:
+  fallbackChains:
+    default: ["@luna"]
+```
+
+Use `omp --model @deepseek` or `/switch @deepseek`. On first use and when the prompt cache is cold, omp compares the fraction of time elapsed with the fraction of each allocation consumed. Halfway through a window, spending 21% of a plan with a 70% share means using 30% of the share: 20 percentage points behind pace. The tightest measured window sets each provider's score. Ties and an unknown cache state keep the current provider. Neither compaction nor tool duration alone triggers balancing.
+
+When reported usage reaches the configured share in **any** applicable window, even with a warm cache, omp tries an eligible sibling. If none can serve, the next request follows the ordinary fallback chain without first sending a request to a spent provider. Without an eligible fallback, omp stops. `retry.modelFallback: false` disables automatic switching. The allocation check does not require `retry.usageAwareFallback`, which controls the separate reserve policy.
+
+Caps use the provider's latest usage report, not a private counter. Other workloads count on shared meters. A request can cross the limit before the next report; omp cannot enforce an unreported limit. A known usage fraction without a reset time can enforce a cap but cannot establish pacing. Selecting the child directly bypasses the parent allocation.
+
 ### Model presets
 
 A model preset is a named set of role assignments plus `defaultThinkingLevel`, so you can swap a whole setup at once:

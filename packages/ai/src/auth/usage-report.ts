@@ -363,6 +363,45 @@ export function remainingUsageFraction(
 	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));
 }
 
+/** Tightest pacing margin across measured fixed windows. Unlike drain ranking, never impute usage or a reset. */
+export function usageShareSurplus(
+	limits: readonly UsageLimit[],
+	share: number,
+	nowMs: number,
+	strategy: CredentialRankingStrategy | undefined,
+	report: UsageReport,
+	context: CredentialRankingContext,
+): number | undefined {
+	const windows = strategy?.findWindowLimits(report, context);
+	let tightest: number | undefined;
+	for (const limit of limits) {
+		const window = limit.window;
+		if (limit.status === "unknown" || (window?.resetLabel !== undefined && window.resetLabel !== "resets")) continue;
+		const resetAt = windowResetAt(window);
+		if (resetAt === undefined || resetAt <= nowMs) continue;
+		const primary = windows?.primary === limit ? strategy?.windowDefaults.primaryMs : undefined;
+		const secondary = windows?.secondary === limit ? strategy?.windowDefaults.secondaryMs : undefined;
+		// Some strategies return one limit in both slots; only inherit a duration when unambiguous.
+		const duration =
+			window?.durationMs ?? (primary && secondary && primary !== secondary ? undefined : (primary ?? secondary));
+		if (duration === undefined || !Number.isFinite(duration) || duration <= 0) continue;
+		const used = resolveUsedFraction(limit);
+		if (used === undefined || !Number.isFinite(used) || used < 0) continue;
+		const elapsed = 1 - remainingWindowMs(limit, nowMs, duration) / duration;
+		const surplus = elapsed - used / share;
+		tightest = tightest === undefined ? surplus : Math.min(tightest, surplus);
+	}
+	return tightest;
+}
+
+/** Remaining time in a quota window, bounded by its known full duration. */
+function remainingWindowMs(limit: UsageLimit | undefined, nowMs: number, fallbackDurationMs: number): number {
+	const resetAt = windowResetAt(limit?.window);
+	const durationMs = limit?.window?.durationMs ?? fallbackDurationMs;
+	const remainingMs = resetAt === undefined ? durationMs : resetAt - nowMs;
+	return Number.isFinite(durationMs) && durationMs > 0 ? Math.min(remainingMs, durationMs) : remainingMs;
+}
+
 /**
  * Computes the required drain rate: `headroomFraction / remainingHours` —
  * how fast the window's remaining quota must be consumed to fully use it
@@ -374,12 +413,7 @@ export function remainingUsageFraction(
 export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number, fallbackDurationMs: number): number {
 	const headroom = 1 - normalizeUsageFraction(limit);
 	if (headroom <= 0) return 0;
-	const resetAt = windowResetAt(limit?.window);
-	const durationMs = limit?.window?.durationMs ?? fallbackDurationMs;
-	let remainingMs = resetAt === undefined ? durationMs : resetAt - nowMs;
-	if (Number.isFinite(durationMs) && durationMs > 0) {
-		remainingMs = Math.min(remainingMs, durationMs);
-	}
+	const remainingMs = remainingWindowMs(limit, nowMs, fallbackDurationMs);
 	// Floor at one minute: a stale report whose reset already passed must
 	// not produce an unbounded urgency score.
 	const remainingHours = Math.max(remainingMs, 60_000) / (60 * 60 * 1000);

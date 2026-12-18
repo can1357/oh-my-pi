@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Group chat aliases for the same model under one `modelRoles` alias with a percentage of each provider's plan. omp balances on fresh or cold caches and follows the fallback chain when all reported allocations are spent.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

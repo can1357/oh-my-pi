@@ -38,6 +38,7 @@ import { configOverlayPaths, readConfigOverlay } from "./config-overlays";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-roles";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./model-selector";
 import { loadCapability } from "../discovery";
 import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
 import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction";
@@ -620,6 +621,7 @@ function migrateNestedLeafRename(
 
 function modelRoleValueFromUnknown(value: unknown): string | undefined {
 	if (typeof value === "string") return value;
+	if (isRecord(value)) return Object.keys(value).join(",");
 	if (!Array.isArray(value)) return undefined;
 
 	const entries = stringArrayFromUnknown(value);
@@ -917,7 +919,7 @@ export class Settings {
 	 * source-project value. Maps role → original override value (`undefined`
 	 * when the role had no runtime override).
 	 */
-	#savedRuntimeModelRoleOverrides = new Map<string, string | null | undefined>();
+	#savedRuntimeModelRoleOverrides = new Map<string, unknown>();
 	/** The model preset of the session these settings serve ({@link setSessionModelPreset}). */
 	#sessionModelPreset: SessionModelPreset | undefined;
 	/** Observers of session preset edits a masked config write made ({@link onSessionModelPresetEdit}). */
@@ -2183,19 +2185,9 @@ export class Settings {
 		return "user";
 	}
 
-	#modelRolesFromLayer(layer: RawSettings): Record<string, string> {
+	#modelRolesFromLayer(layer: RawSettings): Record<string, unknown> {
 		const value = getByPath(layer, ["modelRoles"]);
-		if (!isRecord(value)) return {};
-
-		const roles: Record<string, string> = {};
-		for (const role in value) {
-			if (!Object.hasOwn(value, role)) continue;
-			const modelId = modelRoleValueFromUnknown(value[role]);
-			if (modelId !== undefined) {
-				roles[role] = modelId;
-			}
-		}
-		return roles;
+		return isRecord(value) ? { ...value } : {};
 	}
 
 	#modelRoleLayerOwns(layer: RawSettings, role: ModelRole | string): boolean {
@@ -2211,7 +2203,7 @@ export class Settings {
 	 * capture invalidation independently of the whole-map replacement
 	 * semantics that `override("modelRoles", …)` carries.
 	 */
-	#setRuntimeModelRoleOverrides(next: Record<string, string | null>): void {
+	#setRuntimeModelRoleOverrides(next: Record<string, unknown>): void {
 		const prev = cfgModelRoles.get(this);
 		setByPath(this.#overrides, ["modelRoles"], next);
 		this.#rebuildMerged();
@@ -2219,20 +2211,9 @@ export class Settings {
 	}
 
 	/** Runtime model-role override record for whole-map edits, keeping `null` tombstones. */
-	#runtimeModelRoleOverridesForEdit(): Record<string, string | null> {
+	#runtimeModelRoleOverridesForEdit(): Record<string, unknown> {
 		const value = getByPath(this.#overrides, ["modelRoles"]);
-		const roles: Record<string, string | null> = {};
-		if (!isRecord(value)) return roles;
-		for (const role in value) {
-			if (!Object.hasOwn(value, role)) continue;
-			if (value[role] === null) {
-				roles[role] = null;
-				continue;
-			}
-			const modelId = modelRoleValueFromUnknown(value[role]);
-			if (modelId !== undefined) roles[role] = modelId;
-		}
-		return roles;
+		return isRecord(value) ? { ...value } : {};
 	}
 
 	#updateRuntimeModelRoleOverride(role: ModelRole | string, modelId: string | undefined): void {
@@ -2397,11 +2378,29 @@ export class Settings {
 		if (!isRecord(roles)) return undefined;
 		return modelRoleValueFromUnknown(roles[role]);
 	}
+
+	/** Resolve a role's quota shares through single-role aliases, without following selector chains. */
+	getModelRoleShares(role: string): Readonly<Record<string, number>> | undefined {
+		const roles: unknown = cfgModelRoles.get(this);
+		if (!isRecord(roles)) return undefined;
+		let current = role.startsWith("@") ? role.slice(1) : role;
+		let visited: Set<string> | undefined;
+		while (Object.hasOwn(roles, current)) {
+			const value = roles[current];
+			if (isRecord(value)) return value as Readonly<Record<string, number>>;
+			const selector = modelRoleValueFromUnknown(value)?.trim();
+			if (!selector?.startsWith("@") || visited?.has(current)) return undefined;
+			(visited ??= new Set()).add(current);
+			current = splitThinkingSuffix(selector, 1, MAX_THINKING_SUFFIX_OPTIONS).base.slice(1);
+		}
+		return undefined;
+	}
+
 	/**
 	 * Get a model role from only the global settings layer (an {@link overlay}'s own, else its parent's).
 	 */
 	getGlobalModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#global)[role];
+		const modelId = modelRoleValueFromUnknown(this.#modelRolesFromLayer(this.#global)[role]);
 		return modelId || this.#parent?.getGlobalModelRole(role);
 	}
 
@@ -2409,7 +2408,7 @@ export class Settings {
 	 * Get a model role from only the current project settings layer (an {@link overlay}'s own, else its parent's).
 	 */
 	getProjectModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#project)[role];
+		const modelId = modelRoleValueFromUnknown(this.#modelRolesFromLayer(this.#project)[role]);
 		return modelId || this.#parent?.getProjectModelRole(role);
 	}
 
@@ -2601,7 +2600,12 @@ export class Settings {
 		let restChanged = false;
 		for (const role of new Set([...Object.keys(global), ...Object.keys(value)])) {
 			const next = modelRoleValueFromUnknown(value[role]);
-			if (next === modelRoleValueFromUnknown(global[role])) continue;
+			if (
+				isRecord(value[role]) || isRecord(global[role])
+					? settingValuesEqual(value[role], global[role])
+					: next === modelRoleValueFromUnknown(global[role])
+			)
+				continue;
 			if (!Object.hasOwn(value, role) || !Object.hasOwn(values.modelRoles, role)) {
 				restChanged = true;
 				continue;
@@ -4542,12 +4546,12 @@ export class Settings {
 				const latestGlobalRoles = this.#modelRolesFromLayer(this.#global);
 				const rolesToPreserve = new Set(this.#modifiedGlobalModelRoles);
 				for (const role in globalRolesAtStart) {
-					if (globalRolesAtStart[role] !== latestGlobalRoles[role]) {
+					if (!settingValuesEqual(globalRolesAtStart[role], latestGlobalRoles[role])) {
 						rolesToPreserve.add(role);
 					}
 				}
 				for (const role in latestGlobalRoles) {
-					if (globalRolesAtStart[role] !== latestGlobalRoles[role]) {
+					if (!settingValuesEqual(globalRolesAtStart[role], latestGlobalRoles[role])) {
 						rolesToPreserve.add(role);
 					}
 				}
@@ -4626,7 +4630,7 @@ export class Settings {
 				// only if no newer local change arrived while the write was in flight.
 				const globalRolesAfterWrite = this.#modelRolesFromLayer(this.#global);
 				for (const role of rolesToPreserve) {
-					if (latestGlobalRoles[role] === globalRolesAfterWrite[role]) {
+					if (settingValuesEqual(latestGlobalRoles[role], globalRolesAfterWrite[role])) {
 						this.#modifiedGlobalModelRoles.delete(role);
 						this.#modifiedGlobalModelRoleMutations.delete(role);
 					}
@@ -4870,6 +4874,7 @@ export class Settings {
 	 *  - `"combine"`: the setting's `merge` strategy applies over the lower array as found.
 	 *  - `"layer"`: as `"combine"`, and a lower layer leaving the setting unset (or `null`) contributes its default.
 	 * `prefix` is the dotted path of `base`/`overrides` within the settings tree.
+	 * Individual model roles replace lower-layer roles whole, including quota maps.
 	 */
 	#deepMerge(
 		base: RawSettings,
@@ -4889,6 +4894,7 @@ export class Settings {
 			const isBaseRecord = typeof baseVal === "object" && baseVal !== null && !Array.isArray(baseVal);
 			if (
 				isOverrideRecord &&
+				prefix !== "modelRoles" &&
 				(isBaseRecord ||
 					(arrays === "layer" && baseVal === undefined && Object.hasOwn(settingsGroupOnlyPrefixes(), settingPath)))
 			) {

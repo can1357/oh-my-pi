@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Agent.resolveRequestModel` can select a concrete provider model per call after asynchronous before-model-call hooks, without changing the selected model.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

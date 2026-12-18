@@ -9,9 +9,10 @@ import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storag
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
-export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id">;
+export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id"> &
+	Pick<AuthApiKeyOptions, "excludedCredentialIds">;
 
-export interface ApiKeyResolverOptions {
+export interface ApiKeyResolverOptions extends Pick<AuthApiKeyOptions, "excludedCredentialIds"> {
 	/** Session id for credential stickiness; read at resolve time by the caller. */
 	sessionId?: string;
 	/** Provider base URL hint forwarded to the auth-storage cascade. */
@@ -66,6 +67,7 @@ export function createApiKeyResolver(
 		const resolved = await registry.getApiKeyWithCredentialForProvider(provider, sessionId, {
 			baseUrl,
 			modelId,
+			...(options.excludedCredentialIds && { excludedCredentialIds: options.excludedCredentialIds }),
 			...request,
 		});
 		provenance.record(resolved);

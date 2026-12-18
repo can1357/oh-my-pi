@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pass `usageSharePct` to `authStorage.health.model` to measure quota pacing and treat accounts at their allocation as depleted for that lookup.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

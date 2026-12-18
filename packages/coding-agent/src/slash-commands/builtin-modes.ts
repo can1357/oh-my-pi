@@ -88,7 +88,11 @@ function resolveModelSwitch(selector: string, session: AgentSession, settings: S
 
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
-	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	const { model, thinkingLevel, speed, warning, configuredRole } = resolveModelSwitch(
+		selector,
+		ctx.session,
+		ctx.settings,
+	);
 	if (!model) {
 		ctx.showError(`Unknown model: ${selector}`);
 		return;
@@ -99,7 +103,9 @@ async function switchModelTui(selector: string, ctx: InteractiveModeContext): Pr
 		return;
 	}
 	if (warning) ctx.showStatus(warning);
-	await ctx.switchSessionModel(model, thinkingLevel, speed);
+	if (configuredRole && ctx.settings.getModelRoleShares(configuredRole))
+		await ctx.switchSessionModel(model, thinkingLevel, speed, configuredRole);
+	else await ctx.switchSessionModel(model, thinkingLevel, speed);
 }
 
 type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
@@ -473,7 +479,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
-			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const {
+				model: match,
+				thinkingLevel,
+				speed,
+				configuredRole,
+			} = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
 					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
@@ -483,7 +494,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const speedError = speed && modelSpeedError(match, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to set model", async () => {
-				await runtime.session.setModel(match);
+				if (configuredRole && runtime.settings.getModelRoleShares(configuredRole))
+					await runtime.session.setModel(match, configuredRole);
+				else await runtime.session.setModel(match);
 				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
@@ -515,12 +528,23 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const { model, thinkingLevel, speed, configuredRole } = resolveModelSwitch(
+				selector,
+				runtime.session,
+				runtime.settings,
+			);
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
 			const speedError = speed && modelSpeedError(model, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to switch model", async () => {
-				await runtime.session.setModelTemporary(model, thinkingLevel);
+				if (configuredRole && runtime.settings.getModelRoleShares(configuredRole)) {
+					await runtime.session.applyRoleModel({
+						role: configuredRole,
+						model,
+						thinkingLevel,
+						explicitThinkingLevel: thinkingLevel !== undefined,
+					});
+				} else await runtime.session.setModelTemporary(model, thinkingLevel);
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Session-only model: ${formatModelString(model)}.`;
 			});

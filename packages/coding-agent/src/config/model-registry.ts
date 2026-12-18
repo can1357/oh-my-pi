@@ -5660,7 +5660,7 @@ export class ModelRegistry {
 
 	/** Resolve a model's request credential or the no-auth sentinel. */
 	async getApiKey(
-		model: Model<Api>,
+		model: Model<Api> & ApiKeyResolverModel,
 		sessionId?: string,
 		options?: { signal?: AbortSignal },
 	): Promise<string | undefined> {
@@ -5673,6 +5673,7 @@ export class ModelRegistry {
 		return this.authStorage.keys.get(model.provider, sessionId, {
 			baseUrl: model.baseUrl,
 			modelId: model.id,
+			...(model.excludedCredentialIds && { excludedCredentialIds: model.excludedCredentialIds }),
 			accountIds: model.accountAccess && Object.keys(model.accountAccess),
 			signal: options?.signal,
 		});
@@ -5737,6 +5738,7 @@ export class ModelRegistry {
 		return this.authStorage.keys.getWithCredential(provider, sessionId, {
 			baseUrl: options?.baseUrl,
 			modelId: options?.modelId,
+			...(options?.excludedCredentialIds && { excludedCredentialIds: options.excludedCredentialIds }),
 			accountIds: accountAccess && Object.keys(accountAccess),
 			serviceTier: options?.serviceTier,
 			serviceTierAccounts: model && serviceTierOffersByAccount(model, options?.serviceTier),
@@ -5765,6 +5767,7 @@ export class ModelRegistry {
 			...options,
 			baseUrl: target.baseUrl,
 			modelId: target.id,
+			excludedCredentialIds: target.excludedCredentialIds,
 		});
 	}
 

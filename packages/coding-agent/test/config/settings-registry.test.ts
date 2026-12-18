@@ -332,6 +332,35 @@ describe("settings registry", () => {
 		expect(cfgModelRoles.get(Settings.isolated({ modelRoles: { smol: "a/b" } }))).toEqual({ smol: "a/b" });
 	});
 
+	it("resolves quota role maps without merging or flattening sibling roles", () => {
+		const shares = { "@alpha": 70, "@beta": 40 };
+		const settings = Settings.isolated({
+			modelRoles: { default: shares, alias: "@default", cycleA: "@cycleB", cycleB: "@cycleA" },
+		});
+		expect(settings.getModelRole("default")).toBe("@alpha,@beta");
+		expect(settings.getModelRoles().default).toBe("@alpha,@beta");
+		expect(settings.getModelRoleShares("alias")).toEqual(shares);
+		expect(settings.getModelRoleShares("cycleA")).toBeUndefined();
+		settings.overrideModelRoles({ other: "provider/model" });
+		expect(settings.getModelRoleShares("default")).toEqual(shares);
+
+		const replacement = { "@beta": 20, "@gamma": 30 };
+		const overlay = settings.overlay({ modelRoles: { default: replacement } });
+		expect(overlay.getModelRoleShares("default")).toEqual(replacement);
+		expect(overlay.getModelRole("default")).toBe("@beta,@gamma");
+	});
+
+	it("rejects malformed quota role maps without requiring child roles to exist", () => {
+		expect(() => Settings.isolated({ modelRoles: { default: { "@one": 10 } } })).toThrow();
+		expect(() => Settings.isolated({ modelRoles: { default: { "@default": 10, "@two": 20 } } })).toThrow();
+		expect(() => Settings.isolated({ modelRoles: { default: { one: 10, "@two": 20 } } })).toThrow();
+		expect(() => Settings.isolated({ modelRoles: { default: { "@one": 0, "@two": 20 } } })).toThrow();
+		expect(() => Settings.isolated({ modelRoles: { default: { "@one": Infinity, "@two": 20 } } })).toThrow();
+		expect(
+			Settings.isolated({ modelRoles: { default: { "@one": 50, "@two": 100 } } }).getModelRoleShares("default"),
+		).toEqual({ "@one": 50, "@two": 100 });
+	});
+
 	it("resolves path-scoped bash.patterns, bashInterceptor.patterns, and toolInterceptor.rules entries for the current cwd", async () => {
 		const repoA = box.path("repo-a");
 		const prod = path.join(repoA, "prod");

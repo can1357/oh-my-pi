@@ -3,6 +3,16 @@ import { AUTO_THINKING, parseThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { type ModelSpeed, parseModelSpeed } from "./service-tier";
 
+/**
+ * Collapse the dotted revision spelling aggregators use (`claude-fable-5.1`,
+ * `gpt-4.1`) onto the dashed spelling first-party ids use (`claude-fable-5-1`,
+ * `gpt-4-1`). Only digit-bounded dots are separators; anything else stays
+ * verbatim so unrelated punctuation never coalesces.
+ */
+export function revisionSpellingKey(id: string): string {
+	return id.toLowerCase().replace(/(?<=\d)\.(?=\d)/g, "-");
+}
+
 /** Opt-in selectors that can otherwise be literal model-id suffixes. */
 export interface ThinkingSuffixOptions {
 	allowMaxSuffix?: boolean;
