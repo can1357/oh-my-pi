@@ -1086,6 +1086,7 @@ export class BtwController {
 			const previous = recordId ? store.getRecords().find(record => record.id === recordId) : undefined;
 			if (recordId && (!previous || isRunning(previous)))
 				return refuse("This side conversation is unavailable or still running.");
+			if (this.ctx.collabGuest) return fail("/btw is unavailable in a collab session: the host runs every turn.");
 			if (!viewSession.model) return fail("No active model available for /btw.");
 			await this.#sessionManager.ensureOnDisk();
 			if (stale()) return false;
