@@ -891,6 +891,44 @@ describe("native reconciler", () => {
 		expect(doc.tree("layer/0/popup").p).toBeUndefined();
 	});
 
+	it("sends an overlay's child keyed `end` as its `end` id, following one added or removed later", async () => {
+		const pen = signal(false);
+		const h = await mount(() => ({
+			layer: (
+				<overlay key="popup" head="Preview">
+					{() => (pen() ? <button key="end" icon="pen" aria="Edit" /> : null)}
+					<text key="body" text="body" />
+				</overlay>
+			),
+		}));
+		const doc = h.doc();
+		const popup = () => doc.tree("layer").c![0]!;
+		expect(popup().p).toEqual({ head: "Preview" });
+		// Only the children changed, not the overlay's props: the `end` id still goes out.
+		h.run(() => pen.set(true));
+		const end = popup().c!.find(child => child.k === "button")?.id;
+		expect(end).toBeDefined();
+		expect(popup().p).toEqual({ head: "Preview", end });
+		h.run(() => pen.set(false));
+		expect(popup().p).toEqual({ head: "Preview" });
+	});
+
+	it("anchors a layer overlay to a node in another region by the node itself, once that node is placed", async () => {
+		const shown = signal(false);
+		const chip = (<card key="chip" />) as UiNode;
+		const h = await mount(() => ({
+			dock: <row key="chips">{() => (shown() ? chip : null)}</row>,
+			layer: <overlay key="preview" anchor={{ node: chip, side: "above" }} />,
+		}));
+		const doc = h.doc();
+		const popup = () => doc.tree("layer").c![0]!;
+		// Not drawn yet: no anchor goes out (nor the node object).
+		expect(popup().p).toBeUndefined();
+		h.run(() => shown.set(true));
+		const id = doc.tree("dock/chips").c![0]!.id;
+		expect(popup().p).toEqual({ anchor: { node: id, side: "above" } });
+	});
+
 	it("translates a list's selected key and a section's `head` child to wire ids, following a replaced head", async () => {
 		const selected = signal("b");
 		const live = signal(true);
@@ -1468,6 +1506,22 @@ describe("native events", () => {
 		send("composer", "late");
 		h.run(() => ready.set(false));
 		expect(prompts).toEqual(["first"]);
+	});
+
+	it("delivers a key hold to the field's onHold with the key as its hold prop lists it", async () => {
+		const holds: UiEvent[] = [];
+		const h = await mount(() => ({
+			dock: <input key="composer" hold={["ctrl+space"]} onHold={e => holds.push(e)} />,
+		}));
+		const route = { sf: "s:t", id: "dock/composer" };
+		h.fire(
+			{ ev: "hold", ...route, key: "ctrl+space", on: true },
+			{ ev: "hold", ...route, key: "ctrl+space", on: false },
+		);
+		expect(holds).toEqual([
+			{ type: "hold", key: "", held: "ctrl+space", on: true },
+			{ type: "hold", key: "", held: "ctrl+space", on: false },
+		]);
 	});
 
 	it("routes document editing, source and comment events to their distinct UI events", async () => {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
+import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
 
 const REQUEST = {
@@ -51,8 +52,23 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(response.headers.get("stencil-cost-usd")).toBe("0.0007");
 		expect(response.headers.get("x-request-id")).toBe("cloud-req-1");
 		expect(harness.calls).toHaveLength(1);
-		expect(harness.calls[0]).toMatchObject({ url: DEFAULT_SPOTLIGHT_URL, method: "POST", json: REQUEST });
+		expect(harness.calls[0]).toMatchObject({ url: stencilCloudUrl("/v1/spotlight"), method: "POST", json: REQUEST });
 		expect(harness.calls[0]?.auth).toBe("Bearer stencil-secret");
+	});
+
+	it("names the client and session behind the gateway to Cloud, else the gateway itself", async () => {
+		const harness = await boot();
+		await harness.post("/v1/spotlight", REQUEST, {
+			"X-Stencil-Client": "tern/2.1.0 (darwin-arm64)",
+			"X-Session-ID": "session-1",
+		});
+		await harness.post("/v1/spotlight", REQUEST);
+
+		expect(harness.calls.map(call => call.headers.get("x-stencil-client"))).toEqual([
+			"tern/2.1.0 (darwin-arm64)",
+			CLIENT_IDENTITY,
+		]);
+		expect(harness.calls.map(call => call.headers.get("x-session-id"))).toEqual(["session-1", null]);
 	});
 
 	it("relays Cloud's refusal with its status, error code and backoff hint", async () => {
