@@ -4,7 +4,7 @@
 
 ### Added
 
-- Display a key hint after an editor suggestion when there is room for both.
+- Display a key hint after an editor suggestion when there is room for both ([#23342](https://github.com/can1357/oh-my-pi/pull/23342) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.7.1] - 2026-12-17
 

@@ -4,7 +4,7 @@
 
 ### Added
 
-- Preview the next matching composer prediction with `Alt+.` or by tapping the counter in Tern. Press `Tab` or `Right` to insert it.
+- Preview the next matching composer prediction with `Alt+.` or by tapping the counter in Tern. Press `Tab` or `Right` to insert it ([#23342](https://github.com/can1357/oh-my-pi/pull/23342) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.2] - 2026-12-18
 
