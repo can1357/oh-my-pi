@@ -1,8 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { mistralModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { discoverById, listFetch } from "./helpers/ucatalog2";
+import { discoverById, listFetch, withTempDir } from "./helpers/ucatalog2";
 
 /** Every capability flag false except `on`. */
 const caps = (...on: string[]) => {
@@ -34,6 +36,30 @@ const contract = (model?: ModelSpec) =>
 	};
 
 describe("mistral discovery", () => {
+	it("uses only the signed-in key's live chat roster and falls back offline without sharing keys' models", async () => {
+		await withTempDir(async dir => {
+			const cacheDbPath = path.join(dir, "models.db");
+			const live = listFetch([
+				{ id: "mistral-vibe-cli-fast", capabilities: caps("completion_chat") },
+				{ id: "mistral-embed", capabilities: caps() },
+			]);
+			const options = (apiKey: string) => ({
+				...mistralModelManagerOptions({ apiKey, fetch: live.fetch }),
+				cacheDbPath,
+			});
+			const initial = await resolveProviderModels(options("first"), "online");
+			expect(initial.models.map(model => model.id)).toEqual(["mistral-vibe-cli-fast"]);
+			const cached = await resolveProviderModels(options("first"), "offline");
+			expect(cached.models.map(model => model.id)).toEqual(["mistral-vibe-cli-fast"]);
+			const offline = await resolveProviderModels(options("second"), "offline");
+			expect(offline.models.map(model => model.id).sort()).toEqual(
+				getBundledModels("mistral")
+					.map(model => model.id)
+					.sort(),
+			);
+		});
+	});
+
 	it("keeps chat-capable rows and rows without capabilities, reading context/vision/reasoning", async () => {
 		const models = await discover([
 			{ id: "labs-chat", max_context_length: 262144, capabilities: caps("completion_chat", "vision", "reasoning") },
