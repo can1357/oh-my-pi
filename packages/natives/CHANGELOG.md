@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `mergeState`, `mergeStageContent`, `mergeResolve`, `mergePreview` and `mergeMarkerHits` on `VcsGitRepo` ([#22402](https://github.com/can1357/oh-my-pi/pull/22402) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed macOS looping on a "pi_natives.darwin-*.node Not Opened" alert when the Chrome extension's native host was the first to start a newly updated `omp` ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria))
@@ -11,14 +15,6 @@
 
 ### Added
 
-- Added `mergeState`, `mergeStageContent`, `mergeResolve`, `mergePreview` and `mergeMarkerHits` on `VcsGitRepo` ([#22402](https://github.com/can1357/oh-my-pi/pull/22402) by [@abilliontokens](https://github.com/abilliontokens))
-- `DesktopSession` can bind a capture to a verified window owner, sample raw frames, diff accessibility trees, and manage bounded gestures. `canvasBasis` anchors annotation layers to window geometry without reading pixels.
-- A presented canvas shows as a click-through layer above its window for `durationMs` (default 60 s, up to 10 minutes) or until dismissed, an interrupt or `cancel()`; the run that presented it may end, fail or release control meanwhile. Edits made while it is shown animate in live, and an `addMany` batch reveals mark by mark.
-- Canvases hold up to 16,384 marks and 262,144 path points, take commands up to 8 MiB (`addMany` appends a batch atomically), and draw fill-only `rect`/`circle` with `strokeWidth: 0`; limit errors name the limit.
-- Desktop sessions show a separate animated agent cursor for pointer actions that never moves the user's pointer and is left out of captures (macOS, Windows, X11 with a compositor); `DesktopSessionOptions.agentCursor` turns it off and `DesktopFeatureCapabilities.agentCursor` reports availability.
-- On macOS, AX tree lines show where links, web areas and file rows lead (`url="…"`, inline `data:` URLs omitted), and `axSnapshotDelta` rows carry `url`, so a page navigation appears as a changed web area.
-- Local viewer snapshots, target-local paste, and separately authorized system-output recording report their platform and target restrictions without widening access.
-- System-output recordings on macOS and Windows keep real time: stretches where nothing played are recorded as silence, and a recording with no sound returns a silent WAV.
 - `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
 
 ## [19.7.1] - 2026-12-17
