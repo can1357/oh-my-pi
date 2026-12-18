@@ -1,20 +1,30 @@
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ToolSession } from "../tools";
 
-/** The session surface that decides which host tools it owns and has active. */
-export type HostToolSource = Pick<ToolSession, "getToolByName" | "hasRpcHostTool" | "isToolActive">;
+/** A session that can lend its host tools: it owns them, knows which are active, and hands out the adapter. */
+export interface HostToolSource {
+	/** The RPC host's own adapter for `name`, before the session wrapped it for its registry. */
+	getRpcHostTool(name: string): AgentTool | undefined;
+	/** Whether `name` is in the session's active tool set. */
+	isToolActive(name: string): boolean;
+}
 
 /**
- * `session` as a {@link HostToolSource}, or `undefined` when it cannot lend host tools: an owner
- * stand-in (`--resume`, a cold revive's spec root), or a handle for a session homed elsewhere,
- * carries none of the live registry lookups a forwarding decision needs.
+ * {@link HostToolSource} for a session, or `undefined` when it cannot lend tools. The lookups are
+ * optional on `ToolSession`, and a session built without them (an owner stand-in, a test double, a
+ * handle that mirrors another thread's state) has no live registry to forward from.
  */
-export function hostToolSource(session: unknown): HostToolSource | undefined {
-	const candidate = session as Partial<HostToolSource> | null | undefined;
-	return typeof candidate?.hasRpcHostTool === "function" &&
-		typeof candidate.isToolActive === "function" &&
-		typeof candidate.getToolByName === "function"
-		? (candidate as HostToolSource)
+export function hostToolSource(
+	session: ToolSession | AgentSessionHandle | null | undefined,
+): HostToolSource | undefined {
+	const getRpcHostTool = session?.getRpcHostTool;
+	const isToolActive = session?.isToolActive;
+	return getRpcHostTool && isToolActive
+		? {
+				getRpcHostTool: name => getRpcHostTool.call(session, name),
+				isToolActive: name => isToolActive.call(session, name),
+			}
 		: undefined;
 }
 
@@ -24,39 +34,15 @@ export function hostToolSource(session: unknown): HostToolSource | undefined {
  *
  * A child never inherits host tools implicitly, and the adapter it gets is the parent's own, so a
  * call runs with the parent's authority. Nothing is forwarded from an agent that declares no tool
- * list. Each one comes back as a {@link hostToolView}.
+ * list.
  */
-export function listedHostTools(session: HostToolSource, names: readonly string[] | undefined): AgentTool[] {
+export function listedHostTools(source: HostToolSource, names: readonly string[] | undefined): AgentTool[] {
 	if (!names?.length) return [];
 	const tools: AgentTool[] = [];
 	for (const name of names) {
-		if (session.hasRpcHostTool?.(name) !== true) continue;
-		if (session.isToolActive?.(name) !== true) continue;
-		const tool = session.getToolByName?.(name);
-		if (tool) tools.push(hostToolView(tool));
+		if (!source.isToolActive(name)) continue;
+		const tool = source.getRpcHostTool(name);
+		if (tool) tools.push(tool);
 	}
 	return tools;
-}
-
-/**
- * A plain-object stand-in for a parent adapter. The child registers it like any other tool, and
- * every call still runs the parent's implementation; carrying a view rather than the adapter is
- * what lets a worker-thread subagent receive it (a class instance cannot cross the link).
- */
-export function hostToolView(tool: AgentTool): AgentTool {
-	return {
-		name: tool.name,
-		label: tool.label,
-		description: tool.description,
-		parameters: tool.parameters,
-		...(tool.strict === undefined ? {} : { strict: tool.strict }),
-		...(tool.hidden === undefined ? {} : { hidden: tool.hidden }),
-		...(tool.loadMode === undefined ? {} : { loadMode: tool.loadMode }),
-		...(tool.deferrable === undefined ? {} : { deferrable: tool.deferrable }),
-		...(tool.readsSkillUris === undefined ? {} : { readsSkillUris: tool.readsSkillUris }),
-		...(typeof tool.intent === "string" ? { intent: tool.intent } : {}),
-		execute(toolCallId, params, signal, onUpdate, context) {
-			return tool.execute.call(tool, toolCallId, params, signal, onUpdate, context);
-		},
-	};
 }

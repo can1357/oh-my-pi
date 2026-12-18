@@ -169,6 +169,10 @@ export interface AgentSessionHandle {
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
+	/** The RPC host's own adapter for a host tool (`set_host_tools`), before its session wrapped it. */
+	getRpcHostTool(name: string): AgentTool | undefined;
+	/** Whether `name` is in the session's active tool set. */
+	isToolActive(name: string): boolean;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */

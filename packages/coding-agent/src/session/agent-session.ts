@@ -9565,6 +9565,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.hasRpcHostTool(name);
 	}
 
+	/** The RPC host's own adapter for `name`, before this session's registry wrapped it. */
+	getRpcHostTool(name: string): AgentTool | undefined {
+		return this.#tools.getRpcHostTool(name);
+	}
+
 	/** Whether the current MCP entry came from the manager snapshot. */
 	hasMCPManagerTool(name: string): boolean {
 		return this.#tools.hasMCPManagerTool(name);

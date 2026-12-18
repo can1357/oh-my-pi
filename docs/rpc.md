@@ -859,7 +859,10 @@ These tools are registered before the next model call. New non-hidden tools
 are enabled automatically; new hidden tools are registered without being enabled.
 Re-sending `set_host_tools` replaces the previous host-owned set, preserving the
 enabled state of surviving host tools. Names must be unique and cannot conflict
-with an existing non-host tool.
+with an existing non-host tool. A subagent gets such a tool only when its agent
+definition names it in `tools` and the session still has it active; the call runs
+the parent's adapter, and a revive drops the tool once the parent no longer
+offers it.
 
 Definitions also accept `hidden?: boolean`,
 `loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.

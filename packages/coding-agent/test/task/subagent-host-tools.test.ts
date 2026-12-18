@@ -1,7 +1,7 @@
 /**
  * A host tool registered with `set_host_tools` reaches a restricted subagent only when its agent
  * definition names it in `tools` and the parent still has it active, and the child's call runs the
- * parent's own adapter.
+ * parent's own adapter rather than the registry entry that adapter is wrapped into.
  */
 import { expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -11,9 +11,8 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { hostToolView } from "@oh-my-pi/pi-coding-agent/task/host-tools";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -35,21 +34,25 @@ const AGENT: AgentDefinition = {
 /** What a child's model saw, one entry per request. */
 interface ChildRequest {
 	tools: string[];
-	final: string;
 }
 
-/** A parent whose registry owns `host_probe`, active only while `active` says so. */
-interface Parent {
-	session: ToolSession;
-	/** Tool calls the parent's adapter served, whichever child made them. */
+/**
+ * The parent's host tool as `SessionTools` holds it twice: the adapter it forwards and the entry
+ * its own registry wraps that adapter into. A child must be handed the adapter, not the entry.
+ */
+interface HostTool {
+	adapter: AgentTool;
+	entry: AgentTool;
+	/** Calls that reached the adapter. */
 	calls: string[];
-	takeRequests(): ChildRequest[];
-	close(): Promise<void>;
+	/** Calls that reached the registry entry, which a child must never have. */
+	entryCalls: string[];
 }
 
-async function hostParent(active: boolean): Promise<Parent> {
+function hostTool(active: boolean): HostTool {
 	const calls: string[] = [];
-	const hostProbe: AgentTool = {
+	const entryCalls: string[] = [];
+	const adapter: AgentTool = {
 		name: "host_probe",
 		label: "host_probe",
 		description: "Host tool",
@@ -59,13 +62,32 @@ async function hostParent(active: boolean): Promise<Parent> {
 			return { content: [{ type: "text" as const, text: "host ok" }] };
 		},
 	};
-	const hostTools = new Map([[hostProbe.name, hostProbe]]);
+	const entry: AgentTool = {
+		...adapter,
+		async execute() {
+			entryCalls.push("host_probe");
+			return { content: [{ type: "text" as const, text: "host ok" }] };
+		},
+	};
+	void active;
+	return { adapter, entry, calls, entryCalls };
+}
+
+/** A parent whose registry owns `host_probe`, forwarding it only while `active` says so. */
+interface Parent {
+	session: ToolSession;
+	host: HostTool;
+	takeRequests(): ChildRequest[];
+	close(): Promise<void>;
+}
+
+async function hostParent(active: boolean): Promise<Parent> {
+	const host = hostTool(active);
 	let requests: ChildRequest[] = [];
 	const handler: MockHandler = context => {
 		const tools = (context.tools ?? []).map(tool => tool.name);
-		const toolResult = context.messages.at(-1)?.role === "toolResult";
-		requests.push({ tools, final: "" });
-		if (toolResult) return { content: ["done"] };
+		requests.push({ tools });
+		if (context.messages.at(-1)?.role === "toolResult") return { content: ["done"] };
 		if (tools.includes("host_probe")) {
 			return { content: [{ type: "toolCall", name: "host_probe", arguments: {} }] };
 		}
@@ -96,9 +118,9 @@ async function hostParent(active: boolean): Promise<Parent> {
 		modelRegistry,
 		asyncJobManager: manager,
 		restrictToolNames: true,
-		getToolByName: name => hostTools.get(name),
-		hasRpcHostTool: name => hostTools.has(name),
-		isToolActive: name => active && hostTools.has(name),
+		getToolByName: name => (name === host.entry.name ? host.entry : undefined),
+		getRpcHostTool: name => (name === host.adapter.name ? host.adapter : undefined),
+		isToolActive: name => active && name === host.adapter.name,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getSessionAgents: () => [],
@@ -111,7 +133,7 @@ async function hostParent(active: boolean): Promise<Parent> {
 	};
 	return {
 		session,
-		calls,
+		host,
 		takeRequests: () => {
 			const taken = requests;
 			requests = [];
@@ -146,7 +168,10 @@ it("gives a restricted subagent each host tool its agent lists, called through t
 	try {
 		const requests = await spawn(parent);
 		expect(requests[0]?.tools).toContain("host_probe");
-		expect(parent.calls).toEqual(["host_probe"]);
+		expect(parent.host.calls).toEqual(["host_probe"]);
+		// The adapter the parent forwards, never the registry entry that wraps it, or the parent's
+		// extensions would see the child's call a second time.
+		expect(parent.host.entryCalls).toEqual([]);
 	} finally {
 		await parent.close();
 	}
@@ -158,7 +183,7 @@ it("withholds a host tool the agent does not list", async () => {
 	try {
 		const requests = await spawn(parent, { tools: ["read"] });
 		expect(requests[0]?.tools).toEqual(["read"]);
-		expect(parent.calls).toEqual([]);
+		expect(parent.host.calls).toEqual([]);
 	} finally {
 		await parent.close();
 	}
@@ -170,33 +195,25 @@ it("withholds a listed host tool the parent no longer has active", async () => {
 	try {
 		const requests = await spawn(parent);
 		expect(requests[0]?.tools).not.toContain("host_probe");
-		expect(parent.calls).toEqual([]);
+		expect(parent.host.calls).toEqual([]);
 	} finally {
 		await parent.close();
 	}
 });
 
-/** The parent's adapter as a spawn captures it. */
-function probe(calls: string[]): AgentTool {
-	return hostToolView({
-		name: "host_probe",
-		label: "host_probe",
-		description: "Host tool",
-		parameters: type({}),
-		async execute() {
-			calls.push("host_probe");
-			return { content: [{ type: "text" as const, text: "host ok" }] };
-		},
+/** Registers `session` as the main agent, the parent a rebuild looks up. */
+function registerMain(session: AgentSessionHandle): void {
+	AgentRegistry.global().register({
+		id: "Main",
+		displayName: "Main",
+		kind: "main",
+		session,
 	});
 }
 
-/**
- * Spawns `HostProbe` with the parent's adapter and parks it. The root it belonged to may have
- * dropped the tool since, which a cold revive must notice and a warm one must not.
- */
-async function spawnParked(keepActive: boolean) {
+/** Spawns `HostProbe` with the parent's adapter and parks it. */
+async function spawnParked(parent: HostTool, parentActive: boolean) {
 	const cwd = workspace.join("home", "work");
-	const calls: string[] = [];
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
@@ -210,7 +227,6 @@ async function spawnParked(keepActive: boolean) {
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 	const settings = quietWorkerSettings({ "todo.enabled": false, modelRoles: { default: "mock/mock-model" } });
-	const probeTool = probe(calls);
 	const result = await runSubprocess({
 		cwd,
 		artifactsDir: workspace.join("artifacts"),
@@ -218,11 +234,10 @@ async function spawnParked(keepActive: boolean) {
 		task: "report done",
 		index: 0,
 		id: "HostProbe",
-		// A root's child records the root as its parent, which is the session a revive asks for tools.
 		parentAgentId: "Main",
 		modelOverride: "mock/mock-model",
 		restrictToolNames: true,
-		hostTools: [probeTool],
+		hostTools: [parent.adapter],
 		authStorage,
 		modelRegistry,
 		settings,
@@ -235,13 +250,13 @@ async function spawnParked(keepActive: boolean) {
 		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		preparedExtensions: [],
-		getToolByName: (name: string) => (name === probeTool.name ? probeTool : undefined),
-		hasRpcHostTool: (name: string) => name === probeTool.name,
-		isToolActive: (name: string) => keepActive && name === probeTool.name,
-	} as unknown as AgentSession;
-	let revived: AgentSession | undefined;
+		getRpcHostTool: (name: string) => (name === parent.adapter.name ? parent.adapter : undefined),
+		isToolActive: (name: string) => parentActive && name === parent.adapter.name,
+	} as unknown as AgentSessionHandle;
+	let revived: Awaited<ReturnType<typeof localSession>> | undefined;
 	return {
 		spawnTools: requests[0] ?? [],
+		owner,
 		/** The park-then-wake path: the lifecycle manager rebuilds the agent in this process. */
 		async warmTools(): Promise<string[]> {
 			const at = requests.length;
@@ -254,7 +269,7 @@ async function spawnParked(keepActive: boolean) {
 			const ref = AgentRegistry.global().get("HostProbe");
 			if (!ref) throw new Error("HostProbe is not registered");
 			const reviver = await createPersistedSubagentReviverFactory({
-				session: owner,
+				session: owner as never,
 				authStorage,
 				modelRegistry,
 				settings,
@@ -273,11 +288,27 @@ async function spawnParked(keepActive: boolean) {
 	};
 }
 
-// If this regresses, a parked subagent rebuilt in-process loses the host tools it was spawned with.
-it("re-registers a captured host tool when the lifecycle manager rebuilds a parked agent", async () => {
-	const run = await spawnParked(true);
+// If this regresses, a parked subagent rebuilt in-process keeps calling a host tool its parent
+// no longer offers, while a cold revive would have dropped it.
+it("drops a host tool its parent dropped when the lifecycle manager rebuilds a parked agent", async () => {
+	const parent = hostTool(true);
+	const run = await spawnParked(parent, false);
 	try {
 		expect(run.spawnTools).toContain("host_probe");
+		registerMain(run.owner);
+		expect(await run.warmTools()).not.toContain("host_probe");
+	} finally {
+		await run.close();
+	}
+}, 30_000);
+
+// If this regresses, a parked subagent rebuilt in-process loses the host tools it was spawned with.
+it("re-registers a listed host tool its parent still has active when rebuilding a parked agent", async () => {
+	const parent = hostTool(true);
+	const run = await spawnParked(parent, true);
+	try {
+		expect(run.spawnTools).toContain("host_probe");
+		registerMain(run.owner);
 		expect(await run.warmTools()).toContain("host_probe");
 	} finally {
 		await run.close();
@@ -286,7 +317,8 @@ it("re-registers a captured host tool when the lifecycle manager rebuilds a park
 
 // If this regresses, a revived subagent silently loses the listed host tools its parent still has.
 it("re-registers a listed host tool its parent still has active when cold-reviving", async () => {
-	const run = await spawnParked(true);
+	const parent = hostTool(true);
+	const run = await spawnParked(parent, true);
 	try {
 		expect(run.spawnTools).toContain("host_probe");
 		expect(await run.coldTools()).toContain("host_probe");
@@ -295,9 +327,10 @@ it("re-registers a listed host tool its parent still has active when cold-revivi
 	}
 }, 30_000);
 
-// If this regresses, a revive keeps calling a host tool its parent no longer offers.
+// If this regresses, a revive keeps calling a host tool the parent no longer has active.
 it("drops a listed host tool its parent no longer has active when cold-reviving", async () => {
-	const run = await spawnParked(false);
+	const parent = hostTool(true);
+	const run = await spawnParked(parent, false);
 	try {
 		expect(run.spawnTools).toContain("host_probe");
 		expect(await run.coldTools()).not.toContain("host_probe");

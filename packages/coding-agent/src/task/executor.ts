@@ -144,6 +144,7 @@ import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-r
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import type { WorkspaceTree } from "../workspace-tree";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
+import { listedHostTools } from "./host-tools";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
@@ -4981,8 +4982,8 @@ interface SubagentSessionSpec {
 		| "onFirstChatDispatch"
 	>;
 	prompt: SubagentPromptInputs;
-	/** Host tools the spawn forwarded from the parent's registry; a warm revive re-registers them. */
-	hostTools?: AgentTool[];
+	/** Names of the host tools the spawn forwarded; a rebuild re-filters them against the parent. */
+	hostToolNames?: string[];
 }
 
 /** Launch-only session inputs: a revived session restores these from its transcript or goes without. */
@@ -5365,11 +5366,14 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				throw error;
 			}
 			mcpFollower?.bind(revived);
-			// The adapters a spawn captured are the ones the rebuilt child gets: a later host
-			// `set_host_tools` belongs to the parent's next spawns, not to this agent.
-			const hostTools = capture.spec.hostTools;
-			if (hostTools?.length) {
-				await revived.refreshRpcHostTools(hostTools);
+			// Same rule as a cold revive: the rebuilt child keeps each listed host tool its parent
+			// still has active, through the parent's current adapter. The adapter is re-read rather
+			// than reused, so a host `set_host_tools` since the spawn is honored on both paths.
+			const hostToolNames = capture.spec.hostToolNames;
+			if (hostToolNames?.length) {
+				const parent = AgentRegistry.global().get(capture.spec.options.parentAgentId ?? MAIN_AGENT_ID)?.session;
+				const hostTools = parent ? listedHostTools(parent, hostToolNames) : [];
+				if (hostTools.length > 0) await revived.refreshRpcHostTools(hostTools);
 			}
 			trackSubagentSettings(revived, capture);
 			trackSubagentPendingCandidate(revived, capture);
@@ -6170,7 +6174,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					ircRenders: new Map(),
 					reviving: false,
 				},
-				...(options.hostTools?.length ? { hostTools: options.hostTools } : {}),
+				...(options.hostTools?.length ? { hostToolNames: options.hostTools.map(tool => tool.name) } : {}),
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
