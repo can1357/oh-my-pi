@@ -1247,10 +1247,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Summarize the session into a handoff document and compact it in place.
+	 * Summarize the session into a handoff document and compact it in place, or with `local` save a model-free brief
+	 * and leave the session unchanged.
 	 */
-	async handoff(customInstructions?: string): Promise<RpcHandoffResult | null> {
-		const response = await this.#send({ type: "handoff", customInstructions });
+	async handoff(customInstructions?: string, local?: boolean): Promise<RpcHandoffResult | null> {
+		const response = await this.#send({ type: "handoff", customInstructions, local });
 		return this.#getData(response);
 	}
 

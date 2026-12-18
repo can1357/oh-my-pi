@@ -739,7 +739,7 @@
 			},
 			{
 				"name": "handoff",
-				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
+				"doc": "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
 				"params": "HandoffParams",
 				"result": "HandoffResult",
 				"nullable": true,
@@ -7634,6 +7634,9 @@
 			"properties": {
 				"customInstructions": {
 					"type": "string"
+				},
+				"local": {
+					"type": "boolean"
 				}
 			}
 		},

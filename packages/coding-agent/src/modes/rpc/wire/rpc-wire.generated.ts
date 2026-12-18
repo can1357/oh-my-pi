@@ -2062,6 +2062,7 @@ export interface SetSessionNameParams {
 
 export interface HandoffParams {
 	customInstructions?: string;
+	local?: boolean;
 }
 
 export interface GetMessagesResult {
