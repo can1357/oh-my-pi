@@ -9,6 +9,7 @@
 ### Fixed
 
 - An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
+- `/context` and context estimates now use the tool definitions the active model receives, including intent fields and descriptions held for prompt caching.
 
 ## [19.8.1] - 2026-12-18
 
