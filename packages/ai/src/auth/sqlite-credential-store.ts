@@ -609,7 +609,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#upsertCacheStmt = prepare(
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 			);
-			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+			// No UTF-8 text holds the byte 0xFF, so every key that starts with ?1 sorts below ?1 followed by it.
+			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE key >= ?1 AND key < ?1 || CAST(X'FF' AS TEXT)");
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
 			this.#getCredentialBlockStmt = prepare(
 				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
@@ -2126,7 +2127,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/** Drop all cache rows whose keys start with the supplied prefix. */
 	deleteCachePrefix(prefix: string): void {
 		try {
-			this.#deleteCachePrefixStmt.run(prefix.length, prefix);
+			this.#deleteCachePrefixStmt.run(prefix);
 		} catch {
 			// Ignore cache delete failures
 		}

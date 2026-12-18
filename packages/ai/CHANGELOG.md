@@ -10,6 +10,7 @@
 
 - LiteLLM streams now record the proxy's per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - Fast support for Anthropic-compatible models follows their resolved compat: a first-party alias supports Fast, while an explicit `firstPartyProvider: false` or a model that always sends Fast does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
+- Clearing a provider's cached sticky sessions or usage reports no longer reads the whole cache, and clears every entry of a provider id that holds a character beyond U+FFFF (such as an emoji) ([#23366](https://github.com/can1357/oh-my-pi/pull/23366) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.2] - 2026-12-18
 
