@@ -119,7 +119,7 @@ describe("Stencil Cloud model discovery", () => {
 		const byId = new Map(models.map(model => [model.id, model]));
 		const defaultModel = providerEntry("stencil")?.defaultModel;
 		expect(defaultModel && byId.get(defaultModel)).toMatchObject({
-			id: "google/gemini-4-neon",
+			id: "deepseek/deepseek-v4.1-flash",
 			api: "openai-completions",
 			baseUrl: `${origin}/v1`,
 		});

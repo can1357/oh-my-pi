@@ -11,7 +11,7 @@
 // vendor's wire: OpenAI reasoning models refuse tools with reasoning on chat
 // completions, and Claude is served best by Messages.
 provider "stencil" {
-	default-model "google/gemini-4-neon"
+	default-model "deepseek/deepseek-v4.1-flash"
 	env "STENCIL_API_KEY"
 	base-url "https://cloud.stencil.so" {
 		env "STENCIL_CLOUD_URL"
