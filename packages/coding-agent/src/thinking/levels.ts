@@ -3,6 +3,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import {
+	chatCompletionsEmitsTopLevelEffort,
 	clampThinkingLevelForModel,
 	getSupportedEfforts,
 	getSupportedStandardEfforts,
@@ -138,8 +139,9 @@ export function takesPerMessageEffort(model: Model): boolean {
 	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
 	if (
 		"midTurnEffortFormat" in compat &&
-		compat.midTurnEffortFormat !== undefined &&
-		compat.midTurnEffortFormat !== "none"
+		compat.midTurnEffortFormat === "deepseek-system" &&
+		"qwenTemplateReasoningEffort" in compat &&
+		chatCompletionsEmitsTopLevelEffort(compat)
 	) {
 		return true;
 	}

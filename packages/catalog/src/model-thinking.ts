@@ -7,7 +7,7 @@
  * id parsing, no host matching, no compat detection per request.
  */
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "./effort";
-import type { Api, Model, ModelSpec, ThinkingConfig } from "./types";
+import type { Api, Model, ModelSpec, ResolvedOpenAICompat, ThinkingConfig } from "./types";
 
 /** Default positive Google thinking budgets, shared by request sizing and unknown-model probes. */
 export const GOOGLE_THINKING_BUDGETS: Readonly<Record<StandardEffort, number>> = {
@@ -226,4 +226,36 @@ export function defaultSupportedEffort<TApi extends Api>(model: ApiModel<TApi>):
 		}
 	}
 	return minimumSupportedEffort(model);
+}
+
+/**
+ * Whether an `openai-completions` compat profile actually emits top-level wire
+ * reasoning effort when reasoning is enabled (mirroring
+ * `applyChatCompletionsCompatPolicy`). Mid-turn effort pinning and
+ * `takesPerMessageEffort` gate on this so models whose top-level effort is
+ * omitted never record a phantom baseline.
+ */
+export function chatCompletionsEmitsTopLevelEffort(
+	compat: Pick<
+		ResolvedOpenAICompat,
+		| "supportsReasoningParams"
+		| "supportsReasoningEffort"
+		| "omitReasoningEffort"
+		| "reasoningDisableMode"
+		| "qwenTemplateReasoningEffort"
+		| "thinkingFormat"
+	>,
+): boolean {
+	if (!compat.supportsReasoningParams) return false;
+	switch (compat.reasoningDisableMode) {
+		case "qwen-enable-thinking-false":
+		case "qwen-template-false":
+			return compat.qwenTemplateReasoningEffort;
+		case "zai-thinking-disabled":
+			return compat.supportsReasoningEffort || compat.thinkingFormat === "kimi";
+		case "openrouter-enabled-false":
+			return true;
+		default:
+			return !compat.omitReasoningEffort && compat.supportsReasoningEffort;
+	}
 }

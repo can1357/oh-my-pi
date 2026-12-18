@@ -16,6 +16,7 @@
  * fallbacks cover unmatched targets.
  */
 import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "../effort";
+import { chatCompletionsEmitsTopLevelEffort } from "../model-thinking";
 import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, type KnownHost, modelMatchesHost } from "../hosts";
 import {
 	type Api,
@@ -683,7 +684,8 @@ function fixupOpenAICompat(
 		d.facts.family("flash") &&
 		d.facts.revGte("4.1") &&
 		!d.facts.revGte("4.2") &&
-		(d.isLocalOpenAICompatBackend || compat.qwenTemplateReasoningEffort)
+		(d.isLocalOpenAICompatBackend || compat.qwenTemplateReasoningEffort) &&
+		chatCompletionsEmitsTopLevelEffort(compat)
 	) {
 		compat.midTurnEffortFormat = "deepseek-system";
 	}

@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { OmpErrors } from "@oh-my-pi/omptype";
+import { takesPerMessageEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	ModelsConfigFile,
@@ -66,6 +68,55 @@ describe("ModelsConfigSchema compat overrides", () => {
 		expect(schemaErrors(compatConfig("openai-completions", "model", { midTurnEffortFormat: "bogus" }))).toEqual([
 			expect.stringMatching(/^providers\.p\.models\.0\.compat\.midTurnEffortFormat:/),
 		]);
+	});
+
+	test("takesPerMessageEffort honors deepseek-system only when top-level effort is emitted and fails closed otherwise", () => {
+		const base = {
+			id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+			name: "DeepSeek V4.1 Flash",
+			api: "openai-completions" as const,
+			provider: "studio",
+			baseUrl: "http://studio.tail13013.ts.net:11234/v1",
+			reasoning: true,
+			input: ["text"] as ("text" | "image")[],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4096,
+		};
+		expect(takesPerMessageEffort(buildModel({ ...base, compat: { qwenTemplateReasoningEffort: true } }))).toBe(true);
+		expect(
+			takesPerMessageEffort(
+				buildModel({ ...base, compat: { qwenTemplateReasoningEffort: true, midTurnEffortFormat: "none" } }),
+			),
+		).toBe(false);
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					compat: {
+						thinkingFormat: "qwen",
+						reasoningDisableMode: "qwen-enable-thinking-false",
+						qwenTemplateReasoningEffort: false,
+						midTurnEffortFormat: "deepseek-system",
+					},
+				}),
+			),
+		).toBe(false);
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					compat: { omitReasoningEffort: true, midTurnEffortFormat: "deepseek-system" },
+				}),
+			),
+		).toBe(false);
+		const corrupted = buildModel({ ...base, compat: { qwenTemplateReasoningEffort: true } });
+		expect(
+			takesPerMessageEffort({
+				...corrupted,
+				compat: { ...corrupted.compat, midTurnEffortFormat: "unknown-format" as never },
+			}),
+		).toBe(false);
 	});
 });
 

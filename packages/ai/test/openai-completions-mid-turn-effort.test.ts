@@ -270,4 +270,341 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 		expect(wireShape(plain.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
 		expect(plain.result.completionsEffortControls).toBeUndefined();
 	}, 10_000);
+
+	it("does not record a phantom baseline when top-level effort is omitted, and activates for llama.cpp DS4.1", async () => {
+		const nonTemplateQwen = studioDeepseek({
+			baseUrl: "http://127.0.0.1:8080/v1",
+			compat: {
+				thinkingFormat: "qwen",
+				reasoningDisableMode: "qwen-enable-thinking-false",
+				qwenTemplateReasoningEffort: false,
+				midTurnEffortFormat: "deepseek-system",
+			},
+		});
+		const noEffortTurn = await runStream(
+			nonTemplateQwen,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[deltaStream([{ content: "a1" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(noEffortTurn.fetch.bodies[0]!.reasoning_effort).toBeUndefined();
+		expect(noEffortTurn.result.completionsEffortControls).toBeUndefined();
+
+		const llamaDs41 = completionsModel({
+			id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+			provider: "llama.cpp",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: true,
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max], requiresEffort: false },
+		});
+		expect(llamaDs41.compat.supportsReasoningEffort).toBe(true);
+		expect(llamaDs41.compat.midTurnEffortFormat).toBe("deepseek-system");
+		const llamaTurn1 = await runStream(
+			llamaDs41,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[deltaStream([{ content: "a1" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(llamaTurn1.fetch.bodies[0]!.reasoning_effort).toBe("low");
+		const llamaTurn2 = await runStream(
+			llamaDs41,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					llamaTurn1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(llamaTurn2.fetch.bodies[0]!.reasoning_effort).toBe("low");
+		expect(wireShape(llamaTurn2.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "effort:100", "user"]);
+	}, 10_000);
+
+	it("ignores failed, aborted, truncated thinking-only, and other-model assistant turns when replaying controls", async () => {
+		const model = studioDeepseek();
+		// Failed Turn 1 (HTTP 500) must not stamp completionsEffortControls or pin Turn 2.
+		const failed = await runStream(
+			model,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			[new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 })],
+			{ reasoning: Effort.Low, maxHttpAttempts: 1 },
+		);
+		expect(failed.result.stopReason).toBe("error");
+		expect(failed.result.completionsEffortControls).toBeUndefined();
+
+		const afterFailed = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "hi", timestamp: 1 },
+					// Even if an older transcript carries stale controls on an error turn, replay skips it.
+					{
+						...failed.result,
+						completionsEffortControls: { messageIndex: 1, effort: { topLevel: "low", tail: "low" } },
+					},
+					{ role: "user", content: "retry", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "ok" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(afterFailed.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(wireShape(afterFailed.fetch.bodies[0]!)).toEqual(["system", "user", "user"]);
+
+		// Truncated thinking-only Turn 2 (dropped by transformMessages) must not replay an orphaned directive.
+		const okTurn1 = await runStream(
+			model,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[deltaStream([{ content: "a1" }])],
+			{ reasoning: Effort.Low },
+		);
+		const truncatedThinkingTurn2 = {
+			...okTurn1.result,
+			stopReason: "length" as const,
+			content: [{ type: "thinking" as const, thinking: "partial reasoning" }],
+			completionsEffortControls: { messageIndex: 3, effort: { topLevel: "low", tail: "max" } },
+		};
+		const afterTruncated = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					okTurn1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+					truncatedThinkingTurn2,
+					{ role: "user", content: "three", timestamp: 3 },
+				],
+			},
+			[deltaStream([{ content: "a3" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(afterTruncated.fetch.bodies[0]!.reasoning_effort).toBe("low");
+		expect(wireShape(afterTruncated.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user", "user"]);
+
+		// Switching model id or provider must re-baseline instead of replaying another model's controls.
+		const otherModel = studioDeepseek({ id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-4bpw" });
+		const switched = await runStream(
+			otherModel,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					okTurn1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(switched.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(wireShape(switched.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
+	}, 10_000);
+
+	it("rejects prototype keys, out-of-range/non-canonical budgets, and malformed persisted controls without crashing", async () => {
+		const model = studioDeepseek();
+		// Canonical numeric 1..100 values work; 0, 101, leading-zero, whitespace, and prototype keys fail closed.
+		const numericModel = studioDeepseek({
+			compat: {
+				thinkingFormat: "qwen",
+				reasoningDisableMode: "qwen-enable-thinking-false",
+				qwenTemplateReasoningEffort: true,
+				midTurnEffortFormat: "deepseek-system",
+				reasoningEffortMap: { low: "1", medium: "62", high: "100" },
+			},
+		});
+		const num1 = await runStream(
+			numericModel,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[deltaStream([{ content: "a1" }])],
+			{ reasoning: Effort.Low },
+		);
+		const num2 = await runStream(
+			numericModel,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					num1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.High },
+		);
+		expect(num2.fetch.bodies[0]!.reasoning_effort).toBe("1");
+		expect(wireShape(num2.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "effort:100", "user"]);
+
+		for (const badEffort of ["0", "101", "050", " low ", "constructor", "__proto__"]) {
+			const badModel = studioDeepseek({
+				compat: {
+					thinkingFormat: "qwen",
+					reasoningDisableMode: "qwen-enable-thinking-false",
+					qwenTemplateReasoningEffort: true,
+					midTurnEffortFormat: "deepseek-system",
+					reasoningEffortMap: { low: "low", max: badEffort },
+				},
+			});
+			const turn = await runStream(
+				badModel,
+				{
+					systemPrompt: ["System."],
+					messages: [
+						{ role: "user", content: "one", timestamp: 1 },
+						num1.result,
+						{ role: "user", content: "two", timestamp: 2 },
+					],
+				},
+				[deltaStream([{ content: "ok" }])],
+				{ reasoning: Effort.Max },
+			);
+			expect(turn.result.completionsEffortControls).toBeUndefined();
+			expect(wireShape(turn.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
+		}
+
+		// Tampered persisted records (missing effort, null effort, numeric fields, prototype keys, slot-0 mismatch)
+		// fail closed without throwing and never silently skip emitting a needed directive.
+		const tamperedPayloads: unknown[] = [
+			{ messageIndex: 1 },
+			{ messageIndex: 1, effort: null },
+			{ messageIndex: 1, effort: { topLevel: 50, tail: 50 } },
+			{ messageIndex: 1, effort: { topLevel: "constructor", tail: "__proto__" } },
+			{ messageIndex: 1, effort: { topLevel: "\nlow\n", tail: "max" } },
+		];
+		for (const tampered of tamperedPayloads) {
+			const turn = await runStream(
+				model,
+				{
+					systemPrompt: ["System."],
+					messages: [
+						{ role: "user", content: "one", timestamp: 1 },
+						{ ...num1.result, completionsEffortControls: tampered as never },
+						{ role: "user", content: "two", timestamp: 2 },
+					],
+				},
+				[deltaStream([{ content: "ok" }])],
+				{ reasoning: Effort.Max },
+			);
+			expect(turn.fetch.bodies[0]!.reasoning_effort).toBe("max");
+			expect(wireShape(turn.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
+		}
+
+		// A synthetic index-1 record claiming topLevel:"low" / tail:"max" cannot insert at slot 0;
+		// Turn 2 requesting "max" must still emit effort:100 instead of treating tail as already "max".
+		const slotZeroTurn = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					{
+						...num1.result,
+						completionsEffortControls: { messageIndex: 1, effort: { topLevel: "low", tail: "max" } },
+					},
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "ok" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(slotZeroTurn.fetch.bodies[0]!.reasoning_effort).toBe("low");
+		expect(wireShape(slotZeroTurn.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "effort:100", "user"]);
+	}, 10_000);
+
+	it("suppresses mid-turn directives and recording once a reasoning_effort fallback is latched", async () => {
+		const model = studioDeepseek();
+		const providerSessionState = new Map();
+		// Turn 1: server rejects reasoning_effort with HTTP 400 -> retries omitting reasoning_effort and latches fallback.
+		const turn1 = await runStream(
+			model,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[
+				new Response(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning_effort'" } }), {
+					status: 400,
+				}),
+				deltaStream([{ content: "a1" }]),
+			],
+			{ reasoning: Effort.Low, providerSessionState },
+		);
+		expect(turn1.result.completionsEffortControls).toBeUndefined();
+
+		// Turn 2 with the same providerSessionState must not splice mid-turn effort directives even with a prior record.
+		const turn2 = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					{
+						...turn1.result,
+						completionsEffortControls: { messageIndex: 1, effort: { topLevel: "low", tail: "low" } },
+					},
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.Max, providerSessionState },
+		);
+		expect(turn2.fetch.bodies[0]!.reasoning_effort).toBeUndefined();
+		expect(wireShape(turn2.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
+		expect(turn2.result.completionsEffortControls).toBeUndefined();
+	}, 10_000);
+
+	it("keeps mid-turn directives unfused under foldUserAfterToolResult while still folding steered user turns", async () => {
+		const base = studioDeepseek();
+		const model = { ...base, compat: { ...base.compat, foldUserAfterToolResult: true } };
+		const turn1 = await runStream(
+			model,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "check", timestamp: 1 }] },
+			[
+				deltaStream([
+					{
+						tool_calls: [
+							{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: "{}" } },
+						],
+					},
+				]),
+			],
+			{ reasoning: Effort.High },
+		);
+		// Plain tool loop drop: directive stays a standalone system message after tool, never folded into tool content.
+		const toolLoop = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "check", timestamp: 1 },
+					turn1.result,
+					toolResult("call_1", "file body", { timestamp: 2 }),
+				],
+			},
+			[deltaStream([{ content: "done" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(wireShape(toolLoop.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "tool", "effort:50"]);
+
+		// Steered tool loop (`toolResult` followed by `user`): user still folds into toolResult, directive follows after.
+		const steered = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "check", timestamp: 1 },
+					turn1.result,
+					toolResult("call_1", "file body", { timestamp: 2 }),
+					{ role: "user", content: "chillax", timestamp: 3 },
+				],
+			},
+			[deltaStream([{ content: "done" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(wireShape(steered.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "tool", "effort:50"]);
+		const toolMsg = (steered.fetch.bodies[0]!.messages as Array<{ role: string; content: string }>)[3]!;
+		expect(toolMsg.content).toContain("file body");
+		expect(toolMsg.content).toContain("chillax");
+	}, 10_000);
 });

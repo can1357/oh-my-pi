@@ -634,6 +634,43 @@ describe("resolved compat detection", () => {
 			}),
 		);
 		expect(optedOut.compat.midTurnEffortFormat).toBe("none");
+
+		// Revision upper bound (<4.2): future V4.2 Flash must not inherit V4.1's template directive blindly.
+		const v42Deepseek = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.2-Flash",
+				provider: "studio",
+				baseUrl: "http://studio.tail13013.ts.net:11234/v1",
+				reasoning: true,
+				compat: { qwenTemplateReasoningEffort: true },
+			}),
+		);
+		expect(v42Deepseek.compat.midTurnEffortFormat).toBeUndefined();
+
+		// llama.cpp DS4.1 Flash enables both top-level reasoning_effort and mid-turn deepseek-system controls.
+		const llamaDeepseek = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214",
+				provider: "llama.cpp",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+			}),
+		);
+		expect(llamaDeepseek.compat.supportsReasoningEffort).toBe(true);
+		expect(llamaDeepseek.compat.omitReasoningEffort).toBe(false);
+		expect(llamaDeepseek.compat.midTurnEffortFormat).toBe("deepseek-system");
+
+		// Loopback qwen dialect without qwenTemplateReasoningEffort omits top-level effort -> no mid-turn pinning.
+		const qwenWithoutTemplateEffort = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214",
+				provider: "local-mlx",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+				compat: { thinkingFormat: "qwen", qwenTemplateReasoningEffort: false },
+			}),
+		);
+		expect(qwenWithoutTemplateEffort.compat.midTurnEffortFormat).toBeUndefined();
 	});
 });
 

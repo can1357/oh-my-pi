@@ -2,7 +2,11 @@ import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/p
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { minimumSupportedEffort, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	chatCompletionsEmitsTopLevelEffort,
+	minimumSupportedEffort,
+	resolveWireModelId,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
@@ -56,6 +60,7 @@ import {
 import { createAbortSourceTracker } from "../utils/abort";
 import {
 	clearStreamingPartialJson,
+	completionsSystemControlOf,
 	isDemotedThinking,
 	kStreamingLastParseLen,
 	type StreamingPartialJsonCarrier,
@@ -105,11 +110,7 @@ import type {
 	ChatCompletionTool,
 	ChatCompletionToolMessageParam,
 } from "./openai-chat-wire";
-import {
-	completionsSystemControlOf,
-	planCompletionsEffortControls,
-	recordCompletionsEffortControls,
-} from "./openai-completions-effort-controls";
+import { planCompletionsEffortControls } from "./openai-completions-effort-controls";
 import {
 	applyOpenAIReasoningEffortFallback,
 	clearOpenAIReasoningEffortFallbackState,
@@ -1014,6 +1015,7 @@ const streamOpenAICompletionsOnce = (
 			let activeRequestParams: OpenAICompletionsParams | undefined;
 			let reasoningOpaqueReplay = false;
 			let encryptedReasoningTrace = false;
+			let pendingCompletionsEffortControls: OpenAICompletionsEffortControls | undefined;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1027,7 +1029,23 @@ const streamOpenAICompletionsOnce = (
 				: `${trimmedBaseUrl}/chat/completions`;
 			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
-				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
+				const preflightFallbackKey = createOpenAIReasoningEffortFallbackKey(
+					"chat-completions",
+					trimmedBaseUrl,
+					resolveOpenAICompletionsModelId(model, options),
+				);
+				const preflightFallback = requestReasoningEffortFallbacks.has(preflightFallbackKey)
+					? requestReasoningEffortFallbacks.get(preflightFallbackKey)
+					: getOpenAIReasoningEffortFallback(providerSessionState, preflightFallbackKey);
+				const disableMidTurnEffortControls =
+					preflightFallback !== undefined && typeof preflightFallback !== "symbol";
+				const builtParams = buildParams(
+					model,
+					context,
+					options,
+					effectiveToolStrictModeOverride,
+					disableMidTurnEffortControls,
+				);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
 				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
@@ -1046,12 +1064,10 @@ const streamOpenAICompletionsOnce = (
 				if (requestReasoningEffortFallback !== undefined) {
 					applyOpenAIReasoningEffortFallback(params, requestReasoningEffortFallback);
 				}
-				recordCompletionsEffortControls(
-					output,
+				pendingCompletionsEffortControls =
 					requestReasoningEffortFallback === undefined || typeof requestReasoningEffortFallback === "symbol"
 						? builtParams.completionsEffortControls
-						: undefined,
-				);
+						: undefined;
 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
 				const replacedParams = await options?.onPayload?.(params, model);
 				if (replacedParams !== undefined) params = replacedParams as typeof params;
@@ -2108,9 +2124,12 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			output.errorMessage = undefined;
+			if (pendingCompletionsEffortControls) output.completionsEffortControls = pendingCompletionsEffortControls;
+			else delete output.completionsEffortControls;
 			markMissingCopilotUsageFrame(model, output);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
+			delete output.completionsEffortControls;
 			// Close open blocks first so consumers tracking text_/thinking_/toolcall_
 			// lifecycles never see orphaned starts on the error path. Best-effort: a
 			// throw here must not prevent the terminal error event below.
@@ -2343,6 +2362,7 @@ function buildParams(
 	context: Context,
 	options: OpenAICompletionsOptions | undefined,
 	toolStrictModeOverride?: ToolStrictModeOverride,
+	disableMidTurnEffortControls = false,
 ): {
 	params: OpenAICompletionsParams;
 	toolStrictMode: AppliedToolStrictMode;
@@ -2517,9 +2537,20 @@ function buildParams(
 		context,
 		format: compat.midTurnEffortFormat,
 		enabled:
-			finalPolicy.reasoning.enabled && finalPolicy.reasoning.modelSupported && finalPolicy.reasoning.supportsParams,
+			!disableMidTurnEffortControls &&
+			finalPolicy.reasoning.enabled &&
+			finalPolicy.reasoning.modelSupported &&
+			chatCompletionsEmitsTopLevelEffort({
+				supportsReasoningParams: finalPolicy.reasoning.supportsParams,
+				supportsReasoningEffort: compat.supportsReasoningEffort,
+				omitReasoningEffort: finalPolicy.reasoning.omitReasoningEffort,
+				reasoningDisableMode: finalPolicy.reasoning.disableMode,
+				qwenTemplateReasoningEffort: compat.qwenTemplateReasoningEffort,
+				thinkingFormat: finalPolicy.reasoning.dialect,
+			}),
 		requestedWireEffort: finalPolicy.reasoning.wireEffort,
 		minimizedWireEffort,
+		foldUserAfterToolResult: compat.foldUserAfterToolResult,
 	});
 	const emittedTools = Array.isArray(params.tools)
 		? params.tools
