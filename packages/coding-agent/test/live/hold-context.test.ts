@@ -437,6 +437,103 @@ test("new words in a partial transcript do extend the user's stale deadline", as
 	await call.controller.stop();
 });
 
+test("a repeated request answered while the first answer is still held retargets that answer, once", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	call.sent.length = 0;
+	call.finalTargets.length = 0;
+	call.assistantSays("Let me tell you");
+	call.update("Background news.");
+	call.delegate("d2", "Check the build");
+	call.answer("The build is green.");
+	// The same words, no caller input since: the voice's repeat, folded into the held answer.
+	call.delegate("d3", "Check the build");
+	await drain();
+	expect(call.sent).toEqual([]);
+	call.assistantDone("Let me tell you.");
+	vi.advanceTimersByTime(ASSISTANT_TURN_TAIL_MS);
+	await drain();
+	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
+		["session.context.append", expect.stringContaining("Background news.")],
+		["delegation.context.append", expect.stringContaining("The build is green.")],
+	]);
+	expect(call.finalTargets).toEqual(["d3"]);
+	await call.controller.stop();
+});
+
+test("an abort keeps the update a finished run already produced for another agent's message", async () => {
+	const call = await startCall();
+	call.userSays("wait a moment");
+	call.streamMessage(assistant("Fixed.", "stop"));
+	call.agent({
+		type: "message_end",
+		message: {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			display: true,
+			attribution: "agent",
+			details: { from: "peer-a", fromLabel: "Agent A" },
+			timestamp: 1,
+		},
+	} as AgentSessionEvent);
+	call.streamMessage(assistant("Reply to A.", "stop"));
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	call.userDone("Wait a moment.");
+	vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+	await drain();
+	// The aborted request's own answer is dropped; A's reply, with its label, stays.
+	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
+		["session.context.append", expect.stringContaining("after a message from Agent A")],
+	]);
+	expect(call.sent[0]?.text).toContain("Reply to A.");
+	await call.controller.stop();
+});
+
+test("an abort never sends the answer it cancels, even when nothing holds it back", async () => {
+	const call = await startCall();
+	call.streamMessage(assistant("Fixed.", "stop"));
+	call.agent({
+		type: "message_end",
+		message: {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			display: true,
+			attribution: "agent",
+			details: { from: "peer-a", fromLabel: "Agent A" },
+			timestamp: 1,
+		},
+	} as AgentSessionEvent);
+	call.streamMessage(assistant("Reply to A.", "stop"));
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	expect(call.finalTargets).toEqual([]);
+	expect(call.sent.map(entry => entry.type)).toEqual(["session.context.append"]);
+	expect(call.sent[0]?.text).toContain("Reply to A.");
+	await call.controller.stop();
+});
+
+test("aborting foreign work keeps the answered request replayable for its repeat", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	expect(call.finalTargets).toEqual(["d1"]);
+	// An independent run (another agent's task) is cancelled; no request of the voice is involved.
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	// The voice repeats d1's words with no caller input: answered again at once, no second agent job.
+	call.delegate("d2", "check d1");
+	await drain();
+	expect(call.finalTargets).toEqual(["d1", "d2"]);
+	await call.controller.stop();
+});
+
 test("a result arriving while an update waits for the voice does not overtake it", async () => {
 	const call = await startCall();
 	call.answer("Done.");
@@ -504,79 +601,6 @@ test("an update after the abort is still sent while the aborted progress stays o
 	await drain();
 	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
 		["session.context.append", expect.stringContaining("Background news.")],
-	]);
-	await call.controller.stop();
-});
-
-test("a repeated request answered while the first answer is still held retargets that answer, once", async () => {
-	const call = await startCall();
-	call.answer("Done.");
-	await drain();
-	call.sent.length = 0;
-	call.finalTargets.length = 0;
-	call.assistantSays("Let me tell you");
-	call.update("Background news.");
-	call.delegate("d2", "Check the build");
-	call.answer("The build is green.");
-	// The same words, no caller input since: the voice's repeat, folded into the held answer.
-	call.delegate("d3", "Check the build");
-	await drain();
-	expect(call.sent).toEqual([]);
-	call.assistantDone("Let me tell you.");
-	vi.advanceTimersByTime(ASSISTANT_TURN_TAIL_MS);
-	await drain();
-	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
-		["session.context.append", expect.stringContaining("Background news.")],
-		["delegation.context.append", expect.stringContaining("The build is green.")],
-	]);
-	expect(call.finalTargets).toEqual(["d3"]);
-	await call.controller.stop();
-});
-
-test("aborting foreign work keeps the answered request replayable for its repeat", async () => {
-	const call = await startCall();
-	call.answer("Done.");
-	await drain();
-	expect(call.finalTargets).toEqual(["d1"]);
-	// An independent run (another agent's task) is cancelled; no request of the voice is involved.
-	call.setStreaming(true);
-	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
-	await drain();
-	// The voice repeats d1's words with no caller input: answered again at once, no second agent job.
-	call.delegate("d2", "check d1");
-	await drain();
-	expect(call.finalTargets).toEqual(["d1", "d2"]);
-	await call.controller.stop();
-});
-
-test("an abort never sends the answer it cancels, even when nothing holds it back", async () => {
-	const call = await startCall();
-	call.streamMessage(assistant("Fixed.", "stop"));
-	call.streamMessage(assistant("Reply to A.", "stop"));
-	call.setStreaming(true);
-	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
-	await drain();
-	// The cancelled answer is dropped; the run's later message, a reply to another agent, still goes out.
-	expect(call.finalTargets).toEqual([]);
-	expect(call.sent.map(entry => entry.type)).toEqual(["session.context.append"]);
-	expect(call.sent[0]?.text).toContain("Reply to A.");
-	await call.controller.stop();
-});
-
-test("an abort keeps the update a finished run already produced for another agent's message", async () => {
-	const call = await startCall();
-	call.userSays("wait a moment");
-	call.streamMessage(assistant("Fixed.", "stop"));
-	call.streamMessage(assistant("Reply to A.", "stop"));
-	call.setStreaming(true);
-	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
-	await drain();
-	call.userDone("Wait a moment.");
-	vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
-	await drain();
-	// The aborted request's own answer is dropped; the later reply stays.
-	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
-		["session.context.append", expect.stringContaining("Reply to A.")],
 	]);
 	await call.controller.stop();
 });

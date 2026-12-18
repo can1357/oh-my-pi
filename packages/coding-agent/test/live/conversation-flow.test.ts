@@ -816,6 +816,215 @@ describe("live answers while work runs in the background", () => {
 		expect(call.sent[1]?.content?.map(part => part.text).join("")).toContain("All 412 tests passed.");
 	});
 
+	test("an update says it is a session notice, not the caller's words, and names the agent that messaged the session", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		const incoming = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			details: { id: "m1", from: "peer-7", message: "ping" },
+			display: false,
+			attribution: "agent",
+			timestamp: ++clock,
+		} as AgentMessage;
+		call.emit({ type: "message_start", message: incoming });
+		call.emit({ type: "message_end", message: incoming });
+		call.answer(assistant("The reviewer found two issues."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		const text = call.sent[0]?.content?.map(part => part.text).join("") ?? "";
+		expect(text).toContain("after a message from peer-7");
+		expect(text).toContain("not caller speech");
+		expect(text).toContain("The reviewer found two issues.");
+	});
+
+	test("an update without a known source renders no dangling placeholder, and a caller turn clears an earlier source", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		const incoming = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			details: { id: "m1", from: "peer-7", message: "ping" },
+			display: false,
+			attribution: "agent",
+			timestamp: ++clock,
+		} as AgentMessage;
+		call.emit({ type: "message_end", message: incoming });
+		call.emit({
+			type: "message_end",
+			message: { role: "user", content: "Check the build", attribution: "user", timestamp: ++clock } as AgentMessage,
+		});
+		call.answer(assistant("The build is green."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		const text = call.sent[0]?.content?.map(part => part.text).join("") ?? "";
+		expect(text).toContain("Session notice:");
+		expect(text).not.toContain("peer-7");
+		expect(text).not.toContain("{{");
+		expect(text).not.toContain("{%");
+	});
+
+	function incomingFrom(from: string, fromLabel?: string): AgentMessage {
+		return {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			details: { id: `m-${++clock}`, from, ...(fromLabel ? { fromLabel } : {}), message: "ping" },
+			display: false,
+			attribution: "agent",
+			timestamp: ++clock,
+		} as AgentMessage;
+	}
+	const arrive = (call: { emit(event: AgentSessionEvent): void }, message: AgentMessage) => {
+		call.emit({ type: "message_start", message });
+		call.emit({ type: "message_end", message });
+	};
+	const updateText = (call: { sent: SentMessage[] }, index: number) =>
+		call.sent[index]?.content?.map(part => part.text).join("") ?? "";
+
+	test("an update fed by several agents, or by an agent and a background job, names no single source", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a"));
+		arrive(call, incomingFrom("peer-b"));
+		call.answer(assistant("Both reviews are done."));
+		arrive(call, incomingFrom("peer-a"));
+		arrive(call, {
+			role: "custom",
+			customType: "async-result",
+			content: "job finished",
+			details: {},
+			display: false,
+			attribution: "agent",
+			timestamp: ++clock,
+		} as AgentMessage);
+		call.answer(assistant("The review and the build are done."));
+		await call.sends(2);
+		await call.controller.stop();
+
+		for (const index of [0, 1]) {
+			expect(updateText(call, index)).toContain("Session notice:");
+			expect(updateText(call, index)).not.toContain("peer-");
+		}
+	});
+
+	test("repeated messages from one agent keep its label, keyed by id rather than title", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a", "Reviewer"));
+		arrive(call, incomingFrom("peer-a", "Reviewer (renamed)"));
+		call.answer(assistant("Still reviewing, two files left."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		expect(updateText(call, 0)).toContain("after a message from Reviewer (renamed)");
+	});
+
+	test("an agent's input answered for a delegation does not label a later unrelated update", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Ask the reviewer about the build");
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a"));
+		call.answer(assistant("The reviewer says the build is fine."));
+		call.emit({ type: "agent_end", messages: [] });
+		const later = assistant("The test suite passed.");
+		call.emit({ type: "agent_start" });
+		call.answer(later);
+		await call.sends(2);
+		await call.controller.stop();
+
+		expect(call.sent[0]?.type).toBe("delegation.context.append");
+		expect(updateText(call, 1)).toContain("The test suite passed.");
+		expect(updateText(call, 1)).not.toContain("peer-a");
+	});
+
+	test("a finished spoken caller turn clears an earlier agent source", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a"));
+		call.turn("user", "Okay, thanks");
+		call.answer(assistant("The build finished."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		expect(updateText(call, 0)).not.toContain("peer-a");
+	});
+
+	test("a service exit, or a typed steer arriving before the peer note, keeps the update from naming the peer", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a"));
+		arrive(call, {
+			role: "custom",
+			customType: "launch-completion",
+			content: "server exited",
+			details: {},
+			display: false,
+			attribution: "agent",
+			timestamp: ++clock,
+		} as AgentMessage);
+		call.answer(assistant("The server exited."));
+		arrive(call, { role: "user", content: "Use port 9", attribution: "user", timestamp: ++clock } as AgentMessage);
+		arrive(call, incomingFrom("peer-a"));
+		call.answer(assistant("Switched to port 9."));
+		await call.sends(2);
+		await call.controller.stop();
+
+		for (const index of [0, 1]) expect(updateText(call, index)).not.toContain("peer-a");
+	});
+
+	test("a run that ends without a visible answer does not leave its sender for the next run", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a"));
+		call.answer(assistant(""));
+		call.emit({ type: "agent_end", messages: [] });
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-b"));
+		call.answer(assistant("Peer B finished."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		expect(updateText(call, 0)).toContain("after a message from peer-b");
+	});
+
+	test("a spoken turn during unfinished work does not leave a later peer as the only source", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a"));
+		call.answer(assistant("Checking the test.", "toolUse"));
+		call.turn("user", "Thanks");
+		arrive(call, incomingFrom("peer-b"));
+		call.answer(assistant("The test failed and the review is still running."));
+		call.emit({ type: "agent_end", messages: [] });
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-c"));
+		call.answer(assistant("Peer C finished."));
+		await call.sends(2);
+		await call.controller.stop();
+
+		expect(updateText(call, 0)).toContain("Session notice:");
+		expect(updateText(call, 0)).not.toContain("peer-");
+		expect(updateText(call, 1)).toContain("after a message from peer-c");
+	});
+
+	test("a caller repeating the same words still resets the source", async () => {
+		const call = await startCall();
+		call.turn("user", "Okay.");
+		call.emit({ type: "agent_start" });
+		arrive(call, incomingFrom("peer-a"));
+		call.turn("user", "Okay.");
+		call.answer(assistant("The build finished."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		expect(updateText(call, 0)).not.toContain("peer-a");
+	});
+
 	test("a request arriving mid-run is answered by the run's next words, even from a tool-calling message", async () => {
 		const call = await startCall();
 		call.delegate("d1", "Fix the flaky login test");
