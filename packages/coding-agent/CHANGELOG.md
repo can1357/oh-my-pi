@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 ### Added
 
 - `spotlight.ranker` (**Spotlight Ranker**) lets the Spotlight experiment rank shaped tool output with the `judge` role instead of Stencil, one `noul` question per line in batches of 32, so shaping has a ranker without a Stencil credential ([#19907](https://github.com/can1357/oh-my-pi/pull/19907) by [@Xytronix](https://github.com/Xytronix))
