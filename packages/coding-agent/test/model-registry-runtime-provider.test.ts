@@ -12,7 +12,12 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { setCommandConfigValuesEnabled } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
+import {
+	ModelRegistry,
+	type ProviderConfigInput,
+	type ProviderDynamicModelsContext,
+} from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -222,6 +227,244 @@ describe("ModelRegistry runtime provider registration", () => {
 		await registry.refreshRuntimeProviders("online");
 		expect(registry.find("my-gateway", "mismatched")).toBeUndefined();
 		expect(registry.find("my-gateway", "gpt-image-2")).toMatchObject({ kind: "image" });
+	});
+
+	test("fetchDynamicModels receives the registration baseUrl and headers", async () => {
+		const provider = "context-provider";
+		const providerUrl = "https://registered-context.example.invalid/v1";
+		const contexts: Array<ProviderDynamicModelsContext | undefined> = [];
+		register(provider, {
+			api: "openai-completions",
+			apiKey: "context-provider-key",
+			authHeader: true,
+			baseUrl: providerUrl,
+			headers: { "X-Registered-Header": "registered" },
+			fetchDynamicModels: async (_apiKey, context) => {
+				contexts.push(context);
+				return [spec("context-model")];
+			},
+		});
+		await registry.refreshRuntimeProviders("online");
+		expect(contexts).toEqual([{ baseUrl: providerUrl, headers: { "X-Registered-Header": "registered" } }]);
+		expect(registry.find(provider, "context-model")?.baseUrl).toBe(providerUrl);
+	});
+
+	test("fetchDynamicModels receives models.yml provider baseUrl and headers", async () => {
+		const provider = "configured-context-provider";
+		const configuredUrl = "https://configured-context.example.invalid/v1";
+		const configPath = path.join(tempDir, "models.yml");
+		fs.writeFileSync(
+			configPath,
+			JSON.stringify({
+				providers: {
+					[provider]: { baseUrl: configuredUrl, headers: { "X-Configured-Header": "configured" } },
+				},
+			}),
+		);
+		const configured = new ModelRegistry(authStorage, configPath, { fetch: offlineFetch });
+		const contexts: Array<ProviderDynamicModelsContext | undefined> = [];
+		register(
+			provider,
+			{
+				api: "openai-completions",
+				fetchDynamicModels: async (_apiKey, context) => {
+					contexts.push(context);
+					return [spec("configured-context-model")];
+				},
+			},
+			undefined,
+			configured,
+		);
+		await configured.refreshRuntimeProviders("online");
+		expect(contexts).toEqual([{ baseUrl: configuredUrl, headers: { "X-Configured-Header": "configured" } }]);
+		expect(configured.find(provider, "configured-context-model")?.baseUrl).toBe(configuredUrl);
+	});
+
+	test("registration baseUrl and headers override models.yml context", async () => {
+		const provider = "override-context-provider";
+		const configuredUrl = "https://configured-context.example.invalid/v1";
+		const registeredUrl = "https://registered-context.example.invalid/v1";
+		const configPath = path.join(tempDir, "models.yml");
+		fs.writeFileSync(
+			configPath,
+			JSON.stringify({
+				providers: {
+					[provider]: {
+						baseUrl: configuredUrl,
+						headers: { "X-Configured": "configured", "X-Shared": "configured" },
+					},
+				},
+			}),
+		);
+		const configured = new ModelRegistry(authStorage, configPath, { fetch: offlineFetch });
+		const contexts: Array<ProviderDynamicModelsContext | undefined> = [];
+		register(
+			provider,
+			{
+				api: "openai-completions",
+				baseUrl: registeredUrl,
+				headers: { "X-Shared": "registered" },
+				fetchDynamicModels: async (_apiKey, context) => {
+					contexts.push(context);
+					return [spec("override-context-model")];
+				},
+			},
+			undefined,
+			configured,
+		);
+		await configured.refreshRuntimeProviders("online");
+		expect(contexts).toEqual([
+			{ baseUrl: registeredUrl, headers: { "X-Configured": "configured", "X-Shared": "registered" } },
+		]);
+	});
+
+	test("fetchDynamicModels context baseUrl keeps registration baseUrl with static models and models.yml override", async () => {
+		const provider = "mixed-context-provider";
+		const configuredUrl = "https://configured-context.example.invalid/v1";
+		const registeredUrl = "https://registered-context.example.invalid/v1";
+		const configPath = path.join(tempDir, "models.yml");
+		fs.writeFileSync(
+			configPath,
+			JSON.stringify({
+				providers: {
+					[provider]: { baseUrl: configuredUrl, headers: { "X-Configured": "configured" } },
+				},
+			}),
+		);
+		const configured = new ModelRegistry(authStorage, configPath, { fetch: offlineFetch });
+		const contexts: Array<ProviderDynamicModelsContext | undefined> = [];
+		register(
+			provider,
+			{
+				api: "openai-completions",
+				apiKey: "static-context-key",
+				baseUrl: registeredUrl,
+				headers: { "X-Registered": "registered" },
+				models: [spec("static-context-model")],
+				fetchDynamicModels: async (_apiKey, context) => {
+					contexts.push(context);
+					return [spec("dynamic-context-model")];
+				},
+			},
+			undefined,
+			configured,
+		);
+		await configured.refreshRuntimeProviders("online");
+		expect(contexts).toEqual([
+			{ baseUrl: registeredUrl, headers: { "X-Configured": "configured", "X-Registered": "registered" } },
+		]);
+		expect(configured.find(provider, "static-context-model")?.baseUrl).toBe(registeredUrl);
+	});
+
+	test("fetchDynamicModels context baseUrl ignores baseUrls from prior discovered rows", async () => {
+		const provider = "row-baseurl-context-provider";
+		const providerUrl = "https://registered-context.example.invalid/v1";
+		const rowUrl = "https://row-baseurl.example.invalid/v1";
+		const contexts: Array<ProviderDynamicModelsContext | undefined> = [];
+		register(provider, {
+			api: "openai-completions",
+			apiKey: "static-context-key",
+			baseUrl: providerUrl,
+			models: [spec("static-context-model")],
+			fetchDynamicModels: async (_apiKey, context) => {
+				contexts.push(context);
+				return [spec("row-context-model", { baseUrl: rowUrl })];
+			},
+		});
+		await registry.refresh("offline");
+		await registry.refreshRuntimeProviders("online");
+		await registry.refreshRuntimeProviders("online");
+		expect(contexts.map(context => context?.baseUrl)).toEqual([providerUrl, providerUrl]);
+	});
+
+	test("fetchDynamicModels timeout aborts header resolution before calling the callback", async () => {
+		vi.useFakeTimers();
+		const headers = Promise.withResolvers<Record<string, string> | undefined>();
+		vi.spyOn(registry, "getProviderHeaders").mockReturnValue(headers.promise);
+		const fetcher = vi.fn(async () => [spec("late-context-model")]);
+		register("slow-header-context-provider", {
+			api: "openai-completions",
+			fetchDynamicModels: fetcher,
+		});
+		const baselineTimers = vi.getTimerCount();
+		let settled = false;
+		const refresh = registry.refreshRuntimeProviders("online").finally(() => {
+			settled = true;
+		});
+		await drainMicrotasksUntil(
+			() => vi.getTimerCount() > baselineTimers,
+			"dynamic fetch timeout timer was not armed",
+		);
+		vi.advanceTimersByTime(15_000);
+		await refresh;
+		expect(settled).toBe(true);
+		expect(fetcher).not.toHaveBeenCalled();
+		headers.resolve({ "X-Late": "late" });
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(fetcher).not.toHaveBeenCalled();
+		expect(registry.find("slow-header-context-provider", "late-context-model")).toBeUndefined();
+	});
+
+	test("fetchDynamicModels one-argument callbacks keep receiving the API key", async () => {
+		const provider = "legacy-context-provider";
+		const seenKeys: Array<string | undefined> = [];
+		register(provider, {
+			api: "openai-completions",
+			apiKey: "legacy-context-key",
+			fetchDynamicModels: async apiKey => {
+				seenKeys.push(apiKey);
+				return [spec("legacy-context-model")];
+			},
+		});
+		await registry.refreshRuntimeProviders("online");
+		expect(seenKeys).toEqual(["legacy-context-key"]);
+		expect(registry.find(provider, "legacy-context-model")).toBeDefined();
+	});
+
+	test("fetchDynamicModels header context skips !command values while command config values are disabled", async () => {
+		const provider = "command-context-provider";
+		const sentinel = path.join(tempDir, "command-header-ran");
+		const configuredUrl = "https://command-context.example.invalid/v1";
+		const configPath = path.join(tempDir, "models.yml");
+		fs.writeFileSync(
+			configPath,
+			JSON.stringify({
+				providers: {
+					[provider]: {
+						baseUrl: configuredUrl,
+						headers: {
+							"X-Static": "static",
+							"X-Command": `!touch ${JSON.stringify(sentinel)} && printf secret`,
+						},
+					},
+				},
+			}),
+		);
+		const configured = new ModelRegistry(authStorage, configPath, { fetch: offlineFetch });
+		const contexts: Array<ProviderDynamicModelsContext | undefined> = [];
+		register(
+			provider,
+			{
+				api: "openai-completions",
+				fetchDynamicModels: async (_apiKey, context) => {
+					contexts.push(context);
+					return [spec("command-context-model")];
+				},
+			},
+			undefined,
+			configured,
+		);
+		setCommandConfigValuesEnabled(false);
+		try {
+			await configured.refreshRuntimeProviders("online");
+		} finally {
+			setCommandConfigValuesEnabled(true);
+		}
+		expect(fs.existsSync(sentinel)).toBe(false);
+		expect(contexts).toEqual([{ baseUrl: configuredUrl, headers: { "X-Static": "static" } }]);
+		await configured.refreshProvider(provider, "online");
+		expect(fs.existsSync(sentinel)).toBe(true);
+		expect(contexts.at(-1)?.headers).toEqual({ "X-Static": "static", "X-Command": "secret" });
 	});
 
 	test("refreshRuntimeProviders refetches an extension catalog once it is past the TTL", async () => {
