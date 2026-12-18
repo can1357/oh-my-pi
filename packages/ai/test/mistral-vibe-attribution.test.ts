@@ -99,10 +99,20 @@ describe("Mistral Vibe request signature", () => {
 		expect(headers.get("x-affinity")).toBe("stale");
 	});
 
-	it("keeps subscription billing without sticky routing when caching is off", async () => {
-		const fetch = await send(mistral, userContext(), { cacheRetention: "none" });
-		expect(fetch.headers[0]!.get("x-affinity")).toBeNull();
-		expect(metadataOf(fetch.bodies[0]).call_source).toBe("vibe_code");
+	it("correlates tool calls without sticky routing when caching is off", async () => {
+		const options = { cacheRetention: "none" } as const;
+		const context = userContext();
+		const first = await send(mistral, context, options);
+		const turn = metadataOf(first.bodies[0]);
+		const tool = await send(mistral, { messages: [...context.messages, toolResult("call_1", "done")] }, options);
+		expect(first.headers[0]!.get("x-affinity")).toBeNull();
+		expect(tool.headers[0]!.get("x-affinity")).toBeNull();
+		expect(metadataOf(tool.bodies[0])).toMatchObject({
+			call_source: "vibe_code",
+			call_type: "secondary_call",
+			session_id: turn.session_id,
+			message_id: turn.message_id,
+		});
 	});
 
 	it("does not transfer a stored login's attribution to a different bearer", async () => {

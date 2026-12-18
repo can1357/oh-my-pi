@@ -1,4 +1,5 @@
 import { isRecord, toNumber } from "@oh-my-pi/pi-catalog/utils";
+import { ptree } from "@oh-my-pi/pi-utils";
 import type { UsageFetchContext, UsageFetchParams, UsageLimit, UsageProvider } from "../usage";
 import {
 	buildUsageAmount,
@@ -13,6 +14,7 @@ import {
 const PROVIDER = "mistral";
 const ORIGIN = "https://api.mistral.ai";
 const BILLING = `${ORIGIN}/v1/billing`;
+const SUBSCRIPTION_TIMEOUT_MS = 1_500;
 
 function supports({ provider, credential, baseUrl }: UsageFetchParams): boolean {
 	return (
@@ -23,14 +25,27 @@ function supports({ provider, credential, baseUrl }: UsageFetchParams): boolean 
 	);
 }
 
+async function budget(ctx: UsageFetchContext, init: RequestInit): Promise<unknown> {
+	const response = await ctx.fetch(`${BILLING}/budget`, init);
+	// A 403 can mean no billing permission or no assigned seat, not an invalid inference key.
+	if (response.status === 401) throwOnUsageAuthFailure(response, "Mistral");
+	if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
+	return response.ok ? response.json() : null;
+}
+
 async function subscription(ctx: UsageFetchContext, init: RequestInit): Promise<Record<string, unknown> | undefined> {
 	try {
-		const response = await ctx.fetch(`${BILLING}/subscription`, init);
+		const response = await ctx.fetch(`${BILLING}/subscription`, {
+			...init,
+			signal: ptree.combineSignals(init.signal, SUBSCRIPTION_TIMEOUT_MS),
+		});
 		if (!response.ok) return undefined;
 		const plan: unknown = await response.json();
 		return isRecord(plan) ? plan : undefined;
 	} catch (error) {
-		init.signal?.throwIfAborted();
+		// A shorter caller deadline can expire after the budget has already arrived.
+		const reason: unknown = init.signal?.reason;
+		if (!(reason instanceof DOMException && reason.name === "TimeoutError")) init.signal?.throwIfAborted();
 		ctx.logger?.debug("Mistral subscription unavailable", {
 			reason: error instanceof Error ? error.name : "unknown",
 		});
@@ -111,12 +126,7 @@ export const mistralUsageProvider: UsageProvider = {
 			headers: { Authorization: `Bearer ${params.credential.apiKey}`, Accept: "application/json" },
 			signal: params.signal,
 		};
-		const [response, plan] = await Promise.all([ctx.fetch(`${BILLING}/budget`, init), subscription(ctx, init)]);
-		// A 403 can mean no billing permission or no assigned seat, not an invalid inference key.
-		if (response.status === 401) throwOnUsageAuthFailure(response, "Mistral");
-		if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
-		if (!response.ok) return null;
-		const body: unknown = await response.json();
+		const [body, plan] = await Promise.all([budget(ctx, init), subscription(ctx, init)]);
 		if (!isRecord(body)) return null;
 		const limits: UsageLimit[] = [];
 		const { vibe_budget: vibe, api_budget: api } = body;

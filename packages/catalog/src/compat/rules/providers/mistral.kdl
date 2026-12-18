@@ -1,7 +1,7 @@
 // Provider-wire compat for "mistral"; regenerated from the frozen census using deployment contract selectors.
 
 provider "mistral" {
-	default-model "mistral-medium-latest"
+	default-model "devstral-medium-latest"
 	env "MISTRAL_API_KEY"
 	dynamic-models-authoritative #true
 
