@@ -5808,6 +5808,67 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/** The Chat Completions route PrimaLabs rows name in `supported_endpoints` and `reasoning_effort_accepted`. */
+const PRIMALABS_CHAT_ENDPOINT = "/v1/chat/completions";
+
+/**
+ * PrimaLabs rows carry `context_length`, `max_output_tokens`, `input_modalities`,
+ * `supports_reasoning`, `supports_function_calling`, and the `reasoning_effort` values each
+ * endpoint accepts. Seeded ids keep their reviewed ladders from the rules; an id the seed does
+ * not know takes the ladder its row publishes, so new models need no omp release.
+ */
+function mapPrimaLabsModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference);
+	const accepted = isRecord(entry.reasoning_effort_accepted)
+		? entry.reasoning_effort_accepted[PRIMALABS_CHAT_ENDPOINT]
+		: undefined;
+	const reasoning = typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : model.reasoning;
+	let thinking = model.thinking;
+	if (!reference && Array.isArray(accepted)) {
+		const efforts = reasoning ? parseWireEfforts(accepted) : [];
+		// Without a `none` value, thinking cannot be disabled.
+		thinking =
+			efforts.length > 0 ? { mode: "effort", efforts, requiresEffort: !accepted.includes("none") } : undefined;
+	}
+	return {
+		...model,
+		reasoning,
+		thinking,
+		maxTokens: toPositiveNumber(entry.max_output_tokens, model.maxTokens),
+		input: Array.isArray(entry.input_modalities) ? toInputCapabilities(entry.input_modalities) : model.input,
+		...(typeof entry.supports_function_calling === "boolean" && {
+			supportsTools: entry.supports_function_calling,
+		}),
+	};
+}
+
+/** PrimaLabs: the keyed `/v1/models` roster is authoritative; rows not served on Chat Completions are dropped. */
+export function primalabsModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("primalabs")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "primalabs",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("primalabs", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		filterModel: entry =>
+			!Array.isArray(entry.supported_endpoints) || entry.supported_endpoints.includes(PRIMALABS_CHAT_ENDPOINT),
+		mapModel: mapPrimaLabsModel,
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
