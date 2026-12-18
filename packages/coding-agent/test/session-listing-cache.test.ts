@@ -2,6 +2,8 @@ import { describe, expect, it, spyOn } from "bun:test";
 import {
 	findMostRecentNonEmptySession,
 	findMostRecentSession,
+	findSessionFiles,
+	listAllSessions,
 	listSessions,
 	listSessionsForPicker,
 	listSessionsReadOnly,
@@ -103,6 +105,22 @@ describe("newest matching session", () => {
 		expect((await resolveResumableSession("moved", "/repo", SESSION_DIR, storage))?.session).toEqual(moved?.session);
 		expect((await resolveResumableSession("stub", "/repo", SESSION_DIR, storage))?.session.path).toBe(empty);
 		expect(moved?.session).toEqual((await listSessionsReadOnly(SESSION_DIR, storage))[0]);
+	});
+
+	it("treats listing failures as misses without hiding errors from explicit ID checks", async () => {
+		class StrictStorage extends MemorySessionStorage {
+			override listFilesSync(dir: string, pattern: string): string[] {
+				return Array.from(new Bun.Glob(pattern).scanSync({ cwd: dir, absolute: true }));
+			}
+		}
+		const storage = new StrictStorage();
+		const invalidDir = "invalid\0dir";
+		expect(await listSessions(invalidDir, storage)).toEqual([]);
+		expect(await findMostRecentSession(invalidDir, storage)).toBeNull();
+		expect(await findMostRecentNonEmptySession(invalidDir, storage)).toBeNull();
+		expect(await resolveResumableSession("match", "/repo", invalidDir, storage)).toBeUndefined();
+		expect(await listAllSessions(storage, invalidDir)).toEqual([]);
+		await expect(findSessionFiles("match", invalidDir)).rejects.toThrow(TypeError);
 	});
 
 	it("skips a transcript that disappears between stat and read", async () => {

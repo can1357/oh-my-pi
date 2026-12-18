@@ -823,7 +823,7 @@ async function mapSessionFiles<F, T>(
 }
 
 async function collectSessionsFromFiles(
-	files: string[],
+	files: readonly string[],
 	storage: SessionStorage,
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
@@ -918,9 +918,9 @@ async function listGlobalSessionFiles(sessionsRoot: string, pattern = "*.jsonl")
 	return dedupeRealPaths(await scanBucketFiles(sessionsRoot, pattern));
 }
 
-async function listTerminalSessions(files: Promise<string[]>, storage: SessionStorage): Promise<SessionInfo[]> {
+async function listTerminalSessions(files: readonly string[], storage: SessionStorage): Promise<SessionInfo[]> {
 	try {
-		const sessions = await collectSessionsFromFiles(await files, storage, true);
+		const sessions = await collectSessionsFromFiles(files, storage, true);
 		return sessions.filter(session => !isForeignSession(session));
 	} catch {
 		return [];
@@ -929,12 +929,12 @@ async function listTerminalSessions(files: Promise<string[]>, storage: SessionSt
 
 /** Scan one worker wave at a time, stopping once no older file can outrank the match. */
 async function firstMatchingSession(
-	files: Promise<string[]>,
+	files: readonly string[],
 	storage: SessionStorage,
 	withStatus: boolean,
 	matches: (session: SessionInfo) => boolean,
 ): Promise<SessionInfo | undefined> {
-	const stated = await statSessionFiles(await files.catch(() => []), customSessionStorage(storage));
+	const stated = await statSessionFiles(files, customSessionStorage(storage));
 	// Match compareNewestFirst's Date precision. Fractional mtimeMs only matters for cache invalidation.
 	stated.sort((a, b) => b.stat.mtime.getTime() - a.stat.mtime.getTime());
 	const width = getSessionListWorkerCount(stated.length);
@@ -973,7 +973,8 @@ async function scanSessionDirReadOnly(
  * reading each file's lifecycle {@link SessionStatus}; {@link isForeignSession}s are skipped.
  */
 export async function listSessions(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
-	return listTerminalSessions(listSessionDirFiles(sessionDir, storage), storage);
+	const files = await listSessionDirFiles(sessionDir, storage).catch(() => []);
+	return listTerminalSessions(files, storage);
 }
 
 /**
@@ -988,7 +989,8 @@ export async function listAllSessions(
 	storage: SessionStorage = new FileSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
-	return listTerminalSessions(listGlobalSessionFiles(sessionsRoot), storage);
+	const files = await listGlobalSessionFiles(sessionsRoot).catch(() => []);
+	return listTerminalSessions(files, storage);
 }
 
 /**
@@ -1201,8 +1203,9 @@ export async function findMostRecentNonEmptySession(
 	// Status on: answered-ness comes from the tail lifecycle, not the 4 KB
 	// prefix, so a transcript whose first assistant record starts past the
 	// prefix is never skipped.
+	const files = await listSessionDirFiles(sessionDir, storage).catch(() => []);
 	const match = await firstMatchingSession(
-		listSessionDirFiles(sessionDir, storage),
+		files,
 		storage,
 		true,
 		session => !isForeignSession(session) && !isEmptySession(session),
@@ -1215,12 +1218,8 @@ export async function findMostRecentSession(
 	sessionDir: string,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<string | null> {
-	const match = await firstMatchingSession(
-		listSessionDirFiles(sessionDir, storage),
-		storage,
-		false,
-		session => !isForeignSession(session),
-	);
+	const files = await listSessionDirFiles(sessionDir, storage).catch(() => []);
+	const match = await firstMatchingSession(files, storage, false, session => !isForeignSession(session));
 	return match?.path ?? null;
 }
 
@@ -2102,7 +2101,7 @@ export async function resolveExplicitSessionId(
 /**
  * Get recent sessions for display in the welcome screen.
  *
- * Deliberately avoids {@link scanSessionDir}'s full-directory content scan
+ * Deliberately avoids {@link listSessions}'s full-directory content scan
  * (multi-hundred-ms with thousands of sessions): lists files, sorts by mtime,
  * and resolves names for the newest `limit` files from the history.db title
  * index. Files without an indexed title (legacy sessions, branch/fork copies)
@@ -2182,7 +2181,8 @@ export async function resolveResumableSession(
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const matches = (session: SessionInfo) => sessionMatchesResumeArg(session, sessionArg);
-	const localMatch = await firstMatchingSession(listSessionDirFiles(localSessionDir, storage), storage, true, matches);
+	const localFiles = await listSessionDirFiles(localSessionDir, storage).catch(() => []);
+	const localMatch = await firstMatchingSession(localFiles, storage, true, matches);
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
@@ -2191,7 +2191,8 @@ export async function resolveResumableSession(
 		return undefined;
 	}
 
-	const globalMatch = await firstMatchingSession(listGlobalSessionFiles(getSessionsDir()), storage, true, matches);
+	const globalFiles = await listGlobalSessionFiles(getSessionsDir()).catch(() => []);
+	const globalMatch = await firstMatchingSession(globalFiles, storage, true, matches);
 	if (!globalMatch) {
 		return undefined;
 	}
