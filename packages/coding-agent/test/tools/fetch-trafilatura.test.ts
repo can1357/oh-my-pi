@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -6,7 +6,7 @@ import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settin
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { fetchReadUrl } from "@oh-my-pi/pi-coding-agent/tools/fetch";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { gitlab, resolveGitlabApiToken } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
+import { GITLAB_HOST_ENV_VARS, gitlab, resolveGitlabApiToken } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import * as reader from "@oh-my-pi/pi-coding-agent/web/read";
 import * as scraperUtils from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -243,9 +243,14 @@ describe("URL site handlers use their session settings", () => {
 	describe("gitlab.com URLs", () => {
 		const MR = "https://gitlab.com/group/project/-/merge_requests/7";
 		const TOKEN_ENV = ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"] as const;
-		const savedEnv = Object.fromEntries(TOKEN_ENV.map(name => [name, process.env[name]]));
+		const SAVED_ENV = [...TOKEN_ENV, ...GITLAB_HOST_ENV_VARS];
+		const savedEnv = Object.fromEntries(SAVED_ENV.map(name => [name, process.env[name]]));
+		// A developer's own GitLab host would decide whose token goes to gitlab.com.
+		beforeEach(() => {
+			for (const name of GITLAB_HOST_ENV_VARS) delete process.env[name];
+		});
 		afterEach(() => {
-			for (const name of TOKEN_ENV) {
+			for (const name of SAVED_ENV) {
 				if (savedEnv[name] === undefined) delete process.env[name];
 				else process.env[name] = savedEnv[name];
 			}
@@ -349,6 +354,17 @@ describe("URL site handlers use their session settings", () => {
 			const refreshes = calls.filter(call => call.args[0] === "api");
 			expect(refreshes).toHaveLength(1);
 			expect(refreshes[0]?.signal).toBeUndefined();
+		});
+
+		it("keeps a token for another configured GitLab host away from gitlab.com", async () => {
+			process.env.GITLAB_TOKEN = "corp-token";
+			process.env.GITLAB_HOST = "gitlab.corp.example";
+			const readUrlSpy = stubReader();
+			stubGlab({ token: "glab-token" });
+
+			await fetchReadUrl(session(), { path: MR });
+
+			expect(gitlabCredential(readUrlSpy)?.token).toBe("glab-token");
 		});
 
 		it("prefers a GitLab token env var and never runs glab for it", async () => {

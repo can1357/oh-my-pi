@@ -145,8 +145,9 @@ async function lookupGlabToken(host: string): Promise<string | undefined> {
 }
 
 /**
- * A token for calling `host`'s REST API directly (sent as `Authorization: Bearer`): a GitLab token env var, else
- * glab's own login for `host` (see {@link lookupGlabToken}). `undefined` when there is no login, the lookup fails or
+ * A token for calling `host`'s REST API directly (sent as `Authorization: Bearer`): a GitLab token env var, unless a
+ * GitLab host env var ({@link GITLAB_HOST_ENV_VARS}) names another host the token belongs to, else glab's own login
+ * for `host` (see {@link lookupGlabToken}). `undefined` when there is no login, the lookup fails or
  * takes longer than `timeoutMs`; callers then go out unauthenticated. `signal` cancels only this caller's wait, never
  * a lookup in progress; a cancelled wait throws {@link ToolAbortError}.
  */
@@ -154,9 +155,12 @@ export async function resolveGitlabApiToken(
 	host: string,
 	options: { signal?: AbortSignal; timeoutMs: number },
 ): Promise<string | undefined> {
-	for (const name of GITLAB_TOKEN_ENV_VARS) {
-		const value = $env[name]?.trim();
-		if (value) return value;
+	const envHost = gitlabHostFromEnv();
+	if (envHost === undefined || envHost === host.toLowerCase()) {
+		for (const name of GITLAB_TOKEN_ENV_VARS) {
+			const value = $env[name]?.trim();
+			if (value) return value;
+		}
 	}
 	const { signal } = options;
 	throwIfAborted(signal);
