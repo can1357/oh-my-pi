@@ -6,6 +6,10 @@
 - `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
 
 
+### Added
+
+- The web reader accepts a `steel` remote backend (Steel `POST /v1/scrape`), the only remote reader that also gets a page the site refused ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed
