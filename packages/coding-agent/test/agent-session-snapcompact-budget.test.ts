@@ -117,6 +117,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 
 	it("archives delivered job reports as bounded output without copying unrelated or excluded notices", async () => {
 		sessionManager.appendCustomMessageEntry("async-result", "lint finished: no errors", true);
+		sessionManager.appendCustomMessageEntry("async-notify", "worker listening on port 8181", true);
 		sessionManager.appendCustomMessageEntry(
 			"async-result",
 			"hidden result",
@@ -137,6 +138,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		const archive = snapcompact.getPreservedArchive(compactionEntry().preserveData)!;
 		const text = snapcompact.archiveSourceText(archive)!;
 		expect(text).toContain("lint finished: no errors");
+		expect(text).toContain("worker listening on port 8181");
 		expect(text).toContain("build log:");
 		expect(text).toContain("exit code 17");
 		expect(text).not.toContain("x".repeat(2500));
