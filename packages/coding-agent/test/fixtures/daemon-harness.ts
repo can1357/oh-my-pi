@@ -156,7 +156,9 @@ function openDaemon(pid: number, startedAt: number): Process | null {
  * are still in its tree ({@link descendantDaemons}), on Windows among them each the client spawned,
  * as the client runs in this process, and those a launcher process the test started recorded in
  * `dir` ({@link recordedDaemons}), which the walk no longer reaches once that launcher exited. Each
- * is signalled and waited on through the one reference its source checked.
+ * is signalled and waited on through the one reference its source checked. One still running after
+ * the wait fails the teardown, naming its pid, before `dir` is removed: removing it under a live
+ * daemon would only trade this failure for one in a later test.
  */
 async function killDaemonsOf(dir: string, known: readonly Process[]): Promise<void> {
 	const processes = [...known];
@@ -166,7 +168,13 @@ async function killDaemonsOf(dir: string, known: readonly Process[]): Promise<vo
 		if (daemon) processes.push(daemon);
 	}
 	for (const target of processes) target.signal(os.constants.signals.SIGKILL);
-	await Promise.all(processes.map(target => target.waitForExit({ timeoutMs: KILLED_EXIT_TIMEOUT_MS })));
+	const exited = await Promise.all(processes.map(target => target.waitForExit({ timeoutMs: KILLED_EXIT_TIMEOUT_MS })));
+	const alive = processes.filter((_, i) => !exited[i]).map(target => target.pid);
+	if (alive.length > 0) {
+		throw new Error(
+			`Daemon processes of ${dir} still ran ${KILLED_EXIT_TIMEOUT_MS}ms after SIGKILL: ${alive.join(", ")}`,
+		);
+	}
 }
 
 /** Whether a daemon currently holds this runtime dir's single-instance lock. */
