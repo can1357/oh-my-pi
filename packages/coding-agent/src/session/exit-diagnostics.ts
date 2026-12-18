@@ -3,6 +3,7 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import type { SessionEntry } from "./session-entries";
+import { readColdTransiently } from "./cold-store";
 import type { SessionManager } from "./session-manager";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
@@ -453,15 +454,21 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
  * When each tool call among `entries` began running (wall-clock ms), by call id, from its
  * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
  */
-export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
-	const starts = new Map<string, number>();
-	for (const entry of entries) {
-		const start = readToolExecutionStart(entry);
-		if (!start) continue;
-		const at = Date.parse(start.startedAt);
-		if (Number.isFinite(at)) starts.set(start.toolCallId, at);
-	}
-	return starts;
+export function toolExecutionStartTimes(
+	entries: readonly SessionEntry[],
+	allowedCallIds?: ReadonlySet<string>,
+): Map<string, number> {
+	return readColdTransiently(() => {
+		const starts = new Map<string, number>();
+		for (const entry of entries) {
+			const start = readToolExecutionStart(entry);
+			if (!start) continue;
+			if (allowedCallIds && !allowedCallIds.has(start.toolCallId)) continue;
+			const at = Date.parse(start.startedAt);
+			if (Number.isFinite(at)) starts.set(start.toolCallId, at);
+		}
+		return starts;
+	});
 }
 
 function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {

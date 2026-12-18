@@ -34,6 +34,7 @@ import type { SessionManager } from "../session/session-manager";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
 import { buildSessionData, type SessionData } from "./html";
+import { readColdTransiently } from "../session/cold-store";
 
 export { DEFAULT_SHARE_URL };
 
@@ -260,7 +261,7 @@ function redactShareHeader(
 }
 
 function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
-	return o.batch(() => redactSessionDataBatch(o, data));
+	return readColdTransiently(() => o.batch(() => redactSessionDataBatch(o, data)));
 }
 
 function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {
@@ -553,7 +554,7 @@ export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: num
 	if (sealed.byteLength <= maxBytes) return { sealed, truncated: false };
 
 	// Work on a deep copy; the caller may re-fit the original at another budget.
-	const working = structuredClone(data);
+	const working = readColdTransiently(() => structuredClone(data));
 	stripImagePayloads(working);
 	sealed = await sealSessionData(key, working);
 	if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
@@ -576,7 +577,7 @@ export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: num
 
 /** `[12B IV][AES-256-GCM(gzip(JSON))]` — decrypted and gunzipped by share-loader.js. */
 async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8Array<ArrayBuffer>> {
-	const compressed = Bun.gzipSync(new TextEncoder().encode(JSON.stringify(data)));
+	const compressed = readColdTransiently(() => Bun.gzipSync(new TextEncoder().encode(JSON.stringify(data))));
 	const iv = new Uint8Array(IV_LENGTH);
 	crypto.getRandomValues(iv);
 	const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, compressed));

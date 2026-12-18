@@ -159,6 +159,7 @@ import {
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
+import { readColdTransiently } from "./cold-store";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
@@ -1251,20 +1252,22 @@ export class SessionMaintenance {
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			let removed = 0;
 			let tokensFreed = 0;
-			for (const [index, original] of branchEntries.entries()) {
-				const { entry, removed: dropped } = applyShakeImages(original);
-				if (!dropped) continue;
-				if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
-				const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
-				const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
-				if (!message || !reduced) continue;
-				const before = this.#tokenizer.countMessage(message, countOptions);
-				const saved = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
-				delta.ops.push({ kind: "images", entryId: original.id });
-				removed += dropped;
-				tokensFreed += saved;
-				savings.push([index, saved]);
-			}
+			readColdTransiently(() => {
+				for (const [index, original] of branchEntries.entries()) {
+					const { entry, removed: dropped } = applyShakeImages(original);
+					if (!dropped) continue;
+					if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
+					const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
+					const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
+					if (!message || !reduced) continue;
+					const before = this.#tokenizer.countMessage(message, countOptions);
+					const saved = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
+					delta.ops.push({ kind: "images", entryId: original.id });
+					removed += dropped;
+					tokensFreed += saved;
+					savings.push([index, saved]);
+				}
+			});
 			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
 			if (removed === 0) return result;
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
@@ -1278,45 +1281,47 @@ export class SessionMaintenance {
 			let tokensFreed = 0;
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			const wire = this.#thinkingWire();
-			for (const [index, entry] of branchEntries.entries()) {
-				let saved: number;
-				if (entry.type === "message" && entry.message.role === "assistant") {
-					const message = entry.message;
-					let dropped = 0;
-					for (const block of message.content) {
-						if (block.type === "thinking" || block.type === "redactedThinking") dropped++;
+			readColdTransiently(() => {
+				for (const [index, entry] of branchEntries.entries()) {
+					let saved: number;
+					if (entry.type === "message" && entry.message.role === "assistant") {
+						const message = entry.message;
+						let dropped = 0;
+						for (const block of message.content) {
+							if (block.type === "thinking" || block.type === "redactedThinking") dropped++;
+						}
+						if (dropped === 0) continue;
+						const savings = this.#thinkingSavings(message, wire);
+						if (savings === undefined) {
+							replayedBlocks += dropped;
+							continue;
+						}
+						delta.ops.push({ kind: "thinking", entryId: entry.id });
+						saved = savings;
+						removed += dropped;
+					} else {
+						const note =
+							entry.type === "custom_message"
+								? entry
+								: entry.type === "message" && entry.message.role === "custom"
+									? entry.message
+									: undefined;
+						if (note?.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
+						if (note.content === "" && note.excludeFromContext) continue;
+						const projected = "role" in note ? note : customMessageEntryMessage(note);
+						const messages = projected ? convertToLlm([projected], wire.model) : [];
+						const { agyDigests } = wire;
+						if (agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) continue;
+						saved = this.#tokenizer.countMessages(messages, countOptions);
+						// Keep the ID for forks and compaction cutoffs, and the marker
+						// for its aborted assistant; never emit the emptied note itself.
+						delta.ops.push({ kind: "suppressNote", entryId: entry.id });
+						notesDropped++;
 					}
-					if (dropped === 0) continue;
-					const savings = this.#thinkingSavings(message, wire);
-					if (savings === undefined) {
-						replayedBlocks += dropped;
-						continue;
-					}
-					delta.ops.push({ kind: "thinking", entryId: entry.id });
-					saved = savings;
-					removed += dropped;
-				} else {
-					const note =
-						entry.type === "custom_message"
-							? entry
-							: entry.type === "message" && entry.message.role === "custom"
-								? entry.message
-								: undefined;
-					if (note?.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
-					if (note.content === "" && note.excludeFromContext) continue;
-					const projected = "role" in note ? note : customMessageEntryMessage(note);
-					const messages = projected ? convertToLlm([projected], wire.model) : [];
-					const { agyDigests } = wire;
-					if (agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) continue;
-					saved = this.#tokenizer.countMessages(messages, countOptions);
-					// Keep the ID for forks and compaction cutoffs, and the marker
-					// for its aborted assistant; never emit the emptied note itself.
-					delta.ops.push({ kind: "suppressNote", entryId: entry.id });
-					notesDropped++;
+					tokensFreed += saved;
+					savings.push([index, saved]);
 				}
-				tokensFreed += saved;
-				savings.push([index, saved]);
-			}
+			});
 			const result: ShakeResult = {
 				mode,
 				toolResultsDropped: 0,

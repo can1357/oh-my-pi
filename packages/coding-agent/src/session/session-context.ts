@@ -30,7 +30,10 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isUserTurnInitiator,
 	isUserWrittenPrompt,
+	LIVE_DELEGATION_MESSAGE_TYPE,
+	LIVE_ENDED_MESSAGE_TYPE,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -43,10 +46,12 @@ import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from 
 import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
 import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
+import { readColdTransiently } from "./cold-store";
 import {
 	type CompactionEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModeChangeEntry,
 	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionMessageEntry,
@@ -63,13 +68,9 @@ const SUPERSEDED_COMPACTION_SUMMARY = "[Superseded compaction summary elided aft
 const SUPERSEDED_COMPACTION_SHORT_SUMMARY = "Superseded compaction elided";
 
 function isRolloverRequestEntry(entry: SessionEntry): boolean {
-	return (
-		isUserRequestEntry(entry) ||
-		(entry.type === "custom_message" &&
-			entry.customType === "irc:incoming" &&
-			isRecord(entry.details) &&
-			entry.details.fromParent === true)
-	);
+	if (isUserRequestEntry(entry)) return true;
+	if (entry.type !== "custom_message" || entry.customType !== "irc:incoming") return false;
+	return readColdTransiently(() => isRecord(entry.details) && entry.details.fromParent === true);
 }
 
 function isRolloverInterjection(entry: SessionEntry): boolean {
@@ -80,9 +81,8 @@ function isRolloverInterjection(entry: SessionEntry): boolean {
 	// A user-invoked skill can also be queued as a steer. Unmarked custom
 	// requests (including idle parent IRC and collab) still open a turn.
 	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
-	return (
-		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
-	);
+	if (message === undefined || !("details" in message)) return false;
+	return readColdTransiently(() => isRecord(message.details) && message.details.steering === true);
 }
 
 /**
@@ -94,16 +94,17 @@ function fitRolloverReplay(
 	interjectionsOldestFirst: readonly SessionEntry[],
 	maxTokens: number,
 ): SessionEntry[] {
-	const tokens = (entry: SessionEntry) => {
-		const message =
-			entry.type === "message"
-				? entry.message
-				: entry.type === "custom_message"
-					? customMessageEntryMessage(entry)
-					: undefined;
-		const text = message ? userWrittenText(message)?.trim() : undefined;
-		return text ? Math.ceil(text.length / 4) : 0;
-	};
+	const tokens = (entry: SessionEntry) =>
+		readColdTransiently(() => {
+			let message: AgentMessage | undefined;
+			if (entry.type === "message") {
+				message = entry.message;
+			} else if (entry.type === "custom_message" && !entry.excludeFromContext && isUserTurnInitiator(entry)) {
+				message = customMessageEntryMessage(entry);
+			}
+			const text = message ? userWrittenText(message)?.trim() : undefined;
+			return text ? Math.ceil(text.length / 4) : 0;
+		});
 	const kept: SessionEntry[] = [];
 	let remaining = maxTokens;
 	for (let i = interjectionsOldestFirst.length - 1; i >= 0 && remaining > 0; i--) {
@@ -338,38 +339,40 @@ function retainedUserTextBlock(
 	end: number,
 	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 ): TextContent | undefined {
-	const kept: string[] = [];
-	let remaining = maxTokens;
-	let truncated = false;
-	for (let i = end - 1; i >= start; i--) {
-		const entry = path[i];
-		const message =
-			entry.type === "message"
-				? entry.message
-				: entry.type === "custom_message"
-					? customMessageEntryMessage(entry)
-					: undefined;
-		const text = message ? userWrittenText(message)?.trim() : undefined;
-		if (!text) continue;
-		if (remaining <= 0) {
+	return readColdTransiently(() => {
+		const kept: string[] = [];
+		let remaining = maxTokens;
+		let truncated = false;
+		for (let i = end - 1; i >= start; i--) {
+			const entry = path[i];
+			let message: AgentMessage | undefined;
+			if (entry.type === "message") {
+				message = entry.message;
+			} else if (entry.type === "custom_message" && !entry.excludeFromContext && isUserTurnInitiator(entry)) {
+				message = customMessageEntryMessage(entry);
+			}
+			const text = message ? userWrittenText(message)?.trim() : undefined;
+			if (!text) continue;
+			if (remaining <= 0) {
+				truncated = true;
+				break;
+			}
+			const tokens = Math.ceil(text.length / 4);
+			if (tokens <= remaining) {
+				kept.push(text);
+				remaining -= tokens;
+				continue;
+			}
+			// Cut at the budget, never inside a surrogate pair.
+			const cut = remaining * 4;
+			const unit = text.charCodeAt(cut - 1);
+			kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
+			remaining = 0;
 			truncated = true;
-			break;
 		}
-		const tokens = Math.ceil(text.length / 4);
-		if (tokens <= remaining) {
-			kept.push(text);
-			remaining -= tokens;
-			continue;
-		}
-		// Cut at the budget, never inside a surrogate pair.
-		const cut = remaining * 4;
-		const unit = text.charCodeAt(cut - 1);
-		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
-		remaining = 0;
-		truncated = true;
-	}
-	if (kept.length === 0) return undefined;
-	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+		if (kept.length === 0) return undefined;
+		return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+	});
 }
 
 /**
@@ -512,6 +515,7 @@ export function buildBranchContext(
 	const injectedTtsrRulesSet = new Set<string>();
 	let mode = "none";
 	let modeData: Record<string, unknown> | undefined;
+	let latestModeChange: ModeChangeEntry | undefined;
 	// Track whether an explicit `model_change` with role="default" has been
 	// seen on this path. Once a user (or the agent itself) records an
 	// explicit default, later assistant-message inference must NOT overwrite
@@ -571,11 +575,14 @@ export function buildBranchContext(
 				injectedTtsrRulesSet.add(ruleName);
 			}
 		} else if (entry.type === "mode_change") {
-			// A recorded plan pause already restored the normal tools and model.
-			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
-			modeData = entry.data;
+			latestModeChange = entry;
 		}
 		previous = entry;
+	}
+	if (latestModeChange) {
+		// A recorded plan pause already restored the normal tools and model.
+		mode = latestModeChange.mode === "plan_paused" ? "none" : latestModeChange.mode;
+		modeData = latestModeChange.data;
 	}
 	if (preFallbackThinking && thinkingFromFallbackHop) {
 		thinkingLevel = preFallbackThinking.thinkingLevel;
@@ -862,13 +869,21 @@ export function buildBranchContext(
 		if (!options?.transcript) {
 			for (let i = retainedStart - 1; i > resetBoundaryIdx; --i) {
 				const entry = path[i];
-				const message =
-					entry.type === "message"
-						? entry.message
-						: entry.type === "custom_message"
-							? customMessageEntryMessage(entry)
-							: undefined;
-				const change = message && liveVoiceScopeChange(message);
+				let change: boolean | undefined;
+				if (entry.type === "message") {
+					change = liveVoiceScopeChange(entry.message);
+				} else if (
+					entry.type === "custom_message" &&
+					!entry.excludeFromContext &&
+					(entry.customType === LIVE_DELEGATION_MESSAGE_TYPE ||
+						entry.customType === LIVE_ENDED_MESSAGE_TYPE ||
+						isUserTurnInitiator(entry))
+				) {
+					change = readColdTransiently(() => {
+						const message = customMessageEntryMessage(entry);
+						return message ? liveVoiceScopeChange(message) : undefined;
+					});
+				}
 				if (change !== undefined) {
 					if (change) compactionSummaryMsg.liveVoiceOpen = true;
 					break;

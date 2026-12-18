@@ -1,5 +1,6 @@
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { readColdTransiently } from "../cold-store";
 
 /** Resolves the canonical renderer key while retaining the provider's wire name in message history. */
 export function toolRenderName(wireName: string, tool: AgentTool | undefined): string {
@@ -130,13 +131,18 @@ export function jobResultOf(entry: {
 /** The last frames of jobs that settled after their calls returned, by call id, as `entries` recorded them. */
 export function jobResults(
 	entries: readonly { readonly type: string; readonly customType?: string; readonly data?: unknown }[],
+	allowedCallIds?: ReadonlySet<string>,
 ): Map<string, JobResultData> {
-	const recorded = new Map<string, JobResultData>();
-	for (const entry of entries) {
-		const data = jobResultOf(entry);
-		if (data) recorded.set(data.toolCallId, data);
-	}
-	return recorded;
+	return readColdTransiently(() => {
+		const recorded = new Map<string, JobResultData>();
+		for (const entry of entries) {
+			const data = jobResultOf(entry);
+			if (data && (!allowedCallIds || allowedCallIds.has(data.toolCallId))) {
+				recorded.set(data.toolCallId, data);
+			}
+		}
+		return recorded;
+	});
 }
 
 /** The disk file a tool result's image was read from (`read` details `mediaPath`), when it has one. */

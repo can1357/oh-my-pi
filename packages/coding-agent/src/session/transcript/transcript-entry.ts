@@ -12,6 +12,7 @@ import {
 	normalizeCustomMessagePayload,
 } from "./messages";
 import { titleTextFromSkillPrompt } from "./skill-title-input";
+import { readColdTransiently } from "../cold-store";
 
 /** Persisted message fields consumed by transcript rendering. */
 export interface SessionMessageEntryLike {
@@ -92,8 +93,8 @@ export function isUserRequestEntry(entry: TranscriptEntryLike | { type: string }
 		return entry.message.role === "custom" && isUserTurnInitiator(entry.message);
 	}
 	if (entry.type === "custom_message" && "content" in entry) {
-		const message = customMessageEntryMessage(entry);
-		return message !== undefined && isUserTurnInitiator(message);
+		if (!isUserTurnInitiator(entry)) return false;
+		return readColdTransiently(() => isCustomMessageContent(entry.content));
 	}
 	return false;
 }
