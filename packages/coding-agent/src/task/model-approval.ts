@@ -413,13 +413,23 @@ export function offlinePerCallModelReason(allowedProvider: string | null): strin
 	return `offline mode (models.offline) allows only ${allowedProvider ? `the active provider "${allowedProvider}"` : "the caller's active provider, and it has none"}, and no available chat model there has this exact provider/model-id`;
 }
 
-/** Throw {@link PerCallModelError} unless `model` is an available chat model the configuration approves. */
-export function assertPerCallModelApproved(
+/** Why a spawn refuses `target`, an available chat model's canonical identity, that no grant approves. */
+export function unapprovedPerCallModelReason(target: string, settings: Settings): string {
+	return perCallAllowlists(settings).some(allow => allow.length > 0)
+		? `it names the catalog model ${target}, which a spawn does not approve: task.perCallModelAllow must list that exact model and an operator setting must name it`
+		: `it names the catalog model ${target}, which no operator setting approves`;
+}
+
+/**
+ * Whether `model` is an available chat model the configuration grants, judged on its canonical
+ * identity: `unavailable` when it is not an available chat model, else `approved` or `denied`.
+ */
+function perCallModelDecision(
 	model: Model<Api>,
+	target: string,
 	grants: PerCallModelGrants,
 	registry: ApprovalRegistry,
-): void {
-	const target = formatModelStringWithRouting(model);
+): "approved" | "denied" | "unavailable" {
 	let cache = decisionCache.get(grants);
 	if (!cache || !isCurrent(cache, grants.settings, registry)) {
 		cache = {
@@ -438,14 +448,40 @@ export function assertPerCallModelApproved(
 			!chat.some(candidate => candidate.provider === model.provider && candidate.id === model.id) &&
 			!findOpenRouterRouteVariant(formatModelString(model), chat)
 		) {
-			throw new PerCallModelUnavailableError(
-				`Per-call model ${target} is not an available chat model: ${perCallModelUnavailableReason(model, grants.settings)}. ${LIST_MODELS_POINTER}`,
-			);
+			return "unavailable";
 		}
 		granted = computeGranted(target, grants, chat, cache.catalog);
 		cache.decisions.set(target, granted);
 	}
-	if (granted) return;
+	return granted ? "approved" : "denied";
+}
+
+/**
+ * Whether {@link assertPerCallModelApproved} accepts `model`: an available chat model whose canonical
+ * identity (not the selector that named it) the configuration grants. Never throws.
+ */
+export function isPerCallModelApproved(
+	model: Model<Api>,
+	grants: PerCallModelGrants,
+	registry: ApprovalRegistry,
+): boolean {
+	return perCallModelDecision(model, formatModelStringWithRouting(model), grants, registry) === "approved";
+}
+
+/** Throw {@link PerCallModelError} unless `model` is an available chat model the configuration approves. */
+export function assertPerCallModelApproved(
+	model: Model<Api>,
+	grants: PerCallModelGrants,
+	registry: ApprovalRegistry,
+): void {
+	const target = formatModelStringWithRouting(model);
+	const decision = perCallModelDecision(model, target, grants, registry);
+	if (decision === "approved") return;
+	if (decision === "unavailable") {
+		throw new PerCallModelUnavailableError(
+			`Per-call model ${target} is not an available chat model: ${perCallModelUnavailableReason(model, grants.settings)}. ${LIST_MODELS_POINTER}`,
+		);
+	}
 	const allowGuidance = perCallAllowlists(grants.settings).some(allow => allow.length > 0)
 		? " It must also be listed in task.perCallModelAllow."
 		: "";

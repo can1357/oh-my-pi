@@ -6,11 +6,13 @@ import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatCostLeg, formatMetric, formatNumber, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import { isAuthenticated, kNoAuth, type ModelRegistry } from "../config/model-registry";
+import { kNoAuth, type ModelRegistry } from "../config/model-registry";
 import {
 	findOpenRouterRouteVariant,
 	formatModelString,
 	formatModelStringWithRouting,
+	getModelMatchPreferences,
+	type ModelLookupRegistry,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
 	resolveRoleChain,
@@ -18,16 +20,18 @@ import {
 } from "../config/model-resolver";
 import { CHAT_MODEL_ROLE_IDS, isKindRole, roleCandidatePool } from "../config/model-roles";
 import { formatModelSelectorValue } from "../config/model-selector";
-import type { Settings } from "../config/settings";
 import listModelsDescription from "../prompts/tools/list-models.md" with { type: "text" };
 import listModelsResultTemplate from "../prompts/tools/list-models-result.md" with { type: "text" };
 import { configuredAgentModels, isUserTagPinned, listSpawnableAgents } from "../task";
 import {
 	getAgentModelGrants,
 	getPerCallModelAdvertisement,
+	isPerCallModelApproved,
 	offlinePerCallModelReason,
+	type PerCallModelGrants,
 	parentModelGrantPattern,
 	perCallModelUnavailableReason,
+	unapprovedPerCallModelReason,
 	unmatchedPerCallModelReason,
 } from "../task/model-approval";
 import {
@@ -35,10 +39,18 @@ import {
 	cfgTaskDisabledAgents,
 	cfgTaskPerCallModel,
 	perCallModelEnabled,
+	taskEffortCeiling,
 } from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
 import { discoverAgentsShared, hasUserTaggedEffort } from "../task/structured-subagent";
 import type { AgentDefinition } from "../task/types";
+import {
+	AUTO_THINKING,
+	assertModelFitsTaskEffortCeiling,
+	clampThinkingLevelToCeiling,
+	effortCeilingFor,
+	type ThinkingLevelCeiling,
+} from "../thinking/levels";
 import type { ToolSession } from ".";
 import type { OutputMeta } from "./output-meta-format";
 import { ToolError, throwIfAborted } from "./tool-errors";
@@ -55,13 +67,17 @@ export interface ListModelsAgent {
 	/** The `@role` alias, when the agent's whole model selector is one. */
 	modelRole?: string;
 	/**
-	 * The agent configures models, but none is available: the spawn falls back to the caller's model,
-	 * or fails when the agent is {@link pinnedModel pinned}.
+	 * No model the agent configures is available, so the spawn falls back to the caller's model; or the
+	 * spawn fails, when {@link unavailableReason} is set.
 	 */
 	unavailable: boolean;
 	/** The selector the user tagged this agent with; it runs or the spawn fails, never the caller's model. */
 	pinnedModel?: string;
-	/** Why the {@link pinnedModel pinned} model cannot run now; present only when it is unavailable. */
+	/**
+	 * Why a spawn of this agent fails now instead of falling back to the caller's model: its
+	 * {@link pinnedModel pinned} model cannot run, or `models.offline` leaves neither its configured
+	 * models (if any) nor the caller's model on the caller's provider. Absent when the spawn runs.
+	 */
 	unavailableReason?: string;
 }
 
@@ -104,17 +120,24 @@ export interface ListModelsToolDetails {
 	roles: ListModelsRole[];
 	/** Whether `task.perCallModel` accepts `model` on task items and in eval agent()/workpool(), and the setting behind it. */
 	perCallModel: { task: boolean; eval: boolean; setting: string };
-	/** Operator-configured chat roles and the per-call selectors each approves. */
+	/**
+	 * Operator-configured chat roles and the per-call selectors each approves; empty when no listed
+	 * agent accepts a per-call `model`.
+	 */
 	approved: { role: string; patterns: string[] }[];
 	/** Listed agents whose own frontmatter `model` approves per-call selectors on a spawn of that agent. */
 	agentGrants: { agent: string; patterns: string[] }[];
-	/** The caller's own model, when a per-call `model` may name it. */
+	/** The caller's own model, when a per-call `model` may name it on a spawn of some listed agent. */
 	parentModel?: string;
 	/**
-	 * Approved selectors (from `approved`, `agentGrants`, `parentModel`) a spawn would refuse now as
-	 * unavailable, each with the reason; they stay approved and work once the model is available.
+	 * Listed selectors (from `approved`, `agentGrants`, `parentModel`) a spawn would refuse now, each
+	 * with the reason: the model is unavailable (approved; it works once available), the catalog model
+	 * the selector names is not itself approved, or `task.maxEffort`/`task.maxEffortByModel` is below
+	 * every effort it supports.
 	 */
 	unavailable: Record<string, string>;
+	/** Non-blocking notes on listed selectors a spawn accepts: an explicit `:level` the effort ceiling caps. */
+	notes: Record<string, string>;
 	/** `task.perCallModelAllow` entries every approved model must also match. */
 	allowlist: string[];
 	/**
@@ -126,20 +149,25 @@ export interface ListModelsToolDetails {
 }
 
 /**
- * The catalog model a per-call `selector` names, and why a spawn would refuse it as unavailable now,
- * checked as spawn preflight (exact resolution, available chat model) and then the executor
- * (`models.offline`) check it; `reason` is `undefined` when it would run.
+ * The catalog model a per-call `selector` names, and why a spawn would refuse it now, checked in the
+ * order spawn preflight (exact resolution, available chat model, approval of the resolved model's
+ * canonical identity under `grants`) and then the executor (`models.offline`, the task effort ceiling)
+ * check it; `reason` is `undefined` when it would run. `note` names an explicit `:level` the effort
+ * ceiling caps, as the executor clamps it rather than refusing the spawn.
  */
 function perCallSelectorStatus(
 	selector: string,
+	grants: PerCallModelGrants,
 	registry: ModelRegistry,
-	settings: Settings,
 	allowedProvider: string | null | undefined,
-): { model?: Model; reason?: string } {
+	effortCeiling: ThinkingLevelCeiling,
+): { model?: Model; reason?: string; note?: string } {
+	const { settings } = grants;
 	const available = registry.getAvailable("all");
-	const model = resolveModelOverride([selector], { getAvailable: () => available }, settings, {
+	const resolved = resolveModelOverride([selector], { getAvailable: () => available }, settings, {
 		exactOnly: true,
-	}).model;
+	});
+	const { model } = resolved;
 	if (!model) {
 		const catalog = registry.getAll();
 		// The catalog model the selector names, for its facts; the reason is the spawn's own.
@@ -156,8 +184,28 @@ function perCallSelectorStatus(
 	) {
 		return { model, reason: perCallModelUnavailableReason(model, settings) };
 	}
+	// A selector is approved as the model it resolves to: a literal `mock/fast:low` id is not `mock/fast`.
+	if (!isPerCallModelApproved(model, grants, registry)) {
+		return { model, reason: unapprovedPerCallModelReason(formatModelStringWithRouting(model), settings) };
+	}
 	if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 		return { model, reason: offlinePerCallModelReason(allowedProvider) };
+	}
+	try {
+		assertModelFitsTaskEffortCeiling(model, effortCeiling);
+	} catch (error) {
+		if (error instanceof RangeError) return { model, reason: error.message };
+		throw error;
+	}
+	const level = resolved.thinkingLevel;
+	if (resolved.explicitThinkingLevel && level !== undefined && level !== AUTO_THINKING) {
+		const maxEffort = effortCeilingFor(effortCeiling, model);
+		const capped = clampThinkingLevelToCeiling(model, level, maxEffort);
+		if (capped !== level) {
+			const setting =
+				maxEffort === effortCeilingFor(effortCeiling, undefined) ? "task.maxEffort" : "task.maxEffortByModel";
+			return { model, note: `effort capped at ${capped} by ${setting}` };
+		}
 	}
 	return { model };
 }
@@ -199,16 +247,22 @@ function factTexts(facts: ListModelsModelFacts): ModelFactText[] {
 }
 
 /**
+ * Stands in for a credential in the listing's auth lookup: it only says credentials are configured
+ * and is never sent anywhere.
+ */
+const kConfiguredAuth = "configured";
+
+/**
  * Why the executor refuses a pinned (user-tagged) agent's spawn now, given the model its selector
  * `resolved` to without a caller fallback: no available model (or none on the `models.offline`
- * provider), or no usable credentials. `undefined` when the tagged model would run.
+ * provider), or no configured credentials. `undefined` when the tagged model would run.
  */
-async function pinnedModelUnavailableReason(
+function pinnedModelUnavailableReason(
 	resolved: Model | undefined,
 	registry: ModelRegistry,
 	session: ToolSession,
 	allowedProvider: string | null | undefined,
-): Promise<string | undefined> {
+): string | undefined {
 	if (!resolved) {
 		return allowedProvider !== undefined
 			? offlinePerCallModelReason(allowedProvider)
@@ -216,9 +270,20 @@ async function pinnedModelUnavailableReason(
 	}
 	// As the executor does: a host that resolves credentials itself is the only judge of them.
 	if (session.getApiKey) return undefined;
-	const key = await registry.getApiKey(resolved);
-	if (key === kNoAuth || isAuthenticated(key)) return undefined;
-	return `no usable credentials; \`/login ${resolved.provider}\` signs the provider in again`;
+	// Configured, not validated: see the auth lookup in execute().
+	if (registry.hasConfiguredAuth(resolved)) return undefined;
+	return `no credentials are configured for provider "${resolved.provider}"; \`/login ${resolved.provider}\` signs the provider in again`;
+}
+
+/**
+ * Why a spawn of an agent that is not pinned fails under `models.offline`: neither its configured
+ * models (if any) nor the caller's model resolves on `allowedProvider`, the caller's provider (`null`
+ * when it has none).
+ */
+function offlineAgentModelReason(allowedProvider: string | null): string {
+	return allowedProvider
+		? `offline mode (models.offline) allows only the active provider "${allowedProvider}", and no model this agent would run on (its configured model or your model) is available there`
+		: "offline mode (models.offline) allows only the caller's active provider, and it has none";
 }
 
 /** Lists the agents, model roles, and per-call models a subagent spawn may use now. */
@@ -274,10 +339,23 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			session.getSessionSpawns() ?? "*",
 		).filter(agent => spawnDenial(session, agent.name) === undefined);
 		const agentModelOverrides = cfgTaskAgentModelOverrides.get(settings);
+		// Listing never resolves a credential: `getApiKey` may run a `!cmd` key or refresh an OAuth
+		// token. This lookup answers from configured auth instead, so a configured key that the
+		// provider would reject still lists as usable and fails at spawn. A keyless provider answers
+		// the `kNoAuth` sentinel, as getApiKey does, so the caller fallback treats it as the spawn does.
+		const authLookup: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey"> = {
+			getAvailable: kind => registry.getAvailable(kind),
+			getApiKey: async model =>
+				registry.isKeylessProvider(model.provider)
+					? kNoAuth
+					: registry.hasConfiguredAuth(model)
+						? kConfiguredAuth
+						: undefined,
+		};
 		// Mirrors resolveEffectiveSubagentPolicy + runSubprocessOnThisThread for a spawn without a
-		// per-call `model`. Divergences: a spawn that resolves no model retries its patterns once the
-		// child session starts, and offline mode with no model on the caller's provider fails it;
-		// both are listed as falling back to the caller's model, except for a user-tagged (pinned) agent.
+		// per-call `model`. Divergence: a spawn that resolves no model retries its patterns once the
+		// child session starts, listed as falling back to the caller's model; a user-tagged (pinned)
+		// agent and offline mode with no model on the caller's provider fail the spawn instead.
 		// The model each listed agent runs on, by index, for the catalog facts.
 		const agentModels: (Model | undefined)[] = [];
 		const agents = await Promise.all(
@@ -289,20 +367,37 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 				);
 				const entry: ListModelsAgent = { name: agent.name, source: agent.source, unavailable: false };
 				if (modelRole) entry.modelRole = modelRole;
-				if (!models) return entry;
+				if (!models) {
+					// The spawn runs the caller's model, which offline must also be on the caller's provider.
+					if (allowedProvider !== undefined && activeModelPattern) {
+						const own = await resolveModelOverrideWithAuthFallback(
+							[activeModelPattern],
+							activeModelPattern,
+							authLookup,
+							settings,
+							undefined,
+							{ allowedProvider },
+						);
+						if (!own.model) {
+							entry.unavailable = true;
+							entry.unavailableReason = offlineAgentModelReason(allowedProvider);
+						}
+					}
+					return entry;
+				}
 				const pinned = isUserTagPinned(agent, models, sessionAgents);
 				const resolved = await resolveModelOverrideWithAuthFallback(
 					models,
 					// A pinned model never falls back to the caller's.
 					pinned ? undefined : activeModelPattern,
-					registry,
+					authLookup,
 					settings,
 					undefined,
 					{ allowedProvider },
 				);
 				if (pinned) {
 					entry.pinnedModel = models[0];
-					const reason = await pinnedModelUnavailableReason(resolved.model, registry, session, allowedProvider);
+					const reason = pinnedModelUnavailableReason(resolved.model, registry, session, allowedProvider);
 					if (reason === undefined && resolved.model) {
 						entry.model = formatModelStringWithRouting(resolved.model);
 						agentModels[index] = resolved.model;
@@ -317,6 +412,10 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 					agentModels[index] = resolved.model;
 				} else {
 					entry.unavailable = true;
+					// Offline, a spawn resolving neither its models nor the caller's on that provider fails.
+					if (!resolved.model && allowedProvider !== undefined) {
+						entry.unavailableReason = offlineAgentModelReason(allowedProvider);
+					}
 				}
 				return entry;
 			}),
@@ -349,26 +448,62 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			// Project settings can turn the gate off but never on, so name both values when they differ.
 			setting: mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`,
 		};
-		const advertisement = getPerCallModelAdvertisement(settings, activeModel, registry);
-		const parentModel =
-			activeModel && !advertisement.parentModelWithheld ? parentModelGrantPattern(activeModel) : undefined;
 		// As resolveEffectiveSubagentPolicy does, preflight refuses every per-call `model` for an agent with a
 		// task.agentModelOverrides entry or a session agent pinned by the user's `^model:level` tag.
 		const perCallCandidates = spawnable.filter(
 			agent => !Object.hasOwn(agentModelOverrides, agent.name) && !hasUserTaggedEffort(agent, sessionAgents),
 		);
+		const advertisement = getPerCallModelAdvertisement(settings, activeModel, registry);
+		// With no agent taking a per-call `model`, no role or caller's-model value is approved for any spawn.
+		const approved = perCallCandidates.length > 0 ? advertisement.roles : [];
+		const parentModel =
+			perCallCandidates.length > 0 && activeModel && !advertisement.parentModelWithheld
+				? parentModelGrantPattern(activeModel)
+				: undefined;
 
 		const agentGrants = getAgentModelGrants(perCallCandidates, settings, registry);
+		// The grants preflight builds, judged on the model each selector resolves to: role and caller's-model
+		// values without any agent's frontmatter, since they hold on a spawn of every candidate; an agent's own
+		// value with that agent's frontmatter.
+		const matchPreferences = getModelMatchPreferences(settings.grantAuthority());
+		const sharedGrants: PerCallModelGrants = {
+			settings,
+			agentName: "",
+			parentModelPattern: activeModel ? parentModelGrantPattern(activeModel) : activeModelPattern,
+			matchPreferences,
+		};
+		const selectorGrants: (readonly [selector: string, grants: PerCallModelGrants])[] = [
+			...approved.flatMap(grant => grant.patterns.map(selector => [selector, sharedGrants] as const)),
+			...(parentModel ? [[parentModel, sharedGrants] as const] : []),
+			...agentGrants.flatMap(grant => {
+				const agent = perCallCandidates.find(candidate => candidate.name === grant.agent);
+				const grants: PerCallModelGrants = {
+					...sharedGrants,
+					agentName: grant.agent,
+					agentSource: agent?.source,
+					agentModel: agent?.model,
+				};
+				return grant.patterns.map(selector => [selector, grants] as const);
+			}),
+		];
+		const effortCeiling = taskEffortCeiling(settings);
 		const unavailable: Record<string, string> = {};
+		const notes: Record<string, string> = {};
 		const selectorModels: Model[] = [];
-		for (const selector of new Set([
-			...advertisement.roles.flatMap(grant => grant.patterns),
-			...(parentModel ? [parentModel] : []),
-			...agentGrants.flatMap(grant => grant.patterns),
-		])) {
-			const { model, reason } = perCallSelectorStatus(selector, registry, settings, allowedProvider);
+		const checked = new Set<string>();
+		for (const [selector, grants] of selectorGrants) {
+			if (checked.has(selector)) continue;
+			checked.add(selector);
+			const { model, reason, note } = perCallSelectorStatus(
+				selector,
+				grants,
+				registry,
+				allowedProvider,
+				effortCeiling,
+			);
 			if (model) selectorModels.push(model);
 			if (reason) unavailable[selector] = reason;
+			if (note) notes[selector] = note;
 		}
 
 		// Each distinct model the output names, once, in the order it first appears; approved
@@ -393,9 +528,10 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			agents,
 			roles,
 			perCallModel,
-			approved: advertisement.roles,
+			approved,
 			agentGrants,
 			unavailable,
+			notes,
 			allowlist: advertisement.allowlist,
 			models,
 		};
@@ -406,6 +542,7 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 				prompt.render(listModelsResultTemplate, {
 					...details,
 					followRoles: roles.filter(role => role.model === undefined).map(role => role.role),
+					noPerCallAgents: perCallCandidates.length === 0,
 					modelFacts,
 				}),
 			)

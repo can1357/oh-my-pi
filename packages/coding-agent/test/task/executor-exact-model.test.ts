@@ -210,6 +210,88 @@ describe("per-call exact selection after background discovery", () => {
 		);
 	});
 
+	it.each([
+		{
+			label: "a model without credentials",
+			requested: createMockModel({ id: "signed-out" }),
+			reason: 'provider "mock" has no credentials or does not offer it',
+		},
+		{
+			label: "an image model",
+			requested: { ...createMockModel({ id: "offline-picture" }), kind: "image" as const },
+			reason: "it is an image model; a subagent needs a chat model",
+		},
+	])("names why $label on the active provider is unavailable under models.offline", async ({ requested, reason }) => {
+		const model = createMockModel({ id: "listed-chat", handler: () => ({ content: ["Listed answer."] }) });
+		const result = await runWorker({
+			model,
+			settings: perCallSettings(model, { "models.offline": true }),
+			perCallModel: `mock/${requested.id}`,
+			setup: modelRegistry => {
+				// The catalog lists the requested model on the active provider, never as an available chat model.
+				coldRegistry([model])(modelRegistry);
+				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, requested]);
+			},
+			sessionOverrides: { getActiveModel: () => model },
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(model.calls).toHaveLength(0);
+		expect(failure(result)).toContain(
+			`Requested exact model mock/${requested.id} is unavailable: ${reason}. ${POINTER}`,
+		);
+	});
+
+	// A literal `org/model@host` id and `org/model` pinned to upstream `host` share one display selector.
+	it.each([
+		{ spawn: "pinned", switchTo: "literal" },
+		{ spawn: "literal", switchTo: "pinned" },
+	] as const)(
+		"fails a worker resolved to the $spawn model and switched to the $switchTo one",
+		async ({ spawn, switchTo }) => {
+			const selector = "openrouter/org/model@host";
+			const pinned = createMockModel({ provider: "openrouter", id: "org/model" });
+			// A mock declares no compat; pin it to upstream `host` the way an OpenRouter route does.
+			Object.assign(pinned, { compat: { openRouterRouting: { only: ["host"] } } });
+			const literal = createMockModel({ provider: "openrouter", id: "org/model@host" });
+			const [spawned, switched] = spawn === "pinned" ? [pinned, literal] : [literal, pinned];
+			const shown = {
+				pinned: 'openrouter/org/model pinned to upstream "host"',
+				literal: "openrouter/org/model@host",
+			};
+			const init = vi.spyOn(SessionManager.prototype, "appendSessionInit");
+			const result = await runWorker({
+				model: spawned,
+				settings: perCallSettings(spawned, { modelRoles: { review: selector } }),
+				perCallModel: selector,
+				setup: modelRegistry => {
+					modelRegistry.authStorage.keys.setRuntime("openrouter", "test-key");
+					vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [spawned]);
+					vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [spawned]);
+					const createAgentSession = sdk.createAgentSession;
+					vi.spyOn(sdk, "createAgentSession").mockImplementation(async created => {
+						const result = await createAgentSession(created);
+						await result.session.setModelTemporary(switched);
+						return result;
+					});
+				},
+			});
+			expect(pinned.calls).toHaveLength(0);
+			expect(literal.calls).toHaveLength(0);
+			expect(result.exitCode).not.toBe(0);
+			expect(failure(result)).toContain(
+				`Per-call model ${shown[spawn]} cannot run as ${shown[switchTo]}: a per-call subagent runs on its requested model only. ${POINTER}`,
+			);
+			// Revival restores the exact model, not whichever one the shared selector matches first.
+			expect(init.mock.calls[0]?.[0]).toMatchObject({
+				perCallModelIdentity: selector,
+				perCallModelExact:
+					spawn === "pinned"
+						? { provider: "openrouter", id: "org/model", upstream: "host" }
+						: { provider: "openrouter", id: "org/model@host" },
+			});
+		},
+	);
+
 	it("fails a per-call worker switched to another approved model before that model runs", async () => {
 		const model = createMockModel({ id: "requested-only", handler: () => ({ content: ["Requested answer."] }) });
 		const other = createMockModel({ id: "approved-other", handler: () => ({ content: ["Other answer."] }) });

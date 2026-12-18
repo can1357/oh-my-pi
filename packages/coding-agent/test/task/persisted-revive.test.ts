@@ -14,7 +14,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -728,6 +728,51 @@ describe("persisted subagent revival", () => {
 		const revived = await reviver(ref);
 		expect(`${revived.model?.provider}/${revived.model?.id}`).toBe(identity);
 		expect(revived.thinkingLevel).toBe(level);
+	});
+
+	// A literal `org/model@host` id and `org/model` pinned to upstream `host` share one display selector.
+	it("revives a per-call worker on its recorded pinned base, never the literal id sharing its selector", async () => {
+		discoverAgents();
+		const selector = "openrouter/org/model@host";
+		const [base, literal] = ["org/model", "org/model@host"].map(id =>
+			buildModel({
+				id,
+				name: id,
+				api: "openai-completions",
+				provider: "openrouter",
+				reasoning: false,
+				baseUrl: "https://openrouter.ai/api/v1",
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200000,
+				maxTokens: 8192,
+			}),
+		);
+		const created = stubCreate(options => ({ model: options?.model }));
+		const revive = (extra: InitContract) =>
+			revivePersisted(perCall(selector, Effort.Low, { agent: "task", resolvedModel: selector, ...extra }), {
+				settings: Settings.isolated({ modelRoles: { review: selector } }),
+				modelRegistry: stubRegistry([literal, base]),
+			});
+
+		const revived = await revive({
+			perCallModelExact: { provider: "openrouter", id: "org/model", upstream: "host" },
+		});
+		expect(revived.model).toMatchObject({ provider: "openrouter", id: "org/model" });
+		expect(getUpstreamPin(revived.model!)).toBe("host");
+		expect(dispatchCheck(created)(revived.model!)).toBeUndefined();
+		expect(() => dispatchCheck(created)(literal)).toThrow(
+			'Per-call model openrouter/org/model pinned to upstream "host" cannot run as openrouter/org/model@host',
+		);
+
+		// An older file recorded only the display selector, which names both models.
+		created.spy.mockClear();
+		const legacy = revive({});
+		await expect(legacy).rejects.toBeInstanceOf(PerCallModelError);
+		await expect(legacy).rejects.toThrow(
+			`its per-call model ${selector} names both an available model with that literal id and a base model pinned to that upstream`,
+		);
+		expect(created.spy).not.toHaveBeenCalled();
 	});
 
 	it("waits for pending background discovery before looking up a per-call worker's model", async () => {
