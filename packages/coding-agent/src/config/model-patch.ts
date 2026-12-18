@@ -239,6 +239,15 @@ export function mergeProviderRemoteCompactionConfig<TApi extends Api>(
 }
 
 /**
+ * Authored custom token limit: a positive finite count, or `null` when the
+ * model leaves its window or output cap unknown. Extensions type limits as
+ * numbers and use 0 for rows without token accounting.
+ */
+export function normalizeCustomTokenLimit(limit: number): number | null {
+	return Number.isFinite(limit) && limit > 0 ? limit : null;
+}
+
+/**
  * The patchable subset of `Model` fields shared by `modelOverrides` entries,
  * custom model definitions, and parsed custom-model overlays. `undefined`
  * always means "leave the base value alone".
@@ -307,8 +316,15 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		result.promptCache = patch.promptCache;
 		result.promptCacheConfig = patch.promptCache;
 	}
-	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
-	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
+	// A custom definition (`replace`) treats an explicit unknown limit as `null`,
+	// matching `finalizeCustomModel`; `merge` overrides keep the authored patch.
+	if (patch.contextWindow !== undefined) {
+		result.contextWindow =
+			transport === "replace" ? normalizeCustomTokenLimit(patch.contextWindow) : patch.contextWindow;
+	}
+	if (patch.maxTokens !== undefined) {
+		result.maxTokens = transport === "replace" ? normalizeCustomTokenLimit(patch.maxTokens) : patch.maxTokens;
+	}
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
 	if (patch.contextPromotionTarget !== undefined) result.contextPromotionTarget = patch.contextPromotionTarget;

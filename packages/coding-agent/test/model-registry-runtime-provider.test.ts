@@ -224,6 +224,47 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find("my-gateway", "gpt-image-2")).toMatchObject({ kind: "image" });
 	});
 
+	test("runtime provider rows with non-positive token limits keep unknown limits", async () => {
+		register(
+			"my-gateway",
+			runtime({
+				models: [
+					spec("static-zero-limits", { contextWindow: 0, maxTokens: 0 }),
+					spec("shared-zero-limits", { contextWindow: 0, maxTokens: 0 }),
+				],
+				fetchDynamicModels: async () => [
+					spec("zero-limits", { contextWindow: 0, maxTokens: 0 }),
+					spec("negative-context", { contextWindow: -1, maxTokens: 4096 }),
+					spec("negative-max-tokens", { contextWindow: 4096, maxTokens: -1 }),
+					spec("non-finite-limits", { contextWindow: Number.NaN, maxTokens: Number.POSITIVE_INFINITY }),
+					spec("shared-zero-limits", { contextWindow: 40000, maxTokens: 8000 }),
+					spec("gpt-image-zero", {
+						api: "openai-images",
+						input: ["text", "image"],
+						contextWindow: 0,
+						maxTokens: 0,
+					}),
+				],
+			}),
+		);
+		await registry.refreshRuntimeProviders("online");
+		expect(registry.find("my-gateway", "zero-limits")).toMatchObject({ contextWindow: null, maxTokens: null });
+		expect(registry.find("my-gateway", "negative-context")).toMatchObject({ contextWindow: null, maxTokens: 4096 });
+		expect(registry.find("my-gateway", "negative-max-tokens")).toMatchObject({
+			contextWindow: 4096,
+			maxTokens: null,
+		});
+		expect(registry.find("my-gateway", "non-finite-limits")).toMatchObject({ contextWindow: null, maxTokens: null });
+		expect(registry.find("my-gateway", "gpt-image-zero")).toMatchObject({
+			kind: "image",
+			contextWindow: null,
+			maxTokens: null,
+		});
+		// Static rows normalize as well, including one that replaces a discovered row with the same id.
+		expect(registry.find("my-gateway", "static-zero-limits")).toMatchObject({ contextWindow: null, maxTokens: null });
+		expect(registry.find("my-gateway", "shared-zero-limits")).toMatchObject({ contextWindow: null, maxTokens: null });
+	});
+
 	test("refreshRuntimeProviders refetches an extension catalog once it is past the TTL", async () => {
 		const served = ["old-model"];
 		register("ttl-gateway", runtime({ fetchDynamicModels: async () => served.map(id => spec(id)) }));
