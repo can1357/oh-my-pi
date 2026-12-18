@@ -18,7 +18,7 @@ function seedWorking(db: Database, id: string, content: string): void {
 	);
 }
 
-function seedVector(db: Database, id: string | null, model: string): void {
+function seedVector(db: Database, id: string | null, model: string | null): void {
 	db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[1,0,0,0]', ?)", [id, model]);
 }
 
@@ -81,6 +81,44 @@ describe("reconcileEmbeddingModel on store open", () => {
 		await memory.flushExtractions();
 		expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
 		expect(binaryVector(db)).toBeNull();
+	});
+
+	// If this regresses, a store whose vectors carry a model sorting after the active one, or none, is not seen as
+	// stamped by another model: its binary vector from the old model stays.
+	it.each([
+		["a model sorting after the active one", "zeta/embedder-v2"],
+		["no model", null],
+	] as const)("rebuilds vectors stamped with %s", async (_label, model) => {
+		using db = seedDb();
+		db.run("UPDATE episodic_memory SET binary_vector = ? WHERE id = 'ep-1'", [BINARY_VECTOR]);
+		for (const id of MEMORIES) seedVector(db, id, model);
+		using memory = open(db);
+		await memory.flushExtractions();
+		expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
+		expect(binaryVector(db)).toBeNull();
+	});
+
+	// If this regresses, every store open reads every stored vector to confirm they match the active model.
+	it("checks the stored vectors' model through an index on open", async () => {
+		using db = seedDb(NEW_MODEL);
+		const query = spyOn(db, "query");
+		let statements: string[];
+		try {
+			using memory = open(db);
+			await memory.flushExtractions();
+			statements = query.mock.calls.map(call => String(call[0]));
+		} finally {
+			query.mockRestore();
+		}
+		const plans = statements
+			.filter(sql => /\bFROM memory_embeddings WHERE model\b/.test(sql))
+			.flatMap(sql => {
+				using explain = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+				return (explain.all() as { detail: string }[]).map(row => row.detail);
+			});
+		expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
+		expect(plans.some(detail => detail.includes("INDEX idx_mem_emb_model"))).toBe(true);
+		expect(plans.filter(detail => /^SCAN memory_embeddings\b/.test(detail))).toEqual([]);
 	});
 
 	it("preserves updated embeddings and skips deleted memories when a rebuild commits", async () => {

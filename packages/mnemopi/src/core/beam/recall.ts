@@ -1465,17 +1465,42 @@ export function factRecall(beam: BeamMemoryState, query: string, topK = 30): Fac
 		}
 	}
 	if (matched.length === 0) {
+		// Substring fallback: facts whose subject, predicate or object is `LIKE '%token%'`, which folds ASCII case
+		// and reads `_` as any one character. The trigram index finds candidates for each run of three or more
+		// characters between `_`s. It also folds non-ASCII case, so the `LIKE` test on each candidate keeps exactly
+		// the rows a scan of `facts` keeps, in the rowid order that scan returns them. A token with no such run
+		// cannot be served by a trigram index: it reads the visible facts through the session (and scope) indexes,
+		// in rowid order.
+		const trigram = tableExists(beam, "fts_facts_trigram");
 		const seen = new Set<number>();
+		const visibility = factVisibilityWhere(beam, "facts");
 		for (const token of expandedTokens(query).slice(0, 6)) {
-			const visibility = factVisibilityWhere(beam, "");
-			const rows = queryAll(
-				beam,
-				`SELECT rowid
-				 FROM facts
-				 WHERE (subject LIKE ? OR predicate LIKE ? OR object LIKE ?) AND ${visibility.where}
-				 LIMIT ?`,
-				[`%${token}%`, `%${token}%`, `%${token}%`, ...visibility.params, topK],
-			);
+			const pattern = `%${token}%`;
+			const runs = trigram ? token.split("_").filter(run => [...run].length >= 3) : [];
+			const rows =
+				runs.length === 0
+					? queryAll(
+							beam,
+							`SELECT facts.rowid
+							 FROM facts
+							 WHERE (facts.subject LIKE ? OR facts.predicate LIKE ? OR facts.object LIKE ?)
+							   AND ${visibility.where}
+							 ORDER BY facts.rowid
+							 LIMIT ?`,
+							[pattern, pattern, pattern, ...visibility.params, topK],
+						)
+					: queryAll(
+							beam,
+							`SELECT facts.rowid
+							 FROM fts_facts_trigram
+							 JOIN facts ON facts.rowid = fts_facts_trigram.rowid
+							 WHERE fts_facts_trigram MATCH ?
+							   AND (facts.subject LIKE ? OR facts.predicate LIKE ? OR facts.object LIKE ?)
+							   AND ${visibility.where}
+							 ORDER BY fts_facts_trigram.rowid
+							 LIMIT ?`,
+							[runs.map(ftsPhrase).join(" AND "), pattern, pattern, pattern, ...visibility.params, topK],
+						);
 			for (const row of rows) {
 				const rowid = asNumber(row.rowid);
 				if (rowid > 0 && !seen.has(rowid)) {

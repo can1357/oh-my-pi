@@ -1,6 +1,7 @@
 import { beamState, owned } from "./helpers/Umnemopi1";
-import { afterEach, describe, expect, it } from "bun:test";
-import { recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import {
 	exportToDict,
 	forgetWorking,
@@ -383,5 +384,176 @@ describe("consolidated memory retirement", () => {
 
 		expect(() => memory.beam.invalidate(id)).toThrow("blocked episode retirement");
 		expect((await memory.recallEnhanced("orchid")).map(row => row.id)).toEqual([id]);
+	});
+});
+
+describe("reads by key", () => {
+	/** The query plan of each statement `act` sends to `beam.db` whose SQL matches `table`. */
+	function plansNaming(beam: BeamMemoryState, table: RegExp, act: () => void): string[] {
+		const spies = [spyOn(beam.db, "query"), spyOn(beam.db, "prepare"), spyOn(beam.db, "run")];
+		let statements: string[];
+		try {
+			act();
+			statements = spies.flatMap(spy => spy.mock.calls.map(call => String(call[0])));
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+		return statements
+			.filter(sql => table.test(sql) && !/^\s*(PRAGMA|EXPLAIN)/i.test(sql))
+			.flatMap(sql => {
+				// A cached EXPLAIN of a write stays open and blocks the next COMMIT.
+				using explain = beam.db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+				return (explain.all() as { detail: string }[]).map(row => row.detail);
+			});
+	}
+
+	// If this regresses, storing a memory reads every stored memory of its session to look for a duplicate.
+	it("looks a duplicate up by session and content opening through an index", () => {
+		const beam = makeState("session-a");
+		const id = remember(beam, "Orchid deploys from the violet branch");
+		let again = "";
+
+		const plans = plansNaming(beam, /\bworking_memory\b/, () => {
+			again = remember(beam, "Orchid deploys from the violet branch");
+		});
+
+		expect(again).toBe(id);
+		expect(plans).toContain("SEARCH working_memory USING INDEX idx_wm_session_content (session_id=? AND <expr>=?)");
+	});
+
+	// If this regresses, a memory sharing its first 100 characters with others is stored as a duplicate of one of
+	// them, or a duplicate resolves to a newer copy than the oldest.
+	it("finds the oldest exact copy among memories sharing a 100-character opening", () => {
+		const beam = makeState("session-a");
+		const opening = "Release checklist step ".padEnd(100, ".");
+		const insert = beam.db.prepare(
+			"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES (?, ?, ?, 'session-a')",
+		);
+		const timestamp = new Date().toISOString();
+		for (let i = 0; i < 50; i++) insert.run(`wm-${i}`, `${opening} item ${i}`, timestamp);
+		insert.run("wm-copy", `${opening} item 7`, timestamp);
+		insert.finalize();
+
+		expect(remember(beam, `${opening} item 7`)).toBe("wm-7");
+		expect(remember(beam, `${opening} item 50`)).not.toMatch(/^wm-/);
+		expect(remember(beam, opening)).not.toMatch(/^wm-/);
+	});
+
+	// If this regresses, invalidating a memory reads every episodic summary to find the ones built from it, or an
+	// existing store's summaries are no longer retired with their sources after the upgrade.
+	it("retires an existing store's summaries of a memory through an index once it opens", () => {
+		const beam = makeState("session-a");
+		// The schema a store had before summaries were linked to their sources.
+		for (const statement of [
+			"DROP TRIGGER IF EXISTS em_summary_ai",
+			"DROP TRIGGER IF EXISTS em_summary_au",
+			"DROP TRIGGER IF EXISTS em_summary_ad",
+			"DROP TABLE IF EXISTS episodic_summary_sources",
+		]) {
+			beam.db.run(statement);
+		}
+		remember(beam, "Orchid deploys from the violet branch", { memoryId: "wm-b" });
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, session_id, summary_of) VALUES ('ep-ab', 'Orchid notes', 'session-a', 'wm-a,wm-b'), ('ep-bb', 'Other notes', 'session-a', 'wm-bb')",
+		);
+
+		initBeam(beam.db);
+		const plans = plansNaming(beam, /\bepisodic_memory\b/, () => {
+			expect(invalidate(beam, "wm-b", "wm-b2")).toBe(true);
+		});
+
+		expect([get(beam, "ep-ab")?.superseded_by, get(beam, "ep-bb")?.superseded_by]).toEqual(["wm-b2", null]);
+		expect(plans.filter(detail => /^SCAN episodic_memory\b/.test(detail))).toEqual([]);
+	});
+
+	// If this regresses, invalidating a memory whose id holds no entry (only commas) reads every episodic
+	// summary, or no longer retires the summaries whose empty entries its id matches.
+	it("retires the summaries an id of commas matches through the link table", () => {
+		const beam = makeState("session-a");
+		remember(beam, "Orchid deploys from the violet branch", { memoryId: "," });
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, session_id, summary_of) VALUES ('ep-empty', 'Two empty entries', 'session-a', ',,')",
+		);
+
+		const plans = plansNaming(beam, /\bepisodic_memory\b/, () => {
+			expect(invalidate(beam, ",", "replacement")).toBe(true);
+		});
+
+		expect(get(beam, "ep-empty")?.superseded_by).toBe("replacement");
+		expect(plans.filter(detail => /^SCAN episodic_memory\b/.test(detail))).toEqual([]);
+	});
+
+	// If this regresses, forgetting a memory reads every row of each memoria table to drop the rows extracted from it.
+	it("drops the memoria rows extracted from a forgotten memory through indexes", () => {
+		const beam = makeState("session-a");
+		const id = remember(beam, "Alice prefers green tea");
+		const tables = [
+			"memoria_facts",
+			"memoria_instructions",
+			"memoria_kg",
+			"memoria_preferences",
+			"memoria_timelines",
+		];
+		for (const table of tables) {
+			beam.db.run(
+				`INSERT INTO ${table} (session_id, source_memory_id) VALUES ('session-a', ?), ('session-a', 'other')`,
+				[id],
+			);
+		}
+
+		const plans = plansNaming(beam, /\bmemoria_\w+/, () => {
+			expect(forgetWorking(beam, id)).toBe(true);
+		});
+
+		const left = tables.map(
+			table => beam.db.query<{ source_memory_id: string }, []>(`SELECT source_memory_id FROM ${table}`).all().length,
+		);
+		expect(left).toEqual([1, 1, 1, 1, 1]);
+		expect(plans.filter(detail => detail.startsWith("SCAN memoria_"))).toEqual([]);
+	});
+
+	// If this regresses, recalling facts by a word part of one or two letters reads every stored fact.
+	it("reads facts for a two-letter word part through the session index", () => {
+		const beam = makeState("session-a");
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-xy', 'session-a', 'team', 'ships', 'abxycd builds')",
+		);
+
+		const plans = plansNaming(beam, /\bfacts\b/, () => {
+			factRecall(beam, "xy", 5);
+		});
+
+		expect(plans.some(detail => /^SEARCH facts USING (COVERING )?INDEX idx_facts_session_id\b/.test(detail))).toBe(
+			true,
+		);
+		expect(plans.filter(detail => /^SCAN facts\b/.test(detail))).toEqual([]);
+	});
+
+	// If this regresses, recalling facts by a word part the word index cannot match reads every stored fact, or an
+	// existing store's facts are not found by word part after the upgrade.
+	it("recalls an existing store's facts by word part through the trigram index once it opens", () => {
+		const beam = makeState("session-a");
+		// The schema a store had before the trigram index.
+		for (const statement of [
+			"DROP TRIGGER IF EXISTS facts_trigram_ai",
+			"DROP TRIGGER IF EXISTS facts_trigram_ad",
+			"DROP TRIGGER IF EXISTS facts_trigram_au",
+			"DROP TABLE IF EXISTS fts_facts_trigram",
+		]) {
+			beam.db.run(statement);
+		}
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-rollout', 'session-a', 'team', 'runs', 'weekly rollouts'), ('fact-other', 'session-a', 'team', 'uses', 'tea')",
+		);
+
+		initBeam(beam.db);
+		let found: (string | undefined)[] = [];
+		const plans = plansNaming(beam, /\bfacts\b/, () => {
+			found = factRecall(beam, "rollout", 5).map(fact => fact.fact_id);
+		});
+
+		expect(found).toEqual(["fact-rollout"]);
+		expect(plans.some(detail => detail.includes("fts_facts_trigram"))).toBe(true);
+		expect(plans.filter(detail => /^SCAN facts\b/.test(detail))).toEqual([]);
 	});
 });
