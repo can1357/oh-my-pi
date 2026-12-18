@@ -474,6 +474,11 @@ function tokenRuns(line: string, layout: LineLayout): [number, number][] {
 	return runs;
 }
 
+/** Strip only ASCII-space padding from both ends of `text`; other whitespace (e.g. U+00A0) is cell content. */
+function trimAsciiSpaces(text: string): string {
+	return text.replace(/^ +| +$/g, "");
+}
+
 /**
  * The rows of a fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told apart without
  * moving a value out of its column. A boundary is a run of 2+ display columns blank on every row, so each row gets one
@@ -531,10 +536,10 @@ function alignedCells(block: readonly string[]): string[] | undefined {
 			const startIndex = indexAt(layouts[i], start);
 			const endIndex = indexAt(layouts[i], end);
 			if (startIndex === undefined || endIndex === undefined) return undefined;
-			row += `${line.slice(from, startIndex).trim()}|`;
+			row += `${trimAsciiSpaces(line.slice(from, startIndex))}|`;
 			from = endIndex;
 		}
-		rows.push(row + line.slice(from).trim());
+		rows.push(row + trimAsciiSpaces(line.slice(from)));
 	}
 	return rows;
 }

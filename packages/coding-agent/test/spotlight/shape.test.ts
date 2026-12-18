@@ -1258,6 +1258,22 @@ describe("spotlight shaping", () => {
 		expect(shown).not.toContain("aa|bb|cc|");
 	});
 
+	it("keeps Unicode whitespace inside a fixed-width cell instead of trimming it away", async () => {
+		// 42 rows of four 24-column fields; row 02's second cell starts with a non-breaking space and its last cell
+		// ends with one. The boundary mask counts U+00A0 as content, so both cells must keep it.
+		const row = (cells: string[]) => cells.map((c, k) => (k < cells.length - 1 ? c.padEnd(24) : c)).join("");
+		const table = Array.from({ length: 42 }, (_, i) => {
+			const id = String(i + 1).padStart(2, "0");
+			return row([id, i === 1 ? "\u00a0aa" : "aa", "bb", i === 1 ? "cc\u00a0" : "cc"]);
+		});
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("01|aa|bb|cc");
+		expect(shown).toContain("02|\u00a0aa|bb|cc\u00a0");
+		expect(shown).not.toContain("02|aa|bb|cc");
+	});
+
 	it("shows a :raw read exactly up to ~12k chars, and a wider multi-line one as its verbatim head with the range that reads on", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
 		const state = newShapeState();
