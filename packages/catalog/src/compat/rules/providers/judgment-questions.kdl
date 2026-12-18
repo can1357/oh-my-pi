@@ -16,9 +16,9 @@
 // Not isolatable: openjev-sglang (github.com/ekzhang/openjev-sglang) caps at
 // 64 but answers as `jev-latest` or its upstream model name, the same ids as
 // hosted jev; the hosted cap of 32 below stays under it.
-on-api "typesafe" "openrouter-decisions" {
+on-api "typesafe" "openrouter-decisions" "stencil-systemone" {
 	// Hosted jev (TypeSafe, and the same backend behind OpenRouter Decisions,
-	// Command Code and OpenCode Zen) answers HTTP 400 `questions must map 1
+	// Stencil Cloud, Command Code and OpenCode Zen) answers HTTP 400 `questions must map 1
 	// through 32 ids to typed questions` above 32 questions, observed since
 	// 2026-10-01 despite docs.typesafe.ai/models citing only a 64k-token budget.
 	models "jev*" "*/jev*" {

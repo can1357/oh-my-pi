@@ -161,18 +161,26 @@ describe("LoopWatchdog", () => {
 		expect(h.warn.mock.calls).toEqual(stalled ? [warning(82_391, "unknown", { cpuMs })] : []);
 	});
 
-	test("reads CPU time once per healthy tick and only for suspension-length stall queries", () => {
-		const cpuNow = vi.fn(() => 0);
+	test("bounds healthy CPU reads per second and excludes prior windows from stall accounting", () => {
+		let cpu = 0;
+		const cpuNow = vi.fn(() => cpu);
 		const h = harness({ intervalMs: 100, thresholdMs: 100, sleepMs: 10_000, cpuNow });
 		h.wd.start();
-		for (let time = 100; time <= 500; time += 100) h.tick(time);
-		expect(cpuNow).toHaveBeenCalledTimes(6);
-		h.setNow(1500);
+		const seconds = 3;
+		for (let time = 100; time <= seconds * 1000; time += 100) {
+			cpu += 50;
+			h.tick(time);
+		}
+		expect(cpuNow.mock.calls.length).toBeLessThanOrEqual(1 + seconds);
+		cpuNow.mockClear();
+		cpu += 300;
+		h.setNow(3500);
 		expect(h.wd.isStalled()).toBe(true);
-		expect(cpuNow).toHaveBeenCalledTimes(6);
-		h.setNow(50_000);
+		expect(cpuNow).not.toHaveBeenCalled();
+		h.tick(3500);
+		expect(h.warn.mock.calls).toEqual([warning(400, "unknown", { cpuMs: 300 })]);
+		h.setNow(20_000);
 		expect(h.wd.isStalled()).toBe(false);
-		expect(cpuNow).toHaveBeenCalledTimes(7);
 	});
 });
 

@@ -1258,10 +1258,26 @@ describe("spotlight shaping", () => {
 		expect(shown).not.toContain("aa|bb|cc|");
 	});
 
-	it("shapes wide multi-line local :raw reads via window without capping line width, while narrow retries stay whole", async () => {
+	it("shows a :raw read exactly up to ~12k chars, and a wider multi-line one as its verbatim head with the range that reads on", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
 		const state = newShapeState();
-		const first = await shape(
+		// 20 rows of ~480 chars: past the ~3k a picked range stays whole up to, still exact under `:raw`.
+		const rows = lines.slice(40, 60);
+		const exact = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:41-60:raw",
+				raw: true,
+				text: rows.join("\n"),
+				read: { path: "src/wide.ts", lines: rows, shown: rows, firstLine: 41, selected: true },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: 0.1 },
+		);
+		expect(exact.text).toBe(rows.join("\n"));
+		expect(exact.steps).toEqual(["none"]);
+
+		const head = await shape(
 			{
 				tool: "read",
 				path: "src/wide.ts:raw",
@@ -1270,28 +1286,13 @@ describe("spotlight shaping", () => {
 				read: { path: "src/wide.ts", lines, shown: lines, firstLine: 1, selected: false },
 				cwd: "/nonexistent",
 			},
-			{ state, rank: item => (item.includes("row 42") ? 1 : 0.05) },
-		);
-		expect(first.steps).toEqual(["window"]);
-		expect(first.text).toContain(lines[42]);
-		expect(first.text).not.toContain("chars: line");
-		expect(first.text.length).toBeLessThan(lines.join("\n").length / 4);
-
-		// A narrow `:raw` retry bringing back hidden lines (≤12k chars) comes back whole.
-		const retryLines = lines.slice(60, 75);
-		const retry = await shape(
-			{
-				tool: "read",
-				path: "src/wide.ts:61-75:raw",
-				raw: true,
-				text: retryLines.join("\n"),
-				read: { path: "src/wide.ts", lines: retryLines, shown: retryLines, firstLine: 61, selected: true },
-				cwd: "/nonexistent",
-			},
 			{ state, rank: 0.1 },
 		);
-		expect(retry.text).toBe(retryLines.join("\n"));
-		expect(retry.steps).toEqual(["none"]);
+		// 24 rows fit in 12k chars (4,789 for rows 0-9, 481 each after); the next 24 fit again.
+		expect(head.steps).toEqual(["raw-truncated"]);
+		expect(head.text).toBe(
+			`${lines.slice(0, 24).join("\n")}\n[:raw truncated at 12000 chars: lines 1-24 of 1-120 shown verbatim. Read on with src/wide.ts:25-48:raw.]`,
+		);
 	});
 
 	it("keeps skills and instruction docs whole on first load and collapses them as seen when reloaded", async () => {
