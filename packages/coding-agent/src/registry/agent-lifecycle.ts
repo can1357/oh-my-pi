@@ -178,6 +178,8 @@ export interface AgentReleaseOptions {
 	tombstone?: boolean;
 	/** Forwarded to the live session's dispose (e.g. the reason its `session_exit` record carries). */
 	dispose?: AgentSessionDisposeOptions;
+	/** Signal handed to the session dispose/onRelease instead of the shared teardown signal. */
+	signal?: AbortSignal;
 }
 
 /** Public surface of the process-global agent lifecycle, implemented locally on main and by a proxy in workers. */
@@ -811,13 +813,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// dispose the captured session, even when tombstone persistence fails.
 			if (live) {
 				try {
-					await live.dispose(options?.dispose, this.#teardown.signal);
+					await live.dispose(options?.dispose, options?.signal ?? this.#teardown.signal);
 				} catch (error) {
 					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
 				}
 			}
 			try {
-				await onRelease?.(this.#teardown.signal);
+				await onRelease?.(options?.signal ?? this.#teardown.signal);
 			} catch (error) {
 				logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
 					id,
@@ -865,6 +867,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// the shared teardown signal other sessions' agents are still using, so only a full
 		// dispose arms it.
 		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
+		// A scoped release aborts only its own signal at the deadline, releasing worker
+		// holds without cancelling other sessions' agents sharing #teardown.
+		const scopedTeardown = rootSessionIds === undefined ? undefined : new AbortController();
+		if (scopedTeardown) deadline.addEventListener("abort", () => scopedTeardown.abort(), { once: true });
 		if (rootSessionIds === undefined) {
 			this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
 			deadline.addEventListener(
@@ -882,10 +888,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// An in-flight removal already owns this ref's teardown. Wait for it:
 				// returning here would let the caller dispose shared kernels/MCP/LSP
 				// while the worker's dispose/onRelease are still running.
+				const scopedOptions: AgentReleaseOptions | undefined = scopedTeardown
+					? { ...(ref.status === "running" ? cutOff : undefined), signal: scopedTeardown.signal }
+					: ref.status === "running"
+						? cutOff
+						: undefined;
 				const release =
-					fence?.removals && fence.promise
-						? fence.promise
-						: this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
+					fence?.removals && fence.promise ? fence.promise : this.release(id, ref, scopedOptions).then(() => {});
 				try {
 					await untilAborted(deadline, () => release);
 				} catch (error) {

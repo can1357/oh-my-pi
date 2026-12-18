@@ -39,6 +39,9 @@
 - Resuming or switching to a session recorded under a symlink spelling of the same directory (e.g. `/tmp/x` vs `/private/tmp/x`) no longer rejects the switch or adopts the recorded spelling, so a second ACP `session/load`/`session/resume` with that cwd keeps working ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), ported from [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria))
 - Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
 
+### Fixed
+- Closing an SDK session no longer shuts down subagents owned by another session in the same process ([#21817](https://github.com/can1357/oh-my-pi/pull/21817) by [@jchanghong023](https://github.com/jchanghong023)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
@@ -54,8 +57,6 @@
 - MCP servers above `mcp.namespaceThreshold` (12 tools by default) now expose a single `mcp-<server>` Bash command with subcommands and a server namespace in eval, instead of one command per tool. Tools are grouped by name prefix, with documentation available on demand.
 
 ### Fixed
-- Closing an SDK session no longer shuts down subagents owned by another session in the same process ([#21817](https://github.com/can1357/oh-my-pi/pull/21817) by [@jchanghong023](https://github.com/jchanghong023)).
-
 - Spotlight no longer sends dummy ranking requests to check access or warm up. If Stencil Cloud rejects a ranking request because your omp pass is missing, you’re out of credit, or your plan is past due, Spotlight shows the reason once and pauses requests for a few hours.
 - Fixed unintended edits when a model quotes an edit payload from a file, webpage, or message. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that emit tool calls as text and is disabled when `tools.textToolCalls` is off.
 
