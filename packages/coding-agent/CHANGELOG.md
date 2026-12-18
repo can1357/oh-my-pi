@@ -4,7 +4,7 @@
 
 ### Added
 
-- Group chat aliases for the same model under one `modelRoles` alias with a percentage of each provider's plan. omp balances on fresh or cold caches and follows the fallback chain when all reported allocations are spent.
+- Group chat aliases for the same model under one `modelRoles` alias with a percentage of each provider's plan. omp balances on fresh or cold caches and follows the fallback chain when all reported allocations are spent ([#23352](https://github.com/can1357/oh-my-pi/pull/23352) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 - RPC `get_state` reports whether the advisor is on (`advisorEnabled`) and lists each advisor with its status and model (`advisors`), so clients can show an advisor that settings turn on by default; an entry with `model` has a live runtime attached ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can switch plan mode with `/plan on`, `/plan off` and `/plan <task>`, read it as `planModeEnabled` in `get_state`, and approve plans through an approval select that names the plan file. ACP clients can also switch plan mode with `/plan` ([#23176](https://github.com/can1357/oh-my-pi/pull/23176) by [@pasquale95](https://github.com/pasquale95))
