@@ -52,6 +52,16 @@ describe("LocalProtocolHandler", () => {
 		expect(await router.locate("local://missing.json", context())).toBeNull();
 	});
 
+	it("keeps percent-encoded filenames distinct from decoded names", async () => {
+		const opts = options();
+		await Bun.write(tmp.join("local", "a b.txt"), "space file");
+		await Bun.write(tmp.join("local", "a%20b.txt"), "percent file");
+		expect((await router.resolve("local://a%2520b.txt", context())).content).toBe("percent file");
+		expect(resolveLocalUrlToPath("local://a%2520b.txt", opts)).toBe(tmp.join("local", "a%20b.txt"));
+		expect((await router.resolve("local://a%20b.txt", context())).content).toBe("space file");
+		expect(resolveLocalUrlToPath("local://a%252Fb.txt", opts)).toBe(tmp.join("local", "a%2Fb.txt"));
+	});
+
 	it("blocks plain and encoded path traversal", async () => {
 		for (const segment of ["..", "%2E%2E"]) {
 			await expect(router.resolve(`local://${segment}/secret.txt`, context())).rejects.toThrow(
