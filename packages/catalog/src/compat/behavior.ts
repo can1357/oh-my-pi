@@ -42,14 +42,13 @@ export function cursorModelParameters(model: string): readonly { id: string; val
 
 /**
  * The catalog-declared quota scope or display tier for a provider model id.
- * Exact authored memberships win; provider-authored substring fallbacks
- * preserve quota semantics for newly discovered ids.
+ * Match tier ids and anchored globs in declaration order before substring fallbacks.
  */
 export function quotaTierFor(provider: string, model: string): string | undefined {
 	const rule = behavior.quotaTiers.find(candidate => candidate.provider === provider);
 	if (!rule) return undefined;
 	for (const tier of rule.tiers) {
-		if (tier.models.includes(model)) return tier.label;
+		if (tier.models.some(pattern => globMatch(pattern, model))) return tier.label;
 	}
 	for (const fallback of rule.fallbacks) {
 		if (model.includes(fallback.substring)) return fallback.label;

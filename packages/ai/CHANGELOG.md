@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp usage` shows OpenRouter's daily free requests. Usage-aware fallback applies this limit only to free models.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
