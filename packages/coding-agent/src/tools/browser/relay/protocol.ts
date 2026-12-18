@@ -110,9 +110,13 @@ export const CANCELLED_RELEASE_POINT = -7919;
 /** What a relay `overlay` RPC asks of a tab's page overlay. */
 export type OverlayAction = "mount" | "unmount" | "hide" | "show";
 
-/** Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to `Input.dispatchMouseEvent`. */
+/**
+ * Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to
+ * `Input.dispatchMouseEvent`, and a move's `buttons` is the pressed-buttons mask it was sent with, if any.
+ */
 export type OverlayInput =
-	| { kind: "move" | "release" | "wheel"; x: number; y: number }
+	| { kind: "move"; x: number; y: number; buttons?: number }
+	| { kind: "release" | "wheel"; x: number; y: number }
 	| {
 			kind: "press";
 			x: number;
