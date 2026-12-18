@@ -136,11 +136,95 @@ describe("error-id classification", () => {
 		"Upstream stream ended before terminal chunk",
 		"Client network socket disconnected before secure TLS connection was established",
 		"EPROTO: The TLS handshake failed. Does the server speak TLS on this port?",
+		'Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusServiceRestart and reason = "")',
+		"codex websocket: failed to get reader: received close frame: status = StatusTryAgainLater",
+		"ChatGPT: connection lost mid-reply (codex websocket: failed to get reader: failed to read frame header: local error: tls: bad record MAC)",
+		"Codex: connection lost mid-reply (codex websocket: failed to get reader: failed to read frame header: EOF)",
+		"ChatGPT: connection lost mid-reply (read tcp 10.0.0.1:54321->10.0.0.2:443: connection reset by peer)",
+		"codex websocket: failed to get reader: received close frame: status = StatusAbnormalClosure",
+		"Codex websocket transport error: websocket closed (1001)",
+		"Codex websocket transport error: websocket closed (1006)",
+		"Codex websocket transport error: websocket closed (1011)",
+		"Codex websocket transport error: websocket closed (1012)",
+		"Codex websocket transport error: websocket closed (1013)",
+		"local error: tls: bad record MAC",
+		"stream error: stream ID 7; INTERNAL_ERROR; received from peer",
+		"http2: server sent GOAWAY",
+		"read ECONNRESET",
+		"write EPIPE: broken pipe",
+		"error reading a body from connection",
+		"httpcore.RemoteProtocolError: peer closed connection",
+		"Response payload is not completed",
+		"UND_ERR_SOCKET: other side closed",
 	])("classifies statusless stream-drop families as transient + retryable on both paths: %s", errorMessage => {
 		const id = AIError.classifyMessage(message({ errorMessage }));
 		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
 		expect(AIError.retriable(id)).toBe(true);
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
+	});
+
+	it("classifies context deadline exceeded as timeout + transient", () => {
+		const errorMessage = "Post https://api.openai.com/v1/responses: context deadline exceeded";
+		const id = AIError.classifyMessage(message({ errorMessage }));
+		expect(AIError.is(id, AIError.Flag.Timeout)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
+	});
+
+	it.each([
+		"Codex websocket transport error: websocket closed (1000)",
+		"Codex websocket transport error: websocket closed (1008)",
+		"Codex: connection lost mid-reply (websocket closed (1008))",
+		"Codex: connection lost mid-reply (websocket closed (1000))",
+		"Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation)",
+		'Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation and reason = "connection reset by peer")',
+		'Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusNormalClosure and reason = "unexpected EOF")',
+		"Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusNormalClosure)",
+		"ChatGPT: connection lost mid-reply (401 Unauthorized)",
+	])("does not infer a retry from a normal, policy, or auth close: %s", errorMessage => {
+		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage })))).toBe(false);
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(false);
+		expect(AIError.isTransientStreamDropError(errorMessage)).toBe(false);
+	});
+
+	it("keeps peer HTTP/2 CANCEL stream resets non-retryable while retrying INTERNAL_ERROR and REFUSED_STREAM", () => {
+		const cancelled = "stream error: stream ID 5; CANCEL; received from peer";
+		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage: cancelled })))).toBe(false);
+		expect(AIError.isProviderRetryableError(new Error(cancelled))).toBe(false);
+		expect(AIError.isTransientStreamDropError(cancelled)).toBe(false);
+
+		for (const retryable of [
+			"stream error: stream ID 5; INTERNAL_ERROR; received from peer",
+			"stream error: stream ID 5; REFUSED_STREAM; received from peer",
+		]) {
+			expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage: retryable })))).toBe(true);
+			expect(AIError.isProviderRetryableError(new Error(retryable))).toBe(true);
+			expect(AIError.isTransientStreamDropError(retryable)).toBe(true);
+		}
+	});
+
+	it("matches live ProviderResponseError incomplete-stream instances without accepting plain objects", () => {
+		expect(
+			AIError.isTransientStreamDropError(
+				new AIError.ProviderResponseError("custom truncated stream", { kind: "incomplete-stream" }),
+			),
+		).toBe(true);
+		expect(
+			AIError.isTransientStreamDropError({
+				name: "ProviderResponseError",
+				kind: "incomplete-stream",
+				message: "custom truncated stream",
+			}),
+		).toBe(false);
+	});
+
+	it("keeps TLS wire-drop phrases on a terminal 4xx terminal", () => {
+		const errorMessage = "400 Bad Request: local error: tls: bad record MAC";
+		const id = AIError.classifyMessage(message({ errorStatus: 400, errorMessage }));
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
+		expect(AIError.retriable(id)).toBe(false);
+		expect(AIError.isProviderRetryableError(new AIError.ProviderHttpError(errorMessage, 400))).toBe(false);
 	});
 
 	it("does not retry a TLS handshake that completed without negotiating HTTP/2", () => {
