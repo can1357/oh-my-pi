@@ -5,6 +5,7 @@
 ### Changed
 
 - Live voice sessions now hold delegated results, progress and agent updates while you speak, judged from partial transcripts as they arrive, and send them in order once your turn has ended (15 s at most), so the voice answers you instead of reading a result over you. Updates also wait until the voice has stopped speaking. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once. Route switches now also send a held answer as an update and drop control results of the old media, with or without the hold ([#22382](https://github.com/can1357/oh-my-pi/pull/22382) by [@svnscha](https://github.com/svnscha))
+- Updates relayed to the voice during a `/live` call now arrive as a session notice rather than caller speech, and name the agent that messaged the session only when that one agent alone fed the update ([#23747](https://github.com/can1357/oh-my-pi/pull/23747) by [@svnscha](https://github.com/svnscha))
 
 ### Fixed
 

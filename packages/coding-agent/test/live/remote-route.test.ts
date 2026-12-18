@@ -827,6 +827,45 @@ describe("context held while the user speaks across a route switch", () => {
 		await call.controller.stop();
 	});
 
+	test("an answer held across a switch reaches the new call as an update, and a streaming peer reply behind it keeps its label", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		const draft = assistant("Fixed on main.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		call.emit({
+			type: "message_end",
+			message: {
+				role: "custom",
+				customType: "irc:incoming",
+				content: "ping",
+				display: true,
+				attribution: "agent",
+				details: { from: "peer-b", fromLabel: "Agent B" },
+				timestamp: 1,
+			},
+		} as AgentSessionEvent);
+		const reply = assistant("Reply to B.");
+		call.emit({ type: "message_start", message: reply });
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		call.emit({ type: "message_end", message: reply });
+		call.emit({ type: "agent_end", messages: [draft, reply] });
+		await settle();
+		// The held answer goes first and carries no label; the reply that streamed across the switch follows it.
+		const sent = contexts(call.transports[1]?.sent);
+		expect(sent).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+			["session.context.append", undefined, expect.stringContaining("after a message from Agent B")],
+		]);
+		expect(sent[0]?.[2]).not.toContain("after a message from");
+		expect(sent[1]?.[2]).toContain("Reply to B.");
+		await call.controller.stop();
+	});
+
 	test("requests of two media that both close keep their own held answers even when they reuse an id", async () => {
 		const call = await startRoutedCall(HOST);
 		const gate1 = call.deferNextConnect();
