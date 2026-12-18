@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
 import { OUTPUT_RELEASE_MS } from "@oh-my-pi/pi-coding-agent/live/output-activity";
@@ -74,6 +75,7 @@ async function startCall(
 	const controlCalls: string[] = [];
 	let busy = false;
 	let runActive = false;
+	let previewOpen = false;
 	const awaitedSends: { done: () => boolean; resolve: () => void }[] = [];
 	/** `graceful` of each transport close: a graceful one collects the call's final usage. */
 	const closes: boolean[] = [];
@@ -118,6 +120,7 @@ async function startCall(
 		get isRunActive() {
 			return runActive;
 		},
+		peekPendingInvoker: () => (previewOpen ? () => undefined : undefined),
 		sessionManager: { appendCustomEntry: () => "" },
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			emit = listener;
@@ -198,6 +201,10 @@ async function startCall(
 		emit: (event: AgentSessionEvent) => emit!(event),
 		/** Options the call opened its transport with. */
 		transportOptions: () => transportOptions,
+		/** Whether a tool preview still awaits its resolve or reject. */
+		setPreviewOpen: (value: boolean) => {
+			previewOpen = value;
+		},
 		/** Whether the coding agent is mid-run when the next request arrives. */
 		setBusy: (value: boolean) => {
 			busy = value;
@@ -276,6 +283,503 @@ describe("live answer delivery", () => {
 		expect(finals).toEqual([
 			["d1", expect.stringContaining("Which port should it use?")],
 			["d2", expect.stringContaining("Still here; which port?")],
+		]);
+	});
+});
+
+describe("live answers to input injected mid-run", () => {
+	/** One entry per frame sent, in order: its kind, the delegation it belongs to, and its text. */
+	const wire = (sent: SentMessage[]) =>
+		sent
+			.filter(message => message.type !== "session.close")
+			.map(message => {
+				const kind = message.type === "session.context.append" ? "update" : (message.channel ?? "final");
+				return [kind, message.delegation_item_id ?? "-", message.content?.[0]?.text];
+			});
+	/** Lets frames still queued behind the awaited ones go out, so a negative assertion can fail. */
+	const settle = () => Bun.sleep(0);
+	/** What the coordinator receives when another agent messages it. */
+	const peerMessage = (text: string): AgentMessage => ({
+		role: "custom",
+		customType: "irc:incoming",
+		content: text,
+		display: true,
+		attribution: "agent",
+		timestamp: ++clock,
+	});
+	/** A prompt the user typed while the run was streaming. */
+	const steer = (text: string): AgentMessage => {
+		const message = { role: "user", content: text, attribution: "user", steering: true, timestamp: ++clock };
+		return message as AgentMessage;
+	};
+	/** A prompt queued as a follow-up: independent input, not a steer of the running request. */
+	const followUp = (text: string): AgentMessage => ({
+		role: "user",
+		content: text,
+		attribution: "user",
+		timestamp: ++clock,
+	});
+	const inject = (call: { emit: (event: AgentSessionEvent) => void }, message: AgentMessage) => {
+		call.emit({ type: "message_start", message });
+		call.emit({ type: "message_end", message });
+	};
+	const paused = (message: AssistantMessage): AssistantMessage => ({
+		...message,
+		stopDetails: { type: "pause_turn" },
+	});
+
+	test("a second final message after a peer's message is an update sent after the answer", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the deploy status");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The deploy finished cleanly.");
+		call.answer(answer);
+		const peer = peerMessage("Worker B reports: cache warmed.");
+		inject(call, peer);
+		const status = assistant("Noted, the cache is warm.");
+		call.answer(status);
+		call.emit({ type: "agent_end", messages: [answer, peer, status] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The deploy finished cleanly.")],
+			["update", "-", expect.stringContaining("Noted, the cache is warm.")],
+		]);
+	});
+
+	test("a short status sentence after the answer does not replace it", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Summarise the migration plan");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The plan has three steps: schema, backfill, cutover.");
+		const status = assistant("Waiting on the other agents.");
+		call.answer(answer);
+		call.answer(status);
+		call.emit({ type: "agent_end", messages: [answer, status] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("three steps")],
+			["update", "-", expect.stringContaining("Waiting on the other agents.")],
+		]);
+	});
+
+	test("a reply to the user steering the run is an update; the first answer stays (accepted tradeoff)", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Summarise the migration plan");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The plan has three steps.");
+		call.answer(answer);
+		const typed = steer("Only the first step, please.");
+		inject(call, typed);
+		const refined = assistant("Step one is the schema change.");
+		call.answer(refined);
+		call.emit({ type: "agent_end", messages: [answer, typed, refined] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The plan has three steps.")],
+			["update", "-", expect.stringContaining("Step one is the schema change.")],
+		]);
+	});
+
+	test("a queued follow-up reply is an update; the first answer stays", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Summarise the migration plan");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The plan has three steps.");
+		call.answer(answer);
+		inject(call, followUp("Unrelated: what is the weather?"));
+		const other = assistant("Sunny.");
+		call.answer(other);
+		call.emit({ type: "agent_end", messages: [answer, other] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The plan has three steps.")],
+			["update", "-", expect.stringContaining("Sunny.")],
+		]);
+	});
+
+	test("a progress message of a paused turn is not the answer or an update", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Scan the repo");
+		call.emit({ type: "agent_start" });
+		const progress = paused(assistant("Scanning the repo first."));
+		const done = assistant("All done, nothing found.");
+		call.answer(progress);
+		call.answer(done);
+		call.emit({ type: "agent_end", messages: [progress, done] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["commentary", "d1", "Scanning the repo first."],
+			["final", "d1", expect.stringContaining("All done, nothing found.")],
+		]);
+	});
+
+	test("an answer the session redoes after a pause stays the answer, the redo follows as an update", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Summarise the migration plan");
+		call.emit({ type: "agent_start" });
+		const first = assistant("The plan is cut o", "length");
+		call.answer(first);
+		call.emit({ type: "agent_pause", messages: [first], yielded: false, awaiting: false });
+		const redo = assistant("The plan has three steps.");
+		call.answer(redo);
+		call.emit({ type: "agent_end", messages: [first, redo] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The plan is cut o")],
+			["update", "-", expect.stringContaining("The plan has three steps.")],
+		]);
+	});
+
+	test("an answer kept across a pause goes out when the next request's reply starts", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Summarise the migration plan");
+		call.emit({ type: "agent_start" });
+		const first = assistant("The plan has three steps.");
+		call.answer(first);
+		call.emit({ type: "agent_pause", messages: [first], yielded: false, awaiting: false });
+		call.setBusy(true);
+		call.delegate("d2", "And the rollback plan?");
+		const reply = assistant("Rollback is one command.");
+		call.answer(reply);
+		call.emit({ type: "agent_end", messages: [first, reply] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The plan has three steps.")],
+			["final", "d2", expect.stringContaining("Rollback is one command.")],
+		]);
+	});
+
+	test("a later message before a pause and the redo after it are both updates after the first answer", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the deploy status");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The deploy finished cleanly.");
+		call.answer(answer);
+		const peer = peerMessage("Worker B reports: cache warmed.");
+		inject(call, peer);
+		const blocked = assistant("Draft status a stop hook blocks.");
+		call.answer(blocked);
+		call.emit({ type: "agent_pause", messages: [answer, peer, blocked], yielded: false, awaiting: false });
+		const redo = assistant("Cache is warm.");
+		call.answer(redo);
+		call.emit({ type: "agent_end", messages: [answer, peer, blocked, redo] });
+		await call.sends(3);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The deploy finished cleanly.")],
+			["update", "-", expect.stringContaining("Draft status a stop hook blocks.")],
+			["update", "-", expect.stringContaining("Cache is warm.")],
+		]);
+	});
+
+	test("an answer kept across a pause whose continuation never starts is delivered at the run's end", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Summarise the migration plan");
+		call.emit({ type: "agent_start" });
+		const draft = assistant("The plan has three steps.");
+		call.answer(draft);
+		call.emit({ type: "agent_pause", messages: [draft], yielded: false, awaiting: false });
+		call.emit({ type: "agent_end", messages: [draft] });
+		call.delegate("d2", "Which port?");
+		call.emit({ type: "agent_start" });
+		const port = assistant("Port 8080.");
+		call.answer(port);
+		call.emit({ type: "agent_end", messages: [port] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The plan has three steps.")],
+			["final", "d2", expect.stringContaining("Port 8080.")],
+		]);
+	});
+
+	test("a failed attempt the loop retries is never an answer", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Scan the repo");
+		call.emit({ type: "agent_start" });
+		const failed = assistant("<|channel|>garbled protocol text", "error");
+		const clean = assistant("Nothing found.");
+		call.answer(failed);
+		call.answer(clean);
+		call.emit({ type: "agent_end", messages: [clean] });
+		await call.sends(1);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([["final", "d1", expect.stringContaining("Nothing found.")]]);
+	});
+
+	test("progress left at the end of a run is not repeated as the answer", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Scan the repo");
+		call.emit({ type: "agent_start" });
+		const progress = paused(assistant("Still scanning."));
+		call.answer(progress);
+		call.emit({ type: "agent_end", messages: [progress] });
+		call.delegate("d2", "Which port?");
+		call.emit({ type: "agent_start" });
+		const port = assistant("Port 8080.");
+		call.answer(port);
+		call.emit({ type: "agent_end", messages: [port] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["commentary", "d1", "Still scanning."],
+			["final", "d2", expect.stringContaining("Port 8080.")],
+		]);
+	});
+
+	test("a tool call Cursor already ran does not make the message progress", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Which port?");
+		call.emit({ type: "agent_start" });
+		const part = { type: "toolCall", id: "c1", name: "read", arguments: {} };
+		Object.defineProperty(part, kCursorExecResolved, { value: true });
+		const answer = assistant("Port 8080.");
+		answer.content.push(part as AssistantMessage["content"][number]);
+		call.answer(answer);
+		call.emit({ type: "agent_end", messages: [answer] });
+		await call.sends(1);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([["final", "d1", expect.stringContaining("Port 8080.")]]);
+	});
+
+	test("a pause that retries an empty attempt leaves the held answer alone", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the deploy status");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The deploy finished cleanly.");
+		call.answer(answer);
+		const typed = followUp("Anything else?");
+		inject(call, typed);
+		const empty = assistant("");
+		call.answer(empty);
+		call.emit({ type: "agent_pause", messages: [answer, typed, empty], yielded: false, awaiting: false });
+		const retried = assistant("No, that is all.");
+		call.answer(retried);
+		call.emit({ type: "agent_end", messages: [answer, typed, empty, retried] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The deploy finished cleanly.")],
+			["update", "-", expect.stringContaining("No, that is all.")],
+		]);
+	});
+
+	test("without a request, a stalled stream's kept text and its continuation are both told", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		const first = assistant("Here is the first half of the answ", "error");
+		const rest = assistant("er, and the second half.");
+		call.answer(first);
+		call.answer(rest);
+		call.emit({ type: "agent_end", messages: [first, rest] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["update", "-", expect.stringContaining("first half of the answ")],
+			["update", "-", expect.stringContaining("second half.")],
+		]);
+	});
+
+	test("text-only stop while a tool preview is open is progress; the answer comes after the forced resolve", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Rename the helper");
+		call.emit({ type: "agent_start" });
+		call.setPreviewOpen(true);
+		call.answer(assistant("I'll get to it later."));
+		call.setPreviewOpen(false);
+		const done = assistant("Renamed it.");
+		call.answer(done);
+		call.emit({ type: "agent_end", messages: [done] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["commentary", "d1", "I'll get to it later."],
+			["final", "d1", expect.stringContaining("Renamed it.")],
+		]);
+	});
+
+	test("text left over when the loop gives up on an open preview is still delivered", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Rename the helper");
+		call.emit({ type: "agent_start" });
+		call.setPreviewOpen(true);
+		const later = assistant("I'll get to it later.");
+		call.answer(later);
+		call.emit({ type: "agent_end", messages: [later] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["commentary", "d1", "I'll get to it later."],
+			["final", "d1", expect.stringContaining("I'll get to it later.")],
+		]);
+	});
+
+	test("a pause the model yields at still delivers the answer at once", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Run the suite");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("Started the suite.");
+		call.answer(answer);
+		call.emit({ type: "agent_pause", messages: [answer], yielded: true, awaiting: true });
+		await call.sends(1);
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([["final", "d1", expect.stringContaining("Started the suite.")]]);
+	});
+
+	test("a continuation for an unrelated notice or queued follow-up still delivers the answer", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Run the suite");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The suite passed.");
+		call.answer(answer);
+		// The session reminds the model of leftover processes; the answer it gave stays valid.
+		call.emit({ type: "agent_pause", messages: [answer], yielded: false, awaiting: false });
+		const reply = assistant("Two dev servers are still running.");
+		call.answer(reply);
+		call.emit({ type: "agent_end", messages: [answer, reply] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The suite passed.")],
+			["update", "-", expect.stringContaining("Two dev servers are still running.")],
+		]);
+	});
+
+	test("a terminal failed attempt with partial text is never sent from the end snapshot", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Scan the repo");
+		call.emit({ type: "agent_start" });
+		const failed = assistant("Half an answer before the provider", "error");
+		call.emit({ type: "agent_end", messages: [failed] });
+		call.delegate("d2", "Which port?");
+		call.emit({ type: "agent_start" });
+		const port = assistant("Port 8080.");
+		call.answer(port);
+		call.emit({ type: "agent_end", messages: [port] });
+		await call.sends(1);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([["final", "d2", expect.stringContaining("Port 8080.")]]);
+	});
+
+	test("a busy run's commentary-only paused turn is progress, its next reply is the final", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Fix the flaky login test");
+		call.emit({ type: "agent_start" });
+		call.setBusy(true);
+		call.delegate("d2", "Which port does it use?");
+		call.answer(paused(assistant("Scanning the repo.")));
+		call.answer(assistant("It uses port 8080."));
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["commentary", "d2", "Scanning the repo."],
+			["final", "d2", expect.stringContaining("It uses port 8080.")],
+		]);
+	});
+
+	test("a new request arriving while the second message streams still gets the first answer", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the deploy status");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("The deploy finished cleanly.");
+		call.answer(answer);
+		const peer = peerMessage("Worker B reports: cache warmed.");
+		inject(call, peer);
+		const status = assistant("Noted, the cache is warm.");
+		call.emit({ type: "message_start", message: status });
+		call.setBusy(true);
+		call.delegate("d2", "And the staging deploy?");
+		call.emit({ type: "message_end", message: status });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d1", expect.stringContaining("The deploy finished cleanly.")],
+			["update", "-", expect.stringContaining("Noted, the cache is warm.")],
+		]);
+	});
+
+	test("a single answer per run is delivered as before", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Which port?");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("Port 8080.");
+		call.answer(answer);
+		call.emit({ type: "agent_end", messages: [answer] });
+		await call.sends(1);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([["final", "d1", expect.stringContaining("Port 8080.")]]);
+	});
+
+	test("a request nothing answered is retired with the newest request's answer", async () => {
+		const call = await startCall();
+		call.delegate("d1", "First question");
+		call.delegate("d2", "Second question");
+		call.emit({ type: "agent_start" });
+		const answer = assistant("Both answered here.");
+		call.answer(answer);
+		call.emit({ type: "agent_end", messages: [answer] });
+		// A later run's message has no pending request left: it is an update, not a second answer.
+		const later = assistant("Unrelated follow-up.");
+		call.emit({ type: "agent_start" });
+		call.answer(later);
+		call.emit({ type: "agent_end", messages: [later] });
+		await call.sends(2);
+		await settle();
+		await call.controller.stop();
+
+		expect(wire(call.sent)).toEqual([
+			["final", "d2", expect.stringContaining("Both answered here.")],
+			["update", "-", expect.stringContaining("Unrelated follow-up.")],
 		]);
 	});
 });

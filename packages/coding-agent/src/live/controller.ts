@@ -1,6 +1,7 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { logger, MAX_TIMER_DELAY_MS, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
@@ -224,6 +225,31 @@ function requestIds(entries: readonly { id: string; duplicates: readonly string[
 	return entries.flatMap(entry => [entry.id, ...entry.duplicates]);
 }
 
+/** A run's first final message for a request, with the final messages that followed it. */
+interface HeldAnswer {
+	delegationId: string;
+	text: string;
+	key: string;
+	/** Media generation of the request, kept because a route switch can end its pending entry before the answer goes. */
+	generation: number;
+	later: { text: string; key: string }[];
+}
+
+/** The attempt failed or was aborted; the loop retries or continues it without a pause. */
+function isFailed(message: AssistantMessage): boolean {
+	return message.stopReason === "error" || message.stopReason === "aborted";
+}
+
+/** The model loop goes on after this message (tool calls, a paused turn): progress, not an answer. */
+function isProgress(message: AssistantMessage): boolean {
+	if (message.stopReason === "toolUse" || message.stopDetails?.type === "pause_turn") return true;
+	// Calls Cursor already ran do not continue the loop.
+	return (
+		(message.stopReason === "stop" || message.stopReason === "length") &&
+		message.content.some(part => part.type === "toolCall" && !isCursorExecResolved(part))
+	);
+}
+
 /** Identity of an assistant message across event snapshots, which copy the message object. */
 function answerKey(message: AssistantMessage, text: string): string {
 	return `${message.timestamp}\u0000${text}`;
@@ -335,10 +361,13 @@ export class LiveSessionController {
 	/** Pending delegation the streaming assistant message answers, snapshotted at its start. */
 	#answering: string | undefined;
 	/**
-	 * Answer held for delivery when the run ends or pauses, unless a newer delegation retires it sooner. It keeps the
-	 * media generation of its request, because a route switch can end the pending entry before the answer goes.
+	 * Answer held for delivery when the run ends or pauses, unless a newer delegation retires it sooner.
+	 * The first final message of a run stays the answer; `later` are the run's further final messages,
+	 * replies to input injected mid-run (other agents messaging the coordinator), sent as updates after it.
+	 * Tradeoff: the model cannot say which request a message answers, so a reply to input that refines the
+	 * request itself (the user steering by typing) also arrives as an update, not as the answer.
 	 */
-	#candidate: { delegationId: string; text: string; key: string; generation: number } | undefined;
+	#candidate: HeldAnswer | undefined;
 	/** {@link answerKey}s of assistant messages already delivered as final answers. */
 	readonly #deliveredAnswers = new Set<string>();
 	/** Finished voice turns since the previous delegation. */
@@ -555,8 +584,8 @@ export class LiveSessionController {
 			this.#refreshAudioPhase();
 			// Requests made while the switch waited were still on the old media.
 			this.#retireMedia();
-			// A finished answer held for the run's end stays held (a stop hook may still discard it); it keeps its
-			// generation and goes out as an update when the run ends, so no pending entry is needed for it.
+			// A finished answer held for the run's end stays held; it keeps its generation and goes out as an
+			// update when the run ends, so no pending entry is needed for it.
 			const retired = requestIds(this.#pendingDelegations.splice(0));
 			// The new media session may reuse delegation ids, so the earlier record means nothing there.
 			this.#lastDelegation = undefined;
@@ -944,7 +973,11 @@ export class LiveSessionController {
 							// The aborted request's answer was never sent and is not now.
 							const finished = this.#candidate;
 							this.#candidate = undefined;
-							if (finished) this.#deliveredAnswers.add(finished.key);
+							if (finished) {
+								// The run's later messages are replies to other agents and still go out, in order.
+								this.#deliveredAnswers.add(finished.key);
+								for (const { text, key } of finished.later) this.#deliverUpdate(text, key);
+							}
 							// A repeat of an aborted request is a new request, not a replay of its dropped answer; the
 							// answered request of an earlier run stays replayable when only foreign work is aborted.
 							const lastRecord = this.#lastDelegation;
@@ -1248,6 +1281,10 @@ export class LiveSessionController {
 			this.#finishAnswer(event.message);
 			return;
 		}
+		// A pause with `yielded: false` means the session goes on with the model's own work (a stop hook, a reminder,
+		// a retry, a compaction continuation). It does not prove the held answer was invalidated: an unrelated notice
+		// or a queued follow-up continues the run the same way. When unsure, keep the first answer: a truncated first
+		// answer is spoken and the redo follows as an update; losing a valid answer is worse.
 		// A run held open by background work (a subagent, an async job) pauses once the model has
 		// answered; its `agent_end` may come much later, so the voice takes the answer at the pause.
 		if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
@@ -1269,7 +1306,7 @@ export class LiveSessionController {
 			(newest.id !== candidate.delegationId || newest.record.generation !== candidate.generation)
 		) {
 			this.#candidate = undefined;
-			this.#deliverFinal(candidate.delegationId, candidate.text, candidate.key, "early", candidate.generation);
+			this.#deliverCandidate(candidate, "early");
 		}
 		this.#answering = newest?.id;
 	}
@@ -1281,19 +1318,37 @@ export class LiveSessionController {
 		const text = this.#extractAssistantText(message).trim();
 		if (!text) return;
 		const key = answerKey(message, text);
+		// An open tool preview makes the loop force its resolution after a text-only stop, with no pause or
+		// input in between, so such text is progress. If the loop gives up first, the end of the run still
+		// delivers it from the snapshot, so it is not lost.
+		const continues = isProgress(message) || this.#session.peekPendingInvoker() !== undefined;
 		if (!pending) {
 			// Nothing pending claims it: background work reporting back, or a prompt typed during the call.
+			// Tradeoff: partial text of a failed attempt is still told, since the loop may keep it and
+			// continue it (a stalled stream) and nothing awaits an answer that a retry would replace.
 			// A cancelled message is partial speech, never news.
-			if (message.stopReason !== "toolUse" && message.stopReason !== "aborted") this.#deliverUpdate(text, key);
+			if (!continues && message.stopReason !== "aborted") {
+				// After a route switch the held answer has no pending entry but still goes first, at the run's end.
+				if (this.#candidate) this.#candidate.later.push({ text, key });
+				else this.#deliverUpdate(text, key);
+			}
 			return;
 		}
-		if (pending.whileBusy) {
+		// A failed attempt is retried by the loop without a pause. With a request waiting, its text is
+		// dropped (a discarded protocol attempt must not become the answer); a kept partial text of a
+		// stalled stream is lost with it, as it was before this change.
+		if (isFailed(message)) return;
+		// A paused turn that only narrates (no tool call comes with it) is commentary, not the busy run's reply.
+		const textOnlyPause =
+			message.stopDetails?.type === "pause_turn" && !message.content.some(part => part.type === "toolCall");
+		if (pending.whileBusy && !textOnlyPause) {
 			// The busy run's first words after the request are its reply; the backend writes it to be spoken now.
+			// A reply alongside tool calls counts, so the fast path stays.
 			this.#candidate = undefined;
 			this.#deliverFinal(pending.id, text, key, "early");
 			return;
 		}
-		if (message.stopReason === "toolUse") {
+		if (continues) {
 			logger.debug("Live delegation progress", { delegationId: pending.id, chars: text.length });
 			this.#sendContext({
 				kind: "progress",
@@ -1305,11 +1360,22 @@ export class LiveSessionController {
 		}
 		if (this.#pendingDelegations.at(-1) !== pending) {
 			// Newer requests arrived while this streamed; the run continues for them, so answer this one now.
+			const earlier = this.#candidate;
 			this.#candidate = undefined;
-			this.#deliverFinal(pending.id, text, key, "early");
+			if (earlier?.delegationId === pending.id) {
+				this.#deliverCandidate(earlier, "early");
+				this.#deliverUpdate(text, key);
+			} else {
+				this.#deliverFinal(pending.id, text, key, "early");
+			}
 			return;
 		}
-		this.#candidate = { delegationId: pending.id, text, key, generation: pending.record.generation };
+		const held = this.#candidate;
+		if (held?.delegationId === pending.id) {
+			held.later.push({ text, key });
+			return;
+		}
+		this.#candidate = { delegationId: pending.id, text, key, generation: pending.record.generation, later: [] };
 	}
 
 	/** Tells the voice an answer no request awaits, for it to relay at the next natural pause. */
@@ -1322,13 +1388,19 @@ export class LiveSessionController {
 		logger.info("Live update delivered", { chars: text.length });
 	}
 
+	/** The answer first, then the run's later messages as updates in arrival order. */
+	#deliverCandidate(candidate: HeldAnswer, timing: "early" | "end"): void {
+		this.#deliverFinal(candidate.delegationId, candidate.text, candidate.key, timing, candidate.generation);
+		for (const { text, key } of candidate.later) this.#deliverUpdate(text, key);
+	}
+
 	#deliverAtEnd(messages: readonly AgentMessage[]): void {
 		const candidate = this.#candidate;
 		this.#candidate = undefined;
 		if (candidate) {
-			this.#deliverFinal(candidate.delegationId, candidate.text, candidate.key, "end", candidate.generation);
+			this.#deliverCandidate(candidate, "end");
 			// A candidate held across a route switch is for the old media; the request pending now still awaits its
-			// own. The candidate is the run's last answer, so the scan below would only retire that request unanswered.
+			// own. The candidate and its later replies cover the run's messages, so the scan below would only retire it.
 			return;
 		}
 		const newest = this.#pendingDelegations.at(-1)?.id;
@@ -1340,7 +1412,7 @@ export class LiveSessionController {
 			const text = this.#extractAssistantText(message).trim();
 			if (!text) continue;
 			const key = answerKey(message, text);
-			if (!this.#deliveredAnswers.has(key)) {
+			if (!this.#deliveredAnswers.has(key) && !isProgress(message) && !isFailed(message)) {
 				this.#deliverFinal(newest, text, key, "end");
 				return;
 			}
@@ -1613,6 +1685,9 @@ export class LiveSessionController {
 		// Held context would be dropped with the call: deliver it now. The first time in an idle period the call
 		// then waits briefly for the voice's reaction, which is a sign of use; the stop is deferred once only, so
 		// context arriving later cannot keep an idle call up.
+		// An answer candidate held until its run ends (a run that never ends) is not delivered here: it goes out
+		// with the run's end or the next request's reply. Such a run is dropped with the call, an accepted
+		// tradeoff, since a call with a run that still works is not idle in practice.
 		const flushed = this.#contextGate?.holding === true;
 		if (flushed) {
 			this.#contextGate?.flush();
