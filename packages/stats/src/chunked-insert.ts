@@ -3,6 +3,36 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 /** Bind parameters per statement; SQLite builds older than 3.32 cap a statement at 999. */
 const MAX_BINDS = 999;
 
+export function rowsPerStatement(width: number): number {
+	return Math.floor(MAX_BINDS / width);
+}
+
+export function valuesList(rows: number, width: number): string {
+	const row = `(${Array.from({ length: width }, () => "?").join(", ")})`;
+	return Array.from({ length: rows }, () => row).join(", ");
+}
+
+/**
+ * Write values computed in TypeScript with one `UPDATE … FROM (VALUES …) AS v` per batch of as many rows as one
+ * statement can bind, instead of one `UPDATE` per row. `sql` receives the batch's VALUES list; a row's values are
+ * `v.column1`, `v.column2`, … in order.
+ */
+export function updateFromValues(
+	database: Database,
+	rows: readonly (readonly SQLQueryBindings[])[],
+	sql: (values: string) => string,
+): void {
+	if (rows.length === 0) return;
+	const width = rows[0].length;
+	const batchRows = rowsPerStatement(width);
+	for (let start = 0; start < rows.length; start += batchRows) {
+		const batch = rows.slice(start, start + batchRows);
+		// Batch sizes vary; keep these one-shot statements out of the statement cache.
+		using statement = database.prepare(sql(valuesList(batch.length, width)));
+		statement.run(...batch.flat());
+	}
+}
+
 /** Shape of one ingest table write; see {@link ChunkedInsert}. */
 export interface ChunkedInsertSpec {
 	/** `INSERT` or `INSERT OR IGNORE`. */
@@ -42,7 +72,7 @@ export class ChunkedInsert {
 	constructor(database: Database, spec: ChunkedInsertSpec) {
 		this.#database = database;
 		this.#spec = spec;
-		this.#chunkRows = Math.floor(MAX_BINDS / spec.columns.length);
+		this.#chunkRows = rowsPerStatement(spec.columns.length);
 		this.#chunkSql = this.#sql(this.#chunkRows);
 		this.#claimed = `SELECT 1 FROM ${spec.table} WHERE ${spec.identity.map(column => `${column} = ?`).join(" AND ")} AND session_file <> ? LIMIT 1`;
 	}
@@ -82,8 +112,7 @@ export class ChunkedInsert {
 
 	#sql(rows: number): string {
 		const { verb, table, columns, upsert } = this.#spec;
-		const row = `(${columns.map(() => "?").join(", ")})`;
-		const values = Array.from({ length: rows }, () => row).join(", ");
+		const values = valuesList(rows, columns.length);
 		return `${verb} INTO ${table} (${columns.join(", ")}) VALUES ${values}${upsert ? ` ${upsert}` : ""}`;
 	}
 }

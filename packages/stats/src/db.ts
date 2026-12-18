@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import type { ServiceTier, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -11,7 +11,7 @@ import {
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
-import { ChunkedInsert } from "./chunked-insert";
+import { ChunkedInsert, rowsPerStatement, updateFromValues, valuesList } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
 import {
@@ -443,6 +443,7 @@ function initializeStatsDatabase(database: Database): void {
 			edit TEXT NOT NULL,
 			PRIMARY KEY (session_file, tool_call_id)
 		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS idx_spotlight_needs_call ON spotlight_needs(tool_call_id);
 
 		-- Snapcompact compactions: the session's context estimate before and after each one.
 		CREATE TABLE IF NOT EXISTS snapcompact_compactions (
@@ -808,13 +809,8 @@ function backfillMissingCatalogCosts(database: Database): void {
 		`)
 		.all() as CostBackfillRow[];
 
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?, cost_total = ?
-		WHERE id = ?
-	`);
-
 	const applyBackfill = database.transaction(() => {
+		const updates: [number, number, number, number, number, number][] = [];
 		for (const row of rows) {
 			// A stored zero cannot distinguish missing historical prices from an
 			// explicitly free request. Never reprice recorded recurring-tariff
@@ -839,8 +835,19 @@ function backfillMissingCatalogCosts(database: Database): void {
 
 			if (!cost || cost.total === 0) continue;
 
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, row.id);
+			updates.push([row.id, cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total]);
 		}
+		updateFromValues(
+			database,
+			updates,
+			values => `
+				UPDATE messages
+				SET cost_input = v.column2, cost_output = v.column3, cost_cache_read = v.column4,
+					cost_cache_write = v.column5, cost_total = v.column6
+				FROM (VALUES ${values}) AS v
+				WHERE messages.id = v.column1
+			`,
+		);
 		markRan.run(CATALOG_COST_BACKFILL_KEY, VERSION);
 	});
 
@@ -861,8 +868,8 @@ function backfillNoCacheInputCosts(database: Database): void {
 		`)
 		.all() as NoCacheInputCostBackfillRow[];
 
-	const update = database.query("UPDATE messages SET cost_no_cache_input = ? WHERE id = ?");
 	const applyBackfill = database.transaction(() => {
+		const updates: [number, number][] = [];
 		for (const row of rows) {
 			const cost = calculateNoCacheInputCost(
 				row.provider,
@@ -875,8 +882,14 @@ function backfillNoCacheInputCosts(database: Database): void {
 				},
 				row.timestamp,
 			);
-			update.run(cost ?? 0, row.id);
+			updates.push([row.id, cost ?? 0]);
 		}
+		updateFromValues(
+			database,
+			updates,
+			values =>
+				`UPDATE messages SET cost_no_cache_input = v.column2 FROM (VALUES ${values}) AS v WHERE messages.id = v.column1`,
+		);
 		markComplete.run(NO_CACHE_INPUT_BACKFILL_KEY, BACKFILL_COMPLETE);
 	});
 	applyBackfill();
@@ -1717,14 +1730,20 @@ function backfillAgentType(database: Database): void {
 	const sessionFiles = database.query("SELECT DISTINCT session_file FROM messages").all() as {
 		session_file: string;
 	}[];
-	const update = database.query("UPDATE messages SET agent_type = ? WHERE session_file = ?");
 	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const apply = database.transaction(() => {
+		const updates: [string, string][] = [];
 		for (const { session_file } of sessionFiles) {
 			const agentType = classifyAgentType(session_file);
 			// Rows already default to 'main'; only the nested transcripts move.
-			if (agentType !== "main") update.run(agentType, session_file);
+			if (agentType !== "main") updates.push([session_file, agentType]);
 		}
+		updateFromValues(
+			database,
+			updates,
+			values =>
+				`UPDATE messages SET agent_type = v.column2 FROM (VALUES ${values}) AS v WHERE messages.session_file = v.column1`,
+		);
 		markComplete.run(AGENT_TYPE_BACKFILL_KEY, BACKFILL_COMPLETE);
 	});
 	apply();
@@ -2399,23 +2418,35 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 	});
 }
 
+/** A `spotlight_needs` row a batch of {@link upsertSpotlightNeeds} writes, keyed by its tool call id. */
+interface WrittenSpotlightNeed {
+	sessionFile: string;
+	file: string;
+	open: number;
+	reread: string;
+	edit: string;
+}
+
+/** What a batch of {@link upsertSpotlightNeeds} reads for each of its needs before writing. */
+interface StoredSpotlightNeed {
+	/** Index of the need in its batch. */
+	i: number;
+	/** 1 when another transcript already stored the need's call. */
+	claimed: number;
+	file: string | null;
+	reread: string | null;
+	edit: string | null;
+}
+
 /**
  * Merge needed lines of shaped reads: ranges add to the stored ones (a tail parse brings only its own calls'),
  * `open` takes the latest. A fork's copy of another transcript's read is skipped, first writer wins.
+ * Each batch is read with one statement and written with one, with the outcome of writing need by need.
  */
 export function upsertSpotlightNeeds(rows: Iterable<SpotlightNeedRow>): number {
 	if (!db) return 0;
 	const database = db;
-	const claimed = database.query<{ one: number }, [string, string]>(
-		"SELECT 1 AS one FROM spotlight_needs WHERE tool_call_id = ? AND session_file <> ? LIMIT 1",
-	);
-	const stored = database.query<{ file: string; reread: string; edit: string }, [string, string]>(
-		"SELECT file, reread, edit FROM spotlight_needs WHERE session_file = ? AND tool_call_id = ?",
-	);
-	const write = database.query(
-		"INSERT OR REPLACE INTO spotlight_needs (session_file, tool_call_id, file, open, reread, edit) VALUES (?, ?, ?, ?, ?, ?)",
-	);
-	const ranges = (json: string | undefined): [number, number][] => {
+	const ranges = (json: string | null): [number, number][] => {
 		if (!json) return [];
 		const value: unknown = JSON.parse(json);
 		return Array.isArray(value)
@@ -2425,20 +2456,51 @@ export function upsertSpotlightNeeds(rows: Iterable<SpotlightNeedRow>): number {
 				)
 			: [];
 	};
+	const pending = [...rows];
+	// The write binds six values per need, the read three.
+	const batchRows = rowsPerStatement(6);
 	let changes = 0;
 	atomically(database, () => {
-		for (const r of rows) {
-			if (claimed.get(r.toolCallId, r.sessionFile)) continue;
-			const old = stored.get(r.sessionFile, r.toolCallId);
-			changes += write.run(
-				r.sessionFile,
-				r.toolCallId,
-				// A list read's later parse may first touch another window: the stored file stays.
-				old?.file ?? r.file,
-				r.open ? 1 : 0,
-				JSON.stringify(mergeRanges([...ranges(old?.reread), ...r.reread])),
-				JSON.stringify(mergeRanges([...ranges(old?.edit), ...r.edit])),
-			).changes;
+		for (let start = 0; start < pending.length; start += batchRows) {
+			const batch = pending.slice(start, start + batchRows);
+			using lookup = database.prepare<StoredSpotlightNeed, SQLQueryBindings[]>(`
+				SELECT v.column1 AS i,
+					EXISTS (
+						SELECT 1 FROM spotlight_needs AS other
+						WHERE other.tool_call_id = v.column3 AND other.session_file <> v.column2
+					) AS claimed,
+					stored.file, stored.reread, stored.edit
+				FROM (VALUES ${valuesList(batch.length, 3)}) AS v
+				LEFT JOIN spotlight_needs AS stored ON stored.session_file = v.column2 AND stored.tool_call_id = v.column3
+			`);
+			const found: StoredSpotlightNeed[] = [];
+			for (const row of lookup.all(...batch.flatMap((r, i) => [i, r.sessionFile, r.toolCallId]))) {
+				found[row.i] = row;
+			}
+			// The read predates the batch's own writes, so a call an earlier need of the batch wrote is held by that
+			// need's transcript and carries what it wrote, as when written need by need.
+			const written = new Map<string, WrittenSpotlightNeed>();
+			for (const [i, r] of batch.entries()) {
+				const earlier = written.get(r.toolCallId);
+				if (earlier ? earlier.sessionFile !== r.sessionFile : found[i].claimed) continue;
+				const prior = earlier ?? found[i];
+				written.set(r.toolCallId, {
+					sessionFile: r.sessionFile,
+					// A list read's later parse may first touch another window: the stored file stays.
+					file: prior.file ?? r.file,
+					open: r.open ? 1 : 0,
+					reread: JSON.stringify(mergeRanges([...ranges(prior.reread), ...r.reread])),
+					edit: JSON.stringify(mergeRanges([...ranges(prior.edit), ...r.edit])),
+				});
+				changes++;
+			}
+			if (written.size === 0) continue;
+			using write = database.prepare(
+				`INSERT OR REPLACE INTO spotlight_needs (session_file, tool_call_id, file, open, reread, edit) VALUES ${valuesList(written.size, 6)}`,
+			);
+			write.run(
+				...[...written].flatMap(([toolCallId, w]) => [w.sessionFile, toolCallId, w.file, w.open, w.reread, w.edit]),
+			);
 		}
 	});
 	return changes;
