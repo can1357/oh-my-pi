@@ -6,6 +6,7 @@
 
 - Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block.
 - Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking.
+- The status-line `usage` segment, the `/usage` active-account marker, and rate-limit reset lookups now recognize a Stencil (omp pass) OAuth login's own quota report ([#23317](https://github.com/can1357/oh-my-pi/issues/23317)).
 
 ### Changed
 
