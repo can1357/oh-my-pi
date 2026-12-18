@@ -301,7 +301,7 @@ describe("live transport on Stencil Cloud", () => {
 	});
 
 	test("open turns end once the transcripts go quiet, without the user speaking again", async () => {
-		const said = Promise.withResolvers<void>();
+		let said = Promise.withResolvers<void>();
 		const events: LiveServerEvent[] = [];
 		let cloudSocket: Bun.ServerWebSocket<undefined> | undefined;
 		const cloud = stencilCloud((event, socket) => {
@@ -317,20 +317,22 @@ describe("live transport on Stencil Cloud", () => {
 		});
 		const transport = stencilTransport(event => {
 			events.push(event);
-			if (event.type === "output_transcript.added" && event.item.text === "All green.") said.resolve();
+			if (event.type === "output_transcript.added") said.resolve();
 		});
+		const say = async (delta: string, start: number) => {
+			said = Promise.withResolvers<void>();
+			cloudSocket?.send(
+				JSON.stringify({ type: "session.output_transcript.delta", delta, start_ms: start, end_ms: start + 300 }),
+			);
+			await said.promise;
+		};
 		try {
 			await transport.connect();
 			vi.useFakeTimers();
-			for (const [delta, start] of [
-				["All ", 0],
-				["green.", 300],
-			] as const) {
-				cloudSocket?.send(
-					JSON.stringify({ type: "session.output_transcript.delta", delta, start_ms: start, end_ms: start + 300 }),
-				);
-			}
-			await said.promise;
+			await say("All ", 0);
+			// A fragment inside the quiet window restarts it, so the turn outlives the first fragment's deadline.
+			vi.advanceTimersByTime(STENCIL_TURN_QUIET_MS - 500);
+			await say("green.", STENCIL_TURN_QUIET_MS - 500);
 			vi.advanceTimersByTime(STENCIL_TURN_QUIET_MS - 1);
 			expect(events.some(event => event.type === "turn.done")).toBe(false);
 			vi.advanceTimersByTime(1);
