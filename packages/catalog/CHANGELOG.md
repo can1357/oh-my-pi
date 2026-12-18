@@ -5,7 +5,12 @@
 ### Added
 
 - Added Tokenlane as a provider with API key sign-in and automatic discovery of chat models that support tools ([#23028](https://github.com/can1357/oh-my-pi/pull/23028) by [@jannikhst](https://github.com/jannikhst))
+- Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
+
+### Changed
+
+- Google AI Ultra now defaults to Gemini Helium instead of Gemini 4 Neon
 
 ### Fixed
 
