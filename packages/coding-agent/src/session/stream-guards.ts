@@ -49,6 +49,8 @@ export interface StreamGuardsHost {
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
+	/** Whether the run that ended last ended on a refusal it accepted: nothing continues it automatically. */
+	latestRunRefused(): boolean;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -157,7 +159,7 @@ export class StreamingEditGuard {
 			if (signal.aborted || this.#host.isDisposed()) return;
 			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			await this.#host.agent.waitForIdle();
-			if (signal.aborted || this.#host.isDisposed()) return;
+			if (signal.aborted || this.#host.isDisposed() || this.#host.latestRunRefused()) return;
 			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			const content = prompt.render(streamingEditRecoveryTemplate, { diagnostic });
 			this.#host.agent.appendMessage({

@@ -609,6 +609,7 @@ export interface SessionMaintenanceHost {
 			reason:
 				| "aborted"
 				| "stale-generation"
+				| "refused"
 				| "session-unavailable"
 				| "should-continue-false"
 				| "post-restore-unavailable",

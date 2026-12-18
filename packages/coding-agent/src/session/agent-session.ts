@@ -896,7 +896,15 @@ interface LoopEnd {
 	paused: boolean;
 }
 
-type PostPromptSkipReason = "aborted" | "stale-generation";
+type PostPromptSkipReason = "aborted" | "stale-generation" | "refused";
+
+/**
+ * How a post-prompt task meets the accepted refusal of the run that ended last. Unset, the task is an automatic
+ * continuation and does not run. `"queued"` delivers queued user input only. `"outside"` (an IRC message or a job's result
+ * that arrived after the refusal) runs without the input the agent or an extension queued itself. `"explicit"` (an
+ * explicit host request) runs.
+ */
+type AfterRefusal = "queued" | "outside" | "explicit";
 
 /** Request inputs outside the transcript that are part of the prompt cache key. */
 interface PromptCacheShape {
@@ -1009,11 +1017,14 @@ type ScheduledAgentContinueOptions = {
 	onError?: (error: unknown) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
+	/** An explicit host request (`resume()`, `retry()`, an ask re-answer), which still runs after an accepted refusal. */
+	explicit?: boolean;
 };
 
 type ScheduledAgentContinueRequest = {
 	schedulerToken: number;
 	options: ScheduledAgentContinueOptions;
+	afterRefusal: AfterRefusal | undefined;
 };
 
 type AgentContinueOutcome =
@@ -2166,7 +2177,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				await this.#closeIdleDeliveryWindow();
 			},
-			{ delayMs: IDLE_DELIVERY_WINDOW_MS, onSkip: skip },
+			{ delayMs: IDLE_DELIVERY_WINDOW_MS, onSkip: skip, afterRefusal: "outside" },
 		);
 	}
 
@@ -3322,6 +3333,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			schedulePostPromptTask: (task, options) => this.#schedulePostPromptTask(task, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
+			latestRunRefused: () => this.#latestRunRefused(),
 			promptGeneration: () => this.#promptGeneration,
 			ruleJudge: () => this.ruleJudge(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
@@ -3396,6 +3408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptSequence: () => this.#promptSequence,
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
+			latestRunRefused: () => this.#latestRunRefused(),
 		};
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
@@ -5162,6 +5175,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Track last assistant message for auto-compaction check
 	#lastAssistantMessage: AssistantMessage | undefined = undefined;
 	/**
+	 * The last assistant message of the run that ended most recently, until the next run starts: where that run's
+	 * accepted refusal is read ({@link #latestRunRefused}).
+	 */
+	#endedRunAssistant: AssistantMessage | undefined = undefined;
+	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
 	 * by earlier runs (interrupted, host restarted) must not be revived as active.
@@ -5737,6 +5755,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
 			this.#activeAgentContinue.turnEnded = true;
 		}
+		if (event.type === "agent_end") {
+			this.#endedRunAssistant =
+				this.#lastAssistantMessage ??
+				event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
@@ -5745,6 +5768,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// batch) executes that turn's calls without a new message_end.
 			this.#runToolCallIds = new Set(event.resumedToolCallIds);
 			this.#prunedTerminalFailure = undefined;
+			this.#endedRunAssistant = undefined;
 			this.#advisors.onPrimaryAgentStart();
 			this.#models.settleAutoThinkingLevel();
 			// The previous loop's end lost the race to this start: announce its pause first,
@@ -6295,6 +6319,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// unrecovered error turn, and a `session_stop` hook still hears of the stop (it continues nothing).
 			if (refusedTurn) {
 				maintenanceRoute("dispatch-refused");
+				// Input the agent or an extension queued itself waits for an explicit request, also out of a turn that
+				// new outside input starts.
+				this.#withholdAutomaticQueuedInput();
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 				this.#recovery.resolveRetry();
 				await this.#recovery.onErrorSettledWithoutRetry(msg, COMPACTION_CHECK_NONE);
@@ -6576,9 +6603,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 	}
 
+	/** The meeting point of every scheduled continuation; `afterRefusal` marks the ones an accepted refusal lets run. */
 	#schedulePostPromptTask(
 		task: (signal: AbortSignal) => Promise<void>,
-		options?: { delayMs?: number; generation?: number; onSkip?: (reason: PostPromptSkipReason) => void },
+		options?: {
+			delayMs?: number;
+			generation?: number;
+			onSkip?: (reason: PostPromptSkipReason) => void;
+			afterRefusal?: AfterRefusal;
+		},
 	): void {
 		const delayMs = options?.delayMs ?? 0;
 		const signal = this.#postPromptTasksAbortController.signal;
@@ -6599,9 +6632,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				options.onSkip?.("stale-generation");
 				return;
 			}
+			if (this.#refusalHolds(options?.afterRefusal)) {
+				options?.onSkip?.("refused");
+				return;
+			}
 			await task(signal);
 		})();
 		this.#trackPostPromptTask(scheduled);
+	}
+
+	/**
+	 * Whether the run that ended last ended on a refusal it accepted: `errorDispatchRefused` on its last assistant message
+	 * ({@link TurnRecovery.isTerminalRefusal}). Read once the agent is idle, and only while that message is still in the
+	 * transcript, so a reset or a branch change ends it.
+	 */
+	#latestRunRefused(): boolean {
+		const message = this.#endedRunAssistant;
+		return (
+			message !== undefined &&
+			!this.agent.state.isStreaming &&
+			this.#recovery.isTerminalRefusal(message) &&
+			this.agent.state.messages.includes(message)
+		);
+	}
+
+	/**
+	 * Whether the accepted refusal of the run that ended last holds a continuation back: no automatic one starts a model
+	 * call for that run. Queued user input and outside input still start a fresh run under fresh admission, but every
+	 * check after the refusal withholds what the agent or an extension queued itself, also when it was queued late.
+	 */
+	#refusalHolds(afterRefusal: AfterRefusal | undefined): boolean {
+		if (afterRefusal === "explicit" || !this.#latestRunRefused()) return false;
+		this.#withholdAutomaticQueuedInput();
+		if (afterRefusal === "outside") return false;
+		return afterRefusal !== "queued" || !this.agent.hasDeliverableQueuedMessages();
+	}
+
+	/** Leave queued agent and extension input (all but user prompts and their companions) to a later explicit request. */
+	#withholdAutomaticQueuedInput(): void {
+		this.agent.withholdQueuedMessages(
+			[...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(
+				message => !isUserAuthoredQueuedMessage(message) && !isHiddenUserCompanion(message),
+			),
+		);
 	}
 
 	#skipAgentContinue(reason: AgentContinueSkipReason, request: ScheduledAgentContinueRequest): void {
@@ -6663,6 +6736,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
+			if (this.#refusalHolds(request.afterRefusal)) return { status: "skipped", reason: "refused" };
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
@@ -6689,6 +6763,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
+					if (this.#refusalHolds(request.afterRefusal)) return { status: "skipped", reason: "refused" };
 				}
 			}
 		} catch (error) {
@@ -6707,6 +6782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const request: ScheduledAgentContinueRequest = {
 			schedulerToken: ++this.#agentContinueSchedulerToken,
 			options,
+			afterRefusal: options.explicit ? "explicit" : options.queuedOnly ? "queued" : undefined,
 		};
 		logger.debug("agent.continue scheduled", {
 			source: options.source,
@@ -6766,6 +6842,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.#skipAgentContinue("should-continue-false", request);
 							return;
 						}
+						if (this.#refusalHolds(request.afterRefusal)) {
+							this.#skipAgentContinue("refused", request);
+							return;
+						}
 					}
 
 					const inFlightEpoch = this.#beginInFlight();
@@ -6812,6 +6892,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			{
 				delayMs: options.delayMs,
 				generation: options.generation,
+				afterRefusal: request.afterRefusal,
 				onSkip: reason => {
 					releasePending(true);
 					this.#skipAgentContinue(reason, request);
@@ -10419,7 +10500,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#resetPromptMaintenanceState();
 		// The operator's continue is a later explicit request: it takes input a refused request left withheld.
 		this.#releaseQueuedMessagesForExplicitInput();
-		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], explicit: true });
 	}
 
 	/**
@@ -17743,7 +17824,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * guards as every other post-prompt continuation.
 	 */
 	resumeAfterAskReanswer(): void {
-		this.#scheduleAgentContinue({ source: "ask-reanswer" });
+		this.#scheduleAgentContinue({ source: "ask-reanswer", explicit: true });
 	}
 
 	/**

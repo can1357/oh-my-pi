@@ -59,6 +59,7 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 			postPromptTask = task;
 		},
 		scheduleAgentContinue,
+		latestRunRefused: () => false,
 		promptGeneration: () => 0,
 	} as unknown as TtsrCoordinatorHost;
 	const manager = new TtsrManager({ interruptMode: "always", repeatMode: "once" });

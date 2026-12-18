@@ -16,7 +16,14 @@ import {
 	type AgentState,
 	type AgentTool,
 } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, Context, Message, ToolCall } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Message,
+	SimpleStreamOptions,
+	ToolCall,
+} from "@oh-my-pi/pi-ai";
 import {
 	accumulateToolCallArgumentsDelta,
 	finalizeToolCallArgumentsDone,
@@ -144,7 +151,12 @@ const yoloSession = (): Partial<AgentSessionConfig> => ({
 	autoApprove: true,
 });
 
-type Turn = (stream: AssistantMessageEventStream, signal: AbortSignal | undefined, context: Context) => void;
+type Turn = (
+	stream: AssistantMessageEventStream,
+	signal: AbortSignal | undefined,
+	context: Context,
+	options?: SimpleStreamOptions,
+) => void;
 
 /** Agent whose Nth model request plays `turns[N]` (the last turn repeats). */
 function scriptedAgent(
@@ -160,7 +172,7 @@ function scriptedAgent(
 		(_model, context, options) => {
 			const turn = turns[Math.min(calls.count++, turns.length - 1)]!;
 			const stream = new Stream();
-			queueMicrotask(() => turn(stream, options?.signal, context));
+			queueMicrotask(() => turn(stream, options?.signal, context, options));
 			return stream;
 		},
 		tools,
@@ -1127,5 +1139,193 @@ describe("AgentSession TTSR resume gate", () => {
 		const results = agent.state.messages.flatMap(m => (m.role === "toolResult" ? [m.content] : []));
 		expect(results).toEqual([[{ type: "text", text: "probe ran" }]]);
 		expect(reminderTexts(agent.state.messages).join("\n")).toContain('rule="probe-args"');
+	});
+});
+
+describe("AgentSession automatic continuations after an accepted refusal", () => {
+	const REFUSAL = new RangeError("memory withdrawn before the request");
+	const FOLLOW_UP = "Queued by the user before the refusal";
+	/** Text TTSR's deferred notice carries, and no other message. */
+	const NOTICE = "not interrupted by the rule";
+
+	/** A request its admission refuses: the refusal is recorded first, then the request fails with it. */
+	const refusedTurn: Turn = (stream, _signal, _context, options) => {
+		options?.onDispatchRefusal?.(REFUSAL);
+		stream.fail(REFUSAL);
+	};
+
+	/** `turn`, keeping each request's context in `contexts`. */
+	const recorded =
+		(contexts: Context[], turn: Turn): Turn =>
+		(stream, signal, context, options) => {
+			contexts.push(context);
+			turn(stream, signal, context, options);
+		};
+
+	const isTtsrInjection = (message: AgentMessage) =>
+		message.role === "custom" && message.customType === "ttsr-injection";
+
+	function expectRefusedLast(s: AgentSession, agent: Agent): void {
+		expect(s.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+		expect(agent.state.messages.some(isTtsrInjection)).toBe(false);
+	}
+
+	// Failure mode: a refusal accepted while TTSR's AST check of a finished tool call awaits leaves TTSR's interrupt
+	// scheduled, and its continuation sends a hidden turn after the refused one.
+	it("starts no turn after a refusal accepted while TTSR checks a tool call before it runs", async () => {
+		const target = path.join(tempDir, "probe.ts");
+		let refuse: ((error: unknown) => void) | undefined;
+		const write = call("call_write", "write", { path: target, content: "console.log('blocked');" });
+		const { agent, calls } = scriptedAgent(
+			[
+				(stream, signal, context, options) => {
+					refuse = options?.onDispatchRefusal;
+					toolCallTurn([write])(stream, signal, context);
+				},
+				finish(),
+			],
+			{ tools: [writeTool()] },
+		);
+		const rule = makeRule("no-console", "Do not add console.log calls.", {
+			astCondition: ["console.log($$$)"],
+			scope: ["tool:write(*.ts)"],
+		});
+		const ttsrManager = ttsr(rule);
+		const checkAstSnapshot = ttsrManager.checkAstSnapshot.bind(ttsrManager);
+		vi.spyOn(ttsrManager, "checkAstSnapshot").mockImplementation(async (digest, context) => {
+			refuse?.(REFUSAL);
+			return checkAstSnapshot(digest, context);
+		});
+		const s = start({ agent, ttsrManager });
+
+		await run(s, "Write the source file");
+
+		expect(calls.count).toBe(1);
+		expectRefusedLast(s, agent);
+		expect(await Bun.file(target).exists()).toBe(false);
+	});
+
+	// Failure mode: a refusal accepted in the task that streamed a TTSR match, before TTSR checks it, leaves TTSR's
+	// interrupt scheduled, and its continuation sends a hidden turn after the refused one.
+	it("starts no turn after a refusal accepted before TTSR checks a streamed match", async () => {
+		let refuse: ((error: unknown) => void) | undefined;
+		const { agent, calls } = scriptedAgent([
+			(stream, signal, context, options) => {
+				refuse = options?.onDispatchRefusal;
+				abortableUnwrap(stream, signal, context);
+			},
+			finish(),
+		]);
+		const s = start({ agent, ttsrManager: ttsr(testRule) });
+		// Session subscribers hear an update synchronously, before TTSR's check of it runs.
+		s.subscribe(event => {
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") refuse?.(REFUSAL);
+		});
+
+		await run(s, "Write some Rust code");
+
+		expect(calls.count).toBe(1);
+		expectRefusedLast(s, agent);
+	});
+
+	// Failure mode: TTSR's deferred notice, queued before a later request of the run was refused, goes out in a hidden
+	// turn (the queue drain or its own continuation), or rides along in a turn that an IRC message starts.
+	it("keeps TTSR's deferred notice out of every turn after the refusal until an explicit request", async () => {
+		const contexts: Context[] = [];
+		const edit = call("call_edit", "mock_edit");
+		const { agent, calls } = scriptedAgent(
+			[
+				recorded(contexts, stream => {
+					const partial = assistant([{ type: "text", text: UNWRAP }, edit], "toolUse");
+					stream.push({ type: "start", partial });
+					stream.push({ type: "text_delta", contentIndex: 0, delta: UNWRAP, partial });
+					stream.push({ type: "toolcall_start", contentIndex: 1, partial });
+					stream.push({ type: "toolcall_end", contentIndex: 1, toolCall: edit, partial });
+					stream.push({ type: "done", reason: "toolUse", message: partial });
+				}),
+				recorded(contexts, refusedTurn),
+				recorded(contexts, finish()),
+			],
+			{ tools: [makeTool("mock_edit", "edit applied")] },
+		);
+		const s = start({ agent, ttsrManager: ttsr(testRule, { interruptMode: "never" }) });
+
+		await run(s, "Write some Rust code");
+
+		expect(calls.count).toBe(2);
+		expect(s.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+		expect(agent.peekFollowUpQueue().filter(isTtsrInjection)).toHaveLength(1);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+
+		await s.deliverIrcMessage({ id: "peer-wake", from: "peer", to: "main", body: "Peer message.", ts: Date.now() });
+		await s.waitForIdle();
+		expect(calls.count).toBe(3);
+		expect(mentions(contexts[2]?.messages, "Peer message.")).toBe(true);
+		expect(mentions(contexts[2]?.messages, NOTICE)).toBe(false);
+
+		await run(s, "Next request");
+		expect(agent.state.messages.filter(isTtsrInjection)).toHaveLength(1);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	// Failure mode: holding automatic continuations back also strands a follow-up the user queued before the refusal,
+	// which the refused request never touched.
+	it("delivers a user follow-up queued before the refusal as a fresh run", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent, calls } = scriptedAgent(
+			[toolCallTurn([call("call_edit", "mock_edit")]), refusedTurn, recorded(contexts, finish())],
+			{ tools: [makeTool("mock_edit", "edit applied", () => live.session?.followUp(FOLLOW_UP))] },
+		);
+		const s = start({ agent });
+		live.session = s;
+		let runs = 0;
+		s.subscribe(event => {
+			if (event.type === "agent_start") runs++;
+		});
+
+		await run(s, "Edit the file");
+
+		expect(calls.count).toBe(3);
+		expect(runs).toBe(2);
+		expect(mentions(contexts[0]?.messages, FOLLOW_UP)).toBe(true);
+		expect(s.getQueuedMessages().followUp).toEqual([]);
+	});
+
+	// Failure mode: the refusal check reads an older run's refusal once a later run's interrupted turn is discarded, so a
+	// TTSR interrupt that nothing refused stops continuing.
+	it.each([
+		{ name: "a first run", turns: [abortableUnwrap, finish()] },
+		{ name: "a run after a refused one", turns: [refusedTurn, abortableUnwrap, finish()] },
+	])("continues TTSR's interrupt of $name after discarding the interrupted turn", async ({ turns }) => {
+		const { agent, calls } = scriptedAgent(turns);
+		const s = start({ agent, ttsrManager: ttsr(testRule) });
+		if (turns.length === 3) await run(s, "First request");
+
+		await run(s, "Write some Rust code");
+
+		expect(calls.count).toBe(turns.length);
+		expect(s.getLastAssistantMessage()).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "ok" }],
+		});
+		expect(agent.state.messages.filter(isTtsrInjection)).toHaveLength(1);
+	});
+
+	// Failure mode: the refusal check also holds the operator's explicit continue.
+	it("starts a fresh run for an explicit continue after the refusal", async () => {
+		const { agent, calls } = scriptedAgent([refusedTurn, finish()]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		expect(calls.count).toBe(1);
+		await s.resume();
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(s.getLastAssistantMessage()).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "ok" }],
+		});
 	});
 });

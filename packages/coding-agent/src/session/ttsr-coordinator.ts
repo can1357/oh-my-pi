@@ -36,6 +36,7 @@ import { TtsrToolInspector } from "./ttsr-outputs";
 type TtsrContinueSkipReason =
 	| "aborted"
 	| "stale-generation"
+	| "refused"
 	| "session-unavailable"
 	| "should-continue-false"
 	| "post-restore-unavailable";
@@ -81,8 +82,13 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number; onSkip?: (reason: TtsrContinueSkipReason) => void },
+	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
+	/** Whether the run that ended last ended on a refusal it accepted: nothing continues it automatically. */
+	latestRunRefused(): boolean;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
@@ -812,13 +818,11 @@ export class TtsrCoordinator {
 					signal.aborted ||
 					!this.#abortPending ||
 					this.#host.promptGeneration() !== generation ||
-					targetAssistantIndex === -1
+					targetAssistantIndex === -1 ||
+					// Read before the discard below deletes the refused run's last assistant.
+					this.#host.latestRunRefused()
 				) {
-					this.#abortPending = false;
-					this.#pendingInjections = [];
-					this.#pendingExcerpts = {};
-					this.#perToolInjections.clear();
-					this.resolveResume();
+					this.#dropInterrupt();
 					return;
 				}
 				this.#abortPending = false;
@@ -884,8 +888,22 @@ export class TtsrCoordinator {
 					onError: () => this.resolveResume(),
 				});
 			},
-			{ delayMs: 50 },
+			{
+				delayMs: 50,
+				onSkip: reason => {
+					if (reason === "refused") this.#dropInterrupt();
+				},
+			},
 		);
 		return true;
+	}
+
+	/** End an interrupt that will not continue: its reminders go, and post-prompt recovery stops waiting for it. */
+	#dropInterrupt(): void {
+		this.#abortPending = false;
+		this.#pendingInjections = [];
+		this.#pendingExcerpts = {};
+		this.#perToolInjections.clear();
+		this.resolveResume();
 	}
 }

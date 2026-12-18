@@ -1160,3 +1160,35 @@ describe("eligible input behind a refused cohort", () => {
 		},
 	);
 });
+
+describe("queued input the host withholds", () => {
+	// Failure mode: input the host withheld (a notice the agent queued before its run was refused) goes out with a queue
+	// drain or a later run's boundary polls before an explicit request releases it, or the host withholds a message it
+	// never queued, so that message is skipped once it is queued later.
+	it("keeps withheld queued input out of every automatic dequeue until a release", async () => {
+		const { mock, agent } = readySetup();
+		const steer = user("agent steer");
+		const notice = user("agent notice");
+		const unqueued = user("queued after the hold");
+		agent.steer(steer);
+		agent.followUp(notice);
+		agent.withholdQueuedMessages([steer, notice, unqueued]);
+
+		expect(agent.hasQueuedMessages()).toBe(true);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(0);
+
+		await agent.prompt("unrelated wake");
+		agent.followUp(unqueued);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(sent(mock)).toEqual([["unrelated wake"], ["unrelated wake", "queued after the hold"]]);
+		expect(queueView(agent)).toMatchObject({ steering: [steer], followUp: [notice] });
+
+		agent.releaseWithheldQueuedMessages();
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(occurrences(agent, steer)).toBe(1);
+		expect(occurrences(agent, notice)).toBe(1);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+});

@@ -56,6 +56,7 @@ function createHarness() {
 		schedulePostPromptTask(task) {
 			tasks.push(task);
 		},
+		latestRunRefused: () => false,
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
 }

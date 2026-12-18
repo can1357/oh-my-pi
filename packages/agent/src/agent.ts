@@ -1741,6 +1741,17 @@ export class Agent {
 	}
 
 	/**
+	 * Withhold queued `messages` in the same custody a refused request puts the input it touched in: no automatic dequeue
+	 * takes them until a later explicit request releases them ({@link releaseWithheldQueuedMessages}). It exists for input
+	 * no refusal touched that still must not go out automatically, such as what the agent or an extension queued itself
+	 * before a run was refused. Messages not in a queue are ignored.
+	 */
+	withholdQueuedMessages(messages: Iterable<AgentMessage>): void {
+		const queued = new Set([...this.#steeringQueue, ...this.#followUpQueue]);
+		this.#withhold(Array.from(messages).filter(message => queued.has(message)));
+	}
+
+	/**
 	 * The release epoch of queued input: how many times a later explicit request released what refused requests withheld
 	 * ({@link releaseWithheldQueuedMessages}). A host's hold on queued delivery belongs to the epoch it was taken in; a
 	 * newer release owns the queue.

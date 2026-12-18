@@ -8,6 +8,7 @@
 - `AgentLoopConfig.runRefusal` and `AgentRunRefusal` let loop hosts share the run's refusal with its active model call. `onLiveSteeringAccepted` reports steering already accepted by the provider ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Streamed tool hosts can use `SpeculativeLaunchAuthorizer.owner` (`AgentOperationOwner`) to check request ownership with `canStart()`, restore an accepted refusal with `complete()`, and observe the request's private `signal` ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Hosts can use `Agent.queuedMessageReleaseEpoch` to keep delayed queue-hold settlements from overriding a later explicit release ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Hosts can use `Agent.withholdQueuedMessages()` to keep queued input out of every automatic dequeue, in the same custody as input a refused request touched, until a later explicit request releases it ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

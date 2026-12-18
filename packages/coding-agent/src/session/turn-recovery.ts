@@ -343,6 +343,8 @@ export interface TurnRecoveryHost {
 		/** Called when the scheduled continuation is dropped without running. */
 		onSkip?: () => void;
 		onError?: (error: unknown) => void;
+		/** An explicit host request, which still runs after an accepted refusal. */
+		explicit?: boolean;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
@@ -3891,7 +3893,7 @@ export class TurnRecovery {
 		this.#retryAttempt = 0;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1, explicit: true });
 
 		return true;
 	}

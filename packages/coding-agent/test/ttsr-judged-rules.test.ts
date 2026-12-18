@@ -58,6 +58,7 @@ function setup(rules: Rule[], judge: Judge) {
 		emitSessionEvent: async () => {},
 		schedulePostPromptTask: vi.fn(),
 		scheduleAgentContinue: vi.fn(),
+		latestRunRefused: () => false,
 		promptGeneration: () => 0,
 		ruleJudge: () => judge,
 		deliverRuleWarning: async (content: string, rules: string[]) => void warnings.push({ content, rules }),
