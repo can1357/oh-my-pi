@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
+import { TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
@@ -456,5 +459,105 @@ describe("createSettingsAwareStreamFn", () => {
 				release();
 			}
 		});
+	});
+});
+
+describe("providers.stencilDeltaTunnel", () => {
+	const chatReply = [
+		{ id: "c1", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] },
+		{ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+	]
+		.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`)
+		.concat("data: [DONE]\n\n")
+		.join("");
+
+	/** A Stencil Cloud stand-in: chat completions over HTTP and, unless `tunnel` is false, through `/v1/tunnel`. */
+	function startCloud({ tunnel: serveTunnel = true } = {}) {
+		const seen = { http: 0, tunneled: 0, upgradeBearers: [] as (string | null)[] };
+		const reply = () => new Response(chatReply, { headers: { "content-type": "text/event-stream" } });
+		const tunnel = new AuthGatewayTunnel(async () => {
+			seen.tunneled++;
+			return reply();
+		}, ["/v1/chat/completions"]);
+		const server = Bun.serve<AuthGatewayTunnelSocket>({
+			port: 0,
+			hostname: "127.0.0.1",
+			websocket: tunnel.websocket,
+			fetch: (req, bunServer) => {
+				const url = new URL(req.url);
+				if (url.pathname !== "/v1/tunnel") {
+					seen.http++;
+					return reply();
+				}
+				seen.upgradeBearers.push(req.headers.get("authorization"));
+				if (!serveTunnel) return new Response("404 page not found", { status: 404 });
+				const data = new AuthGatewayTunnelSocket({
+					peer: "test",
+					origin: url.origin,
+					headers: {},
+					admit: () => ({ release: () => {} }),
+				});
+				return bunServer.upgrade(req, { data, headers: { "Sec-WebSocket-Protocol": TUNNEL_SUBPROTOCOL } })
+					? undefined
+					: new Response("upgrade failed", { status: 400 });
+			},
+		});
+		return {
+			seen,
+			origin: `http://127.0.0.1:${server.port}`,
+			stop: () => {
+				tunnel.close();
+				return server.stop(true);
+			},
+		};
+	}
+
+	function chatModel(origin: string) {
+		return buildModel({
+			id: "vendor/chat-test",
+			name: "chat-test",
+			provider: "stencil",
+			api: "openai-completions",
+			baseUrl: `${origin}/v1`,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+	}
+
+	async function turn(settings: Settings, origin: string, sessionId: string) {
+		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		const stream = await createSettingsAwareStreamFn(settings)(chatModel(origin), context, {
+			apiKey: "sk-omp-test",
+			sessionId,
+		});
+		return (await stream.result()).content;
+	}
+
+	it("tunnels omp pass turns by default and keeps them on HTTP with the setting off", async () => {
+		const cloud = startCloud();
+		try {
+			expect(await turn(Settings.isolated({ "providers.stencilDeltaTunnel": false }), cloud.origin, "off")).toEqual([
+				{ type: "text", text: "ok" },
+			]);
+			expect(cloud.seen).toEqual({ http: 1, tunneled: 0, upgradeBearers: [] });
+
+			expect(await turn(Settings.isolated(), cloud.origin, "on")).toEqual([{ type: "text", text: "ok" }]);
+			expect(cloud.seen).toEqual({ http: 1, tunneled: 1, upgradeBearers: ["Bearer sk-omp-test"] });
+		} finally {
+			await cloud.stop();
+		}
+	});
+
+	it("falls back to HTTP when the server refuses the tunnel", async () => {
+		const cloud = startCloud({ tunnel: false });
+		try {
+			expect(await turn(Settings.isolated(), cloud.origin, "refused")).toEqual([{ type: "text", text: "ok" }]);
+			expect(cloud.seen).toEqual({ http: 1, tunneled: 0, upgradeBearers: ["Bearer sk-omp-test"] });
+		} finally {
+			await cloud.stop();
+		}
 	});
 });
