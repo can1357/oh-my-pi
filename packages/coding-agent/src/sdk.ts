@@ -202,6 +202,7 @@ import {
 import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
+import { namespacedMCPToolNames } from "./mcp/namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
@@ -385,6 +386,7 @@ import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
+	listUngroupedToolCommands,
 	planToolCommandPromptDocs,
 	renderToolCommandPromptDocs,
 	resolveMountedToolCommandExecutable,
@@ -515,6 +517,7 @@ import {
 	cfgMcpAllowedServers,
 	cfgMcpEnableProjectConfig,
 	cfgMcpEvalNamespaces,
+	cfgMcpNamespaceThreshold,
 	cfgMcpNotificationDebounceMs,
 	cfgMcpNotifications,
 	cfgMcpIdleStopMinutes,
@@ -3228,9 +3231,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let archivePrelude: EvalPreludeDefinition | undefined;
 		let commitPrelude: EvalPreludeDefinition | undefined;
 		let dsmPrelude: EvalPreludeDefinition | undefined;
-		// `mcp.evalNamespaces`: MCP servers as eval globals. The catalog is built with the skill
-		// description catalog below; until then (and before any MCP tool exists) no namespace is listed.
+		// MCP servers as eval globals: every server under `mcp.evalNamespaces` (exclusive), plus servers
+		// with more than `mcp.namespaceThreshold` tools (auto-namespaced). The catalog is built with the
+		// skill description catalog below; until then (and before any MCP tool exists) no namespace is listed.
 		const bindsMcpToEval = (): boolean => !restrictToolNames && cfgMcpEvalNamespaces.get(settings);
+		const mcpNamespaceThreshold = (): number => (restrictToolNames ? 0 : cfgMcpNamespaceThreshold.get(settings));
 		// oxlint-disable-next-line prefer-const -- captured by getEvalPreludes before assignment
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 		let initialEvalBoundToolNames: readonly string[] = [];
@@ -3265,13 +3270,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				builtins.push(dsmPrelude);
 			}
 			const enabled = getEnabledEvalPreludes(builtins);
-			if (!mcpNamespaces || !bindsMcpToEval()) return enabled;
+			if (!mcpNamespaces) return enabled;
 			const evalBound = (hasSession ? session.getEvalBoundToolNames() : initialEvalBoundToolNames).flatMap(name => {
 				const tool = toolRegistry.get(name);
 				return tool ? [tool] : [];
 			});
 			const taken = new Set(enabled.flatMap(prelude => [prelude.name, ...prelude.exports]));
-			return [...enabled, ...mcpNamespaces.preludes(evalBound, taken)];
+			return [...enabled, ...mcpNamespaces.preludes(evalBound, { taken, groupAbove: mcpNamespaceThreshold() })];
 		};
 		toolSession.getEvalPreludes = getEvalPreludes;
 		// SessionTools owns the advertised snapshot; before it exists the base
@@ -5002,7 +5007,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					)
 				: undefined;
 			const projection = projectMountedMCPToolCommandGuidance(
-				collectMountedMCPToolRoutes(toolCommands ? listToolCommands(toolCommands) : []),
+				collectMountedMCPToolRoutes(toolCommands ? listUngroupedToolCommands(toolCommands) : []),
 			);
 			const routedCatalogNames = new Set(
 				projection.mappings
@@ -5296,13 +5301,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
-		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
-		// namespace methods (same rule as `SessionTools` applies on every later change).
-		if (bindsMcpToEval() && initialToolNames.includes("eval")) {
-			initialEvalBoundToolNames = initialToolNames.filter(name => isEvalNamespaceTool(toolRegistry.get(name)));
-			const evalBound = new Set(initialEvalBoundToolNames);
-			initialToolNames = initialToolNames.filter(name => !evalBound.has(name));
+		// With `eval` selected, MCP tools of every server (`mcp.evalNamespaces`, exclusive) or of
+		// servers above `mcp.namespaceThreshold` present as eval namespace methods (same rule as
+		// `SessionTools` applies on every later change). Only exclusive binding keeps them off bash;
+		// auto-namespaced tools still mount as their server's command.
+		const initialEvalSelected = initialToolNames.includes("eval");
+		const initialEvalExclusive = initialEvalSelected && bindsMcpToEval();
+		if (initialEvalSelected) {
+			const namespaced = namespacedMCPToolNames(
+				initialToolNames.flatMap(name => {
+					const tool = toolRegistry.get(name);
+					return tool ? [tool] : [];
+				}),
+				mcpNamespaceThreshold(),
+			);
+			initialEvalBoundToolNames = initialToolNames.filter(
+				name => isEvalNamespaceTool(toolRegistry.get(name)) && (initialEvalExclusive || namespaced.has(name)),
+			);
 		}
+		const initialEvalBound = new Set(initialEvalBoundToolNames);
+		if (initialEvalExclusive) initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
 		// Partition the initial enabled set for the command transport. Tool instances
 		// remain in the canonical map; only presentation names move between layers.
 		// Tools run as commands inside the `bash` tool, so mounting engages only
@@ -5323,6 +5341,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const name of mountedNames) toolSession.toolCommands.mountedNames.add(name);
 			initialToolNames = topLevelToolNames;
 		}
+		initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
 		// Without the command transport, the special tools present top-level.
 		if (!commandTransportActive) {
 			const topLevelTools = initialToolNames.flatMap(name => {
@@ -5917,6 +5936,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			depth: 0,
 			parentId: resolvedAgentId,
 		});
+		// A /btw side turn's reads are its own, not the advisor's or this session's agent's.
+		const sideTurnAgent: ExtensionAgentIdentity = Object.freeze({
+			kind: "sub",
+			id: "btw",
+			name: "btw",
+			depth: 0,
+			parentId: resolvedAgentId,
+		});
 
 		// Each advisor is its own conversation and gets its own ToolSession with a
 		// fresh `state`: tools keep what a conversation accumulated there
@@ -5995,12 +6022,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return advisorAvailableToolNames;
 			},
-			create: granted => {
+			create: (granted, agent = advisorAgent) => {
 				const {
 					createBridgeEditTool,
 					createBridgeGrepFactory,
 				}: typeof CursorBridgeTools = require("./cursor-bridge-tools");
 				const advisorSession = createAdvisorToolSession();
+				advisorSession.getAgentId = () => agent.id;
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
 				// unavailable built-in (lsp with language servers off) is not advertised.
@@ -6028,17 +6056,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// bridge both run these instances directly, so a raw one would execute a
 					// `bash`/`write` the user configured as `ask` or `deny`. Meta-notice
 					// first, matching the registry's wrap order.
-					tools.push(new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner, advisorAgent));
+					tools.push(new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner, agent));
 				}
 				return {
 					tools,
 					// Same per-call `grep` seam the primary bridge gets, built against the
 					// advisor's own tool session so a `pi_grep` frame's context width and
 					// match cap are honored there too.
-					createGrepTool: createBridgeGrepFactory(advisorSession, extensionRunner, advisorAgent),
+					createGrepTool: createBridgeGrepFactory(advisorSession, extensionRunner, agent),
 					// Same `replace`-mode requirement as the primary bridge; the advisor
 					// path gates it on the advisor's own `edit` grant.
-					createEditTool: () => createBridgeEditTool(advisorSession, extensionRunner, advisorAgent),
+					createEditTool: () => createBridgeEditTool(advisorSession, extensionRunner, agent),
 					resetState: () => {
 						// Closed first, like the primary's at /new: dropped, the store would keep its
 						// native snapshots, and what a call still in flight records into it, until a
@@ -6225,6 +6253,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
 			bindsMcpToEval,
+			mcpNamespaceThreshold,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,
 			ensureGoalRegistered,
@@ -6255,6 +6284,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			accountPoolScope,
 			providerPromptCacheKeySource,
 			advisorTools,
+			// /btw side turns read through their own slate, named as their own agent to extensions and approvals.
+			sideTools: {
+				names: advisorTools.names,
+				create: granted => advisorTools.create(granted, sideTurnAgent),
+			},
+			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 			// The advisor's bridge tools are wrapped for approval, but the wrapper
 			// reads the mode and per-tool policies only from the execute-time
 			// context — the primary bridge passes the same store.
