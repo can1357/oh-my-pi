@@ -46,10 +46,12 @@ provider "llama.cpp" {
 	class "deepseek" {
 		family "flash" {
 			revision ">=4.1 <4.2" {
-				// DeepSeek-V4.1 templates place `Reasoning Effort: N` at token 0 and accept
-				// mid-conversation `role: "system"` blocks; pinning index 0 keeps KV caches warm.
+				// DeepSeek-V4.1 templates accept top-level `reasoning_effort`.
+				// Do not set `mid-turn-effort-format "deepseek-system"` globally here:
+				// reference llama.cpp Jinja maps `minimal=50, medium=xhigh=75`, whereas
+				// Sushi's ladder (`minimal=25, low=50, medium=62, high=75, xhigh=87, max=100`)
+				// is gated in `resolve.ts` (and opt-in via models.yml for other engines).
 				supports-reasoning-effort #true
-				mid-turn-effort-format "deepseek-system"
 			}
 		}
 	}

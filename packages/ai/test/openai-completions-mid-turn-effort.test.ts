@@ -839,4 +839,180 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 			"user",
 		]);
 	}, 10_000);
+
+	it("re-baselines on A -> B -> A model switch-back and after a malformed assistant record", async () => {
+		const modelA = studioDeepseek();
+		const modelB = studioDeepseek({ id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-4bpw" });
+		const turnA = await runStream(
+			modelA,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[deltaStream([{ content: "a1" }])],
+			{ reasoning: Effort.Low },
+		);
+		const turnB = await runStream(
+			modelB,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					turnA.result,
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "b1" }])],
+			{ reasoning: Effort.High },
+		);
+		const returnToA = await runStream(
+			modelA,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					turnA.result,
+					{ role: "user", content: "two", timestamp: 2 },
+					turnB.result,
+					{ role: "user", content: "three", timestamp: 3 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(returnToA.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(wireShape(returnToA.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user", "assistant", "user"]);
+		expect(returnToA.result.completionsEffortControls).toEqual({
+			messageIndex: 5,
+			effort: { topLevel: "max", tail: "max" },
+		});
+
+		const afterMalformed = await runStream(
+			modelA,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					turnA.result,
+					{ role: "user", content: "two", timestamp: 2 },
+					{
+						...turnA.result,
+						completionsEffortControls: { messageIndex: 99, effort: { topLevel: "low", tail: "low" } },
+					},
+					{ role: "user", content: "three", timestamp: 3 },
+				],
+			},
+			[deltaStream([{ content: "a3" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(afterMalformed.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(wireShape(afterMalformed.fetch.bodies[0]!)).toEqual([
+			"system",
+			"user",
+			"assistant",
+			"user",
+			"assistant",
+			"user",
+		]);
+	}, 10_000);
+
+	it("drops persisted replay record when extraBody or onPayload mutates top-level effort or directives", async () => {
+		const model = studioDeepseek();
+		const mutatedEffort = await runStream(
+			model,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[deltaStream([{ content: "a1" }])],
+			{
+				reasoning: Effort.Low,
+				onPayload: payload => ({ ...(payload as Record<string, unknown>), reasoning_effort: "max" }),
+			},
+		);
+		expect(mutatedEffort.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(mutatedEffort.result.completionsEffortControls).toBeUndefined();
+
+		const turn1 = await runStream(
+			model,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[deltaStream([{ content: "a1" }])],
+			{ reasoning: Effort.Low },
+		);
+		const droppedDirective = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					turn1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{
+				reasoning: Effort.Max,
+				onPayload: payload => {
+					const body = payload as { messages: Array<{ role?: string; content?: string }> };
+					return {
+						...body,
+						messages: body.messages.filter(m => !(m.role === "system" && String(m.content).startsWith("Reasoning Effort:"))),
+					};
+				},
+			},
+		);
+		expect(droppedDirective.result.completionsEffortControls).toBeUndefined();
+	}, 10_000);
+
+	it("does not auto-enable deepseek-system for non-Sushi loopback endpoints or when multiple system messages are disabled", () => {
+		const nonSushi = completionsModel({
+			id: "DeepSeek-V4.1-Flash-1214-Q4_K_M",
+			provider: "llama.cpp",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: true,
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max], requiresEffort: false },
+		});
+		expect(nonSushi.compat.midTurnEffortFormat).toBeUndefined();
+
+		const noMultiSys = completionsModel({
+			id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+			provider: "llama.cpp",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: true,
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max], requiresEffort: false },
+			compat: { supportsMultipleSystemMessages: false },
+		});
+		expect(noMultiSys.compat.midTurnEffortFormat).toBeUndefined();
+	});
+
+	it("does not record a baseline for non-top-level effort carriers", async () => {
+		for (const compat of [
+			{
+				thinkingFormat: "qwen-chat-template" as const,
+				reasoningDisableMode: "qwen-template-false" as const,
+				qwenTemplateReasoningEffort: true,
+				midTurnEffortFormat: "deepseek-system" as const,
+			},
+			{
+				thinkingFormat: "chat-template" as const,
+				reasoningDisableMode: "chat-template-thinking-false" as const,
+				midTurnEffortFormat: "deepseek-system" as const,
+			},
+			{
+				thinkingFormat: "openrouter" as const,
+				reasoningDisableMode: "openrouter-enabled-false" as const,
+				midTurnEffortFormat: "deepseek-system" as const,
+			},
+			{
+				thinkingFormat: "kimi" as const,
+				reasoningDisableMode: "zai-thinking-disabled" as const,
+				supportsReasoningEffort: true,
+				midTurnEffortFormat: "deepseek-system" as const,
+			},
+		]) {
+			const m = studioDeepseek({ baseUrl: "http://127.0.0.1:8080/v1", compat });
+			const res = await runStream(
+				m,
+				{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+				[deltaStream([{ content: "a1" }])],
+				{ reasoning: Effort.Low },
+			);
+			expect(res.fetch.bodies[0]!.reasoning_effort).toBeUndefined();
+			expect(res.result.completionsEffortControls).toBeUndefined();
+		}
+	}, 10_000);
 });
