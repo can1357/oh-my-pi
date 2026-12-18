@@ -45,7 +45,9 @@ export async function sleepUntil(deadlineMs: number, signal?: AbortSignal): Prom
 /**
  * Wrap a promise with a timeout and optional abort signal.
  * Rejects with the given error or a new error containing the given message if
- * the timeout fires first. Cleans up all listeners on settlement.
+ * the timeout fires first. Cleans up all listeners on settlement and keeps
+ * `promise` observed even when `signal` is already aborted, so a later
+ * rejection is never unhandled.
  */
 export function withTimeout<T>(
 	promise: Promise<T>,
@@ -54,6 +56,7 @@ export function withTimeout<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	if (signal?.aborted) {
+		void promise.catch(() => {});
 		const reason = signal.reason instanceof Error ? signal.reason : new Error("Aborted");
 		return Promise.reject(reason);
 	}
