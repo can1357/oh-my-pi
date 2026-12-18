@@ -1510,10 +1510,8 @@ function repeatReadNotice(
 			hash = Bun.hash.wyhash(content.mimeType, hash);
 			hash = Bun.hash.wyhash(content.data, hash);
 		} else if (content.type === "video") {
+			// The id tracks the file's revision, so it covers the source and preview.
 			hash = Bun.hash.wyhash(content.videoId, hash);
-			hash = Bun.hash.wyhash(content.sourcePath, hash);
-			// Without a durable copy the reference can stay the same across renders.
-			if (content.preview) hash = Bun.hash.wyhash(content.preview.data, hash);
 		}
 	}
 	const entry = tracker.get(path);
@@ -1888,7 +1886,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (supportsVideoRead && selector === null) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			const sourcePath = kept?.url ?? absolutePath;
-			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
+			// A kept copy is content-addressed; the live path is not, so key it on the file's revision.
+			const identity = kept ? sourcePath : `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
+			const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
 			let preview: ImageContent | undefined;
 			try {
 				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);

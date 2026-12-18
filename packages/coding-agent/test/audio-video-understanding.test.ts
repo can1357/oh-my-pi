@@ -285,7 +285,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 			await read("second");
 			await render(after);
 			const changed = await read("changed");
-			expect(resultText(changed)).toBe(resultText(first));
+			expect(changed.details?.fileSize).toBe(first.details?.fileSize);
 			expect(changed.content.find(block => block.type === kind)).not.toEqual(
 				first.content.find(block => block.type === kind),
 			);
