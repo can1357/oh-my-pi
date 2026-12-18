@@ -539,6 +539,19 @@ export const cfgSnapcompactToolResults = register({
 	},
 });
 
+export const cfgToolsTextToolCalls = register({
+	id: "tools.textToolCalls",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "context",
+		group: "Experimental",
+		label: "Run Tool Calls Written As Text",
+		description:
+			"Recover tool calls a model writes as text instead of calling the tool: DeepSeek, Kimi K2 and Qwen-on-Ollama calls, tool calling for models without tool support (see Tool Calling Mode), and edit payloads written in a reply. Warning: this recovery is not sound. A call the model repeats from a file, a web page or an image cannot always be told from one it meant, and may run. Turn it off to have such calls reported as failed instead; only the models above are affected",
+	},
+});
+
 export const cfgToolsFormat = register({
 	id: "tools.format",
 	type: "enum",

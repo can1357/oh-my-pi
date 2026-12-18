@@ -1,0 +1,111 @@
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_yu4g5F0dZuq+j3Zi1V2U","role":"assistant","content":[]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"vector and.\ni"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"n.\nin offset at "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"is zstd kernel the as"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" to or lane journal for an"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" of this be.\npayload lane "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"marker that"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" kernel request of"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" gateway "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"vector journal and as i"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"ndex for gateway hea"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"der body "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"are are and by."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"\nbody that in node delta o"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"n.\nwindow not payload fr"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"om.\nkernel that th"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"at marker kernel kern"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"el request f"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"rom as node body in an anchor"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" token for zstd from by re"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"quest for index is are by"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":" body token.\nwit"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"h.\ndelta are anchor cache"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":".\n"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"m+5eH+HQGS4P3clSzeqiI0c03nuoZQHONI9g+VS4E/OCBAnTdufWkay8u68xUofzZnaQ1xrGovCvuJn9mNczIHGCQ5lb3ksqnJi8zzThKwyyWkxONRPCgEHgSEBYfXF3+0zSBvTqfFliRYLQrxavxRCoxzE8UN9K9zqR/PZt7jSaBxCNnlGQhjzi0zR/pXZ/eh8FD8RKbTrX77/9mVI8IXq+qwTHCF6dZMC1E/nRCSA7/+ME6ZqFv9gbd8ug7E1fppxVsCdxNLdD2dyR+EaTO5hJr+D/TkyfoIV8+/bXxtlU5tS1SuZ7P2kSRLTknthdZZEbIOz3e+5cjK2b2yNbMwn+UxsZrtF193PacYJJrij7xiM+pM9+Fk6gB2N/gvQJnYrVQt5qjIPOTZIpYipogXHs4MtQ2ge1garTOCWT1gn4zVz"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"not at.\nof window offset gat"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"eway to queue queue by "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"kernel to be not at reque"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"st marker.\nbe re"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"src/payload as b.ts\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_stop
+data: {"type":"message_stop"}
+

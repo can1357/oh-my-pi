@@ -425,6 +425,9 @@ describe("ModelBrowser native model metadata", () => {
 		});
 		expect(detailLine([metered])).toContain("$1.25/10 per M");
 		expect(detailLine([makeModel("subscription/included", { pricingStatus: "included" })])).toContain(" · included");
+		// A plan's list price is shown struck through, never as the price paid.
+		const pass = makeModel("pass/included", { cost: LIST_PRICE, pricingStatus: "included" });
+		expect(detailLine([pass])).toContain("$̶1̶.̶2̶5̶/̶1̶0̶ per M (included)");
 		expect(detailLine([makeModel("fixture/unpriced", { pricingStatus: "unknown" })])).toContain(" · pricing unknown");
 
 		const browser = makeBrowser([makeModel("cursor/default", { pricingStatus: "variable" })]);
