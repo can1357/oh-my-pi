@@ -164,6 +164,8 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
 		foreground: job.foreground,
+		deliveryGroup: job.deliveryGroup,
+		waveHeldUntil: job.waveHeldUntil,
 		foregroundWindowSpent: job.foregroundWindowSpent,
 		process: process
 			? {
@@ -206,6 +208,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		onProgress: options?.onProgress,
 		queued: options?.queued,
 		foreground: options?.foreground,
+		deliveryGroup: options?.deliveryGroup,
 		intent: options?.intent,
 		process: feed?.process,
 		widgetInputs: feed?.widgetInputs,
