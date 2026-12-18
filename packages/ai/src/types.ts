@@ -169,7 +169,41 @@ export type ServiceTierFamily = (typeof SERVICE_TIER_FAMILIES)[number];
 export type ServiceTierByFamily = Partial<Record<ServiceTierFamily, ServiceTier>>;
 
 type ServiceTierModel = Pick<Model, "provider" | "api" | "identity"> &
-	Partial<Pick<Model, "serviceTiers" | "priorityLane">>;
+	Partial<Pick<Model, "serviceTiers" | "priorityLane" | "compat">>;
+
+/** The resolved Anthropic compat facts that decide whether a request sends Fast mode. */
+export interface AnthropicFastModeCompat {
+	fastMode?: boolean;
+	firstPartyProvider?: boolean;
+}
+
+/**
+ * Whether an Anthropic Messages request sends Fast mode (`speed: "fast"`): a
+ * fast-mode SKU always does, and a first-party host does when the request asks
+ * for the `priority` tier. Stencil never does: it carries its speed in its own
+ * header. The encoder and the service-tier checks share it.
+ */
+export function anthropicSendsFastMode(
+	provider: string,
+	compat: AnthropicFastModeCompat,
+	serviceTier: ServiceTier | null | undefined,
+): boolean {
+	return (
+		provider !== "stencil" &&
+		(compat.fastMode === true || (compat.firstPartyProvider === true && serviceTier === "priority"))
+	);
+}
+
+/** Whether `model` sends Fast mode on every request whatever the tier: an Anthropic Messages fast-mode SKU. */
+export function anthropicForcesFastMode(model: ServiceTierModel): boolean {
+	return (
+		model.api === "anthropic-messages" &&
+		model.compat !== undefined &&
+		"firstPartyProvider" in model.compat &&
+		anthropicSendsFastMode(model.provider, model.compat, undefined)
+	);
+}
+
 // The service-tier matrix below intentionally stays in TypeScript rather than
 // the KDL compat tree: `shouldSendServiceTier` accepts bare provider strings
 // (agent telemetry, google-shared header placement) and the stats parser
@@ -243,6 +277,8 @@ export function resolveModelServiceTier(
 	const family = serviceTierFamily(model);
 	if (!family) return undefined;
 	const tier = tiers[family];
+	// The pass is strictly opt-in per model and tier: never degrade Ultrafast to Fast.
+	if (model.provider === "stencil") return shouldSendServiceTier(tier, model) ? tier : undefined;
 	if (tier !== "ultrafast" || shouldSendServiceTier(tier, model)) return tier;
 	return realizesPriorityServiceTier("priority", model) ? "priority" : tier;
 }
@@ -274,6 +310,13 @@ export function shouldSendServiceTier(
 ): boolean {
 	if (!serviceTier || serviceTier === "auto") return false;
 	const provider = typeof target === "string" ? target : target?.provider;
+	if (provider === "stencil") {
+		return (
+			typeof target === "object" &&
+			(serviceTier === "priority" || serviceTier === "ultrafast") &&
+			target.serviceTiers?.includes(serviceTier) === true
+		);
+	}
 	if (
 		typeof target !== "string" &&
 		target?.api === "openai-codex-responses" &&
@@ -338,7 +381,11 @@ export function serviceTierOffersByAccount(
 
 /**
  * True when `priority` will actually be realized on the wire for `model`.
- * Direct Anthropic realizes fast mode; OpenAI/Google/Fireworks emit the
+ * An Anthropic Messages model with resolved compat realizes it when selecting
+ * `priority` changes what {@link anthropicSendsFastMode} sends: a first-party
+ * host does, while a fast-mode SKU sends Fast on every request whatever the
+ * tier. A model without compat (stats rebuilds) falls back to the provider
+ * (direct Anthropic realizes fast mode). OpenAI/Google/Fireworks emit the
  * service-tier field; OpenRouter realizes it only for its OpenAI- and
  * Google-family upstreams; Devin routes to the model's fast lane.
  * Bedrock/Vertex Claude and OpenRouter Anthropic models do not realize
@@ -349,6 +396,10 @@ export function realizesPriorityServiceTier(
 	model: ServiceTierModel,
 ): boolean {
 	if (serviceTier !== "priority") return false;
+	if (model.provider === "stencil") return shouldSendServiceTier(serviceTier, model);
+	if (model.api === "anthropic-messages" && model.compat && "firstPartyProvider" in model.compat) {
+		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
+	}
 	if (model.provider === "anthropic") return true;
 	if (model.api === "devin-agent") return model.priorityLane !== undefined;
 	if (model.provider === "openrouter") {
@@ -386,6 +437,9 @@ export function getPremiumServiceTierRequests(
 	options?: { served?: boolean },
 ): number {
 	const provider = model.provider;
+	if (provider === "stencil") {
+		return options?.served === true && (serviceTier === "priority" || serviceTier === "ultrafast") ? 1 : 0;
+	}
 	if (serviceTier === "ultrafast") {
 		if (provider !== "openai" && provider !== "openai-codex") return 0;
 		return options?.served === true || shouldSendServiceTier("ultrafast", model) ? 1 : 0;
@@ -406,6 +460,8 @@ export function getPremiumServiceTierRequests(
 /** Parse a provider-reported `service_tier` echo into a known tier, or `undefined` for anything else. */
 export function parseServiceTier(value: unknown): ServiceTier | undefined {
 	switch (value) {
+		case "fast":
+			return "priority";
 		case "auto":
 		case "default":
 		case "flex":
@@ -591,6 +647,14 @@ export type OpenAIResponseInclude =
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 export interface StreamOptions {
+	/**
+	 * Whether a tool call the model writes as text runs, for models the
+	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
+	 * the model meant cannot always be told from call syntax it repeats out of
+	 * a file, a page or an image. Off, such a call is reported as a failed
+	 * tool call and nothing runs.
+	 */
+	textToolCalls?: boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
@@ -1033,6 +1097,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
+	/** Use the wire API's minimum output cap for a cache replay, including adaptive thinking. */
+	cacheReplay?: boolean;
 	/** Cursor exec handlers for local tool execution */
 	cursorExecHandlers?: CursorExecHandlers;
 	/**
@@ -1071,6 +1137,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	syntheticApiFormat?: "openai" | "anthropic";
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
+	/**
+	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
+	 * since the session's previous request. Applies to providers whose catalog rule sets
+	 * `supports-delta-tunnel` and to `transport: "pi-native"` providers (their gateway's
+	 * `/v1/tunnel`); default off.
+	 */
+	deltaTunnel?: boolean;
 	/**
 	 * OpenRouter routing-variant suffix automatically appended to model IDs when
 	 * the request targets OpenRouter (`model.provider === "openrouter"`). Common
@@ -1901,8 +1974,8 @@ export interface ToolResultMessage<TDetails = unknown> {
 	useless?: boolean;
 	/**
 	 * Tool-declared: the call was a poll with nothing to wait for. The loop guard
-	 * counts it like any other call, even when its tool is exempt. Never set
-	 * together with isError.
+	 * counts repeated empty polls toward its threshold even when the poll tool
+	 * is exempt. Never set together with isError.
 	 */
 	noop?: boolean;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -2189,6 +2262,12 @@ export type ToolExample<TArgs = Record<string, unknown>> =
 	| ToolCompareExample<TArgs>
 	| ToolNoteExample;
 
+/** The grammar a custom (freeform) tool's raw input follows; see {@link Tool.customFormat}. */
+export interface CustomToolFormat {
+	syntax: "lark" | "regex";
+	definition: string;
+}
+
 export interface Tool<TParameters extends TSchema = TSchema> {
 	name: string;
 	description: string;
@@ -2204,7 +2283,7 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	 * this tool as `{type: "custom", format: {type: "grammar", …}}` instead of a
 	 * JSON function tool. Other providers ignore the field.
 	 */
-	customFormat?: { syntax: "lark" | "regex"; definition: string };
+	customFormat?: CustomToolFormat;
 	/**
 	 * Optional wire-level name used when this tool is emitted as a custom tool
 	 * (e.g. OpenAI's `{type: "custom"}` shape). Models trained on specific tool
@@ -2216,6 +2295,16 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	customWireName?: string;
 	/** Selects a provider-native hosted tool instead of a JSON-schema function tool. */
 	native?: NativeToolMarker;
+	/**
+	 * The tool's string arguments are an edit payload whose parser reads `@@:open`, `@@:find`,
+	 * `@@:rep` … rows as headers (omp's sloppy edit). A request offering such a tool shows every
+	 * model those headers defused, and what the model copies into this tool's arguments stays
+	 * defused: the payload's parser takes a copied header as text, never as another file or
+	 * operation. Other tools get the original bytes. The parser takes one zero-width space out of
+	 * every defused header it reads, so a payload that bypassed the request's defusing (written by
+	 * code, an eval cell's tool call) loses one from a header it holds literally.
+	 */
+	editPayload?: boolean;
 	/**
 	 * Illustrative calls/notes; the AI layer renders them into an `<examples>`
 	 * block in the model's native tool-call syntax and appends to the wire
@@ -2236,6 +2325,11 @@ export interface Context {
 	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
 	 */
 	inactiveTools?: Tool[];
+	/**
+	 * Set on the wire copy of a request once the markup its reply is parsed for has been defused
+	 * (`utils/tool-markup-defuse.ts`): no later layer defuses it again, and whoever set it restores the reply.
+	 */
+	markupDefused?: true;
 }
 
 export type AssistantMessageEvent =

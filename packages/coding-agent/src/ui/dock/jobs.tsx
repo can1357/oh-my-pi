@@ -17,6 +17,11 @@
  *
  * A click on a line sends `jobs.open=<id>`, on the count `jobs.open`: the jobs
  * sheet, on that job. Its context menu opens the same detail or cancels that job.
+ *
+ * A minimized interactive console (Tern only, {@link minimizedConsoles}) is a line
+ * too, before the jobs and never counted: a terminal icon in the dot's column, its
+ * command, its state and its clock. A click shows the console again
+ * (`console.show=<id>`); its context menu shows it or force-kills the program.
  */
 import { type Accessor, actionRef, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -49,6 +54,28 @@ export interface JobLine {
 	readonly holds: boolean;
 }
 
+/** A minimized interactive console as its line shows it. */
+export interface ConsoleLine {
+	readonly id: string;
+	/** The command line it runs. */
+	readonly command: string;
+	/** Its state: running, then how it ended (reactive). */
+	readonly state: Accessor<{ readonly tone: string; readonly text: string }>;
+	/** Epoch ms its clock counts from. */
+	readonly start: number;
+	/** Show the console's sheet again. */
+	show(): void;
+	/** Force-kill the program. */
+	kill(): void;
+}
+
+/**
+ * The consoles whose sheet is minimized, oldest first: the interactive `bash` runner adds one while
+ * its program runs on with the sheet hidden, and takes it out when the sheet shows again or the
+ * program ends.
+ */
+export const minimizedConsoles = signal<readonly ConsoleLine[]>([]);
+
 /** What a job line reads from a job. */
 export type JobLineSource = Pick<
 	AsyncJob,
@@ -59,6 +86,7 @@ export type JobLineSource = Pick<
 export type JobLinesAbove = "working" | "other" | "none";
 
 const NO_LINES: readonly JobLine[] = [];
+const NO_CONSOLES: readonly ConsoleLine[] = [];
 
 /** What the job lines show; the controller feeds it from the main session's jobs. */
 export class JobLinesModel {
@@ -73,15 +101,28 @@ export class JobLinesModel {
 	readonly hosted = signal(true);
 	/** The lines to draw: none while another agent's chat is in view or the host cannot draw them (reactive). */
 	readonly visible: Accessor<readonly JobLine[]> = () => (this.inView() && this.hosted() ? this.lines() : NO_LINES);
+	/** The minimized consoles to draw, gated as {@link visible} (reactive). */
+	readonly visibleConsoles: Accessor<readonly ConsoleLine[]> = () =>
+		this.inView() && this.hosted() ? this.#consoles() : NO_CONSOLES;
 	/** What the status slot draws right above the lines now (reactive). */
 	readonly above: Accessor<JobLinesAbove>;
+	readonly #consoles: Accessor<readonly ConsoleLine[]>;
 	/** A click on a line (its job's id) or on the count (none). */
 	onOpen: ((id?: string) => void) | undefined;
 	/** Cancel the job whose row opened the context menu. */
 	onCancel: ((id: string) => void) | undefined;
 
-	constructor(above: Accessor<JobLinesAbove> = () => "none") {
+	constructor(
+		above: Accessor<JobLinesAbove> = () => "none",
+		consoles: Accessor<readonly ConsoleLine[]> = minimizedConsoles,
+	) {
 		this.above = above;
+		this.#consoles = consoles;
+	}
+
+	/** Whether any line shows (reactive). */
+	occupied(): boolean {
+		return this.visible().length > 0 || this.visibleConsoles().length > 0;
 	}
 }
 
@@ -168,15 +209,24 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 		const { name, ref } = actionRef(act, value);
 		if (name === "jobs.open") model.onOpen?.(ref || undefined);
 		else if (name === "jobs.cancel" && ref) model.onCancel?.(ref);
+		else if (name === "console.show" || name === "console.kill") {
+			const entry = model.visibleConsoles().find(c => c.id === ref);
+			if (name === "console.show") entry?.show();
+			else entry?.kill();
+		}
 	};
 	return () => {
 		const lines = model.visible();
-		if (lines.length === 0) return undefined;
+		const consoles = model.visibleConsoles();
+		if (lines.length === 0 && consoles.length === 0) return undefined;
 		const { shown, more } = jobLinesLayout(lines);
 		const hangs = model.above() === "working";
 		const now = untrack(clock);
 		return (
 			<col role="omp.hud.jobs" term={{ jobs: model }} onAction={(act, event) => onAction(act, event.value)}>
+				{consoles.map(entry => (
+					<ConsoleJobLine entry={entry} hangs={hangs} age={Math.max(0, now - entry.start)} />
+				))}
 				{shown.map(line => (
 					<row
 						key={trayKey(line.id)}
@@ -227,4 +277,55 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 			</col>
 		);
 	};
+}
+
+/** A minimized console's line: a job line with a terminal icon for its dot and the console's state for its tail. */
+function ConsoleJobLine(props: {
+	readonly entry: ConsoleLine;
+	readonly hangs: boolean;
+	readonly age: number;
+}): JSXNode {
+	const { entry, hangs } = props;
+	const name = rowText(entry.command, TRUNCATE_LENGTHS.TITLE);
+	return (
+		<row
+			key={`console:${entry.id}`}
+			role="omp.hud.job"
+			status="running"
+			gap="xs"
+			align="center"
+			aria={`${name}, console`}
+			actions={{
+				click: `console.show=${entry.id}`,
+				menu: [
+					{ id: `console.show=${entry.id}`, label: "Show console" },
+					{ id: `console.kill=${entry.id}`, label: "Force kill", danger: true },
+					// Force kill stays last: no Copy after it.
+					{ id: "copy", hidden: true },
+				],
+			}}
+		>
+			{hangs && <text key="hook" role="omp.hud.job.hook" spans={[]} />}
+			<icon key="icon" role="omp.hud.job.icon" name="bash" />
+			<text
+				key="name"
+				role="omp.hud.job.name"
+				text={name}
+				title={replaceTabs(sanitizeText(entry.command))}
+				wrap="none"
+				truncate="end"
+				shrink={1}
+			/>
+			<text
+				key="tail"
+				role="omp.hud.job.tail"
+				spans={() => [{ t: entry.state().text, s: "dim" }]}
+				wrap="none"
+				truncate="end"
+				grow={1}
+				shrink={1}
+			/>
+			<elapsed key="time" role="omp.hud.job.time" age={props.age} format="short" />
+		</row>
+	);
 }

@@ -237,16 +237,14 @@ function factText(item: TspPickerItem, colId: string): string {
 }
 
 /**
- * The scope strip heading the popup (the picker's `scopes`): one `<glyph> Label` cell per scope,
- * the active one (its `scope`) in its category's color on the selection background, the rest dim.
- * When the strip overflows, the cells drop their labels, then the last cells go.
+ * The scope strip heading the popup (the picker's `scopes`), set into a muted rule so it reads as a
+ * header rather than a list row: two rule cells, one `<glyph> Label` cell per scope, then the rule
+ * to the edge. The active cell (its `scope`) takes its category's color on the selection background,
+ * the rest are dim. When the strip overflows, the cells drop their labels, then the last cells go;
+ * at least one rule cell always closes the strip.
  */
-function paintMentionScopes(
-	scopes: readonly TspPickerScope[],
-	active: string | undefined,
-	cx: PaintContext,
-	indent: string,
-): string {
+function paintMentionScopes(scopes: readonly TspPickerScope[], active: string | undefined, cx: PaintContext): string {
+	const horizontal = cx.theme.symbols.box.horizontal;
 	const cell = (scope: TspPickerScope, caption: string): string => {
 		const style = mentionScopeStyle(scope.id);
 		const glyph = (style && cx.theme.symbols.symbol(style.symbol)) || "·";
@@ -255,7 +253,8 @@ function paintMentionScopes(
 			? cx.theme.bg("selectedBg", cx.theme.style(`${style?.color ?? "accent"} strong`, body))
 			: cx.theme.fg("dim", body);
 	};
-	const room = cx.width - visibleWidth(indent);
+	const lead = 2;
+	const room = cx.width - lead - 1;
 	const forms: readonly ((scope: TspPickerScope) => string)[] = [
 		scope => cell(scope, plain(scope.label)),
 		scope => cell(scope, ""),
@@ -266,7 +265,10 @@ function paintMentionScopes(
 		if (visibleWidth(cells.join("")) <= room) break;
 	}
 	while (cells.length > 0 && visibleWidth(cells.join("")) > room) cells.pop();
-	return `${indent}${cells.join("")}`;
+	const strip = cells.join("");
+	const head = cx.theme.fg("borderMuted", horizontal.repeat(lead));
+	const tail = cx.theme.fg("borderMuted", horizontal.repeat(Math.max(1, cx.width - lead - visibleWidth(strip))));
+	return truncate(`${head}${strip}${tail}`, cx.width, "");
 }
 
 function renderLevelFooter(cx: PaintContext, level: TspPickerLevel, width: number): string {
@@ -286,8 +288,7 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	const term = props.term ?? { maxLines: 10 };
 	const marker = `${cx.theme.symbols.symbol("nav.cursor")} `;
 	const blank = " ".repeat(visibleWidth(marker));
-	// A cell pads its glyph by one: a column short of the marker, the first glyph sits over the rows'.
-	const strip = props.scopes?.length ? [paintMentionScopes(props.scopes, props.scope, cx, blank.slice(1))] : [];
+	const strip = props.scopes?.length ? [paintMentionScopes(props.scopes, props.scope, cx)] : [];
 	if (items.length === 0) {
 		// A scope that lists nothing still shows where Tab is, and says so once its rows are in.
 		if (strip.length === 0) return EMPTY_BLOCK;

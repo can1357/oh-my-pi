@@ -182,6 +182,11 @@ export type { AgentToolResult, AgentToolUpdateCallback };
 export interface ExtensionUISelectOption {
 	label: string;
 	description?: string;
+	/**
+	 * Icon before the label (`file`, `lock`, `eye`): Tern draws its icon of that name, the terminal the
+	 * symbol preset's `icon.<name>` glyph. A name either lacks is left out there.
+	 */
+	icon?: string;
 }
 
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
@@ -296,6 +301,13 @@ export interface ExtensionUIDialogOptions {
 	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
 	 */
 	approval?: boolean;
+	/**
+	 * Approval dialogs: the tool call the prompt gates, so hosts can show it on that call.
+	 * Forwarded on RPC `select` requests.
+	 */
+	toolCallId?: string;
+	/** Approval dialogs: the eval or `bash` call that dispatched the gated call, when there is one. Forwarded on RPC `select` requests. */
+	parentToolCallId?: string;
 }
 
 /** Raw terminal input listener for extensions. */
@@ -383,6 +395,8 @@ export type AutocompleteProviderFactory = (current: AutocompleteProvider) => Aut
 export interface ExtensionApprovalPrompt {
 	full: string;
 	compact: string;
+	/** A `bash` call's command, untruncated (redacted as the prompts are), for a host that draws it as shell. */
+	shellCommand?: string;
 	/** Label of the "approve for this session" choice; absent when the call must be approved each time. */
 	session?: string;
 	/**
@@ -985,8 +999,8 @@ export interface ExtensionLiveStartOptions {
 export interface ExtensionLiveSession {
 	/** SDP answer to apply to the extension's peer. */
 	sdpAnswer: string;
-	/** Voice in use. */
-	voice: string;
+	/** Voice requested (`live.voice` or the start option); absent uses the account's selected voice. */
+	voice?: string;
 	/**
 	 * Ends the session; resolves once it has stopped. Safe to call repeatedly. The host has no media
 	 * peer, so it never sees the extension's peer go away: call this when that peer disconnects
@@ -1126,7 +1140,7 @@ export interface ExtensionContext {
 	 */
 	runEphemeralTurn?(options: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/**
-	 * Start a Codex live voice session bound to this session, like `/live`, but with audio on the
+	 * Start a live voice session (`live.provider`) bound to this session, like `/live`, but with audio on the
 	 * extension's own WebRTC peer (for example a browser on another device). Delegated work runs as
 	 * normal turns of this session. Rejects while another live session is active.
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
