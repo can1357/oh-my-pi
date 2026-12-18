@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native web search for Venice models through Venice's search API, on the selected model's Venice key ([#22108](https://github.com/can1357/oh-my-pi/pull/22108) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
