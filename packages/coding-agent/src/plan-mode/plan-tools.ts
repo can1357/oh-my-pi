@@ -1,6 +1,6 @@
 /**
- * The tool half of plan mode, shared by every host that enters it (TUI, RPC, plan-yolo): publish the plan
- * state, swap in the plan tool set, and later restore the selection plan mode replaced.
+ * The tool half of plan mode, shared by the hosts that swap tools for it (TUI, RPC, plan-yolo): publish the
+ * plan state, swap in the plan tool set, and later restore the selection plan mode replaced.
  */
 import { isMCPToolName } from "../tools/builtin-names";
 import type { PlanModeState } from "./state";
@@ -20,6 +20,7 @@ export interface PlanToolHost {
 	): Promise<void>;
 	getPlanModeState(): PlanModeState | undefined;
 	setPlanModeState(state: PlanModeState | undefined): void;
+	proposeHeadRefresh(): Promise<void>;
 }
 
 /** The non-MCP tool selection plan mode replaced; MCP tools keep their live selection across plan mode. */
@@ -68,10 +69,13 @@ export async function enterPlanTools(
 /**
  * Restores `snapshot` and clears plan state. Plan state, and with it the guard on the plan-granted `write`,
  * stays until the plan tools are gone; a failed restore leaves both in place so leaving can be retried.
+ * Tool descriptions that read plan state were rendered as planning during the restore, so the head is
+ * refreshed once the state is gone even when the roster itself did not change.
  */
 export async function leavePlanTools(host: PlanToolHost, snapshot: PlanToolSnapshot): Promise<void> {
 	await host.restoreNonMCPToolPresentation(snapshot.enabled, snapshot.mounted, snapshot.registered, {
 		leavingPlanMode: true,
 	});
 	host.setPlanModeState(undefined);
+	await host.proposeHeadRefresh();
 }

@@ -58,6 +58,7 @@ export type RpcPlanSession = Pick<
 	| "hasBuiltInTool"
 	| "setActiveToolsByName"
 	| "restoreNonMCPToolPresentation"
+	| "proposeHeadRefresh"
 > & {
 	sessionManager: Pick<
 		SessionManager,
