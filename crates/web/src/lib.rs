@@ -17,6 +17,26 @@ pub mod strategy;
 pub mod wall;
 pub mod write;
 
+/// Whether `haystack` contains `needle`, a lowercase ASCII word, ignoring
+/// ASCII case: `haystack.to_ascii_lowercase().contains(needle)` without the
+/// copy.
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+	let (haystack, needle) = (haystack.as_bytes(), needle.as_bytes());
+	let Some((&first, rest)) = needle.split_first() else {
+		return true;
+	};
+	let mut from = 0;
+	while let Some(found) = memchr::memchr2(first, first.to_ascii_uppercase(), &haystack[from..]) {
+		let start = from + found + 1;
+		match haystack.get(start..start + rest.len()) {
+			Some(tail) if tail.eq_ignore_ascii_case(rest) => return true,
+			Some(_) => from = start,
+			None => return false,
+		}
+	}
+	false
+}
+
 /// Policy for retaining content hidden by markup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Hidden {
