@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -774,3 +775,117 @@ def test_release_lifecycle_and_active_selection(db: Database) -> None:
     db.set_release_state(first.key, "green")
     assert db.get_active_release("octo/widget") is None
     assert {row.state for row in db.list_releases()} == {"green", "superseded"}
+
+
+def _seed_old_skipped(db: Database, delivery_id: str, received_at: str, reason: str, payload: dict) -> None:
+    with db._lock:
+        db._conn.execute(
+            """
+            INSERT INTO events (delivery_id, event_type, repo, issue_key, payload_json,
+                                received_at, state, last_error)
+            VALUES (?, 'issues', 'octo/widget', ?, ?, ?, 'skipped', ?)
+            """,
+            (delivery_id, issue_key("octo/widget", 1), json.dumps(payload), received_at, reason),
+        )
+
+
+def test_compact_preserves_replayable_rate_limited_payloads(db: Database) -> None:
+    """Rate-limited skipped deliveries stay replayable: their payload must survive
+    compaction, because /replay, retry-by-id and `robomp replay` all re-queue that
+    state and dispatch from the stored payload."""
+    _seed_old_skipped(
+        db,
+        "rl-old",
+        "2026-01-01T00:00:00.000000Z",
+        "rate limit: @alice has used 3/3 submissions in the last 60s",
+        {"action": "opened", "issue": {"number": 1}},
+    )
+    _seed_old_skipped(
+        db,
+        "policy-old",
+        "2026-01-02T00:00:00.000000Z",
+        "repo not on allowlist",
+        {"action": "opened", "issue": {"number": 2}},
+    )
+    assert db.compact_skipped_payloads(older_than_days=1) == 1
+    kept = db.get_event("rl-old")
+    assert kept is not None and kept.payload == {"action": "opened", "issue": {"number": 1}}
+    compacted = db.get_event("policy-old")
+    assert compacted is not None and compacted.payload == {}
+
+
+def test_replaying_old_rate_limited_delivery_still_dispatches(db: Database) -> None:
+    _seed_old_skipped(
+        db,
+        "rl-old",
+        "2026-01-01T00:00:00.000000Z",
+        "rate limit: @alice has used 3/3 submissions in the last 60s",
+        {"action": "opened", "issue": {"number": 1}},
+    )
+    db.compact_skipped_payloads(older_than_days=1)
+    assert db.requeue_event("rl-old", from_states=("skipped",))
+    row = db.claim_next_event()
+    assert row is not None and row.delivery_id == "rl-old"
+    assert row.payload.get("action") == "opened"
+
+
+def test_compaction_is_not_run_at_database_open(tmp_path: Path) -> None:
+    """Opening the database (including `robomp status`) must never rewrite the
+    backlog; retention is explicit maintenance."""
+    path = tmp_path / "data.db"
+    with closing(Database(path)) as db:
+        _seed_old_skipped(
+            db,
+            "policy-old",
+            "2026-01-01T00:00:00.000000Z",
+            "repo not on allowlist",
+            {"action": "opened", "issue": {"number": 2}},
+        )
+    with closing(Database(path)) as reopened:
+        row = reopened.get_event("policy-old")
+        assert row is not None and row.payload != {}
+
+
+def test_compaction_runs_in_bounded_batches(db: Database) -> None:
+    for i in range(5):
+        _seed_old_skipped(db, f"p-{i}", "2026-01-01T00:00:00.000000Z", "bot/self comment", {"i": i})
+    assert db.compact_skipped_payloads(older_than_days=1, batch_size=2) == 5
+    assert all((row := db.get_event(f"p-{i}")) and row.payload == {} for i in range(5))
+
+
+def test_latest_issue_event_state_counts_matches_newest_non_skipped(db: Database) -> None:
+    """The aggregate rewrite must keep the newest-non-skipped-per-issue contract,
+    including the rowid tie-break for equal received_at."""
+    for i, (delivery, state) in enumerate(
+        [
+            ("e1", "done"),
+            ("e2", "failed"),
+            ("e3", "skipped"),
+        ]
+    ):
+        with db._lock:
+            db._conn.execute(
+                """
+                INSERT INTO events (delivery_id, event_type, repo, issue_key, payload_json,
+                                    received_at, state, last_error)
+                VALUES (?, 'issues', 'octo/widget', 'octo/widget#1', '{}', ?, ?, 'x')
+                """,
+                (delivery, f"2026-01-0{i + 1}T00:00:00.000000Z", state),
+            )
+    now = iso_seconds_ago(0)
+    # Tie on received_at: the higher rowid (later insert) must win.
+    for delivery in ("t1", "t2"):
+        with db._lock:
+            db._conn.execute(
+                """
+                INSERT INTO events (delivery_id, event_type, repo, issue_key, payload_json,
+                                    received_at, state, last_error)
+                VALUES (?, 'issues', 'octo/widget', 'octo/widget#2', '{}', ?, 'done', 'x')
+                """,
+                (delivery, now),
+            )
+    counts = db.latest_issue_event_state_counts()
+    assert counts["done"] == 1  # issue#2's latest non-skipped is the tied higher-rowid done row
+    assert counts["failed"] == 1  # issue#1's latest non-skipped is the Jan 2 failure (e3 skipped)
+    assert counts["queued"] == 0
+    assert counts["running"] == 0
