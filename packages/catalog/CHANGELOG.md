@@ -6,11 +6,26 @@
 
 - Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 
+## [19.8.2] - 2026-12-18
+
+### Breaking Changes
+
+- Removed the `stripDeepseekSpecialTokens` compatibility flag and the `strip-deepseek-special-tokens` catalog rule axis. DeepSeek replies now have these special tokens stripped automatically on all hosts.
+
+### Added
+
+- Claude and OpenAI models used through omp pass (`stencil`) now support native context compaction when Stencil Cloud advertises the `compaction` capability.
+
+### Changed
+
+- Providers that use the native Ollama API, including custom providers, can now recover text-formatted tool calls using catalog rules for DeepSeek, Kimi, and Qwen. The Ollama adapter also supports `compat.streamMarkupHealingPattern`.
+
 ## [19.8.1] - 2026-12-18
 
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass
+- The omp pass (`stencil`) default model is now DeepSeek V4.1 Flash instead of Gemini 4 Neon
 
 ### Fixed
 

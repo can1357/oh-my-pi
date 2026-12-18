@@ -164,6 +164,21 @@ providers:
               base64SkipThoughtSignature: true
 ```
 
+Text becomes a tool call only while `tools.textToolCalls` is on (the default); with it off, a call written as text is shown as a failed tool call. This recovery is not sound: see the warning below.
+
+`compat.streamMarkupHealingPattern` (OpenAI-compatible APIs, default `thinking`): which markup omp recovers from a model's plain text. `thinking` recovers leaked reasoning only. `dsml` (DeepSeek), `kimi` (Kimi K2) and `qwen` (Qwen) also turn tool calls the model writes as text into real tool calls, and let an edit written as text be applied. DeepSeek and Kimi K2 models get theirs on any provider, and Qwen on Ollama's API; set one yourself only for a model omp does not recognize on a server that has no working tool-call parser, or set `thinking` to turn a model's off. Warning: once text can become a tool call, markup the model merely repeats from a file or web page is all that stands between that file and your shell; omp sends that model tool-call and edit syntax from files, pages and messages in a spelling that cannot run (a zero-width space in each opener, taken back out of the arguments of the calls it makes), so a copy that keeps that spelling does nothing; a model that retypes the syntax without it, or reads it from an image, still gets its call run.
+
+```yaml
+providers:
+   my-inference-box:
+      baseUrl: https://inference.example.com/v1
+      api: openai-completions
+      models:
+         - id: deepseek-ai/DeepSeek-V4.1-Flash
+           compat:
+              streamMarkupHealingPattern: dsml
+```
+
 ### Endpoint type (`type`)
 
 `type` names the serving engine or gateway behind a provider (table below). The provider's models then follow that engine's catalog rules (`packages/catalog/src/compat/rules/providers/<type>.kdl`: thinking dialect, effort ladder, tool and message quirks) under the configured provider name, URL, and credentials. A custom-named provider that neither declares nor implies a type is fingerprinted (see [Detected endpoint type](#detected-endpoint-type)); one that stays unrecognized learns its reasoning models' thinking controls by probing (see [Probed thinking controls](#probed-thinking-controls)) and otherwise gets generic OpenAI-compatible defaults, which do not know how its engine turns thinking off.
