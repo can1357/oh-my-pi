@@ -507,6 +507,23 @@ export interface UsageLimitWrapUp {
 /** Provider-neutral state of an account past its usage limit, discriminated by `stage`. */
 export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
 
+/** `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status. */
+export type AdvisorStatus = "running" | "paused" | "quota_exhausted" | "error" | "no_model";
+
+/** The model an advisor runs on, by provider and id only; transport fields such as headers are never sent. */
+export interface AdvisorModel {
+	provider: string;
+	id: string;
+}
+
+/** One configured advisor: its name, runtime status, and resolved model. */
+export interface AdvisorInfo {
+	name: string;
+	status: AdvisorStatus;
+	/** The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached. */
+	model?: AdvisorModel;
+}
+
 export interface SessionState {
 	sessionId: string;
 	model?: ModelInfo;
@@ -537,6 +554,10 @@ export interface SessionState {
 	slowModeScope?: SlowModeScope;
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** The advisor setting is on for this session, even when no advisor model resolved. */
+	advisorEnabled?: boolean;
+	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. */
+	advisors?: AdvisorInfo[];
 	tokensPerSecond?: number | null;
 	messageCount?: number;
 	queuedMessageCount?: number;
@@ -2095,7 +2116,7 @@ export interface PredictWordFeedbackParams {
 export interface BtwParams {
 	question: string;
 	recordId?: string;
-	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. */
+	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting. */
 	inject?: boolean;
 }
 
