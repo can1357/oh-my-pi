@@ -12,6 +12,9 @@
 ### Fixed
 
 - Pressing Tab with text selected in the composer no longer replaces your selection with the end of a suggestion ([#23301](https://github.com/can1357/oh-my-pi/pull/23301) by [@wolfiesch](https://github.com/wolfiesch))
+### Fixed
+
+- A tool approval or question that arrives while a full-screen report such as `/context` is open no longer takes the keys from it; Esc closes the page, then the prompt gets the keys ([#23278](https://github.com/can1357/oh-my-pi/issues/23278)).
 
 ## [19.8.0] - 2026-12-17
 
