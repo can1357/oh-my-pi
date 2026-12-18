@@ -178,9 +178,9 @@ describe("AuthStorage usage history recording", () => {
 describe("OpenCode Go usage via the upstream endpoint", () => {
 	const provider = "opencode-go";
 	const payload = {
-		rolling: { status: "ok", percent: 12, resetsAt: "2026-08-12T15:09:04.847Z" },
-		weekly: { status: "ok", percent: 8, resetsAt: "2026-08-17T00:00:00.847Z" },
-		monthly: { status: "rate-limited", percent: 100, resetsAt: "2026-08-19T00:31:53.847Z" },
+		rolling: { status: "ok", percent: 12, resetsAt: new Date(Date.now() + 3 * HOUR).toISOString() },
+		weekly: { status: "ok", percent: 8, resetsAt: new Date(Date.now() + 48 * HOUR).toISOString() },
+		monthly: { status: "rate-limited", percent: 100, resetsAt: new Date(Date.now() + HOUR).toISOString() },
 	};
 	const endpoint = "https://opencode.ai/zen/go/v1/usage";
 	let store: SqliteAuthCredentialStore;
@@ -212,7 +212,7 @@ describe("OpenCode Go usage via the upstream endpoint", () => {
 			usageFetch: fetchUsage as typeof fetch,
 		});
 		await storage.credentials.reload();
-		await storage.credentials.set(provider, { type: "api_key", key });
+		await storage.credentials.set(provider, { type: "api_key", key, source: "login" });
 		return storage;
 	}
 
@@ -249,6 +249,19 @@ describe("OpenCode Go usage via the upstream endpoint", () => {
 			{ fetch: fetchUsage },
 		);
 		expect(calls).toEqual([{ url: expected, authorization: "Bearer k" }]);
+	});
+
+	it("stops at the Go monthly cap until the billing reset even with 5h and weekly quota left", async () => {
+		const resetsAt = Date.parse(payload.monthly.resetsAt);
+		setSystemTime(resetsAt - 1_000);
+		const auth = await open();
+		await getReport(auth);
+		const health = () => auth.health.model(provider, { modelId: "deepseek-v4.1-flash", reserveFraction: 0 });
+		expect(await health()).toMatchObject({ state: "depleted", accounts: [{ resetsAt }] });
+
+		setSystemTime(resetsAt);
+		expect((await health()).state).toBe("healthy");
+		expect(calls).toHaveLength(1); // The cached monthly window expired without another probe.
 	});
 
 	it("resolves a stored key reference before sending the Authorization header (#8337)", async () => {

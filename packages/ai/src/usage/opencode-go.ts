@@ -1,3 +1,4 @@
+import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { USER_AGENT, getInstallId } from "@oh-my-pi/pi-utils";
 import { ProviderHttpError } from "../error";
 import type {
@@ -192,11 +193,10 @@ export const opencodeGoUsageProvider: UsageProvider = {
 /**
  * Multi-key pools rank by real headroom on the rolling and weekly windows.
  *
- * The monthly window is deliberately display-only: an exhausted monthly can
- * still serve requests when the account's console "Use balance" fallback is
- * enabled, and the usage endpoint does not report that flag — blocking on it
- * would bench a working key until the subscription anniversary. Hard monthly
- * failures still rotate credentials via the `401 Insufficient balance`
+ * Monthly usage contributes to opt-in reserve health, but not hard blocks:
+ * the console's "Use balance" option can permit requests after exhaustion,
+ * and the usage endpoint does not report whether that option is enabled.
+ * Hard monthly failures still rotate credentials via the `401 Insufficient balance`
  * usage-limit classification ([#3169](https://github.com/can1357/oh-my-pi/issues/3169)).
  */
 export const opencodeGoRankingStrategy: CredentialRankingStrategy = {
@@ -205,6 +205,8 @@ export const opencodeGoRankingStrategy: CredentialRankingStrategy = {
 		secondary: report.limits.find(limit => limit.id === "weekly"),
 	}),
 	scopeLimits: report => report.limits.filter(limit => limit.id !== "monthly"),
+	scopeLimitsForReserve: (report, context) =>
+		context?.modelId && quotaTierFor(OPENCODE_GO_PROVIDER, context.modelId) === "free" ? [] : report.limits,
 	windowDefaults: {
 		primaryMs: 5 * HOUR_MS,
 		secondaryMs: 7 * DAY_MS,

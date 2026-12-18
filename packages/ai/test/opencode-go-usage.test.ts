@@ -105,7 +105,7 @@ describe("opencode-go usage provider", () => {
 });
 
 describe("opencode-go ranking strategy", () => {
-	it("ranks on rolling/weekly and keeps the monthly window display-only", async () => {
+	it("ranks on rolling/weekly while including monthly in paid reserve health", async () => {
 		const report = await usage();
 		if (!report) throw new Error("expected report");
 
@@ -113,9 +113,9 @@ describe("opencode-go ranking strategy", () => {
 		expect(windows.primary?.id).toBe("rolling-5h");
 		expect(windows.secondary?.id).toBe("weekly");
 
-		// Exhausted monthly (recoverable via the console "Use balance"
-		// fallback) must not enter credential-wide exhaustion checks.
+		// "Use balance" can permit overage, so monthly must not hard-block.
 		const scoped = opencodeGoRankingStrategy.scopeLimits?.(report);
 		expect(scoped?.map(limit => limit.id)).toEqual(["rolling-5h", "weekly"]);
+		expect(opencodeGoRankingStrategy.scopeLimitsForReserve?.(report, { modelId: "example-free" })).toEqual([]);
 	});
 });
