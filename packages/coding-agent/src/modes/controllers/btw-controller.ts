@@ -96,6 +96,8 @@ interface BtwAsideView {
 	readonly anchor: TranscriptBlock | undefined;
 	/** The `btw → main` message its request went to main as, once queued. */
 	injected?: AgentMessage;
+	/** Stops watching for main to take that queued message into its transcript. */
+	stopWatchingDelivery?: () => void;
 }
 
 /**
@@ -508,8 +510,10 @@ export class BtwController {
 			const taken = this.ctx.session.messages;
 			for (const view of span.asides) {
 				if (!view.injected || taken.includes(view.injected)) continue;
+				this.#stopWatchingAside(view);
 				view.delivery.set("failed");
 				view.handBack.set("editor");
+				this.#settleAsideOnceFinal(view);
 			}
 		}
 		if (span.sessionId === this.ctx.sessionManager.getSessionId()) this.#placeHeldAside();
@@ -532,17 +536,26 @@ export class BtwController {
 			isRunning(request.record) &&
 			!this.#injects.has(getBtwTurnKey(request.record))
 		) {
+			const aside = request.spanMessage.aside;
+			if (aside) {
+				aside.handBack.set(span.ended === "stopped" ? "editor" : "agent");
+				if (span.ended !== "stopped") aside.delivery.set("sending");
+			}
 			pending.push(request.spanMessage);
 			this.handleCancel();
 		}
 		pending.push(...span.queue.splice(0));
 		if (pending.length === 0) return;
 		for (const message of pending) {
-			message.aside?.handBack.set(span.ended === "stopped" ? "editor" : "agent");
-			// A queued message never got a turn: its card stops waiting.
 			const aside = message.aside;
+			aside?.handBack.set(span.ended === "stopped" ? "editor" : "agent");
+			if (aside && span.ended !== "stopped") aside.delivery.set("sending");
+			// A queued message never got a turn: its card stops waiting.
 			if (aside && aside.turn.peek().status === "running")
 				aside.turn.set({ ...aside.turn.peek(), status: "cancelled" });
+			if (span.ended === "stopped") this.#stopWatchingAside(aside);
+			// A card sent to main settles from its delivery result, never before that send.
+			if (span.ended === "stopped") this.#settleAsideOnceFinal(aside);
 		}
 		const what = pending.length === 1 ? "your message" : `your ${pending.length} messages`;
 		if (span.ended === "stopped") {
@@ -591,6 +604,33 @@ export class BtwController {
 		}
 		view.block = this.ctx.present(() => BtwAside(view), { live: true, ...(before ? { before } : {}) });
 		this.#asideBlocks.add(view.block);
+		this.#settleAsideOnceFinal(view);
+	}
+
+	/** Watches main's transcript for `aside`'s queued request, which can still be withdrawn until then. */
+	#watchAsideDelivery(aside: BtwAsideView): void {
+		this.#stopWatchingAside(aside);
+		const stop = this.ctx.session.subscribe(event => {
+			if (event.type !== "message_end" || event.message !== aside.injected) return;
+			this.#stopWatchingAside(aside);
+			aside.delivery.set("sent");
+			this.#settleAsideOnceFinal(aside);
+		});
+		aside.stopWatchingDelivery = stop;
+	}
+
+	#stopWatchingAside(aside: BtwAsideView | undefined): void {
+		if (!aside) return;
+		aside.stopWatchingDelivery?.();
+		aside.stopWatchingDelivery = undefined;
+	}
+
+	/** Settles a placed card once its answer and delivery are final, so the terminal may retire it to scrollback. */
+	#settleAsideOnceFinal(view: BtwAsideView | undefined): void {
+		const block = view?.block;
+		if (!block || block.node.disposed) return;
+		if (view.turn.peek().status === "running" || view.delivery.peek() === "sending") return;
+		this.ctx.shell.transcript.settle(block);
 	}
 
 	/** Whether `view` is on screen: held at the transcript's end, or placed in a block the transcript still shows. */
@@ -602,6 +642,7 @@ export class BtwController {
 
 	/** Takes a card away, held or placed. */
 	#dropAside(view: BtwAsideView): void {
+		this.#stopWatchingAside(view);
 		if (view === this.#heldAside) {
 			this.#heldAside = undefined;
 			this.ctx.shell.dock.slot("btwAside").clear();
@@ -667,7 +708,10 @@ export class BtwController {
 			if (!next) return;
 			if (await this.#askInSpan(span, next)) return;
 			next.aside?.handBack.set("agent");
-			if (next.aside) next.aside.turn.set({ ...next.aside.turn.peek(), status: "cancelled" });
+			if (next.aside) {
+				next.aside.delivery.set("sending");
+				next.aside.turn.set({ ...next.aside.turn.peek(), status: "cancelled" });
+			}
 			await this.#sendVerbatim(next);
 		}
 	}
@@ -677,20 +721,27 @@ export class BtwController {
 	 * admitted or refused, not when a turn it started ends; a refused one goes back to the composer.
 	 */
 	async #sendVerbatim(message: BtwSpanMessage): Promise<void> {
+		const aside = message.aside;
+		aside?.delivery.set("sending");
 		const settled = Promise.withResolvers<void>();
 		void this.#sendToMain(
 			message.draft.text,
 			`verbatim:${Snowflake.next()}`,
 			(sent, reason) => {
 				if (!sent) {
-					message.aside?.handBack.set("editor");
+					aside?.handBack.set("editor");
 					this.#restoreDraft(message);
 					this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
 				}
+				aside?.delivery.set(sent ? undefined : "failed");
+				this.#settleAsideOnceFinal(aside);
 				settled.resolve();
 			},
 			() => {
+				aside?.handBack.set("editor");
+				aside?.delivery.set("failed");
 				this.#restoreDraft(message);
+				this.#settleAsideOnceFinal(aside);
 				settled.resolve();
 			},
 			{ images: message.images, richText: message.draft.richText },
@@ -703,19 +754,27 @@ export class BtwController {
 		const aside = request.spanMessage?.aside;
 		this.#injects.set(key, "sending");
 		aside?.delivery.set("sending");
+		if (aside) this.#watchAsideDelivery(aside);
 		this.#injectsChanged(request.record);
 		await this.#sendToMain(
 			text,
 			`held:${key}`,
 			(sent, reason) => {
 				this.#injects.set(key, sent ? "sent" : "ready");
-				aside?.delivery.set(sent ? "sent" : "failed");
+				// Admission only queued the steer: main can still withdraw it before its transcript records it.
+				if (!sent || aside?.injected === undefined) {
+					this.#stopWatchingAside(aside);
+					aside?.delivery.set(sent ? "sent" : "failed");
+					this.#settleAsideOnceFinal(aside);
+				}
 				this.#injectsChanged(request.record);
 				if (!sent) this.#error(`Aside could not steer the agent: ${reason ?? "dropped"}`);
 			},
 			() => {
 				this.#injects.set(key, "ready");
+				this.#stopWatchingAside(aside);
 				aside?.delivery.set("failed");
+				this.#settleAsideOnceFinal(aside);
 			},
 			undefined,
 			// The question's images reach main with the request they belong to.
@@ -927,6 +986,7 @@ export class BtwController {
 
 	async dispose(): Promise<void> {
 		this.#generation++;
+		for (const view of this.#span?.asides ?? []) this.#stopWatchingAside(view);
 		for (const cancel of this.#awaitingExtensions.values()) cancel();
 		this.#awaitingExtensions.clear();
 		this.#transitionCount++;
@@ -1317,7 +1377,13 @@ export class BtwController {
 		const aside = request.spanMessage?.aside;
 		if (aside) {
 			const { answer, status, error } = getBtwLatestTurn(request.record);
+			if (status === "error" && request.spanMessage && !this.#injects.has(getBtwTurnKey(request.record))) {
+				// The failed turn's message is about to go to main verbatim; keep its card live through that send.
+				aside.handBack.set("agent");
+				aside.delivery.set("sending");
+			}
 			aside.turn.set({ question: aside.turn.peek().question, answer, status, ...(error ? { error } : {}) });
+			this.#settleAsideOnceFinal(aside);
 		}
 	}
 
@@ -1374,14 +1440,15 @@ export class BtwController {
 				),
 				...messages,
 			);
-			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
+			// A span turn's block that never closed mid-stream (the final text differs) still steers main now.
+			// Steer before the turn shows complete, so a placed card stays live while its request is on its way.
 			// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later;
 			// a span turn's block may already be on its way.
 			const key = getBtwTurnKey(request.record);
-			const held = request.injectEnabled && !this.#injects.has(key) ? getBtwRecordInject(request.record) : undefined;
-			// A span turn's block that never closed mid-stream (the final text differs) still steers main now.
+			const held = request.injectEnabled && !this.#injects.has(key) ? getBtwInject(replyText) : undefined;
 			if (held !== undefined && request.span) void this.#steerHeld(request, key, held);
 			else if (held !== undefined) this.#injects.set(key, "ready");
+			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
 			if (this.#isActiveRequest(request)) {
 				request.panel.setAnswer(replyText);
 				request.panel.markComplete();

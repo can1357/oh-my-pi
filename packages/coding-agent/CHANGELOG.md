@@ -63,6 +63,7 @@
 ### Removed
 
 - Removed the Factory Droid provider (`factory-droid`) and its `/login factory-droid` sign-in, credit-rate badges in the model picker, and Factory-specific image budget and cache-warming handling ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
+- An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
 
 ## [19.8.2] - 2026-12-18
 
