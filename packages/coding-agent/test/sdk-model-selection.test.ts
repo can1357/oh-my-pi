@@ -808,6 +808,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain(`${RUNTIME} -> ${RUNTIME_FALLBACK}`);
 		expect(modelFallbackMessage).toMatch(/preflight/i);
 		expect(modelFallbackMessage).toMatch(/no request.*source model/i);
+		// A pattern list carries no chain back to the skipped model.
+		expect(modelFallbackMessage).not.toMatch(/returns to it/);
+	});
+
+	test("keeps the role model a depleted startup skipped as the one the session returns to", async () => {
+		mockUsage("depleted");
+		const settings = withRoles(
+			{ task: RUNTIME },
+			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [RUNTIME_FALLBACK] } },
+		);
+		const { session } = await deferred("task", { settings, hasUI: false });
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, checkAfter: undefined });
 	});
 
 	test("rejects a depleted terminal fallback after startup skips the primary", async () => {

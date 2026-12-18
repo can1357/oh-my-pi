@@ -4257,6 +4257,105 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
+	it("returns to the model a usage fallback left once its usage reads healthy, checking no earlier than its reset", async () => {
+		const advance = frozenClock();
+		const hour = 60 * 60_000;
+		const firstReset = Date.now() + hour;
+		let anthropic: ModelUsageHealth = {
+			state: "depleted",
+			accounts: [account(1, "depleted", { resetsAt: firstReset })],
+		};
+		const health = vi
+			.spyOn(h.registry.authStorage.health, "model")
+			.mockImplementation(async provider =>
+				provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+			);
+		const { session, requested, events } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Work on the fallback");
+		expect(session.preferredModel).toEqual({ selector: SONNET, returns: true, checkAfter: firstReset });
+		expect(events("retry_fallback_applied")[0].reason).toMatch(/returns to it once its usage recovers/);
+
+		const checksBeforeReset = health.mock.calls.length;
+		await turn(session, "Before the reset");
+		// The turn's own preflight checks the fallback; the left model is not asked before its reset.
+		expect(health.mock.calls.slice(checksBeforeReset).map(([provider]) => provider)).not.toContain("anthropic");
+
+		advance(hour);
+		const secondReset = Date.now() + hour;
+		anthropic = {
+			state: "reserve",
+			accounts: [account(1, "reserve", { remainingFraction: 0.05, resetsAt: secondReset })],
+		};
+		await turn(session, "Still inside the reserve after the reset");
+		expect(session.preferredModel?.checkAfter).toBe(secondReset);
+
+		advance(hour);
+		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Back on the preferred model");
+
+		expect(requested).toEqual([MINI, MINI, MINI, SONNET]);
+		expect(session.preferredModel).toBeUndefined();
+		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(events("notice").map(event => event.message)).toEqual([`Back on ${SONNET}: its usage recovered.`]);
+	});
+
+	it("keeps the fallback model exactly once it is picked explicitly", async () => {
+		const advance = frozenClock();
+		let anthropic: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Work on the fallback");
+		await session.setModelTemporary(bundled(MINI));
+		expect(session.preferredModel).toBeUndefined();
+		advance(60 * 60_000);
+		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Stay on the picked model");
+
+		expect(requested).toEqual([MINI, MINI]);
+	});
+
+	it("leaves a usage fallback's hold behind in the session it was made in", async () => {
+		const advance = frozenClock();
+		let anthropic: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Work on the fallback");
+		await session.newSession();
+		expect(session.preferredModel).toBeUndefined();
+		advance(60 * 60_000);
+		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Stay on the new session's model");
+
+		expect(requested).toEqual([MINI, MINI]);
+	});
+
+	it("keeps a usage fallback under the never revert policy", async () => {
+		const advance = frozenClock();
+		let anthropic: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...USAGE_AWARE, "retry.fallbackRevertPolicy": "never" },
+		});
+
+		await turn(session, "Work on the fallback");
+		expect(session.preferredModel).toEqual({ selector: SONNET, returns: false, checkAfter: undefined });
+		advance(60 * 60_000);
+		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Stay on the fallback");
+
+		expect(requested).toEqual([MINI, MINI]);
+	});
+
 	// A thinking-loop abort is a same-model resample signal, not a provider failure. It must not walk
 	// `retry.fallbackChains` or park the selector on a cooldown (issue #8760).
 	it("retries the same model on a thinking-loop error instead of switching via fallback", async () => {

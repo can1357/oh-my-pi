@@ -60,12 +60,33 @@ export interface ActiveRetryFallbackState {
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
+	/** Set when the usage preflight left the original model; restoring it waits for its usage to recover. */
+	usageHold?: UsageHold;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
+}
+
+/**
+ * A fallback the usage preflight chose. The original model comes back at a restore point
+ * only once its usage health reads healthy, which is checked no earlier than `checkAfter`.
+ */
+export interface UsageHold {
+	/** Earliest reset (epoch ms) the original's accounts reported; unset when none did. */
+	checkAfter: number | undefined;
+}
+
+/** The model a usage fallback stands in for, as the session's status shows it. */
+export interface PreferredModel {
+	/** `provider/id` of the model the session left, with routing and no thinking suffix. */
+	selector: string;
+	/** Whether the session returns to it by itself (the revert policy allows it). */
+	returns: boolean;
+	/** Earliest reported reset of its usage (epoch ms), when one was reported. */
+	checkAfter: number | undefined;
 }
 
 /** Model a session's produced work is attributed to. */

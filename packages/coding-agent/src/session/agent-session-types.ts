@@ -49,6 +49,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { SessionSecrets } from "../secrets/session-secrets";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { UsageHold } from "./retry-fallback-chains";
 import type { ShellStream } from "../tools/shell-steps";
 import type { JobWidgetView } from "../tools/details/job-widget";
 import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
@@ -199,8 +200,8 @@ export interface InitialRetryFallbackState {
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
-	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
-	pinned?: boolean;
+	/** Set when startup selected this fallback from live usage health; see {@link UsageHold}. */
+	usageHold?: UsageHold;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */
