@@ -202,6 +202,7 @@ import {
 import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
+import { namespacedMCPToolNames } from "./mcp/namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
@@ -385,6 +386,7 @@ import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
+	listUngroupedToolCommands,
 	planToolCommandPromptDocs,
 	renderToolCommandPromptDocs,
 	resolveMountedToolCommandExecutable,
@@ -515,6 +517,7 @@ import {
 	cfgMcpAllowedServers,
 	cfgMcpEnableProjectConfig,
 	cfgMcpEvalNamespaces,
+	cfgMcpNamespaceThreshold,
 	cfgMcpNotificationDebounceMs,
 	cfgMcpNotifications,
 	cfgMcpIdleStopMinutes,
@@ -3228,9 +3231,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let archivePrelude: EvalPreludeDefinition | undefined;
 		let commitPrelude: EvalPreludeDefinition | undefined;
 		let dsmPrelude: EvalPreludeDefinition | undefined;
-		// `mcp.evalNamespaces`: MCP servers as eval globals. The catalog is built with the skill
-		// description catalog below; until then (and before any MCP tool exists) no namespace is listed.
+		// MCP servers as eval globals: every server under `mcp.evalNamespaces` (exclusive), plus servers
+		// with more than `mcp.namespaceThreshold` tools (auto-namespaced). The catalog is built with the
+		// skill description catalog below; until then (and before any MCP tool exists) no namespace is listed.
 		const bindsMcpToEval = (): boolean => !restrictToolNames && cfgMcpEvalNamespaces.get(settings);
+		const mcpNamespaceThreshold = (): number => (restrictToolNames ? 0 : cfgMcpNamespaceThreshold.get(settings));
 		// oxlint-disable-next-line prefer-const -- captured by getEvalPreludes before assignment
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 		let initialEvalBoundToolNames: readonly string[] = [];
@@ -3265,13 +3270,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				builtins.push(dsmPrelude);
 			}
 			const enabled = getEnabledEvalPreludes(builtins);
-			if (!mcpNamespaces || !bindsMcpToEval()) return enabled;
+			if (!mcpNamespaces) return enabled;
 			const evalBound = (hasSession ? session.getEvalBoundToolNames() : initialEvalBoundToolNames).flatMap(name => {
 				const tool = toolRegistry.get(name);
 				return tool ? [tool] : [];
 			});
 			const taken = new Set(enabled.flatMap(prelude => [prelude.name, ...prelude.exports]));
-			return [...enabled, ...mcpNamespaces.preludes(evalBound, taken)];
+			return [...enabled, ...mcpNamespaces.preludes(evalBound, { taken, groupAbove: mcpNamespaceThreshold() })];
 		};
 		toolSession.getEvalPreludes = getEvalPreludes;
 		// SessionTools owns the advertised snapshot; before it exists the base
@@ -5002,7 +5007,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					)
 				: undefined;
 			const projection = projectMountedMCPToolCommandGuidance(
-				collectMountedMCPToolRoutes(toolCommands ? listToolCommands(toolCommands) : []),
+				collectMountedMCPToolRoutes(toolCommands ? listUngroupedToolCommands(toolCommands) : []),
 			);
 			const routedCatalogNames = new Set(
 				projection.mappings
@@ -5296,13 +5301,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
-		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
-		// namespace methods (same rule as `SessionTools` applies on every later change).
-		if (bindsMcpToEval() && initialToolNames.includes("eval")) {
-			initialEvalBoundToolNames = initialToolNames.filter(name => isEvalNamespaceTool(toolRegistry.get(name)));
-			const evalBound = new Set(initialEvalBoundToolNames);
-			initialToolNames = initialToolNames.filter(name => !evalBound.has(name));
+		// With `eval` selected, MCP tools of every server (`mcp.evalNamespaces`, exclusive) or of
+		// servers above `mcp.namespaceThreshold` present as eval namespace methods (same rule as
+		// `SessionTools` applies on every later change). Only exclusive binding keeps them off bash;
+		// auto-namespaced tools still mount as their server's command.
+		const initialEvalSelected = initialToolNames.includes("eval");
+		const initialEvalExclusive = initialEvalSelected && bindsMcpToEval();
+		if (initialEvalSelected) {
+			const namespaced = namespacedMCPToolNames(
+				initialToolNames.flatMap(name => {
+					const tool = toolRegistry.get(name);
+					return tool ? [tool] : [];
+				}),
+				mcpNamespaceThreshold(),
+			);
+			initialEvalBoundToolNames = initialToolNames.filter(
+				name => isEvalNamespaceTool(toolRegistry.get(name)) && (initialEvalExclusive || namespaced.has(name)),
+			);
 		}
+		const initialEvalBound = new Set(initialEvalBoundToolNames);
+		if (initialEvalExclusive) initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
 		// Partition the initial enabled set for the command transport. Tool instances
 		// remain in the canonical map; only presentation names move between layers.
 		// Tools run as commands inside the `bash` tool, so mounting engages only
@@ -5323,6 +5341,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const name of mountedNames) toolSession.toolCommands.mountedNames.add(name);
 			initialToolNames = topLevelToolNames;
 		}
+		initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
 		// Without the command transport, the special tools present top-level.
 		if (!commandTransportActive) {
 			const topLevelTools = initialToolNames.flatMap(name => {
@@ -6234,6 +6253,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
 			bindsMcpToEval,
+			mcpNamespaceThreshold,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,
 			ensureGoalRegistered,
