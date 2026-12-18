@@ -22,6 +22,7 @@ import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
 import { sgrPair } from "../../text/ansi";
 import { hyperlink } from "../../text/osc";
+import { singleLine, stripControl } from "../../text/sanitize";
 import { TAB_WIDTH, truncate, visibleWidth, widthEpoch } from "../../text/width";
 import { widgetState } from "../widgets";
 import { type Block, type Cell, definePainter, type PaintContext } from "../paint";
@@ -317,6 +318,8 @@ export interface EditorTermRange {
 
 /** Terminal-only look facts of an `editor`/`input` node (its `term` prop). */
 export type EditorTerm = {
+	/** Dim trailing key hint, omitted when the suggestion needs the space. */
+	readonly ghostHint?: string;
 	/** Ranges drawn instead of `decor` (when the terminal look differs from the native one). */
 	readonly decor?: readonly EditorTermRange[];
 	/** The caret over a character: inverse block (default), underline, or nothing (the hardware cursor alone). */
@@ -652,6 +655,12 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			}
 		}
 		if (hasCaret && caret >= row.textEnd && r === rows.length - 1) {
+			const hint = term?.ghostHint && singleLine(stripControl(term.ghostHint));
+			const showHint =
+				hint &&
+				!placeholder &&
+				props.ghost &&
+				width + visibleWidth(props.ghost) + 2 + visibleWidth(hint) <= Math.min(wrapWidth, room);
 			if (placeholder !== null && placeholder !== "") {
 				const label = styledSpans(theme, placeholder);
 				// An unwrapped field (`input`) lays out unbounded: right-align against the cells it shows.
@@ -668,6 +677,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 					width += visibleWidth(ghost);
 				}
 			}
+			if (showHint) tail += `  ${theme.style("dim", hint)}${base[0]}`;
 		}
 		const lead = promptWidth === 0 ? "" : r === 0 ? truncate(promptText, promptWidth, "") : " ".repeat(promptWidth);
 		out.push(`${lead}${base[0]}${body}${tail}${base[1]}`);

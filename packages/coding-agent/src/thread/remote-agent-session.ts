@@ -332,6 +332,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#tokenizer: { model: Model | undefined; tokenizer: Tokenizer } | undefined;
 	readonly #ruleSource: AgentViewRuleSource;
 	readonly #listeners = new Set<AgentSessionEventListener>();
+	readonly #messagesChangedListeners = new Set<() => void>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
 	#closed: string | undefined;
@@ -399,6 +400,12 @@ export class RemoteAgentSession implements AgentViewSession {
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
 			getAssistantCacheStatistics: () => this.#entryIndex.assistantCacheUsage(),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
+			onMessagesChanged: listener => {
+				this.#messagesChangedListeners.add(listener);
+				return () => {
+					this.#messagesChangedListeners.delete(listener);
+				};
+			},
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
 			ensureOnDisk: () => this.#command("ensureOnDisk"),
@@ -1010,6 +1017,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		if (delta.kind === "replace") this.#messages.length = 0;
 		for (const message of delta.messages) this.#messages.push(message);
+		if (this.#messagesChangedListeners.size === 0) return;
+		for (const listener of Array.from(this.#messagesChangedListeners)) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("RemoteAgentSession message listener threw", { key: this.instanceKey, error: String(error) });
+			}
+		}
 	}
 
 	/**
@@ -1132,6 +1147,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
+		this.#messagesChangedListeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
 	}

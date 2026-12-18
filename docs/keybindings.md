@@ -97,6 +97,10 @@ Dictation started with this button stays in the draft, regardless of `stt.submit
 
 For live English transcription, select **Nemotron 0.6B (live streaming, English)** in `omp setup speech`, or set `modelRoles.dictation` to `local/nemotron-streaming-en-0.6b`. Words appear in the draft while you speak. The first recording waits for the model to load before opening the microphone; start speaking when the button says **Recording · Stop**. Later recordings reuse the loaded model. See [local speech models](local-models.md#speech-to-text) for download and language details.
 
+## Preview composer predictions
+
+With `composer.predictionAlternatives` enabled, press `Alt+.` (`tui.input.cyclePrediction`) or tap the counter in Tern to preview the next matching suggestion without editing the draft. For example, `2/3` means you are previewing the second of three matches. Press `Tab` or `Right` to insert it without sending. In a narrow terminal, the suggestion takes priority over the counter.
+
 ## Recover a cleared prompt
 
 Press `Ctrl+C` to clear an unsent composer draft, then `Up` to recall it. Older drafts and submitted prompts share the existing Up/Down navigation. Recalled drafts remain editable and are never sent until you submit them.

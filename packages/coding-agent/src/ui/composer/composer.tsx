@@ -1582,9 +1582,56 @@ export class Composer {
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
 
+	/** Keep the selection local to the offer. The popup and acceptance always use the original ranks. */
+	readonly #previewRank = computed(() => {
+		const choices = this.#predictions()?.choices();
+		if (choices && choices.length > 1) return signal<number | undefined>(undefined);
+	});
+
+	readonly #preview = computed(() => {
+		const first = this.#shownPrediction();
+		if (!first || (!this.#text() && !nativeRendering() && this.#notice())) return;
+		const choices = this.#predictions()?.choices();
+		if (!choices) return;
+		const rank = this.#previewRank();
+		if (!rank) return { shown: first, choices };
+
+		// Use the matched prefix in the suggestion, never rewrite the draft to preview another suffix.
+		const prefix = choices[first.index]!.slice(0, -first.suffix.length);
+		const matches = [first.index];
+		for (let i = first.index + 1; i < choices.length; i++) {
+			const choice = choices[i]!;
+			if (choice.length > prefix.length && choice.startsWith(prefix)) matches.push(i);
+		}
+		if (matches.length === 1) return { shown: first, choices };
+		const position = Math.max(0, matches.indexOf(rank() ?? -1));
+		const index = matches[position]!;
+		const shown = index === first.index ? first : { ...first, index, suffix: choices[index]!.slice(prefix.length) };
+		return {
+			shown,
+			choices,
+			counter: `${position + 1}/${matches.length}`,
+			next: matches[(position + 1) % matches.length],
+		};
+	});
+
+	#cyclePrediction(): boolean {
+		const next = this.#preview()?.next;
+		if (next === undefined || !this.#predictions.peek()?.choices()) return false;
+		this.#previewRank()!.set(next);
+		return true;
+	}
+
+	#currentPreview() {
+		const preview = this.#preview();
+		if (!preview) return;
+		const { shown, choices } = preview;
+		if (this.#predictions.peek()?.choices()?.[shown.index] === choices[shown.index]) return shown;
+	}
+
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
-		const shown = this.#shownPrediction();
+		const shown = this.#currentPreview();
 		if (!shown) return false;
 		this.#insert(shown.suffix);
 		this.#insertedPrediction = this.#text();
@@ -1665,7 +1712,7 @@ export class Composer {
 		if (!at) return undefined;
 		const open = this.#completion();
 		if (open) return this.#predictionPopup || this.#replacing ? undefined : open.items[open.selected]?.hint;
-		const prediction = this.#shownPrediction();
+		const prediction = this.#preview()?.shown;
 		if (prediction) return prediction.suffix;
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
@@ -2719,6 +2766,7 @@ export class Composer {
 			return true;
 		}
 		if (right) return this.#acceptPrediction() || this.#acceptWord(false);
+		if (bindings.matches(key, "tui.input.cyclePrediction") && this.#cyclePrediction()) return true;
 		if (bindings.matches(key, "tui.editor.cursorUp")) return this.#historyUp();
 		if (bindings.matches(key, "tui.editor.cursorDown")) return this.#historyDown();
 		if (bindings.matches(key, "tui.editor.jumpForward")) this.#jump = "forward";
@@ -3127,8 +3175,11 @@ export class Composer {
 			const caretFocus = terminal ? this.#caretFocus() : undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
+			const counter = this.#preview()?.counter;
+			const cycle = counter && actionKey("tui.input.cyclePrediction");
 			return {
 				decor: termDecor(),
+				...(cycle ? { ghostHint: `${counter} ${cycle} next` } : {}),
 				caret: terminal ? "none" : m === "insert" || m === "replace" ? "underline" : "block",
 				caretEnd: terminal
 					? "none"
@@ -3274,6 +3325,21 @@ export class Composer {
 						actions={{ click: "composer.to.clear" }}
 					/>
 				</row>
+			);
+		};
+		const cycleControl = (): JSXNode => {
+			const counter = this.#preview()?.counter;
+			if (!counter) return null;
+			const [key] = getKeybindings().keysFor("tui.input.cyclePrediction");
+			return (
+				<text
+					key="cycle"
+					actions={{ click: "cyclePrediction" }}
+					role="omp.composer.cycle"
+					text={counter}
+					title={key ? `Next suggestion  ${formatTooltipKey(key)}` : "Next suggestion"}
+					wrap="none"
+				/>
 			);
 		};
 		const submitControl = (): JSXNode =>
@@ -3521,6 +3587,8 @@ export class Composer {
 				onAction={(act, event) => {
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
+					} else if (act === "cyclePrediction") {
+						this.#cyclePrediction();
 					} else if (act === "composer.to.clear") {
 						this.clearAddress();
 					} else if (!this.#actionHandlers.some(handler => handler(act, event.value))) {
@@ -3548,6 +3616,7 @@ export class Composer {
 					{() => this.#slots().rate}
 					{() => this.#slots().extras ?? <row key="gap" grow={1} />}
 					{() => this.#slots().usage}
+					{cycleControl}
 					{() => this.#slots().dictation}
 					{submitControl}
 				</row>
