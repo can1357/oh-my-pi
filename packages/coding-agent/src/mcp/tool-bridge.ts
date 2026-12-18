@@ -9,7 +9,7 @@ import type { MCPProgress } from "../tools/mcp-progress";
 import { nameParts, sanitizeMCPToolNamePart } from "./tool-names";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
+import { isJsonSchemaValueValid, normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
@@ -118,12 +118,33 @@ function normalizeToolArgs(value: unknown): MCPToolArgs {
 	return value as MCPToolArgs;
 }
 
-function isUnusedOptionalPlaceholder(value: unknown): boolean {
-	return (
-		value === undefined ||
-		value === "" ||
-		(typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0)
-	);
+/**
+ * Whether the property's schema accepts `""` as an intentional value rather
+ * than a harness placeholder. Only a schema that pins `""` (an `enum`, a
+ * `const`, or a non-empty `pattern`) can make it data; an unconstrained string
+ * cannot tell a placeholder from an intentional clear, so `""` stays a dropped
+ * placeholder there (#3302). The pinning schema must then validate `""` as a
+ * whole (#23182): an `enum` without `""`, a `pattern` rejecting it, a
+ * `minLength`, or a non-string type all reject it, and a broken server-supplied
+ * pattern fails validation instead of throwing out of argument preparation.
+ */
+function schemaAcceptsEmptyString(propertySchema: unknown, inputSchema: MCPToolDefinition["inputSchema"]): boolean {
+	if (!isRecord(propertySchema)) return false;
+	const pinned =
+		Array.isArray(propertySchema.enum) ||
+		propertySchema.const === "" ||
+		(typeof propertySchema.pattern === "string" && propertySchema.pattern !== "");
+	return pinned && isJsonSchemaValueValid(propertySchema, "", inputSchema);
+}
+
+function isUnusedOptionalPlaceholder(
+	value: unknown,
+	propertySchema: unknown,
+	inputSchema: MCPToolDefinition["inputSchema"],
+): boolean {
+	if (value === undefined) return true;
+	if (value === "") return !schemaAcceptsEmptyString(propertySchema, inputSchema);
+	return typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0;
 }
 
 function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinition["inputSchema"]): MCPToolArgs {
@@ -133,7 +154,11 @@ function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinitio
 	let cleaned: MCPToolArgs | undefined;
 	const required = new Set(inputSchema.required ?? []);
 	for (const [key, value] of Object.entries(args)) {
-		if (required.has(key) || !Object.hasOwn(properties, key) || !isUnusedOptionalPlaceholder(value)) {
+		if (
+			required.has(key) ||
+			!Object.hasOwn(properties, key) ||
+			!isUnusedOptionalPlaceholder(value, properties[key], inputSchema)
+		) {
 			continue;
 		}
 		cleaned ??= { ...args };

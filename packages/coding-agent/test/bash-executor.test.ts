@@ -15,6 +15,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import {
+	cfgToolsArtifactHeadBytes,
+	cfgToolsArtifactSpillThreshold,
+	cfgToolsArtifactTailBytes,
+	cfgToolsArtifactTailLines,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
 import {
 	attachedShellVisualization,
@@ -954,6 +960,24 @@ describe("executeBash", () => {
 		},
 		15_000,
 	);
+
+	itUnix("bounds spilled output to the configured inline windows (#23172)", async () => {
+		cfgToolsArtifactSpillThreshold.set(Settings.instance, 12);
+		cfgToolsArtifactHeadBytes.set(Settings.instance, 4);
+		cfgToolsArtifactTailBytes.set(Settings.instance, 6);
+		cfgToolsArtifactTailLines.set(Settings.instance, 50);
+		const result = await run(`seq 1 3000 | awk '{print "line " $1 " xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}'`, {
+			timeout: 10_000,
+		});
+		// The 4 KiB head and 6 KiB tail are each held to 50 lines, around the elision marker.
+		const lines = result.output.trimEnd().split("\n");
+		expect(lines).toHaveLength(101);
+		expect(lines[0]).toStartWith("line 1 ");
+		expect(lines[49]).toStartWith("line 50 ");
+		expect(lines[50]).toContain("elided");
+		expect(lines[51]).toStartWith("line 2951 ");
+		expect(lines[100]).toStartWith("line 3000 ");
+	});
 
 	it.skipIf(!unix || !fs.existsSync(snapshotBash))(
 		"sources snapshot env vars and compound aliases across session commands (#3234)",
