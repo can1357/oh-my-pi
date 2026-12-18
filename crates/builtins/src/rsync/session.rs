@@ -1939,12 +1939,7 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 	if opts.secluded_pending() {
 		let argv = match handshake::read_secluded_args(&mut streams.reader, &io.fs, &io.cwd, opts.max_alloc) {
 			Ok(argv) => argv,
-			Err(err) => {
-				if io.host_cancel.load(Ordering::Relaxed) {
-					return cancelled_exit(&startup, &Stats::default());
-				}
-				return server_setup_failed(io, local_server, &startup, None, &err);
-			}
+			Err(err) => return server_setup_failed(io, local_server, &startup, None, &err),
 		};
 		let getenv = |k: &str| io.getenv(k);
 		match options::parse_secluded(opts, argv.get(1..).unwrap_or(&[]), &getenv) {
@@ -2020,13 +2015,7 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 			}
 			return killed_exit(&logger, logger.role(), &Stats::default());
 		}
-		Err(err) => {
-			if io.host_cancel.load(Ordering::Relaxed) {
-				*lock(&sink_writer) = None;
-				return cancelled_exit(&logger, &Stats::default());
-			}
-			return server_setup_failed(io, local_server, &logger, Some(&*sink_writer), &err);
-		}
+		Err(err) => return server_setup_failed(io, local_server, &logger, Some(&*sink_writer), &err),
 	};
 	logger.set_protocol(neg.proto.version);
 	logger.set_checksums(neg.xfer_sum, neg.file_sum);
@@ -2089,9 +2078,6 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 		match io.fs.metadata(&path) {
 			Ok(m) if m.is_dir() => parts.cwd = path,
 			res => {
-				if io.host_cancel.load(Ordering::Relaxed) {
-					return cancelled_exit(&ctx_logger, &Stats::default());
-				}
 				let err = res.err().unwrap_or_else(|| io::Error::from_raw_os_error(20));
 				let what = if am_sender { "change_dir#3" } else { "change_dir#4" };
 				let name = String::from_utf8_lossy_owned(paths::full_fname(&io.cwd, &os_bytes_lossy(dir)));
@@ -2239,7 +2225,8 @@ fn killed_exit(logger: &Logger, role: Role, stats: &Stats) -> i32 {
 /// Ends the server half on a failure before its transfer. A local half that
 /// its client has already stopped exits as upstream's child does on the
 /// client's SIGUSR1, wherever the signal finds it: the failure is then the
-/// stop's doing (a read or write it cancelled), not the half's own.
+/// stop's doing (a read or write it cancelled), not the half's own. A host
+/// cancellation the local stop did not cause ends as upstream's signal exit.
 fn server_setup_failed(
 	io: &HostIo,
 	local_server: bool,
@@ -2255,6 +2242,10 @@ fn server_setup_failed(
 	if local_server && io.cancel.load(Ordering::Relaxed) {
 		close();
 		return killed_exit(logger, logger.role(), &Stats::default());
+	}
+	if io.host_cancel.load(Ordering::Relaxed) {
+		close();
+		return cancelled_exit(logger, &Stats::default());
 	}
 	report(logger, err);
 	logger.finish(err.code, err.site, &Stats::default(), false);

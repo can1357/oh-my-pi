@@ -269,20 +269,25 @@ impl ChildGuard {
 		self.stop_watchdog();
 		self.drain_stderr();
 		match status {
-			Ok(status) if self.report => {
+			Ok(status) => {
 				#[cfg(unix)]
 				{
 					use std::os::unix::process::ExitStatusExt;
 					// The watchdog may kill the child with SIGKILL after the
 					// cancel check above but before try_wait collects its
-					// status; that is a cancellation, not RERR_TERMINATED.
+					// status; that is a cancellation, not RERR_TERMINATED —
+					// even for a connect-program child whose status is not
+					// otherwise reported.
 					if self.cancel.load(Ordering::Relaxed) && status.signal() == Some(9) {
 						return Err(RsyncError::cancelled());
 					}
 				}
-				map_status(status)
+				if self.report {
+					map_status(status)
+				} else {
+					Ok(())
+				}
 			},
-			Ok(_) => Ok(()),
 			Err(err) => Err(RsyncError::new(RERR_WAITCHILD, syserr_text(self.role, &err, "waitpid"))),
 		}
 	}
