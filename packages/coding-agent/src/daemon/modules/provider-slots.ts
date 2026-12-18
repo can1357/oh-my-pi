@@ -55,10 +55,11 @@ const POLICY: UnitPolicy = { hold: "leases", idleMs: 0, onIdle: "stop", restart:
  * a pending `acquire`; `adopt` counts a request that already runs (it started
  * before this unit existed). `provider` is the v1 field every build sends;
  * `lane`, when present, names the queue instead (a credential scope for
- * plan-cap lanes) and older units ignore it.
+ * plan-cap lanes) and older units ignore it. `priority`, when present, orders
+ * the queue: higher first, FIFO within a level, strict; older units ignore it.
  */
 type SlotsUp =
-	| { t: "acquire"; id: number; provider: string; lane?: string; limit: number }
+	| { t: "acquire"; id: number; provider: string; lane?: string; limit: number; priority?: number }
 	| { t: "adopt"; id: number; provider: string; lane?: string }
 	| { t: "release"; id: number };
 /** Unit → process: request `id` may start. */
@@ -68,6 +69,13 @@ function emit(tunnel: { send(data: string): boolean }, message: SlotsUp | SlotsD
 	tunnel.send(`${JSON.stringify(message)}\n`);
 }
 
+/**
+ * Neutral priority for requests without priority metadata (legacy clients):
+ * the same level an ordinary main-session request carries, so undifferentiated
+ * traffic competes FIFO among equals instead of being demoted to background.
+ */
+const DEFAULT_REQUEST_PRIORITY = 1;
+
 /** A request waiting for a slot, with its tunnel's running requests (id → lane). */
 interface Pending {
 	tunnel: ModuleTunnel;
@@ -75,6 +83,7 @@ interface Pending {
 	id: number;
 	lane: string;
 	limit: number;
+	priority: number;
 }
 
 /** All lanes of one config root's unit. */
@@ -86,7 +95,7 @@ class ProviderSlotsUnit implements ModuleUnit {
 	readonly #tunnels = new Set<ModuleTunnel>();
 	/** Running requests per lane (provider, or credential scope when scoped). */
 	readonly #counts = new Map<string, number>();
-	/** Requests waiting for a slot, in the order they asked. */
+	/** Requests waiting for a slot, granted by effective priority (FIFO within a level). */
 	#pending: Pending[] = [];
 	/** The config root this unit serves (its routing key); lanes a v1 message omits derive from it. */
 	readonly #key: string;
@@ -125,7 +134,17 @@ class ProviderSlotsUnit implements ModuleUnit {
 				if (message.t === "adopt") {
 					this.#start(running, id, lane);
 				} else if (message.t === "acquire" && typeof message.limit === "number" && message.limit >= 1) {
-					this.#pending.push({ tunnel, running, id, lane, limit: message.limit });
+					this.#pending.push({
+						tunnel,
+						running,
+						id,
+						lane,
+						limit: message.limit,
+						priority:
+							typeof message.priority === "number" && Number.isFinite(message.priority)
+								? message.priority
+								: DEFAULT_REQUEST_PRIORITY,
+					});
 					this.#grant();
 				}
 			}),
@@ -162,8 +181,14 @@ class ProviderSlotsUnit implements ModuleUnit {
 		this.#grant();
 	}
 
-	/** Start every waiting request whose lane runs fewer than its limit, in the order they asked. */
+	/**
+	 * Start every waiting request whose lane runs fewer than its limit, highest
+	 * priority first. Mirrors the local lane in pi-ai's stream.ts: strict
+	 * priority (an explicitly higher priority is never overridden), FIFO within
+	 * a level via stable sort + enqueue-time tiebreak.
+	 */
 	#grant(): void {
+		this.#pending.sort((a, b) => b.priority - a.priority);
 		const pending: Pending[] = [];
 		for (const request of this.#pending) {
 			if ((this.#counts.get(request.lane) ?? 0) >= request.limit) {
@@ -210,8 +235,16 @@ export interface DaemonProviderSlotsOptions {
 interface SlotRequest {
 	provider: string;
 	lane: string;
+	/** The in-flight limit this request acquired under; re-sent on reattach. */
+	limit: number;
+	/** Queue priority; re-sent on reattach so a re-queued request keeps its place. */
+	priority: number;
+	/** The link whose unit granted the admission; undefined for a fail-open. */
+	admissionLink?: SlotsLink;
 	/** Started: granted by the unit, or gone ahead without one. */
 	running: boolean;
+	/** Dispatched to the provider: genuinely active, not merely admitted. */
+	dispatched: boolean;
 	/** Ends the wait successfully; set while waiting. */
 	grant?: () => void;
 	/** Ends the wait with the abort reason; set while waiting. */
@@ -269,8 +302,36 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 		signal?.throwIfAborted();
 		const lane = options?.scope || `${this.#key()}:${provider}`;
 		const id = ++this.#nextId;
-		const request: SlotRequest = { provider, lane, running: false };
+		const request: SlotRequest = {
+			provider,
+			lane,
+			limit,
+			priority: options?.priority ?? DEFAULT_REQUEST_PRIORITY,
+			running: false,
+			dispatched: false,
+		};
 		this.#requests.set(id, request);
+		// Install the dispatch checkpoint on the caller's options: the dispatcher
+		// invokes it once the request holds its local slot and is about to stream.
+		// A dispatched request is adopted as running on reattach, and — the
+		// checkpoint — an admission that predates the current connection is
+		// rejected: the dispatcher then releases both slots and re-acquires, so a
+		// stale fail-open or a grant from a replaced daemon can never dispatch
+		// against the recovered one without fresh admission. While no link exists
+		// the fail-open admission stays valid: genuine unavailability still lets
+		// requests go ahead.
+		const callerOnDispatch = options?.onDispatch;
+		if (options) {
+			options.onDispatch = () => {
+				callerOnDispatch?.();
+				if (this.#link !== undefined && request.admissionLink !== this.#link) {
+					throw Object.assign(new Error("Provider-slot admission predates the current daemon connection"), {
+						staleAdmission: true,
+					});
+				}
+				request.dispatched = true;
+			};
+		}
 		const release = (): void => {
 			if (!this.#requests.delete(id)) return;
 			const link = this.#link;
@@ -296,7 +357,8 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 		void this.#attach().then(link => {
 			// Settled (granted or aborted) while attaching.
 			if (!request.grant) return;
-			if (link && this.#link === link) emit(link.tunnel, { t: "acquire", id, provider, lane, limit });
+			if (link && this.#link === link)
+				emit(link.tunnel, { t: "acquire", id, provider, lane, limit, priority: request.priority });
 			else request.grant();
 		});
 		try {
@@ -358,13 +420,25 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 		tunnel.start(
 			lineReader(message => {
 				if (this.#link !== link || !isRecord(message) || message.t !== "granted") return;
-				if (typeof message.id === "number") this.#requests.get(message.id)?.grant?.();
+				if (typeof message.id !== "number") return;
+				const request = this.#requests.get(message.id);
+				if (!request?.grant) return;
+				request.admissionLink = link;
+				request.grant();
 			}),
 			() => this.#lost(link),
 		);
-		// Requests that went ahead without a unit, or outlived the last one, still run: count them.
+		// Re-sync the requests that outlived the previous link: only dispatched
+		// ones are adopted as running. The rest — still queued locally, or gone
+		// ahead on a fail-open while the link was lost — hold admissions that
+		// predate this connection, and the dispatch checkpoint rejects those: the
+		// dispatcher re-acquires through this unit's queue with the request's
+		// priority, so a recovered lane grants by priority (a foreground waiter
+		// first) and never counts a stream it did not admit. A fail-opened request
+		// dispatching while no link exists at all stays valid — genuine
+		// unavailability keeps the fallback — and is adopted once a link returns.
 		for (const [id, request] of this.#requests) {
-			if (request.running) emit(tunnel, { t: "adopt", id, provider: request.provider, lane: request.lane });
+			if (request.dispatched) emit(tunnel, { t: "adopt", id, provider: request.provider, lane: request.lane });
 		}
 		return link;
 	}

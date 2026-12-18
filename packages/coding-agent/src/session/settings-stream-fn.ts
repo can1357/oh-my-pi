@@ -37,6 +37,7 @@ import {
 	cfgProvidersOpenaiResponsesWebsockets,
 	cfgProvidersOpenaiWebsockets,
 	cfgProvidersOpenrouterVariant,
+	cfgProvidersRequestPriority,
 	cfgProvidersStencilDeltaTunnel,
 	cfgProvidersStreamFirstEventTimeoutSeconds,
 	cfgProvidersStreamIdleTimeoutSeconds,
@@ -158,6 +159,11 @@ export function createSettingsAwareStreamFn(
 		const maxInFlightRequests = validateProviderMaxInFlightRequests(
 			streamOptions?.maxInFlightRequests ?? cfgProvidersMaxInFlightRequests.get(settings),
 		);
+		// Queue priority for the provider-slot lane: the caller's explicit option
+		// wins, else the session's setting — 1 for a main session, 0 pinned on
+		// subagent sessions (createSubagentSettings), so a parent's dispatch is
+		// never stuck behind its own children when the lane is saturated.
+		const requestPriority = streamOptions?.requestPriority ?? cfgProvidersRequestPriority.get(settings);
 		// A cold Responses session rebuilds turns without their encrypted reasoning.
 		// A request that may wait for a provider slot is built when it gets one,
 		// after a concurrent response may have warmed the session, so it is
@@ -184,6 +190,7 @@ export function createSettingsAwareStreamFn(
 			streamIdleTimeoutMs: streamOptions?.streamIdleTimeoutMs ?? streamIdleTimeoutMs,
 			maxRetryDelayMs: streamOptions?.maxRetryDelayMs ?? cfgRetryMaxDelayMs.get(settings),
 			maxInFlightRequests,
+			requestPriority,
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(settings),
 				checkAssistantContent: cfgModelLoopGuardCheckAssistantContent.get(settings),

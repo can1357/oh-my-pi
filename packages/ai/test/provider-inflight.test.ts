@@ -270,6 +270,41 @@ describe("provider in-flight request limits", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	test("reports the wait observer for a request queued at the broker", async () => {
+		registerMockApi();
+		// Under broker-first ordering a request whose local lane is full queues at
+		// the broker before it ever reaches the local wait queue; the wait observer
+		// must still report it (upstream's cost-gate skill-compression fixture
+		// drives a queued request's refusal through exactly this observer).
+		const { mock, started, release } = gatedMock();
+		let acquires = 0;
+		configureProviderSlotBroker({
+			acquire(_provider, _limit, signal) {
+				if (++acquires === 1) return Promise.resolve(() => {});
+				const held = Promise.withResolvers<() => void>();
+				signal?.addEventListener("abort", () => held.reject(signal!.reason), { once: true });
+				return held.promise;
+			},
+		});
+		const first = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } }).result();
+		await started;
+
+		const observed = nextLimiterWait();
+		const controller = new AbortController();
+		const second = streamSimple(mock.model, context(), {
+			maxInFlightRequests: { tests: 1 },
+			signal: controller.signal,
+		}).result();
+		// The request is waiting — at the broker — and is reported as such.
+		await observed;
+
+		controller.abort(new Error("cancel broker-queued request"));
+		await expect(second).rejects.toThrow("cancel broker-queued request");
+		expect(mock.calls).toHaveLength(1);
+		release();
+		await first;
+	});
+
 	test("removes an aborted queued request without dispatching it", async () => {
 		registerMockApi();
 		const { mock, started, release } = gatedMock();
@@ -690,5 +725,218 @@ describe("provider in-flight request limits", () => {
 		release.resolve();
 		await Promise.all([first, second]);
 		expect(fetches).toBe(2);
+	});
+});
+
+describe("provider in-flight request priority", () => {
+	test("grants a higher-priority waiter before an earlier low-priority one", async () => {
+		registerMockApi();
+		const gated = gatedMock();
+		const opts = { maxInFlightRequests: { tests: 1 } };
+		const first = streamSimple(gated.mock.model, context(), opts).result();
+		await gated.started;
+		const lowWaiting = nextLimiterWait();
+		const low = streamSimple(gated.mock.model, context(), { ...opts, requestPriority: 0 }).result();
+		await lowWaiting;
+		const highWaiting = nextLimiterWait();
+		const high = streamSimple(gated.mock.model, context(), { ...opts, requestPriority: 1 }).result();
+		await highWaiting;
+		gated.release();
+		const [firstReply, lowReply, highReply] = await Promise.all([first, low, high]);
+		// The gated first call is reply 1; the priority-1 waiter takes the freed
+		// slot before the earlier priority-0 waiter, so it sees call 2.
+		expect(firstReply.content).toEqual([{ type: "text", text: "reply 1" }]);
+		expect(highReply.content).toEqual([{ type: "text", text: "reply 2" }]);
+		expect(lowReply.content).toEqual([{ type: "text", text: "reply 3" }]);
+	});
+
+	test("keeps FIFO within the same priority", async () => {
+		registerMockApi();
+		const gated = gatedMock();
+		const opts = { maxInFlightRequests: { tests: 1 }, requestPriority: 0 };
+		const first = streamSimple(gated.mock.model, context(), opts).result();
+		await gated.started;
+		const aWaiting = nextLimiterWait();
+		const a = streamSimple(gated.mock.model, context(), opts).result();
+		await aWaiting;
+		const bWaiting = nextLimiterWait();
+		const b = streamSimple(gated.mock.model, context(), opts).result();
+		await bWaiting;
+		gated.release();
+		const [, aReply, bReply] = await Promise.all([first, a, b]);
+		expect(aReply.content).toEqual([{ type: "text", text: "reply 2" }]);
+		expect(bReply.content).toEqual([{ type: "text", text: "reply 3" }]);
+	});
+
+	test("sustained high-priority arrivals keep beating an older low-priority waiter", async () => {
+		registerMockApi();
+		const gated = gatedMock();
+		const opts = { maxInFlightRequests: { tests: 1 } };
+		const first = streamSimple(gated.mock.model, context(), opts).result();
+		await gated.started;
+		const lowWaiting = nextLimiterWait();
+		const low = streamSimple(gated.mock.model, context(), { ...opts, requestPriority: 0 }).result();
+		await lowWaiting;
+		const high1Waiting = nextLimiterWait();
+		const high1 = streamSimple(gated.mock.model, context(), { ...opts, requestPriority: 1 }).result();
+		await high1Waiting;
+		const high2Waiting = nextLimiterWait();
+		const high2 = streamSimple(gated.mock.model, context(), { ...opts, requestPriority: 1 }).result();
+		await high2Waiting;
+		gated.release();
+		const [, lowReply, high1Reply, high2Reply] = await Promise.all([first, low, high1, high2]);
+		// Strict priority: both priority-1 waiters (FIFO between them) complete
+		// before the earlier-arrived priority-0 waiter — no silent override.
+		expect(high1Reply.content).toEqual([{ type: "text", text: "reply 2" }]);
+		expect(high2Reply.content).toEqual([{ type: "text", text: "reply 3" }]);
+		expect(lowReply.content).toEqual([{ type: "text", text: "reply 4" }]);
+	});
+
+	test("passes priority to the cross-process broker, defaulting to 1", async () => {
+		registerMockApi();
+		// Plain non-gated mock: every call answers immediately, so nothing parks
+		// (the gated mock without release was the timeout the first run caught).
+		const mock = createMockModel({
+			provider: "tests",
+			handler: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		});
+		const priorities: Array<number | undefined> = [];
+		configureProviderSlotBroker({
+			acquire: (_provider, _limit, _signal, options) => {
+				priorities.push(options?.priority);
+				return Promise.resolve(() => {});
+			},
+		});
+		const opts = { maxInFlightRequests: { tests: 2 } };
+		await streamSimple(mock.model, context(), { ...opts, requestPriority: 5 }).result();
+		// 0 is forwarded, not dropped as falsy — a subagent session's backgrounded
+		// priority arrives from the coding-agent settings layer as an explicit 0.
+		await streamSimple(mock.model, context(), { ...opts, requestPriority: 0 }).result();
+		// No priority set: the pi-ai default is 1 (the coding-agent layer always
+		// resolves providers.requestPriority explicitly, so this default only
+		// covers direct pi-ai callers).
+		await streamSimple(mock.model, context(), opts).result();
+		expect(priorities).toEqual([5, 0, 1]);
+	});
+
+	test("forwards requestPriority through the default provider path's option mapping", async () => {
+		// streamSimple's default api path maps SimpleStreamOptions onto the api's
+		// own options (a field whitelist) BEFORE streamUnguarded runs the limiter,
+		// so a field the whitelist drops would silently fall back to the default
+		// priority for every real provider. The mock-api path keeps raw options,
+		// which is why the tests above cannot catch it; this one goes through the
+		// real openai-completions mapping with a stubbed fetch.
+		configureProviderSlotBroker(undefined);
+		const model = testModel("openai-completions", "tests", "gpt-4o-mini", {
+			baseUrl: "https://example.test/v1",
+		});
+		const chunk = (text: string) =>
+			`data: ${JSON.stringify({
+				id: "chatcmpl-test",
+				object: "chat.completion.chunk",
+				created: 0,
+				model: "gpt-4o-mini",
+				choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+			})}\n\n`;
+		const done = `data: ${JSON.stringify({
+			id: "chatcmpl-test",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "gpt-4o-mini",
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		})}\n\ndata: [DONE]\n\n`;
+		const priorities: Array<number | undefined> = [];
+		configureProviderSlotBroker({
+			acquire: (_provider, _limit, _signal, options) => {
+				priorities.push(options?.priority);
+				return Promise.resolve(() => {});
+			},
+		});
+		const opts = {
+			apiKey: "test",
+			fetch: async () => new Response(chunk("ok") + done, { headers: { "content-type": "text/event-stream" } }),
+			maxInFlightRequests: { tests: 2 },
+		};
+		await streamSimple(model, context(), { ...opts, requestPriority: 0 }).result();
+		await streamSimple(model, context(), { ...opts, requestPriority: 5 }).result();
+		await streamSimple(model, context(), opts).result();
+		expect(priorities).toEqual([0, 5, 1]);
+	});
+});
+
+describe("provider slot broker-first acquire", () => {
+	test("releases the broker's grant when the request aborts after the grant but before its local slot", async () => {
+		registerMockApi();
+		const gated = gatedMock();
+		const opts = { maxInFlightRequests: { tests: 1 } };
+		// The broker grants instantly; only the local lane queues the second
+		// request — the exact window broker-first acquire opens: a request can
+		// hold its shared grant while still waiting for its process's own slot.
+		let granted = 0;
+		const released: number[] = [];
+		configureProviderSlotBroker({
+			acquire: async () => {
+				const id = ++granted;
+				return () => released.push(id);
+			},
+		});
+
+		const first = streamSimple(gated.mock.model, context(), opts).result();
+		await gated.started;
+		const secondWaiting = nextLimiterWait();
+		const controller = new AbortController();
+		const second = streamSimple(gated.mock.model, context(), { ...opts, signal: controller.signal }).result();
+		await secondWaiting;
+		expect(granted).toBe(2);
+
+		controller.abort(new Error("user cancelled"));
+		await expect(second).rejects.toThrow("user cancelled");
+		// The aborted request gave its shared grant straight back: the broker's
+		// lane is free again even though the local slot stays busy streaming.
+		expect(released).toEqual([2]);
+
+		gated.release();
+		await first;
+		// The lane is whole again: a later request acquires both halves and runs.
+		const third = await streamSimple(gated.mock.model, context(), opts).result();
+		expect(third.content).toEqual([{ type: "text", text: "reply 2" }]);
+		expect(released.sort((a, b) => a - b)).toEqual([1, 2, 3]);
+	});
+
+	test("an abort while the broker holds the request pending takes no local slot", async () => {
+		registerMockApi();
+		const mock = createMockModel({
+			provider: "tests",
+			handler: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		});
+		const opts = { maxInFlightRequests: { tests: 1 } };
+		const acquired = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		configureProviderSlotBroker({
+			acquire: (_provider, _limit, signal) => {
+				acquired.resolve();
+				return new Promise((_resolve, reject) => {
+					void gate.promise.then(_resolve, () => {});
+					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				}).then(() => () => {});
+			},
+		});
+
+		const controller = new AbortController();
+		const first = streamSimple(mock.model, context(), { ...opts, signal: controller.signal })
+			.result()
+			.then(
+				message => message.errorMessage,
+				error => String(error),
+			);
+		await acquired.promise;
+		controller.abort(new Error("user cancelled"));
+		expect(await first).toContain("user cancelled");
+		// The request never reached its local slot (broker-first), so the local
+		// lane is untouched: the next request dispatches as soon as its grant lands.
+		gate.resolve();
+		const second = await streamSimple(mock.model, context(), opts).result();
+		expect(second.content).toEqual([{ type: "text", text: "ok" }]);
+		expect(mock.calls).toHaveLength(1);
 	});
 });

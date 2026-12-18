@@ -635,6 +635,14 @@ export interface StreamOptions {
 	maxTokens?: number;
 	signal?: AbortSignal;
 	/**
+	 * Provider-slot queue priority for this request: waiters with higher priority
+	 * are granted first when a lane frees (FIFO within a level). Defaults to the
+	 * session's `providers.requestPriority` setting — 1 for main sessions, 0 for
+	 * subagent sessions (pinned by the task executor) — and 1 when set directly
+	 * on the stream options without a session.
+	 */
+	requestPriority?: number;
+	/**
 	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
 	 * errors are not replayed above the transport, so retries share this limit.
 	 */
