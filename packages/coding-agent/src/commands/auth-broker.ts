@@ -22,7 +22,7 @@ export default class AuthBroker extends Command {
 		}),
 		// Second positional: provider id (login/logout) or filesystem path (import).
 		source: Args.string({
-			description: "OAuth provider id (login/logout) or path (import)",
+			description: "OAuth provider id (login/logout/refresh) or path (import)",
 			required: false,
 		}),
 	};
@@ -67,6 +67,7 @@ export default class AuthBroker extends Command {
 		"# Remote login over SSH tunnel\n  omp auth-broker login anthropic --via=user@broker",
 		"# Log out of a provider (interactive without provider arg)\n  omp auth-broker logout anthropic",
 		"# Import a CLIProxyAPI auth dump\n  omp auth-broker import ~/.cliproxy/auth",
+		"# Force-refresh every stored OAuth account of a provider now\n  omp auth-broker refresh anthropic",
 		"# Import a single CLIProxyAPI JSON, overriding the provider mapping\n  omp auth-broker import ~/.cliproxy/auth/claude-foo.json --provider anthropic",
 		"# Preview a migration from local store + env vars to the configured broker\n  omp auth-broker migrate --from-local --include-env --dry-run",
 		"# Apply the migration\n  omp auth-broker migrate --from-local --include-env",

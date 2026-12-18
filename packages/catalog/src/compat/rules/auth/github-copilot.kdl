@@ -2,6 +2,7 @@ auth "github-copilot" {
     name "GitHub Copilot"
     // Enterprise-domain prompting must happen before the domain-dependent device request.
     login "custom" hook="github-copilot"
-    refresh hook="github-copilot"
+    // The hook only re-stamps the long-lived GitHub token; nothing is exchanged.
+    refresh hook="github-copilot" local=#true
     api-key-format "structured"
 }
