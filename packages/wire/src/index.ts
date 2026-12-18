@@ -188,7 +188,10 @@ export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
 /** `details` shape of `custom_message` entries with `customType === "collab-prompt"`. */
 export interface CollabPromptDetails {
 	from?: string;
-	/** The `clientId` of the guest's `prompt` frame, when it sent a valid one. */
+	/**
+	 * The `clientId` of the guest's `prompt` frame, when it sent a valid one. A host that predates the field stores
+	 * none.
+	 */
 	clientId?: string;
 }
 
@@ -413,8 +416,10 @@ export type GuestFrame =
 	  }
 	/**
 	 * `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter).
-	 * `clientId`: 1-128 characters the guest picks; the host stores it as `details.clientId` on the `collab-prompt`
-	 * entry (see {@link CollabPromptDetails}), so the guest can recognize its own prompt there. Any other value is dropped.
+	 * `clientId`: an id the guest picks, 1-128 UTF-16 code units (`String.length`); the host stores it as
+	 * `details.clientId` on the `collab-prompt` entry (see {@link CollabPromptDetails}), so the guest can recognize its
+	 * own prompt there. Any other value is dropped, and a host that predates the field ignores it: the echo is
+	 * optional, so an entry may carry no id.
 	 */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true; clientId?: string }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
