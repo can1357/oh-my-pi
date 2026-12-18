@@ -21,6 +21,26 @@ export function fileToolSession(cwd: string, settings: Settings): ToolSession {
 const cli = new URL("../../src/cli.ts", import.meta.url).href;
 const mcpFixture = path.join(import.meta.dir, "../fixtures/resources-no-templates-mcp.ts");
 
+const CHILD_ENV_PLUMBING: Record<string, true> = {
+	PATH: true,
+	Path: true,
+	SystemRoot: true,
+	TEMP: true,
+	TMPDIR: true,
+	APPDATA: true,
+};
+
+/** Host env the CLI child may legitimately need; provider credentials stay out so a test
+ * never resolves through the host's live API keys. The fixture pins HOME, the agent dir
+ * and the test runtime itself, so host PI_* are deliberately not forwarded. */
+function testChildEnv(overrides: Record<string, string>): Record<string, string> {
+	const env: Record<string, string> = { ...overrides };
+	for (const [key, value] of Object.entries(Bun.env)) {
+		if (value === undefined || key in env) continue;
+		if (key in CHILD_ENV_PLUMBING || key.startsWith("OMP_")) env[key] = value;
+	}
+	return env;
+}
 export async function withReadProject(run: (project: ReadProject) => Promise<void>): Promise<void> {
 	const temp = TempDir.createSync("omp-test-read-");
 	try {
@@ -39,14 +59,13 @@ export async function withReadProject(run: (project: ReadProject) => Promise<voi
 					cwd: projectDir,
 					stdout: "pipe",
 					stderr: "pipe",
-					env: {
-						...Bun.env,
+					env: testChildEnv({
 						HOME: home,
 						USERPROFILE: home,
 						NO_COLOR: "1",
 						PI_CODING_AGENT_DIR: agentDir,
 						PI_TEST_RUNTIME: "1",
-					},
+					}),
 				});
 				const [exitCode, output, error] = await Promise.all([
 					child.exited,

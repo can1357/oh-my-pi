@@ -1128,13 +1128,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	] as const)(
 		"names a configured default %s that does not resolve instead of switching silently",
 		async (configured, reason) => {
-			const { session, modelFallbackMessage } = await start({
-				...authed(["anthropic"]),
-				settings: withRoles({ default: configured }),
-			});
-			expect(session.model).toBeDefined();
-			expect(modelFallbackMessage).toContain(`Default model ${configured} ${reason}`);
-			expect(modelFallbackMessage).toContain(`${modelKey(session.model)}`);
+			// Availability also consults host env credentials; pin the google family so
+			// "no credentials here" holds on every host (same shape as the XAI alias test).
+			const savedEnv: Record<string, string | undefined> = {};
+			for (const [key, value] of Object.entries(Bun.env)) {
+				if (/^(GOOGLE|GEMINI)_/.test(key)) {
+					savedEnv[key] = value;
+					delete Bun.env[key];
+				}
+			}
+			try {
+				const { session, modelFallbackMessage } = await start({
+					...authed(["anthropic"]),
+					settings: withRoles({ default: configured }),
+				});
+				expect(session.model).toBeDefined();
+				expect(modelFallbackMessage).toContain(`Default model ${configured} ${reason}`);
+				expect(modelFallbackMessage).toContain(`${modelKey(session.model)}`);
+			} finally {
+				for (const [key, value] of Object.entries(savedEnv)) {
+					if (value === undefined) delete Bun.env[key];
+					else Bun.env[key] = value;
+				}
+			}
 		},
 	);
 
