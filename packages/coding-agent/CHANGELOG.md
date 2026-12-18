@@ -4,21 +4,20 @@
 
 ### Added
 
-- Added `tools.textToolCalls` (default on). Turn it off to stop text the model writes from becoming a tool call: DeepSeek, Kimi K2 and Qwen-on-Ollama calls written as text, in-band tool calling for models without tool support (`tools.format`), and inline edit recovery. Such a call is then shown as a failed tool call and nothing runs. This recovery is not sound: a call the model repeats from a file, a web page or an image cannot always be told from one it meant.
-- Set `steeringTarget` to `aside` to have messages you send while the agent works answered right away in the agent's voice instead of interrupting it; requests it must act on are passed to it as a steer, and anything still unanswered when it finishes goes to it as you wrote it.
-- `/btw` can look things up with read-only tools (`read`, `grep`, `glob`) when the conversation cannot answer, without touching the main agent's files or state.
-- `/live` voice calls can run on Stencil Cloud, billed to your omp pass, without an OpenAI Codex login. The new `live.provider` setting picks the service: `auto` (default) uses Codex when you are signed in to OpenAI Codex and Stencil Cloud otherwise; `codex` or `stencil` forces one. There, the assistant's turn ends after a couple of seconds of quiet, so it finishes even if you say nothing.
-
-### Fixed
-
-- Spotlight no longer sends dummy rankings to check access or warm up. omp shares the access check result across sessions and processes.
-- When Stencil Cloud answers Spotlight with a 402 (no omp pass, no credit, or a plan past due), omp stops asking for a few hours and shows Cloud's reason once. It used to send every ranking again and get the same refusal.
-- An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
+- Added `tools.textToolCalls` (on by default). Turn it off to prevent model-generated text from running as tool calls, including text calls from DeepSeek, Kimi K2, and Qwen on Ollama, in-band calls via `tools.format`, and inline edit recovery. These calls are reported as failed without running. When enabled, recovery may still mistake quoted content for an intended call.
+- Set `steeringTarget` to `aside` to get immediate answers in the agent’s voice without interrupting its work. Requests that require action are forwarded as steering messages, and any unanswered messages are passed to the agent unchanged when it finishes.
+- `/btw` can use read-only `read`, `grep`, and `glob` tools when the conversation doesn’t contain the answer, without changing the main agent’s files or state.
+- `/live` voice calls now support Stencil Cloud, billed to your omp pass, without an OpenAI Codex login. Set `live.provider` to `codex` or `stencil` to choose a service, or keep the default `auto` to use Codex when signed in and Stencil Cloud otherwise. On Stencil Cloud, the assistant’s turn ends after a short silence even if you don’t speak.
 
 ### Changed
 
-- A steering prompt sent from a `/btw` answer (`app.btw.inject`, or steering with the side conversation) shows in the transcript as `btw → main` instead of as your own message.
-- MCP servers with more than 12 tools (`mcp.namespaceThreshold`) appear as one namespace instead of one command per tool: an `mcp-<server>` command with subcommands in bash (`mcp-stencil_admin auth get_user …`) and a global in eval (`await stencil_admin.auth.get_user({ … })`), with tools grouped by shared name prefixes and each group's docs read on demand
+- Steering messages from `/btw`, including those sent via `app.btw.inject`, now appear in the transcript as `btw → main` rather than as your own messages.
+- MCP servers above `mcp.namespaceThreshold` (12 tools by default) now expose a single `mcp-<server>` Bash command with subcommands and a server namespace in eval, instead of one command per tool. Tools are grouped by name prefix, with documentation available on demand.
+
+### Fixed
+
+- Spotlight no longer sends dummy ranking requests to check access or warm up. If Stencil Cloud rejects a ranking request because your omp pass is missing, you’re out of credit, or your plan is past due, Spotlight shows the reason once and pauses requests for a few hours.
+- Fixed unintended edits when a model quotes an edit payload from a file, webpage, or message. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that emit tool calls as text and is disabled when `tools.textToolCalls` is off.
 
 ## [19.8.1] - 2026-12-18
 

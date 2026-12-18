@@ -4,25 +4,22 @@
 
 ### Added
 
-- The auth gateway supports checking Spotlight access with `GET /v1/spotlight` without running a ranking.
-
-### Fixed
-
-- Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block (reported by [@radkawar](https://github.com/radkawar)).
-- Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking (reported by [@radkawar](https://github.com/radkawar)).
-- Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block.
-- Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking.
-- The status-line `usage` segment, the `/usage` active-account marker, and rate-limit reset lookups now recognize a Stencil (omp pass) OAuth login's own quota report ([#23317](https://github.com/can1357/oh-my-pi/issues/23317)).
+- Check Spotlight access through the auth gateway with `GET /v1/spotlight` without running a ranking.
 
 ### Changed
 
-- A DeepSeek tool call whose markup is malformed is now shown as a failed tool call naming the tool, instead of being stripped from the reply and followed by a retry message. With `StreamOptions.textToolCalls` off, every tool call written as text is reported that way and none runs.
-- DeepSeek chat-template tokens are now removed from replies on every DeepSeek host, not only NVIDIA and DeepSeek's own API; tokens shown inside a code span are kept.
-- For models whose tool calls written as text are recovered (DeepSeek, Kimi K2, Qwen on Ollama), and with in-band (text) tool calling, tool-call and edit syntax found in files, pages and messages is now sent to the model in a spelling that cannot be run, so repeating it does nothing. The original bytes are restored in the arguments of the calls the model makes, so files it rewrites are unchanged.
+- Malformed DeepSeek tool calls now appear as failed calls that name the tool, rather than prompting a retry. When `StreamOptions.textToolCalls` is disabled, all text-based tool calls are reported as failures and none are executed.
+- DeepSeek chat-template tokens are now stripped from replies on all hosts while remaining visible in inline code.
+
+### Fixed
+
+- Text-based tool calling no longer executes tool-call or edit syntax quoted from files, web pages, or messages, including with DeepSeek, Kimi K2, and Qwen on Ollama. DeepSeek tool-call markup in fenced code blocks stays visible, and file rewrites preserve the original text.
+- When using a third-party model endpoint, reasoning tags such as `<think>` quoted from files, web pages, or messages no longer hide the rest of the reply.
+- The status-line `usage` segment, the `/usage` active-account marker, and rate-limit reset lookups now use the quota reported by the Stencil (omp pass) OAuth account ([#23317](https://github.com/can1357/oh-my-pi/issues/23317)).
 
 ### Removed
 
-- Removed cleanup of DeepSeek tool-call markup leaked into a structured call's arguments or into reasoning.
+- DeepSeek tool-call markup is no longer stripped from structured tool-call arguments or reasoning output.
 
 ## [19.8.1] - 2026-12-18
 
