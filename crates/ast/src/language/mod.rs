@@ -472,8 +472,15 @@ impl SupportLang {
 	}
 
 	pub fn from_alias(value: &str) -> Option<Self> {
-		let lowered = value.trim().to_ascii_lowercase();
-		LANG_ALIASES.get(lowered.as_str()).copied()
+		// Aliases are short ASCII keys: a longer value matches none of them.
+		let value = value.trim();
+		let mut buf = [0u8; 32];
+		let lowered = buf.get_mut(..value.len())?;
+		lowered.copy_from_slice(value.as_bytes());
+		lowered.make_ascii_lowercase();
+		LANG_ALIASES
+			.get(std::str::from_utf8(lowered).ok()?)
+			.copied()
 	}
 
 	pub fn from_path(path: &Path) -> Option<Self> {
