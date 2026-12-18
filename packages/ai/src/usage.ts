@@ -555,6 +555,14 @@ export interface CredentialRankingStrategy {
 	 */
 	blockScopes?(context?: CredentialRankingContext): string[];
 	/**
+	 * Backoff scope for a usage-limit refusal whose fresh report shows the
+	 * requested model's own limits ({@link scopeLimits}) spent, overriding
+	 * {@link blockScope}; `undefined` keeps it. Lets a provider confine a spent
+	 * quota to the models that draw on it once the report confirms the cause;
+	 * the returned scope must be among {@link blockScopes} for those models.
+	 */
+	usageLimitBlockScope?(report: UsageReport, context: CredentialRankingContext): string | undefined;
+	/**
 	 * Backoff scopes a fresh usage report can vouch for, each with the limits
 	 * gating it. {@link AuthStorage} clears a stale block under a returned scope
 	 * once every listed limit is below exhaustion, so a 429 whose retry-after
@@ -581,12 +589,14 @@ export interface CredentialRankingStrategy {
 	};
 	/**
 	 * Optional: priority boost for specific credential states (e.g., fresh 5h
-	 * ticker start). `primaryUncapped` is true only when the fetched report has
-	 * an applicable secondary window but no applicable primary window.
+	 * ticker start, or a plan that serves the model outside its quota).
+	 * `primaryUncapped` is true only when the fetched report has an applicable
+	 * secondary window but no applicable primary window.
 	 */
 	hasPriorityBoost?(
 		primary: UsageLimit | undefined,
 		primaryUncapped?: boolean,
 		context?: CredentialRankingContext,
+		report?: UsageReport | null,
 	): boolean;
 }

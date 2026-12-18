@@ -430,6 +430,8 @@ export class RateLimits implements LimitsApi {
 			if (report) {
 				const scopedLimits = scopedUsageLimits(routing.strategy, report, routing.rankingContext);
 				if (isUsageLimitReached(scopedLimits)) {
+					const reportScope = routing.strategy.usageLimitBlockScope?.(report, routing.rankingContext);
+					if (reportScope !== undefined) routing.blockScope = reportScope;
 					const resetAtMs = usageResetAtMs(scopedLimits, Date.now());
 					if (resetAtMs && resetAtMs > blockedUntil) {
 						blockedUntil = resetAtMs;

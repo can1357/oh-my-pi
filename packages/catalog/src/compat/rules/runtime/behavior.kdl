@@ -106,6 +106,16 @@ behavior {
 		fallback "spark" substring="-spark"
 		fallback "chat" substring="gpt-"
 	}
+	// Devin's daily and weekly quota windows do not meter SWE-2.1, SWE-2 and
+	// SWE-2 Flash in Devin Desktop and CLI on Pro, Max and Teams plans, with
+	// no end date (https://docs.devin.ai/desktop/models, updated 2026-12-08).
+	// SWE-2.1 Ultrafast is metered and the docs do not list SWE-2 Fast as free,
+	// so no substring fallback: the logical ids and raw effort uids are exact.
+	quota-tiers provider="devin" {
+		tier "swe-free" "swe-2" "swe-2-medium" "swe-2-high" "swe-2-max" \
+			"swe-2-1" "swe-2-1-low" "swe-2-1-medium" "swe-2-1-high" "swe-2-1-xhigh" "swe-2-1-max" \
+			"swe-2-flash" "swe-2-flash-medium" "swe-2-flash-high" "swe-2-flash-max"
+	}
 	// Factory Droid bills each model from one subscription pool: Droid Core
 	// (flat rate) or Standard Credits. Unknown ids have no inferred entitlement.
 	quota-tiers provider="factory-droid" {
