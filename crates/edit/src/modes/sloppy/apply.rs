@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-	parse::{operation_payload, parse_section},
+	parse::{defuse_row_start_headers, operation_payload, parse_section},
 	types::{
 		BlockGap, Candidate, CandidateResult, EdgeGaps, MAX_CANDIDATES, MAX_COMBINATIONS,
 		NormalizedText, Occurrence, Operation, OperationRewrite, PARSE_FAILURE_NOTICE, ParsedPattern,
@@ -770,7 +770,7 @@ fn numbered_preview(content: &str, offset: usize) -> String {
 
 fn display_fragment(text: &str) -> String {
 	if text.contains('\n') && text.split('\n').count() <= 8 {
-		return format!("\n{text}");
+		return format!("\n{}", defuse_row_start_headers(text));
 	}
 	let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
 	let compact = if compact.chars().count() > 80 {
