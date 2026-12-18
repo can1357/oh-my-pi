@@ -30,6 +30,7 @@ import {
 	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
+import { readColdTransiently } from "../../../session/cold-store";
 import { sessionConversationTree } from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
@@ -148,6 +149,10 @@ const rowText = (text: string): string => replaceTabs(sanitizeText(text.replace(
 
 /** An entry's row text as styled parts; a tool result is named by its call in `toolCalls`. */
 function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
+	return readColdTransiently(() => entryPartsImpl(entry, toolCalls));
+}
+
+function entryPartsImpl(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
 	const message = messageOf(entry);
 	if (message) {
 		const content = normalize(joinTextContent(message.content, SEARCH_TEXT_LIMIT));
@@ -200,7 +205,7 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			}
 			return [
 				{ t: `[${action ?? String(record.customType)}]: `, s: "customMessageLabel" },
-				{ t: normalize(stripSystemWrapperTags(joinTextContent(record.content))), s: "muted" },
+				{ t: normalize(stripSystemWrapperTags(joinTextContent(record.content, SEARCH_TEXT_LIMIT))), s: "muted" },
 			];
 		}
 		case "compaction":

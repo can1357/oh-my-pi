@@ -4,6 +4,7 @@ import { collectSecretIdsFromRichText } from "../atoms/transform";
 import { readSkillPromptDetails, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import type { Settings } from "../config/settings";
 import type { SessionEntry } from "../session/session-entries";
+import { readColdTransiently } from "../session/cold-store";
 import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
 import { SECRET_ID_RE } from "./id";
 import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
@@ -59,22 +60,25 @@ export class SessionSecrets {
 				return;
 			}
 			const ids = new Set<string>();
-			for (const entry of branch) {
-				if (entry.type === "message" && entry.message.role === "user" && entry.message.richText) {
-					for (const id of collectSecretIdsFromRichText(entry.message.richText)) if (!named.has(id)) ids.add(id);
-				} else if (
-					entry.type === "custom_message" &&
-					entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
-					entry.attribution === "user"
-				) {
-					const details = readSkillPromptDetails(entry.details);
-					if (!details) continue;
-					for (const rich of [details.richText, details.argsRichText]) {
-						if (!rich) continue;
-						for (const id of collectSecretIdsFromRichText(rich)) if (!named.has(id)) ids.add(id);
+			readColdTransiently(() => {
+				for (const entry of branch) {
+					if (entry.type === "message" && entry.message.role === "user" && entry.message.richText) {
+						for (const id of collectSecretIdsFromRichText(entry.message.richText))
+							if (!named.has(id)) ids.add(id);
+					} else if (
+						entry.type === "custom_message" &&
+						entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+						entry.attribution === "user"
+					) {
+						const details = readSkillPromptDetails(entry.details);
+						if (!details) continue;
+						for (const rich of [details.richText, details.argsRichText]) {
+							if (!rich) continue;
+							for (const id of collectSecretIdsFromRichText(rich)) if (!named.has(id)) ids.add(id);
+						}
 					}
 				}
-			}
+			});
 			if (ids.size > 0) {
 				try {
 					const store = await this.store;

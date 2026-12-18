@@ -6,6 +6,7 @@ import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
 import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry, type SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
+import { readColdTransiently } from "../../session/cold-store";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
@@ -197,14 +198,16 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
  * itself stays, data cleared, so the tree keeps its parent links.
  */
 function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
-	let exported: SessionEntry[] | undefined;
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index]!;
-		if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
-		exported ??= entries.slice();
-		exported[index] = { ...entry, data: undefined };
-	}
-	return exported ?? entries;
+	return readColdTransiently(() => {
+		let exported: SessionEntry[] | undefined;
+		for (let index = 0; index < entries.length; index++) {
+			const entry = entries[index]!;
+			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+			exported ??= entries.slice();
+			exported[index] = { ...entry, data: undefined };
+		}
+		return exported ?? entries;
+	});
 }
 
 /** Snapshot the session (plus optional agent state) into the JSON shape the viewer renders. */
@@ -274,7 +277,7 @@ async function exportSessionData(
 		const subSessions = await collectExportSubSessions(sessionFile, storage);
 		if (Object.keys(subSessions).length > 0) sessionData.subSessions = subSessions;
 	}
-	sessionData.trace = buildSessionTraceFromSnapshots(sessionData, sessionData.subSessions);
+	sessionData.trace = readColdTransiently(() => buildSessionTraceFromSnapshots(sessionData, sessionData.subSessions));
 
 	// Resolve once: Bun on Windows fails to mkdir relative paths that normalize to cwd (oven-sh/bun#45059).
 	const outputPath = path.resolve(
