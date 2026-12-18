@@ -4,7 +4,8 @@
 
 ### Added
 
-- Adjust terminal Mermaid diagram spacing with `tui.mermaidPaddingX`, `tui.mermaidPaddingY`, and `tui.mermaidBoxBorderPadding`. Set them to `2`, `1`, and `0` for compact diagrams.
+- Adjust terminal Mermaid diagram spacing with `tui.mermaidPaddingX`, `tui.mermaidPaddingY`, and `tui.mermaidBoxBorderPadding`. Set them to `2`, `1`, and `0` for compact diagrams ([#23309](https://github.com/can1357/oh-my-pi/pull/23309) by [@jacobpatton](https://github.com/jacobpatton)).
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
