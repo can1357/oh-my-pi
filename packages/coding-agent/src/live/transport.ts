@@ -331,8 +331,8 @@ export class LiveTransport {
 	#sendTail: Promise<void> = Promise.resolve();
 	#muted = false;
 	#unexpectedFailureReported = false;
-	/** Ends the assistant's turn on Stencil Cloud once its transcript goes quiet. */
-	#assistantQuiet: Timer | undefined;
+	/** Ends the open turns on Stencil Cloud once both transcripts go quiet. */
+	#turnQuiet: Timer | undefined;
 	readonly #abortListener: () => void;
 
 	constructor(options: LiveTransportOptions) {
@@ -763,7 +763,9 @@ export class LiveTransport {
 		if (this.#state === "closed") return;
 		if (this.#adapter) {
 			for (const event of this.#adapter.receive(payload)) {
-				if (event.type === "output_transcript.added") this.#armAssistantQuiet();
+				if (event.type === "input_transcript.added" || event.type === "output_transcript.added") {
+					this.#armTurnQuiet();
+				}
 				this.#dispatchEvent(event);
 			}
 			return;
@@ -772,15 +774,15 @@ export class LiveTransport {
 		if (event) this.#dispatchEvent(event);
 	}
 
-	/** (Re)starts the quiet timer that ends the assistant's open turn on Stencil Cloud. */
-	#armAssistantQuiet(): void {
-		clearTimeout(this.#assistantQuiet);
-		this.#assistantQuiet = setTimeout(() => {
-			this.#assistantQuiet = undefined;
+	/** (Re)starts the quiet timer that ends the open turns on Stencil Cloud. */
+	#armTurnQuiet(): void {
+		clearTimeout(this.#turnQuiet);
+		this.#turnQuiet = setTimeout(() => {
+			this.#turnQuiet = undefined;
 			if (this.#state === "closed" || !this.#adapter) return;
-			for (const event of this.#adapter.endAssistantTurn()) this.#dispatchEvent(event);
+			for (const event of this.#adapter.endTurns()) this.#dispatchEvent(event);
 		}, STENCIL_TURN_QUIET_MS);
-		this.#assistantQuiet.unref?.();
+		this.#turnQuiet.unref?.();
 	}
 
 	#handleServerEvent(payload: string): void {
@@ -898,8 +900,8 @@ export class LiveTransport {
 				await this.#requestFinalUsage(sideband);
 			}
 		} finally {
-			clearTimeout(this.#assistantQuiet);
-			this.#assistantQuiet = undefined;
+			clearTimeout(this.#turnQuiet);
+			this.#turnQuiet = undefined;
 			this.#options.signal?.removeEventListener("abort", this.#abortListener);
 			this.#sideband = undefined;
 			this.#peer = undefined;

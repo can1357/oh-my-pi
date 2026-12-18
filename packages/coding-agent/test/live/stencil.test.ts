@@ -35,8 +35,9 @@ function receiveAll(adapter: PublicLiveAdapter, events: object[]): LiveServerEve
 }
 
 describe("public GPT-Live adapter", () => {
-	test("grows each role's turn from fragments and ends it when the other role speaks", () => {
-		const events = receiveAll(new PublicLiveAdapter(), [
+	test("a role's next turn starts after a pause the other role spoke in, and turns end in timeline order", () => {
+		const adapter = new PublicLiveAdapter();
+		const events = receiveAll(adapter, [
 			{ type: "session.input_transcript.delta", delta: "Run the ", start_ms: 0, end_ms: 400 },
 			{ type: "session.input_transcript.delta", delta: "tests.", start_ms: 400, end_ms: 800 },
 			{ type: "session.output_transcript.delta", delta: "Sure,", start_ms: 900, end_ms: 1200 },
@@ -46,11 +47,31 @@ describe("public GPT-Live adapter", () => {
 		expect(events).toEqual([
 			{ type: "input_transcript.added", item: { text: "Run the " } },
 			{ type: "input_transcript.added", item: { text: "Run the tests." } },
-			{ type: "turn.done", turn: { role: "user", transcript: "Run the tests." } },
 			{ type: "output_transcript.added", item: { text: "Sure," } },
 			{ type: "output_transcript.added", item: { text: "Sure, running them." } },
-			{ type: "turn.done", turn: { role: "assistant", transcript: "Sure, running them." } },
+			{ type: "turn.done", turn: { role: "user", transcript: "Run the tests." } },
 			{ type: "input_transcript.added", item: { text: "Thanks." } },
+		]);
+		expect(adapter.endTurns()).toEqual([
+			{ type: "turn.done", turn: { role: "assistant", transcript: "Sure, running them." } },
+			{ type: "turn.done", turn: { role: "user", transcript: "Thanks." } },
+		]);
+	});
+
+	// Timings recorded from GPT-Live: the voice answers before the user's last word is transcribed.
+	test("the voice answering over the user's last words leaves both utterances whole", () => {
+		const adapter = new PublicLiveAdapter();
+		const events = receiveAll(adapter, [
+			{ type: "session.input_transcript.delta", delta: " Now list three", start_ms: 11800, end_ms: 12400 },
+			{ type: "session.input_transcript.delta", delta: " fruits in one", start_ms: 12800, end_ms: 13600 },
+			{ type: "session.output_transcript.delta", delta: " Apple,", start_ms: 13600, end_ms: 13800 },
+			{ type: "session.input_transcript.delta", delta: " sentence.", start_ms: 14000, end_ms: 14200 },
+			{ type: "session.output_transcript.delta", delta: " banana, and orange.", start_ms: 14000, end_ms: 15200 },
+		]);
+		expect(events.filter(event => event.type === "turn.done")).toEqual([]);
+		expect(adapter.endTurns()).toEqual([
+			{ type: "turn.done", turn: { role: "user", transcript: "Now list three fruits in one sentence." } },
+			{ type: "turn.done", turn: { role: "assistant", transcript: "Apple, banana, and orange." } },
 		]);
 	});
 
@@ -279,7 +300,7 @@ describe("live transport on Stencil Cloud", () => {
 		}
 	});
 
-	test("the assistant's turn ends once its transcript goes quiet, without the user speaking", async () => {
+	test("open turns end once the transcripts go quiet, without the user speaking again", async () => {
 		const said = Promise.withResolvers<void>();
 		const events: LiveServerEvent[] = [];
 		let cloudSocket: Bun.ServerWebSocket<undefined> | undefined;

@@ -18,10 +18,16 @@ export const STENCIL_LIVE_MODEL = "openai/gpt-live-1.1" as const;
 export const STENCIL_LIVE_LABEL = "Stencil live";
 
 /**
- * Quiet after the assistant's last transcript fragment that ends its turn. The public dialect marks no
- * turn end, and its fragments arrive paced with the speech, a few hundred milliseconds apart.
+ * Quiet after the last transcript fragment of either role that ends both open turns. The public dialect
+ * marks no turn end, and its fragments arrive paced with the speech, a few hundred milliseconds apart.
  */
 export const STENCIL_TURN_QUIET_MS = 2_000;
+
+/**
+ * Pause on the session timeline that, with the other role speaking in it, starts a role's next turn.
+ * Fragments of one utterance lie at most a few hundred milliseconds apart.
+ */
+const TURN_GAP_MS = 800;
 
 /** First message on Stencil Cloud's live socket: the session and the WebRTC offer Cloud signals with. */
 export type StencilSessionStart = {
@@ -48,6 +54,18 @@ export type StencilStartReply =
 	| { type: "other" };
 
 type Role = "user" | "assistant";
+
+/** A role's turn in progress: its text so far and its span on the session timeline (ms), when known. */
+type OpenTurn = { text: string; start: number | undefined; end: number | undefined };
+
+function otherRole(role: Role): Role {
+	return role === "user" ? "assistant" : "user";
+}
+
+/** Whether `a` started on the timeline before `b`; unknown starts never do. */
+function startsBefore(a: OpenTurn | undefined, b: OpenTurn | undefined): boolean {
+	return a?.start !== undefined && b?.start !== undefined && a.start < b.start;
+}
 
 function parseRecord(payload: unknown): Record<string, unknown> | null {
 	if (typeof payload !== "string") return isRecord(payload) ? payload : null;
@@ -143,14 +161,19 @@ export function toPublicLiveMessage(message: LiveClientMessage): PublicLiveClien
 
 /**
  * Turns the public server events into omp's. Public transcripts are bare fragments without turns, and a
- * delegation carries no task text, so this keeps the open turn of each role: a role's turn ends when the
- * other role speaks, the assistant's also after {@link STENCIL_TURN_QUIET_MS} of quiet (timed by the
- * caller, through {@link PublicLiveAdapter.endAssistantTurn}), the user's before a delegation (whose
- * request is the user's last turn), and both when the session closes.
+ * delegation carries no task text, so this keeps the open turn of each role.
+ *
+ * GPT-Live is full duplex: the voice starts answering while the user's last words are still being
+ * transcribed, so which role spoke last marks no turn end. A role's next turn starts after a pause of
+ * {@link TURN_GAP_MS} on the session timeline in which the other role spoke. Both open turns end after
+ * {@link STENCIL_TURN_QUIET_MS} of quiet (timed by the caller, through {@link PublicLiveAdapter.endTurns})
+ * and when the session closes; a delegation ends the user's turn and carries it as the request. Turns end
+ * in timeline order: ending one first ends the other role's turn that started before it.
  */
 export class PublicLiveAdapter {
-	/** Text of each role's open turn so far. */
-	#open: Record<Role, string> = { user: "", assistant: "" };
+	#open: Record<Role, OpenTurn | undefined> = { user: undefined, assistant: undefined };
+	/** Session-timeline start (ms) of each role's latest fragment. */
+	#lastStart: Record<Role, number | undefined> = { user: undefined, assistant: undefined };
 	/** The user's last finished turn: the request of the next delegation. */
 	#lastUserTurn = "";
 
@@ -160,14 +183,22 @@ export class PublicLiveAdapter {
 		if (!event || typeof event.type !== "string") return [];
 		switch (event.type) {
 			case "session.input_transcript.delta":
-				return typeof event.delta === "string" ? this.#fragment("user", event.delta) : [];
-			case "session.output_transcript.delta":
-				return typeof event.delta === "string" ? this.#fragment("assistant", event.delta) : [];
+			case "session.output_transcript.delta": {
+				const { delta, start_ms: start, end_ms: end } = event;
+				if (typeof delta !== "string") return [];
+				const role = event.type === "session.input_transcript.delta" ? "user" : "assistant";
+				return this.#fragment(
+					role,
+					delta,
+					typeof start === "number" ? start : undefined,
+					typeof end === "number" ? end : undefined,
+				);
+			}
 			case "session.delegation.created":
 				return this.#delegation(event.delegation);
 			case "session.closed": {
 				const closed = parseLiveServerEvent(event);
-				const finished = [...this.#finish("user"), ...this.#finish("assistant")];
+				const finished = this.endTurns();
 				return closed ? [...finished, closed] : finished;
 			}
 			case "session.started":
@@ -183,25 +214,50 @@ export class PublicLiveAdapter {
 		}
 	}
 
-	/** Ends the assistant's open turn once it has been quiet; nothing when no turn is open. */
-	endAssistantTurn(): LiveServerEvent[] {
-		return this.#finish("assistant");
+	/** Ends both open turns in timeline order: after {@link STENCIL_TURN_QUIET_MS} of quiet, and at close. */
+	endTurns(): LiveServerEvent[] {
+		const first: Role = startsBefore(this.#open.assistant, this.#open.user) ? "assistant" : "user";
+		return [...this.#finish(first), ...this.#finish(otherRole(first))];
 	}
 
-	/** One role's fragment: the other role's turn ends, and this role's open turn grows. */
-	#fragment(role: Role, delta: string): LiveServerEvent[] {
-		const events = this.#finish(role === "user" ? "assistant" : "user");
-		const text = (this.#open[role] + delta).trimStart();
-		this.#open[role] = text;
-		if (text) {
-			events.push({ type: role === "user" ? "input_transcript.added" : "output_transcript.added", item: { text } });
+	/** One role's fragment: it starts that role's next turn after a pause the other role spoke in, else grows the open one. */
+	#fragment(role: Role, delta: string, start: number | undefined, end: number | undefined): LiveServerEvent[] {
+		const current = this.#open[role];
+		const events = current && this.#beginsTurn(role, current, start) ? this.#finish(role) : [];
+		const turn = this.#open[role] ?? { text: "", start, end };
+		turn.text = (turn.text + delta).trimStart();
+		turn.start ??= start;
+		turn.end = end ?? start ?? turn.end;
+		this.#open[role] = turn;
+		if (start !== undefined) this.#lastStart[role] = start;
+		if (turn.text) {
+			events.push({
+				type: role === "user" ? "input_transcript.added" : "output_transcript.added",
+				item: { text: turn.text },
+			});
 		}
 		return events;
 	}
 
+	#beginsTurn(role: Role, turn: OpenTurn, start: number | undefined): boolean {
+		if (start === undefined || turn.end === undefined || start - turn.end < TURN_GAP_MS) return false;
+		const otherStart = this.#lastStart[otherRole(role)];
+		return otherStart !== undefined && otherStart >= turn.end;
+	}
+
+	/** Ends `role`'s open turn, after the other role's open turn when that one started first. */
 	#finish(role: Role): LiveServerEvent[] {
-		const transcript = this.#open[role].trim();
-		this.#open[role] = "";
+		const turn = this.#open[role];
+		if (!turn) return [];
+		const other = otherRole(role);
+		const events = startsBefore(this.#open[other], turn) ? this.#close(other) : [];
+		events.push(...this.#close(role));
+		return events;
+	}
+
+	#close(role: Role): LiveServerEvent[] {
+		const transcript = this.#open[role]?.text.trim() ?? "";
+		this.#open[role] = undefined;
 		if (!transcript) return [];
 		if (role === "user") this.#lastUserTurn = transcript;
 		return [{ type: "turn.done", turn: { role, transcript } }];
