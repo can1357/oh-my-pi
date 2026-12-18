@@ -37,6 +37,9 @@
 - Editors using the bundled MCP schema now accept server names with colons or single internal spaces ([#23284](https://github.com/can1357/oh-my-pi/pull/23284) by [@callmejie6](https://github.com/callmejie6)).
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 - Background `task` subagents now show their short generated label in the task call's rows, as foreground subagents already do, instead of their full assignment ([#23272](https://github.com/can1357/oh-my-pi/pull/23272) by [@connect-kai](https://github.com/connect-kai)).
+### Fixed
+
+- Fullscreen extension views in the terminal keep keyboard focus until closed, then hand it to any waiting question or approval ([#23258](https://github.com/can1357/oh-my-pi/issues/23258), [#23273](https://github.com/can1357/oh-my-pi/pull/23273) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.7.1] - 2026-12-17
 

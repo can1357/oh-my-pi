@@ -1755,15 +1755,15 @@ export class ExtensionUiController {
 					handle = this.#showEditorAreaDialog(view);
 					return;
 				}
+				const fullscreen = options.fullscreen === true;
+				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
-				handle = this.ctx.shell.overlays.show(
-					() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
+				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
 					// A view that is its own sheet takes the keys on the screen inside it.
-					{
-						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
-						mouse: options.mouse,
-					},
-				);
+					focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+					blockUnderlyingFocus: fullscreen && !native,
+					mouse: options.mouse,
+				});
 				options.onHandle?.({
 					get closed() {
 						return handle?.closed ?? true;
