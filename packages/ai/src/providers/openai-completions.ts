@@ -1492,6 +1492,10 @@ const streamOpenAICompletionsOnce = (
 			// fragment makes long traces quadratic.
 			const traceHeaderComplete = /^rt1\.\d+\./;
 			const traceBodyChars = /^[A-Za-z0-9+/=]*$/;
+			// A held trace whose padding is complete is sealed: standard base64
+			// cannot continue after `=`, so an alphabet-only delta that follows
+			// is plain text, not more ciphertext.
+			const tracePadded = /=$/;
 			const flushHeldEncryptedReasoning = (): void => {
 				const held = heldEncryptedReasoning;
 				const producerField = heldEncryptedReasoningProducerField;
@@ -1533,12 +1537,22 @@ const streamOpenAICompletionsOnce = (
 					const remaining = held.slice(offset);
 					if (remaining.length > 0 && add.startsWith(remaining)) {
 						// Mirror catch-up extending past the held text: only the
-						// suffix beyond it is new.
+						// suffix beyond it is new. Record the old producer's
+						// consumed offset first: if this field takes over as the
+						// new producer, its next fragment must still dedupe
+						// against the mirror text it already supplied.
+						if (heldEncryptedReasoningProducerField !== undefined)
+							heldMirrorOffsets[heldEncryptedReasoningProducerField] = held.length;
 						add = add.slice(remaining.length);
 						if (!add) return;
 					}
 				}
-				if (held !== undefined && traceHeaderComplete.test(held) && traceBodyChars.test(add)) {
+				if (
+					held !== undefined &&
+					traceHeaderComplete.test(held) &&
+					!tracePadded.test(held) &&
+					traceBodyChars.test(add)
+				) {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 					heldEncryptedReasoning = held + add;
 					heldEncryptedReasoningProducerField = field;
@@ -1563,11 +1577,24 @@ const streamOpenAICompletionsOnce = (
 						return;
 					}
 				}
+				// The hold was a false start (not a trace). Replay the held prefix
+				// through the reconciler on its producer field, then re-feed each
+				// mirror so its offset is restored: the reconciler drops offsets
+				// when a block starts, and a mirror field that already supplied
+				// the prefix would otherwise re-emit it as new reasoning
+				// (`ready` + `eady`). Only the remainder is new text.
+				const covered = held !== undefined && next.startsWith(held) ? held : undefined;
+				const producer = heldEncryptedReasoningProducerField;
+				const mirrors = Object.keys(heldMirrorOffsets) as ReasoningField[];
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningProducerField = undefined;
 				heldEncryptedReasoningReplayField = undefined;
 				resetHeldMirrorOffsets();
-				thinkingStream.push(field, next);
+				if (covered && producer !== undefined) {
+					thinkingStream.push(producer, covered);
+					for (const mirror of mirrors) thinkingStream.push(mirror, covered);
+				}
+				thinkingStream.push(field, covered ? next.slice(covered.length) : next);
 			};
 
 			let deepseekStripBuffer = "";

@@ -484,6 +484,49 @@ describe("openai-completions encrypted reasoning traces", () => {
 		]);
 	});
 
+	it("seals a padded trace before an alphabet-only plaintext delta", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: trace },
+			{ reasoning: "plain" },
+			{ reasoning: " followup" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			expect.objectContaining({
+				type: "thinking",
+				thinking: "plain followup",
+				thinkingSignature: "reasoning",
+			}),
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("keeps per-field offsets when an extending mirror takes over as producer", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning_content: "rt1.0.QUJD" },
+			{ reasoning: "rt1.0.QUJDREVG" },
+			{ reasoning_content: "REVG" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: "rt1.0.QUJDREVG", sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("retains mirror history when a held prefix becomes plain reasoning", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning_content: "r", reasoning: "r" },
+			{ reasoning_content: "eady", reasoning: "eady" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			expect.objectContaining({ type: "thinking", thinking: "ready" }),
+			{ type: "text", text: "done" },
+		]);
+	});
+
 	it("replays a trace on its arrival field when only the compat flag is set", () => {
 		const flagOnly = testModel({
 			id: "subq-flag-only",

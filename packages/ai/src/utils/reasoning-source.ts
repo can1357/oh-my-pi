@@ -56,12 +56,12 @@ export function isReasoningField(value: unknown): value is ReasoningField {
  * is opaque — it must never render as thinking text. A trace can split across
  * stream deltas, so the prefix form matches every string that could still
  * become one; held deltas flush as plain thinking as soon as they stop
- * matching. Shape and base64 alphabet (`A-Za-z0-9+/=`, standard not
- * base64url) follow the Vercel AI SDK SubQ provider
- * (`@ai-sdk/subquadratic`) trace regex verbatim.
+ * matching. Shape and base64 alphabet (standard, not base64url) follow the
+ * Vercel AI SDK SubQ provider (`@ai-sdk/subquadratic`) trace regex; padding
+ * is capped at `={0,2}` so a sealed trace cannot absorb following text.
  */
-const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/=]+$/;
-const ENCRYPTED_REASONING_TRACE_PREFIX = /^(?:r(?:t(?:1(?:\.(?:\d+(?:\.[A-Za-z0-9+/=]*)?)?)?)?)?)?$/;
+const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/]+={0,2}$/;
+const ENCRYPTED_REASONING_TRACE_PREFIX = /^(?:r(?:t(?:1(?:\.(?:\d+(?:\.[A-Za-z0-9+/]*={0,2})?)?)?)?)?)?$/;
 
 export function isEncryptedReasoningTrace(text: string): boolean {
 	return ENCRYPTED_REASONING_TRACE.test(text);
