@@ -13,6 +13,7 @@ import {
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { ComposerPredictionController } from "@oh-my-pi/pi-coding-agent/modes/controllers/composer-prediction-controller";
+import { cfgComposerPredictionAlternatives } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	parseComposerPrediction,
 	parseComposerPredictions,
@@ -24,6 +25,7 @@ import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
+import { typeKeys } from "./helpers/tcodingagen30-composer";
 
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
@@ -174,6 +176,7 @@ function harness(options: HarnessOptions = {}) {
 	return {
 		controller,
 		editor,
+		settings: ctx.settings,
 		turns,
 		messages,
 		firstLeafId,
@@ -355,6 +358,36 @@ describe("ComposerPredictionController", () => {
 
 		messages.push(advisorCard(3));
 		expect(controller.choices).toEqual(["now run the tests"]);
+	});
+
+	it("drops a preview when the conversation advances without cancelling the prediction", async () => {
+		const { controller, editor, messages } = await offer({ alternatives: true }, "run tests\nrun lint");
+		editor.setPredictions({
+			choices: () => controller.choices,
+			shown() {},
+			accepted: rank => controller.accepted(rank),
+		});
+		typeKeys(editor, "\x1b.");
+		messages.push(userMessage("another task", 2));
+		typeKeys(editor, "r", "\x1b[C");
+		expect(editor.text()).toBe("r");
+	});
+
+	it("keeps only the first choice if alternatives are disabled while waiting for a reply", async () => {
+		const { controller, editor, settings, reply } = harness({ alternatives: true });
+		editor.setPredictions({
+			choices: () => controller.choices,
+			shown() {},
+			accepted: rank => controller.accepted(rank),
+		});
+		controller.request();
+		cfgComposerPredictionAlternatives.override(settings, false);
+		await reply(0, "run tests\nrun lint");
+		expect(controller.choices).toEqual(["run tests"]);
+		const bar = editor.node.children().find(node => node.key() === "bar")!;
+		expect(bar.children().some(node => node.props().role === "omp.composer.cycle")).toBe(false);
+		typeKeys(editor, "\x1b.", "\t");
+		expect(editor.text()).toBe("run tests");
 	});
 
 	it("keeps the prediction when a row kept out of context lands, but not when a context message does", async () => {

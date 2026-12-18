@@ -207,7 +207,9 @@ describe("previewing prediction alternatives", () => {
 		await withKeybindings({ "tui.input.cyclePrediction": "alt+j" }, () => {
 			const { composer, type } = make();
 			composer.setPredictions({ choices: () => ["one", "two"], shown() {}, accepted() {} });
-			type(cycle, "\x1bj", "\t");
+			type(cycle);
+			expect(rows(composer).join("")).toContain("one");
+			type("\x1bj", "\t");
 			expect(composer.text()).toBe("two");
 		});
 		await withKeybindings({ "tui.editor.cursorLeft": "alt+." }, () => {

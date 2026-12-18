@@ -276,6 +276,10 @@ export class ComposerPredictionController {
 				},
 			});
 			const choices = parseComposerPredictionReply(replyText, alternatives);
+			// The user can disable alternatives while the multi-line request is in flight.
+			if (choices && choices.length > 1 && !cfgComposerPredictionAlternatives.get(this.#ctx.settings)) {
+				choices.length = 1;
+			}
 			if (!choices && assistantMessage.stopReason === "length") {
 				logger.debug("Composer prediction ran out of output tokens before a usable reply", {
 					model: source.model,

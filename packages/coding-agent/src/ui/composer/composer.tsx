@@ -1583,8 +1583,9 @@ export class Composer {
 		if (!preview || this.#completion() !== null || this.#hasSelection()) return;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return;
-		const { choices } = preview;
-		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return;
+		// A context message can invalidate the offer without changing the preview signal.
+		const choices = this.#predictions()?.choices();
+		if (!choices || (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed))) return;
 		const matches: number[] = [];
 		for (const [rank, choice] of choices.entries()) {
 			if (typed.length < choice.length && choice.startsWith(typed)) matches.push(rank);
@@ -1598,7 +1599,7 @@ export class Composer {
 
 	#cyclePrediction(): boolean {
 		const shown = this.#shownPrediction();
-		if (!shown?.counter || this.#notice()) return false;
+		if (!shown?.counter || this.#notice() || !this.#predictions.peek()?.choices()) return false;
 		const { preview, matches, position } = shown;
 		preview.rank.set(matches[(position + 1) % matches.length]);
 		return true;
@@ -1607,7 +1608,8 @@ export class Composer {
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
 		const shown = this.#shownPrediction();
-		if (!shown) return false;
+		if (!shown || this.#predictions.peek()?.choices()?.[shown.index] !== shown.preview.choices[shown.index])
+			return false;
 		this.#insert(shown.suffix);
 		this.#insertedPrediction = this.#text();
 		this.#predictions.peek()?.accepted(shown.index);
