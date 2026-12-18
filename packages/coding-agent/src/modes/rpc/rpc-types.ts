@@ -220,6 +220,8 @@ export interface RpcSessionState {
 	fastModeActive: boolean;
 	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
 	planModeEnabled: boolean;
+	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
+	fastModeSupported?: boolean;
 	/** Larger context windows are on (`/extended-context`). */
 	extendedContextEnabled: boolean;
 	/** Computer use is loaded in this session (`/computer`). */

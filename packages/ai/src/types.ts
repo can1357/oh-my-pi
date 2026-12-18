@@ -169,7 +169,41 @@ export type ServiceTierFamily = (typeof SERVICE_TIER_FAMILIES)[number];
 export type ServiceTierByFamily = Partial<Record<ServiceTierFamily, ServiceTier>>;
 
 type ServiceTierModel = Pick<Model, "provider" | "api" | "identity"> &
-	Partial<Pick<Model, "serviceTiers" | "priorityLane">>;
+	Partial<Pick<Model, "serviceTiers" | "priorityLane" | "compat">>;
+
+/** The resolved Anthropic compat facts that decide whether a request sends Fast mode. */
+export interface AnthropicFastModeCompat {
+	fastMode?: boolean;
+	firstPartyProvider?: boolean;
+}
+
+/**
+ * Whether an Anthropic Messages request sends Fast mode (`speed: "fast"`): a
+ * fast-mode SKU always does, and a first-party host does when the request asks
+ * for the `priority` tier. Stencil never does: it carries its speed in its own
+ * header. The encoder and the service-tier checks share it.
+ */
+export function anthropicSendsFastMode(
+	provider: string,
+	compat: AnthropicFastModeCompat,
+	serviceTier: ServiceTier | null | undefined,
+): boolean {
+	return (
+		provider !== "stencil" &&
+		(compat.fastMode === true || (compat.firstPartyProvider === true && serviceTier === "priority"))
+	);
+}
+
+/** Whether `model` sends Fast mode on every request whatever the tier: an Anthropic Messages fast-mode SKU. */
+export function anthropicForcesFastMode(model: ServiceTierModel): boolean {
+	return (
+		model.api === "anthropic-messages" &&
+		model.compat !== undefined &&
+		"firstPartyProvider" in model.compat &&
+		anthropicSendsFastMode(model.provider, model.compat, undefined)
+	);
+}
+
 // The service-tier matrix below intentionally stays in TypeScript rather than
 // the KDL compat tree: `shouldSendServiceTier` accepts bare provider strings
 // (agent telemetry, google-shared header placement) and the stats parser
@@ -347,7 +381,11 @@ export function serviceTierOffersByAccount(
 
 /**
  * True when `priority` will actually be realized on the wire for `model`.
- * Direct Anthropic realizes fast mode; OpenAI/Google/Fireworks emit the
+ * An Anthropic Messages model with resolved compat realizes it when selecting
+ * `priority` changes what {@link anthropicSendsFastMode} sends: a first-party
+ * host does, while a fast-mode SKU sends Fast on every request whatever the
+ * tier. A model without compat (stats rebuilds) falls back to the provider
+ * (direct Anthropic realizes fast mode). OpenAI/Google/Fireworks emit the
  * service-tier field; OpenRouter realizes it only for its OpenAI- and
  * Google-family upstreams; Devin routes to the model's fast lane.
  * Bedrock/Vertex Claude and OpenRouter Anthropic models do not realize
@@ -359,6 +397,9 @@ export function realizesPriorityServiceTier(
 ): boolean {
 	if (serviceTier !== "priority") return false;
 	if (model.provider === "stencil") return shouldSendServiceTier(serviceTier, model);
+	if (model.api === "anthropic-messages" && model.compat && "firstPartyProvider" in model.compat) {
+		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
+	}
 	if (model.provider === "anthropic") return true;
 	if (model.api === "devin-agent") return model.priorityLane !== undefined;
 	if (model.provider === "openrouter") {

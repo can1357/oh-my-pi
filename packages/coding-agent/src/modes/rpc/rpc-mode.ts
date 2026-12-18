@@ -2749,6 +2749,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					planModeEnabled: session.getPlanModeState()?.enabled === true,
 					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
 					fastModeActive: session.isFastModeActive(),
+					fastModeSupported: session.isFastModeSupported(),
 					extendedContextEnabled: cfgExtendedContext.get(session.settings),
 					computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
 					slowModeSupported: session.isSlowModeSupported(),

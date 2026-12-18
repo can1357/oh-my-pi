@@ -2682,6 +2682,8 @@ type SessionState struct {
 	FastModeActive        bool     `json:"fastModeActive"`
 	// Plan mode is on; `/plan on` and `/plan off` switch it.
 	PlanModeEnabled bool `json:"planModeEnabled"`
+	// Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
+	FastModeSupported *bool `json:"fastModeSupported,omitempty"`
 	// Larger context windows are on (`/extended-context`).
 	ExtendedContextEnabled bool `json:"extendedContextEnabled"`
 	// Computer use is loaded in this session (`/computer`).
@@ -2739,6 +2741,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
 	d.defaulted("planModeEnabled", &out.PlanModeEnabled, `false`)
+	d.optional("fastModeSupported", &out.FastModeSupported)
 	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
 	d.defaulted("computerActive", &out.ComputerActive, `false`)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
