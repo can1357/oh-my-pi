@@ -370,6 +370,7 @@ type ForwardedOptions = Pick<
 	| "streamFirstEventTimeoutMs"
 	| "maxTokens"
 	| "waitForTerminalDrain"
+	| "textToolCalls"
 > & { apiKey: string; headers: Record<string, string> };
 
 /** One resolved request attempt, shared by every wire encoder. */
@@ -757,6 +758,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				options,
 				forwarded: {
 					apiKey: harnessToken,
+					textToolCalls: options?.textToolCalls,
 					signal: options?.signal,
 					fetch: options?.fetch,
 					credentialId: options?.credentialId,

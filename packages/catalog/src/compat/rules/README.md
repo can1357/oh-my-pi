@@ -355,6 +355,7 @@ behavior {
         fallback "chat" substring="gpt-"
     }
     hosted-default provider="zai-search" model="glm-4.7"
+    spotlight-models "whiskers-latest" "whiskers-1.0.0"  // /v1/spotlight wire ids, default first
     api-routes provider="cloudflare-ai-gateway" {
         route "anthropic-messages" prefix="anthropic/" strip-prefix=#true
         route "openai-completions" prefix="openai/" strip-prefix=#true
@@ -490,6 +491,7 @@ provider "sakana" {
     base-url "https://api.sakana.ai/v1" {         // optional managed deployment URL (chat,
         env "SAKANA_BASE_URL"                     // discovery, usages, search); optional override env
     }
+    reported-cost "total"                       // usage.cost in USD; "credits" adds upstream BYOK spend
     dynamic-models-authoritative #true            // discovery replaces bundled rows
     allow-unauthenticated #true                   // runtime manager without a key
     skip-cross-provider-reference-fills #true     // generator never backfills from same-id rows elsewhere

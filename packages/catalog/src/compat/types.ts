@@ -353,6 +353,8 @@ export interface CompiledBehavior {
 	cursorParameters: CompiledCursorParameter[];
 	quotaTiers: CompiledQuotaRule[];
 	hostedDefaults: CompiledHostedDefault[];
+	/** Bare wire ids for Stencil Cloud's dedicated Spotlight endpoint, default first. */
+	spotlightModels: string[];
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
 	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];
@@ -778,6 +780,8 @@ export interface CompiledProvider {
 	baseUrlEnv?: string;
 	/** The runtime creates a model manager even without a valid API key. */
 	allowUnauthenticated?: boolean;
+	/** OpenAI-compatible usage.cost is the full USD charge, or excludes upstream BYOK spend. */
+	reportedCost?: "total" | "credits";
 	/** Successful runtime discovery replaces bundled provider models instead of merging. */
 	dynamicModelsAuthoritative?: boolean;
 	/** Generator backfills never copy reasoning/input/limits from same-id rows on other hosts. */
