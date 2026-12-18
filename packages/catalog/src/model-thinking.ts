@@ -249,12 +249,13 @@ export function chatCompletionsEmitsTopLevelEffort(
 	if (!compat.supportsReasoningParams) return false;
 	switch (compat.reasoningDisableMode) {
 		case "qwen-enable-thinking-false":
-		case "qwen-template-false":
 			return compat.qwenTemplateReasoningEffort;
-		case "zai-thinking-disabled":
-			return compat.supportsReasoningEffort || compat.thinkingFormat === "kimi";
+		case "qwen-template-false":
+		case "chat-template-thinking-false":
 		case "openrouter-enabled-false":
-			return true;
+			return false;
+		case "zai-thinking-disabled":
+			return compat.thinkingFormat !== "kimi" && compat.supportsReasoningEffort;
 		default:
 			return !compat.omitReasoningEffort && compat.supportsReasoningEffort;
 	}

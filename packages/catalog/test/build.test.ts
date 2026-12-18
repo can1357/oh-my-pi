@@ -647,7 +647,8 @@ describe("resolved compat detection", () => {
 		);
 		expect(v42Deepseek.compat.midTurnEffortFormat).toBeUndefined();
 
-		// llama.cpp DS4.1 Flash enables both top-level reasoning_effort and mid-turn deepseek-system controls.
+		// Non-Sushi llama.cpp DS4.1 Flash keeps top-level reasoning_effort but does not auto-enable
+		// Sushi's mid-turn ladder; Sushi builds auto-enable unless multiple system messages are disabled.
 		const llamaDeepseek = buildModel(
 			chatSpec({
 				id: "DeepSeek-V4.1-Flash-1214",
@@ -658,7 +659,28 @@ describe("resolved compat detection", () => {
 		);
 		expect(llamaDeepseek.compat.supportsReasoningEffort).toBe(true);
 		expect(llamaDeepseek.compat.omitReasoningEffort).toBe(false);
-		expect(llamaDeepseek.compat.midTurnEffortFormat).toBe("deepseek-system");
+		expect(llamaDeepseek.compat.midTurnEffortFormat).toBeUndefined();
+
+		const llamaSushi = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+				provider: "llama.cpp",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+			}),
+		);
+		expect(llamaSushi.compat.midTurnEffortFormat).toBe("deepseek-system");
+
+		const llamaSushiNoMultiSys = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+				provider: "llama.cpp",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+				compat: { supportsMultipleSystemMessages: false },
+			}),
+		);
+		expect(llamaSushiNoMultiSys.compat.midTurnEffortFormat).toBeUndefined();
 
 		// Loopback qwen dialect without qwenTemplateReasoningEffort omits top-level effort -> no mid-turn pinning.
 		const qwenWithoutTemplateEffort = buildModel(

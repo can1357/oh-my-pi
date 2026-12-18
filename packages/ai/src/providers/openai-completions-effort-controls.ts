@@ -5,9 +5,11 @@ import { completionsSystemControlOf, setCompletionsSystemControl } from "../util
 import { shouldDropTruncatedThinkingOnlyAssistant } from "./transform-messages";
 
 /**
- * DeepSeek-V4.1 `dsv41_chat_template.jinja` / `sushi` effort-word-to-budget scale (1–100).
+ * DeepSeek-V4.1 Sushi (`dsv41_chat_template.jinja`) effort-word-to-budget scale (1–100).
  * Matches `sushi/src/dsv41/dsv41_chat.zig` (`low=50, medium=62, high=75, xhigh=87, max=100`).
  * Stored in a `Map` so prototype keys (`"constructor"`, `"__proto__"`) never resolve.
+ * Auto-enablement is gated strictly on Sushi builds (not arbitrary llama.cpp templates,
+ * where the reference V4.1 Jinja maps `minimal=50` and `medium`/`xhigh=75`).
  */
 const DEEPSEEK_V41_EFFORT_BUDGETS = new Map<string, number>([
 	["minimal", 25],
@@ -20,6 +22,11 @@ const DEEPSEEK_V41_EFFORT_BUDGETS = new Map<string, number>([
 
 /** Canonical 1–100 integer effort strings (no leading zeros, no whitespace). */
 const CANONICAL_NUMERIC_EFFORT_RE = /^(?:[1-9]\d?|100)$/;
+const EFFORT_DIRECTIVE_RE = /^Reasoning Effort: \d+ \(range 1-100, the higher the value, the more thorough the reasoning\)$/;
+
+function formatEffortDirective(budget: number): string {
+	return `Reasoning Effort: ${budget} (range 1-100, the higher the value, the more thorough the reasoning)`;
+}
 
 /** Resolves a canonical DeepSeek-V4.1 effort label or `"1"`–`"100"` integer string to its 1–100 budget. */
 function resolveDeepseekV41EffortBudget(effort: unknown): number | undefined {
@@ -127,13 +134,44 @@ interface PlanCompletionsEffortControlsResult {
 	/** Pinned top-level wire effort to send instead of `requestedWireEffort`, when active. */
 	topLevel: string | undefined;
 	record: OpenAICompletionsEffortControls | undefined;
+	/** Exact mid-conversation `role: "system"` effort directives spliced in chronological order. */
+	expectedDirectives: string[];
 }
 
 /**
- * Keep top-level `reasoning_effort` (and `chat_template_kwargs.reasoning_effort`)
- * byte-stable across a conversation on chat-template engines that inject effort at
- * token 0, carrying later effort changes as mid-conversation `role: "system"`
- * messages replayed from persisted `AssistantMessage.completionsEffortControls`.
+ * Verify that the final outbound request body (after `extraBody`, fallback mutations,
+ * and `onPayload`) still carries the exact top-level `reasoning_effort` and mid-turn
+ * directive sequence planned for `record`.
+ */
+export function verifySentCompletionsEffortControls(
+	params: unknown,
+	record: OpenAICompletionsEffortControls | undefined,
+	expectedDirectives: readonly string[],
+): OpenAICompletionsEffortControls | undefined {
+	if (!record || !isRecord(params)) return undefined;
+	if (params.reasoning_effort !== record.effort.topLevel) return undefined;
+	const rawMessages = params.messages;
+	if (!Array.isArray(rawMessages)) {
+		return expectedDirectives.length === 0 ? record : undefined;
+	}
+	const actualDirectives: string[] = [];
+	for (const message of rawMessages) {
+		if (!isRecord(message) || message.role !== "system" || typeof message.content !== "string") continue;
+		if (EFFORT_DIRECTIVE_RE.test(message.content)) {
+			actualDirectives.push(message.content);
+		}
+	}
+	if (actualDirectives.length !== expectedDirectives.length) return undefined;
+	for (let i = 0; i < actualDirectives.length; i++) {
+		if (actualDirectives[i] !== expectedDirectives[i]) return undefined;
+	}
+	return record;
+}
+
+/**
+ * Keep top-level `reasoning_effort` byte-stable across a conversation on chat-template
+ * engines that inject effort at token 0, carrying later effort changes as mid-conversation
+ * `role: "system"` messages replayed from persisted `AssistantMessage.completionsEffortControls`.
  */
 export function planCompletionsEffortControls({
 	model,
@@ -145,19 +183,27 @@ export function planCompletionsEffortControls({
 	foldUserAfterToolResult = false,
 }: PlanCompletionsEffortControlsInput): PlanCompletionsEffortControlsResult {
 	if (format !== "deepseek-system" || !enabled || requestedWireEffort === undefined) {
-		return { context, topLevel: undefined, record: undefined };
+		return { context, topLevel: undefined, record: undefined, expectedDirectives: [] };
 	}
 	const requestedBudget = resolveDeepseekV41EffortBudget(requestedWireEffort);
 	if (requestedBudget === undefined) {
-		return { context, topLevel: undefined, record: undefined };
+		return { context, topLevel: undefined, record: undefined, expectedDirectives: [] };
 	}
 
+	// Scan backward so replay is strictly bounded to the current uninterrupted run
+	// of matching, valid assistant turns (A -> B -> A and malformed turns re-baseline).
 	const messages = context.messages;
 	const records: { index: number; controls: OpenAICompletionsEffortControls }[] = [];
-	for (let index = 0; index < messages.length; index++) {
-		const controls = readLiveEffortControls(messages[index], index, model);
-		if (controls) records.push({ index, controls });
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message?.role !== "assistant") continue;
+		if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+		if (shouldDropTruncatedThinkingOnlyAssistant(message)) continue;
+		const controls = readLiveEffortControls(message, index, model);
+		if (!controls) break;
+		records.push({ index, controls });
 	}
+	records.reverse();
 
 	const latest = records.at(-1);
 	const topLevel = latest?.controls.effort.topLevel;
@@ -172,6 +218,7 @@ export function planCompletionsEffortControls({
 				messageIndex: messages.length,
 				effort: { topLevel: requestedWireEffort, tail: requestedWireEffort },
 			},
+			expectedDirectives: [],
 		};
 	}
 
@@ -208,23 +255,23 @@ export function planCompletionsEffortControls({
 		effort: { topLevel, tail },
 	};
 	if (inserts.size === 0) {
-		return { context, topLevel, record };
+		return { context, topLevel, record, expectedDirectives: [] };
 	}
 
 	const spliced: Message[] = [];
+	const expectedDirectives: string[] = [];
 	const pushControl = (index: number): void => {
 		const budget = inserts.get(index);
 		if (budget === undefined) return;
+		const directive = formatEffortDirective(budget);
+		expectedDirectives.push(directive);
 		const marker: DeveloperMessage = {
 			role: "developer",
 			content: "",
 			attribution: "agent",
 			timestamp: messages[index - 1]?.timestamp ?? 0,
 		};
-		setCompletionsSystemControl(
-			marker,
-			`Reasoning Effort: ${budget} (range 1-100, the higher the value, the more thorough the reasoning)`,
-		);
+		setCompletionsSystemControl(marker, directive);
 		spliced.push(marker);
 	};
 	for (let index = 0; index < messages.length; index++) {
@@ -232,5 +279,5 @@ export function planCompletionsEffortControls({
 		spliced.push(messages[index]!);
 	}
 	pushControl(messages.length);
-	return { context: { ...context, messages: spliced }, topLevel, record };
+	return { context: { ...context, messages: spliced }, topLevel, record, expectedDirectives };
 }

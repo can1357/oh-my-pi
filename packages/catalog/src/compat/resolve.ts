@@ -684,7 +684,8 @@ function fixupOpenAICompat(
 		d.facts.family("flash") &&
 		d.facts.revGte("4.1") &&
 		!d.facts.revGte("4.2") &&
-		(d.isLocalOpenAICompatBackend || compat.qwenTemplateReasoningEffort) &&
+		/\bsushi\b/i.test(spec.id) &&
+		compat.supportsMultipleSystemMessages &&
 		chatCompletionsEmitsTopLevelEffort(compat)
 	) {
 		compat.midTurnEffortFormat = "deepseek-system";

@@ -110,7 +110,10 @@ import type {
 	ChatCompletionTool,
 	ChatCompletionToolMessageParam,
 } from "./openai-chat-wire";
-import { planCompletionsEffortControls } from "./openai-completions-effort-controls";
+import {
+	planCompletionsEffortControls,
+	verifySentCompletionsEffortControls,
+} from "./openai-completions-effort-controls";
 import {
 	applyOpenAIReasoningEffortFallback,
 	clearOpenAIReasoningEffortFallbackState,
@@ -1072,6 +1075,13 @@ const streamOpenAICompletionsOnce = (
 				const replacedParams = await options?.onPayload?.(params, model);
 				if (replacedParams !== undefined) params = replacedParams as typeof params;
 				if (model.provider === "stencil") stripStencilBodySpeed(params);
+				// Re-check the final outbound body after extraBody, fallback mutations, and
+				// onPayload so we never persist a replay record that does not match what was sent.
+				pendingCompletionsEffortControls = verifySentCompletionsEffortControls(
+					params,
+					pendingCompletionsEffortControls,
+					builtParams.completionsEffortDirectives,
+				);
 				activeRequestParams = params;
 				rawRequestDump = {
 					provider: model.provider,
@@ -2602,6 +2612,7 @@ function buildParams(
 		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
 		encryptedReasoningTrace: compat.encryptedReasoningTrace === true,
 		completionsEffortControls: effortPlan.record,
+		completionsEffortDirectives: effortPlan.expectedDirectives,
 	};
 }
 
