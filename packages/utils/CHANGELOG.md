@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `formatCostLeg` formats one per-million token price (`3`, `0.25`, `12.5`, `?` when unknown) and `formatMetric` formats a speed or latency figure (whole from 10 up, one decimal below) ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose))
+
 ## [19.8.3] - 2026-12-19
 
 ### Added

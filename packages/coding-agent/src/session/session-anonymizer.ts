@@ -46,6 +46,7 @@ export const ANONYMIZED_REVIEW_NOTE =
  *   question ids, and choice labels tokenized.
  * - `fallback`: a retry fallback's cause; `from` keeps its identity like `model`, `trigger` is an
  *   enum, and `reason` is redacted like an error.
+ * - `modelIdentity`: an exact model identity; `provider`, `id`, and `upstream` are kept like `model`.
  * - `opaque`: replaced whole by a marker.
  */
 type Rule =
@@ -74,9 +75,11 @@ type Rule =
 	| "sessionPath"
 	| "runtime"
 	| "judgment"
-	| "fallback";
+	| "fallback"
+	| "modelIdentity";
 
 const FALLBACK_CAUSE_RULES: Record<string, Rule> = { from: "identity", trigger: "enum", reason: "error" };
+const MODEL_IDENTITY_RULES: Record<string, Rule> = { provider: "identity", id: "identity", upstream: "identity" };
 
 function fields(rule: Rule, keys: readonly string[]): Record<string, Rule> {
 	return Object.fromEntries(keys.map(key => [key, rule]));
@@ -378,6 +381,7 @@ const FIELD_RULES: Record<string, Rule> = {
 	runtime: "runtime",
 	judgment: "judgment",
 	fallback: "fallback",
+	perCallModelExact: "modelIdentity",
 	content: "content",
 	...fields("struct", [
 		"message",
@@ -1535,13 +1539,16 @@ export class SessionAnonymizer {
 		return out;
 	}
 
-	/** A retry fallback's cause: the model it left is named like `model`, and its reason can echo a provider error. */
-	#fallbackCause(cause: JsonObject, fromTool: boolean): JsonObject {
+	/**
+	 * A record whose keys have their own `rules`: a retry fallback's cause (the model it left is named like `model`,
+	 * and its reason can echo a provider error) or an exact model identity. Any other key is opaque.
+	 */
+	#ruledRecord(record: JsonObject, rules: Record<string, Rule>, fromTool: boolean): JsonObject {
 		const out: JsonObject = {};
-		for (const key in cause) {
-			const rule = Object.hasOwn(FALLBACK_CAUSE_RULES, key) ? FALLBACK_CAUSE_RULES[key] : undefined;
-			if (rule === undefined) out[this.placeholder(key)] = this.#opaque(cause[key]);
-			else out[key] = this.#field(rule, cause[key], cause, key, fromTool);
+		for (const key in record) {
+			const rule = Object.hasOwn(rules, key) ? rules[key] : undefined;
+			if (rule === undefined) out[this.placeholder(key)] = this.#opaque(record[key]);
+			else out[key] = this.#field(rule, record[key], record, key, fromTool);
 		}
 		return out;
 	}
@@ -1572,7 +1579,9 @@ export class SessionAnonymizer {
 			case "judgment":
 				return isRecord(value) ? this.#judgmentRecord(value) : this.#opaque(value);
 			case "fallback":
-				return isRecord(value) ? this.#fallbackCause(value, fromTool) : this.#opaque(value);
+				return isRecord(value) ? this.#ruledRecord(value, FALLBACK_CAUSE_RULES, fromTool) : this.#opaque(value);
+			case "modelIdentity":
+				return isRecord(value) ? this.#ruledRecord(value, MODEL_IDENTITY_RULES, fromTool) : this.#opaque(value);
 			case "name":
 				return this.#field(
 					TOOL_CALL_TYPES[String(parent.type)] === true ? "tool" : "label",

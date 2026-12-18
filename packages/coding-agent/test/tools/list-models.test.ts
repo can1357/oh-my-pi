@@ -4,18 +4,22 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { formatModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { loadBundledAgents, parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import { taskEffortCeiling } from "@oh-my-pi/pi-coding-agent/task/settings";
 import {
 	resolveEffectiveSubagentPolicy,
 	StructuredSubagentError,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { assertModelFitsTaskEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ListModelsTool, type ListModelsToolDetails } from "@oh-my-pi/pi-coding-agent/tools/list-models";
+import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { toolSession } from "../helpers/tcodingagen12";
 
 const fast = createMockModel({ id: "fast" });
@@ -29,7 +33,12 @@ function mockRegistry(models: readonly (typeof strong)[], catalogOnly: readonly 
 	return {
 		getAll: () => [...models, painter, ...catalogOnly],
 		getAvailable: (kind?: string) => (kind === "chat" ? [...models] : [...models, painter]),
-		getApiKey: async () => "key",
+		hasConfiguredAuth: () => true,
+		isKeylessProvider: () => false,
+		// Listing judges configured auth; resolving a credential could run a `!cmd` key or refresh OAuth.
+		getApiKey: async (): Promise<string | undefined> => {
+			throw new Error("list_models must not resolve credentials");
+		},
 		getError: () => undefined,
 		isBackgroundRefreshPending: () => false,
 		awaitBackgroundRefresh: async () => {},
@@ -37,6 +46,13 @@ function mockRegistry(models: readonly (typeof strong)[], catalogOnly: readonly 
 }
 
 const registry = mockRegistry(chat);
+
+/** A mock reasoning model whose supported thinking efforts are exactly `efforts`. */
+function reasoningModel(id: string, efforts: readonly Effort[]) {
+	return Object.assign(createMockModel({ id, reasoning: true }), {
+		thinking: { mode: "effort", efforts: [...efforts] } satisfies ThinkingConfig,
+	});
+}
 
 function agentFile(filePath: string, name: string, model: string, source: "user" | "project") {
 	return parseAgent(
@@ -272,6 +288,103 @@ describe("list_models", () => {
 		expect(details.unavailable).toEqual({ "mock/fast": reason, "mock/strong": reason });
 	});
 
+	it("refuses a selector whose literal catalog model is not approved, as preflight does", async () => {
+		discover();
+		// `mock/fast:low` is a literal catalog id, so the selector names that model, not `mock/fast` at low effort.
+		const fastLow = createMockModel({ id: "fast:low" });
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			"task.perCallModelAllow": ["mock/fast"],
+			modelRoles: { smol: "mock/fast:low", slow: "mock/fast" },
+		});
+		const { text, details, session } = await listModels(settings, { registry: mockRegistry([...chat, fastLow]) });
+		const reason =
+			"it names the catalog model mock/fast:low, which a spawn does not approve: task.perCallModelAllow must list that exact model and an operator setting must name it";
+		const lines = text.split("\n");
+		expect(lines).toContain(`  mock/fast:low (@smol; unavailable: ${reason})`);
+		expect(lines).toContain("  mock/fast (@slow)");
+		expect(details.unavailable).toEqual({ "mock/fast:low": reason });
+		const listed = [
+			...details.approved.flatMap(grant => grant.patterns),
+			...details.agentGrants.flatMap(grant => grant.patterns),
+		];
+		expect(listed).toContain("mock/fast:low");
+		for (const selector of new Set(listed)) {
+			expect({ selector, accepted: await preflightAccepts(session, "task", selector) }).toEqual({
+				selector,
+				accepted: !Object.hasOwn(details.unavailable, selector),
+			});
+		}
+	});
+
+	it("lists an agent offline mode leaves without a model as a failed spawn, never the caller's model", async () => {
+		discover();
+		// The caller's provider is signed out: its model is in the catalog but not available.
+		const parent = createMockModel({ id: "parent", provider: "remote" });
+		const { text, details } = await listModels(Settings.isolated({ "models.offline": true }), {
+			registry: mockRegistry(chat, [parent]),
+			session: { getActiveModel: () => parent, getActiveModelString: () => "remote/parent" },
+		});
+		const reason =
+			'offline mode (models.offline) allows only the active provider "remote", and no model this agent would run on (its configured model or your model) is available there';
+		const lines = text.split("\n");
+		expect(lines).toContain(`  helper [user]: no model (unavailable: ${reason}, spawn fails)`);
+		expect(lines).toContain(`  scout: no model (@smol; unavailable: ${reason}, spawn fails)`);
+		// It follows the caller's model, which is not available either.
+		expect(lines).toContain(`  task: no model (unavailable: ${reason}, spawn fails)`);
+		// No spawn runs on the caller's model.
+		expect(details.agents.filter(agent => agent.unavailableReason !== reason)).toEqual([]);
+		expect(details.agents.find(agent => agent.name === "helper")).toEqual({
+			name: "helper",
+			source: "user",
+			unavailable: true,
+			unavailableReason: reason,
+		});
+	});
+
+	it("approves no role or caller's-model value when no listed agent accepts a per-call model", async () => {
+		discover();
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			"task.agentModelOverrides": { helper: "mock/fast" },
+			modelRoles: { smol: "mock/fast" },
+		});
+		const { text, details, session } = await listModels(settings, { session: { getSessionSpawns: () => "helper" } });
+		expect(details.agents.map(agent => agent.name)).toEqual(["helper"]);
+		expect(details).toMatchObject({ approved: [], agentGrants: [], unavailable: {} });
+		expect(details.parentModel).toBeUndefined();
+		expect(withoutModelFacts(text)).toEndWith(
+			[
+				"Approved per-call `model` values:",
+				"  (none: no listed agent accepts a per-call `model`; each has a `task.agentModelOverrides` entry or is pinned by the user's `^model:level` tag)",
+			].join("\n"),
+		);
+		expect(await preflightAccepts(session, "helper", "mock/fast")).toBe(false);
+		expect(await preflightAccepts(session, "helper", "mock/strong")).toBe(false);
+	});
+
+	it("refuses a model whose lowest effort is above task.maxEffort and notes a capped :level, as the executor does", async () => {
+		discover();
+		const deep = reasoningModel("deep", [Effort.High]);
+		const laddered = reasoningModel("laddered", [Effort.Low, Effort.Medium, Effort.High]);
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			"task.maxEffort": "low",
+			modelRoles: { slow: "mock/deep", smol: "mock/laddered:high" },
+		});
+		const { text, details } = await listModels(settings, { registry: mockRegistry([...chat, deep, laddered]) });
+		const reason = "mock/deep has no supported thinking effort at or below task.maxEffort=low";
+		// The executor's own check refuses the spawn with this reason.
+		expect(() => assertModelFitsTaskEffortCeiling(deep, taskEffortCeiling(settings))).toThrow(reason);
+		expect(() => assertModelFitsTaskEffortCeiling(laddered, taskEffortCeiling(settings))).not.toThrow();
+		const lines = text.split("\n");
+		expect(lines).toContain(`  mock/deep (@slow; unavailable: ${reason})`);
+		// The executor clamps an explicit `:level` above the ceiling rather than refusing the spawn.
+		expect(lines).toContain("  mock/laddered:high (@smol; effort capped at low by task.maxEffort)");
+		expect(details.unavailable).toEqual({ "mock/deep": reason });
+		expect(details.notes).toEqual({ "mock/laddered:high": "effort capped at low by task.maxEffort" });
+	});
+
 	it("lists an agent's own model only when preflight approves it for that agent", async () => {
 		const projectAgent = agentFile("/repo/.omp/agents/proj.md", "proj", "mock/fast", "project");
 		const agents = [...loadBundledAgents(), ...userAgents, ...projectAgents, projectAgent];
@@ -361,13 +474,15 @@ describe("list_models", () => {
 			thinkingLevel: undefined,
 		});
 		const signedOut = createMockModel({ id: "big", provider: "other" });
+		const getApiKey = vi.fn(async (): Promise<string | undefined> => "key");
 		const withSignedOut = {
 			...mockRegistry([...chat, signedOut]),
-			getApiKey: async (model: typeof strong) => (model.provider === "other" ? undefined : "key"),
+			hasConfiguredAuth: (model: typeof strong) => model.provider !== "other",
+			getApiKey,
 		};
 		const { text, details } = await listModels(
-			// An operator override replaces the tag's selector and lifts the pin, so `m3` falls back as before.
-			Settings.isolated({ "task.agentModelOverrides": { m3: "mock/missing-model" } }),
+			// An operator override replaces the tag's selector and lifts the pin, so `m3` and `m5` fall back as before.
+			Settings.isolated({ "task.agentModelOverrides": { m3: "mock/missing-model", m5: "other/big" } }),
 			{
 				registry: withSignedOut as unknown as typeof registry,
 				session: {
@@ -376,6 +491,7 @@ describe("list_models", () => {
 						tag("m2", "other/big"),
 						tag("m3", "other/big"),
 						tag("m4", "mock/fast"),
+						tag("m5", "mock/fast"),
 					],
 				},
 			},
@@ -385,10 +501,14 @@ describe("list_models", () => {
 			"  m1: mock/missing-model (pinned; unavailable: not an available model; its provider may be signed out or disabled, spawn fails)",
 		);
 		expect(lines).toContain(
-			"  m2: other/big (pinned; unavailable: no usable credentials; `/login other` signs the provider in again, spawn fails)",
+			'  m2: other/big (pinned; unavailable: no credentials are configured for provider "other"; `/login other` signs the provider in again, spawn fails)',
 		);
 		expect(lines).toContain("  m3: your model (its configured model is unavailable)");
 		expect(lines).toContain("  m4: mock/fast");
+		// Not pinned, and its provider has no configured credentials: the spawn falls back to the caller's model.
+		expect(lines).toContain("  m5: your model (its configured model is unavailable)");
+		// Credentials are judged as configured; none is resolved, so no `!cmd` key runs and no OAuth token refreshes.
+		expect(getApiKey).not.toHaveBeenCalled();
 		expect(details.agents.find(agent => agent.name === "m2")).toMatchObject({
 			pinnedModel: "other/big",
 			unavailable: true,
@@ -527,7 +647,7 @@ describe("list_models", () => {
 		} finally {
 			persisted.cancelPendingSaves();
 			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
-			AgentStorage.close();
+			AgentStorage.closePath(getAgentDbPath(agentDir));
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
@@ -549,7 +669,7 @@ describe("list_models", () => {
 		} finally {
 			settings.cancelPendingSaves();
 			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
-			AgentStorage.close();
+			AgentStorage.closePath(getAgentDbPath(agentDir));
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});

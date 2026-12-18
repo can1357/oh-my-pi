@@ -5654,7 +5654,8 @@ export class ModelRegistry {
 		return model.headers ? { ...model.headers } : undefined;
 	}
 
-	#isKeylessProvider(provider: string): boolean {
+	/** Whether `provider` needs no credential, so {@link getApiKey} answers `kNoAuth` without resolving anything. */
+	isKeylessProvider(provider: string): boolean {
 		return (
 			(this.#keylessProviders.has(provider) || this.authStorage.keys.keyless(provider)) &&
 			this.authStorage.keys.source(provider) === undefined
@@ -5670,7 +5671,7 @@ export class ModelRegistry {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
 		if (this.#isProviderDisabled(model.provider)) return undefined;
-		if (this.#isKeylessProvider(model.provider)) {
+		if (this.isKeylessProvider(model.provider)) {
 			return kNoAuth;
 		}
 		return this.authStorage.keys.get(model.provider, sessionId, {
@@ -5732,7 +5733,7 @@ export class ModelRegistry {
 	): Promise<ResolvedApiKey | undefined> {
 		if (this.#isProviderDisabled(provider)) return undefined;
 		if (options?.forceRefresh) this.#invalidateProviderCommandConfigs(provider);
-		if (this.#isKeylessProvider(provider)) {
+		if (this.isKeylessProvider(provider)) {
 			return { apiKey: kNoAuth };
 		}
 		const model = options?.modelId ? this.find(provider, options.modelId) : undefined;

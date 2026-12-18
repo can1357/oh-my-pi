@@ -14,6 +14,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { ExactModelIdentity } from "../config/model-resolver";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -486,8 +487,13 @@ export interface PersistedSessionInit {
 	resolvedModel?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
 	perCallModel?: boolean;
-	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; required for per-call revival. */
+	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; display, and revival of older files. */
 	perCallModelIdentity?: string;
+	/**
+	 * Provider, literal id, and upstream pin of the per-call model, kept apart: `perCallModelIdentity` cannot tell a
+	 * literal `org/model@host` id from `org/model` pinned to `host`. Per-call revival restores this exactly; absent on older files.
+	 */
+	perCallModelExact?: ExactModelIdentity;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
 	/**

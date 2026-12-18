@@ -679,6 +679,24 @@ FROM model_usage_legacy
 		cancelExitCleanup = undefined;
 	}
 
+	/**
+	 * Flushes deferred writes and closes only the database at `dbPath`, leaving every other
+	 * process-wide database open; it may be reopened.
+	 */
+	static closePath(dbPath: string): void {
+		const storage = instances.get(dbPath);
+		if (!storage) return;
+		instances.delete(dbPath);
+		try {
+			storage.#close();
+		} catch (error) {
+			logger.warn("AgentStorage failed to close", { error: String(error) });
+		}
+		if (instances.size > 0) return;
+		cancelExitCleanup?.();
+		cancelExitCleanup = undefined;
+	}
+
 	#close(): void {
 		this.#closing = true;
 		if (!this.#active) return;
