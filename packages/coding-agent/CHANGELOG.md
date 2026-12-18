@@ -10,6 +10,14 @@
 - Long unclipped local videos (10 min or more) and unclipped YouTube links use Gemini's agentic video processing on the Interactions API when an AI Studio key (`GEMINI_API_KEY`) is configured, which reads the transcript first and loads only the segments it needs; a role or the active model keeps the video on its own provider ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
 - Added the `read.videoQuestionTimeoutMs` setting (default 10 minutes) for video questions ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
 
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
