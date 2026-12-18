@@ -30,18 +30,33 @@ import { flattenRichText, type RichText, type RichTextPart, type TspText } from 
 import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
 import {
 	$env,
+	$flag,
 	errorMessage,
 	formatDuration,
 	formatNumber,
 	getActiveProfile,
 	getProjectDir,
 	isEnoent,
+	isInteractiveHost,
 	logger,
 	postmortem,
 	prompt,
 	sanitizeText,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
+import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
+import { loadWrappedReport } from "../stats/activity-client";
+import { showWrappedOffer } from "../ui/overlays/panels/wrapped";
+import {
+	claimWrappedOffer,
+	defaultWrappedYear,
+	isWrappedEligible,
+	notEnoughActivityMessage,
+	spendWrappedOffer,
+	wrappedOfferClaimed,
+	wrappedSeasonYear,
+} from "../wrapped/offer";
+import { playWrapped } from "../wrapped/play";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
@@ -252,7 +267,7 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { BtwController } from "./controllers/btw-controller";
+import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -622,6 +637,8 @@ const STILL_CLOSING_DELAY_MS = 3_000;
 /** Status-line row of the `/schedule`d prompts' countdown. */
 const SCHEDULED_PROMPTS_STATUS_KEY = "omp.schedule";
 const STARTUP_BACKGROUND_QUIET_MS = 150;
+/** How often a ready Wrapped offer re-checks for an idle session. */
+const WRAPPED_OFFER_RETRY_MS = 2_000;
 const STARTUP_BACKGROUND_MAX_DELAY_MS = 1_000;
 const JUDGMENT_BATCH_PROGRESS_RETAIN_MS = 1_000;
 /** A transcript action naming an agent to view (a live task card's agent row). */
@@ -1504,6 +1521,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	mcpManager?: MCPManager;
 	readonly #toolUiContextSetter: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	#fireworks: OverlayHandle | undefined;
+	/** Wrapped report load in flight (startup offer or `/wrapped`); aborted on replacement and `stop()`. */
+	#wrappedLoad: AbortController | undefined;
+	/** Re-checks idleness for a ready startup offer. */
+	#wrappedOfferTimer: NodeJS.Timeout | undefined;
+	/** The open Wrapped offer or presentation (closing it stops the music); closed by `stop()`. */
+	#wrappedOverlay: OverlayHandle | undefined;
 	readonly #btwController: BtwController;
 	readonly #tanCommandController: TanCommandController;
 	readonly #omfgController: OmfgController;
@@ -2730,6 +2753,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
 
 		this.#eventBusUnsubscribers.push(
+			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
+			// abandoned without `agent_end` must not carry into this one.
+			this.session.subscribeRunState(state => {
+				if (state === "running") this.#btwController.beginWorkingRun();
+			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
@@ -2737,6 +2765,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
+					// The run closed: its /btw side topic hands back what it has not judged.
+					if (!this.session.isRunActive)
+						// A stop or a provider failure gives its unjudged messages back, rather than sending them
+						// into the same failure.
+						this.#btwController.endWorkingSpan(
+							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
+						);
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
@@ -2817,6 +2852,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.statusLine.finishStartup();
 			this.#predictStatusForNextLaunch();
 			work?.();
+			// Only main's interactive entrypoint hands over startup work; `omp render` and other
+			// headless constructions of this mode never offer Wrapped.
+			if (work) this.#startWrappedOffer();
 			this.composer.warmAutocomplete();
 			this.session.prewarmModelConnection();
 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
@@ -6687,6 +6725,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	stop(): void {
 		this.#cancelStartupBackground?.();
+		this.#wrappedLoad?.abort();
+		this.#wrappedLoad = undefined;
+		clearTimeout(this.#wrappedOfferTimer);
+		this.#wrappedOfferTimer = undefined;
+		this.#closeWrapped();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
@@ -7371,7 +7414,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	/** A sheet closed: forget its handle and hand keys to the visible editor-area owner (#3349). */
+	/**
+	 * A sheet closed: forget its handle. The overlay stack gives the keys back, to a prompt that asked
+	 * for them while the sheet hid it (#3349) or to whatever held them before.
+	 */
 	#onSheetClosed(sheet: "info" | "jobs" | "spotlight"): void {
 		if (sheet === "info") this.#sessionInfoOverlayHandle = undefined;
 		else if (sheet === "spotlight") this.#spotlightSheetHandle = undefined;
@@ -7380,7 +7426,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			clearInterval(this.#jobsSheetTimer);
 			this.#jobsSheetTimer = undefined;
 		}
-		this.#selectorController.focusActiveEditorArea();
 	}
 
 	#hideSessionInfo(): void {
@@ -7667,6 +7712,107 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleUsageCommand(reports);
 	}
 
+	/** `/wrapped [year]`: load `year`'s recap (default: the season's year, else this year) and present it. */
+	async handleWrappedCommand(year: number | undefined): Promise<void> {
+		const now = new Date();
+		const target = year ?? defaultWrappedYear(now);
+		const load = this.#beginWrappedLoad();
+		const loading = loadWrappedReport(target, load.signal);
+		this.showStatus(`Wrapping up your ${target} in omp…`, { key: "wrapped", until: loading });
+		let report: WrappedReport | null;
+		try {
+			report = await loading;
+		} catch (error) {
+			if (!load.signal.aborted) this.showError(`omp Wrapped failed: ${errorMessage(error)}`);
+			return;
+		} finally {
+			if (this.#wrappedLoad === load) this.#wrappedLoad = undefined;
+		}
+		if (load.signal.aborted) return;
+		if (!report || !isWrappedEligible(report)) {
+			this.showStatus(notEnoughActivityMessage(target));
+			return;
+		}
+		const storage = this.settings.getStorage();
+		if (storage) spendWrappedOffer(storage, target, now);
+		this.#playWrapped(report);
+	}
+
+	/**
+	 * Startup offer of the season's Wrapped, once per year across omp processes: only for an
+	 * interactive host (not print/RPC/ACP) on a real terminal or Tern, outside CI. Unclaimed
+	 * years load the report on the stats worker; an eligible one waits for an idle session.
+	 */
+	#startWrappedOffer(): void {
+		if (!isInteractiveHost() || $flag("CI")) return;
+		if (!this.shell.native() && !(process.stdin.isTTY && process.stdout.isTTY)) return;
+		const year = wrappedSeasonYear(new Date());
+		const storage = this.settings.getStorage();
+		if (year === undefined || !storage || wrappedOfferClaimed(storage, year)) return;
+		const load = this.#beginWrappedLoad();
+		loadWrappedReport(year, load.signal).then(
+			report => {
+				if (this.#wrappedLoad === load) this.#wrappedLoad = undefined;
+				if (!load.signal.aborted && report && isWrappedEligible(report)) this.#offerWrappedWhenIdle(report);
+			},
+			(error: unknown) => {
+				if (this.#wrappedLoad === load) this.#wrappedLoad = undefined;
+				if (!load.signal.aborted) logger.warn("omp Wrapped report failed", { year, error: String(error) });
+			},
+		);
+	}
+
+	/** Abort any Wrapped load in flight (and a pending offer) and start a new one. */
+	#beginWrappedLoad(): AbortController {
+		this.#wrappedLoad?.abort();
+		clearTimeout(this.#wrappedOfferTimer);
+		this.#wrappedOfferTimer = undefined;
+		const load = new AbortController();
+		this.#wrappedLoad = load;
+		return load;
+	}
+
+	/**
+	 * Show the startup offer once the session is idle — no run streaming, no overlay open, the
+	 * composer focused and empty — re-checking every {@link WRAPPED_OFFER_RETRY_MS} while busy.
+	 * The claim happens only here, so of several omp windows exactly one shows it.
+	 */
+	#offerWrappedWhenIdle(report: WrappedReport): void {
+		this.#wrappedOfferTimer = undefined;
+		if (this.session.isDisposed) return;
+		const idle =
+			!this.session.isStreaming &&
+			!this.shell.overlays.open() &&
+			this.shell.focused() === this.composer.field &&
+			untrack(this.composer.text).trim() === "";
+		if (!idle) {
+			this.#wrappedOfferTimer = setTimeout(() => this.#offerWrappedWhenIdle(report), WRAPPED_OFFER_RETRY_MS).unref();
+			return;
+		}
+		const storage = this.settings.getStorage();
+		if (!storage || !claimWrappedOffer(storage, report.year)) return;
+		this.#wrappedOverlay = showWrappedOffer(this.shell, report, {
+			onAccept: () => this.#playWrapped(report),
+			onDecline: () => logger.debug("omp Wrapped offer declined", { year: report.year }),
+		});
+	}
+
+	/** Present `report` with the keygen music, which stops when the presentation closes. */
+	#playWrapped(report: WrappedReport): void {
+		this.#closeWrapped();
+		const overlay = playWrapped(this.shell, report, () => {
+			if (this.#wrappedOverlay === overlay) this.#wrappedOverlay = undefined;
+		});
+		this.#wrappedOverlay = overlay;
+	}
+
+	/** Close the Wrapped offer or presentation (and with it the music). */
+	#closeWrapped(): void {
+		const overlay = this.#wrappedOverlay;
+		this.#wrappedOverlay = undefined;
+		if (overlay && !overlay.closed) overlay.close();
+	}
+
 	async handleChangelogCommand(args = ""): Promise<void> {
 		await this.#commandController.handleChangelogCommand(args);
 	}
@@ -7821,7 +7967,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler {
 		return {
-			enabled: () => cfgSttEnabled.get(settings),
+			// Reactive (a field's `hold` prop follows it): the frame's dictation state is set exactly while stt.enabled is.
+			enabled: () => this.#frame.dictation() !== undefined,
+			hosted: () => this.shell.host?.feature("hold") === true,
 			onStart: () => void this.#readySTTController()?.start(target, this.#dictationCallbacks(target)),
 			onEnd: () => void this.#sttController?.stop(),
 		};
@@ -7914,7 +8062,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			: undefined;
 	}
 
-	/** Start or stop the Codex-backed realtime voice surface. */
+	/** Start or stop the realtime voice surface. */
 	async handleLiveCommand(): Promise<void> {
 		const blocker = this.#liveStartBlocker();
 		if (blocker) {
@@ -8184,6 +8332,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
 		return this.#btwController.submitFollowUp(question, images);
+	}
+
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
+		return this.#btwController.askWhileWorking(message);
 	}
 
 	canBranchBtw(): boolean {

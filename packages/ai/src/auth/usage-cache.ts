@@ -1,3 +1,4 @@
+import { normalizeStencilCloudOrigin, STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import type { AuthCredentialStore } from "./store";
 import type { AuthCredential, OAuthCredential } from "./types";
 import type { CredentialPool } from "./pool";
@@ -49,7 +50,7 @@ export type UsageRequestDescriptor = {
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 /** Cached value and its logical expiry; used by UsageService. */
-export type UsageCacheEntry<T> = { value: T; expiresAt: number };
+export type UsageCacheEntry<T> = { value: T; expiresAt: number; refreshNotBefore?: number };
 /**
  * A confirmed saved-reset spend; used by ResetCredits to invalidate the spent
  * account's snapshot. Without `credentialId` no snapshot is rewritten: the call
@@ -61,10 +62,11 @@ export type SpentReset = { credentialId?: number; cleared?: readonly string[]; s
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
-		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown };
+		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown; refreshNotBefore?: unknown };
 		const expiresAt = typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined;
 		if (!expiresAt || !Number.isFinite(expiresAt)) return undefined;
-		return { value: parsed.value as T, expiresAt };
+		const refreshNotBefore = typeof parsed.refreshNotBefore === "number" ? parsed.refreshNotBefore : undefined;
+		return { value: parsed.value as T, expiresAt, refreshNotBefore };
 	} catch {
 		return undefined;
 	}
@@ -267,7 +269,7 @@ export class UsageCache {
 		const deadline = value === null ? undefined : retentionDeadline(value);
 		// Failure cooldowns must not make a last-good report fresh beyond retention.
 		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
-		const payload = JSON.stringify({ value, expiresAt });
+		const payload = JSON.stringify({ value, expiresAt, refreshNotBefore: entry.refreshNotBefore });
 		this.#store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor((deadline ?? expiresAt) / 1000));
 	}
 
@@ -282,6 +284,7 @@ export class UsageCache {
 	 * The default root keeps the `default` key reports were cached under before this normalization.
 	 */
 	#reportBaseUrl(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
+		if (request.provider === STENCIL_PROVIDER) return normalizeStencilCloudOrigin(request.baseUrl);
 		// Ultra's account endpoint uses the origin only, including when inference specifies /v1beta.
 		if (request.provider === "google-ai-ultra") {
 			const origin = request.baseUrl && URL.parse(request.baseUrl)?.origin;
@@ -396,8 +399,10 @@ export class UsageCache {
 			const floor = this.#usageProviders(provider)?.minRefreshIntervalMs;
 			if (floor && !spentReset) {
 				// A 429 supersedes the old success without permitting an early probe.
-				const expiresAt = cached?.value ? cached.value.fetchedAt + floor : (cached?.expiresAt ?? expired);
-				this.set(cacheKey, { value: null, expiresAt });
+				const refreshNotBefore = cached?.refreshNotBefore;
+				const expiresAt =
+					refreshNotBefore ?? (cached?.value ? cached.value.fetchedAt + floor : (cached?.expiresAt ?? expired));
+				this.set(cacheKey, { value: null, expiresAt, refreshNotBefore });
 				continue;
 			}
 			let value = cached?.value ?? null;
