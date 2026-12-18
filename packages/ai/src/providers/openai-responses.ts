@@ -5,6 +5,7 @@ import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
+import { stripStencilBodySpeed } from "./stencil-speed";
 import type {
 	AssistantMessage,
 	CacheRetention,
@@ -812,6 +813,7 @@ const streamOpenAIResponsesOnce = (
 			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
 				resolveOpenAIRequestSetup(model, {
 					apiKey,
+					serviceTier: options?.serviceTier,
 					extraHeaders: options?.headers,
 					initiatorOverride: options?.initiatorOverride,
 					messages: context.messages,
@@ -830,9 +832,12 @@ const streamOpenAIResponsesOnce = (
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
-			attemptContext.mode ??= resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
-				? "websocket"
-				: "sse";
+			// A Stencil speed belongs to one generation, not a Responses WebSocket handshake.
+			// Its own delta tunnel carries this HTTP header separately on every turn.
+			attemptContext.mode ??=
+				model.provider !== "stencil" && resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+					? "websocket"
+					: "sse";
 			const idleTimeoutMs =
 				options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs);
 			const firstEventTimeoutMs =
@@ -903,6 +908,7 @@ const streamOpenAIResponsesOnce = (
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
 				applyReasoningEffortFallbackForRequest(payload);
+				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -1243,8 +1249,11 @@ const streamOpenAIResponsesOnce = (
 								error instanceof Error &&
 								/previous[ _]?response/i.test(error.message) &&
 								/zero[ _-]?data[ _-]?retention/i.test(error.message);
+							// A poisoned chain answers a bare `invalid_prompt`; a usage-policy verdict
+							// judges the prompt, so replaying the full transcript is refused too.
 							const isPromptBlocked =
 								error instanceof Error &&
+								!AIError.isPromptPolicyRefusal(error.message) &&
 								((error as { code?: string }).code === "invalid_prompt" ||
 									/invalid_prompt|Request blocked/i.test(error.message));
 							if (!zdrRejection && !isPromptBlocked && !isOpenAIResponsesStalePreviousResponseError(error)) {
@@ -1454,6 +1463,7 @@ const streamOpenAIResponsesOnce = (
 							const deadContent = [...output.content];
 							const deadResponseId = output.responseId;
 							const deadUsage = structuredCloneJSON(output.usage);
+							const deadServiceTier = output.serviceTier;
 							const deadUpstreamModel = output.upstreamModel;
 							const deadUpstreamProvider = output.upstreamProvider;
 							const deadStopDetails = output.stopDetails;
@@ -1500,6 +1510,7 @@ const streamOpenAIResponsesOnce = (
 								output.content.push(...deadContent);
 								output.responseId = deadResponseId;
 								output.usage = deadUsage;
+								output.serviceTier = deadServiceTier;
 								output.upstreamModel = deadUpstreamModel;
 								output.upstreamProvider = deadUpstreamProvider;
 								output.stopDetails = deadStopDetails;
@@ -1538,6 +1549,7 @@ const streamOpenAIResponsesOnce = (
 					const retryOutput = createInitialAssistantMessage(model.api, model.provider, model.id);
 					output.content.length = 0;
 					output.responseId = undefined;
+					output.serviceTier = undefined;
 					output.upstreamProvider = undefined;
 					output.errorMessage = undefined;
 					output.errorStatus = undefined;

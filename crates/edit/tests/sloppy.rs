@@ -251,6 +251,7 @@ async fn after_rejects_empty_actions_and_missing_anchors_without_writing() {
 	for input in [
 		after_payload("anchor", ""),
 		after_payload("", "added\n"),
+		after_payload("anchor", "@@:find\nanchor\n@@:rep\nchanged\n"),
 		"@@:open a.txt\n@@:after\nadded\n".to_owned(),
 	] {
 		let workspace = Workspace::new(EditMode::Sloppy);
