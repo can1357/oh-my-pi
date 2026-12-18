@@ -5917,6 +5917,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			depth: 0,
 			parentId: resolvedAgentId,
 		});
+		// A /btw side turn's reads are its own, not the advisor's or this session's agent's.
+		const sideTurnAgent: ExtensionAgentIdentity = Object.freeze({
+			kind: "sub",
+			id: "btw",
+			name: "btw",
+			depth: 0,
+			parentId: resolvedAgentId,
+		});
 
 		// Each advisor is its own conversation and gets its own ToolSession with a
 		// fresh `state`: tools keep what a conversation accumulated there
@@ -5995,12 +6003,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return advisorAvailableToolNames;
 			},
-			create: granted => {
+			create: (granted, agent = advisorAgent) => {
 				const {
 					createBridgeEditTool,
 					createBridgeGrepFactory,
 				}: typeof CursorBridgeTools = require("./cursor-bridge-tools");
 				const advisorSession = createAdvisorToolSession();
+				advisorSession.getAgentId = () => agent.id;
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
 				// unavailable built-in (lsp with language servers off) is not advertised.
@@ -6028,17 +6037,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// bridge both run these instances directly, so a raw one would execute a
 					// `bash`/`write` the user configured as `ask` or `deny`. Meta-notice
 					// first, matching the registry's wrap order.
-					tools.push(new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner, advisorAgent));
+					tools.push(new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner, agent));
 				}
 				return {
 					tools,
 					// Same per-call `grep` seam the primary bridge gets, built against the
 					// advisor's own tool session so a `pi_grep` frame's context width and
 					// match cap are honored there too.
-					createGrepTool: createBridgeGrepFactory(advisorSession, extensionRunner, advisorAgent),
+					createGrepTool: createBridgeGrepFactory(advisorSession, extensionRunner, agent),
 					// Same `replace`-mode requirement as the primary bridge; the advisor
 					// path gates it on the advisor's own `edit` grant.
-					createEditTool: () => createBridgeEditTool(advisorSession, extensionRunner, advisorAgent),
+					createEditTool: () => createBridgeEditTool(advisorSession, extensionRunner, agent),
 					resetState: () => {
 						// Closed first, like the primary's at /new: dropped, the store would keep its
 						// native snapshots, and what a call still in flight records into it, until a
@@ -6255,6 +6264,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			accountPoolScope,
 			providerPromptCacheKeySource,
 			advisorTools,
+			// /btw side turns read through their own slate, named as their own agent to extensions and approvals.
+			sideTools: {
+				names: advisorTools.names,
+				create: granted => advisorTools.create(granted, sideTurnAgent),
+			},
+			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 			// The advisor's bridge tools are wrapped for approval, but the wrapper
 			// reads the mode and per-tool policies only from the execute-time
 			// context — the primary bridge passes the same store.

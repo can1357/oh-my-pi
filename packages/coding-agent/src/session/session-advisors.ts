@@ -43,6 +43,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
 	type AdvisorReviewMode,
@@ -486,8 +487,11 @@ export interface AdvisorToolSlate {
 export interface AdvisorToolFactory {
 	/** Every tool name a slate can hold. */
 	names(): readonly string[];
-	/** Build the granted `names` against a new tool session. */
-	create(names: ReadonlySet<string>): AdvisorToolSlate;
+	/**
+	 * Build the granted `names` against a new tool session. `agent` names who calls them for extension hooks and
+	 * approvals (default: the advisor).
+	 */
+	create(names: ReadonlySet<string>, agent?: ExtensionAgentIdentity): AdvisorToolSlate;
 }
 
 /** Inputs that configure the advisor roster owned by a session. */
