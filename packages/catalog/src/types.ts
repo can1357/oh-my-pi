@@ -58,10 +58,12 @@ export const RUNNER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"stencil-systemone",
 	"openai-images",
 	"openrouter-images",
 	"xai-tts",
 	"openai-speech",
+	"xiaomi-tts",
 	"openai-embeddings",
 	"openrouter-rerank",
 	"openrouter-video",
@@ -78,10 +80,12 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"workers-ai-systemone": "judge",
 	"liquid-systemone": "judge",
 	"nace-systemone": "judge",
+	"stencil-systemone": "judge",
 	"openai-images": "image",
 	"openrouter-images": "image",
 	"xai-tts": "tts",
 	"openai-speech": "tts",
+	"xiaomi-tts": "tts",
 	"openai-embeddings": "embedding",
 	"openrouter-rerank": "rerank",
 	"openrouter-video": "video",
@@ -654,8 +658,6 @@ export interface OpenAICompat {
 	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
-	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
-	stripDeepseekSpecialTokens?: boolean;
 	/**
 	 * Break DeepSeek chat-template special tokens (`<｜…｜>`, `｜DSML｜`) quoted in outgoing
 	 * message text, so the encoder neither rejects them (V4.1's image-placeholder
@@ -1125,7 +1127,6 @@ export interface ResolvedOpenAISharedCompat {
 	 */
 	splitToolCalls: boolean;
 	requiresAssistantContentForToolCalls: boolean;
-	stripDeepseekSpecialTokens: boolean;
 	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 	/** See {@link OpenAICompat.streamRevision}. */
 	streamRevision?: OpenAICompat["streamRevision"];
@@ -1209,7 +1210,6 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresToolResultName"
 			| "requiresAssistantAfterToolResult"
 			| "requiresAssistantContentForToolCalls"
-			| "stripDeepseekSpecialTokens"
 			| "stripThinkingHistory"
 			| "streamMarkupHealingPattern"
 			| "reasoningDeltasMayBeCumulative"
@@ -1559,10 +1559,12 @@ export interface OllamaCompat {
 	stripThinkingHistory?: boolean;
 	/** See {@link BedrockCompat.supportsSamplingParams}. */
 	supportsSamplingParams?: boolean;
+	/** See {@link OpenAICompat.streamMarkupHealingPattern}. Default: `thinking`. */
+	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 }
 
 export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
-	Pick<OllamaCompat, "supportsSamplingParams">;
+	Pick<OllamaCompat, "supportsSamplingParams" | "streamMarkupHealingPattern">;
 
 /** Gemini Interactions API compatibility resolved by the catalog. */
 export interface GoogleInteractionsCompat {

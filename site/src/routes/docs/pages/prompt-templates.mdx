@@ -124,7 +124,7 @@ omp also turns Markdown files in a `commands` folder into slash commands. They u
 | Same name in project and user folders | The user file wins | The project file wins |
 | Hint shown after the command name | No | `argument-hint` in the frontmatter |
 | Run as a side question | No | `side: true` in the frontmatter |
-| Pick up new files without a new session | No | Yes, with `/reload-plugins` |
+| Pick up new files without a new session | No | Yes, with `/reload keep` |
 
 omp reads command files that other agents use, too: `.claude/commands/` and `.opencode/commands/` in the directory you start omp from, and `.agents/commands/` in your project or home directory. Plugins can bundle commands as well.
 

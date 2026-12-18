@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
-import { DEBUG_TOOLS } from "../src/debug/menu";
+import { DEBUG_TOOLS, type DebugTool } from "../src/debug/menu";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { ResetUsageSelector } from "../src/ui/overlays/pickers/reset-usage-selector";
@@ -90,29 +90,31 @@ describe("inline selectors in a Tern terminal", () => {
 		return dialog!;
 	};
 
-	it("/debug is a titled card over the folded composer: keys move and filter its list, Escape opens the composer", async () => {
+	/** The key of the debug menu's row for tool `id` (its place in the menu). */
+	const debugRow = (id: DebugTool): string => String(DEBUG_TOOLS.findIndex(tool => tool.id === id));
+
+	it("/debug is the hook select card over the folded composer: keys move and filter its list, Escape opens the composer", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		await h.mode.showDebugSelector();
 
-		const card = overComposer(ui);
-		expect(card).toMatchObject({ k: "card", p: { role: "omp.overlay", head: "Debug Tools" } });
+		const select = overComposer(ui);
+		expect(select.p).toMatchObject({ role: "omp.overlay.hook-select" });
+		expect(find(select, "text")!.p).toMatchObject({ role: "omp.hook-select.title", spans: [{ t: "Debug Tools" }] });
 		expect(has(ui, "picker")).toBe(false);
 		const list = () => ui.node("list", "list");
-		expect(list().p).toMatchObject({ empty: "No items", max: { lines: 7 } });
 		expect(list().c).toHaveLength(DEBUG_TOOLS.length);
-		expect(list().p.selected).toBe(ui.node("item", "open-artifacts").id);
-		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Type to search" }]);
+		expect(list().p.selected).toBe(ui.node("item", debugRow("open-artifacts")).id);
 
 		ui.type(DOWN);
-		expect(list().p.selected).toBe(ui.node("item", "performance").id);
+		expect(list().p.selected).toBe(ui.node("item", debugRow("performance")).id);
 		ui.type("log");
 		expect(list().p.filter).toBe("log");
-		expect(ui.node("text", "status").p.spans).toEqual([{ s: "muted", t: "Search: log" }]);
+		expect(ui.node("text", "search").p.spans).toEqual([{ t: "Search: ", s: "dim" }, { t: "log" }]);
 		expect(list().c.length).toBeLessThan(DEBUG_TOOLS.length);
-		expect(list().c).toContain(ui.node("item", "logs").id);
+		expect(list().c).toContain(ui.node("item", debugRow("logs")).id);
 
 		ui.type(ESCAPE);
-		expect(has(ui, "card")).toBe(false);
+		expect(has(ui, "list")).toBe(false);
 		expect(composer(ui).p.folded).toBeUndefined();
 	});
 
@@ -120,12 +122,24 @@ describe("inline selectors in a Tern terminal", () => {
 		await using ui = await nativeShell(h.mode.shell);
 		await h.mode.showDebugSelector();
 		const blocks = h.mode.shell.transcript.blocks().length;
-		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: "terminal" });
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: debugRow("terminal") });
 		await Bun.sleep(0);
 
-		expect(has(ui, "card")).toBe(false);
+		expect(has(ui, "list")).toBe(false);
 		expect(composer(ui).p.folded).toBeUndefined();
 		expect(h.mode.shell.transcript.blocks().length).toBeGreaterThan(blocks);
+	});
+
+	it("/debug closes once a click on the folded composer takes the keys back: a menu, not a question", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		await h.mode.showDebugSelector();
+		overComposer(ui);
+
+		ui.send({ ev: "focus", sf: ui.sf, id: ui.node("editor", "input").id });
+		expect(has(ui, "list")).toBe(false);
+		expect(composer(ui).p.folded).toBeUndefined();
+		ui.type("x");
+		expect(ui.node("editor", "input").p.text).toBe("x");
 	});
 
 	it("a click on the folded composer gives it the keys under a dialog, which stays; the dialog takes them back", async () => {
@@ -238,7 +252,11 @@ describe("inline selectors in a Tern terminal", () => {
 		];
 		const history = h.mode.showEditorAreaDialog(() => (
 			<HistorySearch
-				source={{ search: () => entries, getRecent: () => entries, delete: () => {} }}
+				source={{
+					searchSteps: () => ({ next: () => ({ done: true, value: entries }) }),
+					getRecent: () => entries,
+					delete: () => {},
+				}}
 				onSelect={() => {}}
 				onCancel={() => {}}
 			/>
@@ -328,13 +346,14 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(has(ui, "editor")).toBe(true);
 	});
 
-	it("a hook select is a card over the folded composer whose keys, row clicks and Select answer", async () => {
+	it("a hook select is a button-less card over the folded composer whose keys and row clicks answer", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		const keyed = h.mode.showHookSelector("Pick a fruit\nRipe ones only", ["Apple", "Banana"]);
 		const select = overComposer(ui);
 		expect(select.p).toMatchObject({ role: "omp.overlay.hook-select" });
 		expect(find(select, "text")!.p).toMatchObject({ role: "omp.hook-select.title", spans: [{ t: "Pick a fruit" }] });
 		expect(find(select, "list")!.p).toMatchObject({ role: "omp.hook-select.options" });
+		expect(find(select, "button")).toBeUndefined();
 		expect(has(ui, "picker")).toBe(false);
 		ui.type(DOWN);
 		ui.type(ENTER);
@@ -345,11 +364,6 @@ describe("inline selectors in a Tern terminal", () => {
 		const clicked = h.mode.showHookSelector("Save where?", ["Project", "Global"]);
 		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: "1" });
 		expect(await clicked).toBe("Global");
-
-		const confirmed = h.mode.showHookSelector("Save where?", ["Project", "Global"]);
-		ui.type(DOWN);
-		ui.click("button", "confirm");
-		expect(await confirmed).toBe("Global");
 		expect(composer(ui).p.folded).toBeUndefined();
 	});
 

@@ -13,7 +13,7 @@
  *
  * A refresh ("rent") is the one the catalog declares for the provider's
  * endpoint (`prompt-cache-refresh`): a `max_tokens: 0` pre-warm, or a replay
- * under a one-token output cap the wire enforces, read to its terminal usage
+ * under the API's minimum output cap, read to its terminal usage
  * and priced with the output the session's earlier replays of the model were
  * actually billed. While
  * streaming, renting continues as long as the refresh spend since the last
@@ -73,7 +73,7 @@ export type CacheWarmingStrategy = "auto" | "keepalive" | "compact";
 
 /**
  * How a refresh reaches the provider, as the catalog declares it: "prewarm" sends the request with
- * `max_tokens: 0` (no output billed), "replay" re-sends it under a one-token output cap the wire enforces.
+ * `max_tokens: 0` (no output billed), "replay" re-sends it under the API's minimum output cap.
  */
 export type CacheWarmingRentMethod = PromptCacheRefresh;
 
@@ -232,11 +232,7 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
  * `max_tokens`; lowering the cap can change that budget and the cache key.
  */
 export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
-	if (model.api === "anthropic-messages") {
-		const reasoningRequested = model.reasoning && options?.reasoning !== undefined && !options.forceReasoningOff;
-		return !reasoningRequested || model.thinking?.mode === "anthropic-adaptive";
-	}
-	if (model.api === "bedrock-converse-stream") {
+	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") {
 		const reasoningRequested =
 			model.reasoning &&
 			((options?.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff) ||
@@ -247,18 +243,9 @@ export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | u
 	return true;
 }
 
-/**
- * A replay of `request` capped at one output token. Adaptive Converse ignores thinkingBudgets on the wire, so
- * each supported effort is zeroed: the generic mapper then cannot inflate maxTokens, including after
- * mandatory-effort normalization selects its default.
- */
-function replayOptions({ model, options }: CacheWarmRequest): SimpleStreamOptions {
-	if (model.api !== "bedrock-converse-stream" || model.thinking?.mode !== "anthropic-adaptive") {
-		return { ...options, maxTokens: 1 };
-	}
-	const thinkingBudgets = { ...options.thinkingBudgets };
-	for (const effort of model.thinking.efforts) thinkingBudgets[effort] = 0;
-	return { ...options, maxTokens: 1, thinkingBudgets };
+function replayOptions({ options }: CacheWarmRequest): SimpleStreamOptions {
+	// A successful empty reply already refreshed the cache. Resampling would pay for it twice.
+	return { ...options, maxTokens: 1, cacheReplay: true, acceptEmptyResponse: true };
 }
 
 function price(

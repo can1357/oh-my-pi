@@ -488,9 +488,16 @@ describe("thinking-related compat", () => {
 
 describe("Gemini 4", () => {
 	it("drives every line with its thinkingLevel ladder on direct Google transports, whatever discovery says", () => {
-		// Google documents LOW/MEDIUM/HIGH: thinkingBudget and THINKING_LEVEL_MINIMAL both 400.
-		for (const id of ["gemini-4-argon", "gemini-4-argon-cyber-permissive", "gemini-4-hydrogen"]) {
-			const ladder = id === "gemini-4-hydrogen" ? "low medium high xhigh" : "low medium high";
+		// Google documents LOW/MEDIUM/HIGH for Argon/Carbon, xhigh for Hydrogen, and minimal..xhigh for Helium.
+		const expectedLadders = {
+			"gemini-4-argon": "low medium high",
+			"gemini-4-argon-cyber-permissive": "low medium high",
+			"gemini-4-hydrogen": "low medium high xhigh",
+			"gemini-helium": MIN_TO_XHIGH,
+			"gemini-4-helium": MIN_TO_XHIGH,
+		} as const;
+		for (const id in expectedLadders) {
+			const ladder = expectedLadders[id as keyof typeof expectedLadders];
 			for (const [provider, api] of [
 				["google-vertex", "google-vertex"],
 				["google", "google-generative-ai"],

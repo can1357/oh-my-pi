@@ -17,6 +17,7 @@ import {
 	effect,
 	type JSXNode,
 	nativeRendering,
+	nativeSupports,
 	type Signal,
 	signal,
 	type UiNode,
@@ -37,6 +38,7 @@ import { getKeybindings } from "../../config/keybindings/keybindings";
 import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
+import { editInEditorLive, getTernEditorCommand } from "../../utils/external-editor";
 import {
 	DeferredCommand,
 	DeferredCommandModel,
@@ -175,13 +177,14 @@ export class AppFrame {
 	 */
 	readonly editorArea: Signal<UiNode | undefined> = signal(undefined);
 	/**
-	 * In Tern, whether the dialog in {@link editorArea} is drawn in the dock (`omp.dock.dialog`, the card
-	 * rising out of the composer, which folds under it while it holds the keys) rather than as a sheet
-	 * hoisted over the pane (a picker, an overlay), which leaves the composer as it is.
+	 * In Tern, whether a dialog is drawn in the dock (`omp.dock.dialog`, the card rising out of the composer,
+	 * which folds under it while it holds the keys): the dialog in {@link editorArea} unless it is a sheet
+	 * hoisted over the pane (a picker, an overlay), or a waiting tool approval.
 	 */
 	readonly dialogInPlace: Accessor<boolean> = computed(() => {
+		if (!this.shell.native()) return false;
 		const dialog = this.editorArea();
-		return dialog !== undefined && this.shell.native() && !floats(dialog);
+		return (dialog !== undefined && !floats(dialog)) || this.shell.dock.slot("approval").occupied();
 	});
 	/** The line the drawn bar shows (its nodes read through it); undefined while no bar is drawn. */
 	#barLine: Signal<StatusLineView> | undefined;
@@ -364,14 +367,28 @@ export class AppFrame {
 			return;
 		}
 		const shown = (this.#barLine = signal(statusLine));
-		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
+		const view: StatusLineView = {
+			settings: () => shown().settings(),
+			// The context line marks the compaction the composer queued for the next send; the terminal
+			// bar names the draft's mode.
+			facts: computed(() => {
+				const facts = shown().facts();
+				const pendingCompaction = this.composer.pendingCompaction();
+				const draft = this.composer.draftMode();
+				if (!pendingCompaction && !draft) return facts;
+				return { ...facts, ...(pendingCompaction ? { pendingCompaction } : {}), ...(draft ? { draft } : {}) };
+			}),
+		};
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
 		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
-		const facts = composerFacts({ settings: view.settings, facts: view.facts });
+		const facts = composerFacts({
+			settings: view.settings,
+			facts: view.facts,
 			items: () => this.#barLive()?.bar?.(),
+		});
 		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(
@@ -386,12 +403,22 @@ export class AppFrame {
 				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
 			},
 		);
+		// A paste's pen button edits it in a Tern file block beside this pane, each save updating the chip.
+		const ternEditor = getTernEditorCommand();
 		this.composer.setSlots({
 			context: facts.context,
 			chips: (
 				<ComposerChips
 					composer={this.composer}
 					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
+					preview={() => this.shell.native()}
+					overlays={this.shell.overlays}
+					supports={nativeSupports}
+					openEditor={
+						ternEditor === undefined
+							? undefined
+							: (text, extension, onSave) => editInEditorLive(ternEditor, text, onSave, { extension })
+					}
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
@@ -647,7 +674,7 @@ export class AppFrame {
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={() => hud.status.occupied() || hud.jobs.visible().length > 0}
+					statusOccupied={() => hud.status.occupied() || hud.jobs.occupied()}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));
@@ -656,7 +683,7 @@ export class AppFrame {
 		dock.slot("composer").set(() => (
 			<col key="composer" transition="layout">
 				{/* A waiting tool approval shares the composer's column, over the editor that takes its typing. */}
-				{dock.slot("approval").view}
+				{() => this.#approvalView()}
 				{() => this.#dialogView()}
 				{() => (this.shell.native() ? this.composer.node : (this.editorArea() ?? this.composer.node))}
 				{/* Tern draws omp's composer with its own bar: the terminal status bar is the terminal's. */}
@@ -680,6 +707,21 @@ export class AppFrame {
 		return (
 			<col key="dialog" role="omp.dock.dialog" motionKey="dialog">
 				{dialog}
+			</col>
+		);
+	}
+
+	/**
+	 * A waiting tool approval over the composer: in Tern it rises out of the composer as the other dialogs do
+	 * (`omp.dock.dialog`, the composer folded to its draft row under it); the terminal draws it as it is.
+	 */
+	#approvalView(): JSXNode {
+		const approval = this.shell.dock.slot("approval");
+		if (!this.shell.native()) return approval.view();
+		if (!approval.occupied()) return undefined;
+		return (
+			<col key="approval" role="omp.dock.dialog" motionKey="dialog">
+				{approval.view()}
 			</col>
 		);
 	}
