@@ -12,7 +12,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
-import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -67,7 +67,7 @@ async function restoreInterruptedChild(
 	// The process that spawned the subagent recorded its activation before the crash.
 	setSystemTime(new Date("2026-10-09T00:00:00Z"));
 	const main = SessionManager.create(cwd, workspace.join("sessions"));
-	recordSessionActivation(main);
+	main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 	setSystemTime();
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();

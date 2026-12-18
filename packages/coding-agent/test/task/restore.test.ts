@@ -11,7 +11,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { recordSessionActivation, SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -130,7 +130,7 @@ describe("restoreSession (omp --restore)", () => {
 		tempDir = TempDir.createSync("pi-restore-subagents-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(main);
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		setSystemTime();
 		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 		const mainFile = main.getSessionFile();
@@ -139,7 +139,7 @@ describe("restoreSession (omp --restore)", () => {
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		const killed = await writeSubagent(mainFile, cwd, "Killed", cutOff);
 		await Bun.write(getAgentTombstonePath(killed), "");
-		recordSessionActivation(main);
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		await main.ensureOnDisk();
 		await main.close();
 		const active = await SessionManager.open(mainFile);
@@ -187,10 +187,10 @@ describe("restoreSession (omp --restore)", () => {
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
-		recordSessionActivation(main);
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		await writeSubagent(mainFile, cwd, "Cut", cutOff);
 		setSystemTime(new Date("2026-10-11T00:00:00Z"));
-		recordSessionActivation(main);
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		setSystemTime(new Date("2026-10-11T00:01:00Z"));
 		await writeSubagent(mainFile, cwd, "Fresh", cutOff);
@@ -235,7 +235,7 @@ describe("restoreSession (omp --restore)", () => {
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
-		recordSessionActivation(main);
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		setSystemTime(new Date("2026-10-12T00:01:00Z"));
 		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff, undefined, "call_cut");
 		await writeSubagent(cut, cwd, "Kid", cutOff, undefined, "call_kid");
@@ -270,7 +270,7 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime(new Date("2026-10-09T00:00:00Z"));
 		const original = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		original.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
-		recordSessionActivation(original);
+		original.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		await original.ensureOnDisk();
 		const mainFile = original.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
@@ -327,7 +327,7 @@ describe("restoreSession (omp --restore)", () => {
 		tempDir = TempDir.createSync("pi-restore-new-session-");
 		const cwd = tempDir.path();
 		const current = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(current);
+		current.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		const active = await createRoot(current);
 		expect(await active.newSession()).toBe(true);
 		const newFile = current.getSessionFile();
@@ -346,7 +346,7 @@ describe("restoreSession (omp --restore)", () => {
 		const cwd = tempDir.path();
 		setSystemTime(new Date("2026-10-09T00:00:00Z"));
 		const target = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(target);
+		target.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		const targetFile = target.getSessionFile();
 		if (!targetFile) throw new Error("Expected a persisted target session");
 		setSystemTime(new Date("2026-10-10T00:00:00Z"));
@@ -354,7 +354,7 @@ describe("restoreSession (omp --restore)", () => {
 		await target.close();
 
 		const current = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(current);
+		current.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		const active = await createRoot(current);
 		setSystemTime(new Date("2026-10-11T00:00:00Z"));
 		expect(await active.switchSession(targetFile)).toBe(true);
@@ -373,8 +373,39 @@ describe("restoreSession (omp --restore)", () => {
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		await writeSubagent(mainFile, cwd, "Cut", cutOff);
-		recordSessionActivation(main);
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
 		await main.close();
+
+		manager = new AsyncJobManager({});
+		const session = {
+			sessionManager: {
+				getSessionFile: () => mainFile,
+				getEntries: () => main.getEntries(),
+				appendCustomEntry: () => {},
+				ensureOnDisk: async () => {},
+				flush: async () => {},
+			},
+			asyncJobManager: manager,
+			restoreInterruptedTurn: async () => true,
+		} as unknown as AgentSession;
+
+		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+	});
+
+	it("keeps a genuine trailing activation as the boundary instead of restarting work from before it", async () => {
+		tempDir = TempDir.createSync("pi-restore-genuine-tail-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		setSystemTime(new Date("2026-10-09T00:00:00Z"));
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
+		setSystemTime(new Date("2026-10-10T00:00:00Z"));
+		await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		setSystemTime(new Date("2026-10-11T00:00:00Z"));
+		main.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
+		await main.close();
+		setSystemTime();
 
 		manager = new AsyncJobManager({});
 		const session = {

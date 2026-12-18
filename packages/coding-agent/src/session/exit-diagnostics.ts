@@ -10,9 +10,17 @@ export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
 /** Persisted boundary between activations of a top-level session. */
 export const SESSION_ACTIVATION_CUSTOM_TYPE = "session_activation";
 
+/** Ids of startup activations this process wrote, so restore can tell them from an earlier process's. */
+const startupActivationIds = new Set<string>();
+
+/** Whether `entryId` is a startup activation written by this process, not a recovery boundary. */
+export function isThisProcessStartupActivation(entryId: string): boolean {
+	return startupActivationIds.has(entryId);
+}
+
 /** Record a persisted root session becoming active before it starts new work. */
 export function recordSessionActivation(manager: SessionManager): void {
-	if (manager.getSessionFile()) manager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
+	if (manager.getSessionFile()) startupActivationIds.add(manager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE));
 }
 
 /**
