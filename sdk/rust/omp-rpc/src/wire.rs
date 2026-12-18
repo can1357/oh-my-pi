@@ -3292,6 +3292,9 @@ pub struct SessionState {
 	pub fast_mode_enabled: bool,
 	#[serde(rename = "fastModeActive", default = "default_session_state_fast_mode_active")]
 	pub fast_mode_active: bool,
+	/// Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
+	#[serde(rename = "fastModeSupported", default, skip_serializing_if = "Option::is_none")]
+	pub fast_mode_supported: Option<bool>,
 	/// Larger context windows are on (`/extended-context`).
 	#[serde(rename = "extendedContextEnabled", default = "default_session_state_extended_context_enabled")]
 	pub extended_context_enabled: bool,

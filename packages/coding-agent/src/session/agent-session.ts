@@ -15857,6 +15857,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.isFastModeActive();
 	}
 
+	/** Reports whether Fast can be turned on for the active model; turning it off never depends on it. */
+	isFastModeSupported(): boolean {
+		return this.#models.isFastModeSupported();
+	}
+
 	/** Returns the fast tier a fresh session on `model` realizes from configured `tier.*` settings. */
 	configuredFastTier(model: Model): FastServiceTier | undefined {
 		return this.#models.configuredFastTier(model);
