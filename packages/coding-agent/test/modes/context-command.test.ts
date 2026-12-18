@@ -111,8 +111,7 @@ it("keeps the keys with the /context page when a tool approval arrives under it,
 	});
 	const { mode, term: screen } = harness;
 	try {
-		mode.isInitialized = true;
-		new InputController(mode).setupKeyHandlers();
+		await mode.init({ suppressWelcomeIntro: true });
 		mode.shell.focus(mode.composer.field);
 		await mode.handleContextCommand();
 		const overlay = mode.shell.overlays.top()!;
