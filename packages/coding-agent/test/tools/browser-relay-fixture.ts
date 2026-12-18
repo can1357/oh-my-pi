@@ -16,9 +16,13 @@ export interface FixtureRelayExtension {
 	dispose(): Promise<void>;
 }
 
-/** A real unpacked extension and stdio host, paired only with one another. `root` belongs to the test. */
-export async function prepareRelayExtension(root: string, port: number): Promise<FixtureRelayExtension> {
-	const dir = path.join(root, "extension");
+/** Places a real extension in the isolated registry's default directory and pairs it with a disposable stdio host. */
+export async function prepareRelayExtension(
+	root: string,
+	installRegistryFile: string,
+	port: number,
+): Promise<FixtureRelayExtension> {
+	const dir = path.join(path.dirname(installRegistryFile), "extension");
 	await writeRelayExtension(dir, VERSION);
 	const id = await unpackedExtensionId(dir);
 	if (!id) throw new Error("Missing relay extension directory");
