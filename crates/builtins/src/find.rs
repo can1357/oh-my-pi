@@ -3333,13 +3333,42 @@ pub mod matchers {
 
 		const SECONDS_PER_DAY: i64 = 60 * 60 * 24;
 
+		fn start_of_day_or_now(now: SystemTime, time_zone: &TimeZone) -> SystemTime {
+			// Resolve midnight in the shell's zone, including offset transitions. On an
+			// unrepresentable instant fall back to `now` so age matching degrades safely
+			// rather than panicking on exotic `SystemTime` values.
+			let ts = match Timestamp::try_from(now) {
+				Ok(ts) => ts,
+				Err(_) => return now,
+			};
+			let start_of_day = match ts.to_zoned(time_zone.clone()).start_of_day() {
+				Ok(d) => d,
+				Err(_) => return now,
+			};
+			start_of_day.timestamp().into()
+		}
+
 		fn get_time(matcher_io: &mut MatcherIO, today_start: bool, time_zone: &TimeZone) -> SystemTime {
 			if today_start {
-				// Resolve midnight in the shell's zone, including offset transitions.
-				Timestamp::try_from(matcher_io.now()).unwrap()
-					.to_zoned(time_zone.clone()).start_of_day().unwrap().timestamp().into()
+				start_of_day_or_now(matcher_io.now(), time_zone)
 			} else {
 				matcher_io.now()
+			}
+		}
+
+		#[cfg(test)]
+		mod tests {
+			use std::time::{Duration, UNIX_EPOCH};
+
+			use jiff::{Timestamp, tz::TimeZone};
+
+			use super::start_of_day_or_now;
+
+			#[test]
+			fn unrepresentable_now_falls_back_to_now() {
+				let now = UNIX_EPOCH + Duration::from_secs(1 << 60);
+				assert!(Timestamp::try_from(now).is_err());
+				assert_eq!(start_of_day_or_now(now, &TimeZone::UTC), now);
 			}
 		}
 
