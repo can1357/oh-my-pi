@@ -397,6 +397,26 @@ describe("MiniMax Anthropic adaptive thinking", () => {
 		expect(payload.thinking).toEqual({ type: "adaptive" });
 		expect(payload.output_config?.effort).toBe(wire);
 	});
+	it.each([
+		["minimax-code", Effort.High, "high"],
+		["minimax-code-cn", Effort.Max, "max"],
+	] as const)("sends DeepSeek-Flash on %s %s effort as output_config.effort", async (provider, effort, wire) => {
+		const payload = await capturePayload(makeMiniMaxAnthropicModel("DeepSeek-Flash", provider), {
+			reasoning: effort,
+			thinkingEnabled: true,
+		});
+
+		expect(payload.thinking).toEqual({ type: "adaptive" });
+		expect(payload.output_config?.effort).toBe(wire);
+	});
+	it("turns DeepSeek-Flash thinking off on minimax-code", async () => {
+		const payload = await capturePayload(makeMiniMaxAnthropicModel("DeepSeek-Flash", "minimax-code"), {
+			thinkingEnabled: false,
+		});
+
+		expect(payload.thinking).toEqual({ type: "disabled" });
+		expect(payload.output_config?.effort).toBeUndefined();
+	});
 
 	it.each([
 		["an effort-less request", {}],
