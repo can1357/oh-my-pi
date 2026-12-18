@@ -935,8 +935,8 @@ export class Draft {
 	}
 
 	/**
-	 * Shortest path or glob that matches every one of `paths` and no other changed path, for a take() hint;
-	 * undefined when `paths` is empty or holds glob syntax.
+	 * Shortest path or glob that take() resolves to exactly `paths`, for a take() hint. Brace lists stay within
+	 * the summary row limit; undefined when no such selector fits, `paths` is empty, or a path holds glob syntax.
 	 */
 	#coveringGlob(paths: readonly string[]): string | undefined {
 		if (paths.length === 1) return paths[0];
@@ -947,16 +947,14 @@ export class Draft {
 			while (!dir.startsWith(common)) common = common.slice(0, common.lastIndexOf("/", common.length - 2) + 1);
 		}
 		const groups = [...new Set(dirs)].map(dir => `${dir}*`);
-		const candidates = [
-			`${common}${dirs.every(dir => dir === common) ? "*" : "**"}`,
-			...(groups.length > 1 ? [`{${groups.join(",")}}`] : []),
-			`{${paths.join(",")}}`,
-		];
+		const candidates = [`${common}${dirs.every(dir => dir === common) ? "*" : "**"}`];
+		if (groups.length > 1 && groups.length <= UNSELECTED_LIST_LIMIT) candidates.push(`{${groups.join(",")}}`);
+		if (paths.length <= UNSELECTED_LIST_LIMIT) candidates.push(`{${paths.join(",")}}`);
 		const wanted = new Set(paths);
-		const others = this.#files.filter(file => !wanted.has(file.path));
+		// Check with take()'s own resolver: an exact path match wins over the glob.
 		const fits = (candidate: string) => {
-			const glob = new Bun.Glob(candidate);
-			return paths.every(file => glob.match(file)) && !others.some(file => glob.match(file.path));
+			const matched = this.#resolve(candidate);
+			return matched.length === paths.length && matched.every(file => wanted.has(file.path));
 		};
 		return candidates.filter(fits).sort((a, b) => a.length - b.length)[0];
 	}
