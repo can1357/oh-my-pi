@@ -81,6 +81,62 @@ export function withHardTimeout(signal: AbortSignal | undefined, ms: number = SE
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+/** Deadlines for {@link fanOutWithDeadlines}. */
+export interface FanOutDeadlines {
+	/** Past this point the fan-out returns as soon as one task has succeeded. */
+	softMs: number;
+	/** Past this point the fan-out returns whatever it has, even nothing. */
+	hardMs: number;
+}
+
+/** What a deadline-bounded fan-out collected when it resolved. */
+export interface FanOutOutcome<T> {
+	/** Result per task index; `undefined` for a task that failed or was still running. */
+	results: (T | undefined)[];
+	/** Failed tasks in settlement order. A task in neither list was still running when the race resolved. */
+	failures: { index: number; error: unknown }[];
+}
+
+/**
+ * Run `tasks` in parallel and return at the earliest of three exits: every
+ * task settled; the soft deadline elapsed with at least one success in hand;
+ * the hard deadline elapsed regardless. If the soft deadline fires before any
+ * task has succeeded, the fan-out keeps waiting (up to the hard cap) for the
+ * first success, so a slow field degrades to fewer answers rather than none.
+ * Each task gets `signal` composed with a straggler signal that aborts once
+ * the race resolves; failures are collected, never thrown.
+ */
+export async function fanOutWithDeadlines<T>(
+	tasks: readonly ((signal: AbortSignal) => Promise<T>)[],
+	signal: AbortSignal,
+	deadlines: FanOutDeadlines,
+): Promise<FanOutOutcome<T>> {
+	const straggler = new AbortController();
+	const taskSignal = AbortSignal.any([signal, straggler.signal]);
+	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+	const results: (T | undefined)[] = new Array(tasks.length);
+	const failures: FanOutOutcome<T>["failures"] = [];
+	const firstSuccess = Promise.withResolvers<void>();
+	const all = Promise.all(
+		tasks.map(async (task, index) => {
+			try {
+				results[index] = await task(taskSignal);
+				firstSuccess.resolve();
+			} catch (error) {
+				failures.push({ index, error });
+			}
+		}),
+	);
+
+	await Promise.race([all, Bun.sleep(deadlines.softMs)]);
+	if (!results.some(result => result !== undefined) && failures.length < tasks.length) {
+		await Promise.race([all, firstSuccess.promise, Bun.sleep(Math.max(0, deadlines.hardMs - deadlines.softMs))]);
+	}
+	straggler.abort();
+	// Snapshot: stragglers settling after the abort must not change what the caller sees.
+	return { results: [...results], failures: [...failures] };
+}
+
 /**
  * Wire `reasoning.effort` for an OpenAI-style hosted-search request (Codex,
  * OpenAI Responses) from the web role's thinking level. Clamps to the model's

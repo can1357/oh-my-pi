@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the keyless `web/papers` search engine model for scholarly literature ([#21341](https://github.com/can1357/oh-my-pi/pull/21341) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass
