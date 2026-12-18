@@ -5,6 +5,7 @@
 ### Fixed
 
 - OpenAI-compatible requests to Qianfan Personal Token Plan and QwenCloud Token Plan require their own credentials and never fall back to `OPENAI_API_KEY` ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
+- LiteLLM streams now record the proxy's per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.8.2] - 2026-12-18
 

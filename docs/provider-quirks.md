@@ -2632,7 +2632,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ### Catalog model handling
 
 - **Provider entry (`typesafe`)**: `packages/catalog/src/compat/rules/providers/typesafe.kdl` declares default model `jev-1.14.0`. Environment keys: `TYPESAFE_API_KEY`.
-- **Authored seeds**: `jev-1.14.0`, `jev-latest`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. Live discovery lists only aliases, so seeded ids it omits are kept beside the discovered rows.
+- **Authored seeds**: `jev-1.14.0`, `jev-1.16.0`, `jev-latest`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. Live discovery lists only aliases, so seeded ids it omits are kept beside the discovered rows.
 - Runtime manager: `typesafeModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
 
 ## Cloudflare Workers AI (`cloudflare-workers-ai`)

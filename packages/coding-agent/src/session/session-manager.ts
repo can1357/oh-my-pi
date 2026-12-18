@@ -25,6 +25,7 @@ import {
 	isFsError,
 	isRecord,
 	logger,
+	normalizePathForComparison,
 	pathIsWithin,
 	spillIdOfFileName,
 	stringifyJson,
@@ -3275,12 +3276,16 @@ export class SessionManager {
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
+		// A symlink spelling of the runtime cwd (`/tmp/x` vs `/private/tmp/x`) is the same
+		// directory: keep the runtime spelling so later cwd checks still match it (#23311).
+		const movesCwd =
+			headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
+		if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
+		} else if (movesCwd) {
 			// Header cwd not enterable: keep runtime cwd but mark fallback
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.

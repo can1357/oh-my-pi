@@ -127,6 +127,7 @@ import {
 	isRecord,
 	Laps,
 	logger,
+	normalizePathForComparison,
 	postmortem,
 	prompt,
 	Snowflake,
@@ -17635,11 +17636,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
 			} else {
-				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
+				// Compared through the filesystem: a symlink spelling of the same directory is no move (#23311).
+				const previousCwd = normalizePathForComparison(previousSessionState.cwd);
+				if (!options?.onCwdChange && normalizePathForComparison(recordedCwd) !== previousCwd) {
 					throw SESSION_CWD_CHANGE_REJECTED;
 				}
 				if (options?.onCwdChange) {
-					if (path.resolve(newCwd) !== path.resolve(previousSessionState.cwd)) {
+					if (normalizePathForComparison(newCwd) !== previousCwd) {
 						cwdChangeTarget = newCwd;
 						if (!(await options.onCwdChange(newCwd, previousSessionState.cwd))) {
 							throw SESSION_CWD_CHANGE_REJECTED;
