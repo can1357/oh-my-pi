@@ -4,7 +4,16 @@ import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDir,
+	getBlobsDir,
+	isEnoent,
+	logger,
+	normalizePathForComparison,
+	type postmortem,
+	prompt,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -443,6 +452,7 @@ type ManagedSessionRecord = {
 type ReplayableMessage = {
 	role: string;
 	content?: unknown;
+	display?: boolean;
 	errorMessage?: string;
 	toolCallId?: string;
 	toolName?: string;
@@ -1520,6 +1530,13 @@ export class AcpAgent implements Agent {
 			// ACP-declared servers (`session/new` `mcpServers`) live in this
 			// manager, in no writable config file; `/mcp` lookups must consult it.
 			mcpManager: record.mcpManager,
+			// `/plan` switches the same session mode the client's mode selector does.
+			setPlanMode: async enabled => {
+				await this.setSessionMode({
+					sessionId: record.protocolSessionId,
+					modeId: enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID,
+				});
+			},
 			keepTurnOpenUntilIdle: async () => {
 				await record.session.waitForIdle();
 				// `AgentSession.#emit()` does not await listeners, so the retried
@@ -2234,11 +2251,12 @@ export class AcpAgent implements Agent {
 	}
 
 	#assertMatchingCwd(session: AgentSession, cwd: string): void {
-		const expected = path.resolve(cwd);
-		const actual = path.resolve(session.sessionManager.getCwd());
-		if (actual !== expected) {
-			throw new Error(`ACP session ${session.sessionId} is already loaded for ${actual}, not ${expected}`);
-		}
+		const actual = session.sessionManager.getCwd();
+		// A symlink spelling of the loaded cwd is the same directory (#23311).
+		if (normalizePathForComparison(actual) === normalizePathForComparison(cwd)) return;
+		throw new Error(
+			`ACP session ${session.sessionId} is already loaded for ${path.resolve(actual)}, not ${path.resolve(cwd)}`,
+		);
 	}
 
 	async #resolveForkSourceSessionPath(sessionId: string): Promise<string> {
@@ -3168,7 +3186,7 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload-plugins` flow: invalidates the plugin-roots cache,
+	 * `/reload keep` flow: invalidates the plugin-roots cache,
 	 * refreshes task agents, resets the capability cache, refreshes the
 	 * session's slash-command state, then re-advertises commands so the client
 	 * sees newly installed/disabled plugins.
@@ -3329,11 +3347,10 @@ export class AcpAgent implements Agent {
 		if (message.role === "assistant") {
 			return this.#replayAssistantMessage(sessionId, message, cwd, replayedToolCallIds, replayedToolCallArgs);
 		}
+		// Keep model-only instructions out of the replay without changing the loaded context.
 		if (
 			message.role === "user" ||
-			message.role === "developer" ||
-			message.role === "custom" ||
-			message.role === "hookMessage"
+			((message.role === "custom" || message.role === "hookMessage") && message.display === true)
 		) {
 			return this.#wrapReplayContent(
 				sessionId,
@@ -3540,7 +3557,7 @@ export class AcpAgent implements Agent {
 
 	#extractReplayContent(content: unknown, errorMessage: string | undefined): PromptRequest["prompt"] {
 		const replay: PromptRequest["prompt"] = [];
-		// User, developer and custom messages may store their body as a plain string.
+		// Stored prompts and extension messages may use a plain string instead of blocks.
 		if (typeof content === "string") {
 			if (content.length > 0) replay.push({ type: "text", text: content });
 		} else if (Array.isArray(content)) {

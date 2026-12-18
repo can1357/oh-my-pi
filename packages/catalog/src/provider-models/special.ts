@@ -521,8 +521,8 @@ export interface TypeSafeModelManagerConfig {
 /**
  * Discover account-visible judge models while keeping the bundled offline seed. `GET /v1/models` lists
  * only aliases, yet TypeSafe accepts versioned ids whether or not they are listed, so a successful
- * discovery is extended with the seed rows it omits (the pinned default judge, `jev-1.14.0`) instead of
- * pruning them as `dynamicModelsAuthoritative` otherwise would.
+ * discovery is extended with the seed rows it omits instead of pruning them as
+ * `dynamicModelsAuthoritative` otherwise would.
  */
 export function typesafeModelManagerOptions(config: TypeSafeModelManagerConfig = {}): ModelManagerOptions<"typesafe"> {
 	const { apiKey } = config;

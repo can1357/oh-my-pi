@@ -25,8 +25,10 @@ import {
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
+import { parseWrappedYear } from "../wrapped/offer";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -610,6 +612,21 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 	},
 	{
+		name: "wrapped",
+		icon: "rocket",
+		description: "Replay your year in omp, Wrapped-style",
+		inlineHint: "[year]",
+		allowArgs: true,
+		handleTui: clearThen(async (ctx, command) => {
+			const year = command.args ? parseWrappedYear(command.args) : undefined;
+			if (command.args && year === undefined) {
+				ctx.showStatus("Usage: /wrapped [year]");
+				return;
+			}
+			await ctx.handleWrappedCommand(year);
+		}),
+	},
+	{
 		name: "stats",
 		icon: "stats",
 		description: "Launch the local stats dashboard",
@@ -636,8 +653,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showStatus(parsed.error);
 				return;
 			}
+			const session = ctx.commandSession();
+			if (!session) return;
 			try {
-				const result = await launchSessionStatsDashboard(parsed, ctx);
+				const result = await launchSessionStatsDashboard(parsed, {
+					session,
+					settings: session.settings,
+					sessionManager: session.sessionManager,
+				});
 				ctx.presentCommandOutput(() => StatsNotice({ message: result.message, url: result.url }));
 			} catch (error) {
 				ctx.showError(`Stats dashboard failed: ${errorMessage(error)}`);
@@ -712,8 +735,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Show tools currently visible to the agent",
 		acpDescription: "Show available tools",
 		getTuiAutocompleteDescription: runtime => {
-			const active = runtime.ctx.session.getActiveToolNames().length;
-			const all = runtime.ctx.session.getAllToolNames().length;
+			const session = runtime.ctx.viewSession;
+			if (!isLocalAgentSession(session)) return undefined;
+			const active = session.getActiveToolNames().length;
+			const all = session.getAllToolNames().length;
 			return all === 0 ? "Tools: none available" : `Tools: ${active} active / ${all} available`;
 		},
 		handle: async (_command, runtime) => {
@@ -736,7 +761,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Browse context usage and detailed content",
 		acpDescription: "Show context usage",
 		getTuiAutocompleteDescription: runtime => {
-			const usage = runtime.ctx.session.getContextUsage();
+			const usage = runtime.ctx.viewSession.getContextUsage();
 			if (!usage) return "Context: unavailable";
 			return `Context: ${Math.round(usage.percent)}% (${usage.tokens.toLocaleString()}/${usage.contextWindow.toLocaleString()})`;
 		},

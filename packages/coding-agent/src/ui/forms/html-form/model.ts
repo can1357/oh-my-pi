@@ -12,7 +12,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { batch, type KeyEvent, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
 import { columnOf, layoutText, offsetAt, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { applyEdit, applyMaskedEdit } from "../../overlays/panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
@@ -809,6 +809,9 @@ export class HtmlFormModel {
 		const field = this.field(active);
 		const option = target ?? untrack(this.dropdown) ?? untrack(this.row);
 		if (field.kind !== "choice" || field.options[option]?.disabled !== false) return;
+		const draft = untrack(this.note);
+		if (draft?.field === active && draft.option === option) return;
+		if (draft) this.saveNote();
 		if (target !== undefined) {
 			this.row.set(target);
 			if (untrack(this.dropdown) !== undefined) this.dropdown.set(target);
@@ -1330,10 +1333,21 @@ export class HtmlFormModel {
 
 	/** A UI action (`open:<field>`, `pick:<field>:<option>`, `note`, `save-note`, `submit`, `cancel`). */
 	action(act: string, key: string): void {
+		const note = untrack(this.note);
+		if (act === "save-note") {
+			// An outside click belongs to its editor, not to the note or focus that the click opened next.
+			const editor = /(?:^|\/)f(\d+)\/note(\d+)\/input$/.exec(key);
+			if (editor && note && note.field === Number(editor[1]) && note.option === Number(editor[2])) this.saveNote();
+			return;
+		}
 		this.#callbacks.claimKeys?.();
-		if (untrack(this.note)) {
-			if (act === "save-note") this.saveNote();
-			else if (act === "cancel") this.keepNote();
+		if (act === "note") {
+			const row = /(?:^|\/)f(\d+)\/o(\d+)$/.exec(key);
+			if (row && untrack(this.active) === Number(row[1])) this.startNote(Number(row[2]));
+			return;
+		}
+		if (note) {
+			if (act === "cancel") this.keepNote();
 			return;
 		}
 		const open = /^open:(\d+)$/.exec(act);
@@ -1342,12 +1356,6 @@ export class HtmlFormModel {
 		if (pick) return this.pick(Number(pick[1]), Number(pick[2]));
 		if (act.startsWith(ACTION_ACT)) return this.act(act.slice(ACTION_ACT.length));
 		switch (act) {
-			case "note": {
-				const row = /(?:^|\/)f(\d+)\/o(\d+)$/.exec(key);
-				if (row && untrack(this.active) === Number(row[1])) this.startNote(Number(row[2]));
-				else if (key.split("/").at(-1) === "note") this.startNote();
-				return;
-			}
 			case "submit":
 				return this.submit();
 			case "cancel":

@@ -136,7 +136,7 @@ models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay 
 
 `omitMaxOutputTokens` omits the model-derived output cap.
 
-Speech (`openai-speech`/`xai-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
+Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
 
 ```yaml
 providers:
@@ -162,6 +162,21 @@ providers:
          - id: gemini-3.8-flash
            compat:
               base64SkipThoughtSignature: true
+```
+
+Text becomes a tool call only while `tools.textToolCalls` is on (the default); with it off, a call written as text is shown as a failed tool call. This recovery is not sound: see the warning below.
+
+`compat.streamMarkupHealingPattern` (OpenAI-compatible APIs, default `thinking`): which markup omp recovers from a model's plain text. `thinking` recovers leaked reasoning only. `dsml` (DeepSeek), `kimi` (Kimi K2) and `qwen` (Qwen) also turn tool calls the model writes as text into real tool calls, and let an edit written as text be applied. DeepSeek and Kimi K2 models get theirs on any provider, and Qwen on Ollama's API; set one yourself only for a model omp does not recognize on a server that has no working tool-call parser, or set `thinking` to turn a model's off. Warning: once text can become a tool call, markup the model merely repeats from a file or web page is all that stands between that file and your shell; omp sends that model tool-call and edit syntax from files, pages and messages in a spelling that cannot run (a zero-width space in each opener, taken back out of the arguments of the calls it makes), so a copy that keeps that spelling does nothing; a model that retypes the syntax without it, or reads it from an image, still gets its call run.
+
+```yaml
+providers:
+   my-inference-box:
+      baseUrl: https://inference.example.com/v1
+      api: openai-completions
+      models:
+         - id: deepseek-ai/DeepSeek-V4.1-Flash
+           compat:
+              streamMarkupHealingPattern: dsml
 ```
 
 ### Endpoint type (`type`)
@@ -335,6 +350,63 @@ share sticky state; without `providerSessionState`, it lasts only for that call.
 Normal idle retirement is not a downgrade. Codex's protocol and recovery remain
 independent.
 
+### Delta tunnel
+
+The delta tunnel is a WebSocket transport for the omp pass (the `stencil`
+provider). Stencil Cloud serves it at `GET /v1/tunnel` (subprotocol
+`omp-tunnel.v1`) next to its HTTP routes. It carries the same request bodies omp
+POSTs to `/v1/messages`, `/v1/responses` and `/v1/chat/completions`, but each
+request after a session's first uploads only the bytes that changed since the
+previous one; Cloud rebuilds the full body and answers with the route's usual
+response. A 60-turn session whose requests grow to 700 KB uploads under 1% of what
+the same session sends over HTTP.
+
+It is on by default. A server that refuses the upgrade gets the request over HTTP
+instead (see below), so a Cloud without the tunnel keeps working. Turn it off with
+the `providers.deltaTunnel` setting (formerly `providers.stencilDeltaTunnel`; an
+existing value carries over):
+
+```yaml
+providers:
+   deltaTunnel: false
+```
+
+With the setting off, omp opens no tunnel socket and every request is plain HTTP.
+With it on, session turns of a provider whose catalog rule sets
+`supports-delta-tunnel` use the tunnel, and so do `transport: pi-native`
+providers (see below); the bundled `stencil` rule is the only one that sets it.
+Other providers are unaffected.
+
+Behavior:
+
+- The socket goes to the Stencil Cloud origin the model's requests go to
+  (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
+  the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
+  refreshed token opens a new socket.
+- One socket per session id, one request at a time. A request made while the
+  session's previous response is still ending waits for it, for up to 3 seconds. A
+  request without a session id, one whose session is still streaming after that
+  wait, and a body over the server's limit go over HTTP as before.
+- Credentials, and a pi-native client's `x-omp-*` usage attribution, travel on
+  the upgrade only. Of the request headers, `content-type`,
+  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
+  `idempotency-key` are sent with each turn; others are dropped.
+- If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
+  origin on HTTP for 5 minutes, and two failed connections keep the session there.
+- Both ends hold the previous request body and the end of its response in memory
+  while the socket is open, and nowhere else. The server closes a socket after
+  5 minutes without a request and after 60 minutes in total; the next request
+  reconnects and uploads the full body once.
+- A socket that fails after a request was sent surfaces as a network error, and the
+  provider's normal retry policy applies.
+- Requires Bun 1.4.5 or newer (zstd dictionaries); older runtimes stay on HTTP.
+
+`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes,
+including `/v1/pi/stream`. A `transport: pi-native` provider's session turns use
+it: the socket goes to `<baseUrl>/v1/tunnel` with the gateway bearer, and a
+gateway without the route keeps getting HTTP. A gateway behind a proxy that mounts
+it under a path prefix works as long as the proxy forwards WebSocket upgrades.
+
 ### Bedrock request options
 
 Provider-level `guardrailIdentifier`, `guardrailVersion`, and `guardrailTrace` attach a guardrail to
@@ -394,7 +466,9 @@ After image filtering, the same native-only tail policy used for text judgments 
 
 #### Jev images (experimental)
 
-Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, and `jev-1.14.0` (the default `judge` role uses `typesafe/jev-1.14.0`; `jev-latest` is TypeSafe's stable alias and has served `jev-1.14.0` since 2026-10-22). OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, and `~typesafe/jev-latest`.
+Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, `jev-1.14.0`, and `jev-1.16.0`. OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, `typesafe/jev-1.16`, and `~typesafe/jev-latest`.
+
+The default `judge` chain starts with `stencil/jev-1.16.0`, then `typesafe/jev-1.14.0`, and reaches `openrouter/typesafe/jev-1.16` later as a fallback. To judge with Jev 1.16 directly on TypeSafe, set `modelRoles.judge` to `typesafe/jev-1.16.0`; it supports native image input and keeps the 32-question limit per request. TypeSafe's stable `jev-latest` alias has served `jev-1.14.0` since 2026-10-22.
 
 Images join `state` without replacing it: an object root keeps its fields and gains them under a collision-safe `__omp_judgment_images` key (with a numeric suffix if the key is taken), an array root gains them at the end, and a string root becomes `[original, ...images]`. Direct TypeSafe requests add each image as a referenced `assets` entry and put its reference in `state`, setting `TypeSafe-Danger-Zone-Images: true` only when images are attached; caller-supplied assets (auth gateway) must each be referenced in `state`, `instructions`, or `criteria`, and each split request carries only the assets it references. OpenRouter encodes each image as an `image_url` data URL part and uses neither the TypeSafe header nor a top-level `images` field.
 
@@ -402,7 +476,7 @@ Text-only requests retain their original request shape and bytes. Image support 
 
 Both paths accept PNG and JPEG of 280–1568 pixels per side and 78,400–2,458,624 pixels in total, and reject anything else rather than resizing it. The judge chain therefore fits every image into a native judge's bounds before sending: an image already inside them keeps its original bytes; any other is scaled down past a maximum, or up toward a minimum as far as the maximums allow, without distortion, then padded with its top-left pixel when an extreme aspect ratio still leaves a side short (a 401×41 toolbar crop becomes 1568×160 centered on 1568×280), and re-encoded as PNG, or JPEG when the PNG exceeds the byte cap. TypeSafe Jev has no image-detail equivalent, so `ImageContent.detail` is ignored on direct TypeSafe requests.
 
-[Box questions](https://docs.typesafe.ai/primitives/box) (`{ type: "box", instructions, image }`) need Jev 1.14 and go only to TypeSafe and OpenRouter Decisions judges; the chain skips every other candidate for a request that has one, with no prompted or session-model fallback. `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding.
+[Box questions](https://docs.typesafe.ai/primitives/box) (`{ type: "box", instructions, image }`) need Jev 1.14 or later and go only to TypeSafe and OpenRouter Decisions judges; the chain skips every other candidate for a request that has one, with no prompted or session-model fallback. `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding.
 
 See TypeSafe's [image documentation](https://docs.typesafe.ai/images) and OpenRouter's [multimodal Decisions guide](https://openrouter.ai/docs/guides/community/multimodal-decisions) for their image constraints.
 
@@ -449,7 +523,7 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 - `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `openai-models-list`, `proxy`, `litellm`, `openrouter`, or `apple-foundation-models`. Apple's transport is registered implicitly on supported Macs; `apple-foundation-models` is not an allowed `api` value in this YAML schema.
 - `discovery.injectV1`: optional boolean, default `true`, for `openai-models-list`. Set `false` to fetch the model list from `{baseUrl}/models` without injecting `/v1` — for gateways that root their OpenAI-compatible surface at a versioned path (e.g. `https://api.opper.ai/v3/compat`) where the forced `/v1/models` returns a different, smaller model list. Query strings in `baseUrl` are ignored, matching the default mode.
 - `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the OpenRouter-style `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
-- `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list.
+- `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list. Session turns ride the gateway's [delta tunnel](#delta-tunnel) (`GET /v1/tunnel`) unless `providers.deltaTunnel` is off.
 - `imageInputDecoder`: `stb` only. Set this on a custom model or `modelOverrides` entry when the serving backend uses an STB-compatible image decoder that cannot accept WebP; OMP converts attached and historical WebP images before provider dispatch.
 - `imageCountBudget`: positive integer. Set this on a custom model or `modelOverrides` entry to state how many images one request to its host may carry. It replaces the catalog budget, which is `fallbackImageCountBudget` (default 5) for a provider no catalog rule names. A gateway in front of a vendor with a higher limit needs it: once a session holds more images than the budget, OMP drops the oldest ones, which changes the cached prompt prefix.
 - `snapcompactShape`: `{ variant, frameSize? }`. Set this on a custom model or `modelOverrides` entry to choose the snapcompact frame shape its archive pages use, in place of the shape OMP picks for the model line. `variant` is a `snapcompact.shape` value other than `auto` (for example `11on16-bw`); `frameSize` is the frame edge in px, an integer from 64 to 2576, and defaults to the variant's own. The `snapcompact.shape` setting, when not `auto`, still wins, the frame is still shrunk to the host's `image-max-edge`, and billing estimates still follow the model.
@@ -588,6 +662,9 @@ Provider defaults vs per-model overrides:
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
   `extraBody`, and `whenThinking`).
+- A `maxTokens` set on a custom model or in `modelOverrides` is the request ceiling on OpenAI-compatible
+  APIs. Catalog-only limits stay clamped to 64000 output tokens unless the endpoint is local or catalog
+  policy lifts the clamp.
 
 ## Prompt cache lifetimes
 
@@ -639,6 +716,8 @@ bills a cancelled replay in full) — is left to expire. See `providers.cacheWar
 ## Usage costs and time-based pricing
 
 OMP estimates token costs from the selected provider/model's catalog pricing, preferring server-reported monetary costs when available. Completed messages retain their recorded costs: crossing a pricing boundary, switching models, or reopening a session does not reprice accumulated usage.
+
+For `litellm` routing aliases, [enable cost reporting in streaming usage](https://docs.litellm.ai/docs/completion/usage#proxy-include-cost-in-streaming-usage) to track each request even when the alias has no fixed price. OMP uses the proxy's `usage.cost` in USD, including zero, and falls back to the catalog estimate if the amount is missing or invalid.
 
 For the first-party `deepseek` provider, the catalog follows [DeepSeek's official pricing](https://api-docs.deepseek.com/quick_start/pricing):
 
@@ -1060,6 +1139,7 @@ Related settings:
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
 - `providers.openaiLiveSteering` (deliver mid-response user messages into GPT-6 responses over the Codex WebSocket)
+- `providers.deltaTunnel` (omp pass and auth-gateway transport, on by default; see [Delta tunnel](#delta-tunnel))
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only

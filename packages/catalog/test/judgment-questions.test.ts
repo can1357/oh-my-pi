@@ -12,8 +12,10 @@ test.each<[string, Api, string, number | undefined]>([
 	// Hosted jev: 32 on TypeSafe, OpenRouter, Command Code, and OpenCode Zen.
 	["jev-latest", "typesafe", "typesafe", 32],
 	["jev-1.14.0", "typesafe", "typesafe", 32],
+	["jev-1.16.0", "typesafe", "typesafe", 32],
 	["~typesafe/jev-latest", "openrouter-decisions", "openrouter", 32],
 	["typesafe/jev-1.14", "openrouter-decisions", "openrouter", 32],
+	["typesafe/jev-1.16", "openrouter-decisions", "openrouter", 32],
 	["typesafe/jev", "typesafe", "commandcode", 32],
 	["jev-1.13-free", "typesafe", "opencode-zen", 32],
 	["gpt-6-luna-decisions", "openai-decisions", "openai", undefined],

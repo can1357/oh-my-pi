@@ -12,6 +12,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspPickerAction, TspPickerItem, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import {
@@ -238,7 +239,9 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 		case "service_tier_change":
 			return [{ t: serviceTierLabel(record.serviceTier), s: "dim" }];
 		case "credential_pin":
-			return [{ t: `[credential pin: ${sanitizeTreeField(String(record.provider))}]`, s: "dim" }];
+			return [
+				{ t: `[credential pin: ${sanitizeTreeField(providerDisplayName(String(record.provider)))}]`, s: "dim" },
+			];
 		default:
 			return [{ t: `[${record.type.replaceAll("_", " ")}]`, s: "dim" }];
 	}

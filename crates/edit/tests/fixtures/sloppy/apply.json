@@ -1,14 +1,14 @@
 {
  "cases": [
   {
-   "name": "an interior End Patch ends a replacement row, not the whole input",
+   "name": "an interior End Patch is a replacement row, not the end of the input",
    "files": {
     "a.txt": "@@:open decoy.txt\n\\@@:find\n",
     "café all": "red\nred\n",
     "decoy.txt": "untouched\n"
    },
    "args": {
-    "input": "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n\\@@:Find\n\\\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n*** End Patch\n"
+    "input": "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n\\@@:Find\n\\\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n"
    },
    "expect": {
     "files": {
@@ -906,20 +906,6 @@
    "expect": {
     "error": "whole-line …",
     "writes": 0
-   }
-  },
-  {
-   "name": "optional @@:begin is ignored while applying the edit",
-   "files": {
-    "a.ts": "old();\n"
-   },
-   "args": {
-    "input": "@@:begin\n@@:open a.ts\n@@:find\nold();\n@@:rep\nnew();\n@@:end"
-   },
-   "expect": {
-    "files": {
-     "a.ts": "new();\n"
-    }
    }
   },
   {

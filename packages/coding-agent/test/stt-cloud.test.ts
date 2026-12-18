@@ -42,7 +42,7 @@ describe("STTController cloud transcription", () => {
 		const registry = registryFor(model);
 		const stop = vi.fn();
 		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
-		const microphone = vi.fn((callback: typeof onAudio) => {
+		const microphone = vi.fn(async (callback: typeof onAudio) => {
 			onAudio = callback;
 			return { stop };
 		});

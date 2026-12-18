@@ -74,7 +74,7 @@ import {
 	type SwipeCard,
 	type TextField,
 } from "../../tools/html-form/parse";
-import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
+import { extensionOutput, extensionTheme, renderExtension, singleNode } from "../../ui/extensions/render-output";
 import {
 	formMedia,
 	type HtmlFormAction,
@@ -89,6 +89,11 @@ import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
 import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
+import {
+	type SecretPasteAnswer,
+	SecretPastePrompt,
+	type SecretPasteQuestion,
+} from "../../ui/overlays/panels/secret-paste-prompt";
 import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
 import { SearchSelector } from "../../ui/overlays/pickers/search-selector";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
@@ -107,7 +112,6 @@ import {
 } from "../view-model/overlays/ask-dialog";
 import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
-import { successLineView } from "./command-views";
 import { extensionOverlay } from "./extension-ui-blocks";
 
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
@@ -448,7 +452,6 @@ export class ExtensionUiController {
 				this.ctx.statusLine.resetActiveTime();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
-				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},
@@ -518,14 +521,27 @@ export class ExtensionUiController {
 			this.ctx.hud.widgets.set(key, content, placement, owner);
 			return;
 		}
-		const factory = content as Exclude<ExtensionWidgetContent, readonly string[] | undefined>;
+		if (typeof content !== "function") {
+			// Extensions load without type checking, so a plain-JS caller can pass a rows object.
+			this.ctx.hud.widgets.set(key, undefined, placement, owner);
+			this.#reportRenderError(
+				`widget "${key}"`,
+				new TypeError("widget content must be a string array or a render function"),
+			);
+			return;
+		}
+		let reported = false;
 		this.ctx.hud.widgets.set(
 			key,
 			() => {
 				const revision = signal(0);
-				return extensionOutput(factory(this.#uiHost(revision), extensionTheme(currentTheme())), {
+				return renderExtension(() => content(this.#uiHost(revision), extensionTheme(currentTheme())), {
 					revision,
-					onError: error => this.#reportRenderError(`widget "${key}"`, error),
+					onError: error => {
+						if (reported) return;
+						reported = true;
+						this.#reportRenderError(`widget "${key}"`, error);
+					},
 				});
 			},
 			placement,
@@ -679,6 +695,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										shellCommand: prompt.shellCommand,
 										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,
@@ -1633,6 +1650,21 @@ export class ExtensionUiController {
 		this.ctx.hookInput = undefined;
 	}
 
+	/**
+	 * Ask how to keep a secret the user pasted (see {@link SecretPastePrompt}); its `validate` refuses a typed
+	 * name in place. The user opened it, so it reports no blocked status. It is the open hook input meanwhile,
+	 * so the paste's input hold lets its keys through.
+	 */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined> {
+		return this.#presentDialog<SecretPasteAnswer>({ kind: "user", msg: question.title }, undefined, settle => {
+			this.ctx.hookInput = this.#showEditorAreaDialog(
+				() => SecretPastePrompt({ ...question, onAnswer: settle }),
+				focusKind("input"),
+			);
+			return () => this.hideHookInput();
+		});
+	}
+
 	/** Rows a dialog's editor may fill before it scrolls: the terminal's, less the room its chrome and the status rows take. */
 	#dialogEditorRows(): number {
 		return Math.max(3, this.ctx.shell.size().rows - 12);
@@ -1736,15 +1768,15 @@ export class ExtensionUiController {
 					handle = this.#showEditorAreaDialog(view);
 					return;
 				}
+				const fullscreen = options.fullscreen === true;
+				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
-				handle = this.ctx.shell.overlays.show(
-					() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
+				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
 					// A view that is its own sheet takes the keys on the screen inside it.
-					{
-						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
-						mouse: options.mouse,
-					},
-				);
+					focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+					blockUnderlyingFocus: fullscreen && !native,
+					mouse: options.mouse,
+				});
 				options.onHandle?.({
 					get closed() {
 						return handle?.closed ?? true;
