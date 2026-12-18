@@ -54,7 +54,7 @@ provider "stencil" {
 		}
 		model "deepseek/deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" api="openai-completions" {
 			reasoning #true
-			input "text"
+			input "text" "image"
 			cost input=0.15 output=0.6 cache-read=0.003 cache-write=0
 			limits context=1048576 max-tokens=384000
 			supports-tools #true
