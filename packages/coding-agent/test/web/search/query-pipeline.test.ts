@@ -143,9 +143,32 @@ describe("web search directive pipeline", () => {
 			{ query: "tern site:news.ycombinator.com", model: "web/brave" },
 			"brave",
 		],
+		[
+			"routes an EDGAR-filings query to the EDGAR engine ahead of the role's engine",
+			{ query: '"going concern" site:www.sec.gov/Archives site:efts.sec.gov' },
+			"sec",
+		],
+		[
+			"keeps the role's engine for sec.gov pages other than filings",
+			{ query: '"staff accounting bulletin 121" site:sec.gov' },
+			"brave",
+		],
+		[
+			"keeps the role's engine when a non-SEC site shares an EDGAR query",
+			{ query: '"going concern" site:sec.gov/Archives site:reuters.com' },
+			"brave",
+		],
+		[
+			"keeps a per-request model selector for an EDGAR-filings query",
+			{ query: '"going concern" site:sec.gov/Archives', model: "web/brave" },
+			"brave",
+		],
 	])("%s", async (_name, params, expected) => {
 		const hn = answering("hackernews", [{ title: "Thread", url: "https://news.ycombinator.com/item?id=1" }]);
-		const context = await roleChain(answering("brave"), [hn]);
+		const sec = answering("sec", [
+			{ title: "Filing", url: "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/a.htm" },
+		]);
+		const context = await roleChain(answering("brave"), [hn, sec]);
 		expect((await runSearchQuery(params, context)).details.response.provider).toBe(expected);
 	});
 

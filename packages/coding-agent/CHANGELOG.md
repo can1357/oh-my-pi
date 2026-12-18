@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added SEC EDGAR full-text search (`web/sec`): `web_search` queries scoped to `site:sec.gov/Archives` now search filing and exhibit text before the configured engines ([#22075](https://github.com/can1357/oh-my-pi/pull/22075) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
