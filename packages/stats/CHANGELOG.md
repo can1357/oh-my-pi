@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- See the README for the turn and alternative counts available with `omp stats --predictions --json`.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

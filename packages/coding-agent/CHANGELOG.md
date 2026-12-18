@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run `omp stats --predictions` to see how often you inserted at least one suggestion per turn alongside the per-alternative rate.
+
 ## [19.8.1] - 2026-12-18
 
 ### Changed

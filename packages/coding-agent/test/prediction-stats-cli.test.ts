@@ -1,7 +1,11 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { recordPredictionAcceptance, recordPredictionOffers } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import {
+	recordPredictionAcceptance,
+	recordPredictionOffers,
+	recordSessionTitle,
+} from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { getHistoryDbPath } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
@@ -16,15 +20,38 @@ describe("omp stats --predictions", () => {
 		return result.text();
 	}
 
-	it("reports accepted alternatives divided by all offers across sessions", async () => {
-		const offers = recordPredictionOffers("/sessions/first.jsonl", "first", "turn-a", ["Run tests", "Show the diff"]);
-		const accepted = offers![1]!;
-		recordPredictionAcceptance(accepted);
-		recordPredictionAcceptance(accepted);
+	it("counts multiple insertions once per turn and distinguishes matching IDs across sessions", async () => {
+		const first = recordPredictionOffers("/sessions/first.jsonl", "first", "turn-a", ["Run tests", "Show the diff"]);
+		recordPredictionAcceptance(first![0]!);
+		recordPredictionAcceptance(first![1]!);
+		recordPredictionAcceptance(first![1]!);
+		const second = recordPredictionOffers("/sessions/second.jsonl", "second", "turn-a", ["Run tests", "Explain"]);
+		recordPredictionAcceptance(second![0]!);
 		recordPredictionOffers("/sessions/second.jsonl", "second", "turn-b", ["Commit it"]);
 
-		expect(await stats()).toContain("33.3% (1 of 3 offered alternatives)");
-		expect(JSON.parse(await stats("--json"))).toEqual({ offered: 3, accepted: 1, acceptanceRate: 1 / 3 });
+		const [turns, alternatives] = (await stats()).split("\n");
+		expect(turns).toContain("66.7% (2 of 3 turns");
+		expect(alternatives).toContain("60.0% (3 of 5 offered alternatives)");
+		expect(JSON.parse(await stats("--json"))).toEqual({
+			offeredTurns: 3,
+			acceptedTurns: 2,
+			turnAcceptanceRate: 2 / 3,
+			offered: 5,
+			accepted: 3,
+			acceptanceRate: 3 / 5,
+		});
+	});
+
+	it("reports zero rates rather than missing data when no offer was inserted", async () => {
+		recordPredictionOffers("/sessions/first.jsonl", "first", "turn-a", ["Run tests", "Show the diff"]);
+		expect(JSON.parse(await stats("--json"))).toEqual({
+			offeredTurns: 1,
+			acceptedTurns: 0,
+			turnAcceptanceRate: 0,
+			offered: 2,
+			accepted: 0,
+			acceptanceRate: 0,
+		});
 	});
 
 	it("reports no observations without creating a history database", async () => {
@@ -32,9 +59,23 @@ describe("omp stats --predictions", () => {
 		expect(await Bun.file(getHistoryDbPath(dirs.dir)).exists()).toBe(false);
 	});
 
-	it("reports an undefined rate for legacy history without prediction tables", async () => {
+	const noPredictions = {
+		offeredTurns: 0,
+		acceptedTurns: 0,
+		turnAcceptanceRate: null,
+		offered: 0,
+		accepted: 0,
+		acceptanceRate: null,
+	};
+
+	it("reports zero counts and null rates with empty prediction tables", async () => {
+		recordSessionTitle("first", "No predictions");
+		expect(JSON.parse(await stats("--json"))).toEqual(noPredictions);
+	});
+
+	it("reports null rates for legacy history without prediction tables", async () => {
 		using db = new Database(getHistoryDbPath(dirs.dir));
 		db.run("CREATE TABLE history(prompt TEXT); INSERT INTO history VALUES ('An ordinary prompt');");
-		expect(JSON.parse(await stats("--json"))).toEqual({ offered: 0, accepted: 0, acceptanceRate: null });
+		expect(JSON.parse(await stats("--json"))).toEqual(noPredictions);
 	});
 });
