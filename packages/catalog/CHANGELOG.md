@@ -4,8 +4,13 @@
 
 ### Added
 
+- Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
 - Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
+
+### Changed
+
+- Google AI Ultra now defaults to Gemini Helium instead of Gemini 4 Neon
 
 ### Fixed
 

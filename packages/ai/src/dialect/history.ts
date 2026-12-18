@@ -24,7 +24,7 @@ export function encodeInbandToolHistory(
 	const out: Message[] = [];
 	// This rewrite is the request's wire form: defuse the dialect's syntax in what
 	// the model was shown before real calls are spelled out in it.
-	const shown = defuseInbandMessages(messages, dialect, model);
+	const shown = defuseInbandMessages(messages, dialect, model, tools);
 	for (let i = 0; i < shown.length; i++) {
 		const message = shown[i]!;
 		if (message.role === "assistant") {
