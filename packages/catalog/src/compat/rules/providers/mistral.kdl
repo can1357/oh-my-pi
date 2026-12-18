@@ -1,8 +1,9 @@
 // Provider-wire compat for "mistral"; regenerated from the frozen census using deployment contract selectors.
 
 provider "mistral" {
-	default-model "devstral-medium-latest"
+	default-model "mistral-medium-latest"
 	env "MISTRAL_API_KEY"
+	dynamic-models-authoritative #true
 
 	// Public-preview aliases and current USD / 1M token pricing:
 	// https://docs.mistral.ai/models/mistral-large-4-0 (2026-10-06).
