@@ -220,6 +220,10 @@ export interface RpcSessionState {
 	fastModeActive: boolean;
 	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
 	planModeEnabled: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */

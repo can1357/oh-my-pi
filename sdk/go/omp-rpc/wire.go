@@ -2682,6 +2682,10 @@ type SessionState struct {
 	FastModeActive        bool     `json:"fastModeActive"`
 	// Plan mode is on; `/plan on` and `/plan off` switch it.
 	PlanModeEnabled bool `json:"planModeEnabled"`
+	// Larger context windows are on (`/extended-context`).
+	ExtendedContextEnabled bool `json:"extendedContextEnabled"`
+	// Computer use is loaded in this session (`/computer`).
+	ComputerActive bool `json:"computerActive"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2735,6 +2739,8 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
 	d.defaulted("planModeEnabled", &out.PlanModeEnabled, `false`)
+	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
+	d.defaulted("computerActive", &out.ComputerActive, `false`)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)

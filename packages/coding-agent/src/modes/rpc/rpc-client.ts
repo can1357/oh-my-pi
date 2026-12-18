@@ -882,6 +882,8 @@ export class RpcClient {
 			...state,
 			fastModeEnabled: state.fastModeEnabled === true,
 			fastModeActive: state.fastModeActive === true,
+			extendedContextEnabled: state.extendedContextEnabled === true,
+			computerActive: state.computerActive === true,
 			slowModeSupported: state.slowModeSupported === true,
 			slowModeEnabled: state.slowModeEnabled === true,
 			advisorEnabled: state.advisorEnabled === true,

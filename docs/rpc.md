@@ -515,6 +515,8 @@ Entering is refused while `plan.enabled` is off, in a `--no-tools` or
 approval), or while a goal is set. Plan mode belongs to one transcript: a new,
 switched, forked or reopened session starts outside it.
 
+`extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for
@@ -555,6 +557,8 @@ field is absent outside both stages. No event carries it, so re-read
 	"tokensPerSecond": null,
 	"fastModeActive": false,
 	"planModeEnabled": false,
+	"extendedContextEnabled": false,
+	"computerActive": false,
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",

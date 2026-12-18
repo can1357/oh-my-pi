@@ -3295,6 +3295,12 @@ pub struct SessionState {
 	/// Plan mode is on; `/plan on` and `/plan off` switch it.
 	#[serde(rename = "planModeEnabled", default = "default_session_state_plan_mode_enabled")]
 	pub plan_mode_enabled: bool,
+	/// Larger context windows are on (`/extended-context`).
+	#[serde(rename = "extendedContextEnabled", default = "default_session_state_extended_context_enabled")]
+	pub extended_context_enabled: bool,
+	/// Computer use is loaded in this session (`/computer`).
+	#[serde(rename = "computerActive", default = "default_session_state_computer_active")]
+	pub computer_active: bool,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -6581,6 +6587,14 @@ fn default_session_state_fast_mode_active() -> bool {
 }
 
 fn default_session_state_plan_mode_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_extended_context_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_computer_active() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
