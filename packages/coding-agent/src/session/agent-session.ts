@@ -16126,8 +16126,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = this.agent.state.model;
 		if (!model) return "off";
 		const configuredTier = this.#models.effectiveServiceTier(model);
-		if (configuredTier === "ultrafast") return this.#models.isFastModeActive() ? "active" : "off";
-		if (!realizesPriorityServiceTier("priority", model)) return "off";
+		if (configuredTier === "ultrafast" || !realizesPriorityServiceTier("priority", model)) {
+			return this.#models.isFastModeActive() ? "active" : "off";
+		}
 		if (configuredTier !== undefined && configuredTier !== "priority") return "off";
 		if (configuredTier === undefined && !this.#autoPriorityLeaseLive(model)) return "off";
 		if (configuredTier === "priority" && !this.#models.isFastModeActive()) return "blocked";

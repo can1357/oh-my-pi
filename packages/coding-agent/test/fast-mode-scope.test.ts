@@ -233,8 +233,16 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.isFastModeActive()).toBe(false);
 	});
 
-	it("lets Fast chosen on another OpenAI model be turned off on a Codex model that cannot turn it on", () => {
-		const session = createSession(codexModel(["ultrafast"]), Settings.isolated(), { openai: "priority" });
+	it("lets Fast chosen on another OpenAI model be turned off on a Codex model that cannot turn it on", async () => {
+		const session = await createSessionForModel(
+			codexModel(["ultrafast"]),
+			Settings.isolated(),
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ openai: "priority" },
+		);
 		expect(session.isFastModeSupported()).toBe(false);
 		expect(session.isFastModeEnabled()).toBe(true);
 		expect(session.setFastMode(false)).toBe(true);
@@ -242,20 +250,20 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.setFastMode(true)).toBe(false);
 	});
 
-	it("refuses Fast on an Anthropic-compatible host that does not realize priority", () => {
+	it("refuses Fast on an Anthropic-compatible host that does not realize priority", async () => {
 		const proxied = tierModel({
 			id: "claude-sonnet-4-5",
 			api: "anthropic-messages",
 			provider: "claude-proxy",
 			baseUrl: "https://claude-proxy.example/v1",
 		});
-		const session = createSession(proxied);
+		const session = await createSessionForModel(proxied);
 		expect(session.isFastModeSupported()).toBe(false);
 		expect(session.setFastMode(true)).toBe(false);
 		expect(session.serviceTierByFamily).toEqual({});
 	});
 
-	it("keeps Fast on an Anthropic-compatible host whose compat marks it first-party", () => {
+	it("keeps Fast on an Anthropic-compatible host whose compat marks it first-party", async () => {
 		const aliased = tierModel({
 			id: "claude-sonnet-4-5",
 			api: "anthropic-messages",
@@ -264,7 +272,7 @@ describe("/fast targets the current model's service-tier family", () => {
 			compat: { firstPartyProvider: true },
 		});
 		expect(supportedModelSpeeds(aliased)).toContain("fast");
-		const session = createSession(aliased);
+		const session = await createSessionForModel(aliased);
 		expect(session.isFastModeSupported()).toBe(true);
 		expect(session.setModelSpeed("fast")).toBe(true);
 		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
@@ -276,7 +284,7 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.isFastModeActive()).toBe(false);
 	});
 
-	it("refuses Fast on a model whose compat sends it on every request", () => {
+	it("refuses Fast on a model whose compat sends it on every request", async () => {
 		const forced = tierModel({
 			id: "claude-sonnet-4-5",
 			api: "anthropic-messages",
@@ -284,7 +292,7 @@ describe("/fast targets the current model's service-tier family", () => {
 			baseUrl: "https://claude-proxy.example/v1",
 			compat: { fastMode: true },
 		});
-		const session = createSession(forced);
+		const session = await createSessionForModel(forced);
 		expect(supportedModelSpeeds(forced)).not.toContain("fast");
 		expect(session.isFastModeSupported()).toBe(false);
 		expect(session.setFastMode(true)).toBe(false);
@@ -354,7 +362,7 @@ describe("/fast targets the current model's service-tier family", () => {
 			baseUrl: "https://pass.test",
 			serviceTiers: ["priority"],
 		});
-		const live = createSession(model);
+		const live = await createSessionForModel(model);
 		expect(supportedModelSpeeds(model)).toEqual(["fast", "std"]);
 		expect(live.setFastMode(true)).toBe(true);
 		expect((await runCommand(live, "/ultrafast on")).result).toMatchObject({ failed: true });
@@ -373,7 +381,9 @@ describe("/fast targets the current model's service-tier family", () => {
 			baseUrl: "https://pass.test",
 			serviceTiers: ["priority"],
 		});
-		const live = createSession(model, Settings.isolated(), { openai: "ultrafast" });
+		const live = await createSessionForModel(model, Settings.isolated(), undefined, undefined, undefined, undefined, {
+			openai: "ultrafast",
+		});
 		expect(live.isFastModeEnabled()).toBe(false);
 		expect(live.isUltrafastModeEnabled()).toBe(false);
 		expect(live.isFastModeActive()).toBe(false);
@@ -447,9 +457,19 @@ describe("/fast targets the current model's service-tier family", () => {
 	it("toggle clears configured priority when the provider cannot realize it", async () => {
 		const model = getBundledModel("openrouter", "anthropic/claude-opus-4.6");
 		if (!model) throw new Error("Expected bundled OpenRouter Claude model");
-		const session = await createSessionForModel(model);
+		const session = await createSessionForModel(
+			model,
+			Settings.isolated(),
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				anthropic: "priority",
+			},
+		);
 
-		expect(session.setFastMode(true)).toBe(true);
+		expect(session.setFastMode(true)).toBe(false);
 		expect(session.isFastModeEnabled()).toBe(true);
 		expect(session.isFastModeActive()).toBe(false);
 
