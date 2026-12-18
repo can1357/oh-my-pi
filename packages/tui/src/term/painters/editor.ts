@@ -654,6 +654,12 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			}
 		}
 		if (hasCaret && caret >= row.textEnd && r === rows.length - 1) {
+			const hint = term?.ghostHint;
+			const showHint =
+				hint &&
+				!placeholder &&
+				props.ghost &&
+				width + visibleWidth(props.ghost) + 2 + visibleWidth(hint) <= Math.min(wrapWidth, room);
 			if (placeholder !== null && placeholder !== "") {
 				const label = styledSpans(theme, placeholder);
 				// An unwrapped field (`input`) lays out unbounded: right-align against the cells it shows.
@@ -668,11 +674,9 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 				if (ghost) {
 					tail += `${theme.style("dim", ghost)}${base[0]}`;
 					width += visibleWidth(ghost);
-					const hint = term?.ghostHint;
-					if (hint && ghost === props.ghost && width + 2 + visibleWidth(hint) <= Math.min(wrapWidth, room))
-						tail += `  ${theme.style("dim", hint)}${base[0]}`;
 				}
 			}
+			if (showHint) tail += `  ${theme.style("dim", hint)}${base[0]}`;
 		}
 		const lead = promptWidth === 0 ? "" : r === 0 ? truncate(promptText, promptWidth, "") : " ".repeat(promptWidth);
 		out.push(`${lead}${base[0]}${body}${tail}${base[1]}`);

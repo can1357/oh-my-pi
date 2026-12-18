@@ -1571,45 +1571,68 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
-	/** The preview belongs to one offer. A new source or a fresh set of choices starts at the first match. */
-	readonly #preview = computed(() => {
+	/** The prediction shown as ghost text: its index and the part not yet typed. */
+	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
 		const choices = this.#predictions()?.choices();
-		if (choices?.length) return { choices, rank: signal<number | undefined>(undefined) };
+		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
+		const typed = this.#text();
+		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
+		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
+		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
+		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
 
-	/** Keep original ranks for acceptance even when typing narrows the counter to a subset. */
-	readonly #shownPrediction = computed(() => {
-		const preview = this.#preview();
-		if (!preview || this.#completion() !== null || this.#hasSelection()) return;
-		const typed = this.#text();
-		if (typed.includes("\n") || this.#cursor() !== typed.length) return;
-		// A context message can invalidate the offer without changing the preview signal.
+	/** Keep the selection local to the offer. The popup and acceptance always use the original ranks. */
+	readonly #previewRank = computed(() => {
 		const choices = this.#predictions()?.choices();
-		if (!choices || (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed))) return;
-		const matches: number[] = [];
-		for (const [rank, choice] of choices.entries()) {
-			if (typed.length < choice.length && choice.startsWith(typed)) matches.push(rank);
+		if (choices && choices.length > 1) return signal<number | undefined>(undefined);
+	});
+
+	readonly #preview = computed(() => {
+		const first = this.#shownPrediction();
+		if (!first || this.#notice()) return;
+		const choices = this.#predictions()?.choices();
+		if (!choices) return;
+		const rank = this.#previewRank();
+		if (!rank) return { shown: first, choices };
+
+		// Use the matched prefix in the suggestion, never rewrite the draft to preview another suffix.
+		const prefix = choices[first.index]!.slice(0, -first.suffix.length);
+		const matches = [first.index];
+		for (let i = first.index + 1; i < choices.length; i++) {
+			const choice = choices[i]!;
+			if (choice.length > prefix.length && choice.startsWith(prefix)) matches.push(i);
 		}
-		if (!matches.length) return;
-		const position = Math.max(0, matches.indexOf(preview.rank() ?? -1));
+		if (matches.length === 1) return { shown: first, choices };
+		const position = Math.max(0, matches.indexOf(rank() ?? -1));
 		const index = matches[position]!;
-		const counter = matches.length > 1 ? `${position + 1}/${matches.length}` : undefined;
-		return { index, suffix: choices[index]!.slice(typed.length), preview, matches, position, counter };
+		const shown = index === first.index ? first : { ...first, index, suffix: choices[index]!.slice(prefix.length) };
+		return {
+			shown,
+			choices,
+			counter: `${position + 1}/${matches.length}`,
+			next: matches[(position + 1) % matches.length],
+		};
 	});
 
 	#cyclePrediction(): boolean {
-		const shown = this.#shownPrediction();
-		if (!shown?.counter || this.#notice() || !this.#predictions.peek()?.choices()) return false;
-		const { preview, matches, position } = shown;
-		preview.rank.set(matches[(position + 1) % matches.length]);
+		const next = this.#preview()?.next;
+		if (next === undefined || !this.#predictions.peek()?.choices()) return false;
+		this.#previewRank()!.set(next);
 		return true;
+	}
+
+	#currentPreview() {
+		const preview = this.#preview();
+		if (!preview) return;
+		const { shown, choices } = preview;
+		if (this.#predictions.peek()?.choices()?.[shown.index] === choices[shown.index]) return shown;
 	}
 
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
-		const shown = this.#shownPrediction();
-		if (!shown || this.#predictions.peek()?.choices()?.[shown.index] !== shown.preview.choices[shown.index])
-			return false;
+		const shown = this.#currentPreview();
+		if (!shown) return false;
 		this.#insert(shown.suffix);
 		this.#insertedPrediction = this.#text();
 		this.#predictions.peek()?.accepted(shown.index);
@@ -1689,7 +1712,7 @@ export class Composer {
 		if (!at) return undefined;
 		const open = this.#completion();
 		if (open) return this.#predictionPopup || this.#replacing ? undefined : open.items[open.selected]?.hint;
-		const prediction = this.#shownPrediction();
+		const prediction = this.#preview()?.shown;
 		if (prediction) return prediction.suffix;
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
@@ -3152,7 +3175,7 @@ export class Composer {
 			const caretFocus = terminal ? this.#caretFocus() : undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
-			const counter = this.#shownPrediction()?.counter;
+			const counter = this.#preview()?.counter;
 			const cycle = counter && actionKey("tui.input.cyclePrediction");
 			return {
 				decor: termDecor(),
@@ -3305,8 +3328,8 @@ export class Composer {
 			);
 		};
 		const cycleControl = (): JSXNode => {
-			const counter = this.#shownPrediction()?.counter;
-			if (!counter || this.#notice()) return null;
+			const counter = this.#preview()?.counter;
+			if (!counter) return null;
 			const [key] = getKeybindings().keysFor("tui.input.cyclePrediction");
 			return (
 				<text
