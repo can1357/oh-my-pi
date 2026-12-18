@@ -229,8 +229,11 @@ export class GuestClient {
 
 	/**
 	 * Prompts the host; `images` ride in the same `prompt` frame (omitted when empty). `followUp` waits for the
-	 * running turn instead of steering it. `clientId` (1-128 characters) comes back as `details.clientId` on the
-	 * stored `collab-prompt` entry, so the caller can match its own prompt there.
+	 * running turn instead of steering it. `clientId` comes back as `details.clientId` on the stored `collab-prompt`
+	 * entry, so the caller can match its own prompt there. The host keeps an id of 1-128 UTF-16 code units
+	 * (`String.length`: 65 supplementary-plane emoji are 130 and are dropped). The echo is optional: a host that
+	 * predates the field, or one that dropped the id, stores none, so handle an entry with no `details.clientId`
+	 * (fall back to matching by text and order).
 	 */
 	sendPrompt(
 		text: string,
