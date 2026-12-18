@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Mistral now lists only the chat models returned for your key after a successful refresh. Offline, it uses the last roster for that key or the bundled catalog. The default is now `mistral-medium-latest`.
+
 - LiteLLM's reported USD cost now takes precedence over static model pricing, including for free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.8.2] - 2026-12-18
