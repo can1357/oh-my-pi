@@ -22,7 +22,7 @@ import { resolveRoleChain } from "../config/model-resolver";
 import { providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { CostGateApi } from "./cost-gate";
-import { cfgProvidersMaxInFlightRequests } from "./settings";
+import { cfgProvidersMaxInFlightRequests, cfgProvidersRequestPriority } from "./settings";
 
 /** The session plumbing every side request runs under. */
 export interface SideRequestOptions {
@@ -134,6 +134,11 @@ export async function completeSideRequest(
 			sessionId: request.routingSessionId,
 			// Side requests are formatting work; a forced tool call also rules out thinking on some providers.
 			disableReasoning: true,
+			// These requests run beside the session's own stream, so they queue at its
+			// configured provider-slot priority — a subagent session's widgets and
+			// captions must not compete at foreground priority on a capped lane. An
+			// explicit priority injected by prepareStreamOptions still wins.
+			requestPriority: cfgProvidersRequestPriority.get(settings),
 			maxTokens: request.maxTokens,
 			toolChoice: request.toolChoice,
 			temperature: request.temperature,
