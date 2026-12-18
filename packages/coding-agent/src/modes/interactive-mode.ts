@@ -2892,7 +2892,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return {
 				name: cmd.name,
 				description: cmd.description,
-				...promptIcon,
+				...(cmd.icon ? { icon: cmd.icon } : promptIcon),
 				argumentHint,
 				getInlineHint: argumentHint ? buildStaticInlineHint(argumentHint) : undefined,
 			};

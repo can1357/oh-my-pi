@@ -30,6 +30,8 @@ export interface FileSlashCommand {
 	description: string;
 	/** Argument hint from `argument-hint`/`argumentHint` frontmatter, shown as inline ghost text. */
 	argumentHint?: string;
+	/** `icon` frontmatter: a glyph that overrides the default slash menu icon. */
+	icon?: string;
 	content: string;
 	/**
 	 * `side: true` frontmatter: the interactive TUI answers the expanded command as a `/btw`
@@ -46,14 +48,16 @@ const EMBEDDED_SLASH_COMMANDS = EMBEDDED_COMMAND_TEMPLATES;
 function parseCommandTemplate(
 	content: string,
 	options: { source: string; level?: "off" | "warn" | "fatal" },
-): { description: string; body: string; argumentHint?: string; side: boolean } {
+): { description: string; body: string; argumentHint?: string; side: boolean; icon?: string } {
 	const { frontmatter, body } = parseFrontmatter(content, options);
 	const { description: frontmatterDesc, argumentHint } = slashCommandFrontmatterDisplay(frontmatter);
+	const icon = typeof frontmatter.icon === "string" ? frontmatter.icon.trim() : "";
 
 	return {
 		description: templateDescription(frontmatterDesc ?? "", body),
 		body,
 		argumentHint,
+		...(icon ? { icon } : {}),
 		side: frontmatter.side === true,
 	};
 }
@@ -76,7 +80,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 	});
 
 	const fileCommands: FileSlashCommand[] = result.items.map(cmd => {
-		const { description, body, argumentHint, side } = parseCommandTemplate(cmd.content, {
+		const { description, body, argumentHint, side, icon } = parseCommandTemplate(cmd.content, {
 			source: cmd.path ?? `slash-command:${cmd.name}`,
 			level: cmd.level === "native" ? "fatal" : "warn",
 		});
@@ -92,6 +96,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 			content: body,
 			source: sourceStr,
 			...(side || cmd.side === true ? { side: true } : {}),
+			...(icon ? { icon } : {}),
 			_source: { providerName: cmd._source.providerName, level: cmd.level },
 		};
 	});
@@ -101,7 +106,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 		const name = cmd.name.replace(/\.md$/, "");
 		if (seenNames.has(name)) continue;
 
-		const { description, body, argumentHint, side } = parseCommandTemplate(cmd.content, {
+		const { description, body, argumentHint, side, icon } = parseCommandTemplate(cmd.content, {
 			source: `embedded:${cmd.name}`,
 			level: "fatal",
 		});
@@ -111,6 +116,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 			argumentHint,
 			content: body,
 			...(side ? { side } : {}),
+			...(icon ? { icon } : {}),
 			source: "bundled",
 		});
 		seenNames.add(name);
