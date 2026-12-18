@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- omp pass (`stencil`) models now carry their list prices and are marked included in the pass
+
+### Fixed
+
+- Fixed the omp pass DeepSeek V4.1 Flash context window: 1M tokens instead of 128K
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
