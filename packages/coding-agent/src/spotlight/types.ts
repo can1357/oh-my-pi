@@ -16,9 +16,6 @@ import type { SpotlightClient } from "./client";
  * against it.
  */
 
-/** The Spotlight model id requested by default. */
-export const DEFAULT_SPOTLIGHT_MODEL = "whiskers-latest";
-
 /**
  * The name of the tool whose result is shaped, as the agent called it. `read`, `bash` and `eval` shape their own
  * results ({@link SELF_SHAPED_TOOLS}); every other tool's result is shaped as command output when its call returns.
@@ -71,14 +68,14 @@ export const CONTEXT_FIELD_CHARS = 2_000;
 /** What one ranking spent, for the session journal (`spotlight:shape`). */
 export interface ScorerUsage {
 	/**
-	 * Ranking requests issued: Spotlight's HTTP requests, or the judge's chunks (one judgment each). A judge chunk the
+	 * Ranking requests issued: Spotlight's HTTP requests, or the judge's batches (one judgment each). A judge batch the
 	 * judgment cache answered whole reached no provider; {@link ScorerUsage.cached} counts those.
 	 */
 	calls: number;
-	/** Of the calls, judge chunks the judgment cache answered whole: no provider request, nothing billed. */
+	/** Of the calls, judge batches the judgment cache answered whole: no provider request, nothing billed. */
 	cached?: number;
 	/**
-	 * Failed Spotlight requests, or failed judge rankings (one per ranking, however many of its chunks failed); the
+	 * Failed Spotlight requests, or failed judge rankings (one per ranking, however many of its batches failed); the
 	 * caller fell back to unranked rules.
 	 */
 	failures: number;
@@ -136,7 +133,10 @@ export interface ShapeInput {
 	 * `rule://`, and a `read` of Markdown or of line ranges that all end).
 	 */
 	path?: string;
-	/** `read` with `:raw`: the text is the selected bytes, which paste back into tools, and is left whole. */
+	/**
+	 * `read` with `:raw`: the text is the selected bytes, which paste back into tools: shown exactly as read, or when
+	 * too wide its first lines exactly, with the range that reads on (`truncateRaw` in `shape/shape.ts`).
+	 */
 	raw?: boolean;
 	/**
 	 * `eval` whose cell called the `archive` prelude: it printed session text the agent asked to read, left whole up
@@ -168,7 +168,10 @@ export interface ShapeInput {
 /** A shaped result and what shaping did, for the session journal. */
 export interface ShapeOutcome {
 	text: string;
-	/** Which step rewrote the result: `outline`, `docs`, `tests`, `dump`, `window`, `seen`, `lines`, or `none`. */
+	/**
+	 * Which step rewrote the result: `outline`, `docs`, `tests`, `dump`, `window`, `seen`, `lines`, `raw-truncated`, or
+	 * `none`.
+	 */
 	steps: string[];
 	/** Counters (chars in/out, hidden lines, Spotlight calls/failures/ms, …). */
 	stats: Record<string, number>;

@@ -5,7 +5,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ChainJudge, JudgmentCache } from "@oh-my-pi/pi-coding-agent/judgment";
 import {
-	JUDGE_CHUNK_ITEMS,
+	JUDGE_BATCH_ITEMS,
 	JudgeScorer,
 	judgeScorerFor,
 	lineBatch,
@@ -70,7 +70,7 @@ function fakeJudge(answer: (state: Record<string, unknown>, key: string) => numb
 }
 
 describe("judge scorer", () => {
-	it("scores every item in order across chunks of at most 32", async () => {
+	it("scores every item in order across batches of at most 32", async () => {
 		const { judge, requests } = fakeJudge((state, key) => {
 			const line = (state.lines as Record<string, string>)[key]!;
 			return line.includes("needle") ? 1 : 0;
@@ -83,7 +83,7 @@ describe("judge scorer", () => {
 		expect(scores![77]).toBe(1);
 		expect(scores!.filter(score => score === 1)).toHaveLength(1);
 		expect(requests).toHaveLength(4);
-		for (const request of requests) expect(request.items).toBeLessThanOrEqual(JUDGE_CHUNK_ITEMS);
+		for (const request of requests) expect(request.items).toBeLessThanOrEqual(JUDGE_BATCH_ITEMS);
 		expect(requests[0]!.items).toBe(32);
 		expect(requests[3]!.items).toBe(24);
 		expect(scorer.usage.calls).toBe(4);
@@ -92,7 +92,7 @@ describe("judge scorer", () => {
 		expect(scorer.usage.costUsd).toBeCloseTo(0.004);
 	});
 
-	it("counts chunks the judgment cache answered whole apart from the requests it sent", async () => {
+	it("counts batches the judgment cache answered whole apart from the requests it sent", async () => {
 		using tempDir = TempDir.createSync("@omp-spotlight-judge-cache-");
 		const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
 		try {
@@ -130,15 +130,15 @@ describe("judge scorer", () => {
 				cache,
 			});
 			const lines = Array.from({ length: 120 }, (_, i) => `line ${i}`);
-			// An earlier result ranked the first chunk's lines, so the cache holds every answer for that chunk.
-			await new JudgeScorer(judge, 5_000).score(lines.slice(0, JUDGE_CHUNK_ITEMS), context());
+			// An earlier result ranked the first batch's lines, so the cache holds every answer for that batch.
+			await new JudgeScorer(judge, 5_000).score(lines.slice(0, JUDGE_BATCH_ITEMS), context());
 			sent.length = 0;
 
 			const scorer = new JudgeScorer(judge, 5_000);
 			expect(await scorer.score(lines, context())).toHaveLength(120);
 
-			// Hosted jev takes at most 32 questions a request, so each uncached chunk is exactly one request: a larger
-			// chunk would split into several requests that each resend the whole state.
+			// Hosted jev takes at most 32 questions a request, so each uncached batch is exactly one request: a larger
+			// batch would split into several requests that each resend the whole state.
 			expect(sent.toSorted((a, b) => b - a)).toEqual([32, 32, 24]);
 			expect(scorer.usage.calls).toBe(4);
 			expect(scorer.usage.cached).toBe(1);
@@ -167,26 +167,21 @@ describe("judge scorer", () => {
 
 	it("states the rubric once, not on every one of the 32 questions", async () => {
 		const { judge, requests } = fakeJudge(() => 0.5);
-		const items = Array.from({ length: JUDGE_CHUNK_ITEMS }, (_, i) => `line ${i}`);
+		const items = Array.from({ length: JUDGE_BATCH_ITEMS }, (_, i) => `line ${i}`);
 		await new JudgeScorer(judge, 5_000).score(items, context());
 		const [request] = requests;
 		// A request carries up to 32 questions; repeating the rubric in each costs more than the lines it ranks.
 		const rewritten = JSON.stringify(request!.questions);
 		expect(rewritten).not.toContain("Routine or incidental");
 		expect(JSON.stringify(request!.state)).toContain("Routine or incidental");
-		expect(rewritten.length).toBeLessThan(200 * JUDGE_CHUNK_ITEMS);
+		expect(rewritten.length).toBeLessThan(200 * JUDGE_BATCH_ITEMS);
 	});
 
-	it("keeps at most 8 judge requests in flight across every stage of one result", async () => {
-		const { judge, peak } = fakeJudge(() => 0.5);
-		const scorer = new JudgeScorer(judge, 5_000);
-		const items = Array.from({ length: JUDGE_CHUNK_ITEMS * 4 }, (_, i) => `line ${i}`);
-		// `scoreLines` fans one score() call out per 32 KB chunk: the cap holds across the stages, not within one.
-		await Promise.all([
-			scorer.score(items, context()),
-			scorer.score(items, context()),
-			scorer.score(items, context()),
-		]);
+	it("keeps at most 8 judge requests in flight for one ranking", async () => {
+		const { judge, peak, requests } = fakeJudge(() => 0.5);
+		const items = Array.from({ length: JUDGE_BATCH_ITEMS * 12 }, (_, i) => `line ${i}`);
+		expect(await new JudgeScorer(judge, 5_000).score(items, context())).toHaveLength(items.length);
+		expect(requests).toHaveLength(12);
 		expect(peak()).toBe(8);
 	});
 

@@ -1,26 +1,18 @@
 /**
  * A {@link Scorer} that ranks shaped tool output with the session's `judge` role instead of Spotlight.
  *
- * Spotlight scores a whole output in one listwise request. A judge answers one question per state, so the items are
- * split into chunks and each chunk becomes one `noul` question per line over a state that carries the lines, the
- * call's context, and the relevance rubric. `noul` probabilities are absolute, so chunks are comparable with each
- * other and the merged ranking needs no rescaling.
- *
- * The chunk size is hosted jev's cap of 32 questions a request, so every chunk is one request that sends its state
- * once. Measured on a 900-line read, 48 lines per request kept the relevant lines at the top while 96 flattened every
- * score to the same prior, so the cap sits on the sharp side.
+ * Spotlight scores a whole output in one listwise request. A judge takes at most {@link JUDGE_BATCH_ITEMS} questions a
+ * request, so one ranking is split into batches, each one `noul` question per line over a state that carries the
+ * batch's lines, the call's context, and the relevance rubric. `noul` probabilities are absolute, so batches compare
+ * with each other and the merged ranking needs no rescaling, as `find`'s filename batches do.
  */
 import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import {
-	type JsonValue,
-	type Judge,
-	type Model,
-	type NoulQuestion,
-	judgeQuestions,
-	renderQuestion,
-} from "@oh-my-pi/pi-ai";
+import { type Judge, type Model, type NoulQuestion, judgeQuestions, renderQuestion } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { Settings } from "../config/settings";
+import { mapWithConcurrencyLimit } from "../task/parallel";
+import { chunks } from "../tools/jfind/cascade";
+import type { Request } from "../tools/jfind/questions";
 import type { ModelRegistry } from "../config/model-registry";
 import { journalJudgmentUsage, resolveJudge } from "../judgment";
 import { sharedJudgmentCache } from "../judgment/cache";
@@ -44,29 +36,20 @@ const LINE_CRITERIA = {
 } as const;
 
 /**
- * Items one judge request ranks: hosted jev takes at most 32 questions a request and splits a larger chunk into more
+ * Items one judge request ranks: hosted jev takes at most 32 questions a request and splits a larger batch into more
  * requests that each resend the whole state.
  */
-export const JUDGE_CHUNK_ITEMS = 32;
-/**
- * Judge requests this scorer keeps in flight, across every chunk of every stage of one result: `scoreLines` fans one
- * `score` call out per 32 KB chunk, so a per-call cap would multiply.
- */
+export const JUDGE_BATCH_ITEMS = 32;
+/** Judge requests one ranking keeps in flight. */
 const JUDGE_IN_FLIGHT = 8;
 
-/** Question key of the `i`th item of a chunk. */
+/** Question key of the `i`th item of a batch. */
 export function lineKey(i: number): string {
 	return `l${String(i).padStart(2, "0")}`;
 }
 
-/** State and questions of one chunk: the lines keyed by {@link lineKey}, judged against the call's context. */
-export function lineBatch(
-	ctx: CallContext,
-	lines: readonly string[],
-): {
-	state: { readonly [key: string]: JsonValue };
-	questions: Record<string, NoulQuestion>;
-} {
+/** State and questions of one batch: the lines keyed by {@link lineKey}, judged against the call's context. */
+export function lineBatch(ctx: CallContext, lines: readonly string[]): Request {
 	const byKey: Record<string, string> = {};
 	const questions: Record<string, NoulQuestion> = {};
 	lines.forEach((line, i) => {
@@ -101,26 +84,22 @@ export interface SpotlightScorerSession {
 }
 
 /**
- * A {@link Scorer} over one judge for one tool result: ranks every item's relevance, splits items that would
- * overflow one request into chunks of {@link JUDGE_CHUNK_ITEMS}, and records what it spent and what failed. One
- * scorer serves one result, so its budget and its in-flight cap hold across the stages shaping ranks in.
+ * A {@link Scorer} over one judge for one tool result: ranks every item's relevance in batches of
+ * {@link JUDGE_BATCH_ITEMS}, and records what it spent and what failed. One scorer serves one result, so its budget
+ * holds across the stages shaping ranks in.
  */
 export class JudgeScorer implements Scorer {
 	readonly usage: ScorerUsage = { calls: 0, failures: 0, ms: 0, tokens: 0, costUsd: 0 };
 	/** Left unset: no Spotlight request happened, so the trace names none. */
 	readonly params: SpotlightRequestParams | undefined = undefined;
-	readonly fallback: Scorer | undefined;
 	readonly #judge: Pick<Judge, "judge"> | undefined;
 	readonly #budgetMs: number;
-	#inFlight = 0;
-	readonly #waiting: (() => void)[] = [];
 	/** The result's single budget: a later stage of the same result does not reset it. */
 	#deadline: AbortSignal | undefined;
 
-	constructor(judge: Pick<Judge, "judge"> | undefined, budgetMs: number, fallback?: Scorer) {
+	constructor(judge: Pick<Judge, "judge"> | undefined, budgetMs: number) {
 		this.#judge = judge;
 		this.#budgetMs = budgetMs;
-		this.fallback = fallback;
 	}
 
 	async score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null> {
@@ -132,44 +111,47 @@ export class JudgeScorer implements Scorer {
 		}
 		const started = performance.now();
 		const budget = this.#budget(signal);
-		const chunks: (readonly string[])[] = [];
-		for (let start = 0; start < items.length; start += JUDGE_CHUNK_ITEMS) {
-			chunks.push(items.slice(start, start + JUDGE_CHUNK_ITEMS));
-		}
-		const scores: number[][] = chunks.map(() => []);
-		let failure: { cause: string; error: unknown } | undefined;
-		await Promise.all(
-			chunks.map(async (lines, index) => {
-				await this.#acquire();
-				try {
-					if (failure) return;
-					this.usage.calls++;
-					const { state, questions } = lineBatch(ctx, lines);
-					const result = await judge.judge({ state, questions }, { signal: budget });
-					scores[index] = lines.map((_, i) => {
-						const answer = result.answers[lineKey(i)];
-						const value = answer.type === "noul" ? answer.noul : Number.NaN;
-						if (!Number.isFinite(value) || value < 0 || value > 1) throw new BadAnswerError(lineKey(i));
-						return value;
-					});
-					this.usage.tokens += result.usage.input;
-					this.usage.costUsd += result.usage.cost.total;
-					if (result.cached) this.usage.cached = (this.usage.cached ?? 0) + 1;
-				} catch (error) {
-					failure ??= { cause: causeOf(error, budget, signal), error };
-				} finally {
-					this.#release();
-				}
-			}),
-		);
-		this.usage.ms += Math.round(performance.now() - started);
-		if (failure) {
-			this.#fail(failure.cause, failure.error);
+		try {
+			// The first failed batch stops the rest: a ranking with a hole in it is no ranking.
+			const { results, aborted } = await mapWithConcurrencyLimit(
+				chunks(items, JUDGE_BATCH_ITEMS),
+				JUDGE_IN_FLIGHT,
+				(lines, _index, batchSignal) => this.#rank(judge, ctx, lines, batchSignal),
+				budget,
+			);
+			if (aborted) throw budget.reason;
+			return (results as number[][]).flat();
+		} catch (error) {
+			this.#fail(causeOf(error, budget, signal), error);
 			// The caller's own cancellation is not a ranking failure: let it end the tool call.
-			if (signal?.aborted) throw failure.error;
+			if (signal?.aborted) throw error;
 			return null;
+		} finally {
+			this.usage.ms += Math.round(performance.now() - started);
 		}
-		return scores.flat();
+	}
+
+	/** One judge request: the batch's scores in item order, or a throw for a failed or malformed reply. */
+	async #rank(
+		judge: Pick<Judge, "judge">,
+		ctx: CallContext,
+		lines: readonly string[],
+		signal: AbortSignal,
+	): Promise<number[]> {
+		this.usage.calls++;
+		const { state, questions } = lineBatch(ctx, lines);
+		const result = await judge.judge({ state, questions }, { signal });
+		const scores = lines.map((_, i) => {
+			const value = result.answers[lineKey(i)]?.noul;
+			if (value === undefined || !Number.isFinite(value) || value < 0 || value > 1) {
+				throw new BadAnswerError(lineKey(i));
+			}
+			return value;
+		});
+		this.usage.tokens += result.usage.input;
+		this.usage.costUsd += result.usage.cost.total;
+		if (result.cached) this.usage.cached = (this.usage.cached ?? 0) + 1;
+		return scores;
 	}
 
 	/** The result's budget, started on first use and reused by every later stage and block it ranks. */
@@ -177,21 +159,6 @@ export class JudgeScorer implements Scorer {
 		this.#deadline ??= AbortSignal.timeout(this.#budgetMs);
 		const deadline = this.#deadline;
 		return signal ? AbortSignal.any([signal, deadline]) : deadline;
-	}
-
-	/** One of {@link JUDGE_IN_FLIGHT} slots, queued behind the chunks of the stages before it. */
-	async #acquire(): Promise<void> {
-		while (this.#inFlight >= JUDGE_IN_FLIGHT) {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#waiting.push(resolve);
-			await promise;
-		}
-		this.#inFlight++;
-	}
-
-	#release(): void {
-		this.#inFlight--;
-		this.#waiting.shift()?.();
 	}
 
 	/** Records one failed ranking and the cause the journal reports. */
@@ -214,7 +181,7 @@ class BadAnswerError extends Error {
 	}
 }
 
-/** Why one chunk failed, as `spotlight:shape` journals it. */
+/** Why a ranking failed, as `spotlight:shape` journals it. */
 function causeOf(error: unknown, deadline: AbortSignal, signal?: AbortSignal): string {
 	if (error instanceof BadAnswerError) return "bad_reply";
 	if (deadline.aborted && !signal?.aborted) return "timeout";
