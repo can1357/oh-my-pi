@@ -55,6 +55,17 @@ it("get_state reports dictation as unavailable offline when no dictation model m
 	}
 }, 30_000);
 
+it("get_state reports dictation as available offline when a dictation model matches the session provider", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-stt-offline-match-");
+	const client = clientFor(dir.path(), ["stt", "offline", "stt-session-model"]);
+	try {
+		await client.start();
+		expect(await client.getState()).toMatchObject({ dictationAvailable: true });
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state reports every mode off when settings leave them off", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-off-");
 	const client = clientFor(dir.path());

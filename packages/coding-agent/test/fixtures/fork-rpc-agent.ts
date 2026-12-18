@@ -81,6 +81,17 @@ if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
 if (defaultOn.has("stt")) cfgSttEnabled.set(settings, true);
 if (defaultOn.has("offline")) cfgOffline.set(settings, true);
+// `stt-session-model` adds a speech-to-text model from the session's own provider and makes it the dictation role.
+if (defaultOn.has("stt-session-model")) {
+	const sttModel = {
+		...getBundledModel("anthropic", "claude-sonnet-4-5")!,
+		id: "test-dictation",
+		kind: "stt" as const,
+	};
+	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	modelRegistry.getAvailable = (...args) => [...getAvailable(...args), sttModel];
+	settings.setModelRole("dictation", "anthropic/test-dictation");
+}
 // Like a session with eval, the computer prelude loads while `computer.enabled` is on.
 const computerPrelude: EvalPreludeDefinition = {
 	name: "computer",
