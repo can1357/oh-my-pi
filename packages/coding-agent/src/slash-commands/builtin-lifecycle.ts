@@ -672,7 +672,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "resume",
 		icon: "history",
 		description: "Resume a different session",
-		inlineHint: "[session id|@claude|@codex|@agy]",
+		inlineHint: "[session id|?search|@claude|@codex|@agy]",
 		allowArgs: true,
 		handleTui: clearThen(async (ctx, command) => {
 			const sessionArg = command.args.trim();
@@ -682,6 +682,14 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			}
 			if (!sessionArg) {
 				ctx.showSessionSelector();
+				return;
+			}
+			if (sessionArg.startsWith("?")) {
+				const searchQuery = sessionArg.slice(1).trim();
+				ctx.showSessionSelector(
+					undefined,
+					searchQuery ? { initialQuery: searchQuery, autoSemanticSearch: true } : undefined,
+				);
 				return;
 			}
 			const target = await resolveResumeTarget(

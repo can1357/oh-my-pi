@@ -45,6 +45,7 @@ import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-typ
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
 import type { RewindOpen } from "./view-model/overlays/rewind-selector";
+import type { SessionSelectorLaunchOptions } from "./view-model/overlays/session-selector";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
@@ -1120,7 +1121,7 @@ export interface InteractiveModeContext {
 	showTreeSelector(): Promise<void>;
 	/** Open the `/effort` picker over the levels the current model accepts. */
 	showThinkingSelector(): void;
-	showSessionSelector(source?: ForeignSessionSource): void;
+	showSessionSelector(source?: ForeignSessionSource, options?: SessionSelectorLaunchOptions): void;
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;

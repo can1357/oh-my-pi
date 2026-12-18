@@ -224,6 +224,9 @@
 - Consecutive waits interrupted by background job output now appear in one card with all reported lines and the total wait time.
 - Long sessions fork faster through `/fork`, `--fork`, and Tern. Resuming long sessions in the terminal is also faster, especially on Windows.
 - The pull and merge request picker in `/review` and `/annotate code-review` now searches all open requests as you type, lets you load more results, and opens request numbers or pasted links directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
+- Added hybrid semantic search for `/resume ?<query>`, `--search [query]`, and `Alt+S` in the session picker to rank sessions by lexical FTS5 matches, embeddings, and transcript passages ([#22365](https://github.com/can1357/oh-my-pi/pull/22365) by [@asuffield](https://github.com/asuffield)).
+
+- `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
 
 ### Fixed
 

@@ -216,6 +216,10 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		if (!value.trim()) throw new CliUsageError("--goal requires a non-empty objective.");
 		return value.trim();
 	}),
+	"--search": assign("search", value => {
+		if (!value.trim()) throw new CliUsageError("--search requires a non-empty query.");
+		return value.trim();
+	}),
 	"--max-time": assign("maxTime", parseMaxTimeSeconds),
 	"--warn-cost": assign("warnCost", parseCostUsd),
 	"--max-cost": assign("maxCost", parseCostUsd),
@@ -332,6 +336,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--from-codex": true,
 	"--from-agy": true,
 	"--goal": true,
+	"--search": true,
 	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
 	"--session-id": true,
 };
