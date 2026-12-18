@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 ### Fixed
 
 - Model discovery (`/models` listings, endpoint type probes, local runtime metadata) now honors `PI_PROXY_<PROVIDER>` the same way inference does. Previously only inference used the per-provider proxy, so with only `PI_PROXY_<PROVIDER>` set, discovery went out directly and failed where the provider is reachable only through the proxy. The shared models.dev catalog stays on the direct connection ([#23150](https://github.com/can1357/oh-my-pi/pull/23150) by [@Xytronix](https://github.com/Xytronix))
