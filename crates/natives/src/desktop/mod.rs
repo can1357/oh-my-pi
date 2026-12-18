@@ -346,9 +346,10 @@ enum Request {
 		reply:   Reply,
 	},
 	MenuItems {
-		target: Target,
-		path:   Vec<String>,
-		reply:  Reply,
+		target:     Target,
+		path:       Vec<String>,
+		tree_limit: Option<u32>,
+		reply:      Reply,
 	},
 	MenuSelect {
 		target: Target,
@@ -1502,7 +1503,26 @@ impl Worker {
 		let presentation = matches!(&request, Request::PresentCanvas { .. });
 		let activity = request.is_activity();
 		let result = std::panic::catch_unwind(AssertUnwindSafe(|| self.execute(&request, token)))
-			.unwrap_or_else(|_| Err(DesktopError::internal("native desktop worker panicked")));
+			.unwrap_or_else(|_| Err(DesktopError::internal("native desktop worker panicked")))
+			.map_err(|error| {
+				if error.code != ErrorCode::WindowNotFound {
+					return error;
+				}
+				let target = match (request.target(), &request) {
+					(Some(Target::Window(id)), _)
+					| (_, Request::RaiseWindow { id, .. } | Request::BringToCurrentSpace { id, .. }) => {
+						return error.name_missing_window(id);
+					},
+					_ => request
+						.reference()
+						.and_then(|reference| self.registry.target(reference).ok())
+						.map(|key| Target::parse(&key)),
+				};
+				match target {
+					Some(Target::Window(id)) => error.name_missing_window(&id),
+					_ => error,
+				}
+			});
 		let result = if activity {
 			let display = request.target().and_then(Target::display_selector);
 			self.explain_failure(result, display.as_ref())
@@ -2216,9 +2236,14 @@ impl Worker {
 			Request::OpenApplication { id, options, .. } => {
 				Ok(Response::OpenedApplication(applications::open(id, options.clone())?))
 			},
-			Request::MenuItems { target, path, .. } => {
+			Request::MenuItems { target, path, tree_limit, .. } => {
 				let window = self.explicit_window(target)?;
-				Ok(Response::MenuItems(self.backend()?.menu_items(&window, path)?))
+				let backend = self.backend()?;
+				let items = match tree_limit {
+					Some(limit) => backend.menu_tree(&window, path, *limit)?,
+					None => backend.menu_items(&window, path)?,
+				};
+				Ok(Response::MenuItems(items))
 			},
 			Request::MenuSelect { target, path, .. } => {
 				let window = self.explicit_window(target)?;
@@ -2404,11 +2429,10 @@ impl Worker {
 					.iter()
 					.map(|(x, y)| frame.map_point(*x, *y, current.as_ref()))
 					.collect::<CoreResult<Vec<_>>>()?;
-				if let Some((&first, rest)) = mapped.split_first() {
+				if let Some(&first) = mapped.first() {
 					self.cursor.lead(first, token);
-					self.cursor.follow(rest);
 				}
-				let _pressed = self.cursor.press();
+				let end = mapped.last().copied();
 				let event = PointerEvent::Drag {
 					path:      mapped,
 					button:    options.button,
@@ -2417,17 +2441,22 @@ impl Worker {
 				};
 				let mode = options.mode();
 				self.sending = true;
-				let backend = self.backend()?;
+				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				// The selection comes first: it reads the front app before any
 				// probe of the target, so a target the user brings forward while
 				// the menu preflight's probes block is not taken as their front
 				// app. A press on text opens no menu; any other drag still meets
 				// the preflight before it is posted.
 				if let Some(selection) = backend.drag_selection(target, &event, mode, token)? {
+					if let Some(end) = end {
+						self.cursor.track(end);
+					}
 					return Ok(Response::TextSelection(selection));
 				}
 				refuse_menu_press(backend.as_mut(), options.refuse_menu, mode, target, &event)?;
-				backend.pointer(target, event, &frame, mode, token)?;
+				self
+					.cursor
+					.around_pointer(token, || backend.pointer(target, event, &frame, mode, token))?;
 				Ok(Response::Dragged {
 					note:         control::take_drag_note(),
 					focus_return: control::take_focus_return(),
@@ -2605,7 +2634,7 @@ impl Worker {
 				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				self
 					.cursor
-					.around_element_click(token, || backend.element_click(&h, &click, token))
+					.around_pointer(token, || backend.element_click(&h, &click, token))
 					.map_err(|error| {
 						if error.message == backend::NO_CLICKABLE_BOUNDS {
 							DesktopError::ax_failed(format!("{reference} has no clickable bounds"))
@@ -3153,19 +3182,40 @@ impl DesktopSession {
 		target: String,
 		path: Option<Vec<String>>,
 	) -> Result<task::Promise<Vec<DesktopMenuItem>>> {
+		Ok(self.read_menu(target, path.unwrap_or_default(), None))
+	}
+
+	/// Lists exposed menu descendants in one window context on macOS.
+	#[napi]
+	pub fn menu_tree(
+		&self,
+		target: String,
+		path: Vec<String>,
+		limit: u32,
+	) -> Result<task::Promise<Vec<DesktopMenuItem>>> {
+		Ok(self.read_menu(target, path, Some(limit)))
+	}
+
+	fn read_menu(
+		&self,
+		target: String,
+		path: Vec<String>,
+		tree_limit: Option<u32>,
+	) -> task::Promise<Vec<DesktopMenuItem>> {
 		let c = Arc::clone(&self.core);
 		let token = c.cancellation.token();
-		Ok(task::blocking("desktop.menuItems", (), move |_| {
+		task::blocking("desktop.menuItems", (), move |_| {
 			match c.call(token, |reply| Request::MenuItems {
 				target: Target::parse(&target),
-				path: path.unwrap_or_default(),
+				path,
+				tree_limit,
 				reply,
 			})? {
 				Response::MenuItems(value) => Ok(value),
 				_ => Err(DesktopError::internal("unexpected response")),
 			}
 			.map_err(Into::into)
-		}))
+		})
 	}
 
 	#[napi]
@@ -4414,14 +4464,27 @@ mod capture_tests {
 		fn pointer(
 			&mut self,
 			target: &Target,
-			_: PointerEvent,
+			event: PointerEvent,
 			_: &FrameGeometry,
 			mode: DeliveryMode,
 			_: &OperationToken,
 		) -> CoreResult<()> {
 			self.clicks.lock().push(target.key().to_string());
 			self.modes.lock().push(mode);
-			self.pointer_error.lock().clone().map_or(Ok(()), Err)
+			let error = self.pointer_error.lock().clone();
+			if let PointerEvent::Drag { path, .. } = event {
+				let mut points = path.into_iter();
+				if error.is_some() {
+					points.next_back(); // Fail before the final move.
+				}
+				if let Some(first) = points.next() {
+					let held = cursor::begin_drag(first);
+					for at in points {
+						held.dragged(at);
+					}
+				}
+			}
+			error.map_or(Ok(()), Err)
 		}
 
 		fn drag_selection(
@@ -6069,8 +6132,12 @@ mod capture_tests {
 		let mut worker = worker_with(backend);
 		control::grant_for_test(&source);
 		let target = Target::Window(WAYLAND_ID.to_string());
-		call(&mut worker, |reply| Request::MenuItems { target, path: Vec::new(), reply }, &source)
-			.unwrap();
+		call(
+			&mut worker,
+			|reply| Request::MenuItems { target, path: Vec::new(), tree_limit: None, reply },
+			&source,
+		)
+		.unwrap();
 		assert!(!free.load(Ordering::SeqCst), "the menu read ran without the input lease");
 	}
 
@@ -6083,7 +6150,7 @@ mod capture_tests {
 		let mut worker = worker_with(backend);
 		control::grant_for_test(&source);
 		let target = Target::Window(WAYLAND_ID.to_string());
-		let read = |reply| Request::MenuItems { target, path: Vec::new(), reply };
+		let read = |reply| Request::MenuItems { target, path: Vec::new(), tree_limit: None, reply };
 		let error = call(&mut worker, read, &source)
 			.err()
 			.map(|error| error.code);
@@ -7138,6 +7205,35 @@ mod capture_tests {
 	}
 
 	#[test]
+	fn an_interrupted_drag_leaves_the_agent_cursor_at_the_last_move_sent() {
+		let backend = FakeWaylandBackend::new();
+		*backend.pointer_error.lock() = Some(DesktopError::input_failed("last move failed"));
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		worker
+			.process(&capture_request(target.clone()), &token)
+			.unwrap();
+		let (cursor, shown) = cursor::recording();
+		worker.cursor = cursor;
+		let request = Request::Drag {
+			target,
+			path: vec![(4.0, 10.0), (20.0, 10.0), (30.0, 10.0)],
+			options: ParsedPointerOptions::parse(None).unwrap(),
+			reply: flume::unbounded().0,
+		};
+		let Err(error) = worker.process(&request, &token) else {
+			panic!("the last move failed");
+		};
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		// Pulse in place through the restored session cursor. Dropping it joins
+		// the renderer.
+		worker.cursor.click(1);
+		drop(worker);
+		assert_eq!(shown.lock().last(), Some(&((20.0, 10.0), true)));
+	}
+
+	#[test]
 	fn a_drag_made_as_a_text_selection_posts_no_pointer_input() {
 		let drag = |worker: &mut TestWorker| {
 			let token = CancellationSource::default().token();
@@ -7750,18 +7846,28 @@ mod capture_tests {
 		assert_eq!(capture.backend, "wayland");
 	}
 
-	/// Unknown ids still fail — but as `WindowNotFound` from the backend lookup,
-	/// never as an `InvalidTarget` pre-parse rejection of a non-`u64` id.
+	/// Unknown ids still fail as `WindowNotFound`, with the exact id the caller
+	/// needs for recovery.
 	#[test]
 	fn capture_rejects_unknown_window_id_via_backend_lookup() {
 		let mut worker = worker_with(FakeWaylandBackend::new());
-		let Err(err) = worker.process(
-			&capture_request(Target::Window("does-not-exist".to_string())),
+		let (reply, read) = flume::bounded(1);
+		worker.dispatch(
+			Request::Capture {
+				target: Target::Window("does-not-exist".to_string()),
+				caps: CaptureCaps::default(),
+				reply,
+			},
 			&CancellationSource::default().token(),
-		) else {
+		);
+		let Err(err) = read.recv().unwrap() else {
 			panic!("unknown window id should fail");
 		};
 		assert_eq!(err.code, ErrorCode::WindowNotFound);
+		assert!(
+			err.to_string()
+				.starts_with("WindowNotFound: window id \"does-not-exist\": ")
+		);
 	}
 
 	fn click_at(target: Target) -> Request {

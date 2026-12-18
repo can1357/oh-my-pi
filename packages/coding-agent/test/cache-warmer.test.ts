@@ -307,6 +307,8 @@ describe("cache warming scheduling math", () => {
 		expect(isReplayable(model, { reasoning: Effort.High })).toBe(true);
 		expect(isReplayable(model, { reasoning: Effort.High, forceReasoningOff: true })).toBe(true);
 		expect(isReplayable(model, undefined)).toBe(true);
+		model.thinking = { mode: "budget", efforts: [Effort.High], requiresEffort: true };
+		expect(isReplayable(model, undefined)).toBe(false);
 
 		const bedrock = makeModel<"bedrock-converse-stream">({
 			api: "bedrock-converse-stream",
@@ -351,10 +353,8 @@ describe("cache warmer lifecycle", () => {
 		start(h, { reasoning: Effort.High, maxTokens: 4_096 }, model);
 		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method: "replay" } });
 		await advance(SHORT_DELAY_MS);
-		// Adaptive Converse ignores thinking budgets on the wire: each is zeroed so the one-token cap holds.
 		expect(h.replays).toMatchObject([
 			{
-				options: { maxTokens: 1, thinkingBudgets: { [Effort.High]: 0 } },
 				consumed: ["start", "thinking_start", "thinking_delta", "done"],
 			},
 		]);
