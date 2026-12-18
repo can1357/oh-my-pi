@@ -3810,8 +3810,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+			type StartupPattern = { pattern: string; alias?: string; retryFallback?: InitialRetryFallbackState };
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
+				pattern.split(",").flatMap((selector): StartupPattern[] => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
@@ -3821,11 +3822,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						preferences: matchPreferences,
 					});
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-						}> = resolved.configuredPatterns.map(pattern => ({
+						const primaryPatterns = resolved.configuredPatterns.map(pattern => ({
 							pattern,
+							alias: resolved.configuredRole,
 							retryFallback: undefined,
 						}));
 						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
@@ -3865,7 +3864,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							...primaryPatterns,
 							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
 								allowMissingPrimary: true,
-							}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
+							}).map(candidate => ({
+								pattern: candidate.raw,
+								retryFallback: { ...retryFallback, alias: candidate.alias },
+							})),
 						];
 					}
 					if (resolved.model) {
@@ -3893,7 +3895,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
+				const entry = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback } = entry;
+				const alias = entry.alias ?? retryFallback?.alias;
+				const pooled = alias && settings.getModelRoleShares(alias);
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
@@ -3915,6 +3920,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
 				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
 				if (
+					!pooled &&
 					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
 						usageReservePolicy === "fail-closed") &&
 					cfgRetryUsageAwareFallback.get(settings)
@@ -4036,6 +4042,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						modelPatternRetryFallbackRole = options.modelPatternFallbackRole;
 					}
 				}
+				if (pooled && !authFallbackUsed && !retryFallback) modelPatternRetryFallbackRole = alias;
 				model = selectedModel;
 				initialRetryFallback =
 					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
@@ -4179,7 +4186,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					if (!resolved.model || !hasModelAuth(resolved.model)) continue;
 					model = resolved.model;
-					initialRetryFallback = retryFallback;
+					initialRetryFallback = { ...retryFallback, alias: candidate.alias };
 					modelFallbackMessage = undefined;
 					if (resolved.explicitThinkingLevel) {
 						restoredSessionThinkingLevel = resolved.thinkingLevel;

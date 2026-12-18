@@ -727,7 +727,6 @@ import {
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
 	cfgRetryModelFallback,
-	cfgRetryUsageAwareFallback,
 	cfgSampling,
 	cfgSkillful,
 	cfgTierAdvisor,
@@ -3037,6 +3036,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
+			poolLastReply: () => this.#findLastAssistantMessage() ?? this.#branchPromptCacheObservation()?.reply,
+			canRebalancePool: fresh =>
+				(fresh && !this.#inheritedProviderPromptCacheKey) ||
+				(!this.isRetrying && this.getPromptCacheStatus(Date.now(), 0)?.state === "cold"),
+			poolMemberChanged: (previous, next) => {
+				this.#closeProviderSessionsForModelSwitch(previous, next);
+				this.#clearInheritedProviderPromptCacheKey();
+			},
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -3082,7 +3089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
 			if (
-				!cfgRetryUsageAwareFallback.get(this.settings) ||
+				!this.#recovery.needsUsagePreflight ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
 				return;
@@ -3094,16 +3101,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
-			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
-			if (this.#usagePreflightReadyForNextModelCall) {
-				const checkedModel = this.#usagePreflightReadyModel;
+			if (this.#recovery.needsUsagePreflight) {
+				const ready = this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model;
 				this.#usagePreflightReadyForNextModelCall = false;
 				this.#usagePreflightReadyModel = undefined;
-				if (checkedModel === this.model) return;
-			}
-			if (!(await this.#runUsageAwarePreflight(signal))) {
-				signal?.throwIfAborted();
-				throw new DOMException("Usage preflight cancelled", "AbortError");
+				if (!ready && !(await this.#runUsageAwarePreflight(signal))) {
+					signal?.throwIfAborted();
+					throw new DOMException("Usage preflight cancelled", "AbortError");
+				}
 			}
 		});
 		const statsHost: SessionStatsTrackerHost = {
@@ -7001,7 +7006,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { status: "skipped", reason: reverted ? "post-restore-unavailable" : "session-unavailable" };
 				}
 			}
-			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+			if (this.#recovery.needsUsagePreflight) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
@@ -7766,7 +7771,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		armMessages: readonly AgentMessage[],
 		armRevision: number,
 	): PromptCacheChange | undefined {
-		const next = this.#promptCacheShape(this.model);
+		const next = this.#promptCacheShape(this.#recovery.requestModel);
 		if (next.model !== arm.model) return { kind: "model", from: arm.modelName, to: next.modelName };
 		if (next.thinkingLevel !== arm.thinkingLevel) {
 			return { kind: "thinking", from: arm.thinkingLevel ?? "off", to: next.thinkingLevel ?? "off" };
@@ -7861,7 +7866,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const tier =
 			observedPromptCacheTier(reply.usage) ?? requestedTier ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return undefined;
-		const current = this.model;
+		const current = this.#recovery.requestModel;
 		let change: ObservedPromptCacheEntry["change"];
 		if (current?.provider !== model.provider || current.id !== model.id) {
 			change = { kind: "model", from: model.name, to: current?.name ?? "no model" };
@@ -8630,6 +8635,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#detachUsageBeforeQueueDequeue = undefined;
 		this.#detachUsageBeforeModelCall?.();
 		this.#detachUsageBeforeModelCall = undefined;
+		this.#recovery.detachPool();
 		if (this.agent.prepareQueuedMessages === this.#prepareQueuedUserMessages) {
 			this.agent.prepareQueuedMessages = undefined;
 		}
@@ -9314,8 +9320,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						controller.signal,
 						this.#usageFallbackConfirmer,
 					);
-					if (fallbackCommitted) return true;
 					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
+					if (fallbackCommitted) {
+						if (!this.#recovery.pool) return true;
+						continue;
+					}
 					if (this.model === model || modelsAreEqual(this.model, model)) return true;
 				} catch (error) {
 					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
@@ -12192,7 +12201,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			// Validate API key; a provider without one walks the retry fallback chain first.
-			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+			const apiKey = await logger.time("prompt:apiKey", () =>
+				this.#modelRegistry.getApiKey(this.#recovery.requestModel ?? model, this.sessionId),
+			);
 			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
@@ -16494,7 +16505,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Requests from here on open fresh provider sessions. A response still streaming over the
 			// retired ones keeps them until its run ends — the whole run, tool turns included, so an
 			// idle Codex WebSocket stays connected that long.
-			this.#closeProviderSessionsForModelSwitch(currentModel, model, this.agent.waitForIdle());
+			this.#closeProviderSessionsForModelSwitch(
+				this.#recovery.requestModel ?? currentModel,
+				model,
+				this.agent.waitForIdle(),
+			);
 			if (isChanging && !options?.restoringSession) {
 				this.#maintenance.noteModelSwitch(currentModel);
 				// A restore puts back the model the resumed session's prefix was cached under, so the
@@ -16551,7 +16566,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#closeCodexProviderSessionsForHistoryRewrite(): void {
-		const currentModel = this.model;
+		const currentModel = this.#recovery.requestModel;
 		if (currentModel?.api !== "openai-codex-responses") return;
 		this.#closeProviderSessionsForModelSwitch(currentModel, currentModel);
 	}
@@ -16565,7 +16580,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#resetCurrentResponsesProviderSession(reason: string): void {
-		const currentModel = this.model;
+		const currentModel = this.#recovery.requestModel;
 		if (currentModel?.api === "openai-responses") {
 			// Keep the closed record: it rebuilds history from message content until
 			// the next success, while a fresh one on a host without connection

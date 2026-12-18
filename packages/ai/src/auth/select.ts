@@ -302,11 +302,12 @@ export class CredentialSelector {
 		options: AuthApiKeyOptions | undefined,
 		filter?: (credential: ApiKeyCredential) => boolean,
 	): Promise<ApiKeySelection | undefined> {
-		const credentials = this.#deps.pool
-			.credentials(provider)
-			.map((credential, index) => ({ credential, index }))
+		const entries = this.#deps.pool.entries(provider);
+		const credentials = entries
+			.map(({ credential }, index) => ({ credential, index }))
 			.filter((entry): entry is ApiKeySelection => {
 				if (entry.credential.type !== "api_key") return false;
+				if (options?.excludedCredentialIds?.includes(entries[entry.index].id)) return false;
 				return filter?.(entry.credential) ?? true;
 			});
 
@@ -740,9 +741,9 @@ export class CredentialSelector {
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthResolutionResult | undefined> {
 		await this.#deps.pool.adoptExternalChanges();
-		const stored = this.#deps.pool
-			.credentials(provider)
-			.map((credential, index) => ({ credential, index }))
+		const entries = this.#deps.pool.entries(provider);
+		const stored = entries
+			.map(({ credential }, index) => ({ credential, index }))
 			.filter((entry): entry is { credential: OAuthCredential; index: number } => entry.credential.type === "oauth");
 		this.#deps.policies.validateFor(
 			provider,
@@ -750,12 +751,16 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		const credentials = stored.filter(
+			entry =>
+				this.#deps.affinity.allows(provider, sessionId, entry.credential) &&
+				!options?.excludedCredentialIds?.includes(entries[entry.index].id),
+		);
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
 		// selection started with even if a peer reorders the live pool.
-		const credentialIds = this.#deps.pool.entries(provider).map(entry => entry.id);
+		const credentialIds = entries.map(entry => entry.id);
 		this.#deps.policies.validateUsageCapability(provider, this.#deps.usage.canFetchOAuthUsage(provider));
 
 		const providerKey = providerTypeKey(provider, "oauth");

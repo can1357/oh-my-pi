@@ -476,6 +476,8 @@ export interface ModelUsageAccountHealth {
 	selected?: true;
 	state: ModelUsageHealthState;
 	remainingFraction?: number;
+	/** Signed quota pacing margin for this account; present only for measured healthy accounts when requested. */
+	usageSurplus?: number;
 	resetsAt?: number;
 }
 
@@ -491,6 +493,8 @@ export interface ModelUsageHealthOptions {
 	sessionId?: string;
 	baseUrl?: string;
 	reserveFraction: number;
+	/** At this percentage of any measured window the account is depleted for this lookup only. */
+	usageSharePct?: number;
 	signal?: AbortSignal;
 }
 
@@ -498,6 +502,8 @@ export interface ModelUsageHealthOptions {
 export type AuthApiKeyOptions = {
 	baseUrl?: string;
 	modelId?: string;
+	/** Omit these stored rows for this request, without changing the provider's credential blocks. */
+	excludedCredentialIds?: readonly number[];
 	/**
 	 * {@link oauthAccountKey}s known to serve `modelId` from discovery.
 	 * Unblocked matches win, then other unblocked plan-eligible accounts, before blocked fallbacks.

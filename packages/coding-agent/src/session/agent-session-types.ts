@@ -195,6 +195,8 @@ export type UsageFallbackConfirmer = (confirmation: UsageFallbackConfirmation, s
 export interface InitialRetryFallbackState {
 	/** Role whose configured primary was unavailable. */
 	role: string;
+	/** Role referenced by the selected chain entry, distinct from its owner. */
+	alias?: string;
 	/** Configured primary selector retained for restoration when it becomes available. */
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */

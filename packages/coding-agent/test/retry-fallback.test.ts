@@ -41,6 +41,63 @@ const bundledLookup = lookup(
 );
 
 describe("retry fallback selector resolution", () => {
+	it("keeps a pooled role alias as one fallback hop and prefers a credentialed member", () => {
+		const context = createContext(
+			{ task: ["@pool:high", "openai/gpt-4o-mini"] },
+			{
+				task: "xai-oauth/grok-4.7",
+				pool: "@missing,@first,@second",
+				first: "google/gemini-3.5-flash",
+				second: "google-vertex/gemini-3.5-flash",
+			},
+			{ ...bundledLookup, hasConfiguredAuth: model => model.provider === "google-vertex" },
+		);
+		const candidates = findRetryFallbackCandidates(context, "task", "xai-oauth/grok-4.7");
+		expect(candidates.map(candidate => [candidate.raw, candidate.alias])).toEqual([
+			["google-vertex/gemini-3.5-flash:high", "pool"],
+			["openai/gpt-4o-mini", undefined],
+		]);
+		expect(findRetryFallbackCandidates(context, "task", "google/gemini-3.5-flash:high").map(c => c.raw)).toEqual([
+			"openai/gpt-4o-mini",
+		]);
+	});
+
+	it("matches any physical member of a role primary without adding child fallback hops", () => {
+		const context = createContext(
+			{ task: ["openai/gpt-4o-mini"] },
+			{
+				task: "@first,@missing,@second",
+				first: "google/gemini-3.5-flash",
+				second: "google-vertex/gemini-3.5-flash",
+			},
+		);
+		const current = "google-vertex/gemini-3.5-flash";
+		expect(resolveRetryFallbackChainKey(context, current)).toBe("task");
+		expect(findRetryFallbackCandidates(context, "task", current).map(candidate => candidate.raw)).toEqual([
+			"openai/gpt-4o-mini",
+		]);
+		const wrapped = findRetryFallbackCandidates(context, "task", "openai/gpt-4o-mini", undefined, {
+			wrapAround: true,
+		});
+		expect(wrapped.map(candidate => [candidate.raw, candidate.alias])).toEqual([["google/gemini-3.5-flash", "task"]]);
+	});
+
+	it("skips unknown role aliases without accepting an invalid thinking suffix", () => {
+		const context = createContext(
+			{ task: ["@missing", "@known:invalid", "@known:low"] },
+			{ task: "xai-oauth/grok-4.7", known: "openai/gpt-4o-mini" },
+		);
+		expect(findRetryFallbackCandidates(context, "task", "xai-oauth/grok-4.7")).toEqual([
+			{
+				raw: "openai/gpt-4o-mini:low",
+				alias: "known",
+				provider: "openai",
+				id: "gpt-4o-mini",
+				thinkingLevel: ThinkingLevel.Low,
+			},
+		]);
+	});
+
 	it("chooses exact model, longest wildcard, role and default in order", () => {
 		const selector = "openrouter/google/gemini-3.5-flash";
 		const priority = ["default", "task", "openrouter/*", "openrouter/google/*", selector];
@@ -308,6 +365,27 @@ describe("retry fallback selector resolution", () => {
 });
 
 describe("retry fallback route validation", () => {
+	it("validates role aliases by their physical members without requiring credentials", () => {
+		const model = getBundledModel("openai", "gpt-4o-mini");
+		if (!model) throw new Error("Expected bundled OpenAI test model");
+		const registry = {
+			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
+			hasProvider: (provider: string) => provider === model.provider,
+			getProviderModels: (provider: string) => (provider === model.provider ? [model] : []),
+			getAll: (): Model[] => [model],
+		};
+		const warnings: string[] = [];
+		validateRetryFallbackChains(
+			Settings.isolated({
+				modelRoles: { pool: "@missing,@child", child: "openai/gpt-4o-mini" },
+				"retry.fallbackChains": { default: ["@pool:high", "@absent"] },
+			}),
+			registry,
+			warning => warnings.push(warning),
+		);
+		expect(warnings).toEqual(["Fallback chain for role 'default' references unknown model: @absent"]);
+	});
+
 	it("accepts upstream-pinned keys and entries without credentials or the full catalog but warns for unknown models", () => {
 		const model = getBundledModel("openrouter", "qwen/qwen3-coder");
 		if (!model) throw new Error("Expected bundled OpenRouter test model");

@@ -250,6 +250,179 @@ describe("AuthStorage model usage health", () => {
 		expect(health.accounts[0]?.remainingFraction).toBeCloseTo(0.05);
 	});
 
+	it.each([
+		["daily", 0.7 - Number.EPSILON, "healthy"],
+		["daily", 0.7, "depleted"],
+		["daily", 0.7 + Number.EPSILON, "depleted"],
+		["monthly", 0.7 - Number.EPSILON, "healthy"],
+		["monthly", 0.7, "depleted"],
+		["monthly", 0.7 + Number.EPSILON, "depleted"],
+	] as const)("enforces the share against %s usage at %s", async (window, used, expected) => {
+		const daily = limit("daily", window === "daily" ? used : 0.1);
+		const monthly = limit("monthly", window === "monthly" ? used : 0.1);
+		// A measured limit without a reset clock still enforces the share.
+		if (window === "monthly") monthly.window = { id: "monthly", label: "monthly" };
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [daily, monthly]),
+		});
+
+		const shared = await storage.health.model("anthropic", { ...model, usageSharePct: 70 });
+		expect(shared.state).toBe(expected);
+		expect(shared.accounts[0]?.state).toBe(expected);
+		if (expected === "depleted") {
+			expect(shared.accounts[0]).not.toHaveProperty("usageSurplus");
+			expect(shared.accounts[0]).not.toHaveProperty("resetsAt");
+		}
+		const ordinary = await storage.health.model("anthropic", model);
+		expect(ordinary.state).toBe("healthy");
+	});
+
+	it("ignores unknown, unmeasured, expired, and unrelated windows when enforcing a share", async () => {
+		const unknown = limit("unknown", 1);
+		unknown.status = "unknown";
+		const unmeasured = limit("unmeasured", 0.8);
+		unmeasured.amount = { unit: "percent" };
+		const expired = limit("expired", 0.8);
+		expired.window = { id: "expired", label: "expired", resetsAt: Date.now() - 60_000 };
+		const usage = report("account-1", [
+			limit("active", 0.1),
+			unknown,
+			unmeasured,
+			expired,
+			limit("other", 0.8, "other"),
+		]);
+		usage.fetchedAt = Date.now() - 120_000;
+		const storage = await createStorage([oauthRow(1)], { "account-1": usage });
+
+		const health = await storage.health.model("anthropic", { ...model, usageSharePct: 70 });
+		expect(health.state).toBe("healthy");
+		expect(health.accounts[0]?.state).toBe("healthy");
+	});
+
+	it("reports a capped selected account without hiding a healthy sibling or blocking the credential", async () => {
+		const store = makeStore([apiKeyRow(1, "login"), apiKeyRow(2, "login")]);
+		store.setCache(
+			"session:sticky:anthropic:share-session",
+			JSON.stringify({ type: "api_key", index: 0, credentialId: 1, lastUsedAtMs: Date.now() }),
+			Math.floor(Date.now() / 1000) + 3600,
+		);
+		const storage = await openStorage(
+			store,
+			makeUsageProvider({
+				"key-1": report("key-1", [limit("daily", 0.7)]),
+				"key-2": report("key-2", [limit("daily", 0.2)]),
+			}),
+		);
+
+		const health = await storage.health.model("anthropic", {
+			...model,
+			sessionId: "share-session",
+			usageSharePct: 70,
+		});
+		expect(health.state).toBe("healthy");
+		const selected = health.accounts.find(account => account.selected);
+		expect(selected).toMatchObject({ credentialId: 1, state: "depleted" });
+		expect(selected?.remainingFraction).toBeCloseTo(0.3);
+		expect(health.accounts.find(account => account.credentialId === 2)?.state).toBe("healthy");
+		expect((await storage.health.model("anthropic", model)).accounts.map(account => account.state)).toEqual([
+			"healthy",
+			"healthy",
+		]);
+		expect(await storage.keys.get("anthropic", "share-session", model)).toBe("key-1");
+		expect(
+			await storage.keys.get("anthropic", "share-session", {
+				...model,
+				excludedCredentialIds: [1],
+			}),
+		).toBe("key-2");
+	});
+
+	it("keeps a request-local cap stricter than OAuth affinity and inside the existing session scope", async () => {
+		const storage = await createStorage([oauthRow(1), oauthRow(2)], {
+			"account-1": report("account-1", [limit("daily", 0.7)]),
+			"account-2": report("account-2", [limit("daily", 0.2)]),
+		});
+		const sessionId = "share-oauth";
+		expect(storage.sessions.pin("anthropic", sessionId, 1)).toBe(true);
+		const selected = await storage.keys.getWithCredential("anthropic", sessionId, {
+			...model,
+			excludedCredentialIds: [1],
+		});
+		expect(selected?.credentialId).toBe(2);
+		storage.sessions.restrict("anthropic", sessionId, ["account:account-1"]);
+		const health = await storage.health.model("anthropic", { ...model, sessionId, usageSharePct: 70 });
+		expect(health.state).toBe("depleted");
+		expect(health.accounts.map(account => account.credentialId)).toEqual([1]);
+	});
+
+	it("reports the tightest signed quota-share surplus across scoped fixed windows without changing legacy health", async () => {
+		const now = Date.now();
+		const short = limit("short", 0.1);
+		short.window = { id: "short", label: "short", durationMs: 120_000, resetsAt: now + 60_000 };
+		const long = limit("long", 0.2);
+		long.window = { id: "long", label: "long", durationMs: 240_000, resetsAt: now + 180_000 };
+		const otherModel = limit("other", 0.8, "other");
+		otherModel.window = { id: "other", label: "other", durationMs: 120_000, resetsAt: now + 60_000 };
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [short, long, otherModel]),
+		});
+
+		const legacy = await storage.health.model("anthropic", model);
+		const shared = await storage.health.model("anthropic", { ...model, usageSharePct: 50 });
+
+		expect(legacy.state).toBe("healthy");
+		expect(legacy.accounts[0]).not.toHaveProperty("usageSurplus");
+		expect(shared.state).toBe("healthy");
+		expect(shared.accounts[0]?.remainingFraction).toBeCloseTo(0.8);
+		expect(shared.accounts[0]?.usageSurplus).toBeCloseTo(-0.15, 2);
+		expect(shared).not.toHaveProperty("usageSurplus");
+	});
+
+	it("uses an unambiguous provider duration default but skips unknown clocks and regeneration ticks", async () => {
+		const now = Date.now();
+		const short = limit("short", 0.2);
+		short.window = { id: "short", label: "short", resetsAt: now + 30_000 };
+		const noClock = limit("long", 0.3);
+		noClock.window = { id: "long", label: "long", durationMs: 60_000 };
+		const tick = limit("tick", 0.35);
+		tick.window = { id: "tick", label: "tick", durationMs: 60_000, resetsAt: now + 10_000, resetLabel: "regen" };
+		const noDuration = limit("extra", 0.4);
+		noDuration.window = { id: "extra", label: "extra", resetsAt: now + 10_000 };
+		const unknown = limit("unknown", 0.45);
+		unknown.status = "unknown";
+		unknown.window = { id: "unknown", label: "unknown", durationMs: 60_000, resetsAt: now + 10_000 };
+		const unmeasured = limit("unmeasured", 0.2);
+		unmeasured.amount = { unit: "percent" };
+		unmeasured.window = { id: "unmeasured", label: "unmeasured", durationMs: 60_000, resetsAt: now + 10_000 };
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [short, noClock, tick, noDuration, unknown, unmeasured]),
+		});
+
+		const health = await storage.health.model("anthropic", { ...model, usageSharePct: 50 });
+		expect(health.accounts[0]?.usageSurplus).toBeCloseTo(0.1, 2);
+	});
+
+	it("omits quota-share surplus for unknown, reserve, depleted, and past-reset accounts", async () => {
+		const now = Date.now();
+		const healthy = limit("healthy", 0.2);
+		healthy.window = { id: "healthy", label: "healthy", resetsAt: now - 60_000, durationMs: 120_000 };
+		const noClock = limit("no-clock", 0.2);
+		noClock.window = { id: "no-clock", label: "no-clock", durationMs: 120_000 };
+		const old = report("account-1", [healthy, noClock]);
+		old.fetchedAt = now - 120_000;
+		const storage = await createStorage([oauthRow(1), oauthRow(2), oauthRow(3), oauthRow(4)], {
+			"account-1": old,
+			"account-2": report("account-2", [limit("reserve", 0.95)]),
+			"account-3": report("account-3", [limit("depleted", 1)]),
+			"account-4": null,
+		});
+
+		const health = await storage.health.model("anthropic", { ...model, usageSharePct: 98 });
+		expect(health.state).toBe("healthy");
+		expect(health.accounts.map(account => account.state)).toEqual(["healthy", "reserve", "depleted", "unknown"]);
+		for (const account of health.accounts) expect(account).not.toHaveProperty("usageSurplus");
+	});
+
 	it("expires short and long usage windows independently", async () => {
 		const now = Date.now();
 		const usageReport = report("account-1", [limit("5-hour", 1), limit("7-day", 0.95)]);

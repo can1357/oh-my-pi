@@ -1666,12 +1666,17 @@ export async function buildSessionOptions(
 			if (resolved.configuredRole) options.modelRole = resolved.configuredRole;
 			options.rebindModelAfterDiscovery = true;
 			// The recorded role carries the starting effort, or cycling back into `default` overrides it.
-			activeSettings.overrideModelRoles({
-				default: formatModelSelectorValue(
-					resolved.selector ?? formatModelStringWithRouting(resolved.model),
-					parsed.thinking ?? resolved.thinkingLevel,
-				),
-			});
+			const alias = resolved.configuredRole;
+			if (!alias || !activeSettings.getModelRoleShares(alias)) {
+				activeSettings.overrideModelRoles({
+					default: formatModelSelectorValue(
+						resolved.selector ?? formatModelStringWithRouting(resolved.model),
+						parsed.thinking ?? resolved.thinkingLevel,
+					),
+				});
+			} else if (alias !== "default") {
+				activeSettings.overrideModelRoles({ default: `@${alias}` });
+			}
 			if (!parsed.thinking && resolved.thinkingLevel) options.thinkingLevel = resolved.thinkingLevel;
 		}
 	}

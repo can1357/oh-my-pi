@@ -2,16 +2,16 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
+import { formatModelSelectorValue, parseModelString, revisionSpellingKey } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
 	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelRoleValue,
 	resolveRoutedModelSelector,
-	revisionSpellingKey,
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
@@ -30,6 +30,8 @@ export type RetryFallbackRevertPolicy = "never" | "cooldown-expiry";
  */
 export interface RetryFallbackSelector {
 	raw: string;
+	/** Original role alias, without the `@` prefix. */
+	alias?: string;
 	provider: string;
 	id: string;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
@@ -39,6 +41,7 @@ export interface RetryFallbackSelector {
 export interface RetryFallbackModelLookup {
 	find(provider: string, id: string): Model | undefined;
 	hasProvider(provider: string): boolean;
+	hasConfiguredAuth?(model: Model): boolean;
 }
 
 /**
@@ -57,6 +60,8 @@ export interface ActiveRetryFallbackState {
 	/** Chain key that produced this fallback: a model-role name or a model-selector key. */
 	role: string;
 	originalSelector: string;
+	/** Role alias selected for the active fallback, without the `@` prefix. */
+	alias?: string;
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
@@ -354,6 +359,21 @@ export function validateRetryFallbackChains(
 				}
 				continue;
 			}
+			if (selectorStr.trim().startsWith("@")) {
+				const alias = resolveExplicitModelRole(selectorStr, settings);
+				const patterns = alias ? resolveConfiguredModelPatterns(selectorStr, settings) : [];
+				if (patterns.some(pattern => resolveRoutedModelSelector(modelRegistry, pattern))) continue;
+				if (
+					patterns.length > 0 &&
+					patterns.every(pattern => {
+						const parsed = parseRetryFallbackSelector(pattern, modelRegistry);
+						return parsed !== undefined && isDiscoveryPending(parsed.provider);
+					})
+				)
+					continue;
+				report(`Fallback chain for ${keyKind} '${key}' references unknown model: ${selectorStr}`);
+				continue;
+			}
 			if (isRetryFallbackWildcardKey(selectorStr)) {
 				const { provider } = parseRetryFallbackWildcard(selectorStr, candidate =>
 					isKnownProvider(modelRegistry, candidate),
@@ -392,15 +412,53 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
 	}
 }
 
+/**
+ * Resolve an alias to one physical selector while retaining the alias as one
+ * chain hop. Prefer the active member for chain positioning, otherwise prefer
+ * the first member with configured credentials.
+ */
+function resolveRetryFallbackRoleSelector(
+	context: RetryFallbackResolutionContext,
+	value: string,
+	current?: RetryFallbackSelector,
+	projectedRole?: string,
+): RetryFallbackSelector | undefined {
+	const alias = resolveExplicitModelRole(value, context);
+	const patterns = resolveConfiguredModelPatterns(value, context);
+	let first: RetryFallbackSelector | undefined;
+	let credentialed: RetryFallbackSelector | undefined;
+	for (const pattern of patterns) {
+		const parsed = parseRetryFallbackSelector(pattern, context.modelLookup);
+		if (!parsed) continue;
+		const resolved = resolveRoutedModelSelector(context.modelLookup, parsed.raw);
+		if (!resolved) continue;
+		const selector = { ...parsed, alias: projectedRole ?? alias };
+		if (current && selector.provider === current.provider && selector.id === current.id) return selector;
+		first ??= selector;
+		if (!credentialed && (context.modelLookup.hasConfiguredAuth?.(resolved.model) ?? true)) {
+			credentialed = selector;
+		}
+	}
+	return credentialed ?? first;
+}
+
 /** Resolves the primary selector represented by a fallback-chain key. */
 function getRetryFallbackPrimarySelector(
 	context: RetryFallbackResolutionContext,
 	chainKey: string,
+	current?: RetryFallbackSelector,
 ): RetryFallbackSelector | undefined {
 	if (isRetryFallbackWildcardKey(chainKey)) return undefined;
 	if (isRetryFallbackModelKey(chainKey)) return parseRetryFallbackSelector(chainKey, context.modelLookup);
 	const configuredSelector = context.getModelRole(chainKey);
-	return configuredSelector ? parseRetryFallbackSelector(configuredSelector, context.modelLookup) : undefined;
+	if (!configuredSelector) return undefined;
+	if (configuredSelector.includes(",")) {
+		return resolveRetryFallbackRoleSelector(context, configuredSelector, current, chainKey);
+	}
+	if (configuredSelector.trim().startsWith("@")) {
+		return resolveRetryFallbackRoleSelector(context, configuredSelector, current);
+	}
+	return parseRetryFallbackSelector(configuredSelector, context.modelLookup);
 }
 
 /** How a chain key's primary selector matches the current selector. */
@@ -536,7 +594,7 @@ export function resolveRetryFallbackChainKey(
 	for (const key in context.chains) {
 		if (isRetryFallbackModelKey(key) || isKindRole(key)) continue;
 		const kind = selectorMatchKind(
-			getRetryFallbackPrimarySelector(context, key),
+			getRetryFallbackPrimarySelector(context, key, parsedCurrent),
 			parsedCurrent,
 			parsedPlainCurrent,
 			currentModel,
@@ -576,6 +634,10 @@ function parseRetryFallbackChainEntry(
 	entry: string,
 	current: RetryFallbackSelector | undefined,
 ): RetryFallbackSelector | undefined {
+	if (entry.trim().startsWith("@")) {
+		if (!resolveExplicitModelRole(entry, context)) return undefined;
+		return resolveRetryFallbackRoleSelector(context, entry, current);
+	}
 	if (!isRetryFallbackWildcardKey(entry)) return parseRetryFallbackSelector(entry, context.modelLookup);
 	if (!current) return undefined;
 	const { provider, idPrefix } = parseRetryFallbackWildcard(entry, candidate =>
@@ -619,7 +681,9 @@ function getRetryFallbackEffectiveChain(
 	// Keyed by catalog identity, so a respelled entry for a model already in the chain is dropped.
 	const seen = new Set<string>();
 	const identity = (selector: RetryFallbackSelector) =>
-		`${formatRetryFallbackBaseSelector(selector)}:${selector.thinkingLevel ?? ""}`;
+		selector.alias
+			? `@${selector.alias}:${selector.thinkingLevel ?? ""}`
+			: `${formatRetryFallbackBaseSelector(selector)}:${selector.thinkingLevel ?? ""}`;
 	const chain: RetryFallbackSelector[] = [];
 	if (isRetryFallbackWildcardKey(chainKey)) {
 		// A wildcard key has no fixed primary: the active model is the
@@ -629,7 +693,7 @@ function getRetryFallbackEffectiveChain(
 			seen.add(identity(parsedCurrent));
 		}
 	} else {
-		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
+		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey, parsedCurrent);
 		if (primarySelector) {
 			chain.push(primarySelector);
 			seen.add(identity(primarySelector));

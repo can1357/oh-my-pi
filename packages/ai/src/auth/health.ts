@@ -33,7 +33,7 @@ import type { UsageService } from "./usage";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
 import type { UsageRequestDescriptor } from "./usage-cache";
-import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
+import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue, usageShareSurplus } from "./usage-report";
 
 /** Dependencies for model pool health and stored credential probes. */
 export interface CredentialHealthDeps {
@@ -108,16 +108,19 @@ export class CredentialHealth implements HealthApi {
 			return { state: "unknown", accounts: [] };
 		}
 
-		const stored = this.#deps.pool.entries(provider).map((entry, index) => ({
-			entry,
-			index,
-		}));
+		const stored = this.#deps.pool.entries(provider).map((entry, index) => ({ entry, index }));
 		const oauthPool = stored.filter(({ entry }) => entry.credential.type === "oauth");
 		const apiKeyPool = stored.filter(({ entry }) => entry.credential.type === "api_key");
 		const loginApiKeyPool = apiKeyPool.filter(
 			({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",
 		);
-		const pool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
+		const candidates = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
+		const pool =
+			options.usageSharePct && this.#deps.affinity.isRestricted(provider, options.sessionId)
+				? candidates.filter(({ entry }) =>
+						this.#deps.affinity.allows(provider, options.sessionId, entry.credential),
+					)
+				: candidates;
 		if (pool.length === 0) return { state: "unknown", accounts: [] };
 		const sessionCredential = this.#deps.affinity.get(provider, options.sessionId);
 		const selectedCredentialId =
@@ -144,6 +147,7 @@ export class CredentialHealth implements HealthApi {
 				: Math.max(0, Math.min(1, configured / 100));
 		};
 		const nowMs = Date.now();
+		const share = (options.usageSharePct ?? 0) / 100;
 		let accounts = await Promise.all(
 			pool.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
 				const credentialType = entry.credential.type;
@@ -191,7 +195,13 @@ export class CredentialHealth implements HealthApi {
 				if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
 
 				// `known` already dropped limits whose window reset after the report was fetched.
-				const limits = reserveUsageLimits(strategy, report, rankingContext);
+				let limits = reserveUsageLimits(strategy, report, rankingContext);
+				if (share > 0 && share <= 1) {
+					limits = limits.filter(limit => {
+						const resetAt = limit.window?.resetsAt;
+						return limit.status !== "unknown" && (resetAt === undefined || resetAt > nowMs);
+					});
+				}
 				if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
 				const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
 				if (activeExhausted.length > 0) {
@@ -212,12 +222,24 @@ export class CredentialHealth implements HealthApi {
 				if (usedFractions.length === 0) {
 					return { credentialId: entry.id, credentialType, state: "unknown" };
 				}
-				const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
+				const used = Math.max(...usedFractions);
+				const remainingFraction = Math.max(0, 1 - used);
+				if (share > 0 && share <= 1 && used >= share) {
+					return { credentialId: entry.id, credentialType, state: "depleted", remainingFraction };
+				}
+				const state = isWithinUsageReserve(remainingFraction, resolveReserveFraction(entry))
+					? "reserve"
+					: "healthy";
+				const usageSurplus =
+					state === "healthy" && share > 0 && share <= 1
+						? usageShareSurplus(limits, share, nowMs, strategy, report, rankingContext)
+						: undefined;
 				return {
 					credentialId: entry.id,
 					credentialType,
-					state: isWithinUsageReserve(remainingFraction, resolveReserveFraction(entry)) ? "reserve" : "healthy",
+					state,
 					remainingFraction,
+					...(usageSurplus !== undefined ? { usageSurplus } : {}),
 				};
 			}),
 		);

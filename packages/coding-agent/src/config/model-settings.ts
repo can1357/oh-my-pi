@@ -53,6 +53,25 @@ const EMPTY_MODEL_TAGS_RECORD: ModelTagsSettings = {};
 const EMPTY_MODEL_PRESETS_RECORD: Record<string, ModelPreset> = {};
 const EMPTY_AUTH_ACCOUNT_POLICIES: AuthAccountPolicies = [];
 
+function validateModelRoleShares(raw: unknown): void {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return;
+	for (const [role, value] of Object.entries(raw)) {
+		if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+		const entries = Object.entries(value);
+		if (entries.length < 2) throw new Error(`modelRoles.${role} needs at least two child aliases`);
+		for (const [alias, share] of entries) {
+			if (!/^@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(alias) || alias.slice(1) === role) {
+				throw new Error(`Invalid modelRoles.${role} child "${alias}"`);
+			}
+			if (typeof share !== "number" || !Number.isFinite(share) || share <= 0 || share > 100) {
+				throw new Error(
+					`Invalid modelRoles.${role} share for "${alias}": expected a number greater than 0 and at most 100`,
+				);
+			}
+		}
+	}
+}
+
 // Auth broker — credentials proxied through a remote `omp auth-broker serve`
 // host. Hidden from the UI; populate via env vars or hand-edited config.yml. Env takes
 // precedence so per-machine overrides remain trivial. The connection itself is resolved by
@@ -189,7 +208,13 @@ export const cfgModelRoleStorage = register({
 	},
 });
 
-export const cfgModelRoles = register({ id: "modelRoles", type: "record", default: EMPTY_STRING_RECORD });
+export const cfgModelRoles = register({
+	id: "modelRoles",
+	type: "record",
+	default: EMPTY_STRING_RECORD,
+	validate: validateModelRoleShares,
+	validateRaw: validateModelRoleShares,
+});
 
 /** Total provider budget for one native judge candidate, including setup and retries. */
 export const cfgJudgmentAttemptTimeoutMs = register({
