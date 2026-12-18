@@ -127,6 +127,8 @@ behavior {
 			"aster-07-15" "gpt-image-2.6-sunburst" "gpt-image-2.6-flare" "gpt-image-2.5-sunburst" "gpt-image-2.5-flare" \
 			"gemini-3-pro-image-preview"
 	}
+	quota-tiers provider="openrouter" { tier "free" "openrouter/free" "*:free"; }
+
 	// Subscription eligibility for model-aware Codex credential routing.
 	// GPT-6.1 Terra launched for Plus, Pro, Enterprise, and Edu, not Free/Go
 	// (https://openai.com/index/introducing-gpt-6-1-terra/, 2026-10-26); so did

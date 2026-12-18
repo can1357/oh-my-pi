@@ -354,6 +354,7 @@ behavior {
         tier "spark" "gpt-5.3-codex-spark"
         fallback "chat" substring="gpt-"
     }
+    quota-tiers provider="openrouter" { tier "free" "openrouter/free" "*:free" }
     hosted-default provider="zai-search" model="glm-4.7"
     spotlight-models "whiskers-latest" "whiskers-1.0.0"  // /v1/spotlight wire ids, default first
     api-routes provider="cloudflare-ai-gateway" {

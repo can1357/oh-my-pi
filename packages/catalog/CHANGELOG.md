@@ -6,6 +6,10 @@
 
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
 
+### Changed
+
+- OpenRouter's daily free-request limit applies to `openrouter/free` and model IDs ending in `:free`, so usage-aware fallback does not treat paid models as free ([#23354](https://github.com/can1357/oh-my-pi/pull/23354) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
+
 ### Fixed
 
 - LiteLLM's reported USD cost now takes precedence over static model pricing, including for free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
