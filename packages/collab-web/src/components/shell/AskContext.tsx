@@ -1,22 +1,8 @@
+import { flattenLine } from "@oh-my-pi/pi-utils/format";
 import type { ReactNode } from "react";
 import { Fragment, useMemo } from "react";
-import type { FormBlock, FormSpan, SwipeCard } from "../../../../coding-agent/src/tools/html-form/parse";
+import type { FormBlock, FormSpan } from "../../../../coding-agent/src/tools/html-form/parse";
 import { parseHtmlForm, spansText } from "../../../../coding-agent/src/tools/html-form/parse";
-
-/** Whitespace runs collapsed to one space and trimmed, matching how field questions compare. */
-function flatten(text: string): string {
-	return text.replace(/\s+/g, " ").trim();
-}
-
-/** The question a deck card is asked with, as `cardQuestion` derives it in coding-agent's form data. */
-function cardQuestion(card: SwipeCard): string {
-	const first = card.blocks.find(block => block.kind === "text");
-	if (first?.kind === "text") return spansText(first.spans);
-	for (const block of card.blocks) {
-		if ((block.kind === "image" || block.kind === "svg") && block.alt) return block.alt;
-	}
-	return card.name;
-}
 
 /** An image source a browser guest may load from agent-written HTML: a remote http(s) URL or an image data URI. */
 function safeImageSrc(src: string): string | undefined {
@@ -128,30 +114,30 @@ function ContextBlock({ block }: { block: FormBlock }): ReactNode {
 /**
  * The `ask` form's prose, tables, code and safe pictures above one of its field questions. The host mirrors the
  * form's HTML with every per-field request (`formHtml`); only its non-control blocks render here, never the
- * controls the select or editor below answers. Section legends become headings and the matching `<booldeck>`
- * card contributes its blocks; text that is the question itself is skipped because the host already titles the
+ * controls the select or editor below answers. Section legends become headings and a named `<booldeck>` card
+ * contributes its blocks; text that is the question itself is skipped because the host already titles the
  * request with it.
  */
-export function AskContext({ html, title }: { html: string; title: string }): ReactNode {
+export function AskContext({ html, title, cardName }: { html: string; title: string; cardName?: string }): ReactNode {
 	const form = useMemo(() => parseHtmlForm(html), [html]);
 	const blocks = useMemo(() => {
-		const question = flatten(title);
+		const question = flattenLine(title);
 		const shown: FormBlock[] = [];
 		const push = (block: FormBlock): void => {
 			if (block.kind === "field") return;
-			if (block.kind === "text" && flatten(spansText(block.spans)) === question) return;
+			if (block.kind === "text" && flattenLine(spansText(block.spans)) === question) return;
 			shown.push(block);
 		};
 		for (const section of form.sections) {
-			if (section.title.length > 0 && flatten(spansText(section.title)) !== question) {
+			if (section.title.length > 0 && flattenLine(spansText(section.title)) !== question) {
 				shown.push({ kind: "text", spans: section.title, heading: true });
 			}
 			for (const block of section.blocks) push(block);
 		}
-		const card = form.cards.find(candidate => flatten(cardQuestion(candidate)) === question);
+		const card = cardName ? form.cards.find(candidate => candidate.name === cardName) : undefined;
 		if (card !== undefined) for (const block of card.blocks) push(block);
 		return shown;
-	}, [form, title]);
+	}, [form, title, cardName]);
 	if (blocks.length === 0) return null;
 	return (
 		<div className="sh-ask-context">

@@ -74,7 +74,7 @@ it("draws the ask form's context above an editor question too", () => {
 	expect(html.indexOf("Each worker needs one core.")).toBeLessThan(html.indexOf('class="sh-ask-title"'));
 });
 
-it("draws the matched deck card's blocks and sanitizes them like sections", () => {
+it("draws the deck card's blocks by name and sanitizes them like sections", () => {
 	const html = render({
 		reqId: 8,
 		kind: "select",
@@ -87,6 +87,7 @@ it("draws the matched deck card's blocks and sanitizes them like sections", () =
 			</card>
 			<card name="docs"><p>Ship the docs?</p><pre>+ documented()</pre></card>
 		</booldeck></form>`,
+		cardName: "fix",
 	});
 	expect(html.indexOf('class="sh-ask-context"')).toBeGreaterThan(-1);
 	expect(html).toContain('<pre class="sh-ask-context-pre"><code>+ fixed()</code></pre>');
@@ -95,6 +96,34 @@ it("draws the matched deck card's blocks and sanitizes them like sections", () =
 	expect(html.match(/>Ship the fix\?</g) ?? []).toHaveLength(1);
 	expect(html).not.toContain("Ship the docs?");
 	expect(html).not.toContain("documented()");
+});
+
+it("picks deck card blocks by cardName when cards share an opening question", () => {
+	const formHtml = `<form><booldeck yes="Ship" no="Hold">
+		<card name="first"><p>Apply this change?</p><pre>+ first()</pre></card>
+		<card name="second"><p>Apply this change?</p><pre>+ second()</pre></card>
+	</booldeck></form>`;
+	const first = render({
+		reqId: 11,
+		kind: "select",
+		title: "Apply this change?",
+		options: ["Ship", "Hold", "Skip"],
+		formHtml,
+		cardName: "first",
+	});
+	expect(first).toContain('<pre class="sh-ask-context-pre"><code>+ first()</code></pre>');
+	expect(first).not.toContain("+ second()");
+	expect(first.match(/>Apply this change\?</g) ?? []).toHaveLength(1);
+	const second = render({
+		reqId: 12,
+		kind: "select",
+		title: "Apply this change?",
+		options: ["Ship", "Hold", "Skip"],
+		formHtml,
+		cardName: "second",
+	});
+	expect(second).toContain('<pre class="sh-ask-context-pre"><code>+ second()</code></pre>');
+	expect(second).not.toContain("+ first()");
 });
 
 it("keeps a fieldset legend in the context when it is not the question title", () => {

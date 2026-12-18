@@ -656,23 +656,34 @@ describe("guest HTML form race", () => {
 			<label>Workers <input type="number" name="workers" value="3"></label>
 		</form>`;
 		const result = controller.showFormDialog(form);
-		expect((await answer(guest, "select", "SQLite")).formHtml).toBe(form);
+		const choice = await answer(guest, "select", "SQLite");
+		expect(choice.formHtml).toBe(form);
+		expect(choice).not.toHaveProperty("cardName");
 		expect((await answer(guest, "editor", "3")).formHtml).toBe(form);
 		expect(await result).toEqual({ data: { db: "sqlite", workers: 3 } });
 	});
 
-	it("mirrors the form's HTML source with a deck card's request", async () => {
+	it("identifies each deck card by name when cards share a question", async () => {
 		const { controller, guest } = await openAsk();
-		const form = `<form><booldeck><card name="ship"><p>Ship the fix?</p><pre>+ fixed()</pre></card></booldeck></form>`;
+		const form = `<form><booldeck><card name="fix"><p>Apply this change?</p><pre>- old()</pre></card><card name="docs"><p>Apply this change?</p><pre>+ docs()</pre></card></booldeck></form>`;
 		const result = controller.showFormDialog(form);
-		expect((await answer(guest, "select", "Yes")).formHtml).toBe(form);
-		expect(await result).toEqual({ data: { ship: true } });
+		const first = await answer(guest, "select", "Yes");
+		expect(first.title).toBe("Apply this change?");
+		expect(first.formHtml).toBe(form);
+		expect(first.cardName).toBe("fix");
+		const second = await answer(guest, "select", "No");
+		expect(second.title).toBe("Apply this change?");
+		expect(second.formHtml).toBe(form);
+		expect(second.cardName).toBe("docs");
+		expect(await result).toEqual({ data: { fix: true, docs: false } });
 	});
 
 	it("sends no formHtml for a plain ask dialog", async () => {
 		const { controller, guest } = await openAsk();
 		const result = controller.showAskDialog([{ id: "q1", question: "Proceed?", options: [{ label: "Yes" }] }]);
-		expect(await answerSelect(guest, "Yes")).not.toHaveProperty("formHtml");
+		const request = await answerSelect(guest, "Yes");
+		expect(request).not.toHaveProperty("formHtml");
+		expect(request).not.toHaveProperty("cardName");
 		expect(await result).toMatchObject({ kind: "submit", results: [{ id: "q1", selectedOptions: ["Yes"] }] });
 	});
 
