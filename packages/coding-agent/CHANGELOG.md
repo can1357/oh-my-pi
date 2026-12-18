@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/login aesoteric` and `AESOTERIC_API_KEY` for Aesoteric's OpenAI-compatible API ([#22762](https://github.com/can1357/oh-my-pi/pull/22762) by [@vvsotnikov](https://github.com/vvsotnikov))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

@@ -3595,6 +3595,127 @@ export function refuselessModelManagerOptions(
 	});
 }
 
+const AESOTERIC_SEED_BY_ID = new Map(
+	seedModels<"openai-completions">("aesoteric").map(model => [model.id, model] as const),
+);
+
+/** Map Aesoteric's `reasoning` object (`supported_efforts`, `default_effort`, `mandatory`) into a ThinkingConfig. */
+function mapAesotericThinking(value: unknown): { hasMetadata: boolean; thinking: ThinkingConfig | undefined } {
+	if (!isRecord(value) || !Array.isArray(value.supported_efforts)) {
+		return { hasMetadata: false, thinking: undefined };
+	}
+	const levels: unknown[] = value.supported_efforts;
+	const efforts = parseWireEfforts(levels);
+	if (efforts.length === 0) return { hasMetadata: true, thinking: undefined };
+	const defaultLevel =
+		typeof value.default_effort === "string" ? EFFORT_BY_WIRE_VALUE[value.default_effort] : undefined;
+	const requiresEffort = typeof value.mandatory === "boolean" ? value.mandatory : !levels.includes("none");
+	return {
+		hasMetadata: true,
+		thinking: {
+			mode: "effort",
+			efforts,
+			...(defaultLevel !== undefined && efforts.includes(defaultLevel) && { defaultLevel }),
+			requiresEffort,
+		},
+	};
+}
+
+/** Parse an explicit non-negative per-token USD rate into USD per million tokens; returns `undefined` when omitted or invalid. */
+function parsePerTokenRatePerMillion(value: unknown): number | undefined {
+	if (typeof value === "string" && value.trim() === "") return undefined;
+	const parsed = toNumber(value);
+	if (parsed === undefined || parsed < 0) return undefined;
+	return Number((parsed * 1_000_000).toPrecision(12));
+}
+
+/**
+ * Resolve each Aesoteric pricing leg independently by field presence:
+ * explicit `0` overrides the fallback (free model cards), while omitted or
+ * unparseable legs preserve the seed fallback. An explicit all-zero live card
+ * (`prompt` and `completion` both `0`, with no unreadable cache legs and all
+ * resolved legs `0`) marks `pricingStatus: "free"`; absent or unreadable
+ * all-zero cards stay `"unknown"`, and paid cards leave `pricingStatus` unset.
+ */
+function mapAesotericPricing(
+	pricing: unknown,
+	fallback: TokenCost,
+): Pick<ModelSpec<"openai-completions">, "cost" | "pricingStatus"> {
+	if (!isRecord(pricing)) {
+		return fallback.input + fallback.output + fallback.cacheRead + fallback.cacheWrite === 0
+			? { cost: fallback, pricingStatus: "unknown" }
+			: { cost: fallback };
+	}
+	const parsedInput = parsePerTokenRatePerMillion(pricing.prompt);
+	const parsedOutput = parsePerTokenRatePerMillion(pricing.completion);
+	const rawCacheRead = pricing.input_cache_read ?? pricing.input_cache_reads;
+	const rawCacheWrite = pricing.input_cache_write ?? pricing.input_cache_writes;
+	const parsedCacheRead = parsePerTokenRatePerMillion(rawCacheRead);
+	const parsedCacheWrite = parsePerTokenRatePerMillion(rawCacheWrite);
+	const cost: TokenCost = {
+		input: parsedInput ?? fallback.input,
+		output: parsedOutput ?? fallback.output,
+		cacheRead: parsedCacheRead ?? fallback.cacheRead,
+		cacheWrite: parsedCacheWrite ?? fallback.cacheWrite,
+	};
+	if (cost.input + cost.output + cost.cacheRead + cost.cacheWrite > 0) return { cost };
+	const hasValidCacheRead = rawCacheRead === undefined || rawCacheRead === null || parsedCacheRead !== undefined;
+	const hasValidCacheWrite = rawCacheWrite === undefined || rawCacheWrite === null || parsedCacheWrite !== undefined;
+	return parsedInput === 0 && parsedOutput === 0 && hasValidCacheRead && hasValidCacheWrite
+		? { cost, pricingStatus: "free" }
+		: { cost, pricingStatus: "unknown" };
+}
+
+/**
+ * Aesoteric `/v1/models` rows carry OpenRouter-style per-token `pricing`,
+ * `architecture.input_modalities`, `context_length`, `max_completion_tokens`,
+ * and `reasoning` (`supported_efforts`, `default_effort`, `mandatory`). Omitted
+ * fields fall back to the authored seed row.
+ */
+function mapAesotericModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference ?? AESOTERIC_SEED_BY_ID.get(defaults.id));
+	const { pricingStatus: _inheritedPricingStatus, ...baseModel } = model;
+	const { hasMetadata, thinking } = mapAesotericThinking(entry.reasoning);
+	const inputModalities =
+		isRecord(entry.architecture) && Array.isArray(entry.architecture.input_modalities)
+			? entry.architecture.input_modalities
+			: undefined;
+	const description =
+		typeof entry.description === "string" && entry.description.trim() ? entry.description.trim() : model.description;
+	return {
+		...baseModel,
+		...(description && { description }),
+		reasoning: hasMetadata ? thinking !== undefined : model.reasoning,
+		thinking: hasMetadata ? thinking : model.thinking,
+		input: inputModalities ? toInputCapabilities(inputModalities) : model.input,
+		...mapAesotericPricing(entry.pricing, model.cost),
+	};
+}
+
+/** Aesoteric: public `/v1/models` is the complete catalog with per-token pricing, modalities, and reasoning metadata. */
+export function aesotericModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "aesoteric",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("aesoteric")!,
+		config,
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		filterModel: entry => {
+			const output = isRecord(entry.architecture) ? entry.architecture.output_modalities : undefined;
+			return !(Array.isArray(output) && output.length > 0 && !output.includes("text"));
+		},
+		mapModel: mapAesotericModel,
+		staticModels: seedModels<"openai-completions">("aesoteric"),
+	});
+}
+
 /**
  * Map onto the reference, then re-apply Yolo-Auto's provider-wide flat-rate, no-store
  * surface: a reference from another provider's bundle would otherwise leak its pricing.
