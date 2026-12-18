@@ -164,6 +164,7 @@ import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } f
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -228,13 +229,14 @@ export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 function convertForSnapcompact(messages: AgentMessage[]): Message[] {
 	for (let i = 0; i < messages.length; i++) {
 		const m = messages[i];
-		if (m.role !== "custom" || m.customType !== ASYNC_RESULT_MESSAGE_TYPE) continue;
+		if (m.role !== "custom") continue;
+		if (m.customType !== ASYNC_RESULT_MESSAGE_TYPE && m.customType !== ASYNC_NOTIFY_MESSAGE_TYPE) continue;
 		if (m.excludeFromContext || !isCustomMessageContent(m.content)) continue;
 		messages[i] = {
 			role: "toolResult",
 			// Never pair a report with (or overwrite) a real call in the same archive.
 			toolCallId: crypto.randomUUID(),
-			toolName: ASYNC_RESULT_MESSAGE_TYPE,
+			toolName: m.customType,
 			content: typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content,
 			isError: false,
 			timestamp: m.timestamp,
