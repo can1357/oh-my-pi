@@ -6,6 +6,14 @@
 
 - Added native web search for MiniMax Token Plan models (`minimax-code`, `minimax-code-cn`) through the plan's search API, on the selected model's plan key ([#22107](https://github.com/can1357/oh-my-pi/pull/22107) by [@Xytronix](https://github.com/Xytronix))
 
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
