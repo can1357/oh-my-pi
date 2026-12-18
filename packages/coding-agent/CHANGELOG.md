@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 ### Added
 
 - Added `providers.fetch: steel` (`STEEL_API_KEY` or `STEEL_BASE_URL`): a page that refuses direct fetches and the headless browser, such as an Akamai 403, is read through Steel's hosted browser instead of failing ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))

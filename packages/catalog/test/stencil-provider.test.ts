@@ -86,7 +86,13 @@ describe("Stencil Cloud model discovery", () => {
 	const roster = {
 		object: "list",
 		data: [
-			{ id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextWindow: 1_000_000, capabilities },
+			{
+				id: "anthropic/claude-sonnet-5-5",
+				name: "Claude Sonnet 5.5",
+				contextWindow: 1_000_000,
+				capabilities,
+				listPrice: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+			},
 			{
 				id: "openai/gpt-6.3-astra",
 				name: "GPT-6.3 Astra",
@@ -164,6 +170,7 @@ describe("Stencil Cloud model discovery", () => {
 		expect(byId.get("anthropic/claude-sonnet-5-5")).toMatchObject({
 			api: "anthropic-messages",
 			baseUrl: "https://cloud.example.test",
+			cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
 		});
 		expect(byId.get("openai/gpt-6.3-astra")).toMatchObject({
 			api: "openai-responses",
