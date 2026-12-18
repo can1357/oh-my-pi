@@ -33,7 +33,7 @@ import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
 import { STENCIL_LIVE_MODEL } from "./public-protocol";
-import { cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
+import { cfgLiveIdleStopMinutes, cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
 import {
 	type LiveEndpoint,
 	type LiveProvider,
@@ -59,6 +59,18 @@ const RECONNECT_MAX_TURNS = 40;
 const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
+/** The longest delay `setTimeout` honors; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/** Server events that show the call in use: speech from either side, a request, or a control action. */
+const CALL_ACTIVITY_EVENTS: Partial<Record<LiveServerEvent["type"], true>> = {
+	"input_transcript.added": true,
+	"output_transcript.added": true,
+	"output_audio.delta": true,
+	"turn.done": true,
+	"turn.interrupted": true,
+	"delegation.created": true,
+	"control.requested": true,
+};
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -259,9 +271,14 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+	/** Ends a quiet call after `live.idleStopMinutes`; each sign of use restarts it. */
+	#idleTimer: NodeJS.Timeout | undefined;
+	/** Whether {@link #idleTimer} ended the call. */
+	#endedIdle = false;
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
+			this.#restartIdleTimer();
 		}),
 	);
 
@@ -290,6 +307,11 @@ export class LiveSessionController {
 	/** Whether microphone input is currently muted. */
 	get muted(): boolean {
 		return this.#muted;
+	}
+
+	/** Whether the call ended because nothing happened on it for `live.idleStopMinutes`. */
+	get endedIdle(): boolean {
+		return this.#endedIdle;
 	}
 
 	/**
@@ -352,6 +374,7 @@ export class LiveSessionController {
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
+			this.#restartIdleTimer();
 		} catch (cause) {
 			const error = toError(cause);
 			// A stop during startup owns the terminal callback; it is not a failure of the start.
@@ -371,6 +394,7 @@ export class LiveSessionController {
 			this.#emitLevels();
 		}
 		this.#refreshAudioPhase();
+		this.#restartIdleTimer();
 		const remoteCall = this.#remoteCall;
 		if (remoteCall) {
 			void this.#remoteAudio.mute(remoteCall, this.#muted).catch(cause => {
@@ -437,6 +461,7 @@ export class LiveSessionController {
 		} finally {
 			this.#switchingRoute = false;
 			this.#refreshAudioPhase();
+			this.#restartIdleTimer();
 		}
 	}
 
@@ -627,6 +652,7 @@ export class LiveSessionController {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
+		clearTimeout(this.#idleTimer);
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		await this.#sendChain;
@@ -635,7 +661,8 @@ export class LiveSessionController {
 		this.#transportAbort.abort();
 
 		const error = this.#failure ?? cleanupError;
-		logger.info("Live call stopped", { reason: error ? "error" : "ended", error: error?.message });
+		const reason = error ? "error" : this.#endedIdle ? "idle" : "ended";
+		logger.info("Live call stopped", { reason, error: error?.message });
 		if (this.#callRecorded) {
 			try {
 				this.#persist(LIVE_CALL_ENTRY_TYPE, {
@@ -644,6 +671,7 @@ export class LiveSessionController {
 					voice: this.#voiceInUse,
 					model: this.#model(),
 					...(error ? { error: error.message } : {}),
+					...(this.#endedIdle ? { reason: "idle" } : {}),
 				});
 			} catch (cause) {
 				cleanupError ??= toError(cause);
@@ -697,6 +725,7 @@ export class LiveSessionController {
 	}
 
 	#handleLiveEvent(event: LiveServerEvent): void {
+		if (CALL_ACTIVITY_EVENTS[event.type]) this.#restartIdleTimer();
 		switch (event.type) {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
@@ -957,6 +986,7 @@ export class LiveSessionController {
 			this.#activeTools.clear();
 			this.#pushLiveState();
 			this.#deliverAtEnd(event.messages);
+			this.#restartIdleTimer();
 		}
 	}
 
@@ -1146,6 +1176,38 @@ export class LiveSessionController {
 				await transport.send(message);
 			})
 			.catch(cause => this.#reportFailure(toError(cause)));
+	}
+
+	/** Restarts the idle countdown after a sign of use; `live.idleStopMinutes` of `0` turns it off. */
+	#restartIdleTimer(): void {
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		if (this.#stopped) return;
+		const minutes = cfgLiveIdleStopMinutes.get(this.#session.settings);
+		if (!(minutes > 0)) return;
+		this.#idleTimer = setTimeout(
+			() => this.#guardEvent(() => this.#idleElapsed()),
+			Math.min(minutes * 60_000, MAX_TIMER_MS),
+		);
+		this.#idleTimer.unref?.();
+	}
+
+	/** The countdown ran out: end the call unless the agent is working or the voice is speaking or moving. */
+	#idleElapsed(): void {
+		this.#idleTimer = undefined;
+		if (
+			this.#pendingDelegations.length > 0 ||
+			this.#session.isStreaming ||
+			this.#outputActivity.active ||
+			this.#switchingRoute
+		) {
+			// The end of that work or speech restarts the countdown; until then, look again a full period later.
+			this.#restartIdleTimer();
+			return;
+		}
+		this.#endedIdle = true;
+		logger.info("Live call idle; ending it", { minutes: cfgLiveIdleStopMinutes.get(this.#session.settings) });
+		void this.stop();
 	}
 
 	#refreshAudioPhase(): void {

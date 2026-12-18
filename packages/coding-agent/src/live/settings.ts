@@ -175,6 +175,19 @@ export const cfgLiveSleepPrevention = register({
 	},
 });
 
+export const cfgLiveIdleStopMinutes = register({
+	id: "live.idleStopMinutes",
+	type: "number",
+	default: 10,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Idle Stop",
+		description:
+			"End a live call after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them",
+	},
+});
+
 /** The host devices the live settings name; unset fields are the system defaults. */
 export function liveHostDeviceChoice(scope: ScopeLike): HostDeviceChoice {
 	const inputDevice = cfgLiveInputDevice.get(scope)?.trim();

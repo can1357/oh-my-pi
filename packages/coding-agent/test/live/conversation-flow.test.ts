@@ -54,7 +54,10 @@ interface SentMessage {
 }
 
 /** A started call over a stubbed transport and session; `server` and `emit` feed realtime and session events. */
-async function startCall(history: AgentMessage[] = [], options?: { endpoint?: string }) {
+async function startCall(
+	history: AgentMessage[] = [],
+	options?: { endpoint?: string; settings?: Record<string, unknown> },
+) {
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
 	let emit: ((event: AgentSessionEvent) => void) | undefined;
 	const sent: SentMessage[] = [];
@@ -62,6 +65,9 @@ async function startCall(history: AgentMessage[] = [], options?: { endpoint?: st
 	const controlCalls: string[] = [];
 	let busy = false;
 	const awaitedSends: { count: number; resolve: () => void }[] = [];
+	/** `graceful` of each transport close: a graceful one collects the call's final usage. */
+	const closes: boolean[] = [];
+	const ended = Promise.withResolvers<Error | undefined>();
 	const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
 		mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
 	};
@@ -76,14 +82,19 @@ async function startCall(history: AgentMessage[] = [], options?: { endpoint?: st
 				sent.push(message);
 				for (const waiter of awaitedSends) if (sent.length >= waiter.count) waiter.resolve();
 			},
-			close: async () => {},
+			close: async (graceful: boolean) => {
+				closes.push(graceful);
+			},
 			sdpAnswer: "v=0 answer",
 		};
 	});
 	const session = {
 		modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
 		model: { provider: "openai-codex" },
-		settings: Settings.isolated(options?.endpoint ? { "live.endpoint": options.endpoint } : {}),
+		settings: Settings.isolated({
+			...(options?.endpoint ? { "live.endpoint": options.endpoint } : {}),
+			...options?.settings,
+		}),
 		sessionId: "s1",
 		messages: history,
 		get isStreaming() {
@@ -120,12 +131,15 @@ async function startCall(history: AgentMessage[] = [], options?: { endpoint?: st
 		session,
 		extractAssistantText: message => textOf(message),
 		sdpOffer: "v=0 offer",
-		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
+		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: ended.resolve },
 	});
 	await controller.start();
 	const server = (event: LiveServerEvent) => onEvent!(event);
 	return {
 		controller,
+		closes,
+		/** Resolves with the call's terminal error (undefined for a clean end) once it has stopped. */
+		ended: ended.promise,
 		sent,
 		controlCalls,
 		server,
@@ -377,5 +391,75 @@ describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in
 		const [promptText] = call.backendSees();
 		expect(promptText).toContain("I found two failing tests [interrupted]");
 		expect(promptText).not.toContain("in auth and billing");
+	});
+});
+
+describe("idle stop (live.idleStopMinutes)", () => {
+	const MINUTE = 60_000;
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	test("a muted call with no speech or agent work hangs up after the configured minutes", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 2 } });
+		call.controller.toggleMute();
+
+		vi.advanceTimersByTime(2 * MINUTE - 1);
+		expect(call.controller.endedIdle).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdle).toBe(true);
+		expect(await call.ended).toBeUndefined();
+		expect(call.closes).toEqual([true]);
+	});
+
+	test("speech from either side restarts the countdown", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.turn("user", "Are the tests done?");
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.server({ type: "output_transcript.added", item: { text: "Still running." } });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdle).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdle).toBe(true);
+	});
+
+	test("the call stays up while the agent works on a spoken request and hangs up one period after it answers", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		call.setBusy(true);
+		call.delegate("d1", "Run the full test suite");
+
+		vi.advanceTimersByTime(5 * MINUTE);
+		expect(call.controller.endedIdle).toBe(false);
+
+		const answer = assistant("All tests pass.");
+		call.answer(answer);
+		call.setBusy(false);
+		call.emit({ type: "agent_end", messages: [answer] });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdle).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdle).toBe(true);
+	});
+
+	test("0 keeps the call open", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 0 } });
+		vi.advanceTimersByTime(24 * 60 * MINUTE);
+		expect(call.controller.endedIdle).toBe(false);
+		await call.controller.stop();
+	});
+
+	test("a value past setTimeout's range does not hang up at once", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1e9 } });
+		vi.advanceTimersByTime(24 * 60 * MINUTE);
+		expect(call.controller.endedIdle).toBe(false);
+		await call.controller.stop();
 	});
 });
