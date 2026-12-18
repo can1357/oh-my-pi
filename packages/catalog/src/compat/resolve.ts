@@ -619,13 +619,12 @@ function detectOpenAICompat(
 					: undefined,
 		streamFirstEventTimeoutMs: d.isLocalServingBackend ? 0 : undefined,
 		streamIdleTimeoutMs,
-		stripDeepseekSpecialTokens: false,
 		neutralizeDeepseekSpecialTokens: false,
 		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
 		stripThinkingHistory: undefined,
 		// URL-derived like the Responses field; unset off the official OpenAI API.
 		officialEndpoint: endpoint.official || undefined,
-		streamMarkupHealingPattern: detectStreamMarkupHealing(spec.provider, facts, endpoint),
+		streamMarkupHealingPattern: detectStreamMarkupHealing(endpoint),
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
@@ -647,26 +646,13 @@ function detectOpenAICompat(
 }
 
 /**
- * Default leaked-markup healer. Kimi/DeepSeek dedicated grammars are keyed on
- * identity class; official OpenAI heals nothing; everything else defaults to
- * the generic `thinking` healer. DSML is DeepSeek's own tool-call grammar, so
- * every host serving a DeepSeek model gets it — gateways, local backends, and
- * custom providers alike.
+ * Default leaked-markup healer: official OpenAI heals nothing; everything else
+ * heals reasoning only. A tool-call grammar (`dsml`, `kimi`) turns text into
+ * calls, so only a `stream-markup-healing-pattern` rule naming a host without
+ * working tool calls assigns one.
  */
-function detectStreamMarkupHealing(
-	provider: string,
-	facts: IdentityFacts,
-	endpoint: OpenAIEndpoint,
-): ResolvedOpenAISharedCompat["streamMarkupHealingPattern"] {
-	// The dedicated Kimi grammar targets the K2 chat template; K3 and unranked
-	// Kimi ids keep the generic healer, matching the census. The Kimi Code
-	// providers own the pattern in their provider rules instead
-	// (`stream-markup-healing-pattern "kimi"` in rules/providers/kimi-code*.kdl).
-	const isKimiK2 = facts.is("kimi") && facts.identity.family?.startsWith("k2") === true;
-	if (provider === "moonshot" || isKimiK2) return "kimi";
-	if (facts.is("deepseek")) return "dsml";
-	if (endpoint.official) return undefined;
-	return "thinking";
+function detectStreamMarkupHealing(endpoint: OpenAIEndpoint): ResolvedOpenAISharedCompat["streamMarkupHealingPattern"] {
+	return endpoint.official ? undefined : "thinking";
 }
 
 function fixupOpenAICompat(
@@ -852,8 +838,7 @@ function resolveOpenAIResponsesPolicy(
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		cacheControlFormat: isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
-		stripDeepseekSpecialTokens: false,
-		streamMarkupHealingPattern: detectStreamMarkupHealing(provider, facts, endpoint),
+		streamMarkupHealingPattern: detectStreamMarkupHealing(endpoint),
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
@@ -1025,7 +1010,12 @@ function resolveBedrockPolicy(spec: ModelSpec<"bedrock-converse-stream">, axes: 
 }
 
 function resolveOllamaPolicy(spec: ModelSpec<"ollama-chat">, axes: ResolvedAxes): ResolvedOllamaCompat {
-	const compat: ResolvedOllamaCompat = { stripThinkingHistory: false, supportsSamplingParams: undefined };
+	const compat: ResolvedOllamaCompat = {
+		stripThinkingHistory: false,
+		supportsSamplingParams: undefined,
+		// Reasoning only; a tool-call grammar is a rule's to assign (see `detectStreamMarkupHealing`).
+		streamMarkupHealingPattern: "thinking",
+	};
 	applyWireAxes(compat, axes.wire, "ollama-chat");
 	applyCompatOverrides(compat, spec.compat);
 	return compat;

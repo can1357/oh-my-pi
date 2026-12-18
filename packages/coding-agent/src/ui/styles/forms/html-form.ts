@@ -401,12 +401,16 @@ export function blockLines(
 	}
 }
 
-/** Preformatted text indented two cells, each line cut to `width`. */
+/** Preformatted text indented two cells, each line wider than `width` wrapped under that indent. */
 function codeLines(theme: Theme, text: string, width: number): string[] {
+	const room = Math.max(1, width - 2);
 	return text
 		.replaceAll("\t", "   ")
 		.split("\n")
-		.map(line => `  ${truncate(theme.fg("mdCodeBlock", line), Math.max(1, width - 2), "…")}`);
+		.flatMap(line => {
+			const rows = wrap(theme.fg("mdCodeBlock", line), room);
+			return (rows.length > 0 ? rows : [""]).map(row => `  ${row}`);
+		});
 }
 
 // ─── Folded fields ──────────────────────────────────────────────────────────
