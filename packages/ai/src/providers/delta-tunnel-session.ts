@@ -514,7 +514,13 @@ export interface DeltaTunnelScope {
 	/** `ws(s)://` URL of the tunnel route. */
 	url: string;
 	sessionId: string;
-	/** Credential headers sent on the upgrade; a change replaces the socket. */
+	/**
+	 * Optional sub-pool key within `(url, sessionId)` (for example, a provider id when multiple
+	 * `pi-native` providers share one gateway URL under different routing headers) so switching
+	 * between them does not tear down each other's sockets and anchors.
+	 */
+	lane?: string;
+	/** Credential and routing headers sent on the upgrade; a change replaces the socket. */
 	headers: Record<string, string>;
 	proxy?: string;
 	connectTimeoutMs: number;
@@ -570,7 +576,9 @@ export class DeltaTunnelSessions {
 	 */
 	async fetch(scope: DeltaTunnelScope, request: DeltaTunnelRequest): Promise<DeltaTunnelResponse | undefined> {
 		const origin = new URL(scope.url).origin;
-		const key = `${scope.url}\u0000${scope.sessionId}`;
+		const key = scope.lane
+			? `${scope.url}\u0000${scope.sessionId}\u0000${scope.lane}`
+			: `${scope.url}\u0000${scope.sessionId}`;
 		let entry = this.#sessions.get(key);
 		if (!entry) {
 			entry = {

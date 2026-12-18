@@ -19,6 +19,7 @@ import type { Api, Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { createInitialAssistantMessage } from "../src/providers/assistant-stream";
 import { GW_TOKEN, startGateway } from "./helpers/tai7";
 import { textEvents } from "./helpers/tai10-anthropic";
 import { chatSse, responsesSse } from "./helpers/tai12";
@@ -166,8 +167,8 @@ function aborted(signal: AbortSignal): Promise<void> {
 	return promise;
 }
 
-/** A provider endpoint serving `/v1/messages` over HTTP and through the gateway's tunnel server. */
-function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
+/** A provider endpoint serving inference routes over HTTP and through the gateway's tunnel server. */
+function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>, requests?: TunnelRequestHeader[]): Endpoint {
 	const route = async (req: Request): Promise<Response> => {
 		const gate = endpoint.gate;
 		endpoint.bodies.push(new Uint8Array(await req.arrayBuffer()));
@@ -187,7 +188,11 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 		});
 		return new Response(stream, { headers: { "content-type": "text/event-stream" } });
 	};
-	const tunnel = new AuthGatewayTunnel(route, ["/v1/messages", "/v1/responses", "/v1/chat/completions"], limits);
+	const tunnel = new AuthGatewayTunnel(
+		route,
+		["/v1/messages", "/v1/responses", "/v1/chat/completions", "/v1/pi/stream"],
+		limits,
+	);
 	const handlers = tunnel.websocket;
 	const server = Bun.serve<AuthGatewayTunnelSocket>({
 		hostname: "127.0.0.1",
@@ -196,6 +201,10 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 			...handlers,
 			message: (ws, message) => {
 				endpoint.wsBytes += message.length;
+				if (requests && typeof message !== "string") {
+					const frame = decodeTunnelFrame(message);
+					if (frame.type === "req") requests.push(frame.header);
+				}
 				return handlers.message?.(ws, message);
 			},
 		},
@@ -1066,6 +1075,197 @@ describe("delta tunnel client", () => {
 			"anthropic-beta": "one,two",
 			"x-session-id": "s",
 		});
+	});
+
+	it("keeps custom headers off direct provider upgrades while forwarding them on pi-native upgrades", async () => {
+		const endpoint = startEndpoint();
+		const client = tunneled();
+		await (
+			await client.fetch(`${endpoint.url}/v1/messages`, {
+				method: "POST",
+				headers: {
+					"x-session-id": "direct",
+					"x-api-key": "provider-key",
+					"x-tenant": "engineering",
+					"x-account": "primary",
+				},
+				body: "{}",
+			})
+		).text();
+		expect(endpoint.upgradeHeaders[0].get("x-api-key")).toBe("provider-key");
+		expect(endpoint.upgradeHeaders[0].has("x-tenant")).toBe(false);
+		expect(endpoint.upgradeHeaders[0].has("x-account")).toBe(false);
+
+		await (
+			await client.fetch(`${endpoint.url}/v1/pi/stream`, {
+				method: "POST",
+				headers: {
+					"x-session-id": "native",
+					authorization: "Bearer gateway-key",
+					"x-tenant": "engineering",
+					"x-account": "primary",
+					"content-type": "application/json",
+					accept: "text/event-stream",
+					connection: "close",
+					"content-length": "999",
+					"sec-websocket-protocol": "evil",
+					"sec-websocket-extensions": "permessage-deflate",
+				},
+				body: "{}",
+			})
+		).text();
+		const upgrade = endpoint.upgradeHeaders[1];
+		expect(upgrade.get("authorization")).toBe("Bearer gateway-key");
+		expect(upgrade.get("x-tenant")).toBe("engineering");
+		expect(upgrade.get("x-account")).toBe("primary");
+		expect(upgrade.has("content-type")).toBe(false);
+		expect(upgrade.has("accept")).toBe(false);
+		expect(upgrade.has("content-length")).toBe(false);
+		expect(upgrade.get("sec-websocket-protocol")).toBe(TUNNEL_SUBPROTOCOL);
+	});
+});
+
+describe("pi-native provider delta tunnel", () => {
+	const piNativeReply = (api: Api, provider: string, id: string, text: string) => {
+		const message = createInitialAssistantMessage(api, provider, id);
+		message.content.push({ type: "text", text });
+		return `data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\n`;
+	};
+
+	it("forwards configured model headers on upgrade and opens a new socket when they change or disappear", async () => {
+		const requests: TunnelRequestHeader[] = [];
+		const endpoint = startEndpoint(undefined, requests);
+		let routing: Record<string, string> = {
+			"X-Tenant": "engineering",
+			"X-Account": "id:1",
+		};
+		const model = buildModel({
+			id: "claude-test",
+			name: "claude-test",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			baseUrl: endpoint.url,
+			transport: "pi-native",
+			resolveHeaders: async () => ({ ...routing }),
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+		const messages: Context["messages"] = [];
+		const turn = async (text: string) => {
+			messages.push({ role: "user", content: `${text}: ${prose(2_000)}`, timestamp: messages.length });
+			endpoint.replies.push([piNativeReply(model.api, model.provider, model.id, text)]);
+			const reply = await completeSimple(
+				model,
+				{ messages },
+				{ apiKey: "gw-token", sessionId: "pi-native-headers", deltaTunnel: true },
+			);
+			expect(reply.content).toEqual([{ type: "text", text }]);
+			messages.push(reply);
+		};
+
+		await turn("one");
+		await turn("two");
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.upgrades).toBe(1);
+		expect(endpoint.upgradeHeaders[0].get("authorization")).toBe("Bearer gw-token");
+		expect(endpoint.upgradeHeaders[0].get("x-tenant")).toBe("engineering");
+		expect(endpoint.upgradeHeaders[0].get("x-account")).toBe("id:1");
+		expect(requests[1].base).toBe(1);
+		expect(requests[1].keep).toBeGreaterThan(0);
+		expect(requests[1].h).toEqual({ "content-type": "application/json", accept: "text/event-stream" });
+
+		// A changed routing header must establish a fresh socket and drop the previous anchor.
+		routing = { "X-Tenant": "engineering", "X-Account": "id:2" };
+		await turn("three");
+		expect(endpoint.upgrades).toBe(2);
+		expect(endpoint.upgradeHeaders[1].get("x-account")).toBe("id:2");
+		expect(requests[2].base).toBe(0);
+
+		// Removing a routing header must also establish a fresh socket without it.
+		routing = { "X-Tenant": "engineering" };
+		await turn("four");
+		expect(endpoint.upgrades).toBe(3);
+		expect(endpoint.upgradeHeaders[2].get("x-tenant")).toBe("engineering");
+		expect(endpoint.upgradeHeaders[2].has("x-account")).toBe(false);
+		expect(requests[3].base).toBe(0);
+		expect(endpoint.httpCalls).toBe(0);
+	});
+
+	it("keeps separate sockets and anchors per provider when multiple pi-native providers share one gateway and session", async () => {
+		const requests: TunnelRequestHeader[] = [];
+		const endpoint = startEndpoint(undefined, requests);
+		const modelFor = (provider: string, api: Api, account: string) =>
+			buildModel({
+				id: `${provider}-model`,
+				name: `${provider}-model`,
+				provider,
+				api,
+				baseUrl: endpoint.url,
+				transport: "pi-native",
+				headers: { "X-Tenant": "shared", "X-Account": account },
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 1024,
+			});
+		const codex = modelFor("openai-codex", "openai-codex-responses", "id:1");
+		const claude = modelFor("anthropic", "anthropic-messages", "id:2");
+		const sessionId = "shared-gateway-session";
+		const codexMessages: Context["messages"] = [];
+		const claudeMessages: Context["messages"] = [];
+		const send = async (model: typeof codex, history: Context["messages"], label: string) => {
+			history.push({ role: "user", content: `${label}: ${prose(2_000)}`, timestamp: history.length });
+			endpoint.replies.push([piNativeReply(model.api, model.provider, model.id, label)]);
+			const reply = await completeSimple(
+				model,
+				{ messages: history },
+				{ apiKey: "gw-token", sessionId, deltaTunnel: true },
+			);
+			history.push(reply);
+		};
+
+		// Interleave providers under the same sessionId and gateway URL: each keeps its own socket and delta anchor.
+		await send(codex, codexMessages, "codex-1");
+		await send(claude, claudeMessages, "claude-1");
+		await send(codex, codexMessages, "codex-2");
+		await send(claude, claudeMessages, "claude-2");
+
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.upgrades).toBe(2);
+		expect(endpoint.upgradeHeaders.map(headers => headers.get("x-account"))).toEqual(["id:1", "id:2"]);
+		expect(requests.map(request => request.base)).toEqual([0, 0, 1, 1]);
+	});
+
+	it("releases all provider lanes for a session via releaseSession", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
+		const sessions = new DeltaTunnelSessions();
+		cleanups.push(() => sessions.close());
+		const fetchA = tunnelFetch(
+			fetch,
+			{ url: `${server.url}/v1/tunnel`, sessionId: "s-lanes", lane: "provider-a" },
+			sessions,
+		);
+		const fetchB = tunnelFetch(
+			fetch,
+			{ url: `${server.url}/v1/tunnel`, sessionId: "s-lanes", lane: "provider-b" },
+			sessions,
+		);
+		const initA = { method: "POST", headers: { "x-account": "a" }, body: "{}" };
+		const initB = { method: "POST", headers: { "x-account": "b" }, body: "{}" };
+
+		await (await fetchA(`${server.url}/v1/pi/stream`, initA)).text();
+		await (await fetchB(`${server.url}/v1/pi/stream`, initB)).text();
+		expect(server.upgrades).toBe(2);
+
+		sessions.releaseSession("s-lanes");
+
+		await (await fetchA(`${server.url}/v1/pi/stream`, initA)).text();
+		await (await fetchB(`${server.url}/v1/pi/stream`, initB)).text();
+		expect(server.upgrades).toBe(4);
 	});
 });
 

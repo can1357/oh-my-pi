@@ -387,8 +387,10 @@ Behavior:
   session's previous response is still ending waits for it, for up to 3 seconds. A
   request without a session id, one whose session is still streaming after that
   wait, and a body over the server's limit go over HTTP as before.
-- Credentials, and a pi-native client's `x-omp-*` usage attribution, travel on
-  the upgrade only. Of the request headers, `content-type`,
+- Credentials, a pi-native client's `x-omp-*` usage attribution, and any custom
+  `headers` configured on a `transport: pi-native` provider travel on the
+  upgrade only (excluding hop-by-hop and WebSocket handshake headers); a change
+  replaces the socket and its anchor. Of the request headers, `content-type`,
   `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
   `idempotency-key` are sent with each turn; others are dropped.
 - If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
