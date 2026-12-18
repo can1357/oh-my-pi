@@ -167,6 +167,7 @@ export function guestContext(overrides: ContextOverrides = {}): InteractiveModeC
 		session: {
 			switchSession: () => Promise.resolve(true),
 			newSession: () => Promise.resolve(true),
+			setCollabGuestTenure: () => {},
 			agent: { setModel: () => {}, setThinkingLevel: () => {}, setDisableReasoning: () => {} },
 		},
 		eventController: {

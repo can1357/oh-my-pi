@@ -3,6 +3,7 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -32,15 +33,19 @@ interface FakeSession {
 	setOutcome: (outcome: "injected" | "woken") => void;
 	/** Cause the next deliverIrcMessage call to throw. */
 	setError: (error: Error) => void;
+	/** Flip whether the session reports itself as a collab guest replica. */
+	setCollabReplica: (value: boolean) => void;
 }
 
-function makeFakeSession(): FakeSession {
+function makeFakeSession(options: { collabReplica?: boolean } = {}): FakeSession {
 	let outcome: "injected" | "woken" = "injected";
 	let nextError: Error | null = null;
+	let collabReplica = options.collabReplica === true;
 	const delivered: IrcMessage[] = [];
 	const relayed: CustomMessage[] = [];
 	const session = {
 		isStreaming: true,
+		isCollabReplica: () => collabReplica,
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			if (nextError) {
 				const err = nextError;
@@ -63,6 +68,9 @@ function makeFakeSession(): FakeSession {
 		},
 		setError: error => {
 			nextError = error;
+		},
+		setCollabReplica: value => {
+			collabReplica = value;
 		},
 	};
 }
@@ -396,6 +404,80 @@ describe("IRC", () => {
 			expect(receipt).toEqual({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
 			// Failed revival never enqueues: the message is lost, not buffered.
 			expect(bus.take("0-Parked")).toBeUndefined();
+		});
+
+		it("refuses a collab guest replica before any mailbox takes the message", async () => {
+			const replica = makeFakeSession({ collabReplica: true });
+			registry.register({ id: "0-Replica", displayName: "task", kind: "sub", session: replica.session });
+
+			const receipt = await send("0-Main", "0-Replica", "run with guest creds?");
+			expect(receipt).toEqual({
+				to: "0-Replica",
+				outcome: "failed",
+				error: expect.stringContaining("collab guest replica"),
+			});
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
+		});
+
+		it("executeSend renders a remote collab guest refusal as could-not-receive, not not-running, when the recipient is absent locally", async () => {
+			// Cross-process: the recipient lives in another omp instance (addressed by
+			// pid) and refuses as a collab guest replica. It is absent from this
+			// sender-local registry, so local absence alone would previously render
+			// 'is not running'; the failed receipt's error is authoritative.
+			const remotePid = process.pid + 4242;
+			const remoteTo = `${remotePid}/0-Replica`;
+			const collabError = `Agent "${remoteTo}" is a collab guest replica and cannot receive IRC messages: a local turn would run with guest credentials.`;
+			vi.spyOn(mesh, "agentMesh").mockReturnValue({
+				send: async (_to: unknown, _from: string, _body: string) => ({
+					to: remoteTo,
+					outcome: "failed",
+					error: collabError,
+				}),
+			} as never);
+			expect(registry.get(remoteTo)).toBeUndefined();
+
+			const result = await executeSend(
+				{ registry, senderId: "0-Main" },
+				{ to: remoteTo, message: "run with guest creds?", remote: true },
+			);
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+			expect(result.isError).toBe(true);
+			expect(text).toContain("could not receive the message");
+			expect(text).not.toContain("is not running");
+			expect(text).toContain("collab guest replica");
+			expect(result.details).toMatchObject({ op: "send", from: "0-Main", to: remoteTo });
+			expect(result.details.receipts).toEqual([{ to: remoteTo, outcome: "failed", error: collabError }]);
+		});
+
+		it("does not hand a collab guest replica's message to a pending waiter", async () => {
+			const replica = makeFakeSession({ collabReplica: true });
+			registry.register({ id: "0-Replica", displayName: "task", kind: "sub", session: replica.session });
+
+			let received: unknown = "pending";
+			const waiting = bus.wait("0-Replica", {}, 1000).then(msg => {
+				received = msg;
+				return msg;
+			});
+			const receipt = await send("0-Main", "0-Replica", "run with guest creds?");
+			expect(receipt).toEqual({
+				to: "0-Replica",
+				outcome: "failed",
+				error: expect.stringContaining("collab guest replica"),
+			});
+			await new Promise(resolve => setTimeout(resolve, 5));
+			expect(received).toBe("pending");
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
+
+			// Once the replica flag clears, the same pending waiter must still take the next message.
+			replica.setCollabReplica(false);
+			expect(await send("0-Main", "0-Replica", "second")).toEqual({ to: "0-Replica", outcome: "injected" });
+			await new Promise(resolve => setTimeout(resolve, 5));
+			expect(received).toMatchObject({ body: "second" });
+			expect(await waiting).toMatchObject({ body: "second" });
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
 		});
 	});
 

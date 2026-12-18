@@ -277,6 +277,27 @@
 
 ### Fixed
 
+- `find` keeps source indentation in unranked keyword matches. In Tern, selecting a fallback snippet copies its tabs as tabs, even when semantic search is unavailable.
+- `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
+- The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
+- Local text prediction no longer crashes while compiling Metal shaders on macOS 27.
+- In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing
+- Table charts read a score column like `24/24` the same in every row, so a table whose row names contain ` / ` gets the same scorecard as one without, instead of a panel per row
+- Table charts no longer draw a panel per row that puts different quantities (total tokens beside a count of writes) on one axis
+- On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- `omp mv` on a large session store finishes in seconds instead of minutes
+- Template and shell interpolations like `${a}-${b}` in chat text stay text instead of rendering as LaTeX math
+- Fixed UI hitches before every model request and context estimate while browser tools are enabled: the judge gate no longer re-resolves the judge role each time
+- Fixed UI hitches when resolving models for judges, job widgets and side requests
+- Fixed UI hitches during repeated model selection, and freezes while syncing extension providers to worker sessions
+- Clicking a step of a background job's command that redirects into a file (`cmd > build.log 2>&1`) shows that file's output live in the jobs sheet instead of "No output yet"
+- Fixed UI hitches when checking long conversations and tool output for secrets
+- Fixed UI hitches when Spotlight shapes tool output in long sessions
+- Fixed multi-second UI freezes when resuming long sessions with background agents
+- Fixed UI freezes when another omp process holds the judgment answer cache locked
+- Fixed UI freezes while syntax-highlighting large Git diffs
+- Fixed UI freezes when opening large sessions
+- Fixed collab guest replicas reporting Delivered for IRC messages that ran a local turn with guest credentials; such sends now fail with a clear error naming the replica. ([#22519](https://github.com/can1357/oh-my-pi/pull/22519) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Old Homebrew kegs on macOS are now cleaned up during updates when `lsof` only reports stat warnings for other mounts, such as an unreachable Time Machine share, instead of being kept because of those unrelated warnings
 - A keg is still kept when `lsof` warns about the mount that actually holds it
 - SVG images embedded in replies stay sharp when zoomed in Tern.
