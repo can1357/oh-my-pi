@@ -651,6 +651,24 @@ export const cfgTuiRenderMermaid = register({
 	},
 });
 
+function mermaidPadding<Id extends string>(id: Id, min: number, fallback: number) {
+	return {
+		id,
+		type: "number" as const,
+		default: fallback,
+		validate(raw: unknown) {
+			if (raw === undefined) return;
+			if (typeof raw !== "number" || !Number.isInteger(raw) || raw < min || raw > 20) {
+				throw new Error(`${id} must be an integer from ${min} to 20`);
+			}
+		},
+	};
+}
+
+export const cfgTuiMermaidPaddingX = register(mermaidPadding("tui.mermaidPaddingX", 1, 5));
+export const cfgTuiMermaidPaddingY = register(mermaidPadding("tui.mermaidPaddingY", 1, 5));
+export const cfgTuiMermaidBoxBorderPadding = register(mermaidPadding("tui.mermaidBoxBorderPadding", 0, 1));
+
 export const cfgTuiCodeFrame = register({
 	id: "tui.codeFrame",
 	type: "boolean",

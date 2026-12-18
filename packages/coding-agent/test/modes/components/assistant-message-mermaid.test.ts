@@ -84,6 +84,32 @@ describe("assistant message markdown look", () => {
 		expect(heading).toContain(headingOf(false));
 	});
 
+	it("compacts only valid diagrams and leaves the original message intact", () => {
+		setMarkdownLook({
+			colorful: true,
+			mermaid: true,
+			linkUrls: true,
+			mermaidPaddingX: 2,
+			mermaidPaddingY: 1,
+			mermaidBoxBorderPadding: 0,
+		});
+		const source = `Before\n\n${FLOWCHART}\n\n\`\`\`mermaid\ninvalid syntax\n\`\`\`\n\n\`\`\`txt\nStart-->Stop\n\`\`\`\n\nAfter`;
+		const message = createAssistantMessage(source);
+		const rows = render(message);
+		for (const text of [
+			"Before",
+			"│Start├─►│Stop│",
+			"```mermaid",
+			"invalid syntax",
+			"```txt",
+			"Start-->Stop",
+			"After",
+		]) {
+			expect(rows).toContain(text);
+		}
+		expect(message.content).toEqual([{ type: "text", text: source }]);
+	});
+
 	it("keeps mermaid fences as code when mermaid rendering is off", () => {
 		setMarkdownLook({ colorful: true, mermaid: false, linkUrls: true });
 		expect(render(createAssistantMessage(FLOWCHART))).toContain("flowchart TD");

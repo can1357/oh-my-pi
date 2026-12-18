@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hosts can set `mermaidPaddingX`, `mermaidPaddingY`, and `mermaidBoxBorderPadding` through `setMarkdownLook` to adjust diagram spacing.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

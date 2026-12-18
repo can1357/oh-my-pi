@@ -7,6 +7,7 @@ import { type MermaidRenderOptions, renderMermaidAscii } from "@oh-my-pi/pi-nati
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { Theme } from "../../theme/contract";
 import { visibleWidth } from "../width";
+import { markdownLook } from "./look";
 
 const renders = new LRUCache<string, string | null>({
 	max: 256,
@@ -73,6 +74,10 @@ export function mermaidRows(source: string, width: number, theme: Theme): string
 	const normalized = source.replace(/\r\n?/g, "\n").trim();
 	if (!normalized) return undefined;
 	const options = themedOptions(theme);
+	const look = markdownLook();
+	options.paddingX = look.mermaidPaddingX;
+	options.paddingY = look.mermaidPaddingY;
+	options.boxBorderPadding = look.mermaidBoxBorderPadding;
 	const authored = render(normalized, options);
 	if (authored === null) return undefined;
 	const candidates = [layoutOf(authored, true)];

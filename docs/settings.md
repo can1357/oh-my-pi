@@ -1074,6 +1074,25 @@ tui:
 | `tui.wheelLines`              | number  | `0`              | Fullscreen rows per wheel report; zero selects automatic wheel speed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `tui.exitTranscript`          | boolean | `true`           | Append the transcript to the normal screen on graceful fullscreen exit. Turn off to leave the original screen as it was.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
+To fit more of a Mermaid diagram in the terminal, try these settings in `config.yml`:
+
+```yaml
+tui:
+   mermaidPaddingX: 2
+   mermaidPaddingY: 1
+   mermaidBoxBorderPadding: 0
+```
+
+| Key                           | Integer range | Default | Effect                       |
+| ----------------------------- | ------------- | ------- | ---------------------------- |
+| `tui.mermaidPaddingX`         | 1–20          | `5`     | Columns between nodes        |
+| `tui.mermaidPaddingY`         | 1–20          | `5`     | Rows between nodes           |
+| `tui.mermaidBoxBorderPadding` | 0–20          | `1`     | Padding inside node borders  |
+
+Omitted settings keep their defaults. Invalid values cause a configuration error. Spacing affects only terminal rendering, not the Mermaid source. Some diagram types, such as sequence diagrams, use their own spacing.
+
+Tight spacing can put branch labels on box borders. Try raising `mermaidPaddingY` to `2` or more for labelled branches.
+
 For a custom status line, set `statusLine.preset: custom` and configure `statusLine.leftSegments`, `statusLine.rightSegments`, and `statusLine.segmentOptions`. Include `status` in either segment list to render extension statuses registered through `ctx.ui.setStatus()`, ordered by key and joined inline; in the ANSI-rendered status bar, statuses that set their own foreground colour keep it and plain ones use the accent colour (the native Rex/Tern status line still draws them in the accent colour). Set `statusLine.showHookStatus: false` to suppress the same statuses in the footer.
 
 In Tern, the composer bar shows what `composer.bar` lists (Settings › Appearance › Composer › Composer Bar), not the status line's segments: `path` (the folder), `git` (the branch and changes), `pr` (the pull request), `cost` (the session's spend), and any of `mode`, `usage`, `tree`, `cache`, `cache_hit`, `cache_read`, `cache_write`, `token_total`, `token_in`, `token_out`, `time_spent`, `time`, `status`, `collab`, `stream`, `hostname` and `session`, drawn as their segments with `statusLine.segmentOptions`. The default is `[mode, path, git, pr, collab, stream, cost]`; remove an item to hide it. The folder, branch and pull request keep their place before the rest, and the cost its place after them; the rest show in the list's order, and when the bar is too narrow, the last ones go first. Without `status`, extension statuses follow `statusLine.showHookStatus`.
