@@ -114,6 +114,7 @@ import type {
 	RegisteredCommand,
 	RegisteredTool,
 	ResourcesDiscoverEvent,
+	RolePainterRegistration,
 	ResourcesDiscoverResult,
 	SessionBeforeBranchResult,
 	SessionBeforeCompactResult,
@@ -1570,6 +1571,18 @@ export class ExtensionRunner {
 			for (const [id, shape] of extension.composerShapes) shapes.set(id, shape);
 		}
 		return [...shapes.values()];
+	}
+
+	/**
+	 * Role painters active extensions registered with `registerRolePainter`, in load order.
+	 * The interactive UI pulls these into the terminal paint registry at init and on suspension
+	 * changes, like {@link getComposerShapes}: headless runners (subagents, `-p`, RPC) never
+	 * install them, so a nested session cannot shadow the main TUI's look.
+	 */
+	getRolePainters(): RolePainterRegistration[] {
+		const painters: RolePainterRegistration[] = [];
+		for (const extension of this.extensions) painters.push(...extension.rolePainters);
+		return painters;
 	}
 
 	/**

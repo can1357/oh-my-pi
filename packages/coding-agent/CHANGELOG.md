@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can call `registerRolePainter(kind, role, painter, options?)` to replace a built-in terminal look such as the welcome card; the override wins over later built-in style registrations, and an extension that registers one stays eager at startup so the first frame paints with it. The prepaint frame holds back a role an extension owns — from the startup cache on later launches, or from a plugin manifest's `omp.rolePainters` declaration on the first launch — and the live session paints it with the extension painter installed, so launches no longer flash the built-in look, e.g. the omp welcome logo ([#23260](https://github.com/can1357/oh-my-pi/pull/23260) by [@frapposelli](https://github.com/frapposelli))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

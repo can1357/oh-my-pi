@@ -543,7 +543,7 @@ import { WordCompletionProvider } from "./view-model/prompt/word-completion";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 import { composerBorderColor } from "./interactive/border-color";
-import { sharedStartupCache } from "./interactive/startup-cache";
+import { sharedStartupCache, type StartupRolePainter } from "./interactive/startup-cache";
 import { statusLineHost } from "./status-line-host";
 import { statusModel } from "../ui/status/facts";
 
@@ -2180,6 +2180,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
+	 * Cache the role painters extensions registered with `registerRolePainter`, so the next prepaint
+	 * frame defers those looks to the live session instead of painting the built-in one first.
+	 */
+	#recordRolePaintersForNextLaunch(): void {
+		const cache = sharedStartupCache();
+		if (!cache) return;
+		const painters: StartupRolePainter[] = (this.session.extensionRunner?.getRolePainters() ?? []).map(
+			definition => ({ kind: definition.kind, role: definition.role, prefix: definition.prefix }),
+		);
+		cache.writeRolePainters(getProjectDir(), painters);
+	}
+
+	/**
 	 * Cache the status bar a fresh session here starts with, for the next launch's first frame. Written once per
 	 * launch from persisted config: prepaint runs only for launches without model flags, so `--model` overrides,
 	 * session-only switches and a focused agent's facts stay out of it.
@@ -2574,6 +2587,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (cfgStartupQuiet.get(settings)) this.#frame.hideWelcome();
 		else this.#frame.showWelcome();
 		this.#frame.welcome.version.set(this.#version);
+		// The prepaint frame held its welcome back for the extension role painters the session now has.
+		this.#frame.revealWelcome();
+		this.#recordRolePaintersForNextLaunch();
 		this.#syncHeaderExtras();
 		this.syncComposerShape();
 		this.#effect(() => this.composer.setFaint(this.#extensionUiController.askHoldsKeys()));
@@ -2697,6 +2713,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.#applyExtensionLinks();
 					this.#redrawExtensionLinks();
 					this.#syncTranscriptPresenters();
+					this.#extensionUiController.syncExtensionRolePainters();
 				}),
 			);
 		}
@@ -6770,6 +6787,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#extensionUiController.clearExtensionTerminalInputListeners();
 		this.#extensionUiController.clearHookWidgets();
 		this.#extensionUiController.disposeComposerShapes();
+		this.#extensionUiController.disposeRolePainters();
 		for (const unsubscribe of this.#eventBusUnsubscribers) unsubscribe();
 		this.#eventBusUnsubscribers = [];
 		this.#observerRegistry.dispose();

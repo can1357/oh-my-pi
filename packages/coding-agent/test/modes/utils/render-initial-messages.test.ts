@@ -668,6 +668,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			getAssistantThinkingRenderers: () => undefined,
 			getAssistantTextRenderers: () => [],
 			getComposerShapes: () => [],
+			getRolePainters: () => [],
 		};
 		const sessionManager = SessionManager.inMemory();
 		for (let index = 0; index < seedCount; index++) {

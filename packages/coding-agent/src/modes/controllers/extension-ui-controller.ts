@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
+import { setRolePainterOverride } from "@oh-my-pi/pi-tui/term/paint";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
@@ -39,6 +40,7 @@ import type {
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	RolePainterRegistration,
 	SendMessageHandler,
 	SendUserMessageHandler,
 	TerminalInputHandler,
@@ -200,10 +202,25 @@ function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormD
 /** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
 const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
 
+/** Whether two registration lists install the same painters, in the same order. */
+function sameRolePainters(a: readonly RolePainterRegistration[], b: readonly RolePainterRegistration[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) {
+		const left = a[i]!;
+		const right = b[i]!;
+		if (left.kind !== right.kind || left.role !== right.role || left.prefix !== right.prefix) return false;
+		if (left.painter !== right.painter) return false;
+	}
+	return true;
+}
+
 export class ExtensionUiController {
 	#extensionTerminalInputEntries = new Set<{ active: boolean; unsubscribe: () => void }>();
 	#unsubscribeBeforeSessionSwitch?: () => void;
 	#composerShapeDisposers: Array<() => void> = [];
+	#rolePainterDisposers: Array<() => void> = [];
+	/** Registrations the current disposers cover, to skip churn when nothing a look depends on moved. */
+	#installedRolePainters: readonly RolePainterRegistration[] = [];
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
@@ -237,6 +254,34 @@ export class ExtensionUiController {
 	/** Remove extension-owned composer styles from the process registries. */
 	disposeComposerShapes(): void {
 		for (const dispose of this.#composerShapeDisposers.splice(0)) dispose();
+	}
+
+	/**
+	 * Install the active session's `registerRolePainter` overrides into the terminal paint
+	 * registry. Pulled from the runner like composer shapes: only the interactive UI owns the
+	 * terminal look, so subagents and headless runners never shadow it.
+	 */
+	syncExtensionRolePainters(): void {
+		const next = this.ctx.session.extensionRunner?.getRolePainters() ?? [];
+		if (sameRolePainters(this.#installedRolePainters, next)) return;
+		this.disposeRolePainters();
+		for (const definition of next) {
+			this.#rolePainterDisposers.push(
+				setRolePainterOverride(
+					definition.kind,
+					definition.role,
+					definition.painter,
+					definition.prefix ? { prefix: true } : undefined,
+				),
+			);
+		}
+		this.#installedRolePainters = next;
+	}
+
+	/** Remove extension-owned role painters from the terminal paint registry (restores the built-ins). */
+	disposeRolePainters(): void {
+		for (const dispose of this.#rolePainterDisposers.splice(0)) dispose();
+		this.#installedRolePainters = [];
 	}
 
 	/**
@@ -382,6 +427,7 @@ export class ExtensionUiController {
 
 		const extensionRunner = this.ctx.session.extensionRunner;
 		this.#syncExtensionComposerShapes();
+		this.syncExtensionRolePainters();
 		if (!extensionRunner) return;
 
 		const session = this.ctx.session;
