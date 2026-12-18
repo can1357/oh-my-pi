@@ -5,6 +5,7 @@ import type { Api, Model, ModelSpec, ProviderSessionState, ServiceTierByFamily }
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { supportedModelSpeeds } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -244,6 +245,46 @@ describe("/fast targets the current model's service-tier family", () => {
 		const { result } = await runCommand(session, "/fast");
 		expect(result).toMatchObject({ failed: true });
 		expect(session.serviceTierByFamily).toEqual({});
+	});
+
+	it.each([
+		["anthropic/claude-opus-5-5", "anthropic-messages"],
+		["openai/gpt-6.2-sol", "openai-responses"],
+	] as const)("refuses Ultrafast without disturbing Fast on pass %s", async (id, api) => {
+		const model = tierModel({
+			id,
+			api,
+			provider: "stencil",
+			baseUrl: "https://pass.test",
+			serviceTiers: ["priority"],
+		});
+		const live = createSession(model);
+		expect(supportedModelSpeeds(model)).toEqual(["fast", "std"]);
+		expect(live.setFastMode(true)).toBe(true);
+		expect((await runCommand(live, "/ultrafast on")).result).toMatchObject({ failed: true });
+		expect(live.setModelSpeed("ultrafast")).toBe(false);
+		expect(live.effectiveServiceTier(model)).toBe("priority");
+		expect(live.isFastModeActive()).toBe(true);
+		expect(live.setFastMode(false)).toBe(true);
+		expect(live.effectiveServiceTier(model)).toBeUndefined();
+	});
+
+	it("does not display or downgrade inherited Ultrafast on a Fast-only pass model", async () => {
+		const model = tierModel({
+			id: "openai/gpt-6.2-sol",
+			api: "openai-responses",
+			provider: "stencil",
+			baseUrl: "https://pass.test",
+			serviceTiers: ["priority"],
+		});
+		const live = createSession(model, Settings.isolated(), { openai: "ultrafast" });
+		expect(live.isFastModeEnabled()).toBe(false);
+		expect(live.isUltrafastModeEnabled()).toBe(false);
+		expect(live.isFastModeActive()).toBe(false);
+		expect(live.effectiveServiceTier(model)).toBeUndefined();
+		expect(live.effectiveServiceTier({ ...model, serviceTiers: ["ultrafast"] })).toBe("ultrafast");
+		await runCommand(live, "/ultrafast off");
+		expect(live.serviceTierByFamily).toEqual({});
 	});
 
 	it("drops /ultrafast to Fast on priority-only Astra instead of leaving the session untiered", async () => {
