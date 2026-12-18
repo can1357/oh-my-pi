@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- OpenCode Go now classifies `*-free` models separately from paid models, so usage-aware credential selection applies the monthly paid-model allowance only to paid models ([#23353](https://github.com/can1357/oh-my-pi/pull/23353) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
+
 ### Added
 
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
