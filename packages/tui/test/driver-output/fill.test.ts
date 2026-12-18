@@ -103,6 +103,18 @@ describe("history fill", () => {
 		expect(vt.invalidations.at(-1)).toBe("replay");
 	});
 
+	it("repaints every row of a running fill's screen on a repaint request at an unchanged size", async () => {
+		// A client that just attached shows nothing until omp paints.
+		const vt = new Vt({ columns: 200, rows: 8 });
+		const history = longHistory(400);
+		vt.present({ history: { id: 1, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+		vt.term.write("\x1b[2J");
+		vt.resize(200, 8);
+		await vt.settle();
+		vt.present({ viewport: ["typed"], cursor: null });
+		expect(vt.screen()).toEqual([...history.slice(-7), "typed"]);
+	});
+
 	it("writes everything a fill still owes when the writer stops", () => {
 		const vt = new Vt({ columns: 200, rows: 8 });
 		const history = longHistory(400);

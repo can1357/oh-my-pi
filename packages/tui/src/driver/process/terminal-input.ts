@@ -267,6 +267,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** The batch carrying the `hello` settled without its reply: no TSP terminal reads this pane. */
 	#helloUnanswered = false;
 	#size: { columns: number; rows: number };
+	/** The pty size the previous SIGWINCH found: a signal that changed it was already reported by `resize`. */
+	#sigwinchSize: { columns: number; rows: number };
 	#sentinels: Sentinel[] = [];
 	/** Counts sent queries until the actual reply, even if its probe owner already timed out. */
 	#unansweredDa1 = 0;
@@ -379,6 +381,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#capabilities = this.#baseline;
 		this.#forcedImages = env.PI_FORCE_IMAGE_PROTOCOL !== undefined && env.PI_FORCE_IMAGE_PROTOCOL !== "";
 		this.#size = this.#osSize();
+		this.#sigwinchSize = this.#size;
 
 		this.#decoder = new InputDecoder(
 			{ input: event => this.#onInput(event), reply: reply => this.#onReply(reply) },
@@ -459,9 +462,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#stdin.on("error", this.#onError);
 		if (!this.#stopConsoleReader) this.#stdin.resume();
 		this.#stdout.on("resize", this.#onOsResize);
-		if (this.#platform !== "win32") this.#events.on("SIGWINCH", this.#onOsResize);
+		if (this.#platform !== "win32") this.#events.on("SIGWINCH", this.#onSigwinch);
 		this.#events.on("exit", this.#onExit);
 		this.#size = this.#osSize();
+		this.#sigwinchSize = this.#size;
 		// Awaited with the probes: the first frame (a resumed transcript's images included) lays images out with it.
 		const cellAspect = this.#windowsTerminal ? this.#awaitCellAspect() : undefined;
 		// tmux forwards paste markers only while the pane's own 2004 flag is set, and may not answer DECRQM 2004.
@@ -598,7 +602,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stdin.off("error", this.#onError);
 			this.#stdin.pause();
 			this.#stdout.off("resize", this.#onOsResize);
-			if (this.#platform !== "win32") this.#events.off("SIGWINCH", this.#onOsResize);
+			if (this.#platform !== "win32") this.#events.off("SIGWINCH", this.#onSigwinch);
 			this.#events.off("exit", this.#onExit);
 			try {
 				if (this.#tmuxApcTitlesOff) {
@@ -842,6 +846,25 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	readonly #onOsResize = (): void => {
 		this.#resize(this.#osSize());
+	};
+
+	/**
+	 * The tty stream emits `resize` only when its size read changed, and the kernel merges a SIGWINCH sent
+	 * while another is pending: a resize away and back that lands while the event loop is busy arrives as
+	 * signals that find the old size, and dtach's `-r winch` reattach signals at an unchanged size on purpose.
+	 * Such a signal asks for a repaint at the current size, which keeps an in-band size: it brings no newer
+	 * pty size. In Herdr the pty size wins (see {@link #armHerdrSettle}).
+	 */
+	readonly #onSigwinch = (): void => {
+		const size = this.#osSize();
+		const resized = size.columns !== this.#sigwinchSize.columns || size.rows !== this.#sigwinchSize.rows;
+		this.#sigwinchSize = size;
+		const pinned = this.#ptyOwnsSize && (size.columns !== this.#size.columns || size.rows !== this.#size.rows);
+		if (resized || pinned) {
+			this.#resize(size);
+			return;
+		}
+		for (const listener of this.#resizeListeners) listener(this.#size.columns, this.#size.rows);
 	};
 
 	/** The pty size, keeping the current dimension where stdout reports none. */
