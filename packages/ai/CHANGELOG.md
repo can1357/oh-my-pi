@@ -4,7 +4,7 @@
 
 ### Added
 
-- `omp usage` shows OpenRouter's daily free requests. Usage-aware fallback applies this limit only to free models.
+- `omp usage` shows OpenRouter's daily free requests. Usage-aware fallback applies this limit only to free models ([#23354](https://github.com/can1357/oh-my-pi/pull/23354) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
 - `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
 
 ### Fixed
