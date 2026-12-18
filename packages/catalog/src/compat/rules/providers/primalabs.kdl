@@ -1,0 +1,68 @@
+// Provider-wire compat for "primalabs" (PrimaLabs, OpenAI-compatible Chat Completions).
+//
+// The keyed `GET /v1/models` roster is the source of truth (`dynamic-models-authoritative`).
+// Each row publishes `context_length`, `max_output_tokens`, `input_modalities`,
+// `supports_reasoning`, `supports_function_calling`, and the `reasoning_effort` values each
+// endpoint accepts. The seed below is the public lineup on 2026-12-17, bundled so the
+// provider is usable before discovery runs; prices are left at zero.
+
+provider "primalabs" {
+	default-model "primalabs-ai/Kimi-K3.1-Pro"
+	env "PRIMALABS_API_KEY"
+	base-url "https://api.primalabs.ai/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="PrimaLabs"
+
+	seed api="openai-completions" base-url="https://api.primalabs.ai/v1" bundle="always" precedence="seed" {
+		model "primalabs-ai/Kimi-K3.1-Pro" name="Kimi K3.1 Pro" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "primalabs-ai/Kimi-K3.1-Pro-fast" name="Kimi K3.1 Pro Fast" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=32768
+		}
+		model "primalabs-ai/DeepSeek-V4.1-Flash-1017" name="DeepSeek V4.1 Flash 1017" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "primalabs-ai/MiMo-V2.6-Pro" name="MiMo V2.6 Pro" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "primalabs-ai/Nemotron-3.5-Super-VL-NVFP4" name="Nemotron 3.5 Super VL NVFP4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "primalabs-ai/Nemotron-3.5-Lightning-NVFP4" name="Nemotron 3.5 Lightning NVFP4" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "primalabs-ai/Ergo" name="Ergo" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+	}
+
+	// Rows that list `none` among their accepted efforts turn reasoning off with it;
+	// discovery switches a row that omits `none` to its lowest listed effort.
+	reasoning-disable-mode "none-effort"
+	// Most rows report the whole context window as `max_output_tokens`; a full-window
+	// budget leaves no room for input.
+	max-tokens-ceiling 131072
+}

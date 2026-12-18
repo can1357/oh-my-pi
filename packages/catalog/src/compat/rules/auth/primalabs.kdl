@@ -1,0 +1,10 @@
+auth "primalabs" {
+	name "PrimaLabs"
+	login "api-key" {
+		auth-url "https://dashboard.primalabs.ai/"
+		instructions "Sign in to the PrimaLabs dashboard and create an API key"
+		prompt "Paste your PrimaLabs API key" placeholder="..."
+		// `/v1/models` rejects a missing or wrong key with 401, so validation spends no tokens.
+		validate "models-endpoint" label="PrimaLabs" url="https://api.primalabs.ai/v1/models"
+	}
+}

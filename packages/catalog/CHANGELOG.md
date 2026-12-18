@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `primalabs` provider (PrimaLabs). Its models are discovered live from the endpoint, so new models need no omp update ([#23356](https://github.com/can1357/oh-my-pi/pull/23356) by [@thomas-primalabs](https://github.com/thomas-primalabs)).
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
 
 ### Fixed
