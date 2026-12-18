@@ -1140,7 +1140,7 @@ export interface ExtensionContext {
 	 */
 	runEphemeralTurn?(options: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/**
-	 * Start a Codex live voice session bound to this session, like `/live`, but with audio on the
+	 * Start a live voice session (`live.provider`) bound to this session, like `/live`, but with audio on the
 	 * extension's own WebRTC peer (for example a browser on another device). Delegated work runs as
 	 * normal turns of this session. Rejects while another live session is active.
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
