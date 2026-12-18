@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `ask` forms now wrap `<pre>` lines wider than the dialog instead of cutting them with `…` ([#23339](https://github.com/can1357/oh-my-pi/issues/23339))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
