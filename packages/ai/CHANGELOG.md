@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [19.8.1] - 2026-12-18
+
+### Fixed
+
+- xAI-compatible models quarantine tools whose object-typed root still carries an object-branch `anyOf`/`oneOf`, instead of failing the whole turn with HTTP 400 ([#23277](https://github.com/can1357/oh-my-pi/issues/23277), [#23308](https://github.com/can1357/oh-my-pi/pull/23308) by [@azharpratama](https://github.com/azharpratama)).
+- Fixed Antigravity CLI steering giving up after the 5s cancellation timeout while the previous model call settles; steer acceptance now has its own 120s timeout ([#23238](https://github.com/can1357/oh-my-pi/pull/23238) by [@koeria](https://github.com/koeria))
+- Native judges now reject a yes/no probability outside 0 to 1, so the judgment falls back to the next judge instead of returning and caching it ([#23231](https://github.com/can1357/oh-my-pi/pull/23231) by [@Xytronix](https://github.com/Xytronix)).
+- A rejected native judgment response now reports the usage its provider billed through `onPartialUsage`, including a failing chunk of a split judgment ([#23231](https://github.com/can1357/oh-my-pi/pull/23231) by [@Xytronix](https://github.com/Xytronix)).
+- Fixed tool calls failing with "expected string, received function" when they omit an optional argument named like a built-in object member such as `toString` or `constructor` ([#23293](https://github.com/can1357/oh-my-pi/issues/23293)).
+- Fixed a crash when a session reused a saved OAuth login with no refresh token ([#22630](https://github.com/can1357/oh-my-pi/issues/22630), [#23275](https://github.com/can1357/oh-my-pi/pull/23275) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Fixed `/login otari` opening a stale API keys page and suggesting the old `tk_` key prefix; it now opens `app.otari.ai/keys` and shows `otk_v1_...` ([#23306](https://github.com/can1357/oh-my-pi/pull/23306) by [@koeria](https://github.com/koeria))
+- Codex streaming quota errors now preserve the reset time so `retry.waitForUsageReset` can resume an interrupted turn even when cached usage still shows quota remaining ([#23252](https://github.com/can1357/oh-my-pi/pull/23252) by [@SAKANA-MOONLIGHT](https://github.com/SAKANA-MOONLIGHT)).
+- LiteLLM chat streams now record the gateway's reported cost for dynamically routed models, including free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23279](https://github.com/can1357/oh-my-pi/pull/23279) by [@callmejie6](https://github.com/callmejie6)).
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
@@ -2272,47 +2286,4 @@
 
 - Added `forceReasoningOff` and `disableReasoning` options to disable reasoning in OpenAI and Azure OpenAI models
 
-## [17.2.13] - 2026-08-11
-
-### Changed
-
-- Standardized first-party outbound User-Agent headers on `omp/<version>` via the shared `USER_AGENT` utility.
-
-### Fixed
-
-- Fixed the Amazon Bedrock and Cursor transports ignoring `StreamOptions.headers`; both built their request headers from scratch, so caller-supplied tracing or attribution headers were silently dropped while working on every other provider ([#8107](https://github.com/can1357/oh-my-pi/pull/8107) by [@svperfecta](https://github.com/svperfecta)).
-- Fixed Antigravity Flash turns hanging after successful response headers when the endpoint never emitted an SSE event; the provider now cancels the stalled body and fails over after 60 seconds while retaining the longer allowance for Pro reasoning starts.
-- Fixed Cursor exec-bridge bash/grep calls failing ArkType validation when the server omitted optional frame fields: synthesized and executed tool args now drop `undefined` keys (`cwd`, `case`, `skip`, `timeout`) instead of writing `optional: value || undefined`.
-- Fixed Cursor sessions double-executing settled tools when `tools.format` is an owned dialect (e.g. `gemini`): `wrapInbandToolStream` rebuilt toolCall blocks without copying `kCursorExecResolved`, so agent-loop re-ran bash/grep/todo and appended a second result for the same call id.
-- Fixed Codex Responses Lite requests for opaque model codenames such as Daybreak omitting the required `reasoning.context: "all_turns"` value and failing with HTTP 400.
-- Fixed Cursor personal usage reporting for current Pro / Pro+ / Ultra `/api/usage-summary` payloads that expose `individualUsage.plan` (and optional `onDemand`) instead of the older `individualUsage.overall` bucket ([#7998](https://github.com/can1357/oh-my-pi/pull/7998) by [@dnth](https://github.com/dnth)).
-- Allowed passive Google callers to accept empty or thinking-only `STOP` responses as successful silence instead of exhausting the provider's empty-response retry budget. ([#8223](https://github.com/can1357/oh-my-pi/issues/8223))
-- Fixed the AWS credential resolver ignoring `role_arn` profiles: shared-config role chaining (`source_profile` recursion, `web_identity_token_file`, `credential_source`) now resolves via STS `AssumeRole`/`AssumeRoleWithWebIdentity`, honoring `role_session_name`/`duration_seconds`/`external_id`, so Bedrock is detected on EKS/IRSA and multi-account setups instead of reporting "No models available" ([#8209](https://github.com/can1357/oh-my-pi/issues/8209)).
-- Fixed Bedrock availability being under-detected on Nitro/EKS hosts: the EC2 metadata probe now recognizes Nitro DMI markers (`board_asset_tag` instance ids, `Amazon EC2` vendor fields) in addition to the Xen `ec2` UUID prefix ([#8209](https://github.com/can1357/oh-my-pi/issues/8209)).
-- Fixed DeepSeek Responses targets (opencode-go) rejecting a thinking-mode continuation with `400 The reasoning_text in the thinking mode must be passed back to the API` after a prewalk hand-off plus mid-run compaction: the Responses input builder re-encoded replayed assistant turns without a reasoning item, so the request enabled reasoning but shipped no `reasoning_text`. The encoder now synthesizes a `reasoning_text` reasoning item for every replayed assistant turn when the target requires reasoning replay in thinking mode (`requiresReasoningContentForAllAssistantTurns` / `requiresReasoningContentForToolCalls`), mirroring the chat-completions `reasoning_content` safety net ([#8248](https://github.com/can1357/oh-my-pi/issues/8248)).
-
-## [17.2.12] - 2026-08-08
-
-### Fixed
-
-- Fixed account-scoped Codex cyber-policy denials bypassing sibling credential rotation; replay-safe requests now try every configured account before surfacing the error.
-
-## [17.2.11] - 2026-08-07
-
-### Breaking Changes
-
-- Fixed handling of GitHub Copilot's model_not_available_for_integrator error to prevent unnecessary retries, preserving the actionable available models list.
-
-### Added
-
-- Added support for reporting Cursor personal monthly USD quotas and remaining balances, labeled by verified profile email accounts.
-
-### Fixed
-
-- Fixed an issue where ANTHROPIC_BASE_URL was ignored for Anthropic chat requests, ensuring requests are routed to the configured host and forwarding ANTHROPIC_CUSTOM_HEADERS to non-official gateways.
-- Fixed an issue where a legacy pre-organization login credential could persist and cause a permanent error row in omp usage even after a successful organization-scoped re-login.
-- Fixed an issue where lazy provider streams (including Amazon Bedrock, Google, Cursor, Devin, and Ollama) ignored model-specific idle timeouts, which previously caused healthy but slow reasoning turns to prematurely time out.
-- Improved error classification for Simplified Chinese quota-exhaustion and rate-limit messages, ensuring affected credentials are correctly rotated or backed off instead of being treated as unknown errors.
-- Classified subscription and plan-cap 429 responses as rotatable usage limits rather than transient rate-limit throttles, enabling smoother credential rotation.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@5b4431a99e17](https://github.com/can1357/oh-my-pi/blob/5b4431a99e179aca15bf3d9bf7dc83a52f3167ac/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@c7726d9aa658](https://github.com/can1357/oh-my-pi/blob/c7726d9aa6580fe1edacb3ed20919a0091547d5f/packages/ai/CHANGELOG.md).
