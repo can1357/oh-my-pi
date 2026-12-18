@@ -96,7 +96,7 @@ pub mod workspace;
 
 #[cfg(target_os = "windows")]
 use std::sync::{
-	Arc,
+	Arc, Once,
 	atomic::{AtomicBool, Ordering},
 };
 
@@ -342,11 +342,6 @@ fn init_native_module() {
 	omp_builtins::oom::enable();
 }
 
-/// Guards [`omp_install_tokio_runtime`] so the runtime is built at most once
-/// per process even if the loader invokes it more than once.
-#[cfg(target_os = "windows")]
-static TOKIO_RUNTIME_INSTALLED: AtomicBool = AtomicBool::new(false);
-
 /// Install the bounded Tokio runtime napi-rs adopts for async exports and the
 /// bounded Rayon global pool used by native parallel iterators.
 ///
@@ -374,15 +369,17 @@ static TOKIO_RUNTIME_INSTALLED: AtomicBool = AtomicBool::new(false);
 #[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
 pub fn omp_install_tokio_runtime() {
 	#[cfg(target_os = "windows")]
-	if TOKIO_RUNTIME_INSTALLED.swap(true, Ordering::SeqCst) {
-		return;
+	{
+		// Concurrent loaders must not reach an async export before installation
+		// finishes.
+		static INSTALL: Once = Once::new();
+		INSTALL.call_once(|| {
+			if let Some(runtime) = create_windows_napi_tokio_runtime() {
+				create_custom_tokio_runtime(runtime);
+			}
+			configure_rayon_pool();
+		});
 	}
-	#[cfg(target_os = "windows")]
-	if let Some(runtime) = create_windows_napi_tokio_runtime() {
-		create_custom_tokio_runtime(runtime);
-	}
-	#[cfg(target_os = "windows")]
-	configure_rayon_pool();
 }
 
 #[cfg(test)]
@@ -390,6 +387,23 @@ mod tests {
 	use super::{
 		RAYON_MAX_THREADS, RayonPoolPlan, clamped_rayon_threads, rayon_pool_plan, rayon_probe_target,
 	};
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_async_exports_use_the_bounded_runtime_after_registration() {
+		use napi::bindgen_prelude::{start_async_runtime, within_runtime_if_available};
+
+		start_async_runtime();
+		super::omp_install_tokio_runtime();
+		let host = within_runtime_if_available(tokio::runtime::Handle::current);
+		assert!(host.metrics().num_workers() <= super::NAPI_TOKIO_MAX_WORKER_THREADS);
+		assert_eq!(
+			host
+				.block_on(host.spawn(async { tokio::runtime::Handle::current().id() }))
+				.unwrap(),
+			host.id()
+		);
+	}
 
 	#[test]
 	fn rayon_threads_are_capped_for_windows_commit_pressure() {

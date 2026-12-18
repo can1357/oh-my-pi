@@ -1459,6 +1459,13 @@ pub fn start_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
+  // OMP installs its bounded Windows runtime after dlopen. Forcing RT at first
+  // registration would allocate a default pool before that install can run.
+  // A drained, previously constructed slot still needs the normal refill.
+  #[cfg(all(windows, feature = "tokio_rt"))]
+  if LazyLock::get(&RT).is_none() {
+    return;
+  }
   #[cfg(feature = "tokio_rt")]
   fill_empty_tokio_runtime();
 }
