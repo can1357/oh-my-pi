@@ -8,7 +8,14 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
+import {
+	claimLease,
+	type LeaseHandle,
+	localLeaseBinding,
+	localLeaseHeld,
+	probeSessionLeases,
+	updateSessionOwner,
+} from "./lease-client";
 export {
 	isSessionLeaseHeld,
 	probeSessionLeases,
@@ -264,6 +271,13 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
+	/**
+	 * Whether this realm still holds `sessionId`'s claim at `sessionPath` (see
+	 * `claimSession`), re-enrolling a lost lease when a daemon is reachable;
+	 * `false` when enrollment fails or when an offline lease's journal names
+	 * another session.
+	 */
+	hasSessionClaim?(sessionId: string, sessionPath: string): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -1110,6 +1124,15 @@ export class FileSessionStorage implements SessionStorage {
 			},
 		});
 		return lease?.release ?? null;
+	}
+
+	hasSessionClaim(sessionId: string, sessionPath: string): boolean {
+		const profile = this.profile ?? getSessionsDir();
+		const binding = localLeaseBinding(profile, `session:${sessionId}`);
+		if (binding === "lost") return false;
+		if (binding === "live") return true;
+		const onDisk = readSessionHeaderIdSync(sessionPath);
+		return onDisk === undefined || onDisk === sessionId;
 	}
 
 	updateSessionOwner(

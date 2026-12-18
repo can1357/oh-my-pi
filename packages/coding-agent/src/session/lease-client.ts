@@ -19,6 +19,7 @@ export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { 
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request" } & LeaseRequest)
+	| ({ type: "enroll" } & LeaseRequest)
 	| { type: "ack"; id: string; error?: string };
 export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
 
@@ -91,8 +92,9 @@ class LeaseBridge {
 		this.#worker.terminate();
 		for (const lease of heldKeys.values()) {
 			if (lease.client !== this) continue;
+			lease.lost = true;
 			lease.client = undefined;
-			watchOffline(lease, this.endpoint);
+			if (!lease.share || !lease.key.startsWith("session:")) watchOffline(lease, this.endpoint);
 		}
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
@@ -108,10 +110,18 @@ class LeaseBridge {
 	 * {@link stalled}): the bridge closes, a probe throws, and anything else gets the offline answer.
 	 */
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
+		return this.#exchange({ type: "request", ...request }, request.method);
+	}
+
+	enroll(request: LeaseRequest): boolean | boolean[] | null | undefined {
+		return this.#exchange({ type: "enroll", ...request }, request.method);
+	}
+
+	#exchange(message: LeaseWorkerInput, method: LeaseRequest["method"]): boolean | boolean[] | null | undefined {
 		if (this.lost) throw new Error("Session lease daemon connection was lost");
 		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
-		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
+		this.#worker.postMessage(message);
 		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
@@ -119,9 +129,9 @@ class LeaseBridge {
 				this.close();
 				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
 				stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
-				if (request.method === "probe") throw new Error("Session lease probe timed out");
+				if (method === "probe") throw new Error("Session lease probe timed out");
 				logger.warn("Session lease request timed out; continuing without the daemon", {
-					method: request.method,
+					method,
 					retryInMs: delayMs,
 				});
 				return null;
@@ -177,6 +187,7 @@ interface HeldLease {
 	profile: string;
 	session?: SessionOwnerInfo;
 	client?: LeaseBridge;
+	lost?: boolean;
 	share: boolean;
 	refs: number;
 	rawHolders: number;
@@ -215,6 +226,7 @@ function enrollOffline(client: LeaseBridge): void {
 			if (granted === null) return; // Endpoint present but still no running daemon.
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
 			lease.client = client;
+			lease.lost = false;
 		} catch (error) {
 			// The connection went away mid-pass: nothing was refused, so the next bridge retries.
 			if (client.lost) return;
@@ -222,6 +234,24 @@ function enrollOffline(client: LeaseBridge): void {
 		}
 		offline.delete(lease);
 	}
+	stopEmptyRetry();
+}
+
+function enrollLease(client: LeaseBridge, lease: HeldLease): void {
+	try {
+		const granted = client.enroll({
+			method: "claim",
+			params: { profile: lease.profile, key: lease.key, session: lease.session },
+		});
+		if (granted === null) return;
+		if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
+		lease.client = client;
+		lease.lost = false;
+	} catch (error) {
+		if (client.lost) return;
+		failEnrollment(lease, error);
+	}
+	offline.delete(lease);
 	stopEmptyRetry();
 }
 
@@ -279,7 +309,7 @@ export function claimLease(
 		recoverLost(held);
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
-		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
+		if (managed && !held.client && !held.lost && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
 	} else {
 		const target = daemonTarget();
 		const client = enrolledBridge(target);
@@ -335,7 +365,21 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 /** This realm owns the session as a writer, not as a GC reservation. */
 export function localLeaseHeld(profile: string, key: string): boolean {
 	const lease = heldKeys.get(key);
-	return lease?.profile === profile && lease.share;
+	return lease?.profile === profile && lease.share && !lease.error && !lease.lost;
+}
+
+export function localLeaseBinding(profile: string, key: string): "live" | "enrolled" | "offline" | "lost" {
+	const lease = heldKeys.get(key);
+	if (!lease || lease.profile !== profile || !lease.share || lease.error) return "lost";
+	recoverLost(lease);
+	if (lease.client) return "live";
+	const client = bridge();
+	if (!client) return lease.lost ? "lost" : "offline";
+	if (lease.lost) enrollLease(client, lease);
+	else if (offline.has(lease)) enrollOffline(client);
+	if (lease.error) return "lost";
+	if (lease.client) return "enrolled";
+	return lease.lost ? "lost" : "offline";
 }
 
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {
@@ -353,19 +397,24 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
+	const reserved = (id: string) => {
+		const lease = heldKeys.get(`session:${id}`);
+		return lease?.profile === profile && lease.share && !lease.error && !lease.lost;
+	};
 	// A daemon that just left a request unanswered may hold any of them.
 	if (stalled(daemonTarget().endpoint)) failed = true;
-	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
+	else if (!ids.every(id => reserved(id))) {
 		try {
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
+			else if (client) failed = true;
 		} catch {
 			failed = true;
 		}
 	}
 	for (const [index, id] of ids.entries()) {
-		if (heldKeys.has(`session:${id}`) || remote?.[index]) report.held.push(id);
+		if (reserved(id) || remote?.[index]) report.held.push(id);
 		else if (failed) report.unknown.push(id);
 	}
 	return report;

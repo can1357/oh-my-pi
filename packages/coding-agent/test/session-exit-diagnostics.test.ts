@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { IsolatedDaemon } from "./fixtures/daemon-harness";
+import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -25,7 +25,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getSessionsDir, postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { closeDaemonClient, daemonClient } from "../src/daemon/client";
+import { localLeaseHeld } from "../src/session/lease-client";
+import { SESSION_LEASES_KIND } from "../src/session/move-control";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../src/session/session-manager.ts");
 const ARGS = { command: "bun run check:ts" };
@@ -249,6 +253,67 @@ describe("session exit diagnostics", () => {
 		} finally {
 			owner.stdin.end();
 			await owner.exited;
+		}
+	}, 30_000);
+
+	it("saves the writer's exit marker in a continuation after a peer takes the session, while a reader writes none", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		const { dir, modelRegistry } = await setup("pi-session-peer-exit-");
+		const storage = new FileSessionStorage();
+		const writer = SessionManager.create(dir.path(), dir.path(), storage);
+		await startPendingTool(createSession(writer, modelRegistry));
+		const writerSession = session!;
+		await writer.flush();
+		const file = writer.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session file");
+		const id = writer.getSessionId();
+		const original = fs.readFileSync(file, "utf8");
+		const writerReasons: string[] = [];
+		writer.onPersistenceNotice(notice => writerReasons.push(notice.reason));
+
+		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+		await closeDaemonClient();
+		await waitFor(async () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+			return !localLeaseHeld(getSessionsDir(), `session:${id}`);
+		}, "writer lease loss");
+
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		const lease = { profile: getSessionsDir(), key: `session:${id}` };
+		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", lease)).toBe(true);
+		try {
+			const reader = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			let readerExit = false;
+			reader.onEntryAppended = entry => {
+				if (entry.type === "custom" && entry.customType === SESSION_EXIT_CUSTOM_TYPE) readerExit = true;
+			};
+			createSession(reader, modelRegistry);
+			expect(collectPendingToolCalls(reader.getBranch())).toMatchObject([PENDING]);
+			expect(reader.isOwnedElsewhere()).toBe(true);
+			await session!.dispose();
+			session = undefined;
+			expect(readerExit).toBe(false);
+			expect(storage.listFilesSync(dir.path(), "*.jsonl")).toEqual([file]);
+			expect(fs.readFileSync(file, "utf8")).toBe(original);
+			await writerSession.dispose();
+			const continuation = writer.getSessionFile();
+			expect(continuation).not.toBe(file);
+			if (!continuation) throw new Error("Expected continuation session file");
+			expect(path.dirname(continuation)).toBe(path.dirname(file));
+			expect(fs.readFileSync(file, "utf8")).toBe(original);
+			expect(writerReasons).toEqual(["lease-lost"]);
+			expect(await readPersistedExit(writer, dir)).toMatchObject({
+				reason: "dispose",
+				pendingToolCalls: [PENDING],
+			});
+		} finally {
+			await peer.call(SESSION_LEASES_KIND, "release", lease);
+			await writerSession.dispose();
 		}
 	}, 30_000);
 

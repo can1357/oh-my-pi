@@ -1078,11 +1078,13 @@ export interface SessionClaimHandle {
  * another live process holds the session, and once the claim was given up. `refs` counts
  * `#sessionClaim` plus every unsettled switch handle in `#switchClaims` that shares it, so a
  * nested switch leaving a reloaded session keeps the lease alive across the outer reload's commit.
+ * `lost` marks a held claim the daemon no longer confirms, so the next write continues in a sibling.
  */
 interface OwnedSessionClaim {
 	readonly sessionId: string;
 	release: (() => void) | undefined;
 	refs: number;
+	lost?: boolean;
 }
 
 interface SessionManagerStateSnapshot {
@@ -1252,9 +1254,11 @@ export interface SessionPersistenceNotice {
 	 * them into that file. `"replaced"`: `from` changed on disk and no longer
 	 * reads as this session's journal, so it is left untouched. `"contested"`:
 	 * a writer without the ownership lease kept changing `from` through every
-	 * read-back-and-retry pass, so this session stops racing it.
+	 * read-back-and-retry pass, so this session stops racing it. `"lease-lost"`:
+	 * this writer lost its session lease and continues in a new sibling while
+	 * leaving `from` untouched.
 	 */
-	reason: "open-elsewhere" | "replaced" | "contested";
+	reason: "open-elsewhere" | "replaced" | "contested" | "lease-lost";
 	/** The session file this session was saving to. */
 	from: string;
 	/** The fresh sibling it saves to from now on: same directory, a new session id whose `parentSession` is the old one. */
@@ -1669,7 +1673,12 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
 		const current = this.#sessionClaim;
-		if (current?.sessionId === sessionId && current.release) return;
+		if (current?.sessionId === sessionId && current.release) {
+			if (current.lost) return;
+			if (this.#storage.hasSessionClaim?.(sessionId, sessionFile) !== false) return;
+			current.lost = true;
+			return;
+		}
 		SessionManager.#releaseClaimRef(current);
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
@@ -1687,17 +1696,36 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether another live omp process owns this session, claiming it first
-	 * when it is free. A non-owner never writes the session's file: its next
-	 * write moves this session to a sibling with a new id instead, so two
-	 * processes never mix their entries in one journal and the owner's full
-	 * rewrites never race the other process's appends.
+	 * The notice reason this session must continue in a sibling file, claiming
+	 * it first when the claim is free, or `undefined` when it may keep writing
+	 * `#sessionFile`. A held claim that is not lost means this process owns the
+	 * session; a claim with no release means another live process owns it; a
+	 * lost claim stops writing the file even if its header still names this
+	 * session.
 	 */
-	#sessionOwnedElsewhere(): boolean {
-		if (this.#released || this.#sessionFileRelocating) return false;
+	#continuationReason(): SessionPersistenceNotice["reason"] | undefined {
+		const sessionFile = this.#sessionFile;
+		if (
+			this.#released ||
+			this.#sessionFileRelocating ||
+			!this.#persist ||
+			!sessionFile ||
+			!this.#storage.claimSession
+		) {
+			return undefined;
+		}
 		this.#claimSession();
 		const claim = this.#sessionClaim;
-		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
+		if (!claim || claim.sessionId !== this.#sessionId) return undefined;
+		if (claim.release !== undefined && !claim.lost) return undefined;
+		return claim.lost ? "lease-lost" : "open-elsewhere";
+	}
+
+	/**
+	 * Whether this session must continue in a sibling instead of writing `#sessionFile`.
+	 */
+	#sessionOwnedElsewhere(): boolean {
+		return this.#continuationReason() !== undefined;
 	}
 
 	/**
@@ -2054,10 +2082,8 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
-		const target =
-			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
-				? this.#moveOffSessionFile("open-elsewhere")
-				: sessionFile;
+		const continuation = sessionFile === this.#sessionFile ? this.#continuationReason() : undefined;
+		const target = continuation !== undefined ? this.#moveOffSessionFile(continuation) : sessionFile;
 		const body = this.#serializeBody();
 		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
 		try {
@@ -2241,7 +2267,8 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
-			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
+			const continuation = this.#continuationReason();
+			if (continuation !== undefined) targetPath = this.#moveOffSessionFile(continuation);
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
@@ -2373,7 +2400,8 @@ export class SessionManager {
 			do {
 				this.#atomicRewriteDirty = false;
 				await this.#closeWriterHandle();
-				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
+				const continuation = this.#continuationReason();
+				if (continuation !== undefined) this.#moveOffSessionFile(continuation);
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
@@ -2607,6 +2635,10 @@ export class SessionManager {
 		} catch (err) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			if (!this.#sessionFileRelocating && this.#continuationReason() !== undefined) {
+				this.#rewriteSynchronously();
+				return;
+			}
 			if (err instanceof SessionFileMissingError) {
 				// Deleted from outside while open. Republish every entry now: waiting
 				// for the next write would leave this one only in memory if the
@@ -4385,7 +4417,10 @@ export class SessionManager {
 	 * only loaded a session it does not own has nothing of its own to save.
 	 */
 	isOwnedElsewhere(): boolean {
-		return this.#sessionOwnedElsewhere();
+		if (!this.#sessionFile || this.#released || this.#sessionFileRelocating) return false;
+		if (this.#sessionClaim?.sessionId === this.#sessionId && this.#sessionClaim.release) return false;
+		if (this.#storage.isSessionOwnedElsewhere) return this.#storage.isSessionOwnedElsewhere(this.#sessionFile);
+		return this.#continuationReason() !== undefined;
 	}
 
 	getArtifactsDir(): string | null {
