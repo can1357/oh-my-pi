@@ -1094,14 +1094,28 @@ mod tests {
 			}
 		};
 		touch(&mut held, 1);
-		let mut p = tracked.spawn(Via::Spawner, "/usr/bin/true", &[]).unwrap();
-		let before = thread_faults();
-		touch(&mut held, 2);
-		let faults = thread_faults() - before;
-		assert_eq!(wait(&mut p), ExitStatus::Exited(0));
-		black_box(&held);
-		eprintln!("{faults} faults writing {PAGES} pages after a tracked spawn");
-		assert!(faults < 1_024, "{faults} faults writing {PAGES} pages after the spawn");
+		// The native module enables raising; a standalone shell does not.
+		// Its first grandchild must inherit the score in either case.
+		let own = fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+		let raised = format!("{}\n", omp_builtins::oom::CHILD_SCORE_ADJ);
+		let mut check = |name: &str, expected: &str, value| {
+			let script = format!("/bin/cat /proc/self/oom_score_adj > {name}; true");
+			let mut p = tracked
+				.spawn(Via::Spawner, "/bin/sh", &["-c", &script])
+				.unwrap();
+			let before = thread_faults();
+			touch(&mut held, value);
+			let faults = thread_faults() - before;
+			assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+			black_box(&held);
+			eprintln!("{name}: {faults} faults writing {PAGES} pages after a tracked spawn");
+			assert!(faults < 1_024, "{name}: {faults} faults writing {PAGES} pages after the spawn");
+			assert_eq!(tracked.changes(), [change(name, None, Some(expected))]);
+		};
+		check("plain", &own, 2);
+		omp_builtins::oom::enable();
+		check("raised", &raised, 3);
+		assert_eq!(fs::read_to_string("/proc/self/oom_score_adj").unwrap(), own);
 	}
 
 	/// The program the helper failed to exec fails the spawn with that exec's

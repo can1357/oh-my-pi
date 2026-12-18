@@ -473,11 +473,10 @@ export class RateLimits implements LimitsApi {
 		const blockScope = serviceTierBlockScope(options.serviceTier, options.modelId);
 		if (blockScope === undefined) return false;
 		const blockedUntilMs = Date.now() + (options.retryAfterMs ?? SERVICE_TIER_BLOCK_MS);
-		// A refusal already on record means selection knew and the request went
-		// to this credential with the tier regardless: recording it again changes
-		// nothing, so the caller has to stop asking.
+		// Concurrent requests can report the same refusal. The existing block
+		// already steers selection; don't extend it or treat it as a failure.
 		if (options.credentialId === undefined) {
-			if (this.#deps.blocks.isUnstoredKeyRefused(provider, blockScope)) return false;
+			if (this.#deps.blocks.isUnstoredKeyRefused(provider, blockScope)) return true;
 			this.#deps.blocks.markUnstoredKeyRefused(provider, blockScope, blockedUntilMs);
 			return true;
 		}
@@ -487,7 +486,7 @@ export class RateLimits implements LimitsApi {
 		const entry = entries[index];
 		if (!entry) return false;
 		const providerKey = providerTypeKey(provider, entry.credential.type);
-		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, index, blockScope)) return false;
+		if (this.#deps.blocks.isScopeBlocked(provider, providerKey, index, blockScope)) return true;
 		this.#deps.blocks.mark(
 			provider,
 			providerKey,

@@ -20,7 +20,7 @@ import {
 	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
@@ -32,7 +32,7 @@ import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../tools/output-meta";
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
@@ -247,15 +247,65 @@ const TRACE_POLL_IDLE_RATIO = 9;
 /** Distinguishes embedded shell runs that share an enclosing tool call ID. */
 let touchStepSeq = 0;
 
+interface TraceFrame {
+	snapshot: ShellTrace;
+	/** Absolute journal index of history[0]; a single revision can produce multiple entries. */
+	historyStart: number;
+}
+
+function traceIndex(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Validate just the changed records, then assemble a complete frame without mutating earlier frames. */
+function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): TraceFrame | undefined {
+	const update: unknown = JSON.parse(trace.snapshotSince(previous?.snapshot.seq ?? 0));
+	if (!isRecord(update)) return;
+	const { snapshot, historyStart, historyKeep, unitIndices } = update;
+	if (!isRecord(snapshot) || !traceIndex(historyStart) || !traceIndex(historyKeep)) return;
+	if (unitIndices !== null) {
+		if (!previous || !Array.isArray(unitIndices)) return;
+		snapshot.script = previous.snapshot.script;
+	}
+	if (!isShellTrace(snapshot) || !snapshot.history) return;
+
+	if (unitIndices !== null && previous) {
+		if (unitIndices.length !== snapshot.units.length) return;
+		const units = snapshot.units.length ? previous.snapshot.units.slice() : previous.snapshot.units;
+		for (let i = 0; i < snapshot.units.length; i++) {
+			const index: unknown = unitIndices[i];
+			if (!traceIndex(index) || index > units.length) return;
+			units[index] = snapshot.units[i]!;
+		}
+		snapshot.units = units;
+	}
+
+	if (historyKeep) {
+		const history = previous?.snapshot.history;
+		if (!previous || !history) return;
+		const start = historyStart - previous.historyStart;
+		if (start < 0 || start + historyKeep > history.length) return;
+		// The native journal can evict from the front and coalesce more output
+		// into the last entry. Only the interval between those edits survives.
+		if (historyKeep === history.length) {
+			snapshot.history = snapshot.history.length ? history.concat(snapshot.history) : history;
+		} else {
+			const retained = history.slice(start, start + historyKeep);
+			retained.push(...snapshot.history);
+			snapshot.history = retained;
+		}
+	}
+	return { snapshot, historyStart };
+}
+
 /**
  * Polls `trace` while the run is in flight and forwards each changed snapshot,
  * bound to the run so a card presents the run itself; `stop()` takes the final one.
  *
- * Forwarding is linear in the trace (serialize, parse, validate, then every
- * consumer redacts and publishes it), and the trace grows with the run. So the
- * next poll waits {@link TRACE_POLL_IDLE_RATIO} times as long as the last one
- * took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}: small
- * traces keep the fast cadence, a large one costs a bounded share of the thread.
+ * Only changed units and journal records cross napi, but consumers can still
+ * redact and publish the whole frame. Wait {@link TRACE_POLL_IDLE_RATIO} times
+ * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}.
+ * When the trace is unchanged, double the interval up to the same ceiling.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -263,38 +313,52 @@ let touchStepSeq = 0;
  */
 function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { stop: () => ShellTrace | undefined } {
 	let last = -1;
-	let latest: ShellTrace | undefined;
+	let latest: TraceFrame | undefined;
 	let warned = false;
-	const forward = (): void => {
-		const version = trace.version();
-		if (version === last) return;
+	const forward = (version: number, final = false): void => {
 		last = version;
-		const snapshot: unknown = JSON.parse(trace.snapshot());
-		if (!isShellTrace(snapshot)) {
+		let frame: TraceFrame | undefined;
+		if (final) {
+			const snapshot: unknown = JSON.parse(trace.snapshot());
+			if (isShellTrace(snapshot)) frame = { snapshot, historyStart: 0 };
+		} else {
+			frame = readTraceFrame(trace, latest);
+		}
+		if (!frame) {
 			if (!warned) logger.warn("Native shell returned an invalid execution trace", { version });
 			warned = true;
 			return;
 		}
-		latest = snapshot;
-		attachShellTrace(latest, trace);
-		onTrace(latest);
+		// Native events can land between the revision probe and serialization.
+		last = frame.snapshot.seq;
+		latest = frame;
+		attachShellTrace(frame.snapshot, trace);
+		onTrace(frame.snapshot);
 	};
+	let delay = TRACE_POLL_MS;
 	let timer: NodeJS.Timeout;
 	const poll = (): void => {
-		const started = performance.now();
+		let started: number | undefined;
 		try {
-			forward();
+			const version = trace.version();
+			if (version !== last) {
+				started = performance.now();
+				forward(version);
+			}
 		} finally {
-			const delay = (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
-			timer = setTimeout(poll, Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, delay)));
+			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
+			delay = Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
+			timer = setTimeout(poll, delay);
 		}
 	};
-	timer = setTimeout(poll, TRACE_POLL_MS);
+	timer = setTimeout(poll, delay);
 	return {
 		stop: () => {
 			clearTimeout(timer);
-			forward();
-			return latest;
+			const version = trace.version();
+			// A rejected live update must not suppress the authoritative final snapshot.
+			if (version !== latest?.snapshot.seq) forward(version, true);
+			return latest?.snapshot;
 		},
 	};
 }
@@ -900,7 +964,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
 		sanitizeOutput: options?.sanitizeOutput,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 		chunkThrottleMs: onChunk || onPreview ? (options?.chunkThrottleMs ?? 50) : 0,

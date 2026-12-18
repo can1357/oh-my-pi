@@ -6,10 +6,13 @@
 //! ignored reset to its default (`SETSIGDEF`, which restores `SIGPIPE` that
 //! Rust hosts ignore), an empty signal mask, and on macOS
 //! `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks into the child.
-//! It cannot set a umask or *ignore* a signal, so a spec whose umask differs
-//! from the process's, or that ignores a signal the host does not ignore,
-//! takes the fork path: std's `Command` with an async-signal-safe `pre_exec`
-//! hook (umask, extra fds, dispositions, `setsid`). A spec with
+//! It cannot set a umask, *ignore* a signal or raise the out-of-memory score,
+//! so a spec whose umask differs from the process's, or that ignores a signal
+//! the host does not ignore, takes the fork path: std's `Command` with an
+//! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
+//! `setsid`, out-of-memory score). Raising the out-of-memory score also
+//! requires a fork unless the tracking helper can raise it before it
+//! installs the filter and execs the program. A spec with
 //! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
 //! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
 //! and an open in the child may wait for a FIFO's other end, which only the
@@ -695,16 +698,15 @@ pub(super) fn spawn(
 	let program =
 		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
 	// A tracked spawn the measuring helper does not take starts the program
-	// through the track helper where `launch` would `posix_spawn` it, which
-	// spares the host a fork; a spawn `launch` forks anyway keeps the hook,
-	// as the helper would only add its exec to that fork.
+	// through the track helper if `posix_spawn` can launch the helper.
+	// Otherwise the fork hook can do both the OOM adjustment and tracking.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	let posix = posix_add_chdir(&shared.state, &program).is_some();
+	let posix = || posix_add_chdir(&shared.state, &program).is_some();
 	#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
-	let posix = false;
+	let posix = || false;
 	#[cfg(target_os = "linux")]
 	let track = match &seccomp {
-		Some(setup) if posix && report.is_none() && redirs.is_none() => {
+		Some(setup) if report.is_none() && redirs.is_none() && posix() => {
 			track::Track::attach(&mut fds, setup)
 		},
 		_ => None,
@@ -836,18 +838,30 @@ fn launch(
 	place: Place,
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
-	// `posix_spawn` cannot install a seccomp filter either
-	// ([`posix_add_chdir`] names what else it cannot do).
+	// Both operations must precede the program's exec: a write after
+	// spawning would race the program's first children.
+	if seccomp.is_some() || omp_builtins::oom::enabled() {
+		return fork_exec(prog, fds, place, seccomp.cloned());
+	}
+	launch_plain(state, prog, fds, place)
+}
+
+/// No filter or OOM adjustment needed before this exec. The tracking
+/// helper performs both itself before it execs the program.
+fn launch_plain(
+	state: &State,
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+) -> io::Result<(i32, Place)> {
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-	if seccomp.is_none()
-		&& let Some(add_chdir) = posix_add_chdir(state, prog)
-	{
+	if let Some(add_chdir) = posix_add_chdir(state, prog) {
 		let exec = Exec::new(prog)?;
 		return retry_join(place, |p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir));
 	}
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
-	fork_exec(prog, fds, place, seccomp.cloned())
+	fork_exec(prog, fds, place, None)
 }
 
 /// The libc's `addchdir` when `posix_spawn` can start `prog`: no resource
@@ -1016,8 +1030,8 @@ fn fork_exec(
 		cmd.process_group(pgid);
 	}
 	// SAFETY: the hook runs in the forked child before exec and calls only
-	// async-signal-safe functions (umask, dup2, close, signal, setsid,
-	// execve) on data prepared before the fork, without allocating.
+	// async-signal-safe functions (umask, open, write, dup2, close, signal,
+	// setsid, execve) on data prepared before the fork, without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
 			// Use the whole value: a closure naming only `exec.argv` would
@@ -1030,6 +1044,7 @@ fn fork_exec(
 				attach_tty(tty, libc::getpgrp());
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for &(target, src) in &extra {
 				if libc::dup2(src, target) < 0 {
 					return Err(io::Error::last_os_error());
@@ -1240,6 +1255,7 @@ fn fork_redirs(
 				libc::close(target);
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;
 				if n == libc::SIGKILL || n == libc::SIGSTOP {

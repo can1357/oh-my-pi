@@ -578,6 +578,15 @@ pub trait Backend: Send {
 		window: &DesktopWindow,
 		path: &[String],
 	) -> CoreResult<Vec<DesktopMenuItem>>;
+	/// Lists exposed descendants in one window context on macOS.
+	fn menu_tree(
+		&mut self,
+		_window: &DesktopWindow,
+		_path: &[String],
+		_limit: u32,
+	) -> CoreResult<Vec<DesktopMenuItem>> {
+		Err(DesktopError::unsupported("single-context menu trees are available only on macOS"))
+	}
 	fn menu_select(
 		&mut self,
 		window: &DesktopWindow,

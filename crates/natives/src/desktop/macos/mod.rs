@@ -437,7 +437,17 @@ impl Backend for MacosBackend {
 		path: &[String],
 	) -> CoreResult<Vec<super::menus::DesktopMenuItem>> {
 		Self::require_input_permission()?;
-		menus::items(window, path)
+		menus::items(window, path, None)
+	}
+
+	fn menu_tree(
+		&mut self,
+		window: &DesktopWindow,
+		path: &[String],
+		limit: u32,
+	) -> CoreResult<Vec<super::menus::DesktopMenuItem>> {
+		Self::require_input_permission()?;
+		menus::items(window, path, Some(limit as usize))
 	}
 
 	fn menu_select(

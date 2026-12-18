@@ -16,8 +16,9 @@
 //! the program's fds, placement, mask and dispositions; `SOCK` is the
 //! child's end of the tracking socket ([`super::seccomp::ChildSetup`]),
 //! `ERR` the write end of a close-on-exec pipe, both above every fd of the
-//! program. The helper
-//! 1. marks `ERR` close-on-exec;
+//! program. When [`omp_builtins::oom`] is enabled, `argv[0]` is `oom-track`
+//! instead of `track`. The helper
+//! 1. marks `ERR` close-on-exec and, for `oom-track`, raises its OOM score;
 //! 2. sets `PR_SET_NO_NEW_PRIVS` and installs the filter with a listener; a
 //!    refused filter leaves the program untracked;
 //! 3. sends the listener over `SOCK` (`SCM_RIGHTS`) and closes it; one it
@@ -46,7 +47,7 @@ use std::{
 
 use bstr::BString;
 
-use super::{Place, Program, Seccomp, Source, State, helper::Helper, launch, reap, seccomp};
+use super::{Place, Program, Seccomp, Source, State, helper::Helper, launch_plain, reap, seccomp};
 
 #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 std::arch::global_asm!(
@@ -97,6 +98,27 @@ std::arch::global_asm!(
 	"mov esi, 2",
 	"mov edx, 1",
 	"syscall",
+	// `oom-track`: like oom::raise_self, before the filter can trap open.
+	"mov rax, [r12 + 8]",
+	"cmp byte ptr [rax], 'o'",
+	"jne .Lomp_track_filter",
+	"mov eax, {openat}",
+	"mov edi, {cwd}",
+	"lea rsi, [rip + .Lomp_track_oom_path]",
+	"mov edx, {flags}",
+	"xor r10d, r10d",
+	"syscall",
+	"test rax, rax",
+	"js .Lomp_track_filter",
+	"mov rdi, rax",
+	"lea rsi, [rip + .Lomp_track_oom_score]",
+	"lea rdx, [rip + .Lomp_track_oom_end]",
+	"sub rdx, rsi",
+	"mov eax, 1",
+	"syscall",
+	"mov eax, 3",
+	"syscall",
+	".Lomp_track_filter:",
 	// prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); refused: untracked
 	"mov eax, 157",
 	"mov edi, 38",
@@ -189,11 +211,20 @@ std::arch::global_asm!(
 	"mov edi, 127",
 	"mov eax, 231",
 	"syscall",
+	".Lomp_track_oom_path:",
+	".asciz \"/proc/self/oom_score_adj\"",
+	".Lomp_track_oom_score:",
+	".ascii \"{score}\"",
+	".Lomp_track_oom_end:",
 	".Lomp_track_data:",
 	".globl __omp_track_helper_end",
 	".hidden __omp_track_helper_end",
 	"__omp_track_helper_end:",
 	".popsection",
+	openat = const libc::SYS_openat,
+	cwd = const libc::AT_FDCWD,
+	flags = const libc::O_WRONLY | libc::O_CLOEXEC,
+	score = const omp_builtins::oom::CHILD_SCORE_ADJ,
 );
 
 /// The helper's machine code and its ELF machine number.
@@ -335,7 +366,11 @@ impl Track {
 		let ends = fds.len() - 2;
 		let mut argv = Vec::with_capacity(prog.argv.len() + 4);
 		argv.extend([
-			BString::from("track"),
+			BString::from(if omp_builtins::oom::enabled() {
+				"oom-track"
+			} else {
+				"track"
+			}),
 			BString::from(self.sock.to_string()),
 			BString::from(self.err.to_string()),
 			BString::from(prog.path),
@@ -349,8 +384,7 @@ impl Track {
 		} else {
 			wrapped
 		};
-		// No filter for the launch: the helper installs it in itself.
-		let launched = launch(state, &wrapped, fds, place, None);
+		let launched = launch_plain(state, &wrapped, fds, place);
 		// Only the helper holds the write end now: its exec or its exit ends
 		// the pipe.
 		fds.truncate(ends);

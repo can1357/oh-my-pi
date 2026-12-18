@@ -7,12 +7,15 @@
  * for the whole load when it ran inline. See `activity-client.ts` for the
  * spawn/terminate glue.
  */
-import type { DailyActivityPoint } from "@oh-my-pi/omp-stats/shared-types";
+import type { DailyActivityPoint, WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
 
 export { STATS_ACTIVITY_WORKER_ARG } from "../cli/worker-selectors";
 
-/** Push cached activity, run an incremental session sync, push again, then `done`. */
-export type StatsActivityWorkerInbound = { type: "load"; id: string };
+/**
+ * `load`: push cached activity, run an incremental session sync, push again, then `done`.
+ * `wrapped`: run the incremental sync, then reply `wrapped` with the year's report (null without prompts).
+ */
+export type StatsActivityWorkerInbound = { type: "load"; id: string } | { type: "wrapped"; id: string; year: number };
 
 export type StatsActivityWorkerLog = {
 	type: "log";
@@ -23,6 +26,7 @@ export type StatsActivityWorkerLog = {
 
 export type StatsActivityWorkerOutbound =
 	| { type: "activity"; id: string; points: DailyActivityPoint[] }
+	| { type: "wrapped"; id: string; report: WrappedReport | null }
 	| { type: "done"; id: string }
 	| { type: "error"; id: string; error: string }
 	| StatsActivityWorkerLog;

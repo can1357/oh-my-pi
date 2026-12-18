@@ -18,7 +18,7 @@ import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/te
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
 import { fitColumns, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -401,12 +401,16 @@ export function blockLines(
 	}
 }
 
-/** Preformatted text indented two cells, each line cut to `width`. */
+/** Preformatted text indented two cells, each line wider than `width` wrapped under that indent. */
 function codeLines(theme: Theme, text: string, width: number): string[] {
+	const room = Math.max(1, width - 2);
 	return text
 		.replaceAll("\t", "   ")
 		.split("\n")
-		.map(line => `  ${truncate(theme.fg("mdCodeBlock", line), Math.max(1, width - 2), "…")}`);
+		.flatMap(line => {
+			const rows = wrap(theme.fg("mdCodeBlock", line), room);
+			return (rows.length > 0 ? rows : [""]).map(row => `  ${row}`);
+		});
 }
 
 // ─── Folded fields ──────────────────────────────────────────────────────────
@@ -562,8 +566,7 @@ function dropdownRows(
 	const chosen = [...model.answer(index).checked][0];
 	const answer = model.answer(index);
 	const labelOf = (i: number): string => flattenLine(spansText(field.options[i]!.label));
-	const markerOf = (i: number): string =>
-		answer.notes.has(i) ? "  ✎ note" : "";
+	const markerOf = (i: number): string => (answer.notes.has(i) ? "  ✎ note" : "");
 	const natural = Math.max(...field.options.map((_, i) => visibleWidth(labelOf(i)) + visibleWidth(markerOf(i))));
 	const boxWidth = Math.min(natural + 8, Math.max(8, width - 2 - DROPDOWN_RIGHT_MARGIN));
 	const inside = boxWidth - 4;

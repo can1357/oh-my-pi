@@ -72,8 +72,6 @@ export interface DebugHost {
 	showError(message: string): void;
 	showHookConfirm(title: string, message: string): Promise<boolean>;
 	handleDebugTranscriptCommand(): Promise<void>;
-	/** Reopen the debug menu (a viewer closed). */
-	showDebugSelector(): Promise<void>;
 	/** Show a closable report panel (`/debug request`). */
 	showCommandReport(options: { title: string; body: () => JSXNode }): void;
 }
@@ -177,12 +175,9 @@ function reportLines(title: string, result: { path: string; files: readonly stri
 /** The debug tools against one host. */
 export class DebugTools {
 	readonly #host: DebugHost;
-	readonly #fromMenu: boolean;
 
-	/** `fromMenu`: the tools run from the debug menu, so closing a viewer reopens it. */
-	constructor(host: DebugHost, options: { fromMenu?: boolean } = {}) {
+	constructor(host: DebugHost) {
 		this.#host = host;
-		this.#fromMenu = options.fromMenu === true;
 	}
 
 	/** Run debug tool `tool` (a menu entry or a `/debug` subcommand). */
@@ -376,14 +371,12 @@ export class DebugTools {
 			});
 			return { view: () => <LogViewer model={model} />, done: done.promise };
 		});
-		if (this.#fromMenu) await this.#host.showDebugSelector();
 	}
 
 	async #viewRawSse(): Promise<void> {
 		await presentRawSseViewer(this.#host.shell, this.#host.viewSession.rawSseDebugBuffer, message =>
 			this.#host.showStatus(message, { dim: true }),
 		);
-		if (this.#fromMenu) await this.#host.showDebugSelector();
 	}
 
 	/** Every live agent's latest provider request, refreshed until the report closes. */
@@ -556,7 +549,7 @@ export interface DebugSelectorProps {
  * its `list`), on terminal rows a select sheet (focus its `picker` child).
  */
 export function DebugSelector(props: DebugSelectorProps): JSXNode {
-	const tools = new DebugTools(props.host, { fromMenu: true });
+	const tools = new DebugTools(props.host);
 	if (props.host.shell.native()) {
 		return (
 			<HookSelector
