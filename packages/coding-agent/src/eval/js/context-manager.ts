@@ -10,7 +10,7 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, raiseOomScore, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
@@ -1053,6 +1053,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 		unref: false,
 	});
 	const pid = spawned.proc.pid;
+	raiseOomScore(pid);
 	const board = registerOnBoard({
 		kind: "external",
 		scope: { kind: "session", id: sessionId || `process-${process.pid}` },

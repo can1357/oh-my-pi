@@ -1174,13 +1174,15 @@ export async function finishChatSpan(
 	applyChatResponseAttributes(span, message, options.modelId);
 	applyUsageAttributes(span, message.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
-	const cost = applyCostEstimate(telemetry, span, message, options.serviceTier, options.stepNumber, options.modelId);
+	// A Stencil request opts into a maximum speed; a downgrade or missing echo must not be costed as that speed.
+	const usageTier = message.provider === "stencil" ? message.serviceTier : options.serviceTier;
+	const cost = applyCostEstimate(telemetry, span, message, usageTier, options.stepNumber, options.modelId);
 	if (telemetry) {
 		await emitChatUsage(telemetry, span, {
 			operation: GenAIOperation.Chat,
 			model: message.model,
 			provider: message.provider,
-			serviceTier: options.serviceTier,
+			serviceTier: usageTier,
 			stepNumber: options.stepNumber,
 			usage: message.usage,
 			applied: cost,
