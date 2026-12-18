@@ -363,17 +363,19 @@ the same session sends over HTTP.
 
 It is on by default. A server that refuses the upgrade gets the request over HTTP
 instead (see below), so a Cloud without the tunnel keeps working. Turn it off with
-the `providers.stencilDeltaTunnel` setting:
+the `providers.deltaTunnel` setting (formerly `providers.stencilDeltaTunnel`; an
+existing value carries over):
 
 ```yaml
 providers:
-   stencilDeltaTunnel: false
+   deltaTunnel: false
 ```
 
 With the setting off, omp opens no tunnel socket and every request is plain HTTP.
 With it on, session turns of a provider whose catalog rule sets
-`supports-delta-tunnel` use the tunnel; the bundled `stencil` rule is the only one
-that does. Other providers are unaffected.
+`supports-delta-tunnel` use the tunnel, and so do `transport: pi-native`
+providers (see below); the bundled `stencil` rule is the only one that sets it.
+Other providers are unaffected.
 
 Behavior:
 
@@ -385,7 +387,8 @@ Behavior:
   session's previous response is still ending waits for it, for up to 3 seconds. A
   request without a session id, one whose session is still streaming after that
   wait, and a body over the server's limit go over HTTP as before.
-- Credentials travel on the upgrade only. Of the request headers, `content-type`,
+- Credentials, and a pi-native client's `x-omp-*` usage attribution, travel on
+  the upgrade only. Of the request headers, `content-type`,
   `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
   `idempotency-key` are sent with each turn; others are dropped.
 - If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
@@ -398,7 +401,11 @@ Behavior:
   provider's normal retry policy applies.
 - Requires Bun 1.4.5 or newer (zstd dictionaries); older runtimes stay on HTTP.
 
-`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes.
+`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes,
+including `/v1/pi/stream`. A `transport: pi-native` provider's session turns use
+it: the socket goes to `<baseUrl>/v1/tunnel` with the gateway bearer, and a
+gateway without the route keeps getting HTTP. A gateway behind a proxy that mounts
+it under a path prefix works as long as the proxy forwards WebSocket upgrades.
 
 ### Bedrock request options
 
@@ -513,7 +520,7 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 - `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `openai-models-list`, `proxy`, `litellm`, `openrouter`, or `apple-foundation-models`. Apple's transport is registered implicitly on supported Macs; `apple-foundation-models` is not an allowed `api` value in this YAML schema.
 - `discovery.injectV1`: optional boolean, default `true`, for `openai-models-list`. Set `false` to fetch the model list from `{baseUrl}/models` without injecting `/v1` — for gateways that root their OpenAI-compatible surface at a versioned path (e.g. `https://api.opper.ai/v3/compat`) where the forced `/v1/models` returns a different, smaller model list. Query strings in `baseUrl` are ignored, matching the default mode.
 - `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the OpenRouter-style `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
-- `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list.
+- `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list. Session turns ride the gateway's [delta tunnel](#delta-tunnel) (`GET /v1/tunnel`) unless `providers.deltaTunnel` is off.
 - `imageInputDecoder`: `stb` only. Set this on a custom model or `modelOverrides` entry when the serving backend uses an STB-compatible image decoder that cannot accept WebP; OMP converts attached and historical WebP images before provider dispatch.
 - `imageCountBudget`: positive integer. Set this on a custom model or `modelOverrides` entry to state how many images one request to its host may carry. It replaces the catalog budget, which is `fallbackImageCountBudget` (default 5) for a provider no catalog rule names. A gateway in front of a vendor with a higher limit needs it: once a session holds more images than the budget, OMP drops the oldest ones, which changes the cached prompt prefix.
 - `snapcompactShape`: `{ variant, frameSize? }`. Set this on a custom model or `modelOverrides` entry to choose the snapcompact frame shape its archive pages use, in place of the shape OMP picks for the model line. `variant` is a `snapcompact.shape` value other than `auto` (for example `11on16-bw`); `frameSize` is the frame edge in px, an integer from 64 to 2576, and defaults to the variant's own. The `snapcompact.shape` setting, when not `auto`, still wins, the frame is still shrunk to the host's `image-max-edge`, and billing estimates still follow the model.
@@ -1129,7 +1136,7 @@ Related settings:
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
 - `providers.openaiLiveSteering` (deliver mid-response user messages into GPT-6 responses over the Codex WebSocket)
-- `providers.stencilDeltaTunnel` (omp pass transport, on by default; see [Delta tunnel](#delta-tunnel))
+- `providers.deltaTunnel` (omp pass and auth-gateway transport, on by default; see [Delta tunnel](#delta-tunnel))
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only

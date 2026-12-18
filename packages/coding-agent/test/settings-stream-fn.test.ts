@@ -462,7 +462,7 @@ describe("createSettingsAwareStreamFn", () => {
 	});
 });
 
-describe("providers.stencilDeltaTunnel", () => {
+describe("providers.deltaTunnel", () => {
 	const chatReply = [
 		{ id: "c1", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] },
 		{ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
@@ -539,7 +539,7 @@ describe("providers.stencilDeltaTunnel", () => {
 	it("tunnels omp pass turns by default and keeps them on HTTP with the setting off", async () => {
 		const cloud = startCloud();
 		try {
-			expect(await turn(Settings.isolated({ "providers.stencilDeltaTunnel": false }), cloud.origin, "off")).toEqual([
+			expect(await turn(Settings.isolated({ "providers.deltaTunnel": false }), cloud.origin, "off")).toEqual([
 				{ type: "text", text: "ok" },
 			]);
 			expect(cloud.seen).toEqual({ http: 1, tunneled: 0, upgradeBearers: [] });
