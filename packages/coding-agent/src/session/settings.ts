@@ -1452,7 +1452,7 @@ export const cfgProvidersCacheWarming = register({
 		group: "Protocol",
 		label: "Cache Warming",
 		description:
-			"Refresh the last request's prompt-cache entry shortly before it expires (Anthropic max_tokens 0 pre-warm, else a one-token replay)",
+			"Refresh the last request's prompt-cache entry shortly before it expires (Anthropic max_tokens 0 pre-warm, else a capped replay)",
 		options: [
 			{ value: "off", label: "Off", description: "Disable cache warming" },
 			{

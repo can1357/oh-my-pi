@@ -13,6 +13,7 @@
 - The delta tunnel names a request's route without the path prefix of a server mounted behind a path-routing proxy, instead of every turn being refused and resent over HTTP.
 - The auth-gateway's `/v1/responses` stream no longer repeats a Gemini tool call's thought signature (often tens of KB) in every argument delta; the finished item still carries it for replay.
 - The auth-gateway's `/v1/responses` completed output keeps each streamed tool call's item ID even when the final message adds parts the stream never sent ahead of it.
+- Cache replays now respect the Responses output minimum and keep adaptive thinking within the replay budget ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - LiteLLM streams now record the proxy's per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - Fast support for Anthropic-compatible models follows their resolved compat: a first-party alias supports Fast, while an explicit `firstPartyProvider: false` or a model that always sends Fast does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 

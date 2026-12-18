@@ -1054,7 +1054,7 @@ is active** to observe complete refresh lifecycles:
 {
   type: "cache_warming_start";
   phase: "streaming" | "idle";
-  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay under a one-token output cap
+  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay capped at 16 tokens on Responses and one on Messages or Converse
   provider: string;
   model: string; // model id
 }
