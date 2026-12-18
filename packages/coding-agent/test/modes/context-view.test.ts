@@ -45,13 +45,13 @@ function sessionWith(
 		tools?: AgentTool[];
 		settings?: Settings;
 		model?: Model;
-		dialect?: Dialect;
+		dialectResolver?: (model: Model) => Dialect | undefined;
 	} = {},
 ): AgentSession {
 	const tools = options.tools ?? [];
 	const session = new AgentSession({
 		agent: new Agent({
-			dialect: options.dialect,
+			dialectResolver: options.dialectResolver,
 			initialState: {
 				model: options.model ?? model,
 				systemPrompt: options.prompt ?? ["opaque system"],
@@ -308,19 +308,23 @@ describe("context snapshot tool schemas", () => {
 	it("shows and charges the committed definitions until the model or tool head changes", () => {
 		const search = tool("search");
 		search.examples = [{ call: { value: "example query" } }];
-		const session = sessionWith({ tools: [search] });
+		const session = sessionWith({
+			tools: [search],
+			dialectResolver: model => (model.id === "in-band" ? "glm" : undefined),
+		});
 		const { agent } = session;
 		agent.intentTracing = true;
 		agent.commitWireTools();
 		search.description = "new description ".repeat(20);
-		const check = () => {
-			const spec = agent.normalizedTools()[0]!;
-			const tokens = agent.tokenizer.countTokens([spec.name, spec.description, JSON.stringify(spec.parameters)]);
+		const check = (spec = agent.normalizedTools()[0]!) => {
+			const tokens = agent.tokenizer.countTokens(
+				[spec.name, spec.description, JSON.stringify(spec.parameters)].filter(Boolean),
+			);
 			const data = buildSessionContextView(session);
 			const entry = category(data, "custom-tools").entries[0]!;
 			expect(entry.text).toContain(JSON.stringify(spec.parameters, null, 2));
-			expect(entry.text).toContain(spec.description);
-			expect(entry.text.match(/example query/g)).toHaveLength(1);
+			if (spec.description) expect(entry.text).toContain(spec.description);
+			expect(entry.text.match(/example query/g) ?? []).toHaveLength(spec.description ? 1 : 0);
 			expect(entry.tokens).toBe(tokens);
 			expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(tokens);
 			expect(session.getContextUsage()?.tokens).toBe(tokens + agent.tokenizer.countTokens(session.systemPrompt));
@@ -337,36 +341,14 @@ describe("context snapshot tool schemas", () => {
 		check();
 		agent.commitWireTools();
 		check();
-	});
 
-	it("counts injected intent but no examples when tool descriptions are pruned", () => {
-		const read = tool("read");
-		read.examples = [{ call: { value: "example path" } }];
-		const session = sessionWith({ tools: [read] });
-		const { agent } = session;
-		agent.pruneToolDescriptions = true;
 		agent.intentTracing = true;
-		const spec = agent.commitWireTools()!.tools[0]!;
-		const data = buildSessionContextView(session);
-		const entry = category(data, "built-in-tools").entries[0]!;
-		expect(entry.text).not.toContain("example path");
-		expect(entry.tokens).toBe(agent.tokenizer.countTokens([spec.name, JSON.stringify(spec.parameters)]));
-		expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(entry.tokens);
-	});
-
-	it("keeps the in-band tool catalog when the dialect replaces native tools", () => {
-		const session = sessionWith({ tools: [tool("read")], dialect: "glm" });
-		const { agent } = session;
 		agent.pruneToolDescriptions = true;
-		agent.intentTracing = true;
-		const spec = agent.commitWireTools()!.tools[0]!;
-		const data = buildSessionContextView(session);
-		const entry = category(data, "built-in-tools").entries[0]!;
-		expect(entry.text).toContain(spec.description);
-		expect(entry.tokens).toBe(
-			agent.tokenizer.countTokens([spec.name, spec.description, JSON.stringify(spec.parameters)]),
-		);
-		expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(entry.tokens);
+		agent.commitWireTools();
+		check();
+		// The dialect keeps descriptions in its prompt even though normalizedTools() is empty.
+		agent.setModel({ ...model, id: "in-band" });
+		check(agent.commitWireTools()!.tools[0]!);
 	});
 
 	it("keeps a tool inspectable when its schema is cyclic", () => {

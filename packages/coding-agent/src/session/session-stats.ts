@@ -438,15 +438,30 @@ export class SessionStatsTracker {
 		return this.#currentNonMessageSnapshot();
 	}
 
+	#currentNonMessageTokens(tokenizer = this.#tokenizer): number {
+		const session = this.#host.session;
+		return computeNonMessageTokens(session, tokenizer, session.settings?.revision);
+	}
+
 	#currentNonMessageSnapshot(tokenizer = this.#tokenizer): Required<NonMessageSnapshot> {
 		return {
-			nonMessageTokens: computeNonMessageTokens(
-				this.#host.session,
-				tokenizer,
-				this.#host.session.settings?.revision,
-			),
+			nonMessageTokens: this.#currentNonMessageTokens(tokenizer),
 			toolSchemaTokens: this.#currentToolSchemaTokens(tokenizer),
 		};
+	}
+
+	/** A held change may fold after prompt setup. Anchor the reply to the head this request captured. */
+	capturePendingHead(): void {
+		const pending = this.#pendingContextSnapshot;
+		if (!pending) return;
+		const tokenizer = this.#tokenizer;
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
+		const toolSchemaTokens = this.#currentToolSchemaTokens(tokenizer);
+		if (pending.nonMessageTokens === nonMessageTokens && pending.toolSchemaTokens === toolSchemaTokens) return;
+		pending.promptTokens = Math.max(0, pending.promptTokens + nonMessageTokens - pending.nonMessageTokens);
+		pending.nonMessageTokens = nonMessageTokens;
+		pending.toolSchemaTokens = toolSchemaTokens;
+		this.#contextUsageRevision++;
 	}
 
 	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
@@ -478,11 +493,7 @@ export class SessionStatsTracker {
 		this.#compactionEpoch++;
 		if (!this.#pendingContextSnapshot) return;
 		const tokenizer = this.#tokenizer;
-		const nonMessageTokens = computeNonMessageTokens(
-			this.#host.session,
-			tokenizer,
-			this.#host.session.settings?.revision,
-		);
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
 			promptTokens: nonMessageTokens + tokenizer.countMessages(messages),
