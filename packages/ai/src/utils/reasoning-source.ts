@@ -48,6 +48,29 @@ export function isReasoningField(value: unknown): value is ReasoningField {
 	return value === "reasoning_content" || value === "reasoning" || value === "reasoning_text";
 }
 
+/**
+ * Encrypted reasoning traces (`rt1.<version>.<base64>`) are one shape SubQ
+ * returns its chain-of-thought in (other requests return plain text): the
+ * reasoning fields then carry only the wrapped trace, and sending it back on
+ * an assistant turn makes the endpoint decrypt it into the prompt. The trace
+ * is opaque — it must never render as thinking text. A trace can split across
+ * stream deltas, so the prefix form matches every string that could still
+ * become one; held deltas replay unchanged as plain thinking as soon as they
+ * stop matching. Shape and base64 alphabet (standard, not base64url) follow the
+ * Vercel AI SDK SubQ provider (`@ai-sdk/subquadratic`) trace regex; padding
+ * is capped at `={0,2}` so a sealed trace cannot absorb following text.
+ */
+const ENCRYPTED_REASONING_TRACE = /^rt1\.\d+\.[A-Za-z0-9+/]+={0,2}$/;
+const ENCRYPTED_REASONING_TRACE_PREFIX = /^(?:r(?:t(?:1(?:\.(?:\d+(?:\.[A-Za-z0-9+/]*={0,2})?)?)?)?)?)?$/;
+
+export function isEncryptedReasoningTrace(text: string): boolean {
+	return ENCRYPTED_REASONING_TRACE.test(text);
+}
+
+export function isEncryptedReasoningTracePrefix(text: string): boolean {
+	return ENCRYPTED_REASONING_TRACE_PREFIX.test(text);
+}
+
 /** Whether `signature` names the thinking text's source rather than signing it. */
 export function isReasoningSourceSignature(signature: string): boolean {
 	return isReasoningField(signature) || signature === MISTRAL_CONTENT_PARTS_SIGNATURE;

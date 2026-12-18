@@ -13,6 +13,8 @@ import type { InbandScanEvent } from "../dialect/types";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import {
+	isEncryptedReasoningTrace,
+	isEncryptedReasoningTracePrefix,
 	isReasoningField,
 	isReasoningSourceSignature,
 	MISTRAL_CONTENT_PARTS_SIGNATURE,
@@ -447,14 +449,17 @@ export function isLiteLLMThinkingSignature(signature: string | undefined): signa
  * signatures and redacted blocks on cross-model replays, so only the issuing
  * model ever receives them back.
  */
-function encodeLiteLLMThinkingBlocks(content: AssistantMessage["content"]): LiteLLMThinkingBlock[] {
+function encodeLiteLLMThinkingBlocks(
+	content: AssistantMessage["content"],
+	skipEncryptedTraces: boolean,
+): LiteLLMThinkingBlock[] {
 	const blocks: LiteLLMThinkingBlock[] = [];
 	for (const block of content) {
 		if (block.type === "thinking") {
 			const signature = block.thinkingSignature;
 			if (!isLiteLLMThinkingSignature(signature)) continue;
 			blocks.push({ type: "thinking", thinking: block.thinking, signature });
-		} else if (block.type === "redactedThinking") {
+		} else if (block.type === "redactedThinking" && !(skipEncryptedTraces && isEncryptedReasoningTrace(block.data))) {
 			blocks.push({ type: "redacted_thinking", data: block.data });
 		}
 	}
@@ -1000,6 +1005,7 @@ const streamOpenAICompletionsOnce = (
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
 			let reasoningOpaqueReplay = false;
+			let encryptedReasoningTrace = false;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1016,6 +1022,7 @@ const streamOpenAICompletionsOnce = (
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
+				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
 				let params = builtParams.params;
 				// Tool-triggered suppression is a hard wire constraint; cached
 				// enabled-effort negotiation must not overwrite its `none`.
@@ -1255,6 +1262,7 @@ const streamOpenAICompletionsOnce = (
 				finishToolCallBlock(block);
 			};
 			finishOpenBlocksOnError = () => {
+				flushHeldEncryptedReasoning();
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
 			};
@@ -1314,6 +1322,7 @@ const streamOpenAICompletionsOnce = (
 				if (type === "redacted_thinking") {
 					const data = Reflect.get(entry, "data");
 					if (typeof data !== "string" || data.length === 0) return;
+					flushHeldEncryptedReasoning();
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 					currentBlock = undefined;
 					liteLLMThinkingBlock = undefined;
@@ -1326,6 +1335,7 @@ const streamOpenAICompletionsOnce = (
 				const thinking = typeof rawThinking === "string" ? rawThinking : "";
 				const signature = typeof rawSignature === "string" ? rawSignature : "";
 				if (!thinking && !signature) return;
+				flushHeldEncryptedReasoning();
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				let block = currentBlock === liteLLMThinkingBlock ? liteLLMThinkingBlock : undefined;
 				if (!block || (thinking && block.thinkingSignature)) {
@@ -1347,6 +1357,9 @@ const streamOpenAICompletionsOnce = (
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
+				// Before the boundary: a hold that was not a trace replays into the
+				// reconciler state its pushes were absorbed under.
+				flushHeldEncryptedReasoning();
 				thinkingStream.boundary(text);
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
@@ -1362,6 +1375,173 @@ const streamOpenAICompletionsOnce = (
 			const reasoningFields: readonly ReasoningField[] = reasoningOpaqueReplay
 				? ["reasoning_text", "reasoning_content", "reasoning"]
 				: ["reasoning_content", "reasoning", "reasoning_text"];
+			// Encrypted reasoning traces (`rt1...`) arrive in the plain reasoning
+			// fields but are opaque ciphertext, not thinking text. Hold deltas
+			// while they can still be a trace so no fragment renders; a held
+			// trace becomes a `redactedThinking` block (the encoder replays its
+			// data). Anything else was a false start: every push the hold absorbed
+			// replays verbatim, so the thinking stream is exactly what it would
+			// have been without the hold. Callers pass the already-deduped delta
+			// for cumulative-snapshot hosts, so snapshots feed the hold once.
+			let heldEncryptedReasoning: string | undefined;
+			// Producer field: the field the held text actually arrived on (the
+			// last field to append new text). It owns mirror reconciliation —
+			// deltas on any other field are checked against mirror offsets.
+			// Replay field: preferred `sourceField` for the sealed trace,
+			// adopted when the configured field mirrors the hold. Adoption must
+			// never mutate the producer field, or later mirror fragments on
+			// the adopted field skip reconciliation and append again.
+			let heldEncryptedReasoningProducerField: ReasoningField | undefined;
+			let heldEncryptedReasoningReplayField: ReasoningField | undefined;
+			// Cross-frame mirror offsets into the held buffer, per field: a
+			// mirrored copy arriving in later frames (same or differently
+			// chunked) is already-covered held text, not a continuation.
+			const heldMirrorOffsets: Partial<Record<ReasoningField, number>> = {};
+			// The raw `(field, delta)` pushes the hold absorbed, mirrors included.
+			let heldPushes: Array<readonly [ReasoningField, string]> = [];
+			// Hold-shape state, tracked incrementally instead of re-testing the whole
+			// buffer per fragment: concatenation builds a rope, and any regex on it
+			// flattens the entire held text, which makes a long trace quadratic.
+			// `heldHeaderLength` is the `rt1.<digits>.` header's length once it is
+			// complete. `heldPadRemaining` is how many `=` the padding still takes
+			// once it has started: base64 pads to a multiple of 4, so padding after
+			// 2 mod 4 characters owes `==`, and a delta can end between the two. At
+			// 0 the trace is closed and anything after it is not ciphertext.
+			let heldHeaderLength = 0;
+			let heldPadRemaining: number | undefined;
+			const traceHeader = /^rt1\.\d+\./;
+			const nonBase64Char = /[^A-Za-z0-9+/]/;
+			const clearHeldEncryptedReasoning = (): void => {
+				heldEncryptedReasoning = undefined;
+				heldEncryptedReasoningProducerField = undefined;
+				heldEncryptedReasoningReplayField = undefined;
+				heldPushes = [];
+				heldHeaderLength = 0;
+				heldPadRemaining = undefined;
+				for (const key of Object.keys(heldMirrorOffsets)) delete heldMirrorOffsets[key as ReasoningField];
+			};
+			const flushHeldEncryptedReasoning = (): void => {
+				const held = heldEncryptedReasoning;
+				const producerField = heldEncryptedReasoningProducerField;
+				if (held === undefined || producerField === undefined) return;
+				const pushes = heldPushes;
+				const sourceField = heldEncryptedReasoningReplayField ?? producerField;
+				clearHeldEncryptedReasoning();
+				if (!isEncryptedReasoningTrace(held)) {
+					for (const [field, delta] of pushes) thinkingStream.push(field, delta);
+					return;
+				}
+				thinkingStream.boundary();
+				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
+				currentBlock = undefined;
+				output.content.push({ type: "redactedThinking", data: held, sourceField });
+			};
+			// The part of `delta` that is new to the hold. A field other than the
+			// producer may only repeat held text it has already supplied, or catch up
+			// and extend it.
+			const newHeldText = (held: string, field: ReasoningField, delta: string): string => {
+				if (field === heldEncryptedReasoningProducerField) return delta;
+				const offset = heldMirrorOffsets[field] ?? 0;
+				// Fully mirrored text (including a repeat snapshot once the
+				// offset reaches the held length) carries nothing new; when
+				// the mirror field is the configured reasoning field, adopt
+				// it as the replay field so replay binds there. The producer
+				// field stays put: later fragments on the mirror field must
+				// keep reconciling against their offset.
+				if (held.startsWith(delta, offset) || (offset === held.length && delta === held)) {
+					heldMirrorOffsets[field] = Math.max(offset, Math.min(held.length, offset + delta.length));
+					if (field === model.compat.reasoningContentField) heldEncryptedReasoningReplayField = field;
+					return "";
+				}
+				// What remains is new text from a field that takes over as
+				// producer. The old producer has consumed exactly the held
+				// text, so record that: its next fragment must still dedupe
+				// against the text it already supplied, not against offset 0.
+				if (heldEncryptedReasoningProducerField !== undefined)
+					heldMirrorOffsets[heldEncryptedReasoningProducerField] = held.length;
+				const remaining = held.slice(offset);
+				// Mirror catch-up extending past the held text: only the suffix beyond it is new.
+				return remaining.length > 0 && delta.startsWith(remaining) ? delta.slice(remaining.length) : delta;
+			};
+			// Length of the longest prefix of `text` that continues the trace body:
+			// base64 characters, then exactly the `=` padding their count implies
+			// (`==` after 2 mod 4 characters, `=` after 3 mod 4, none otherwise).
+			// Once that padding is complete the trace is closed, even if more
+			// base64 characters follow. Base64 characters right after an unpadded
+			// trace cannot be told from more ciphertext, so they are absorbed.
+			const takeTraceBody = (text: string, bodyLength: number): number => {
+				let characters = 0;
+				let owed = heldPadRemaining ?? 0;
+				if (heldPadRemaining === undefined) {
+					const stop = text.search(nonBase64Char);
+					characters = stop < 0 ? text.length : stop;
+					const remainder = (bodyLength + characters) % 4;
+					owed = remainder === 2 ? 2 : remainder === 3 ? 1 : 0;
+				}
+				let padding = 0;
+				while (padding < owed && text.startsWith("=", characters + padding)) padding++;
+				if (padding > 0) heldPadRemaining = owed - padding;
+				return characters + padding;
+			};
+			// Absorb the longest prefix of `add` that keeps the held text a trace, or
+			// the start of one. Returns its length; 0 leaves the hold untouched.
+			const extendHeldTrace = (field: ReasoningField, add: string): number => {
+				const held = heldEncryptedReasoning ?? "";
+				let next: string;
+				let taken: number;
+				if (heldHeaderLength === 0) {
+					// Header phase: `held` is at most a short `rt1.<digits>` prefix.
+					next = held + add;
+					const header = traceHeader.exec(next)?.[0];
+					if (header === undefined) {
+						if (!isEncryptedReasoningTracePrefix(next)) return 0;
+						taken = add.length;
+					} else {
+						heldHeaderLength = header.length;
+						const bodyStart = header.length - held.length;
+						taken = bodyStart + takeTraceBody(add.slice(bodyStart), 0);
+						next = next.slice(0, held.length + taken);
+					}
+				} else {
+					taken = takeTraceBody(add, held.length - heldHeaderLength);
+					if (taken === 0) return 0;
+					next = held + add.slice(0, taken);
+				}
+				if (!firstTokenTime) firstTokenTime = performance.now();
+				heldEncryptedReasoning = next;
+				heldEncryptedReasoningProducerField = field;
+				return taken;
+			};
+			const pushReasoningField = (field: ReasoningField, delta: string): void => {
+				if (!encryptedReasoningTrace) {
+					thinkingStream.push(field, delta);
+					return;
+				}
+				let add = delta;
+				if (heldEncryptedReasoning !== undefined) {
+					heldPushes.push([field, delta]);
+					add = newHeldText(heldEncryptedReasoning, field, delta);
+				}
+				// A delta can run past the trace (its padding, then prose; or a second
+				// trace): seal the trace and treat the rest as a fresh delta.
+				while (add) {
+					const holding = heldEncryptedReasoning !== undefined;
+					const taken = extendHeldTrace(field, add);
+					const held = heldEncryptedReasoning;
+					if (held === undefined) {
+						thinkingStream.push(field, add);
+						return;
+					}
+					if (!holding) heldPushes.push([field, add]);
+					if (taken === add.length) return;
+					const sealed = isEncryptedReasoningTrace(held);
+					// A complete trace seals; anything else was a false start, and the
+					// flush replays every held push, this delta included.
+					flushHeldEncryptedReasoning();
+					if (!sealed) return;
+					add = add.slice(taken);
+				}
+			};
 
 			const appendProcessedText = (processedText: string): void => {
 				if (processedText.length > 0) appendTextDelta(processedText);
@@ -1385,6 +1565,7 @@ const streamOpenAICompletionsOnce = (
 			const receivedReasoningDetails: ReasoningDetail[] = [];
 			let healedToolCallEmitted = false;
 			const emitHealedToolCall = (name: string, args: Record<string, unknown>): void => {
+				flushHeldEncryptedReasoning();
 				thinkingStream.boundary();
 				finishCurrentBlock(currentBlock);
 				const partialArgs = JSON.stringify(args);
@@ -1416,8 +1597,10 @@ const streamOpenAICompletionsOnce = (
 			const applyHealing = (events: readonly InbandScanEvent[], chunkHasToolCalls = false): void => {
 				for (const event of events) {
 					if (event.type === "text") appendProcessedText(event.text);
-					else if (event.type === "thinkingDelta") thinkingStream.push("inline", event.delta);
-					else if (event.type === "thinkingEnd") thinkingStream.endInline();
+					else if (event.type === "thinkingDelta") {
+						flushHeldEncryptedReasoning();
+						thinkingStream.push("inline", event.delta);
+					} else if (event.type === "thinkingEnd") thinkingStream.endInline();
 					else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
 				}
 			};
@@ -1658,6 +1841,9 @@ const streamOpenAICompletionsOnce = (
 					if (liteLLMThinkingBlocks) {
 						for (const entry of liteLLMThinkingBlocks) appendLiteLLMThinkingBlock(entry);
 					} else if (!hasTypedThinking) {
+						// Mirrored second fields in the same chunk route through
+						// `pushReasoningField`, whose mirror reconciliation drops
+						// already-held text and passes genuinely new text through.
 						for (const field of reasoningFields) {
 							const raw = deltaRecord[field];
 							if (typeof raw !== "string" || !raw) continue;
@@ -1673,15 +1859,19 @@ const streamOpenAICompletionsOnce = (
 								if (thinkingStream.source === "details") continue;
 								reasoningDetailsText = "";
 							}
-							thinkingStream.push(field, delta);
+							pushReasoningField(field, delta);
 						}
-						if (reasoningDetailsText) thinkingStream.push("details", reasoningDetailsText);
+						if (reasoningDetailsText) {
+							flushHeldEncryptedReasoning();
+							thinkingStream.push("details", reasoningDetailsText);
+						}
 					}
 					if (mistralParts) {
 						for (const part of mistralParts) {
 							if (part?.type === "thinking" && Array.isArray(part.thinking)) {
 								for (const inner of part.thinking as Array<{ type?: unknown; text?: unknown } | null>) {
 									if (inner?.type === "text" && typeof inner.text === "string" && inner.text.length > 0) {
+										flushHeldEncryptedReasoning();
 										thinkingStream.push(MISTRAL_CONTENT_PARTS_SIGNATURE, inner.text);
 									}
 								}
@@ -1711,6 +1901,7 @@ const streamOpenAICompletionsOnce = (
 					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
+						flushHeldEncryptedReasoning();
 						thinkingStream.boundary();
 						const toolCalls = choice.delta.tool_calls;
 						// Pure tool-call responses never emit a text/thinking delta, so
@@ -1754,9 +1945,7 @@ const streamOpenAICompletionsOnce = (
 							}
 
 							if (!block) {
-								if (currentBlock?.type !== "toolCall") {
-									finishCurrentBlock(currentBlock);
-								}
+								if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 								block = {
 									type: "toolCall",
 									id: toolCall.id || "",
@@ -1930,7 +2119,11 @@ const streamOpenAICompletionsOnce = (
 			// `[DONE]` alone, so finalize those as the default `stop`
 			// (mapStopReason(null)) instead of surfacing a false incomplete-stream
 			// error and retrying every turn.
-			if (streamFinishedAt === undefined && !sawDoneSentinel && output.content.length > 0) {
+			if (
+				streamFinishedAt === undefined &&
+				!sawDoneSentinel &&
+				(output.content.length > 0 || heldEncryptedReasoning !== undefined)
+			) {
 				throw new AIError.ProviderResponseError(
 					"OpenAI completions stream closed before a finish_reason was received",
 					{ provider: model.provider, kind: "incomplete-stream" },
@@ -1947,6 +2140,7 @@ const streamOpenAICompletionsOnce = (
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
+			flushHeldEncryptedReasoning();
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
 				// Bind replay state to the actual reasoning field, not an earlier
 				// inline block that came through the markup healer.
@@ -2019,6 +2213,7 @@ const streamOpenAICompletionsOnce = (
 			// the same, because degenerate reasoning is replay garbage (#12525).
 			if (repetitionStop) {
 				output.content = [];
+				clearHeldEncryptedReasoning();
 				// The sweep above already closed every block. Clear the handle so the
 				// catch's `finishOpenBlocksOnError` does not re-emit a `thinking_end`
 				// against an index that no longer exists in the emptied content array.
@@ -2280,6 +2475,7 @@ function buildParams(
 	strictToolsApplied: boolean;
 	reasoningEffortFallbackAllowed: boolean;
 	reasoningOpaqueReplay: boolean;
+	encryptedReasoningTrace: boolean;
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
@@ -2483,6 +2679,7 @@ function buildParams(
 		strictToolsApplied,
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",
 		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
+		encryptedReasoningTrace: compat.encryptedReasoningTrace === true,
 	};
 }
 
@@ -2970,8 +3167,42 @@ export function convertMessages(
 				}
 			}
 
-			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(msg.content);
+			const encryptedReasoningTracesEnabled = compat.encryptedReasoningTrace === true;
+			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(msg.content, encryptedReasoningTracesEnabled);
 			if (liteLLMThinkingBlocks.length > 0) assistantMsg.thinking_blocks = liteLLMThinkingBlocks;
+			// Replay encrypted traces on the configured reasoning field: the
+			// endpoint decrypts them back into its prompt. They are stored as
+			// redacted thinking, never as visible thinking text, and are
+			// excluded from LiteLLM `thinking_blocks` above. Mixed-turn pin:
+			// if plain thinking replay already filled the field, the trace is
+			// dropped — one field cannot carry both, and appending ciphertext
+			// to plain text (or vice versa) corrupts the plain replay.
+			const encryptedReasoningTraces = msg.content.flatMap(block =>
+				block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
+			);
+			// No `!toolCallIdRewritten` gate (unlike `reasoningOpaqueReplay`
+			// below): a trace is content the endpoint decrypts from the field
+			// itself, not state bound to provider-issued tool-call IDs, and
+			// cross-provider replays already strip redacted blocks upstream.
+			if (encryptedReasoningTracesEnabled && encryptedReasoningTraces.length > 0) {
+				// Bind replay to the field the trace arrived on when recorded;
+				// the configured field is only the legacy fallback.
+				const arrivalField = msg.content.find(
+					(block): block is Extract<AssistantMessage["content"][number], { type: "redactedThinking" }> =>
+						block.type === "redactedThinking" &&
+						isEncryptedReasoningTrace(block.data) &&
+						block.sourceField !== undefined &&
+						isReasoningField(block.sourceField),
+				)?.sourceField;
+				const reasoningField = arrivalField ?? compat.reasoningContentField ?? "reasoning_content";
+				// Drop the trace if plain replay landed on ANY reasoning field
+				// (signature field may differ from the configured field).
+				if (!assistantMsg.reasoning_content && !assistantMsg.reasoning && !assistantMsg.reasoning_text) {
+					// First trace only: concatenated traces (`rt1…rt1…`) are not
+					// decryptable as one payload.
+					assistantMsg[reasoningField] = encryptedReasoningTraces[0];
+				}
+			}
 
 			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
 			// Replay reasoning_content on assistant turns for backends that validate
