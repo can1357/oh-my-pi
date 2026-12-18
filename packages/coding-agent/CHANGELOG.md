@@ -4,7 +4,7 @@
 
 ### Added
 
-- Run `omp stats --predictions` to see how often you inserted at least one suggestion per turn alongside the per-alternative rate.
+- Run `omp stats --predictions` to see how often you inserted at least one suggestion per turn alongside the per-alternative rate ([#23314](https://github.com/can1357/oh-my-pi/pull/23314) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.1] - 2026-12-18
 

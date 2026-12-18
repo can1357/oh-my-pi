@@ -4,7 +4,7 @@
 
 ### Added
 
-- See the README for the turn and alternative counts available with `omp stats --predictions --json`.
+- See the README for the turn and alternative counts available with `omp stats --predictions --json` ([#23314](https://github.com/can1357/oh-my-pi/pull/23314) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.7.1] - 2026-12-17
 
