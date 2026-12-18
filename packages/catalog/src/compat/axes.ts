@@ -202,9 +202,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-steering": wire("supportsSteering", ["openai-responses"]),
 	"uncached-instructions": wire("uncachedInstructions", ["openai-responses"]),
 	"supports-additional-tools": wire("supportsAdditionalTools", ["openai-responses"]),
-	"strip-deepseek-special-tokens": wire("stripDeepseekSpecialTokens", OAI),
 	"neutralize-deepseek-special-tokens": wire("neutralizeDeepseekSpecialTokens", ["openai"]),
-	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", OAI, "scalar", [
+	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", [...OAI, "ollama"], "scalar", [
 		"kimi",
 		"dsml",
 		"qwen",
@@ -708,6 +707,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"remote-image-urls": { key: "remoteImageUrls", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
+	/** Chat Completions usage.cost is the authoritative USD charge when valid. */
+	"reports-completions-cost": {
+		key: "reportsCompletionsCost",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
 	"max-context-window": { key: "maxContextWindow", set: "catalog", shape: "scalar" },
 	/**

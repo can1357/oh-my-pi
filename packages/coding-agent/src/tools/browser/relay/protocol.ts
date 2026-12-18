@@ -77,6 +77,7 @@ export type RelayRpcRequest =
 	/** `active: false` opens the tab without selecting it; absent keeps Chrome's default (selected). */
 	| { op: "createTab"; url: string; active?: boolean }
 	| { op: "removeTab"; tabId: number }
+	/** Select the tab in its window, leaving the window's and the app's focus alone. */
 	| { op: "activateTab"; tabId: number }
 	/**
 	 * Navigate a tab with Chrome's tab API, no debugger needed (Chrome keeps it out of PDF viewers and other

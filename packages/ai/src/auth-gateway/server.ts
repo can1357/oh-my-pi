@@ -1023,9 +1023,8 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 				return await handleRerank(opts, req, peer);
 			}
 
-			// Stencil Spotlight ranking: no catalog model, forwarded to Stencil Cloud
-			// under the gateway's stencil.so credential.
-			if (req.method === "POST" && pathname === "/v1/spotlight") {
+			// Spotlight ranking and access checks use the gateway's Stencil Cloud credential.
+			if (pathname === "/v1/spotlight" && (req.method === "POST" || req.method === "GET")) {
 				return await handleSpotlight(opts, req, peer);
 			}
 
