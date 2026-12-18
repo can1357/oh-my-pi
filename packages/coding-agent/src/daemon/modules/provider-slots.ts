@@ -235,8 +235,14 @@ export interface DaemonProviderSlotsOptions {
 interface SlotRequest {
 	provider: string;
 	lane: string;
+	/** The in-flight limit this request acquired under; re-sent on reattach. */
+	limit: number;
+	/** Queue priority; re-sent on reattach so a re-queued request keeps its place. */
+	priority: number;
 	/** Started: granted by the unit, or gone ahead without one. */
 	running: boolean;
+	/** Dispatched to the provider: genuinely active, not merely admitted. */
+	dispatched: boolean;
 	/** Ends the wait successfully; set while waiting. */
 	grant?: () => void;
 	/** Ends the wait with the abort reason; set while waiting. */
@@ -294,8 +300,27 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 		signal?.throwIfAborted();
 		const lane = options?.scope || `${this.#key()}:${provider}`;
 		const id = ++this.#nextId;
-		const request: SlotRequest = { provider, lane, running: false };
+		const request: SlotRequest = {
+			provider,
+			lane,
+			limit,
+			priority: options?.priority ?? DEFAULT_REQUEST_PRIORITY,
+			running: false,
+			dispatched: false,
+		};
 		this.#requests.set(id, request);
+		// Install the dispatch marker on the caller's options: the dispatcher
+		// invokes it once the request actually streams, so a reattach re-sync can
+		// adopt it as running. Without the marker a still-queued request would be
+		// indistinguishable from an active one and adopted as running — claiming
+		// the lane it is not using yet and holding a foreground waiter behind it.
+		const callerOnDispatch = options?.onDispatch;
+		if (options) {
+			options.onDispatch = () => {
+				request.dispatched = true;
+				callerOnDispatch?.();
+			};
+		}
 		const release = (): void => {
 			if (!this.#requests.delete(id)) return;
 			const link = this.#link;
@@ -322,7 +347,7 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 			// Settled (granted or aborted) while attaching.
 			if (!request.grant) return;
 			if (link && this.#link === link)
-				emit(link.tunnel, { t: "acquire", id, provider, lane, limit, priority: options?.priority });
+				emit(link.tunnel, { t: "acquire", id, provider, lane, limit, priority: request.priority });
 			else request.grant();
 		});
 		try {
@@ -388,9 +413,32 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 			}),
 			() => this.#lost(link),
 		);
-		// Requests that went ahead without a unit, or outlived the last one, still run: count them.
+		// Re-sync the requests that outlived the previous link — their acquire
+		// settled without this tunnel (granted by the old unit, or gone ahead
+		// when it was lost): dispatched ones are adopted as running; the rest
+		// re-enter the unit's queue with their priority, so a foreground waiter
+		// in another process is never held behind a background request that
+		// merely holds an admission while its own local slot is still queued.
+		// Requests whose acquire has not settled (`grant` still set) send it from
+		// their own attach continuation once this link is current — adopting or
+		// re-queuing here would double-send theirs. A re-queued request already
+		// holds its client-side admission (its acquire resolved during the
+		// fail-open), so it still dispatches when its local lane frees and is
+		// counted at the unit once its re-acquire is granted; the residual window
+		// where it streams ahead of that grant is the tail of the outage the
+		// fail-open already allowed.
 		for (const [id, request] of this.#requests) {
-			if (request.running) emit(tunnel, { t: "adopt", id, provider: request.provider, lane: request.lane });
+			if (request.grant) continue;
+			if (request.dispatched) emit(tunnel, { t: "adopt", id, provider: request.provider, lane: request.lane });
+			else
+				emit(tunnel, {
+					t: "acquire",
+					id,
+					provider: request.provider,
+					lane: request.lane,
+					limit: request.limit,
+					priority: request.priority,
+				});
 		}
 		return link;
 	}

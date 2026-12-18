@@ -9,6 +9,7 @@ import {
 	__providerInFlightForTesting,
 	configureProviderSlotBroker,
 	hasProviderSlotBroker,
+	type ProviderSlotAcquireOptions,
 	streamSimple,
 } from "@oh-my-pi/pi-ai/stream";
 import {
@@ -380,16 +381,20 @@ describe("daemon provider slots", () => {
 });
 
 describe("DaemonProviderSlots reconnection", () => {
-	it("drops the lost link, releases its lease, and adopts running requests on the new one", async () => {
+	it("drops the lost link, releases its lease, and adopts dispatched requests on the new one", async () => {
 		const script = scriptedDaemon();
 		const client = new DaemonProviderSlots({ connect: async () => script.daemon, key: () => "config-root" });
-		const holder = client.acquire("openai", 1);
+		const holderOptions: ProviderSlotAcquireOptions = {};
+		const holder = client.acquire("openai", 1, undefined, holderOptions);
 		await delivered();
 		const first = script.tunnels[0]!;
 		const acquire = JSON.parse(first.sent[0]!) as { t: string; id: number };
 		expect(acquire.t).toBe("acquire");
 		first.grant(acquire.id);
 		const releaseHolder = await holder;
+		// The request streams from here — mark it dispatched, as the dispatcher
+		// does through the installed callback once its local slot is held.
+		holderOptions.onDispatch?.();
 
 		script.fireReconnect();
 		await delivered();
@@ -398,7 +403,7 @@ describe("DaemonProviderSlots reconnection", () => {
 		expect(first.isOpen()).toBe(false);
 		expect(script.tunnels).toHaveLength(2);
 		const second = script.tunnels[1]!;
-		// The running request is adopted on the new link, never re-acquired.
+		// The dispatched request is adopted on the new link, never re-acquired.
 		expect(JSON.parse(second.sent[0]!)).toEqual({
 			t: "adopt",
 			id: acquire.id,
@@ -414,18 +419,20 @@ describe("DaemonProviderSlots reconnection", () => {
 		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
 	});
 
-	it("a waiter pending on the lost link goes ahead, then both requests count on the new unit", async () => {
+	it("a waiter pending on the lost link goes ahead, then re-enters the new unit's queue with its priority", async () => {
 		const script = scriptedDaemon();
 		const client = new DaemonProviderSlots({ connect: async () => script.daemon, key: () => "config-root" });
-		const holder = client.acquire("openai", 1);
+		const holderOptions: ProviderSlotAcquireOptions = {};
+		const holder = client.acquire("openai", 1, undefined, holderOptions);
 		await delivered();
 		const first = script.tunnels[0]!;
 		const grantedId = (JSON.parse(first.sent[0]!) as { id: number }).id;
 		first.grant(grantedId);
 		const releaseHolder = await holder;
+		holderOptions.onDispatch?.();
 
 		// The second request queues: the scripted daemon never grants it.
-		const waiting = client.acquire("openai", 1);
+		const waiting = client.acquire("openai", 1, undefined, { priority: 0 });
 		await delivered();
 		expect(first.sent.filter(line => line.includes(`"t":"acquire"`))).toHaveLength(2);
 
@@ -434,15 +441,78 @@ describe("DaemonProviderSlots reconnection", () => {
 		const releaseWaiting = await waiting;
 		await delivered();
 		const second = script.tunnels[1]!;
-		// Both the running holder and the went-ahead waiter are adopted — the new
-		// unit counts them; neither is re-acquired.
-		expect(second.sent.filter(line => line.includes(`"t":"adopt"`))).toHaveLength(2);
-		expect(second.sent.some(line => line.includes(`"t":"acquire"`))).toBe(false);
+		// The dispatched holder is adopted; the went-ahead waiter has not
+		// dispatched, so it re-enters the queue carrying its priority instead of
+		// being counted as running — a foreground waiter can still pass it.
+		expect(second.sent.filter(line => line.includes(`"t":"adopt"`))).toHaveLength(1);
+		const reacquire = JSON.parse(second.sent.find(line => line.includes(`"t":"acquire"`))!) as {
+			t: string;
+			id: number;
+			priority: number;
+			limit: number;
+		};
+		expect(reacquire.priority).toBe(0);
+		expect(reacquire.limit).toBe(1);
 
 		releaseWaiting();
 		releaseHolder();
 		await delivered();
 		expect(second.sent.filter(line => line.includes(`"t":"release"`))).toHaveLength(2);
+		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
+	});
+
+	it("re-queues a capped backlog after a reconnect instead of adopting it, so a foreground waiter is not held behind it", async () => {
+		const script = scriptedDaemon();
+		const client = new DaemonProviderSlots({ connect: async () => script.daemon, key: () => "config-root" });
+		// One streaming request holds the capped lane; two background requests
+		// queue behind it at the unit (limit 1, priority 0).
+		const holderOptions: ProviderSlotAcquireOptions = {};
+		const holder = client.acquire("openai", 1, undefined, holderOptions);
+		await delivered();
+		const first = script.tunnels[0]!;
+		const holderId = (JSON.parse(first.sent[0]!) as { id: number }).id;
+		first.grant(holderId);
+		const releaseHolder = await holder;
+		holderOptions.onDispatch?.();
+		const backlog = [
+			client.acquire("openai", 1, undefined, { priority: 0 }),
+			client.acquire("openai", 1, undefined, { priority: 0 }),
+		];
+		await delivered();
+
+		// The daemon is replaced: the lost link lets the queued backlog go ahead
+		// (the existing fail-open), and the client re-attaches to the new unit.
+		script.fireReconnect();
+		const releases = await Promise.all(backlog);
+		await delivered();
+		const second = script.tunnels[1]!;
+
+		// Exactly the dispatched holder is adopted as running; the queued backlog
+		// re-enters the queue with priority 0 — not adopted, so it cannot claim
+		// the lane while still waiting for its local slot.
+		const adopted = second.sent.filter(line => line.includes(`"t":"adopt"`));
+		expect(adopted).toHaveLength(1);
+		expect(JSON.parse(adopted[0]!)).toMatchObject({ id: holderId });
+		const reacquired = second.sent
+			.filter(line => line.includes(`"t":"acquire"`))
+			.map(line => JSON.parse(line) as { priority: number });
+		expect(reacquired).toHaveLength(2);
+		expect(reacquired.every(line => line.priority === 0)).toBe(true);
+
+		// A foreground request queuing after the reconnect competes on priority,
+		// not behind an adopted backlog: grant it first, ahead of both.
+		const foreground = client.acquire("openai", 1, undefined, { priority: 1 });
+		await delivered();
+		const foregroundLine = second.sent
+			.filter(line => line.includes(`"t":"acquire"`))
+			.map(line => JSON.parse(line) as { id: number; priority: number })
+			.find(line => line.priority === 1);
+		expect(foregroundLine).toBeDefined();
+		second.grant(foregroundLine!.id);
+		const releaseForeground = await foreground;
+
+		for (const release of [releaseForeground, ...releases, releaseHolder]) release();
+		await delivered();
 		expect(script.releasedLeases).toEqual(["lease-1", "lease-2"]);
 	});
 });

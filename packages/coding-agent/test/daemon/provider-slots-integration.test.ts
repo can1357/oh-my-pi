@@ -8,21 +8,22 @@
  * held from the handler's first byte to the reply's end and directly
  * observable in the marker order.
  *
- * Sequencing uses the daemon's own acknowledgments, not sleeps: a child's
- * FIRST acquire is confirmed by the unit's lease count (the tunnel attach and
- * the acquire line ride the same continuation — `awaitLeases`), later
- * acquires by the child's `.enqueued` markers. Children and gate directories
- * are cleaned up in `finally`; a child that never settles exits non-zero and
- * fails the test through `expectChildrenExit0`.
+ * Sequencing uses the daemon's own acknowledgments, not sleeps and not
+ * client-side wire-writes: a child's `.enqueued` marker fires only after the
+ * daemon provably processed its acquire line — a barrier acquire on a private
+ * lane answers on the same tunnel after it (the unit handles a tunnel's lines
+ * in order), so its grant is the server-side enqueue acknowledgment. Children
+ * and gate directories are cleaned up in `finally`; a child that never
+ * settles exits non-zero and fails the test through `expectChildrenExit0`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { daemonClient } from "../../src/daemon/client";
+import { daemonClient, probeDaemon } from "../../src/daemon/client";
 import { PROVIDER_SLOTS_KIND } from "../../src/daemon/modules/provider-slots";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 const FIXTURE = path.join(import.meta.dir, "..", "fixtures", "provider-slots-child.ts");
 
@@ -114,12 +115,10 @@ async function expectNoMarker(gateDir: string, name: string): Promise<void> {
 
 /**
  * The daemon's acknowledgment that exactly `processes` children hold
- * provider-slots tunnels: a child's first acquire is emitted in the same
- * continuation that opened its tunnel, so once the unit's lease count includes
- * the child, the acquire line is on the wire. Later acquires from the same
- * child are covered by its `.enqueued` markers instead (they ride the
- * already-attached link). Exact equality: `awaitUnitDrained` ran first, so a
- * count that includes anyone else means the withdraw or drop is still pending.
+ * provider-slots tunnels — used for withdraw/detach effects, never for queue
+ * admission (the `.enqueued` markers cover that). Exact equality:
+ * `awaitUnitDrained` ran first, so a count that includes anyone else means
+ * the withdraw or drop is still pending.
  */
 async function awaitLeases(processes: number, what: string): Promise<void> {
 	await waitFor(
@@ -207,11 +206,9 @@ describe("provider slots across real processes", () => {
 				await children.holder.command("go");
 				await awaitMarker(gateDir, children.holder, "1.start");
 				await children.sub.command("go");
-				await awaitMarker(gateDir, children.sub, "1.sent");
-				await awaitLeases(2, "holder+sub");
+				await awaitMarker(gateDir, children.sub, "1.enqueued");
 				await children.main.command("go");
-				await awaitMarker(gateDir, children.main, "1.sent");
-				await awaitLeases(3, "holder+sub+main");
+				await awaitMarker(gateDir, children.main, "1.enqueued");
 
 				await children.holder.command("release 1");
 				await awaitMarker(gateDir, children.main, "1.start");
@@ -236,11 +233,9 @@ describe("provider slots across real processes", () => {
 				await children.holder.command("go");
 				await awaitMarker(gateDir, children.holder, "1.start");
 				await children.first.command("go");
-				await awaitMarker(gateDir, children.first, "1.sent");
-				await awaitLeases(2, "holder+first");
+				await awaitMarker(gateDir, children.first, "1.enqueued");
 				await children.second.command("go");
-				await awaitMarker(gateDir, children.second, "1.sent");
-				await awaitLeases(3, "holder+first+second");
+				await awaitMarker(gateDir, children.second, "1.enqueued");
 
 				await children.holder.command("release 1");
 				await awaitMarker(gateDir, children.first, "1.start");
@@ -264,12 +259,11 @@ describe("provider slots across real processes", () => {
 				await children.busy.command("go 1");
 				await awaitMarker(gateDir, children.busy, "1.start");
 				await children.busy.command("go 2");
-				// The priority-5 waiter's second acquire rides the attached link: the
-				// `.enqueued` marker follows its line onto the wire.
+				// The priority-5 waiter's second acquire is queue-admitted at the
+				// daemon (server-confirmed marker) before the later one.
 				await awaitMarker(gateDir, children.busy, "2.enqueued");
 				await children.late.command("go");
-				await awaitMarker(gateDir, children.late, "1.sent");
-				await awaitLeases(2, "busy+late");
+				await awaitMarker(gateDir, children.late, "1.enqueued");
 
 				// The shared lane frees: the daemon has the priority-5 request
 				// queued (broker-first) and grants it, not the earlier priority-0
@@ -319,8 +313,7 @@ describe("provider slots across real processes", () => {
 				await children.holder.command("go");
 				await awaitMarker(gateDir, children.holder, "1.start");
 				await children.quitter.command("go");
-				await awaitMarker(gateDir, children.quitter, "1.sent");
-				await awaitLeases(2, "holder+quitter");
+				await awaitMarker(gateDir, children.quitter, "1.enqueued");
 
 				await children.quitter.command("abort");
 				await awaitMarker(gateDir, children.quitter, "1.abort");
@@ -328,8 +321,7 @@ describe("provider slots across real processes", () => {
 				// quitter's lease is back: only the holder remains attached.
 				await awaitLeases(1, "holder only after withdraw");
 				await children.next.command("go");
-				await awaitMarker(gateDir, children.next, "1.sent");
-				await awaitLeases(2, "holder+next");
+				await awaitMarker(gateDir, children.next, "1.enqueued");
 
 				await children.holder.command("release 1");
 				await awaitMarker(gateDir, children.next, "1.start");
@@ -354,10 +346,9 @@ describe("provider slots across real processes", () => {
 				// A limit-2 process runs two requests concurrently on the one lane.
 				await awaitMarker(gateDir, children.wide, "2.start");
 				await children.narrow.command("go");
-				await awaitMarker(gateDir, children.narrow, "1.sent");
-				// The narrow request is at the daemon (lease ack) but stays queued: two
-				// run, and its own limit is one.
-				await awaitLeases(2, "wide+narrow");
+				await awaitMarker(gateDir, children.narrow, "1.enqueued");
+				// The narrow request is in the daemon's queue (server-confirmed) but
+				// stays queued: two run, and its own limit is one.
 				await expectNoMarker(gateDir, "narrow.1.start");
 
 				await children.wide.command("release 1");
@@ -383,4 +374,81 @@ describe("provider slots across real processes", () => {
 			},
 		);
 	}, 120_000);
+
+	it("re-queues a queued backlog across a daemon restart, so a foreground waiter is not held behind it", async () => {
+		await runChildren(
+			[
+				{ role: "holder", options: { provider: "p-restart" } },
+				{ role: "bg", options: { provider: "p-restart", mode: "subagent", count: 3 } },
+				{ role: "fg", options: { provider: "p-restart" } },
+			],
+			async (gateDir, children) => {
+				// One streaming main request holds the capped lane; a three-request
+				// subagent backlog (priority 0) is queue-admitted at the daemon.
+				await children.holder.command("go");
+				await awaitMarker(gateDir, children.holder, "1.start");
+				await children.bg.command("go");
+				await awaitMarker(gateDir, children.bg, "1.enqueued");
+				await awaitMarker(gateDir, children.bg, "2.enqueued");
+				await awaitMarker(gateDir, children.bg, "3.enqueued");
+
+				// The daemon is replaced. The lost link lets the queued backlog go
+				// ahead (the fail-open fallback): the subagent's first request takes its
+				// local slot and streams; the other two stay queued in the child.
+				const daemonPid = client.welcome.daemon.pid;
+				process.kill(daemonPid, "SIGKILL");
+				await waitFor(() => !isAlive(daemonPid), "the replaced daemon to exit");
+				await awaitMarker(gateDir, children.bg, "1.start");
+				// The children re-attach (their client connection re-dials and one of
+				// them spawns the replacement daemon); the parent only observes — a
+				// probe never spawns. Both re-attached children hold leases again.
+				await waitFor(
+					async () => {
+						const probe = await probeDaemon();
+						if (!probe) return false;
+						try {
+							if (probe.welcome.daemon.pid === daemonPid) return false;
+							harness.track(probe.welcome.daemon.pid);
+							const { units } = await probe.request({ op: "list" });
+							return (units.find(candidate => candidate.kind === PROVIDER_SLOTS_KIND)?.leases ?? 0) >= 2;
+						} finally {
+							probe.close();
+						}
+					},
+					"the replacement daemon with the holder and subagent re-attached",
+					60_000,
+				);
+
+				// A foreground request queues after the restart. The re-queued backlog
+				// (priority 0) must not be adopted as running ahead of it: the foreground
+				// waiter competes on priority, not behind a phantom reservation.
+				await children.fg.command("go");
+				await awaitMarker(gateDir, children.fg, "1.enqueued");
+
+				// Drain what the outage left genuinely running: the adopted holder
+				// and the fail-opened first subagent request. Under the pre-fix
+				// behavior the whole backlog was adopted as running, so a foreground
+				// waiter would block behind every parked background stream; with the
+				// fix the backlog is re-queued (priority 0), and the foreground grant
+				// needs only the two real streams — it arrives while the backlog is
+				// still parked and unfinished.
+				await children.holder.command("release 1");
+				await awaitMarker(gateDir, children.holder, "1.done");
+				await children.bg.command("release 1");
+				await awaitMarker(gateDir, children.bg, "1.done");
+				await awaitMarker(gateDir, children.fg, "1.start");
+				await expectNoMarker(gateDir, "bg.2.done");
+				await expectNoMarker(gateDir, "bg.3.done");
+
+				// The foreground request finishes, then the backlog drains in order —
+				// no leaked reservations: every request settles and all children exit 0.
+				await children.fg.command("release 1");
+				await awaitMarker(gateDir, children.fg, "1.done");
+				await children.bg.command("release 2");
+				await awaitMarker(gateDir, children.bg, "2.done");
+				await children.bg.command("release 3");
+				await awaitMarker(gateDir, children.bg, "3.done");
+			},
+		);
+	}, 180_000);
 });

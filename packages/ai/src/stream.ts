@@ -143,6 +143,17 @@ export interface ProviderSlotAcquireOptions {
 	 * pi-ai default covers direct callers only.
 	 */
 	priority?: number;
+	/**
+	 * Installed by the broker during `acquire()` (a broker chains any callback
+	 * the dispatcher itself provided) and invoked by the dispatcher once the
+	 * request actually begins streaming — its local slot is held and the
+	 * provider request is dispatched within the same continuation. A broker
+	 * that re-synchronizes with a restarted daemon uses it to tell a genuinely
+	 * active request from one that merely holds an admission: active requests
+	 * are adopted as running, still-queued ones re-enter the queue with their
+	 * priority. Dispatchers invoke it after acquiring their local slot.
+	 */
+	onDispatch?: () => void;
 }
 
 export interface ProviderSlotBroker {
@@ -383,14 +394,16 @@ async function acquireProviderSlot(
 	const lane = sharedScope ?? provider;
 	const local = localSlots.get(lane);
 	if (providerSlotBroker && local && local.running >= limit) providerInFlightWaitObserver?.(provider);
-	const releaseShared = await providerSlotBroker?.acquire(
-		provider,
-		limit,
-		signal,
-		sharedScope ? { scope: sharedScope, priority } : { priority },
-	);
+	// Fresh per request, so the broker can install `onDispatch` on it during
+	// acquire() — the dispatcher invokes it below once the local slot is held.
+	const acquireOptions: ProviderSlotAcquireOptions = sharedScope ? { scope: sharedScope, priority } : { priority };
+	const releaseShared = await providerSlotBroker?.acquire(provider, limit, signal, acquireOptions);
 	try {
 		const releaseLocal = await acquireLocalSlot(sharedScope ?? provider, provider, limit, signal, priority);
+		// The request is genuinely active from here (dispatch follows in the
+		// caller's continuation): let a reconnecting broker adopt it as running
+		// instead of re-queuing its reservation.
+		acquireOptions.onDispatch?.();
 		return () => {
 			releaseLocal();
 			releaseShared?.();

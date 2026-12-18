@@ -19,13 +19,13 @@
  *
  * stdin lines (parent-driven sequencing): `go [<i>]`, `release [<i>]`, `abort`.
  * Markers under the gate dir: `<role>.up` once ready, then per request `<i>`:
- * `.sent` dispatched, `.enqueued` its acquire line on the daemon wire (from the
- * child's second acquire onward; the first rides the tunnel attach the parent
- * observes through the unit's lease count), `.start` transport entered (slot
- * granted), `.done` completed, `.abort` ended aborted, `.error` failed (message
- * as content). Exits 0 once every request settled, 1 if any failed or any
- * request never settled before the deadline — an unfinished request fails the
- * fixture, never the assertions that follow it.
+ * `.sent` dispatched, `.enqueued` the daemon processed its acquire line (a
+ * barrier acquire on a private lane answers after it, and the unit handles a
+ * tunnel's lines in order — its grant is the server-side acknowledgment),
+ * `.start` transport entered (slot granted), `.done` completed, `.abort` ended
+ * aborted, `.error` failed (message as content). Exits 0 once every request
+ * settled, 1 if any failed or any request never settled before the deadline —
+ * an unfinished request fails the fixture, never the assertions that follow it.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -97,12 +97,12 @@ const model = createMockModel({
 });
 
 // Enqueue observability for the parent: wrap the daemon-backed broker (installed
-// by the Settings import) so each acquire marks `.enqueued` after its line is on
-// the wire. The emit runs as a microtask continuation of the already-attached
-// link, registered inside acquire before this microtask is queued, so it runs
-// first — the marker follows the write. From the child's second acquire onward
-// the link is always attached; a child's FIRST acquire rides the tunnel dial,
-// which the parent instead observes through the daemon's unit lease count.
+// by the Settings import) so each acquire marks `.enqueued` only once the daemon
+// has processed its acquire line. A client-side wire-write would not prove that,
+// so the marker waits for a barrier: a follow-up acquire on a private lane rides
+// the same tunnel after this request's line, and the unit answers tunnels in
+// order — its grant proves the earlier line was handled. The barrier takes a
+// slot on its own lane only and is released immediately.
 const installedBroker = __providerInFlightForTesting.getBroker();
 if (installedBroker) {
 	let enqueued = 0;
@@ -110,7 +110,12 @@ if (installedBroker) {
 		acquire: (brokerProvider, limit, signal, options) => {
 			const index = ++enqueued;
 			const pending = installedBroker.acquire(brokerProvider, limit, signal, options);
-			queueMicrotask(() => write(`${index}.enqueued`));
+			void Promise.resolve(installedBroker.acquire(`${brokerProvider}-barrier`, 1))
+				.then(barrierRelease => {
+					write(`${index}.enqueued`);
+					barrierRelease();
+				})
+				.catch(() => {});
 			return pending;
 		},
 	});
