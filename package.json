@@ -65,6 +65,7 @@
 	"type": "module",
 	"scripts": {
 		"setup": "bun scripts/setup.ts",
+		"setup:git": "bun scripts/merge-changelog.ts --install",
 		"dev": "bun --cwd=packages/coding-agent src/cli.ts",
 		"dev:timing": "PI_TIMING=x bun --cwd=packages/coding-agent src/cli.ts",
 		"stats": "bun --cwd=packages/coding-agent src/cli.ts stats",
