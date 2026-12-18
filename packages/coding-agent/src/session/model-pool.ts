@@ -112,7 +112,7 @@ export class ModelPool {
 		const canSwitch = !this.host.modelFallbackDisabled?.() && cfgRetryModelFallback.get(this.host.settings);
 		const balance = preview || this.host.canRebalancePool?.(!previous);
 		let best = current && !balance ? await this.#measure(current, signal) : undefined;
-		if (!best || availability[best.health.state] < 2) {
+		if (!best || best.health.state === "depleted") {
 			const peers = canSwitch ? members : current ? [current] : [];
 			const rows = await Promise.all(
 				peers.filter(row => !best || row !== current).map(row => this.#measure(row, signal)),
@@ -121,8 +121,7 @@ export class ModelPool {
 			for (const row of rows) {
 				if (!best) best = row;
 				const diff = availability[row.health.state] - availability[best.health.state];
-				if (diff > 0 || (diff === 0 && best.score !== undefined && (row.score ?? -Infinity) > best.score))
-					best = row;
+				if (diff > 0 || (diff === 0 && (row.score ?? -Infinity) > (best.score ?? -Infinity))) best = row;
 			}
 		}
 		if (!best) return { state: "depleted", accounts: [] };

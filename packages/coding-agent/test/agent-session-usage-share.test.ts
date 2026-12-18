@@ -236,6 +236,31 @@ describe("quota shares on model roles", () => {
 		expect(session.sessionManager.getLastModelChangeRole()).toBe("flash");
 	});
 
+	it("keeps a warm child in credential reserve without probing its peers", async () => {
+		const { session, requested } = run({ settings: { "retry.usageAwareFallback": true } });
+		let reserved = false;
+		const health = vi.spyOn(h.authStorage.health, "model").mockImplementation(async provider => {
+			const state = provider === "google" && reserved ? "reserve" : "healthy";
+			return {
+				state,
+				accounts: [
+					{
+						...account(1, state, { selected: true }),
+						usageSurplus: provider === "google" ? (reserved ? -0.4 : 0.7) : 0.3,
+					},
+				],
+			};
+		});
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue(warm);
+		await turn(session);
+		expect(requested).toEqual([direct]);
+		health.mockClear();
+		reserved = true;
+		await turn(session);
+		expect(requested).toEqual([direct, direct]);
+		expect(health.mock.calls.map(([provider]) => provider)).toEqual(["google"]);
+	});
+
 	it("excludes capped credentials only on the grouped request and clears the exclusion after reset", async () => {
 		const keys: (string | undefined)[] = [];
 		const { session } = run({
@@ -265,11 +290,12 @@ describe("quota shares on model roles", () => {
 		expect(keys).toEqual(["key-2", "key-1"]);
 	});
 
-	it("uses the available member when the other provider has no measured quota", async () => {
+	it("selects a later measured surplus over the first unmeasured child on first use", async () => {
 		const { session, requested } = run();
-		quota({ "google-vertex": 0.8 });
+		const health = quota({ "google-vertex": 0.8 });
 		await turn(session);
-		expect(requested).toEqual([direct]);
+		expect(requested).toEqual([vertex]);
+		expect(health.mock.calls.map(([provider]) => provider)).toEqual(["google", "google-vertex"]);
 		expect(session.sessionManager.getLastModelChangeRole()).toBe("flash");
 	});
 
