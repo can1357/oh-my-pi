@@ -4,8 +4,28 @@
 
 ### Added
 
-- Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added Kilo Gateway speech-to-text rows (Parakeet TDT 0.6B v3, Whisper Large V3 Turbo, GPT-4o Mini Transcribe, Chirp 3) and a free `nemotron-omni-transcribe` row that transcribes through the free Nemotron 3 Nano Omni chat model ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+
+## [19.8.0] - 2026-12-17
+
+### Added
+
+- Added jev-1.16 to the catalog, served through Stencil and OpenRouter
+- Added the `stencil` provider for the omp pass. It discovers models from Stencil Cloud, uses each vendor’s native API, and supports `jev-*` judge models. Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment.
+- GPT-6.3 Astra on the omp pass now advertises audio input support, even when using the bundled catalog offline.
+- Added the `supports-delta-tunnel` provider rule to indicate support for the WebSocket delta tunnel at `/v1/tunnel`. Stencil enables this rule.
+
+### Changed
+
+- Default model selection for the smol, slow, and judge roles now prefers Stencil-hosted models
+- Stencil now appears first in `/login`, without the “invite only” label.
+- New sessions reuse the previously downloaded model catalog when it hasn’t changed, avoiding another download.
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Added support for Xiaomi MiMo text-to-speech (`mimo-v2.5-tts`) through the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
 
 ## [19.7.0] - 2026-12-15
 
