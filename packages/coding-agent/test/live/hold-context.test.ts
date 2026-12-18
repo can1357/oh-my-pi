@@ -101,6 +101,7 @@ async function startCall(settings: Record<string, unknown> = {}, options?: { hos
 				messages: [assistant(abortedProgress, "toolUse"), assistant("", "aborted")],
 			} as AgentSessionEvent);
 		},
+		peekPendingInvoker: () => undefined,
 		sessionManager: { appendCustomEntry: () => "" },
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			onSession = listener;
@@ -551,13 +552,32 @@ test("aborting foreign work keeps the answered request replayable for its repeat
 test("an abort never sends the answer it cancels, even when nothing holds it back", async () => {
 	const call = await startCall();
 	call.streamMessage(assistant("Fixed.", "stop"));
+	call.streamMessage(assistant("Reply to A.", "stop"));
 	call.setStreaming(true);
 	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
 	await drain();
-	call.agent({ type: "agent_end", messages: [assistant("Fixed.", "stop") as AgentMessage] } as AgentSessionEvent);
-	await drain();
+	// The cancelled answer is dropped; the run's later message, a reply to another agent, still goes out.
 	expect(call.finalTargets).toEqual([]);
-	expect(call.sent).toEqual([]);
+	expect(call.sent.map(entry => entry.type)).toEqual(["session.context.append"]);
+	expect(call.sent[0]?.text).toContain("Reply to A.");
+	await call.controller.stop();
+});
+
+test("an abort keeps the update a finished run already produced for another agent's message", async () => {
+	const call = await startCall();
+	call.userSays("wait a moment");
+	call.streamMessage(assistant("Fixed.", "stop"));
+	call.streamMessage(assistant("Reply to A.", "stop"));
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	call.userDone("Wait a moment.");
+	vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+	await drain();
+	// The aborted request's own answer is dropped; the later reply stays.
+	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
+		["session.context.append", expect.stringContaining("Reply to A.")],
+	]);
 	await call.controller.stop();
 });
 
