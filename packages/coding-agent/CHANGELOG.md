@@ -43,7 +43,7 @@
 
 ### Removed
 
-- Removed the Factory Droid provider (`factory-droid`) and its `/login factory-droid` sign-in, credit-rate badges in the model picker, and Factory-specific image budget and cache-warming handling
+- Removed the Factory Droid provider (`factory-droid`) and its `/login factory-droid` sign-in, credit-rate badges in the model picker, and Factory-specific image budget and cache-warming handling ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.2] - 2026-12-18
 
