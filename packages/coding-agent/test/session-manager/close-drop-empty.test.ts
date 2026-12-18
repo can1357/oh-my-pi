@@ -119,44 +119,48 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 	});
 
 	// #11497: B consumed A's draft and wrote a conversation; A's stale close must re-read before deleting.
-	it("serializes a concurrent append before the close-time draft GC decision", async () => {
-		// The cross-process lock is a daemon publish lease; both processes share this isolated daemon.
-		await using daemon = await IsolatedDaemon.running();
-		using tempDir = TempDir.createSync("pi-session-close-lock-cross-writer-");
-		const attemptPath = path.join(tempDir.path(), "delete-attempted");
-		const { session: termA, file } = await materialized(tempDir.path(), {
-			keepDraft: "draft A",
-			storage: new SignalingDeleteStorage(attemptPath),
-		});
-		const termB = SessionManager.create(tempDir.path(), tempDir.path());
-		await termB.setSessionFile(file);
-		expect(await termB.consumeDraft()).toBe("draft A");
+	it(
+		"serializes a concurrent append before the close-time draft GC decision",
+		async () => {
+			// The cross-process lock is a daemon publish lease; both processes share this isolated daemon.
+			await using daemon = await IsolatedDaemon.running();
+			using tempDir = TempDir.createSync("pi-session-close-lock-cross-writer-");
+			const attemptPath = path.join(tempDir.path(), "delete-attempted");
+			const { session: termA, file } = await materialized(tempDir.path(), {
+				keepDraft: "draft A",
+				storage: new SignalingDeleteStorage(attemptPath),
+			});
+			const termB = SessionManager.create(tempDir.path(), tempDir.path());
+			await termB.setSessionFile(file);
+			expect(await termB.consumeDraft()).toBe("draft A");
 
-		const appender = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"), file, attemptPath],
-			{
-				cwd: path.resolve(import.meta.dir, "../../../.."),
-				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "", [DAEMON_DIR_ENV]: daemon.dir },
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "ignore",
-			},
-		);
-		try {
-			const reader = appender.stdout.getReader();
-			const ready = await reader.read();
-			reader.releaseLock();
-			expect(new TextDecoder().decode(ready.value)).toContain("ready");
-			// The child holds the session lock until A reaches inspect-and-delete, then appends first.
-			await termA.close();
-			expect(await appender.exited).toBe(0);
-			expect(await Bun.file(file).text()).toContain("real question from terminal B");
-			await termB.close();
-		} finally {
-			if (appender.exitCode === null) {
-				appender.kill();
-				await appender.exited;
+			const appender = Bun.spawn(
+				[process.execPath, path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"), file, attemptPath],
+				{
+					cwd: path.resolve(import.meta.dir, "../../../.."),
+					env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "", [DAEMON_DIR_ENV]: daemon.dir },
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "ignore",
+				},
+			);
+			try {
+				const reader = appender.stdout.getReader();
+				const ready = await reader.read();
+				reader.releaseLock();
+				expect(new TextDecoder().decode(ready.value)).toContain("ready");
+				// The child holds the session lock until A reaches inspect-and-delete, then appends first.
+				await termA.close();
+				expect(await appender.exited).toBe(0);
+				expect(await Bun.file(file).text()).toContain("real question from terminal B");
+				await termB.close();
+			} finally {
+				if (appender.exitCode === null) {
+					appender.kill();
+					await appender.exited;
+				}
 			}
-		}
-	});
+		},
+		IsolatedDaemon.DISPOSING_TEST_TIMEOUT_MS,
+	);
 });

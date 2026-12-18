@@ -100,7 +100,7 @@ describe("switchSession failure keeps the current session's lease", () => {
 		authStorage.close();
 		shared.removeSync();
 		await daemon.dispose();
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	async function createOwnedSession(
 		cwd: string,
