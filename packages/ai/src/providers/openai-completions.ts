@@ -1493,15 +1493,15 @@ const streamOpenAICompletionsOnce = (
 			const resetHeldMirrorOffsets = (): void => {
 				for (const key of Object.keys(heldMirrorOffsets)) delete heldMirrorOffsets[key as ReasoningField];
 			};
-			// Once the `rt1.<digits>.` header is complete, only the new delta's
-			// body characters need checking — rescanning the whole buffer per
-			// fragment makes long traces quadratic.
-			const traceHeaderComplete = /^rt1\.\d+\./;
+			// Hold-shape state, tracked as flags instead of re-testing the whole
+			// buffer per fragment: concatenation builds a rope, and any regex on it
+			// flattens the entire held text, which makes a long trace quadratic.
+			// `inBody` means the `rt1.<digits>.` header is complete; `padded` means
+			// the base64 padding is (standard base64 cannot continue after `=`).
+			let heldInBody = false;
+			let heldPadded = false;
 			const traceBodyChars = /^[A-Za-z0-9+/=]*$/;
-			// A held trace whose padding is complete is sealed: standard base64
-			// cannot continue after `=`, so an alphabet-only delta that follows
-			// is plain text, not more ciphertext.
-			const tracePadded = /=$/;
+			const tracePaddedAt = (text: string): boolean => /={1,2}$/.test(text);
 			const flushHeldEncryptedReasoning = (): void => {
 				const held = heldEncryptedReasoning;
 				const producerField = heldEncryptedReasoningProducerField;
@@ -1510,6 +1510,8 @@ const streamOpenAICompletionsOnce = (
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningProducerField = undefined;
 				heldEncryptedReasoningReplayField = undefined;
+				heldInBody = false;
+				heldPadded = false;
 				resetHeldMirrorOffsets();
 				if (isEncryptedReasoningTrace(held)) {
 					thinkingStream.boundary();
@@ -1553,14 +1555,10 @@ const streamOpenAICompletionsOnce = (
 						if (!add) return;
 					}
 				}
-				if (
-					held !== undefined &&
-					traceHeaderComplete.test(held) &&
-					!tracePadded.test(held) &&
-					traceBodyChars.test(add)
-				) {
+				if (held !== undefined && heldInBody && !heldPadded && traceBodyChars.test(add)) {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 					heldEncryptedReasoning = held + add;
+					heldPadded = tracePaddedAt(add);
 					heldEncryptedReasoningProducerField = field;
 					return;
 				}
@@ -1568,6 +1566,8 @@ const streamOpenAICompletionsOnce = (
 				if (isEncryptedReasoningTracePrefix(next)) {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 					heldEncryptedReasoning = next;
+					heldInBody = /^rt1\.\d+\./.test(next);
+					heldPadded = heldInBody && tracePaddedAt(next);
 					heldEncryptedReasoningProducerField = field;
 					return;
 				}
@@ -1579,6 +1579,8 @@ const streamOpenAICompletionsOnce = (
 					if (isEncryptedReasoningTracePrefix(next)) {
 						if (!firstTokenTime) firstTokenTime = performance.now();
 						heldEncryptedReasoning = next;
+						heldInBody = /^rt1\.\d+\./.test(next);
+						heldPadded = heldInBody && tracePaddedAt(next);
 						heldEncryptedReasoningProducerField = field;
 						return;
 					}
@@ -1595,6 +1597,8 @@ const streamOpenAICompletionsOnce = (
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningProducerField = undefined;
 				heldEncryptedReasoningReplayField = undefined;
+				heldInBody = false;
+				heldPadded = false;
 				resetHeldMirrorOffsets();
 				if (covered && producer !== undefined) {
 					thinkingStream.push(producer, covered);
@@ -2328,6 +2332,8 @@ const streamOpenAICompletionsOnce = (
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningProducerField = undefined;
 				heldEncryptedReasoningReplayField = undefined;
+				heldInBody = false;
+				heldPadded = false;
 				resetHeldMirrorOffsets();
 				// The sweep above already closed every block. Clear the handle so the
 				// catch's `finishOpenBlocksOnError` does not re-emit a `thinking_end`

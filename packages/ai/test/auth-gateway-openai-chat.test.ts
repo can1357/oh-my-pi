@@ -338,8 +338,10 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
 			{ type: "thinking", thinking: "plain reasoning" },
 			{ type: "text", text: "done" },
 		]);
-		const response = encodeResponse(message, "gpt-5.2");
-		const wire = response.choices[0].message as Record<string, unknown>;
+		const response = encodeResponse(message, "gpt-5.2") as {
+			choices: { message: Record<string, unknown> }[];
+		};
+		const wire = response.choices[0].message;
 		expect(wire.reasoning_content).toBe("plain reasoning");
 		expect(JSON.stringify(wire.reasoning_content)).not.toContain("rt1.0.");
 		// Excluded from the readable channel, not dropped: serialized opaquely
@@ -354,7 +356,9 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
 			{ type: "thinking", thinking: "plain reasoning" },
 			{ type: "text", text: "done" },
 		]);
-		const response = encodeResponse(message, "subq-savant-1.4");
+		const response = encodeResponse(message, "subq-savant-1.4") as {
+			choices: { message: Record<string, unknown> }[];
+		};
 		const wire = response.choices[0].message as {
 			thinking_blocks?: unknown;
 			reasoning_content?: unknown;
