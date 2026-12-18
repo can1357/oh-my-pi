@@ -6057,6 +6057,7 @@ export class ModelRegistry {
 				this.#runtimeProviderOverrides.set(providerName, {
 					...existing,
 					baseUrl,
+					baseUrlApis: undefined,
 					transport,
 					apiKey: config.apiKey ?? existing?.apiKey,
 				});
@@ -6194,7 +6195,7 @@ export class ModelRegistry {
 							providerCompat,
 							undefined,
 							config.remoteCompaction,
-							modelDef as CustomModelDefinitionLike,
+							modelDef,
 							resolveProviderEndpointType(providerName, config, this.#detectedEndpointTypes.get(providerName)),
 						);
 						if (!overlay) continue;
@@ -6226,18 +6227,25 @@ export class ModelRegistry {
 			config.remoteCompaction !== undefined ||
 			config.transport !== undefined
 		) {
+			// A dynamic-only registration bakes the provider base URL into rows that
+			// omit their own, so the provider-wide override must not replace explicit
+			// per-row base URLs (same rule as static rows).
+			const dynamicOnly = Boolean(config.fetchDynamicModels && !config.models?.length);
 			const transportOverride = {
 				baseUrl,
+				baseUrlApis: dynamicOnly ? [] : undefined,
 				headers: config.headers,
 				apiKey: config.apiKey,
 				authHeader: config.authHeader,
 				remoteCompaction: config.remoteCompaction,
 				transport,
 			};
-			const nextRuntimeOverride = this.#mergeProviderOverride(
+			const mergedOverride = this.#mergeProviderOverride(
 				this.#runtimeProviderOverrides.get(providerName),
 				transportOverride,
 			);
+			const nextRuntimeOverride =
+				!dynamicOnly && baseUrl !== undefined ? { ...mergedOverride, baseUrlApis: undefined } : mergedOverride;
 			this.#runtimeProviderOverrides.set(providerName, nextRuntimeOverride);
 			if (this.#hasFullSnapshot) {
 				this.#unprojectedModels = this.#applyDiscoveryPolicies(
@@ -6631,5 +6639,7 @@ export interface ProviderConfigInput {
 		compactionModel?: string;
 		remoteCompaction?: RemoteCompactionConfig<Api>;
 		premiumMultiplier?: number;
+		voice?: Model<Api>["voice"];
+		speechFormats?: Model<Api>["speechFormats"];
 	}>;
 }

@@ -224,6 +224,51 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find("my-gateway", "gpt-image-2")).toMatchObject({ kind: "image" });
 	});
 
+	test("fetchDynamicModels rows keep speech fields and per-row baseUrl", async () => {
+		const providerUrl = "https://provider-default.example.invalid/v1";
+		const speechUrl = "https://tts.example.invalid/v1";
+		const localUrl = "http://127.0.0.1:4893/v1";
+		register("media-gateway", {
+			api: "openai-completions",
+			baseUrl: providerUrl,
+			fetchDynamicModels: async () => [
+				spec("speech-model", {
+					api: "openai-speech",
+					kind: "tts",
+					baseUrl: speechUrl,
+					voice: "kore",
+					speechFormats: ["wav"],
+					input: ["text", "audio"],
+				}),
+				spec("local-media-model", {
+					api: "local-inference",
+					kind: "video",
+					baseUrl: localUrl,
+					voice: "local",
+					speechFormats: ["mp3"],
+				}),
+				spec("inherited-model"),
+			],
+		});
+		await registry.refreshRuntimeProviders("online");
+		expect(registry.find("media-gateway", "speech-model")).toMatchObject({
+			api: "openai-speech",
+			kind: "tts",
+			baseUrl: speechUrl,
+			voice: "kore",
+			speechFormats: ["wav"],
+			input: ["text", "audio"],
+		});
+		expect(registry.find("media-gateway", "local-media-model")).toMatchObject({
+			api: "local-inference",
+			kind: "video",
+			baseUrl: localUrl,
+			voice: "local",
+			speechFormats: ["mp3"],
+		});
+		expect(registry.find("media-gateway", "inherited-model")?.baseUrl).toBe(providerUrl);
+	});
+
 	test("refreshRuntimeProviders refetches an extension catalog once it is past the TTL", async () => {
 		const served = ["old-model"];
 		register("ttl-gateway", runtime({ fetchDynamicModels: async () => served.map(id => spec(id)) }));
