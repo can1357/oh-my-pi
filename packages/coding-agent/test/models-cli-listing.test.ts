@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -32,28 +33,29 @@ async function captureStdout(action: () => unknown): Promise<string> {
 
 const proxyModel = (spec: Partial<ModelSpec> & { id: string }) =>
 	testModel<Api>({ provider: "myproxy", input: ["text", "image"], ...spec });
-const render = (source: ModelsListingSource, kind?: ModelKind | "all", json = false) =>
+const render = (source: ModelsListingSource, kind?: string, json = false) =>
 	captureStdout(() => renderProviderModels(source, "ls", undefined, json, kind));
 
 describe("omp models kind filtering", () => {
-	it("accepts every advertised kind and rejects invalid values", async () => {
+	it("accepts every built-in kind and defers unknown kinds to registry validation", async () => {
 		const config: CliConfig = { bin: "omp", version: "test", commands: new Map() };
 		const parseKind = async (...argv: string[]) => (await new Models(argv, config).parse(Models)).flags.kind;
 		for (const kind of [...MODEL_KINDS, "all"]) expect(await parseKind("--kind", kind)).toBe(kind);
 		expect(await parseKind()).toBe("chat");
-		await expect(parseKind("--kind", "hologram")).rejects.toThrow(
-			`one of: ${MODEL_KINDS.join(", ")}, all; got "hologram"`,
-		);
+		// Extension kinds are unknown at parse time; runModelsListing validates them after loading.
+		expect(await parseKind("--kind", "audio_generations")).toBe("audio_generations");
+		expect(await parseKind("--kind", "hologram")).toBe("hologram");
 	});
 
-	it("keeps the default listing chat-only and selects runner or all pools", async () => {
+	it("keeps the default listing chat-only and selects runner, extension, or all pools", async () => {
 		const models = [
 			proxyModel({ id: "chat-model" }),
 			proxyModel({ id: "image-runner", api: "openai-images", kind: "image" }),
+			proxyModel({ id: "audio-runner", api: "local-inference", kind: "audio_generations" as ModelKind }),
 		];
-		const requested: (ModelKind | "all")[] = [];
+		const requested: string[] = [];
 		const source: ModelsListingSource = {
-			getAvailable(kind: ModelKind | "all" = "chat") {
+			getAvailable(kind: string = "chat") {
 				requested.push(kind);
 				return kind === "all" ? models : models.filter(model => modelKind(model) === kind);
 			},
@@ -61,15 +63,22 @@ describe("omp models kind filtering", () => {
 		};
 
 		const chat = await render(source);
-		expect([chat.includes("chat-model"), chat.includes("image-runner")]).toEqual([true, false]);
+		expect([chat.includes("chat-model"), chat.includes("image-runner"), chat.includes("audio-runner")]).toEqual([
+			true,
+			false,
+			false,
+		]);
 		const image = await render(source, "image");
 		expect([image.includes("chat-model"), image.includes("image-runner")]).toEqual([false, true]);
+		const audio = await render(source, "audio_generations");
+		expect([audio.includes("chat-model"), audio.includes("audio-runner")]).toEqual([false, true]);
 		const all = JSON.parse(await render(source, "all", true)).models;
 		expect(all).toMatchObject([
+			{ id: "audio-runner", kind: "audio_generations" },
 			{ id: "chat-model", kind: "chat" },
 			{ id: "image-runner", kind: "image" },
 		]);
-		expect(requested).toEqual(["chat", "image", "all"]);
+		expect(requested).toEqual(["chat", "image", "audio_generations", "all"]);
 	});
 });
 
@@ -143,6 +152,39 @@ describe("omp models extension loading", () => {
 		};
 		const files: Record<string, string> = {
 			"ext.ts": providerExtension("test-gw", "test-model", compat),
+			"custom-kind-ext.ts": `export default pi => pi.registerProvider("custom-kind-gw", ${JSON.stringify({
+				baseUrl: "https://example.com/v1",
+				apiKey: "literal-test-key",
+				api: "local-inference",
+				models: [
+					{
+						id: "audio-gen",
+						name: "audio-gen",
+						api: "local-inference",
+						kind: "audio_generations",
+						input: ["text"],
+						contextWindow: 128000,
+						maxTokens: 4096,
+					},
+				],
+			})});\n`,
+			"unavailable-kind-ext.ts": `export default pi =>
+	pi.registerProvider("offline-kind-gw", {
+		baseUrl: "https://example.com/v1",
+		api: "local-inference",
+		oauth: { name: "Offline Kind", login: async () => "test-key" },
+		models: [
+			{
+				id: "offline-audio",
+				name: "offline-audio",
+				api: "local-inference",
+				kind: "audio_music",
+				input: ["text"],
+				contextWindow: 128000,
+				maxTokens: 4096,
+			},
+		],
+	});\n`,
 			"shutdown-ext.ts": `export default pi => pi.on("session_shutdown", () => Bun.write(${JSON.stringify(tmp.join("shutdown"))}, "shutdown"));\n`,
 			[path.relative(tmp.path(), path.join(getProjectAgentDir(tmp.path()), "hooks/pre/models-poison.ts"))]:
 				markerHook("ambient-hook-loaded"),
@@ -169,6 +211,7 @@ describe("omp models extension loading", () => {
 	});
 
 	afterAll(async () => {
+		unregisterOAuthProvider("offline-kind-gw");
 		await tmp.remove();
 	});
 
@@ -230,5 +273,60 @@ describe("omp models extension loading", () => {
 		expect(output).toContain("Warning: models.yml validation failed — custom providers disabled");
 		expect(output).toContain("providers.myprovider.compat.thinkingFormat");
 		expect(output).toContain("deepseek");
+	});
+
+	it("accepts extension-registered kinds, rejects unknown ones, and keeps no-extension validation built-in", async () => {
+		const extension = tmp.join("custom-kind-ext.ts");
+		const unavailableExtension = tmp.join("unavailable-kind-ext.ts");
+		const audio = JSON.parse(
+			await listModels({
+				json: true,
+				kind: "audio_generations",
+				additionalExtensionPaths: [extension],
+				disableExtensionDiscovery: true,
+			}),
+		).models;
+		expect(audio).toMatchObject([{ provider: "custom-kind-gw", kind: "audio_generations", id: "audio-gen" }]);
+
+		// A kind registered by an unavailable provider is still known to the loaded registry
+		// even though the listing shows no rows for it.
+		const unavailable = JSON.parse(
+			await listModels({
+				json: true,
+				kind: "audio_music",
+				additionalExtensionPaths: [unavailableExtension],
+				disableExtensionDiscovery: true,
+			}),
+		).models;
+		expect(unavailable).toEqual([]);
+
+		const all = JSON.parse(
+			await listModels({
+				json: true,
+				kind: "all",
+				additionalExtensionPaths: [extension, unavailableExtension],
+				disableExtensionDiscovery: true,
+			}),
+		).models;
+		expect(all).toContainEqual(
+			expect.objectContaining({ provider: "custom-kind-gw", kind: "audio_generations", id: "audio-gen" }),
+		);
+		expect(all).not.toContainEqual(expect.objectContaining({ provider: "offline-kind-gw" }));
+
+		await expect(
+			listModels({
+				kind: "hologram",
+				additionalExtensionPaths: [extension, unavailableExtension],
+				disableExtensionDiscovery: true,
+			}),
+		).rejects.toThrow(
+			`Expected --kind to be one of: ${MODEL_KINDS.join(", ")}, audio_generations, audio_music, all; got "hologram"`,
+		);
+		await expect(listModels({ kind: "hologram", disableExtensionDiscovery: true })).rejects.toThrow(
+			`Expected --kind to be one of: ${MODEL_KINDS.join(", ")}, all; got "hologram"`,
+		);
+		await expect(listModels({ kind: "audio_generations", disableExtensionDiscovery: true })).rejects.toThrow(
+			`Expected --kind to be one of: ${MODEL_KINDS.join(", ")}, all; got "audio_generations"`,
+		);
 	});
 });

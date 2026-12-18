@@ -7,6 +7,7 @@
  * baked in; model and session flags call back into `<bin> __complete <kind>` (`commands/complete.ts`).
  * {@link NAMED_SOURCES} is the only manual knob, keyed by flag name.
  */
+import { MODEL_KINDS } from "@oh-my-pi/pi-catalog/types";
 import type { ArgDescriptor, CliConfig, CommandMetadata, FlagDescriptor } from "@oh-my-pi/pi-utils/cli";
 import { BUILTIN_TOOL_NAMES } from "../tools/builtin-names";
 
@@ -62,6 +63,8 @@ const NAMED_SOURCES: Record<string, ValueSource> = {
 	slow: SINGLE_MODEL,
 	plan: SINGLE_MODEL,
 	models: { kind: "models", multiple: true },
+	// `omp models --kind` validates extension kinds after loading; completions stay on built-ins.
+	kind: { kind: "enum", values: [...MODEL_KINDS, "all"] },
 	resume: SESSIONS,
 	restore: SESSIONS,
 	fork: SESSIONS,

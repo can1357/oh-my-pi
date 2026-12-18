@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- `omp models --kind` now filters extension-registered catalog kinds (such as `audio_generations`) that `--kind all` lists; unknown kinds still exit 1 and list the accepted kinds ([#23386](https://github.com/can1357/oh-my-pi/pull/23386) by [@VeigaPunk](https://github.com/VeigaPunk)).
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.

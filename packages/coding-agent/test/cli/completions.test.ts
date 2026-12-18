@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import { MODEL_KINDS } from "@oh-my-pi/pi-catalog/types";
 import { buildSpec, type CompletionSpec, generateCompletion } from "@oh-my-pi/pi-coding-agent/cli/completion-gen";
 import { generateLiveCompletion } from "@oh-my-pi/pi-coding-agent/commands/completions";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
@@ -216,6 +217,21 @@ describe("buildSpec", () => {
 			thinking: "enum",
 			"no-tools": "flag",
 			"session-dir": "dir",
+		});
+	});
+
+	it("completes the models --kind flag with built-in kinds plus all", () => {
+		const { commands } = buildSpec(
+			config([
+				["models", { description: "Models", flags: { kind: { kind: "string", default: "chat" } }, args: {} }],
+			]),
+			"launch",
+			new Map(),
+		);
+		const models = commands.find(command => command.name === "models");
+		expect(models?.flags.find(flag => flag.name === "kind")?.value).toEqual({
+			kind: "enum",
+			values: [...MODEL_KINDS, "all"],
 		});
 	});
 });
