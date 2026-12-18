@@ -601,6 +601,8 @@ type FileDetails = EditToolDetails | EditToolPerFileResult;
 interface FileParts {
 	readonly head: HeadFacts & { readonly path: string };
 	readonly isError: boolean;
+	/** The file changed on disk: an applied diff, a create, delete or move. */
+	readonly changed: boolean;
 	readonly diagnostics?: FileDiagnostics;
 	readonly body: JSXNode[];
 	readonly card: EditCard;
@@ -733,6 +735,10 @@ function fileParts(
 			...stats,
 		},
 		isError,
+		changed:
+			!isError &&
+			details !== undefined &&
+			(Boolean(details.diff) || op === "create" || op === "delete" || rename !== undefined),
 		diagnostics,
 		body,
 		card,
@@ -754,6 +760,7 @@ function resultView(
 		let added = 0;
 		let removed = 0;
 		const cards: EditCard[] = [];
+		let changed = false;
 		const done: string[] = [];
 		let failed = false;
 		const body: JSXNode[] = perFile.map(file => {
@@ -763,6 +770,7 @@ function resultView(
 			removed += parts.head.removed;
 			done.push(parts.head.path);
 			cards.push(parts.card);
+			changed ||= parts.changed;
 			return (
 				<FileSection
 					path={parts.head.path}
@@ -784,6 +792,7 @@ function resultView(
 				diagnostics: perFile.map(file => file.diagnostics as FileDiagnostics | undefined),
 			}),
 			body,
+			...(changed ? { access: "write" as const } : {}),
 			tone: failed ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
 			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
@@ -793,6 +802,7 @@ function resultView(
 	return {
 		head: editHead({ ...file.head, diagnostics: [file.diagnostics] }),
 		body: file.body.length > 0 ? file.body : undefined,
+		...(file.changed ? { access: "write" as const } : {}),
 		tone: file.isError ? "error" : undefined,
 		term: { look: "edit", spinning: false, edit: { cards: [file.card] } satisfies EditTerm },
 	};

@@ -222,6 +222,17 @@ export class ExecRun {
 	toggle(collapsed: boolean): void {
 		this.#expanded.set(!collapsed);
 	}
+
+	/**
+	 * Collapse older activity: a `!`/`$` run is the user's own command, so it keeps its preview
+	 * rows; `force` folds a run the user opened. A run still going is left alone. Returns whether
+	 * the run folded.
+	 */
+	tuck(force: boolean): boolean {
+		if (!force || this.#status.peek() === "running" || !this.#expanded.peek()) return false;
+		this.#expanded.set(false);
+		return true;
+	}
 }
 
 /** The notes under a settled run. */

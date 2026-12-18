@@ -9,6 +9,18 @@
 ### Fixed
 
 - Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+### Added
+
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row in the terminal, while Tern keeps the cards for its own work fold; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+- Back-to-back `wait` polls fold under one `Waited for 19m 00s · N calls` row and back-to-back IRC sends under one `Sent N messages` row naming the recipients, the newest call shown under it, in the terminal; Tern keeps each call for its own work fold ([#21510](https://github.com/can1357/oh-my-pi/pull/21510) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+
+### Fixed
+
+- In Tern, compact tool calls (tucked by `Alt+Z`, or drawn as one row) are no longer packed with their compact neighbours into one column, so Tern's own work fold can fold them ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.0] - 2026-12-17
 
