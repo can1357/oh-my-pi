@@ -127,6 +127,26 @@ export class ViewList<T extends ViewEntry = ViewEntry> {
 		this.#changed();
 	}
 
+	/**
+	 * Take `entry` out of the list without disposing it (its view stays live);
+	 * false when it is not listed. A fold group stows its members this way:
+	 * nothing draws a detached entry, and {@link insertAt} returns them.
+	 */
+	detach(entry: T): boolean {
+		const index = this.#list.indexOf(entry);
+		if (index < 0) return false;
+		this.#writable().splice(index, 1);
+		this.#changed();
+		return true;
+	}
+
+	/** Insert at `index` (clamped into the list), before whatever holds it now. */
+	insertAt(index: number, entry: T): void {
+		const list = this.#writable();
+		list.splice(Math.max(0, Math.min(index, list.length)), 0, entry);
+		this.#changed();
+	}
+
 	/** Move listed `entry` to the end, keeping it mounted. */
 	move(entry: T): void {
 		const index = this.#list.indexOf(entry);
