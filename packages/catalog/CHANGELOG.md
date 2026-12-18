@@ -9,6 +9,7 @@
 ### Fixed
 
 - Fixed the omp pass DeepSeek V4.1 Flash context window: 1M tokens instead of 128K
+- Fixed Google Gemini 3.1 Flash Image and Flash Lite Image offering no thinking levels; they now expose `minimal` (the default) and `high`, the ladder Google documents for them ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.0] - 2026-12-17
 

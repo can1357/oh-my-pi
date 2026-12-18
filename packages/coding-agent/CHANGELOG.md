@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `generate_image` sends the thinking level set on the image model selector (`modelRoles.image`, fallback chain entries, or the tool's `model` argument, e.g. `google/gemini-3.1-flash-image:high`), clamped to the model's ladder like chat ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
