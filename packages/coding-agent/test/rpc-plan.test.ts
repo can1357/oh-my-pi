@@ -96,6 +96,7 @@ describe("RPC plan mode", () => {
 					}
 					tools = enabled;
 				}),
+			proposeHeadRefresh: async () => {},
 			sendPlanModeContext: () => {
 				contextSent.resolve();
 				return context.promise;

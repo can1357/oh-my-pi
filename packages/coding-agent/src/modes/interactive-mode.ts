@@ -4893,14 +4893,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.planModeEnabled = true;
 		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
 		this.lastAssistantUsage = undefined;
+		// Recorded before the switch, so a teardown racing it still has the selection to restore.
+		const snapshot = snapshotPlanTools(this.session);
+		this.#planModePreviousToolPresentation = snapshot;
 		try {
-			this.#planModePreviousToolPresentation = await enterPlanTools(this.session, {
-				enabled: true,
-				planFilePath,
-				workflow: options?.workflow ?? "parallel",
-				reentry: this.#planModeHasEntered,
-			});
+			await enterPlanTools(
+				this.session,
+				{
+					enabled: true,
+					planFilePath,
+					workflow: options?.workflow ?? "parallel",
+					reentry: this.#planModeHasEntered,
+				},
+				snapshot,
+			);
 		} catch (error) {
+			this.#planModePreviousToolPresentation = undefined;
 			this.planModeEnabled = false;
 			throw error;
 		}
