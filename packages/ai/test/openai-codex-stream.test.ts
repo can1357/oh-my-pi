@@ -508,6 +508,47 @@ describe("openai-codex streaming", () => {
 			expect(result.stopReason).toBe("error");
 			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(expectedDelay);
 		});
+
+		it.each([
+			{ header: 30, expected: 3600 },
+			{ header: 7200, expected: 7200 },
+		])("honors the later quota deadline with Retry-After: $header", async ({ header, expected }) => {
+			const now = Math.floor(Date.now() / 1000);
+			vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+			const failure = {
+				type: "response.failed",
+				response: {
+					status: "failed",
+					error: {
+						code: "usage_limit_reached",
+						message: `Your limit will reset at ${new Date((now + 120) * 1000).toISOString()}`,
+						resets_at: now + 3600,
+					},
+				},
+				headers: { "Retry-After": String(header) },
+			};
+			const result =
+				transport === "sse" ? (await runCodexSseEvents([failure])).result : await runCodexWebSocketEvent(failure);
+			expect(result.stopReason).toBe("error");
+			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(expected * 1000);
+		});
+
+		it("does not turn a capacity error into an account quota wait", async () => {
+			const failure = {
+				type: "error",
+				error: {
+					code: "turn_rate_limit_exceeded",
+					message: "Codex is at capacity, please try again later",
+					resets_at: Math.floor(Date.now() / 1000) + 3600,
+				},
+				headers: { "Retry-After": "30" },
+			};
+			const result =
+				transport === "sse" ? (await runCodexSseEvents([failure])).result : await runCodexWebSocketEvent(failure);
+			expect(result.stopReason).toBe("error");
+			expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(false);
+			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(30_000);
+		});
 	});
 
 	it("surfaces result-bearing native images with stale generating status", async () => {

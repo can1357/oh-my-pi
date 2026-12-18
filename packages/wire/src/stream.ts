@@ -142,6 +142,8 @@ export const STREAM_AUTH_PROVIDER = "stencil";
 export const STREAM_AUTH_ENV = "STENCIL_API_KEY";
 /** Header naming the client on every Stencil Cloud `/v1/*` request: `<name>/<version> (<os>-<arch>)`. */
 export const STENCIL_CLIENT_HEADER = "X-Stencil-Client";
+/** Per-inference-turn Stencil Cloud speed opt-in; never an authentication or socket header. */
+export const STENCIL_SPEED_HEADER = "x-stencil-speed";
 /** Header carrying the agent session id on Stencil Cloud `/v1/*` requests when a session exists. */
 export const STENCIL_SESSION_HEADER = "X-Session-ID";
 

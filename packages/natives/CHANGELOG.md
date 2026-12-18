@@ -5,6 +5,11 @@
 ### Fixed
 
 - Fixed macOS looping on a "pi_natives.darwin-*.node Not Opened" alert when the Chrome extension's native host was the first to start a newly updated `omp` ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria))
+## [19.8.1] - 2026-12-18
+
+### Added
+
+- `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
 
 ## [19.7.1] - 2026-12-17
 
