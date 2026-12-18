@@ -136,7 +136,7 @@ models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay 
 
 `omitMaxOutputTokens` omits the model-derived output cap.
 
-Speech (`openai-speech`/`xai-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
+Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
 
 ```yaml
 providers:
@@ -162,6 +162,21 @@ providers:
          - id: gemini-3.8-flash
            compat:
               base64SkipThoughtSignature: true
+```
+
+Text becomes a tool call only while `tools.textToolCalls` is on (the default); with it off, a call written as text is shown as a failed tool call. This recovery is not sound: see the warning below.
+
+`compat.streamMarkupHealingPattern` (OpenAI-compatible APIs, default `thinking`): which markup omp recovers from a model's plain text. `thinking` recovers leaked reasoning only. `dsml` (DeepSeek), `kimi` (Kimi K2) and `qwen` (Qwen) also turn tool calls the model writes as text into real tool calls, and let an edit written as text be applied. DeepSeek and Kimi K2 models get theirs on any provider, and Qwen on Ollama's API; set one yourself only for a model omp does not recognize on a server that has no working tool-call parser, or set `thinking` to turn a model's off. Warning: once text can become a tool call, markup the model merely repeats from a file or web page is all that stands between that file and your shell; omp sends that model tool-call and edit syntax from files, pages and messages in a spelling that cannot run (a zero-width space in each opener, taken back out of the arguments of the calls it makes), so a copy that keeps that spelling does nothing; a model that retypes the syntax without it, or reads it from an image, still gets its call run.
+
+```yaml
+providers:
+   my-inference-box:
+      baseUrl: https://inference.example.com/v1
+      api: openai-completions
+      models:
+         - id: deepseek-ai/DeepSeek-V4.1-Flash
+           compat:
+              streamMarkupHealingPattern: dsml
 ```
 
 ### Endpoint type (`type`)
@@ -335,6 +350,56 @@ share sticky state; without `providerSessionState`, it lasts only for that call.
 Normal idle retirement is not a downgrade. Codex's protocol and recovery remain
 independent.
 
+### Delta tunnel
+
+The delta tunnel is a WebSocket transport for the omp pass (the `stencil`
+provider). Stencil Cloud serves it at `GET /v1/tunnel` (subprotocol
+`omp-tunnel.v1`) next to its HTTP routes. It carries the same request bodies omp
+POSTs to `/v1/messages`, `/v1/responses` and `/v1/chat/completions`, but each
+request after a session's first uploads only the bytes that changed since the
+previous one; Cloud rebuilds the full body and answers with the route's usual
+response. A 60-turn session whose requests grow to 700 KB uploads under 1% of what
+the same session sends over HTTP.
+
+It is on by default. A server that refuses the upgrade gets the request over HTTP
+instead (see below), so a Cloud without the tunnel keeps working. Turn it off with
+the `providers.stencilDeltaTunnel` setting:
+
+```yaml
+providers:
+   stencilDeltaTunnel: false
+```
+
+With the setting off, omp opens no tunnel socket and every request is plain HTTP.
+With it on, session turns of a provider whose catalog rule sets
+`supports-delta-tunnel` use the tunnel; the bundled `stencil` rule is the only one
+that does. Other providers are unaffected.
+
+Behavior:
+
+- The socket goes to the Stencil Cloud origin the model's requests go to
+  (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
+  the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
+  refreshed token opens a new socket.
+- One socket per session id, one request at a time. A request made while the
+  session's previous response is still ending waits for it, for up to 3 seconds. A
+  request without a session id, one whose session is still streaming after that
+  wait, and a body over the server's limit go over HTTP as before.
+- Credentials travel on the upgrade only. Of the request headers, `content-type`,
+  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
+  `idempotency-key` are sent with each turn; others are dropped.
+- If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
+  origin on HTTP for 5 minutes, and two failed connections keep the session there.
+- Both ends hold the previous request body and the end of its response in memory
+  while the socket is open, and nowhere else. The server closes a socket after
+  5 minutes without a request and after 60 minutes in total; the next request
+  reconnects and uploads the full body once.
+- A socket that fails after a request was sent surfaces as a network error, and the
+  provider's normal retry policy applies.
+- Requires Bun 1.4.5 or newer (zstd dictionaries); older runtimes stay on HTTP.
+
+`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes.
+
 ### Bedrock request options
 
 Provider-level `guardrailIdentifier`, `guardrailVersion`, and `guardrailTrace` attach a guardrail to
@@ -391,7 +456,9 @@ After image filtering, the same native-only tail policy used for text judgments 
 
 #### Jev images (experimental)
 
-Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, and `jev-1.14.0` (the default `judge` role uses `typesafe/jev-1.14.0`; `jev-latest` is TypeSafe's stable alias and has served `jev-1.14.0` since 2026-10-22). OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, and `~typesafe/jev-latest`.
+Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, `jev-1.14.0`, and `jev-1.16.0`. OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, `typesafe/jev-1.16`, and `~typesafe/jev-latest`.
+
+The default `judge` chain starts with `stencil/jev-1.16.0`, then `typesafe/jev-1.14.0`, and reaches `openrouter/typesafe/jev-1.16` later as a fallback. To judge with Jev 1.16 directly on TypeSafe, set `modelRoles.judge` to `typesafe/jev-1.16.0`; it supports native image input and keeps the 32-question limit per request. TypeSafe's stable `jev-latest` alias has served `jev-1.14.0` since 2026-10-22.
 
 Images join `state` without replacing it: an object root keeps its fields and gains them under a collision-safe `__omp_judgment_images` key (with a numeric suffix if the key is taken), an array root gains them at the end, and a string root becomes `[original, ...images]`. Direct TypeSafe requests add each image as a referenced `assets` entry and put its reference in `state`, setting `TypeSafe-Danger-Zone-Images: true` only when images are attached; caller-supplied assets (auth gateway) must each be referenced in `state`, `instructions`, or `criteria`, and each split request carries only the assets it references. OpenRouter encodes each image as an `image_url` data URL part and uses neither the TypeSafe header nor a top-level `images` field.
 
@@ -399,7 +466,7 @@ Text-only requests retain their original request shape and bytes. Image support 
 
 Both paths accept PNG and JPEG of 280–1568 pixels per side and 78,400–2,458,624 pixels in total, and reject anything else rather than resizing it. The judge chain therefore fits every image into a native judge's bounds before sending: an image already inside them keeps its original bytes; any other is scaled down past a maximum, or up toward a minimum as far as the maximums allow, without distortion, then padded with its top-left pixel when an extreme aspect ratio still leaves a side short (a 401×41 toolbar crop becomes 1568×160 centered on 1568×280), and re-encoded as PNG, or JPEG when the PNG exceeds the byte cap. TypeSafe Jev has no image-detail equivalent, so `ImageContent.detail` is ignored on direct TypeSafe requests.
 
-[Box questions](https://docs.typesafe.ai/primitives/box) (`{ type: "box", instructions, image }`) need Jev 1.14 and go only to TypeSafe and OpenRouter Decisions judges; the chain skips every other candidate for a request that has one, with no prompted or session-model fallback. `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding.
+[Box questions](https://docs.typesafe.ai/primitives/box) (`{ type: "box", instructions, image }`) need Jev 1.14 or later and go only to TypeSafe and OpenRouter Decisions judges; the chain skips every other candidate for a request that has one, with no prompted or session-model fallback. `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding.
 
 See TypeSafe's [image documentation](https://docs.typesafe.ai/images) and OpenRouter's [multimodal Decisions guide](https://openrouter.ai/docs/guides/community/multimodal-decisions) for their image constraints.
 
@@ -585,6 +652,9 @@ Provider defaults vs per-model overrides:
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
   `extraBody`, and `whenThinking`).
+- A `maxTokens` set on a custom model or in `modelOverrides` is the request ceiling on OpenAI-compatible
+  APIs. Catalog-only limits stay clamped to 64000 output tokens unless the endpoint is local or catalog
+  policy lifts the clamp.
 
 ## Prompt cache lifetimes
 
@@ -636,6 +706,8 @@ bills a cancelled replay in full) — is left to expire. See `providers.cacheWar
 ## Usage costs and time-based pricing
 
 OMP estimates token costs from the selected provider/model's catalog pricing, preferring server-reported monetary costs when available. Completed messages retain their recorded costs: crossing a pricing boundary, switching models, or reopening a session does not reprice accumulated usage.
+
+For `litellm` routing aliases, [enable cost reporting in streaming usage](https://docs.litellm.ai/docs/completion/usage#proxy-include-cost-in-streaming-usage) to track each request even when the alias has no fixed price. OMP uses the proxy's `usage.cost` in USD, including zero, and falls back to the catalog estimate if the amount is missing or invalid.
 
 For the first-party `deepseek` provider, the catalog follows [DeepSeek's official pricing](https://api-docs.deepseek.com/quick_start/pricing):
 
@@ -1012,16 +1084,17 @@ If a role points at another role, the target model still inherits normally and a
 
 ### Model presets
 
-A model preset is a named snapshot of every role assignment plus `defaultThinkingLevel`, so you can swap a whole setup at once:
+A model preset is a named set of role assignments plus `defaultThinkingLevel`, so you can swap a whole setup at once:
 
 ```text
 /modelpreset save cheap      # save the current roles and thinking level
 /modelpreset switch deep     # apply a saved preset
 /modelpreset                 # pick one from a list (interactive)
+/modelpreset clear           # leave the preset for the configured roles
 /modelpreset list | delete <name>
 ```
 
-Start a session on a preset without switching scopes with `omp --preset <name>`. The preset's roles and `defaultThinkingLevel` apply as runtime overrides for that run, nothing is written to config, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. On a fresh session the preset's `defaultThinkingLevel` outranks the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
+Start a session on a preset with `omp --preset <name>`: the session (a resumed one too) is put on that preset without changing the preset new sessions start on, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. A fresh session on a preset, from `--preset` or `modelPreset`, starts at the preset's `defaultThinkingLevel` over the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
 
 In `/models`, press `s` in the Roles view to save the current setup under a name. Presets live under `modelPresets` in `config.yml`:
 
@@ -1031,14 +1104,21 @@ modelPresets:
       modelRoles:
          default: anthropic/claude-opus-4-5:high
          smol: anthropic/claude-sonnet-4-5
+         plan: null # unset, even where config assigns it
       defaultThinkingLevel: high
 ```
 
-Switching writes roles the way the model picker does: into the scope chosen by `modelRoleStorage`, clearing roles the preset leaves out and replacing `--model`/`--smol` session overrides. The preset's `defaultThinkingLevel` is written to the global config. It then switches the active model to the resulting `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed. Roles that another layer still decides — a `--config` file, a project config in `global` storage, or the global config in `project` storage — are listed in the switch message with the layer that wins, instead of being reported as switched. The same goes for a `defaultThinkingLevel` set by a project config or `--config` file: the session still switches to the preset's level, but the message names that layer, whose level returns on the next start.
+A session is on a preset by name, recorded in its session file. The preset's roles, as it is defined now, override `modelRoles` from the global and project config, so editing the preset reaches every session on it. Roles the preset leaves out still come from config, and a `null` role is unset even where config assigns it. Its `defaultThinkingLevel`, when set, replaces the configured one. A `--config` file and the per-role launch flags still win over the preset. A resumed session gets its own preset back. One recorded before presets were kept per session keeps the preset already in use, or starts on `modelPreset` when `omp --resume` opens it.
+
+Switching puts the current session on the preset, drops `--model`/`--smol` session overrides and the session's own edits, and records the preset as `modelPreset`, the one new sessions start on. It writes neither `modelRoles` nor `defaultThinkingLevel`, so a switch in another omp instance never changes a running session or its subagents. It then switches the active model to the preset's `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed.
+
+Assigning or clearing a role in `/models` while on a preset changes only that session, over the preset and any launch flag for that role (with `modelRoleStorage: project`, no project or global scope is asked for); a cleared role stays unset even where the preset or config assigns it. Picking Auto thinking for the default role keeps `:auto` on that role instead of changing `defaultThinkingLevel`. No preset shows as active until `/modelpreset save <name>` writes the preset's roles with those edits (a cleared role as `null`) and puts the session on that preset again; when a project or `--config` file defines a preset of that name, which wins over the saved one, the session keeps its edits instead. A write that would otherwise be hidden behind the preset (a role the preset sets or the preset's `defaultThinkingLevel`, changed through `/settings`, `cfg://` or any other config write from this session) is made the same kind of session edit rather than written to config; removing such a role (a `null` entry in a `cfg://` patch) unsets it for the session, like clearing it in `/models`. Resuming, forking or rewinding a session with unsaved edits shows a warning. A preset only a project config defines routes the session but never widens the per-call model grants only the operator can grant; the edits you make on it do grant.
+
+`/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker) takes the session off its preset: it drops `--model`/`--smol` session overrides and the session's own edits, switches to the configured `default` role, and unsets `modelPreset`, so new sessions start on config `modelRoles` too. A resumed session that left its preset stays off it. Deleting the preset `modelPreset` names unsets `modelPreset` as well.
 
 When several config layers define a preset of the same name, the highest layer (command line, then `--config` file, then project config, then global config) wins whole: entries are never merged across layers, so a project `deep` that only sets `default` applies without the global `deep`'s other roles. A `null` entry in a `--config` file (or a command-line override) hides the preset from lists and switches; a `null` entry in a project config is ignored, so the global preset of that name still applies. Saving always writes the named entry to the global config and reports when a higher layer still takes precedence for that name.
 
-Saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
+On a session with no preset, saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
 
 Related settings:
 
@@ -1049,6 +1129,7 @@ Related settings:
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
 - `providers.openaiLiveSteering` (deliver mid-response user messages into GPT-6 responses over the Codex WebSocket)
+- `providers.stencilDeltaTunnel` (omp pass transport, on by default; see [Delta tunnel](#delta-tunnel))
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only
@@ -1169,7 +1250,7 @@ Fields only affect APIs whose resolved compatibility record declares them:
 Request shaping:
 
 - `supportsStore` — emit `store: false` on requests. Default: auto (off for non-standard endpoints).
-- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto.
+- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto. On `openai-responses`, GPT-6.2 and later send `developer` items regardless; turn that off with `uncachedInstructions: false`.
 - `supportsMultipleSystemMessages` — preserve separate leading system/developer messages instead of coalescing them. Default: auto (known OpenAI-compatible hosted APIs preserve; strict-template/local hosts coalesce).
 - `supportsUsageInStreaming` — send `stream_options: { include_usage: true }` to receive token usage on streaming responses. Default: auto (normally on, off for Cerebras hosts).
 - `maxTokensField` — `"max_completion_tokens"` or `"max_tokens"`. Default: auto.
@@ -1194,6 +1275,7 @@ Request shaping:
   `compat.supportsImageDetailOriginal: true`. An explicit `false` also overrides the known-host default.
 - `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
 - `supportsSteering` — let the Codex WebSocket transport send `response.steer`, so a message typed while the model responds joins that response instead of waiting for the next request. Default: auto (`true` for the GPT-6 family). Set `false` for proxies that reject the event.
+- `uncachedInstructions` — send system prompts as leading `developer` input items instead of the top-level `instructions` field, which GPT-6.2 and later never prompt-cache. Default: auto (`true` for GPT-6.2+ on every host). Set `false` for `openai-responses` proxies that reject `developer` items; unless `supportsDeveloperRole` is on, system prompts then go in `instructions` and are billed uncached every turn.
 - `extraBody` — extra top-level fields merged into every request body (gateway hints, controller selectors, etc.).
 
 Image handling:

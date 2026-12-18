@@ -29,6 +29,7 @@ import {
 	cfgProvidersAnthropicDumpRefusals,
 	cfgProvidersAnthropicSlowMode,
 	cfgProvidersCacheRetention,
+	cfgProvidersGeminiStreamToolArguments,
 	cfgProvidersMaxInFlightRequests,
 	cfgProvidersMuseCodeStoreResponses,
 	cfgProvidersOpenaiCodexDaybreak,
@@ -36,6 +37,7 @@ import {
 	cfgProvidersOpenaiResponsesWebsockets,
 	cfgProvidersOpenaiWebsockets,
 	cfgProvidersOpenrouterVariant,
+	cfgProvidersStencilDeltaTunnel,
 	cfgProvidersStreamFirstEventTimeoutSeconds,
 	cfgProvidersStreamIdleTimeoutSeconds,
 	cfgRetryMaxDelayMs,
@@ -174,6 +176,7 @@ export function createSettingsAwareStreamFn(
 			...streamOptions,
 			maxTokens,
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
+			deltaTunnel: streamOptions?.deltaTunnel ?? cfgProvidersStencilDeltaTunnel.get(settings),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
 			cacheRetention: streamOptions?.cacheRetention ?? cacheRetention,
@@ -189,6 +192,8 @@ export function createSettingsAwareStreamFn(
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
+			streamFunctionCallArguments:
+				streamOptions?.streamFunctionCallArguments ?? cfgProvidersGeminiStreamToolArguments.get(settings),
 			dumpRefusals: streamOptions?.dumpRefusals ?? cfgProvidersAnthropicDumpRefusals.get(settings),
 			anthropicCacheKeepalive:
 				streamOptions?.anthropicCacheKeepalive ?? cfgProvidersAnthropicCacheKeepalive.get(settings),

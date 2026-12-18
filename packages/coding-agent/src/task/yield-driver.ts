@@ -1,6 +1,6 @@
 /**
- * The `yield` rules a subagent run and a headless `--output-schema` run share: which calls end the run,
- * which background results supersede a recorded yield, and the reminder ladder that asks a model for the
+ * The `yield` rules a subagent run and a headless `--output-schema` run share: which background
+ * results supersede a recorded yield, and the reminder ladder that asks a model for the
  * yield it skipped.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -10,7 +10,6 @@ import type { AgentSession, PromptOptions } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import { isUserInterruptAbort } from "../session/messages";
 import { buildNamedToolChoice } from "../utils/tool-choice";
-import type { YieldItem } from "./task-details";
 
 const MAX_YIELD_RETRIES = 3;
 
@@ -26,24 +25,6 @@ export function toolResultText(result: { content?: unknown } | undefined): strin
 		if (isRecord(block) && block.type === "text" && typeof block.text === "string") parts.push(block.text);
 	}
 	return parts.join("\n").trim();
-}
-
-/** Whether `value` is what the `yield` tool's extractor returns for an accepted or aborted call. */
-export function isYieldItem(value: unknown): value is YieldItem {
-	return isRecord(value) && (value.status === "success" || value.status === "aborted");
-}
-
-/**
- * Whether a recorded yield ends the run. Once the last reminder has pinned `toolChoice` to `yield`
- * (`forcedFinal`), an incremental section satisfies the pin without terminating the run, so
- * re-prompting would loop forever: take the section as the final report it was asked for.
- */
-export function endsRunOnYield(
-	item: { type?: unknown; complete?: unknown; status?: unknown } | undefined,
-	forcedFinal: boolean,
-): boolean {
-	const incremental = Array.isArray(item?.type) && item.type.length > 0;
-	return !incremental || forcedFinal || item?.complete === true || item?.status === "aborted";
 }
 
 /**

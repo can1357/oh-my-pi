@@ -12,11 +12,16 @@ test.each<[string, Api, string, number | undefined]>([
 	// Hosted jev: 32 on TypeSafe, OpenRouter, Command Code, and OpenCode Zen.
 	["jev-latest", "typesafe", "typesafe", 32],
 	["jev-1.14.0", "typesafe", "typesafe", 32],
+	["jev-1.16.0", "typesafe", "typesafe", 32],
 	["~typesafe/jev-latest", "openrouter-decisions", "openrouter", 32],
 	["typesafe/jev-1.14", "openrouter-decisions", "openrouter", 32],
+	["typesafe/jev-1.16", "openrouter-decisions", "openrouter", 32],
 	["typesafe/jev", "typesafe", "commandcode", 32],
 	["jev-1.13-free", "typesafe", "opencode-zen", 32],
 	["gpt-6-luna-decisions", "openai-decisions", "openai", undefined],
+	// GitHub Copilot's direct API, per route; scoped to the provider, so OpenAI's own row stays uncapped.
+	["gpt-6-luna-decisions", "openai-decisions", "github-copilot", 256],
+	["microsoft-decision-1-1", "typesafe", "github-copilot", 255],
 	// Cloudflare Clef: the Workers AI schema's 64, on Workers AI and through OpenRouter only.
 	["@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", 64],
 	["@cf/cloudflare/clef-flash", "workers-ai-systemone", "cloudflare-workers-ai", 64],

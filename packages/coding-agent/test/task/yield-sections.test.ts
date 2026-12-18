@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { YieldItem } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { assembleYieldResult } from "@oh-my-pi/pi-coding-agent/task/yield-sections";
+import { assembleYieldResult, endsRunOnYield } from "@oh-my-pi/pi-coding-agent/task/yield-sections";
 
 const complete = (data: unknown, schemaOverridden?: boolean): YieldItem => ({
 	status: "success",
@@ -34,5 +34,17 @@ describe("assembleYieldResult", () => {
 			schemaOverridden: false,
 			missingData: false,
 		});
+	});
+});
+
+describe("endsRunOnYield", () => {
+	it.each([
+		["a yield without an incremental section list", { data: { ok: true }, type: "summary" }, false, true],
+		["an incremental section", { type: ["notes"] }, false, false],
+		["an incremental section once the last reminder pinned the yield", { type: ["notes"] }, true, true],
+		["an incremental section that completes a workpool batch", { type: ["review#2"], complete: true }, false, true],
+		["an aborted incremental section", { type: ["notes"], status: "aborted" }, false, true],
+	])("%s", (_label, details, forcedFinal, ends) => {
+		expect(endsRunOnYield({ status: "success", ...details }, forcedFinal)).toBe(ends);
 	});
 });

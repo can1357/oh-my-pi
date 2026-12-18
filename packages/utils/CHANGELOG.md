@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [19.8.1] - 2026-12-18
+
+### Fixed
+
+- Fixed `readBoundedBody` hanging on a stalled body when its abort signal was already aborted ([#23297](https://github.com/can1357/oh-my-pi/pull/23297) by [@brixtonpham](https://github.com/brixtonpham))
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- `browsers.install()` now resumes an interrupted browser download instead of starting over.
+
+## [19.7.0] - 2026-12-15
+
+### Fixed
+
+- Fixed `patchInputPaths` to recognize affected files in `apply_patch` input wrapped in an `EOF` heredoc or starting with an indented file header, without mistaking patch context lines for file headers ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
+- Fixed an issue that prevented esbuild from bundling `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
+
+## [19.6.0] - 2026-12-12
+
+### Fixed
+
+- Truncated text no longer ends in a broken character (`�`) when the cut falls inside an emoji or other character outside the Basic Multilingual Plane ([#22589](https://github.com/can1357/oh-my-pi/pull/22589) by [@sarankumar1325](https://github.com/sarankumar1325)).
+- Compact numbers and byte sizes just under a unit boundary now show the next unit (`1M`, `1.0MB`) instead of `1000K` or `1024.0KB` ([#22587](https://github.com/can1357/oh-my-pi/pull/22587) by [@sarankumar1325](https://github.com/sarankumar1325)).
+- `.editorconfig` files that set `indent_style`, `indent_size` or `tab_width` to `unset` now clear the inherited value instead of keeping it ([#22590](https://github.com/can1357/oh-my-pi/pull/22590) by [@sarankumar1325](https://github.com/sarankumar1325)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

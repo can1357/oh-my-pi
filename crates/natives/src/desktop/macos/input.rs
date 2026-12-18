@@ -22,7 +22,7 @@ use super::{
 			DeliveryMode, ElementDelivery, ElementInput, KeyboardFocus, Modifiers, MouseButton,
 			PointerEvent,
 		},
-		control,
+		control, cursor,
 		error::{CoreResult, DesktopError, ErrorCode},
 		keys::KeyName,
 		types::{AxTextSelection, DesktopWindow, Target},
@@ -34,6 +34,9 @@ use super::{
 	release::{self, Route},
 	release_guard, route, skylight,
 };
+
+#[path = "../gesture/macos.rs"]
+mod gesture_route;
 
 pub(super) struct MacInput {
 	source:          CFRetained<CGEventSource>,
@@ -363,14 +366,14 @@ impl MacInput {
 					return Err(keyboard_modifiers_refusal(window, "press this shortcut"));
 				}
 				let mut physical = remote_modifier_check(remote, window);
-				let delivery = with_background_keyboard(
+				let (delivery, finished) = with_background_keyboard(
 					&self.source,
 					pid,
 					wid,
 					window,
 					entry_front,
 					|to, guard| {
-						element_keys(pid, element, || {
+						let delivery = element_keys(pid, element, || {
 							*pending = watch_type_ahead(types_ahead, element, to);
 							let posted = Cell::new(false);
 							let press = || {
@@ -388,14 +391,17 @@ impl MacInput {
 							};
 							let sent = guard_key_menu(window, keys, (pid, to), press);
 							ax::type_ahead::keys_sent(pending, posted.get(), sent)
-						})
+						})?;
+						Ok((delivery, Instant::now()))
 					},
 				)?;
 				if matches!(delivery, ElementDelivery::Delivered) {
 					confirm_shortcut_answered(window, keys, || {
-						// The shortcut is out: a cancel now must not report it
-						// unsent.
-						control::settle(SHORTCUT_REPLY_DELAY);
+						// The focus guard may already have waited long enough.
+						// The shortcut is out, so a cancel cannot report it unsent.
+						if let Some(left) = SHORTCUT_REPLY_DELAY.checked_sub(finished.elapsed()) {
+							control::settle(left);
+						}
 						Ok(ax::stopped_answering(pid, SHORTCUT_REPLY_TIMEOUT_SECONDS))
 					})?;
 				}
@@ -2834,6 +2840,7 @@ fn background_gesture(
 			let post = guarded_keys(post, &key_guard);
 			background_drag(source, to, to_wid, window, &path, button, &keys, &post)?;
 			let Some((control, before)) = tracked else {
+				note_unread_drag();
 				return Ok(());
 			};
 			// The value under `at` on a native control's straight-line scale; a
@@ -2862,7 +2869,10 @@ fn background_gesture(
 			};
 			let steppable = control.steps.zip(control.range);
 			match drag_check(&drag, !keys.is_empty(), steppable.is_some()) {
-				DragCheck::Done => Ok(()),
+				DragCheck::Unread => {
+					note_unread_drag();
+					Ok(())
+				},
 				DragCheck::Confirm => {
 					// A web slider, read here when the drag held keys, publishes
 					// what the drag did only once a hit test reaches it
@@ -3291,8 +3301,10 @@ fn stroke_path(
 ) -> CoreResult<bool> {
 	let mut last = path[0];
 	let mut session = false;
+	let mut held = cursor::Pressed::default();
 	let result = (|| {
 		post(Stroke::Down, last)?;
+		held = cursor::begin_drag((last.x, last.y));
 		for &at in &path[1..] {
 			control::wait(DRAG_STEP_GAP)?;
 			if picked_up() {
@@ -3301,6 +3313,7 @@ fn stroke_path(
 			}
 			last = at;
 			post(Stroke::Dragged, at)?;
+			held.dragged((at.x, at.y));
 		}
 		// Every point is out and the release always goes.
 		control::settle(DRAG_RELEASE_GAP);
@@ -3310,6 +3323,7 @@ fn stroke_path(
 		if session && (last.x, last.y) != (path[0].x, path[0].y) {
 			last = path[0];
 			post(Stroke::Dragged, last)?;
+			held.dragged((last.x, last.y));
 		}
 		post(Stroke::Up, last)
 	});
@@ -3476,8 +3490,9 @@ struct TrackedDrag<'a> {
 /// after the release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragCheck {
-	/// The control could not move: done without a read, as on `main`.
-	Done,
+	/// The control need not have moved: done without reading its value
+	/// ([`note_unread_drag`]).
+	Unread,
 	/// Its value is read back ([`tracked_drag_outcome`]).
 	Confirm,
 	/// A slider a web page draws, which takes `AXIncrement` and `AXDecrement`
@@ -3486,6 +3501,15 @@ enum DragCheck {
 	/// thumb, pressed at the release ([`after_web_drag`],
 	/// [`finish_thumbless_drag`]).
 	StepOn,
+}
+
+/// Tells the caller that a background drag was sent and nothing read back
+/// what it changed.
+fn note_unread_drag() {
+	control::report_drag_note(
+		"the drag was sent, but nothing read back what it changed; read the target before retrying"
+			.to_owned(),
+	);
 }
 
 fn drag_check(drag: &TrackedDrag<'_>, keys_held: bool, steppable: bool) -> DragCheck {
@@ -3511,7 +3535,7 @@ fn drag_check(drag: &TrackedDrag<'_>, keys_held: bool, steppable: bool) -> DragC
 	// A track press can move a web slider even at its limit, and it may run
 	// the other way: its thumb is checked after release.
 	if !drag.moved || (!steppable && (at_limit || sub_step)) {
-		DragCheck::Done
+		DragCheck::Unread
 	} else if steppable && !keys_held {
 		DragCheck::StepOn
 	} else {
@@ -5788,11 +5812,13 @@ fn global_drag(
 		post(CGEventType::MouseMoved, start, false, flags)?;
 		control::wait(Duration::from_millis(30))?;
 		post(down, start, true, flags)?;
+		let held = cursor::begin_drag((start.x, start.y));
 		let mut last = start;
 		let result = (|| {
 			for &location in &points[1..] {
 				control::wait(Duration::from_millis(16))?;
 				post(dragged, location, true, flags)?;
+				held.dragged((location.x, location.y));
 				last = location;
 			}
 			// Every point is out and the release always goes.
@@ -7407,6 +7433,7 @@ mod tests {
 		};
 		for event in [hold, drag] {
 			posted.borrow_mut().clear();
+			control::take_drag_note();
 			let result = background_gesture(
 				&source,
 				7581,
@@ -7422,6 +7449,12 @@ mod tests {
 				&post,
 			);
 			assert!(result.is_ok(), "{event:?}: {result:?}");
+			// A drag no control's value confirms says so; a hold returns no note.
+			assert_eq!(
+				control::take_drag_note().is_some(),
+				matches!(event, PointerEvent::Drag { .. }),
+				"{event:?}"
+			);
 			let posted = posted.borrow();
 			// The hover, the press and the release at least.
 			assert!(posted.len() >= 3, "{event:?}: {posted:?}");
@@ -9614,19 +9647,19 @@ mod tests {
 		assert_eq!(drag_check(&slider(0.0, 75.0, true), false, false), DragCheck::Confirm);
 		// Native controls at the release's limit, or with no motion along
 		// their track, need no change. A web slider's direction is not known.
-		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, false), DragCheck::Done);
-		assert_eq!(drag_check(&slider(0.0, 0.0, true), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, false), DragCheck::Unread);
+		assert_eq!(drag_check(&slider(0.0, 0.0, true), false, false), DragCheck::Unread);
 		assert_eq!(
 			drag_check(&drag("AXScrollBar", 100.0, 70.0, 100.0, true), false, false),
-			DragCheck::Done
+			DragCheck::Unread
 		);
 		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, true), DragCheck::StepOn);
-		assert_eq!(drag_check(&slider(40.0, 75.0, false), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(40.0, 75.0, false), false, false), DragCheck::Unread);
 		assert_eq!(drag_check(&slider(100.0, 0.0, true), false, false), DragCheck::Confirm);
 		// A native slider pressed and released within the tolerance of its
 		// value (a drag shorter than its step) need not change it; one
 		// released past it must.
-		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, false), DragCheck::Unread);
 		assert_eq!(drag_check(&slider(50.0, 51.5, true), false, false), DragCheck::Confirm);
 		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, true), DragCheck::StepOn);
 		// A knob grabbed off-centre and dragged back over its value moves it

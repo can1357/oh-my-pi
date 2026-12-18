@@ -30,6 +30,8 @@ export interface CompiledFamily {
 export interface CompiledRevisionPrefix {
 	prefix: string;
 	anywhere?: boolean;
+	/** A bare two-digit revision is separator-collapsed: `45` reads as `4.5`. */
+	collapsed?: boolean;
 }
 
 interface CompiledIdentityOverrideFields {
@@ -186,6 +188,8 @@ export interface CompiledDiscovery {
 	wrapperPrefixes: string[];
 	/** Synthetic namespace prefixes (`hf:`) stripped during canonical candidate expansion. */
 	syntheticPrefixes: string[];
+	/** Brand tokens in their canonical spelling; display names rewrite every case variant (`Glm`, `glm` → `GLM`). */
+	displayTokens: string[];
 }
 
 /** Compiled taxonomy: identity classes plus collapse/discovery vocabularies. */
@@ -349,6 +353,8 @@ export interface CompiledBehavior {
 	cursorParameters: CompiledCursorParameter[];
 	quotaTiers: CompiledQuotaRule[];
 	hostedDefaults: CompiledHostedDefault[];
+	/** Bare wire ids for Stencil Cloud's dedicated Spotlight endpoint, default first. */
+	spotlightModels: string[];
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
 	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];
@@ -357,8 +363,6 @@ export interface CompiledBehavior {
 	pricingPeers: CompiledPricingPeer[];
 	retryResetTimezones: CompiledRetryResetTimezone[];
 	retiredProviders: string[];
-	/** Hosts whose prefix caches benefit from a stable append-only conversation. */
-	appendOnlyContextProviders: string[];
 	referenceIsolatedProviders: string[];
 	/** Built-in model selector chains per agent role, keyed by role in declaration order. */
 	roleDefaults: Record<string, string[]>;
@@ -654,8 +658,8 @@ export interface CompiledAuthProvider {
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**
-	 * What every surface calls the provider once an account is linked (such as
-	 * "Acme Pro plan"); `name` stays the pre-sign-in `/login` label.
+	 * Overrides `name` on provider displays (such as "Acme Pro plan");
+	 * sign-in prompts for unlinked accounts still use `name`.
 	 */
 	connectedName?: string;
 	/**
@@ -776,6 +780,8 @@ export interface CompiledProvider {
 	baseUrlEnv?: string;
 	/** The runtime creates a model manager even without a valid API key. */
 	allowUnauthenticated?: boolean;
+	/** OpenAI-compatible usage.cost is the full USD charge, or excludes upstream BYOK spend. */
+	reportedCost?: "total" | "credits";
 	/** Successful runtime discovery replaces bundled provider models instead of merging. */
 	dynamicModelsAuthoritative?: boolean;
 	/** Generator backfills never copy reasoning/input/limits from same-id rows on other hosts. */

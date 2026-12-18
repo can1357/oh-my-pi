@@ -3,6 +3,7 @@ import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
@@ -25,11 +26,9 @@ import {
 	findActiveModelPreset,
 	formatModelPresetSwitch,
 	getModelPresetNames,
-	isCleanModelPresetSwitch,
 	isValidModelPresetName,
 	type ModelPresetSession,
-	modelPresetSaveOutcome,
-	saveModelPreset,
+	saveSessionModelPreset,
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
@@ -189,14 +188,13 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 				const legacyUltra = name === "fast" && arg === "ultra";
 				const ultra = name === "ultrafast" || legacyUltra;
 				const tier = legacyUltra ? "Ultrafast" : label;
-				const ultrafastEnabled = session.isUltrafastModeEnabled();
+				const model = session.model;
 				const enabled = speedTierEnabled(session, ultra);
 				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
 				if (enable === undefined) return undefined;
 				const applied = ultra
-					? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
+					? (!enable && (!model || serviceTierFamily(model) !== "openai")) || session.setUltrafastMode(enable)
 					: session.setFastMode(enable);
-				const model = session.model;
 				if (!applied) {
 					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
 					if (ultra && model && realizesServiceTierSetting("priority", model)) {
@@ -341,7 +339,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				const planFile = runtime.ctx.planModePlanFilePath;
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			if (runtime.ctx.goalModeEnabled) return "Plan: blocked by goal mode";
+			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
+			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
+			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
 			return "Plan: off";
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
@@ -363,10 +363,26 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		getTuiAutocompleteDescription: runtime => {
 			if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
 			if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
-			if (runtime.ctx.goalModeEnabled) return "Vibe: blocked by goal mode";
+			if (runtime.ctx.preciseModeEnabled) return "Vibe: blocked by precise mode";
+			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Vibe: blocked by goal mode";
 			return "Vibe: off";
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleVibeModeCommand(prompt, input)),
+	},
+	{
+		name: "precise",
+		icon: "precise",
+		description: "Toggle precise mode (auto-continues when Jev detects cut corners)",
+		inlineHint: "[prompt]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			if (runtime.ctx.preciseModeEnabled) return "Precise: on";
+			if (runtime.ctx.planModeEnabled) return "Precise: blocked by plan mode";
+			if (runtime.ctx.vibeModeEnabled) return "Precise: blocked by vibe mode";
+			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Precise: blocked by goal mode";
+			return "Precise: off";
+		},
+		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePreciseModeCommand(prompt, input)),
 	},
 	{
 		name: "goal",
@@ -385,6 +401,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
+			if (runtime.ctx.vibeModeEnabled) return "Goal: blocked by vibe mode";
+			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 		},
@@ -540,7 +558,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
-			`Skill listing: ${cfgSkillful.get(runtime.ctx.session.settings) ? "on" : "off"}`,
+			`Skill listing: ${cfgSkillful.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
 		...replyHandlers("Usage: /skillful [on|off|status]", async (args, session, _settings, tui) => {
 			const arg = args.trim().toLowerCase();
 			if (arg === "status") {
@@ -568,7 +586,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime =>
-			`Extended context: ${cfgExtendedContext.get(runtime.ctx.settings) ? "on" : "off"}`,
+			`Extended context: ${cfgExtendedContext.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
 		...replyHandlers("Usage: /extended-context [on|off|status]", (args, _session, settings) => {
 			const arg = args.trim().toLowerCase();
 			const current = cfgExtendedContext.get(settings);
@@ -698,12 +716,13 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "model",
 		description: "Save and switch model presets (role models + thinking level)",
 		acpDescription: "Manage model presets",
-		acpInputHint: "[list|save|switch|delete] [name]",
-		inlineHint: "[save|switch|delete|list] [name]",
+		acpInputHint: "[list|save|switch|clear|delete] [name]",
+		inlineHint: "[save|switch|clear|delete|list] [name]",
 		subcommands: subcommands({
 			list: "List saved presets",
 			save: ["Save the current role models and thinking level", "<name>"],
 			switch: ["Apply a saved preset", "<name>"],
+			clear: "Leave the current preset for the configured role models",
 			delete: ["Delete a saved preset", "<name>"],
 		}),
 		allowArgs: true,
@@ -729,10 +748,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					return;
 				}
 				const active = findActiveModelPreset(ctx.settings);
+				// Preset names never hold spaces or parentheses, so this entry cannot collide with one.
+				const options = ctx.settings.sessionModelPreset ? [...names, NO_PRESET_OPTION] : names;
 				// Opens on the preset in use; typing filters, as in the other pickers.
 				const picked = await ctx.showHookSelector(
 					"Switch to model preset",
-					names,
+					options,
 					{
 						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
 						searchable: true,
@@ -740,7 +761,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					{ kind: "user" },
 				);
 				if (picked === undefined) return;
-				args = `switch ${picked}`;
+				args = picked === NO_PRESET_OPTION ? "clear" : `switch ${picked}`;
 			}
 			const outcome = await runPresetsCommand(args, ctx.settings, ctx.session);
 			if (outcome.switched) {
@@ -853,6 +874,7 @@ function formatSamplingParameter(name: string, value: number | undefined): strin
 }
 
 const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name> to create one.";
+const NO_PRESET_OPTION = "(no preset: configured role models)";
 
 interface PresetsCommandOutcome {
 	message: string;
@@ -875,22 +897,34 @@ async function runPresetsCommand(
 		const names = getModelPresetNames(settings);
 		return { message: names.length > 0 ? `Model presets: ${names.join(", ")}` : NO_PRESETS_MESSAGE };
 	}
+	if (sub === "clear") {
+		if (name) return { message: "Usage: /modelpreset clear", usage: true };
+		const result = await applyModelPreset(settings, session, undefined);
+		return {
+			message: formatModelPresetSwitch(undefined, result),
+			failed: result.kind !== "switched",
+			switched: result.kind === "switched",
+			changedConfig: result.kind === "switched" || result.kind === "failed",
+		};
+	}
 	if (sub !== "save" && sub !== "switch" && sub !== "delete") {
-		return { message: "Usage: /modelpreset [list | save <name> | switch <name> | delete <name>]", usage: true };
+		return {
+			message: "Usage: /modelpreset [list | save <name> | switch <name> | clear | delete <name>]",
+			usage: true,
+		};
 	}
 	if (!name) return { message: `Usage: /modelpreset ${sub} <name>`, usage: true };
 	if (sub === "save") {
 		if (!isValidModelPresetName(name)) {
 			return { message: `Invalid preset name "${name}": use a letter, then letters, digits, - or _`, usage: true };
 		}
-		saveModelPreset(settings, name);
-		return { ...modelPresetSaveOutcome(settings, name), changedConfig: true };
+		return { ...saveSessionModelPreset(settings, session, name), changedConfig: true };
 	}
 	if (sub === "switch") {
 		const result = await applyModelPreset(settings, session, name);
 		return {
 			message: formatModelPresetSwitch(name, result),
-			failed: !isCleanModelPresetSwitch(result),
+			failed: result.kind !== "switched",
 			switched: result.kind === "switched",
 			changedConfig: result.kind === "switched" || result.kind === "failed",
 		};

@@ -1,4 +1,45 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { YieldItem } from "./task-details";
+
+/**
+ * Whether a recorded yield ends the run: a terminal yield, an abort, a section that completes a
+ * workpool batch, or any section once the last reminder has pinned `toolChoice` to `yield`
+ * (`forcedFinal`).
+ */
+export function endsRunOnYield(
+	item: { type?: unknown; complete?: unknown; status?: unknown } | undefined,
+	forcedFinal: boolean,
+): boolean {
+	const incremental = Array.isArray(item?.type) && item.type.length > 0;
+	return !incremental || forcedFinal || item?.complete === true || item?.status === "aborted";
+}
+
+/** Whether `value` is a `yield` `type`: a label (terminal) or a non-empty array of labels (incremental). */
+export function isYieldType(value: unknown): value is string | string[] {
+	return (
+		typeof value === "string" ||
+		(Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string"))
+	);
+}
+
+/**
+ * The item a `yield` call recorded, read from its result details: undefined unless they are a record
+ * with a `success` or `aborted` status. A `type` that is not a valid label or label list is dropped,
+ * which makes the item terminal.
+ */
+export function yieldItem(details: unknown): YieldItem | undefined {
+	if (!isRecord(details)) return undefined;
+	const status = details.status;
+	if (status !== "success" && status !== "aborted") return undefined;
+	return {
+		data: details.data,
+		status,
+		error: typeof details.error === "string" ? details.error : undefined,
+		type: isYieldType(details.type) ? details.type : undefined,
+		complete: details.complete === true ? true : undefined,
+		schemaOverridden: details.schemaOverridden === true ? true : undefined,
+	};
+}
 
 /**
  * Output-schema shape of each declared top-level property, keyed by incremental yield label.

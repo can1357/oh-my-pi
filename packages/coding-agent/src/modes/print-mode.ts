@@ -25,17 +25,15 @@ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/pa
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import { finalizeSubprocessOutput } from "../task/executor";
-import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
 import {
 	endedByDeliberateStop,
-	endsRunOnYield,
-	isYieldItem,
 	MAX_YIELD_TOOL_ERRORS,
 	remindUntilYield,
 	supersedesYield,
 	toolResultText,
 } from "../task/yield-driver";
+import { endsRunOnYield, yieldItem } from "../task/yield-sections";
 import { resetYieldTurnState } from "../tools/yield";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
@@ -312,7 +310,7 @@ async function runPrintModeCore(
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
 		refreshCommands: () => {},
-		reloadPlugins: () => Promise.resolve(),
+		reloadPlugins: () => session.refreshSkillsAndCommands(),
 		mcpManager,
 		reconnectMcpServer: mcpManager
 			? async (name, selected) => {
@@ -350,7 +348,7 @@ async function runPrintModeCore(
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
 	// `session.retry`). Commands whose hooks would be stubs
-	// (`/reload-plugins` and friends) stay undispatched, and so does
+	// (`/reload keep` and friends) stay undispatched, and so does
 	// `/stats`: its dashboard server is in-process (`Bun.serve` inside this
 	// one-shot run), so launching it would open a browser tab that dies with
 	// the process and report a success the run cannot deliver. Keeping the
@@ -433,7 +431,6 @@ async function runPrintModeCore(
 		yieldOutdated = false;
 		resetYieldTurnState(session.getToolByName("yield"));
 	};
-	const yieldHandler = subprocessToolRegistry.getHandler("yield");
 	/** Set once the model has had {@link MAX_YIELD_TOOL_ERRORS} yield calls in a row rejected; the run is stopped. */
 	let invalidYieldLoop: string | undefined;
 	let consecutiveYieldErrors = 0;
@@ -477,13 +474,8 @@ async function runPrintModeCore(
 				// A user-interrupt abort also folds a background result into context instead of waking a paid turn.
 				session.abort({ reason: USER_INTERRUPT_LABEL }).catch(() => {});
 			}
-			const item = yieldHandler?.extractData?.({
-				toolName: event.toolName,
-				toolCallId: event.toolCallId,
-				result: event.result,
-				isError: event.isError,
-			});
-			if (isYieldItem(item)) {
+			const item = event.isError ? undefined : yieldItem(event.result?.details);
+			if (item) {
 				const ends = endsRunOnYield(item, session.forcedFinalYield);
 				// The forced last reminder's yield ended the run: a section a later loop sends cannot replace it.
 				if (!ends && yielded && yieldedForced) return;

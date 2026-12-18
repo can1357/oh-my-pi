@@ -174,6 +174,11 @@ describe("buildModel", () => {
 		["Stealth: Claude Opus 4.6 (20% off)", "Claude Opus 4.6"],
 		["NousResearch: Hermes 2 Pro (retires Jun 5)", "Hermes 2 Pro"],
 		["Z.ai: GLM 5", "GLM 5"],
+		// Brand casing is canonical whatever the upstream spelling; letters on either side block it.
+		["Glm 5.3", "GLM 5.3"],
+		["zai-org/glm-4.6v", "zai-org/GLM-4.6v"],
+		["Glmx 1", "Glmx 1"],
+		["Minimax M2.5", "MiniMax M2.5"],
 		// Variant tags that map to distinct wire ids stay.
 		["Trinity Large Preview (free)", "Trinity Large Preview (free)"],
 		["Grok 4.1 Fast (Non-Reasoning)", "Grok 4.1 Fast (Non-Reasoning)"],
@@ -218,6 +223,7 @@ describe("buildModel", () => {
 	it.each<[string, string, Array<"text" | "image">]>([
 		["jev-latest", "typesafe", ["text", "image"]],
 		["jev-1.14.0", "typesafe", ["text", "image"]],
+		["jev-1.16.0", "typesafe", ["text", "image"]],
 		["jev-fast", "typesafe", ["text"]],
 		["jev-1.13", "typesafe", ["text"]],
 		["jev-latest", "unrelated-provider", ["text"]],
@@ -393,11 +399,6 @@ describe("resolved compat detection", () => {
 		// Fireworks "Fast" variants route through the router namespace (like Fire Pass).
 		[chatSpec({ ...hosts.fireworks, id: "kimi-k2.6-fast" }), { wireModelIdMode: "firepass" }],
 		[chatSpec(hosts.openrouter), { wireModelIdMode: "openrouter", ...thinkingHealer }],
-		// DeepSeek special tokens leak raw only from NVIDIA and DeepSeek hosts.
-		[chatSpec({ ...hosts.nvidia, id: "deepseek-ai/deepseek-v3.1" }), { stripDeepseekSpecialTokens: true }],
-		[chatSpec({ provider: "deepseek", id: "deepseek-chat" }), { stripDeepseekSpecialTokens: true }],
-		[chatSpec({ ...hosts.openrouter, id: "deepseek/deepseek-v3.1" }), { stripDeepseekSpecialTokens: false }],
-		[chatSpec({ ...hosts.nvidia, id: "meta/llama-3.1" }), { stripDeepseekSpecialTokens: false }],
 		// DeepSeek V4.1 Flash is image-text-to-text although its id carries no `vision` token.
 		[visionOn("vllm", "deepseek-v4.1-flash"), { stripImageInput: false }],
 		[chatSpec({ ...hosts.openrouter, id: "deepseek/deepseek-v4.1-flash", ...vision }), { stripImageInput: false }],
@@ -477,22 +478,32 @@ describe("resolved compat detection", () => {
 			chatSpec({ provider: "llama.cpp", id: "qwen3", baseUrl: loopback }),
 			{ streamIdleTimeoutMs: 300_000, replayReasoningContent: true, ...clamp },
 		],
-		// Official OpenAI never leaks markup; other hosts keep the healer, DeepSeek gets its DSML grammar anywhere.
+		// Official OpenAI never leaks markup; other hosts keep the healer. DeepSeek and Kimi K2 get their own
+		// grammar on any host: hosted gateways and first-party APIs leak it too.
 		[chatSpec({ provider: "openai", baseUrl: "https://api.openai.com.evil/v1" }), thinkingHealer],
 		[chatSpec({ ...hosts.moonshot, id: "kimi-k2" }), { streamMarkupHealingPattern: "kimi" }],
-		[chatSpec({ ...litellm, id: "deepseek/deepseek-chat" }), dsml],
+		// Moonshot and Ollama's own API serve the K2 template for every Kimi model, not only K2 ids.
+		[chatSpec({ ...hosts.moonshot, id: "kimi-k3" }), { streamMarkupHealingPattern: "kimi" }],
 		[
-			chatSpec({
-				provider: "nous",
-				id: "deepseek/deepseek-v4-flash-0731",
-				baseUrl: "https://inference-api.nousresearch.com/v1",
-			}),
-			dsml,
+			spec("ollama-chat", { provider: "ollama", id: "kimi-k3", baseUrl: loopback }),
+			{ streamMarkupHealingPattern: "kimi" },
 		],
+		[chatSpec({ ...hosts.openrouter, id: "moonshotai/kimi-k3" }), thinkingHealer],
+		[chatSpec({ provider: "deepseek", id: "deepseek-chat" }), dsml],
+		[chatSpec({ ...litellm, id: "deepseek/deepseek-chat" }), dsml],
 		[chatSpec({ provider: "llama.cpp", id: "deepseek-v4-flash", baseUrl: "http://192.168.1.20:8080/v1" }), dsml],
-		[chatSpec({ provider: "vllm", id: "deepseek-ai/DeepSeek-V4-Flash", baseUrl: "http://10.0.0.5:8000/v1" }), dsml],
 		[chatSpec({ id: "deepseek-v4-pro" }), dsml],
 		[chatSpec({ provider: "llama.cpp", id: "qwen3-coder", baseUrl: loopback }), thinkingHealer],
+		// Qwen's text calls are Ollama's template: its own API under any provider id, no other endpoint.
+		[
+			spec("ollama-chat", { provider: "my-ollama", id: "qwen3-coder:30b", baseUrl: loopback }),
+			{ streamMarkupHealingPattern: "qwen" },
+		],
+		[spec("ollama-chat", { provider: "my-ollama", id: "deepseek-r1:14b", baseUrl: loopback }), dsml],
+		[
+			spec("ollama-chat", { provider: "my-ollama", id: "kimi-k2", baseUrl: loopback }),
+			{ streamMarkupHealingPattern: "kimi" },
+		],
 		// Azure mirrors the Responses schema but is not the OpenAI host.
 		[spec("azure-openai-responses", { provider: "azure", baseUrl: "" }), { supportsObfuscationOptOut: false }],
 		[

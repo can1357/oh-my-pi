@@ -75,25 +75,6 @@ async fn after_inserts_literal_blank_lines_and_control_like_text() {
 }
 
 #[tokio::test]
-async fn trailing_end_patch_closes_a_wrapped_insert_instead_of_being_inserted() {
-	for closer in ["*** End Patch", "*** End Patch\n```\n", "*** End Patch\n\n"] {
-		let workspace = Workspace::new(EditMode::Sloppy);
-		workspace.write("a.txt", "  case 'a':\n  case 'b':\n");
-		let input =
-			format!("@@:begin\n@@:open a.txt\n@@:find\n  case 'b':\n@@:before\n    break;\n{closer}");
-		workspace
-			.apply_json(&json!({ "input": input }), &DiskWriter::default())
-			.await
-			.expect("wrapped insertion");
-		assert_eq!(
-			workspace.read("a.txt").unwrap(),
-			"  case 'a':\n    break;\n  case 'b':\n",
-			"{closer:?}"
-		);
-	}
-}
-
-#[tokio::test]
 async fn a_non_header_end_line_in_a_find_is_file_text() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "a\n*** End\nb\n");
@@ -270,6 +251,7 @@ async fn after_rejects_empty_actions_and_missing_anchors_without_writing() {
 	for input in [
 		after_payload("anchor", ""),
 		after_payload("", "added\n"),
+		after_payload("anchor", "@@:find\nanchor\n@@:rep\nchanged\n"),
 		"@@:open a.txt\n@@:after\nadded\n".to_owned(),
 	] {
 		let workspace = Workspace::new(EditMode::Sloppy);
@@ -282,6 +264,23 @@ async fn after_rejects_empty_actions_and_missing_anchors_without_writing() {
 		assert!(writer.requests.lock().is_empty());
 		assert_eq!(workspace.read("a.txt").unwrap(), "anchor\n");
 	}
+}
+
+/// The grammar lets a payload stop inside a find body so constrained decoding
+/// cannot be trapped there; the parser must turn that stop into feedback.
+#[tokio::test]
+async fn trailing_find_without_action_is_rejected_without_writing() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "anchor\n");
+	let writer = DiskWriter::default();
+	let error = workspace
+		.apply_raw("@@:open a.txt\n@@:find\nanchor\n", &writer)
+		.await
+		.expect_err("a find without an action edits nothing");
+	assert_eq!(error.kind(), "parse", "{error}");
+	assert!(error.to_string().contains("@@:rep"), "{error}");
+	assert!(writer.requests.lock().is_empty());
+	assert_eq!(workspace.read("a.txt").unwrap(), "anchor\n");
 }
 
 #[tokio::test]
