@@ -5,16 +5,21 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createRoot, jsx, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
+import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { startProcessDriver } from "@oh-my-pi/pi-tui/testing/process-driver";
+import { loadThemeJsonSync, loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
+import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { getSegmentGalleryEntries } from "../../../src/cli/gallery-fixtures/segments";
 import type { StatusLineSegmentId } from "../../../src/config/status-line-schema";
 import type { StatusFacts, StatusPlacement } from "../../../src/ui/status/facts";
 import { createStatusLine, StatusLine, statusSegs } from "../../../src/ui/status/status-line";
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
+import { readRgba } from "../../../src/utils/image-resize";
 import type { StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
 import { stagedSuite } from "./corpus-suite";
 import { corpusStatusFacts } from "./fixture";
@@ -62,6 +67,124 @@ describe("status segment gallery", () => {
 	test("shows extension statuses only in the isolated segment", async () => {
 		const { symbols } = loadThemeSync("dark", { symbolPreset: "nerd" });
 		expect(await rows("status", 0, "nerd")).toEqual([`Indexer ready${symbols.symbol("sep.dot")}Tests passing`]);
+	});
+});
+
+describe("working spinner beside the elapsed time", () => {
+	async function workingBar(
+		env: Record<string, string | undefined>,
+		theme = loadThemeSync("dark", { symbolPreset: "unicode" }),
+	) {
+		const { driver } = await startProcessDriver({ env }, "\x1b[6;34;16t");
+		const paint = staticEnvironment(theme, {
+			images: driverImages(driver.images, () => driver.capabilities),
+			spinnerInterval: 80,
+		});
+		return createRoot(dispose => {
+			const { preview } = createStatusLine({
+				settings: () => ({ preset: "custom", leftSegments: ["pi"], rightSegments: [], sessionAccent: false }),
+				facts: () => ({ ...corpusStatusFacts(), turnStartedAt: 4000, profile: "work" }),
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			return {
+				frames: theme.symbols.activityFrames,
+				frame(index: number) {
+					paint.setNow(16000 + index * 80);
+					const { rows } = paintNode(paint, bar, 40);
+					const { uploads, commands } = driver.images.takeSequences("main", rows);
+					return { text: Bun.stripANSI(rows[0]!).trim(), sent: uploads + commands };
+				},
+				async stop() {
+					dispose();
+					await driver.stop();
+				},
+			};
+		});
+	}
+
+	async function decodeSheet(sent: string) {
+		const png = /\x1b_Ga=t,[^;]*;([^\x1b]+)/.exec(sent)![1]!;
+		const sheet = await readRgba(new Bun.Image(Buffer.from(png, "base64")));
+		if (!sheet) throw new Error("Could not decode the spinner");
+		return sheet;
+	}
+
+	test("Ghostty moves the original three-row sweep down without stretching or reuploading it", async () => {
+		const bar = await workingBar({ TERM_PROGRAM: "ghostty" });
+		try {
+			const first = bar.frame(0);
+			expect(first.text).toStartWith(KITTY_PLACEHOLDER);
+			expect(first.text).toEndWith("-work 12s");
+			const sheet = await decodeSheet(first.sent);
+			expect(sheet.width).toBe(16);
+			expect(sheet.height).toBe(34 * bar.frames.length);
+			// At 16×34 Ghostty draws 4×4 dots every 8 px. The sweep should have 7 px of padding on both sides.
+			const alpha = sheet.pixels.filter((_, i) => i % 4 === 3);
+			for (const [i, glyph] of bar.frames.entries()) {
+				const expected = new Uint8Array(34 * 16);
+				let bit = 1;
+				for (const x of [2, 10]) {
+					for (const y of [7, 15, 23]) {
+						if (glyph.charCodeAt(0) & bit) {
+							for (let row = y; row < y + 4; row++) expected.fill(255, row * 16 + x, row * 16 + x + 4);
+						}
+						bit <<= 1;
+					}
+				}
+				expect(alpha.subarray(i * expected.length, (i + 1) * expected.length)).toEqual(expected);
+			}
+			const next = bar.frame(1);
+			expect(next.text).not.toBe(first.text);
+			expect(next.sent).toBe("");
+		} finally {
+			await bar.stop();
+		}
+	});
+
+	test("a custom sweep on the bottom two rows moves up as a unit, retaining blank frames and the theme tint", async () => {
+		const dark = loadThemeJsonSync("dark");
+		const theme = createTheme({
+			...dark,
+			colors: { ...dark.colors, accent: "#abc" },
+			symbols: { spinnerFrames: { activity: ["⠄", "⢀", "⠀", "⡀"] } },
+		});
+		const bar = await workingBar({ TERM_PROGRAM: "ghostty" }, theme);
+		try {
+			const { pixels } = await decodeSheet(bar.frame(0).sent);
+			// The two rows span 12 px, leaving 11 px on each side. Each frame keeps its own side and height.
+			const expected = new Uint8Array(4 * 16 * 34 * 4);
+			for (const [frame, x, y] of [
+				[0, 2, 11],
+				[1, 10, 19],
+				[3, 2, 19],
+			] as const) {
+				for (let row = y; row < y + 4; row++) {
+					for (let col = x; col < x + 4; col++) {
+						expected.set([170, 187, 204, 255], ((frame * 34 + row) * 16 + col) * 4);
+					}
+				}
+			}
+			expect(pixels).toEqual(expected);
+		} finally {
+			await bar.stop();
+		}
+	});
+
+	test.each([
+		{ KITTY_WINDOW_ID: "1" },
+		{ TERM_PROGRAM: "ghostty", PI_NO_KITTY_PLACEHOLDERS: "1" },
+		{ TERM_PROGRAM: "ghostty", PI_FORCE_IMAGE_PROTOCOL: "off" },
+		{ TERM_PROGRAM: "ghostty", TMUX: "1", PI_FORCE_IMAGE_PROTOCOL: "kitty" },
+	])("keeps every text frame and sends no graphics with %j", async env => {
+		const bar = await workingBar(env);
+		try {
+			for (const [i, glyph] of bar.frames.entries()) {
+				expect(bar.frame(i)).toEqual({ text: `${glyph}-work 12s`, sent: "" });
+			}
+		} finally {
+			await bar.stop();
+		}
 	});
 });
 

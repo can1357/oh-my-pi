@@ -20,6 +20,7 @@ const PRESETS: Readonly<Record<SymbolPreset, SymbolTable>> = {
 const SPINNERS: Readonly<
 	Record<SymbolPreset, { readonly status: readonly string[]; readonly activity: readonly string[] }>
 > = SYMBOL_DATA.spinners;
+
 /** Language / file-type name → `lang.*` key suffix. */
 const LANGUAGES: Readonly<Record<string, string>> = SYMBOL_DATA.languages;
 /** Slash-command icon names that reuse an `icon.*` glyph. */

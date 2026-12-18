@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Braille spinners in Ghostty now center the whole animation, preserving dot spacing and movement between frames.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

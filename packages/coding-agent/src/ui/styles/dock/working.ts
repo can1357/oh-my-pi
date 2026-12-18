@@ -11,7 +11,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
-import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { type ShimmerMode, type ShimmerTiers, shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
@@ -139,9 +139,7 @@ function paintWorking(node: UiNode, cx: PaintContext): Block {
 	let lead: string;
 	let text: string;
 	if (term.look === "maintenance") {
-		const frames = theme.symbols.spinnerFrames;
-		const frame = frames.length === 0 ? "" : frames[spinnerIndex(cx, frames.length)]!;
-		lead = theme.fg(term.tone, frame);
+		lead = theme.fg(term.tone, spinnerFrame(cx, "dots", term.tone));
 		text = theme.fg("muted", message);
 	} else {
 		lead = workingLead(theme, term.key, term.accent?.dim);

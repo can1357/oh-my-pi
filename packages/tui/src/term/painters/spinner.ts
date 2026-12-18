@@ -4,6 +4,7 @@
  * tick repaint it; a still cadence (0) draws the first frame.
  */
 import type { TspSpinnerProps, TspTone } from "@oh-my-pi/pi-wire";
+import { TONE_COLORS } from "../../theme/theme";
 import { definePainter, type PaintContext } from "../paint";
 import { lineBlock } from "./badge";
 import { styledText } from "./layout";
@@ -25,16 +26,34 @@ export function spinnerIndex(cx: PaintContext, count: number): number {
 	return Math.floor(cx.now() / interval) % count;
 }
 
-/** The spinner frame shown at the current clock (the theme's status frames by default). */
-export function spinnerFrame(cx: PaintContext, style?: TspSpinnerProps["style"]): string {
-	const frames = (style && SPINNER_STYLES[style]) || cx.theme.symbols.spinnerFrames;
+/**
+ * The spinner cell, ready for the caller's usual text styling. A pixel renderer needs the
+ * foreground up front. Views with their own clock can supply a tick instead of reading ours.
+ */
+export function spinnerFrame(
+	cx: PaintContext,
+	style: TspSpinnerProps["style"] | "activity" = "dots",
+	color = "accent",
+	tick?: number,
+): string {
+	const frames =
+		style === "activity"
+			? cx.theme.symbols.activityFrames
+			: (SPINNER_STYLES[style] ?? cx.theme.symbols.spinnerFrames);
 	if (frames.length === 0) return "";
-	return frames[spinnerIndex(cx, frames.length)]!;
+	const index = tick === undefined ? spinnerIndex(cx, frames.length) : tick % frames.length;
+	const glyph = frames[index]!;
+	const render = cx.images?.braille;
+	// A placeholder names its image with a 24-bit foreground; keep plain and palette output as text.
+	if (!render || cx.theme.depth !== "truecolor") return glyph;
+	const hex = color.startsWith("#") ? color : cx.theme.hex(TONE_COLORS[color] ?? color);
+	return render(frames, index, hex) ?? glyph;
 }
 
 definePainter("spinner", (node, cx) => {
 	const props = node.props() as TspSpinnerProps & { tone?: TspTone };
-	const frame = cx.theme.style(props.tone ?? "accent", spinnerFrame(cx, props.style));
+	const tone = props.tone ?? "accent";
+	const frame = cx.theme.style(tone, spinnerFrame(cx, props.style, tone));
 	const label = styledText(cx.theme, props.label);
 	return lineBlock(label ? `${frame} ${label}` : frame, cx);
 });

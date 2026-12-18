@@ -45,6 +45,7 @@ import { type BlobFiles, blobFiles, blobId, getBlob } from "../../native/blobs";
 import { type Accessor, batch, getOwner, onCleanup, type Signal, signal } from "../../reactive";
 import { truncate, visibleWidth } from "../../text/width";
 import { anchoredRows, RESERVED_ROW, reservedRows } from "./anchor";
+import { brailleCycle, brailleSheet } from "./braille";
 import { DEFAULT_CELL, fitImage, type ImageBounds, type ImageBox, layoutCell } from "./fit";
 import { itermImage } from "./iterm";
 import {
@@ -108,6 +109,8 @@ export interface TerminalImagesOptions {
 	readonly capabilities: Accessor<TerminalCapabilities>;
 	/** Kitty Unicode placeholders usable (see `kittyPlaceholdersSupported`); read reactively. Default off. */
 	readonly placeholders?: Accessor<boolean>;
+	/** The terminal draws Braille on a fixed four-row grid rather than with a font. */
+	readonly centerBraille?: boolean;
 	/** Images drawn at once; 0 or less: unlimited. Default {@link DEFAULT_IMAGE_BUDGET}. */
 	readonly budget?: number;
 	/** SIXEL encoder. Default: `@oh-my-pi/pi-natives` off-thread encoder. */
@@ -161,6 +164,8 @@ interface Entry {
 	readonly held: Set<Screen>;
 	/** Kitty placement-id slots by cell box (`CxR`); a slot owns a range of placement ids. */
 	readonly slots: Map<string, number>;
+	/** One placeholder per animation frame. UI sprites stay outside the transcript budget and retire with their painter. */
+	sprite?: readonly string[];
 	/** Kitty: virtual placements each screen's store holds, by slot. */
 	readonly virtual: Record<Screen, Set<number>>;
 	/** Kitty: the PNG conversion of a non-PNG source (undefined while running, null when it failed). */
@@ -180,6 +185,8 @@ const ID_RANGE = 0x10_0000;
 
 /** Inline images of one terminal: rows for painters, transmit/delete sequences for the writer, the budget. */
 export class TerminalImages {
+	/** Optional one-cell animation renderer. Undefined results keep the original text glyph. */
+	readonly braille?: (frames: readonly string[], index: number, color: string) => string | undefined;
 	readonly #capabilities: Accessor<TerminalCapabilities>;
 	readonly #placeholders: Accessor<boolean>;
 	readonly #encodeSixel: SixelEncoder;
@@ -204,6 +211,7 @@ export class TerminalImages {
 	constructor(options: TerminalImagesOptions) {
 		this.#capabilities = options.capabilities;
 		this.#placeholders = options.placeholders ?? (() => false);
+		if (options.centerBraille) this.braille = this.#braille.bind(this);
 		this.#encodeSixel = options.encodeSixel ?? encodeSixelAsync;
 		this.#convertPng = options.convertPng ?? bunPng;
 		this.#kittyReady = options.kittyReady ?? (() => true);
@@ -225,6 +233,31 @@ export class TerminalImages {
 		if (budget === this.#budget) return;
 		this.#budget = budget;
 		this.#dirty = true;
+	}
+
+	/** One sheet per cycle, cell size and tint. Repaints only retain it and select a row. */
+	#braille(frames: readonly string[], index: number, color: string): string | undefined {
+		if (!kittyPlaceholdersFit(1, frames.length)) return undefined;
+		const cycle = brailleCycle(frames);
+		if (!cycle) return undefined;
+		const caps = this.#capabilities();
+		const cell = caps.cell;
+		if (caps.images !== "kitty" || !cell || caps.multiplexer || !this.#placeholders() || !this.#kittyReady())
+			return undefined;
+		// Bound the RGBA allocation to 1 MiB, even for untrusted cell reports and theme frames.
+		const { w, h } = cell;
+		if (w < 4 || h < 8 || w * h * frames.length > 256 * 1024) return undefined;
+		const key = `braille:${w}x${h}:${color}:${cycle.glyphs}`;
+		const cached = this.#entries.get(key);
+		if (cached?.sprite) {
+			this.#retain(cached);
+			return cached.sprite[index];
+		}
+		const entry = this.#acquire(brailleSheet(key, cell, cycle, color));
+		const box = { columns: 1, rows: frames.length };
+		const placement = this.#slot(entry, box) + 1;
+		entry.sprite = kittyPlaceholderRows({ id: entry.id, placement, ...box });
+		return entry.sprite[index];
 	}
 
 	/**
@@ -309,7 +342,9 @@ export class TerminalImages {
 	settle(): boolean {
 		if (!this.#dirty) return false;
 		this.#dirty = false;
-		const referenced = [...this.#entries.values()].filter(entry => entry.refs > 0).sort((a, b) => b.seq - a.seq);
+		const referenced = [...this.#entries.values()]
+			.filter(entry => entry.refs > 0 && !entry.sprite)
+			.sort((a, b) => b.seq - a.seq);
 		// iTerm2 images are part of the text grid and leave with the scrollback: nothing to free, so never demote them.
 		const budget = this.#capabilities().images === "iterm" ? 0 : this.#budget;
 		let changed = false;
@@ -480,14 +515,17 @@ export class TerminalImages {
 			entry.file = undefined;
 		}
 		entry.source = source;
-		entry.refs++;
-		this.#dirty = true;
-		const held = entry;
-		onCleanup(() => {
-			held.refs--;
-			this.#dirty = true;
-		});
+		this.#retain(entry);
 		return entry;
+	}
+
+	#retain(entry: Entry): void {
+		entry.refs++;
+		if (!entry.sprite) this.#dirty = true;
+		onCleanup(() => {
+			entry.refs--;
+			if (!entry.sprite) this.#dirty = true;
+		});
 	}
 
 	#allocateId(): number {
@@ -499,7 +537,7 @@ export class TerminalImages {
 		}
 	}
 
-	#slot(entry: Entry, box: ImageBox): number {
+	#slot(entry: Entry, box: Pick<ImageBox, "columns" | "rows">): number {
 		const key = `${box.columns}x${box.rows}`;
 		let slot = entry.slots.get(key);
 		if (slot === undefined) {
@@ -615,9 +653,13 @@ export class TerminalImages {
 
 	/** Free the oldest kitty images not drawn now until at most `budget` stay resident (deletes are queued). */
 	#trimResidents(ordered: readonly Entry[], multiplexer: TerminalCapabilities["multiplexer"]): void {
-		if (this.#budget <= 0) return;
 		let resident = 0;
-		for (const entry of ordered) if (entry.held.size > 0) resident++;
+		for (const entry of ordered) {
+			if (entry.held.size === 0) continue;
+			if (!entry.sprite) resident++;
+			else if (entry.refs === 0) this.#free(entry, multiplexer);
+		}
+		if (this.#budget <= 0) return;
 		for (const entry of ordered) {
 			if (resident <= this.#budget) break;
 			if (entry.held.size === 0 || (entry.refs > 0 && entry.live.peek())) continue;

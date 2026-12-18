@@ -3,8 +3,6 @@
  * key glyphs and plain text of TSP spans.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspKbdProps, TspSpan, TspText, TspTextProps } from "@oh-my-pi/pi-wire";
@@ -106,13 +104,6 @@ export function hintText(hints: UiNode, separator = "  "): string {
 		parts.push(keys && label ? `${keys} ${label}` : keys || label);
 	}
 	return parts.join(separator);
-}
-
-/** The activity spinner frame (`⠋⠙⠹…`) at the paint clock. */
-export function activityFrame(cx: PaintContext): string {
-	const frames = cx.theme.symbols.activityFrames;
-	if (frames.length === 0) return "";
-	return frames[spinnerIndex(cx, frames.length)]!;
 }
 
 /**

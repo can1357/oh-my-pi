@@ -13,7 +13,7 @@
  */
 import type { HistoryRowMark } from "../driver/contract";
 import type { CellSize } from "../driver/images/fit";
-import type { ImageRequest, ImageRows, ImageSource } from "../driver/images/store";
+import type { ImageRequest, ImageRows, ImageSource, TerminalImages } from "../driver/images/store";
 import type { UiKind, UiNode } from "../node";
 import { type Accessor, computed, createRoot, signal } from "../reactive";
 import type { Theme } from "../theme/contract";
@@ -160,6 +160,8 @@ export interface PaintContext {
  * image referenced while that block is cached.
  */
 export interface PaintImages {
+	/** A centered Braille cell, when the terminal needs and supports it. */
+	readonly braille?: TerminalImages["braille"];
 	rows(source: ImageSource, request: ImageRequest): ImageRows;
 	/**
 	 * The cell images are laid out in, in pixels: the terminal's cell as it
