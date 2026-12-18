@@ -128,9 +128,10 @@ import {
 	type SessionViewState,
 	applyWirePatch,
 	meteredDelta,
+	rebuildToolUpdate,
 	type TokenRateUpdate,
 	toWireData,
-	type WireStreamUpdate,
+	type WireSessionEvent,
 } from "./session-mirror";
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
@@ -320,7 +321,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
-	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+	/** Streaming assistant message the last forwarded event carried; the next delta patches it. */
 	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
@@ -1062,7 +1063,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: dispatch one forwarded event to subscribers. */
-	applyEvent(forwarded: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined): void {
+	applyEvent(forwarded: WireSessionEvent, tokenRate: TokenRateUpdate | undefined): void {
 		if (this.#closed !== undefined) return;
 		const event = this.#rebuildEvent(forwarded);
 		this.#trackEvent(event, tokenRate);
@@ -1136,7 +1137,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
-	#rebuildEvent(forwarded: AgentSessionEvent | WireStreamUpdate): AgentSessionEvent {
+	#rebuildEvent(forwarded: WireSessionEvent): AgentSessionEvent {
+		if ("toolPatch" in forwarded) return rebuildToolUpdate(this.#activeUpdates, forwarded);
 		if ("patch" in forwarded) {
 			const message = applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage;
 			this.#streamBase = message;

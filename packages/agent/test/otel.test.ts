@@ -378,6 +378,35 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(events[0]?.headers).toBeUndefined();
 	});
 
+	it("labels Stencil cost and usage by the served tier, not the requested maximum", async () => {
+		const { events, onChatUsage } = collectUsage();
+		const priced: CostEstimatorContext["serviceTier"][] = [];
+		for (const served of ["priority", "default", undefined] as const) {
+			await run(
+				[{ content: ["ok"] }],
+				{
+					serviceTier: "ultrafast",
+					telemetry: {
+						onChatUsage,
+						costEstimator: input => {
+							priced.push(input.serviceTier);
+							return { usd: 0 };
+						},
+					},
+				},
+				{
+					model: { id: "openai/gpt-6.2-sol", provider: "stencil" },
+					stream: relay(event => {
+						if (event.type === "done") event.message.serviceTier = served;
+						return event;
+					}),
+				},
+			);
+		}
+		expect(priced).toEqual(["priority", "default", undefined]);
+		expect(events.map(event => event.serviceTier)).toEqual(priced);
+	});
+
 	it("gives costEstimator the request's computed cost and the requested model's registry ids", async () => {
 		let seen: CostEstimatorContext | undefined;
 		const usage = {
