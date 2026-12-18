@@ -558,10 +558,9 @@ export class Composer {
 		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
-	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
-	#insertedPrediction: string | undefined;
-	/** The open popup lists predictions (accepting replaces the whole draft). */
-	#predictionPopup = false;
+	/** Keep the typed prefix when switching between matching alternatives after insertion. */
+	#insertedPrediction?: { choices: readonly string[]; index: number; prefix: string; revision: number };
+	#predictionPopup?: { choices: readonly string[]; prefix: string };
 
 	readonly #completion: Signal<Completion | null> = signal<Completion | null>(null);
 	#completionRequest: AbortController | undefined;
@@ -1571,37 +1570,71 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
+	readonly #offer = computed(() => {
+		const source = this.#predictions();
+		const choices = source?.choices();
+		if (source && choices?.length) return { source, choices };
+	});
+
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
-	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
-		const choices = this.#predictions()?.choices();
-		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
+	readonly #shownPrediction = computed(() => {
+		const offer = this.#offer();
+		if (!offer || this.#completion() !== null || this.#hasSelection()) return;
+		const { choices } = offer;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
-		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
-		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
+		if (this.#insertedPrediction?.choices === choices && this.#insertedPrediction.revision === this.#revision)
+			return undefined;
+		// Slice before folding: a lowercase mapping can change the number of UTF-16 code units.
+		const folded = typed.toLowerCase();
+		const index = choices.findIndex(
+			choice => typed.length < choice.length && choice.slice(0, typed.length).toLowerCase() === folded,
+		);
+		return index < 0 ? undefined : { offer, index, suffix: choices[index]!.slice(typed.length) };
 	});
 
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
 		const shown = this.#shownPrediction();
 		if (!shown) return false;
-		this.#insert(shown.suffix);
-		this.#insertedPrediction = this.#text();
-		this.#predictions.peek()?.accepted(shown.index);
+		const { source, choices } = shown.offer;
+		const prefix = this.#text();
+		batch(() => {
+			this.#insert(shown.suffix);
+			this.#insertedPrediction = { choices, index: shown.index, prefix, revision: this.#revision };
+		});
+		source.accepted(shown.index);
 		return true;
 	}
 
+	readonly #alternatives = computed(() => {
+		const choices = this.#offer()?.choices;
+		const typed = this.#text();
+		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return;
+		const inserted = this.#insertedPrediction;
+		if (inserted?.choices === choices && inserted.revision === this.#revision) return inserted;
+		const folded = typed.toLowerCase();
+		const exact = choices.indexOf(typed);
+		const index = exact >= 0 ? exact : choices.findIndex(choice => choice.toLowerCase() === folded);
+		if (index >= 0) return { choices, index, prefix: typed };
+	});
+
 	/** Over a draft equal to one of two or more predictions: list them all, that one selected. */
 	#listPredictions(): boolean {
-		const choices = this.#predictions.peek()?.choices();
-		const typed = this.#text();
-		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return false;
-		const index = choices.indexOf(typed);
-		if (index < 0) return false;
+		const alternatives = this.#alternatives();
+		if (!alternatives) return false;
+		const { choices, prefix, index } = alternatives;
+		const folded = prefix.toLowerCase();
 		this.#closeCompletion();
-		this.#predictionPopup = true;
-		this.#completion.set({ items: choices.map(value => ({ value, label: value })), prefix: "", selected: index });
+		this.#predictionPopup = alternatives;
+		this.#completion.set({
+			items: choices.map(value => ({
+				value,
+				label: value.slice(0, prefix.length).toLowerCase() === folded ? prefix + value.slice(prefix.length) : value,
+			})),
+			prefix: "",
+			selected: index,
+		});
 		return true;
 	}
 
@@ -1667,11 +1700,10 @@ export class Composer {
 		if (open) return this.#predictionPopup || this.#replacing ? undefined : open.items[open.selected]?.hint;
 		const prediction = this.#shownPrediction();
 		if (prediction) return prediction.suffix;
-		const choices = this.#predictions()?.choices();
-		const typed = this.#text();
-		if (choices && choices.length > 1 && !this.#hasSelection() && !typed.includes("\n") && choices.includes(typed)) {
+		const alternatives = this.#alternatives();
+		if (alternatives && !this.#hasSelection()) {
 			const tab = actionKey("tui.input.tab");
-			if (tab) return ` ${tab} ${choices.length - 1} more`;
+			if (tab) return ` ${tab} ${alternatives.choices.length - 1} more`;
 		}
 		const provider = this.#autocomplete;
 		const hint = provider?.getInlineHint && untrack(() => provider.getInlineHint!(at.lines, at.line, at.col));
@@ -2068,7 +2100,7 @@ export class Composer {
 	// ─── Completion ─────────────────────────────────────────────────────────
 
 	#closeCompletion(): void {
-		this.#predictionPopup = false;
+		this.#predictionPopup = undefined;
 		this.#replacing = undefined;
 		this.#completionRequest?.abort();
 		this.#completionRequest = undefined;
@@ -2309,11 +2341,16 @@ export class Composer {
 			return;
 		}
 		if (this.#predictionPopup) {
+			const { choices, prefix } = this.#predictionPopup;
+			const offer = this.#offer();
 			this.#closeCompletion();
-			this.#change(0, this.#text().length, value, value.length, "edit");
-			this.#insertedPrediction = value;
-			const rank = this.#predictions.peek()?.choices()?.indexOf(value) ?? -1;
-			if (rank >= 0) this.#predictions.peek()?.accepted(rank);
+			if (offer?.choices !== choices) return;
+			const text = item.label ?? value;
+			batch(() => {
+				this.#change(0, this.#text().length, text, text.length, "edit");
+				this.#insertedPrediction = { choices, index, prefix, revision: this.#revision };
+			});
+			offer.source.accepted(index);
 			return;
 		}
 		const provider = this.#autocomplete;

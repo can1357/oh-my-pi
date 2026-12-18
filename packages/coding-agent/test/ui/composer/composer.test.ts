@@ -163,6 +163,30 @@ describe("raw field selection", () => {
 	});
 });
 
+describe("prediction capitalization", () => {
+	test("keeps the typed prefix through insertion and switching alternatives, retaining original ranks", () => {
+		const { composer, type } = make({ text: "FiX" });
+		const accepted: number[] = [];
+		const choices = ["fix tests", "FIX lint", "ship it"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: index => accepted.push(index) });
+		expect(rows(composer).join("")).toContain(" tests");
+		type("\t");
+		expect(composer.text()).toBe("FiX tests");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("FiX lint");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("ship it");
+		expect(accepted).toEqual([0, 1, 2]);
+	});
+
+	test("inserts just the suffix with Right even when folding expands the prefix", () => {
+		const { composer, type } = make({ text: "İD" });
+		composer.setPredictions({ choices: () => ["İd lookup"], shown() {}, accepted() {} });
+		type("\x1b[C");
+		expect(composer.text()).toBe("İD lookup");
+	});
+});
+
 describe("extension hooks", () => {
 	test("key handlers run before the composer's bindings", () => {
 		const { composer, type } = make();

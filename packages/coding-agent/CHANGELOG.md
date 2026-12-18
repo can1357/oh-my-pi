@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep your capitalization when you type the start of a composer prediction and accept it or choose another matching suggestion.
+
 ## [19.8.1] - 2026-12-18
 
 ### Changed
