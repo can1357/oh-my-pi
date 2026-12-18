@@ -204,6 +204,11 @@ def test_task_timeout_hard_grace_env_parses(monkeypatch: pytest.MonkeyPatch, env
     assert cfg.task_timeout_hard_grace_seconds == 12.5
 
 
+def test_max_event_history_default_is_50000(env: dict[str, str]) -> None:
+    cfg = Settings()  # type: ignore[call-arg]
+    assert cfg.max_event_history == 50_000
+
+
 def test_max_event_history_env_overrides(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
     monkeypatch.setenv("ROBOMP_MAX_EVENT_HISTORY", "500000")
     reset_settings_cache()
