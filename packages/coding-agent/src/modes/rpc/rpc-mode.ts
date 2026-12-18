@@ -92,7 +92,7 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
+import { cfgBtwInject, cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
@@ -3307,7 +3307,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "btw": {
-				const record = await btw.ask(command.question, command.recordId, command.inject === true);
+				const record = await btw.ask(
+					command.question,
+					command.recordId,
+					typeof command.inject === "boolean" ? command.inject : cfgBtwInject.get(session.settings),
+				);
 				return success(id, "btw", { record });
 			}
 

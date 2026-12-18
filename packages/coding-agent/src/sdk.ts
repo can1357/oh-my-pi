@@ -1795,6 +1795,7 @@ const CAPTURE_ADVERTISED_KEYS = [
 	"customWireName",
 	"native",
 	"examples",
+	"editPayload",
 	"label",
 	"hidden",
 	"loadMode",

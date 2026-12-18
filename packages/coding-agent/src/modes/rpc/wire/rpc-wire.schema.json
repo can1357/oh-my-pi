@@ -7793,7 +7793,7 @@
 				},
 				"inject": {
 					"type": "boolean",
-					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn."
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
 				}
 			},
 			"required": [
