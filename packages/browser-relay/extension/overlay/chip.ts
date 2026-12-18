@@ -59,8 +59,14 @@ export function nameInput(gesture: Gesture, input: OverlayInput): { gesture: Ges
 		case "press":
 			return { gesture: { pressedAt: { x: input.x, y: input.y }, dragging: false }, verb: "Clicking" };
 		case "move": {
+			// A move sent with no button down ends the press even when its release went undrawn (omp releases a
+			// cancelled press off-page); one with a button down whose press went unseen is already a drag.
+			if (input.buttons === 0) return { gesture: NO_GESTURE, verb: "Moving" };
 			const { pressedAt } = gesture;
-			if (!pressedAt) return { gesture, verb: "Moving" };
+			if (!pressedAt) {
+				if (input.buttons === undefined) return { gesture, verb: "Moving" };
+				return { gesture: { pressedAt: { x: input.x, y: input.y }, dragging: true }, verb: "Dragging" };
+			}
 			const dragging =
 				gesture.dragging || Math.hypot(input.x - pressedAt.x, input.y - pressedAt.y) > DRAG_SLOP;
 			return { gesture: { pressedAt, dragging }, verb: dragging ? "Dragging" : "Clicking" };
