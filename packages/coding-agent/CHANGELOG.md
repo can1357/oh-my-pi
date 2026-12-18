@@ -5,6 +5,7 @@
 ### Added
 
 - Set `terminal.programResumeMode` to `resume` to reopen a session after a terminal restart without continuing interrupted work. The default remains `restore` ([#23079](https://github.com/can1357/oh-my-pi/pull/23079) by [@piqusy](https://github.com/piqusy)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
