@@ -2,7 +2,11 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
+import {
+	LiveSessionController,
+	type LiveSessionControllerOptions,
+	type LiveTranscript,
+} from "@oh-my-pi/pi-coding-agent/live/controller";
 import { OUTPUT_RELEASE_MS } from "@oh-my-pi/pi-coding-agent/live/output-activity";
 import { cfgLiveIdleStopMinutes } from "@oh-my-pi/pi-coding-agent/live/settings";
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
@@ -72,6 +76,7 @@ async function startCall(
 	const sent: SentMessage[] = [];
 	const delegated: AgentMessage[] = [];
 	const controlCalls: string[] = [];
+	const transcripts: (LiveTranscript | undefined)[] = [];
 	let busy = false;
 	let runActive = false;
 	const awaitedSends: { count: number; resolve: () => void }[] = [];
@@ -154,7 +159,12 @@ async function startCall(
 		sdpOffer: options?.route === "host" ? undefined : "v=0 offer",
 		route: options?.route === "host" ? { kind: "host" } : undefined,
 		hostDevices: () => ({ inputs: [], outputs: [] }),
-		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: ended.resolve },
+		callbacks: {
+			onPhase: () => {},
+			onLevels: () => {},
+			onTranscript: transcript => transcripts.push(transcript),
+			onTerminal: ended.resolve,
+		},
 	});
 	/** With `connect`, the call is still connecting when this returns; await `started` after releasing it. */
 	const started = controller.start();
@@ -167,6 +177,8 @@ async function startCall(
 		started,
 		/** Resolves with the call's terminal error (undefined for a clean end) once it has stopped. */
 		ended: ended.promise,
+		/** Every transcript update the call reported, in order. */
+		transcripts,
 		sent,
 		controlCalls,
 		server,
@@ -195,8 +207,11 @@ async function startCall(
 			emit!({ type: "message_start", message });
 			emit!({ type: "message_end", message });
 		},
-		turn: (role: "user" | "assistant", transcript: string) =>
-			server({ type: "turn.done", turn: { role, transcript } }),
+		turn: (role: "user" | "assistant", transcript: string, id?: string) =>
+			server({ type: "turn.done", turn: { ...(id ? { id } : {}), role, transcript } }),
+		created: (id: string, role: "user" | "assistant", transcript: string) =>
+			server({ type: "turn.created", turn: { id, role, transcript } }),
+		delta: (turnId: string, delta: string) => server({ type: "turn.delta", turnId, delta }),
 		delegate: (id: string, text: string) =>
 			server({
 				type: "delegation.created",
@@ -204,6 +219,113 @@ async function startCall(
 			}),
 	};
 }
+
+describe("live partial transcripts", () => {
+	const last = (call: { transcripts: (LiveTranscript | undefined)[] }) => call.transcripts.at(-1);
+	const latest = (call: { transcripts: (LiveTranscript | undefined)[] }, role: string) =>
+		call.transcripts.filter(t => t?.role === role).at(-1);
+
+	test("an assistant turn grows with its deltas and its done makes it final under the same turn number", async () => {
+		const call = await startCall();
+		call.created("turn_a1", "assistant", "Hello,");
+		for (const delta of [" I am chec", "king", " the list", ", what", " is", " open", "."]) {
+			call.delta("turn_a1", delta);
+		}
+		const text = "Hello, I am checking the list, what is open.";
+		expect(last(call)).toEqual({ role: "assistant", turn: 1, text, final: false });
+		call.turn("assistant", text, "turn_a1");
+		expect(last(call)).toEqual({ role: "assistant", turn: 1, text, final: true });
+		await call.controller.stop();
+	});
+
+	test("a long user turn shows while it is spoken, and a leading space in the done text is trimmed", async () => {
+		const call = await startCall();
+		call.created("turn_u1", "user", " Hey");
+		expect(last(call)).toEqual({ role: "user", turn: 1, text: "Hey", final: false });
+		for (const delta of [" there,", " I", " have", " one", " more", " question", " about", " the", " plan"]) {
+			call.delta("turn_u1", delta);
+		}
+		const spoken = "Hey there, I have one more question about the plan";
+		expect(last(call)).toEqual({ role: "user", turn: 1, text: spoken, final: false });
+		call.turn("user", ` ${spoken}.`, "turn_u1");
+		expect(last(call)).toEqual({ role: "user", turn: 1, text: `${spoken}.`, final: true });
+		await call.controller.stop();
+	});
+
+	test("a one-letter fragment that is a suffix of the text so far is kept", async () => {
+		const call = await startCall();
+		call.created("a1", "assistant", "Hello");
+		for (const delta of [" wi", "l", "l"]) call.delta("a1", delta);
+		expect(last(call)?.text).toBe("Hello will");
+		await call.controller.stop();
+	});
+
+	test("both roles stream at once and a delta follows the role of its turn", async () => {
+		const call = await startCall();
+		call.created("a1", "assistant", "Sure,");
+		call.created("u1", "user", "Wait");
+		call.delta("a1", " one moment");
+		call.delta("u1", " please");
+		expect(latest(call, "assistant")).toEqual({
+			role: "assistant",
+			turn: 1,
+			text: "Sure, one moment",
+			final: false,
+		});
+		expect(latest(call, "user")).toEqual({ role: "user", turn: 1, text: "Wait please", final: false });
+		call.turn("assistant", "Sure, one moment.", "a1");
+		call.turn("user", "Wait please.", "u1");
+		expect(latest(call, "assistant")).toMatchObject({ text: "Sure, one moment.", final: true });
+		expect(latest(call, "user")).toMatchObject({ text: "Wait please.", final: true });
+		await call.controller.stop();
+	});
+
+	test("a delta for a turn nobody announced, or one that ended, is ignored", async () => {
+		const call = await startCall();
+		call.delta("ghost", "boo");
+		expect(call.transcripts.filter(Boolean)).toEqual([]);
+		call.created("u1", "user", "Hi");
+		call.turn("user", "Hi.", "u1");
+		call.delta("u1", " late");
+		expect(last(call)).toEqual({ role: "user", turn: 1, text: "Hi.", final: true });
+		await call.controller.stop();
+	});
+
+	test("consecutive turns of one role are numbered apart, also with the same words", async () => {
+		const call = await startCall();
+		call.created("u1", "user", "Yes");
+		call.turn("user", "Yes", "u1");
+		call.created("u2", "user", "Yes");
+		expect(last(call)).toEqual({ role: "user", turn: 2, text: "Yes", final: false });
+		call.turn("user", "Yes", "u2");
+		expect(last(call)).toEqual({ role: "user", turn: 2, text: "Yes", final: true });
+		await call.controller.stop();
+	});
+
+	test("a done without a turn id is a standalone final turn", async () => {
+		const call = await startCall();
+		call.turn("assistant", "Done.");
+		expect(last(call)).toEqual({ role: "assistant", turn: 1, text: "Done.", final: true });
+		await call.controller.stop();
+	});
+
+	test("partial text stays out of the delegation context until its turn ends", async () => {
+		const call = await startCall();
+		call.created("u1", "user", "Open");
+		call.delegate("d1", "Open the report");
+		call.delta("u1", " the report");
+		call.turn("user", "Open the report.", "u1");
+		call.turn("assistant", "Sure, one moment.");
+		call.turn("user", "Use the staging branch.");
+		call.delegate("d2", "Use the staging branch");
+
+		const [first, second] = call.backendSees();
+		expect(first).not.toContain("You (spoken)");
+		expect(second).toContain("You (spoken): Sure, one moment.");
+		expect(second).not.toContain("User: Open");
+		await call.controller.stop();
+	});
+});
 
 describe("live delegation context", () => {
 	test("the backend reads the spoken exchange a bare answer replies to, without the answer repeated", async () => {
@@ -520,6 +642,20 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		call.turn("user", "Are the tests done?");
 		vi.advanceTimersByTime(MINUTE - 1_000);
 		call.server({ type: "output_transcript.added", item: { text: "Still running." } });
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("words that arrive as partial turns restart the countdown like any other speech", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.created("u1", "user", "Are the");
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.delta("u1", " tests done");
 		vi.advanceTimersByTime(MINUTE - 1);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);

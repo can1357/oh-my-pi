@@ -72,6 +72,8 @@ const RECONNECT_MAX_TURNS = 40;
 const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
+/** Turns announced by `turn.created` that are tracked at once; the oldest is dropped beyond it. */
+const OPEN_TURNS_KEPT = 32;
 
 /**
  * Idle periods an open agent run may hold a quiet call. A run blocked on a prompt nobody answers never
@@ -91,7 +93,10 @@ function isCallActivity(event: LiveServerEvent): boolean {
 		case "output_transcript.added":
 			return event.item.text.trim() !== "";
 		case "turn.done":
+		case "turn.created":
 			return event.turn.transcript.trim() !== "";
+		case "turn.delta":
+			return event.delta.trim() !== "";
 		case "output_audio.delta":
 			return event.audio !== "";
 		case "turn.interrupted":
@@ -321,6 +326,8 @@ export class LiveSessionController {
 	#endedIdleAfterMinutes: number | undefined;
 	/** The microphone hearing sound, so an idle deadline does not cut off words not transcribed yet. */
 	readonly #inputActivity = new OutputActivity(() => {});
+	/** Turns the server opened with `turn.created` and has not ended, by turn id. */
+	readonly #openTurns = new Map<string, { role: LiveTranscript["role"]; text: string; shown: boolean }>();
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
@@ -840,8 +847,14 @@ export class LiveSessionController {
 			case "output_transcript.added":
 				this.#addTranscript("assistant", event.item.text);
 				break;
+			case "turn.created":
+				this.#openTurn(event.turn.id, event.turn.role, event.turn.transcript);
+				break;
+			case "turn.delta":
+				this.#extendTurn(event.turnId, event.delta);
+				break;
 			case "turn.done":
-				this.#finishTranscript(event.turn.role, event.turn.transcript);
+				this.#completeTurn(event.turn.id, event.turn.role, event.turn.transcript);
 				break;
 			case "delegation.created":
 				this.#handleDelegation(event);
@@ -1233,6 +1246,49 @@ export class LiveSessionController {
 			next = current + text;
 		}
 		this.#storeTranscript(role, next, false);
+	}
+
+	/** Starts tracking a turn the server opened; its partial text shows as the live transcript. */
+	#openTurn(id: string, role: LiveTranscript["role"], text: string): void {
+		this.#openTurns.set(id, { role, text: "", shown: false });
+		if (this.#openTurns.size > OPEN_TURNS_KEPT) {
+			const oldest = this.#openTurns.keys().next().value;
+			if (oldest !== undefined) this.#openTurns.delete(oldest);
+		}
+		this.#extendTurn(id, text);
+	}
+
+	/** Appends a fragment to its open turn and shows the cumulative text; deltas of unknown turns are ignored. */
+	#extendTurn(id: string, fragment: string): void {
+		const open = this.#openTurns.get(id);
+		if (!open) return;
+		open.text += fragment;
+		const text = open.text.trim();
+		if (!text) return;
+		if (!open.shown) {
+			open.shown = true;
+			this.#startTranscriptTurn(open.role);
+		}
+		this.#storeTranscript(open.role, text, false);
+	}
+
+	/**
+	 * Ends a turn. The done of a turn opened by `turn.created` carries its complete text, which wins over the
+	 * fragments (an empty one keeps them). A done without a known turn (an id-less one, as the public adapter
+	 * sends) is a standalone final turn.
+	 */
+	#completeTurn(id: string | undefined, role: LiveTranscript["role"], text: string): void {
+		const open = id === undefined ? undefined : this.#openTurns.get(id);
+		if (!open) {
+			this.#finishTranscript(role, text);
+			return;
+		}
+		this.#openTurns.delete(id!);
+		const finished = text.trim() || open.text.trim();
+		if (!finished) return;
+		if (!open.shown) this.#startTranscriptTurn(open.role);
+		this.#storeTranscript(open.role, finished, true);
+		this.#recordTurn(open.role, finished);
 	}
 
 	#finishTranscript(role: LiveTranscript["role"], text: string): void {

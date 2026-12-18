@@ -61,6 +61,28 @@ describe("Frameless Bidi server events", () => {
 		}
 	});
 
+	test("parses partial transcript events with the turn role only on creation", () => {
+		expect(
+			parseLiveServerEvent({
+				type: "turn.created",
+				turn: { id: "t1", end_ms: 2000, role: "user", start_ms: 1800, transcript: " Hey" },
+			}),
+		).toEqual({ type: "turn.created", turn: { id: "t1", role: "user", transcript: " Hey" } });
+		const bare = parseLiveServerEvent({ type: "turn.created", turn: { id: "t2", role: "assistant" } });
+		expect(bare).toEqual({ type: "turn.created", turn: { id: "t2", role: "assistant", transcript: "" } });
+		expect(parseLiveServerEvent({ type: "turn.delta", delta: " there", turn_id: "t1", start_ms: 1 })).toEqual({
+			type: "turn.delta",
+			turnId: "t1",
+			delta: " there",
+		});
+		expect(parseLiveServerEvent({ type: "turn.delta", delta: "x" })).toBeNull();
+		expect(parseLiveServerEvent({ type: "turn.created", turn: { role: "user", transcript: "x" } })).toBeNull();
+		expect(parseLiveServerEvent({ type: "turn.created", turn: { id: "t3", role: "tool" } })).toBeNull();
+		expect(
+			parseLiveServerEvent({ type: "turn.done", turn: { id: "t1", role: "user", transcript: "Hey there" } }),
+		).toEqual({ type: "turn.done", turn: { id: "t1", role: "user", transcript: "Hey there" } });
+	});
+
 	test("classifies unsupported events and rejects malformed known events", () => {
 		expect(parseLiveServerEvent({ type: "rate_limits.updated", remaining: 3 })).toEqual({
 			type: "unknown",

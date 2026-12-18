@@ -92,7 +92,9 @@ export type LiveServerEvent =
 	  }
 	| { type: "output_audio.delta"; audio: string }
 	| { type: "input_transcript.added" | "output_transcript.added"; item: { text: string } }
-	| { type: "turn.done"; turn: { role: "user" | "assistant"; transcript: string } }
+	| { type: "turn.created"; turn: { id: string; role: "user" | "assistant"; transcript: string } }
+	| { type: "turn.delta"; turnId: string; delta: string }
+	| { type: "turn.done"; turn: { id?: string; role: "user" | "assistant"; transcript: string } }
 	| {
 			type: "delegation.created";
 			item: {
@@ -146,7 +148,29 @@ function parseTurnDoneEvent(payload: UnknownRecord): LiveServerEvent | null {
 	const turn = payload.turn;
 	if (!isRecord(turn) || (turn.role !== "user" && turn.role !== "assistant")) return null;
 	if (typeof turn.transcript !== "string") return null;
-	return { type: "turn.done", turn: { role: turn.role, transcript: turn.transcript } };
+	return {
+		type: "turn.done",
+		turn: {
+			...(typeof turn.id === "string" ? { id: turn.id } : {}),
+			role: turn.role,
+			transcript: turn.transcript,
+		},
+	};
+}
+
+/** `turn.created` opens a turn with its role and first transcript fragment; `transcript` may be absent or empty. */
+function parseTurnCreatedEvent(payload: UnknownRecord): LiveServerEvent | null {
+	const turn = payload.turn;
+	if (!isRecord(turn) || typeof turn.id !== "string") return null;
+	if (turn.role !== "user" && turn.role !== "assistant") return null;
+	const transcript = typeof turn.transcript === "string" ? turn.transcript : "";
+	return { type: "turn.created", turn: { id: turn.id, role: turn.role, transcript } };
+}
+
+/** `turn.delta` carries one transcript fragment and the id of its turn, but not the role. */
+function parseTurnDeltaEvent(payload: UnknownRecord): LiveServerEvent | null {
+	if (typeof payload.turn_id !== "string" || typeof payload.delta !== "string") return null;
+	return { type: "turn.delta", turnId: payload.turn_id, delta: payload.delta };
 }
 
 function parseControlRequestedEvent(payload: UnknownRecord): LiveServerEvent | null {
@@ -264,6 +288,10 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 		case "input_transcript.added":
 		case "output_transcript.added":
 			return parseTranscriptAddedEvent(parsed.type, parsed);
+		case "turn.created":
+			return parseTurnCreatedEvent(parsed);
+		case "turn.delta":
+			return parseTurnDeltaEvent(parsed);
 		case "turn.done":
 			return parseTurnDoneEvent(parsed);
 		case "delegation.created":
