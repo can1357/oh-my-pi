@@ -313,6 +313,46 @@ describe("/fast targets the current model's service-tier family", () => {
 		expect(session.serviceTierByFamily).toEqual({});
 	});
 
+	it.each([
+		["anthropic/claude-opus-5-5", "anthropic-messages"],
+		["openai/gpt-6.2-sol", "openai-responses"],
+	] as const)("refuses Ultrafast without disturbing Fast on pass %s", async (id, api) => {
+		const model = tierModel({
+			id,
+			api,
+			provider: "stencil",
+			baseUrl: "https://pass.test",
+			serviceTiers: ["priority"],
+		});
+		const live = createSession(model);
+		expect(supportedModelSpeeds(model)).toEqual(["fast", "std"]);
+		expect(live.setFastMode(true)).toBe(true);
+		expect((await runCommand(live, "/ultrafast on")).result).toMatchObject({ failed: true });
+		expect(live.setModelSpeed("ultrafast")).toBe(false);
+		expect(live.effectiveServiceTier(model)).toBe("priority");
+		expect(live.isFastModeActive()).toBe(true);
+		expect(live.setFastMode(false)).toBe(true);
+		expect(live.effectiveServiceTier(model)).toBeUndefined();
+	});
+
+	it("does not display or downgrade inherited Ultrafast on a Fast-only pass model", async () => {
+		const model = tierModel({
+			id: "openai/gpt-6.2-sol",
+			api: "openai-responses",
+			provider: "stencil",
+			baseUrl: "https://pass.test",
+			serviceTiers: ["priority"],
+		});
+		const live = createSession(model, Settings.isolated(), { openai: "ultrafast" });
+		expect(live.isFastModeEnabled()).toBe(false);
+		expect(live.isUltrafastModeEnabled()).toBe(false);
+		expect(live.isFastModeActive()).toBe(false);
+		expect(live.effectiveServiceTier(model)).toBeUndefined();
+		expect(live.effectiveServiceTier({ ...model, serviceTiers: ["ultrafast"] })).toBe("ultrafast");
+		await runCommand(live, "/ultrafast off");
+		expect(live.serviceTierByFamily).toEqual({});
+	});
+
 	it("drops /ultrafast to Fast on priority-only Astra instead of leaving the session untiered", async () => {
 		const session = createSession(codexModel(["priority"], "gpt-6.3-astra"));
 		const { result, outputs } = await runCommand(session, "/ultrafast");

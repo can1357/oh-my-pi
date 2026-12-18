@@ -842,8 +842,11 @@ export class ModelControls {
 	 * {@link isFastModeActive} instead.
 	 */
 	isFastModeEnabled(): boolean {
-		const family = this.#model ? serviceTierFamily(this.#model) : undefined;
+		const model = this.#model;
+		if (!model) return false;
+		const family = serviceTierFamily(model);
 		const tier = family ? this.#serviceTierByFamily[family] : undefined;
+		if (model.provider === "stencil" && !shouldSendServiceTier(tier, model)) return false;
 		return tier === "priority" || tier === "ultrafast";
 	}
 
@@ -862,7 +865,8 @@ export class ModelControls {
 		return (
 			model !== undefined &&
 			serviceTierFamily(model) === "openai" &&
-			this.#serviceTierByFamily.openai === "ultrafast"
+			this.#serviceTierByFamily.openai === "ultrafast" &&
+			(model.provider !== "stencil" || shouldSendServiceTier("ultrafast", model))
 		);
 	}
 
@@ -1000,10 +1004,8 @@ export class ModelControls {
 			if (this.#serviceTierByFamily.openai === "ultrafast") this.setServiceTierFamily("openai", undefined);
 			return true;
 		}
-		if (!model || serviceTierFamily(model) !== "openai") return false;
-		const realizesUltrafast = shouldSendServiceTier("ultrafast", model);
-		if (!realizesUltrafast && !realizesPriorityServiceTier("priority", model)) return false;
-		this.#rearmServiceTier(model, realizesUltrafast ? "ultrafast" : "priority");
+		if (!model || !realizesServiceTierSetting("ultrafast", model)) return false;
+		this.#rearmServiceTier(model, shouldSendServiceTier("ultrafast", model) ? "ultrafast" : "priority");
 		this.setServiceTierFamily("openai", "ultrafast");
 		return true;
 	}
