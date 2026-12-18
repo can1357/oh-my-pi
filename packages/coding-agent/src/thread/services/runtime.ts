@@ -117,6 +117,7 @@ const serveAgentStorage: RpcServe<AgentStorage, AgentStorageProtocol> = {
 	recordModelPerf: (storage, modelKey, sample, serviceTier) => storage.recordModelPerf(modelKey, sample, serviceTier),
 	getModelPerf: storage => storage.getModelPerf(),
 	claimNotice: (storage, key, expiresAtMs) => storage.claimNotice(key, expiresAtMs),
+	noticeClaimed: (storage, key) => storage.noticeClaimed(key),
 };
 
 /**

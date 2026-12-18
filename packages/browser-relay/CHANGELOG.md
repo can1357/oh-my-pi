@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- Browser tabs that omp is working in now keep their original site icons instead of switching to the omp logo.
+
+## [19.7.1] - 2026-12-17
+
+### Fixed
+
+- Fixed a lagging cursor in the browser relay during clicks and drags, including after a drop ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

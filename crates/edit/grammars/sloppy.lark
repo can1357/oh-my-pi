@@ -1,16 +1,15 @@
-// Every anchor and insertion owns at least one row. A final unterminated
-// nonempty row is valid; a blank row needs its newline. No replacement rows deletes.
-// The payload may stop after any find, answered or not: the parser rejects an
-// unanswered find with a message, whereas forbidding the stop there leaves a
-// sampler that wants to finish only body rows, so it loops until its output
-// budget runs out. pi-ai admits a trailing Codex closer row on the wire and
+// A file header must be followed by @@:find; past that, any row may be text,
+// blank or any header, and the payload may stop after any row. Text shares
+// every header's prefix, so a constrained sampler commits to `@@:find` before
+// it learns whether that row may end there: a header forbidden where text is
+// legal gets junk spliced onto it (`@@:find protocol????`), and a forbidden
+// stop loops body rows until the output budget runs out. The parser rejects
+// misplaced headers, empty anchors and insertions, and unanswered finds with a
+// message instead. pi-ai admits a trailing Codex closer row on the wire and
 // removes it before the parser sees the payload.
-start: (file complete+)* file complete* final
-file: EDIT_HEADER LF
-find: FIND_HEADER LF row+
-row: TEXT? LF
-complete: find (REPLACE_HEADER LF row* | INSERT_HEADER LF row+)
-final: find (REPLACE_HEADER (LF row* TEXT?)? | INSERT_HEADER LF (row+ TEXT? | TEXT))?
+start: section (LF section)*
+section: EDIT_HEADER LF FIND_HEADER (LF row?)*
+row: TEXT | FIND_HEADER | REPLACE_HEADER | INSERT_HEADER
 
 EDIT_HEADER: /@@:open [^\r\n]+/
 REPLACE_HEADER: "@@:rep" | "@@:repn"

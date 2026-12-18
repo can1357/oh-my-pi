@@ -10,7 +10,7 @@ export const OAUTH_CODE_AFTER_EXCHANGE_HOOKS: Record<string, Lazy<AfterExchangeH
 	"devin-identity": () => import("../oauth/devin").then(m => m.devinIdentityHook),
 	"gitlab-duo-clear-cache": () => import("../oauth/gitlab-duo").then(m => m.gitLabDuoClearCacheHook),
 	"openai-codex-profile": () => import("../oauth/openai-codex").then(m => m.openAICodexProfileHook),
-	"zai-mint-key": () => import("../oauth/zai").then(m => m.zaiMintKeyHook),
+	"zai-project-token": () => import("../oauth/zai").then(m => m.zaiProjectTokenHook),
 };
 export const OAUTH_CODE_VALUE_HOOKS: Record<string, Lazy<ValueHook>> = {};
 export const OAUTH_CODE_LOGIN_HOOKS: Record<string, Lazy<LoginHook>> = {
