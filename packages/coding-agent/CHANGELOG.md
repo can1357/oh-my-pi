@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native web search for Mistral models through the Conversations API's built-in `web_search` tool, on the selected model's Mistral key ([#22100](https://github.com/can1357/oh-my-pi/pull/22100) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
