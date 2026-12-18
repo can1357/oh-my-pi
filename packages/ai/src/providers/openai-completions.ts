@@ -1503,6 +1503,9 @@ const streamOpenAICompletionsOnce = (
 			let heldInBody = false;
 			let heldPadded = false;
 			const traceBodyChars = /^[A-Za-z0-9+/=]*$/;
+			// Leading base64 bytes of a delta up to and including its padding: the
+			// trace ends at the padding even when plain text follows in that delta.
+			const tracePaddedPrefix = /^[A-Za-z0-9+/]*={1,2}/;
 			const tracePaddedAt = (text: string): boolean => /={1,2}$/.test(text);
 			const flushHeldEncryptedReasoning = (): void => {
 				const held = heldEncryptedReasoning;
@@ -1544,25 +1547,34 @@ const streamOpenAICompletionsOnce = (
 						if (field === model.compat.reasoningContentField) heldEncryptedReasoningReplayField = field;
 						return;
 					}
+					// What remains is new text from a field that takes over as
+					// producer. The old producer has consumed exactly the held
+					// text, so record that: its next fragment must still dedupe
+					// against the text it already supplied, not against offset 0.
+					if (heldEncryptedReasoningProducerField !== undefined)
+						heldMirrorOffsets[heldEncryptedReasoningProducerField] = held.length;
 					const remaining = held.slice(offset);
+					// Mirror catch-up extending past the held text: only the
+					// suffix beyond it is new.
 					if (remaining.length > 0 && add.startsWith(remaining)) {
-						// Mirror catch-up extending past the held text: only the
-						// suffix beyond it is new. Record the old producer's
-						// consumed offset first: if this field takes over as the
-						// new producer, its next fragment must still dedupe
-						// against the mirror text it already supplied.
-						if (heldEncryptedReasoningProducerField !== undefined)
-							heldMirrorOffsets[heldEncryptedReasoningProducerField] = held.length;
 						add = add.slice(remaining.length);
 						if (!add) return;
 					}
 				}
-				if (held !== undefined && heldInBody && !heldPadded && traceBodyChars.test(add)) {
-					if (!firstTokenTime) firstTokenTime = performance.now();
-					heldEncryptedReasoning = held + add;
-					heldPadded = tracePaddedAt(add);
-					heldEncryptedReasoningProducerField = field;
-					return;
+				if (held !== undefined && heldInBody && !heldPadded) {
+					const tail = traceBodyChars.test(add) ? add : tracePaddedPrefix.exec(add)?.[0];
+					if (tail) {
+						if (!firstTokenTime) firstTokenTime = performance.now();
+						heldEncryptedReasoning = held + tail;
+						heldPadded = tracePaddedAt(tail);
+						heldEncryptedReasoningProducerField = field;
+						const rest = add.slice(tail.length);
+						if (!rest) return;
+						// Padding closed the trace: seal it, then the rest is a fresh delta.
+						flushHeldEncryptedReasoning();
+						pushReasoningField(field, rest);
+						return;
+					}
 				}
 				let next = (held ?? "") + add;
 				if (isEncryptedReasoningTracePrefix(next)) {
@@ -1595,7 +1607,7 @@ const streamOpenAICompletionsOnce = (
 				// (`ready` + `eady`). Only the remainder is new text.
 				const covered = held !== undefined && next.startsWith(held) ? held : undefined;
 				const producer = heldEncryptedReasoningProducerField;
-				const mirrors = Object.keys(heldMirrorOffsets) as ReasoningField[];
+				const mirrors = Object.keys(heldMirrorOffsets).filter(key => key !== producer) as ReasoningField[];
 				heldEncryptedReasoning = undefined;
 				heldEncryptedReasoningProducerField = undefined;
 				heldEncryptedReasoningReplayField = undefined;
@@ -1930,29 +1942,7 @@ const streamOpenAICompletionsOnce = (
 							let delta = raw;
 							if (explicitReasoningDeltasMayBeCumulative) {
 								const prior = lastCumulativeReasoning[field];
-								if (prior && raw.startsWith(prior)) {
-									delta = raw.slice(prior.length);
-								} else if (
-									encryptedReasoningTrace &&
-									heldEncryptedReasoning !== undefined &&
-									field !== heldEncryptedReasoningProducerField &&
-									raw.startsWith(heldEncryptedReasoning)
-								) {
-									// Field switch mid-trace: this field's first snapshot
-									// repeats the held text, so only the extension is new.
-									delta = raw.slice(heldEncryptedReasoning.length);
-									if (!delta) {
-										// Fully covered by the hold: seed this field's mirror
-										// offset (the deduped `continue` below never reaches
-										// `pushReasoningField` to record it), adopting the
-										// configured field as the replay field. The producer
-										// field stays put so later mirror deltas on this
-										// field still reconcile against the seeded offset.
-										heldMirrorOffsets[field] = heldEncryptedReasoning.length;
-										if (field === model.compat.reasoningContentField)
-											heldEncryptedReasoningReplayField = field;
-									}
-								}
+								if (prior && raw.startsWith(prior)) delta = raw.slice(prior.length);
 								lastCumulativeReasoning[field] = raw;
 							}
 							if (!delta) continue;

@@ -547,6 +547,59 @@ describe("openai-completions encrypted reasoning traces", () => {
 		expect(assistant?.reasoning_content).toBeUndefined();
 	});
 
+	it("seals a padded trace before a following delta that continues with padding then text", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning: "rt1.0.QUJDREVGRw" },
+			{ reasoning: "==plain followup" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			expect.objectContaining({ type: "thinking", thinking: "plain followup" }),
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("keeps mirror offsets when a cumulative snapshot switches producer mid-trace", async () => {
+		const { result } = await scriptedChat(cumulativeModel, { reasoning: "low" }, [
+			{ reasoning: "rt1.0.QUJD" },
+			{ reasoning_content: "rt1.0.QUJDREVG" },
+			{ reasoning: "rt1.0.QUJDREVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("keeps the displaced producer's offset when an exactly caught-up mirror extends the trace", async () => {
+		const { result } = await scriptedChat(model, { reasoning: "low" }, [
+			{ reasoning_content: "rt1.0.QUJD" },
+			{ reasoning: "rt1.0.QUJD" },
+			{ reasoning: "REVG" },
+			{ reasoning_content: "REVGRw==" },
+			{ content: "done" },
+		]);
+		expect(result.content).toEqual([
+			{ type: "redactedThinking", data: trace, sourceField: "reasoning" },
+			{ type: "text", text: "done" },
+		]);
+	});
+
+	it("renders mirrored plain reasoning once when a displaced producer's hold turns out not to be a trace", async () => {
+		const thinking = (content: AssistantMessage["content"]) =>
+			content.flatMap(block => (block.type === "thinking" ? [block.thinking] : [])).join("");
+		// A mirror that caught up exactly then extends, and one that extends past the hold.
+		for (const frames of [
+			[{ reasoning_content: "r" }, { reasoning: "r" }, { reasoning: "eady" }],
+			[{ reasoning_content: "r" }, { reasoning: "re" }, { reasoning_content: "eady" }],
+		]) {
+			const { result } = await scriptedChat(model, { reasoning: "low" }, [...frames, { content: "done" }]);
+			expect(thinking(result.content), JSON.stringify(frames)).toBe("ready");
+		}
+	});
+
 	it("reports a truncated trace-only stream as incomplete instead of completing", async () => {
 		const chunk = {
 			id: "chatcmpl-test",
