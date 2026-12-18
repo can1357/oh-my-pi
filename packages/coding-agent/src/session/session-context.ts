@@ -318,7 +318,13 @@ function snapcompactHistoryBlocksForContext(
 ) {
 	if (!archive) return undefined;
 	if (options?.transcript && options.collapseCompactedHistory) return undefined;
-	return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, options));
+	const blocks = snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, options));
+	// Render layer only: the compaction summary message keeps the stored
+	// `entry.summary` text verbatim so `entry.summary === message.summary`
+	// matching in session maintenance keeps working; the staleness note for an
+	// archive written by a different omp version rides with the blocks (#23295).
+	const staleness = snapcompact.archiveFormatStalenessNote(archive);
+	return staleness ? [{ type: "text" as const, text: staleness }, ...blocks] : blocks;
 }
 
 /**
