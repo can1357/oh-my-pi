@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Dictation with a Claude subscription: set `modelRoles.dictation: anthropic/claude-voice-stream` to transcribe through the speech-to-text socket Claude Code's `/voice` uses, signed in with `/login anthropic`. Anthropic API keys cannot use it and fail with a message naming the required login ([#19187](https://github.com/can1357/oh-my-pi/pull/19187) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
