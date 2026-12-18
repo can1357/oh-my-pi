@@ -2,11 +2,11 @@
 import { describe, expect, test } from "bun:test";
 import { createRoot, type KeyEvent, signal, type UiEvent, type UiNode } from "../../src";
 import { type EditorProps, lastLayout, layoutText, rowOf } from "../../src/term/painters/editor";
+import { TAB_WIDTH } from "../../src/text/width";
 import { paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
 import { widgetContext, widgetFor } from "../../src/term/widgets";
 import { plainRows } from "../../src/testing/cells";
-import { TAB_WIDTH } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
 import "../../src/term/painters";
 
