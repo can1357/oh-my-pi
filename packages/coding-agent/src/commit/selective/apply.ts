@@ -118,7 +118,7 @@ export async function commitSelection(
 ): Promise<CommitOutcome> {
 	const changes = draft.selection();
 	if (changes.length === 0 && !request.allowEmpty) {
-		if (draft.paths.length > 0) throw new Error("Nothing selected; use take() first.");
+		if (draft.paths.length > 0) throw new Error(`Nothing selected; use take() first.\n${draft.summary()}`);
 		throw new Error(
 			draft.skipped.length > 0
 				? `Nothing to commit: only ${draft.skipped.join(", ")} changed (submodule or nested repository), which selective commits skip.`

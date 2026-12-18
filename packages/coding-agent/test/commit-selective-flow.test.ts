@@ -844,6 +844,51 @@ describe("selective commit flow", () => {
 		expect(await repo.git("status", "--porcelain")).toBe(" M user.ts\n");
 	});
 
+	it("names the take() call that commits unrecorded paths when nothing is selected", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "src/clamp.ts": "export const clamp = 1;\n", "src/other.ts": "export const other = 1;\n" });
+		// `git mv` and `sed` write outside the journal.
+		await repo.git("mv", "src/clamp.ts", "src/bound.ts");
+		await Bun.write(repo.at("src/bound.ts"), "export const bound = 1;\n");
+
+		const draft = await repo.draft();
+		const failure = repo.commit(draft, "refactor: rename clamp to bound");
+		await expect(failure).rejects.toThrow("Selected: nothing");
+		await expect(failure).rejects.toThrow('  → await d.take("src/*") takes all 2 whole');
+
+		draft.take({ path: "src/*" });
+		await repo.commit(draft, "refactor: rename clamp to bound");
+		expect((await repo.git("ls-tree", "-r", "--name-only", "HEAD")).split("\n").filter(Boolean)).toEqual([
+			"src/bound.ts",
+			"src/other.ts",
+		]);
+
+		// Another agent's edit in the same directory stays out of the glob.
+		await repo.git("mv", "src/bound.ts", "src/limit.ts");
+		await repo.edit({ "src/other.ts": "export const other = 2;\n" }, "Other");
+		const moved = await repo.draft();
+		expect(moved.summary()).toContain('  → await d.take("{src/bound.ts,src/limit.ts}")');
+		moved.take({ path: "{src/bound.ts,src/limit.ts}" });
+		expect(paths(moved)).toEqual(["src/bound.ts", "src/limit.ts"]);
+	});
+
+	it("prints no take() hint that take() would resolve to other paths or that outgrows the summary", async () => {
+		const repo = await emptyRepo();
+		// take() matches an exact filename before a glob: the brace list would name this file, not a.txt and b.txt.
+		await Bun.write(repo.at("a.txt"), "a\n");
+		await Bun.write(repo.at("b.txt"), "b\n");
+		await repo.edit({ "{a.txt,b.txt}": "literal\n" }, "Other");
+		expect((await repo.draft()).summary()).not.toContain("→ await d.take(");
+
+		// 13 generated files beside another agent's edit: only a 13-path brace list fits, longer than the row limit.
+		const many = await emptyRepo();
+		for (let file = 0; file < 13; file++) await Bun.write(many.at(`gen/${file}.ts`), "x\n");
+		await many.edit({ "gen/own.ts": "own\n" }, "Other");
+		const summary = (await many.draft()).summary();
+		expect(summary).toContain("Unrecorded: 13 path(s)");
+		expect(summary).not.toContain("→ await d.take(");
+	});
+
 	it("holds a formatter's rewrite of the agent's lines for review and commits it once taken", async () => {
 		const repo = await emptyRepo();
 		const head = "fn a() {}\n\nfn keep() {}\n\nfn user() {}\n";
