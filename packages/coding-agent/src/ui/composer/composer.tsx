@@ -295,11 +295,12 @@ export type SubmitTransform = (text: string) => string | undefined;
 export type ComposerActionHandler = (act: string, value: string | undefined) => boolean;
 
 /**
- * Whole-message predictions of the next prompt, most likely first: the first one the single-line
- * draft is a strict prefix of shows as ghost text; Tab or Right inserts its rest.
+ * Whole-message predictions of the next prompt, most likely first. Preview the remaining text
+ * of the first case-insensitive prefix match for a single-line draft. Press Tab or Right to insert it.
  */
 export interface ComposerPredictions {
-	/** The alternatives (reactive), undefined while none is ready. */
+	/** Reactive alternatives, undefined while none is ready. Return the same array for the life
+	 * of an offer and a fresh one for each new offer, even when the text is identical. */
 	choices(): readonly string[] | undefined;
 	/** The ghost first painted. */
 	shown(): void;
@@ -307,10 +308,15 @@ export interface ComposerPredictions {
 	accepted(rank: number): void;
 }
 
+/** A draft can end at a Greek sigma that is medial in the full prediction. */
+function foldPrediction(text: string): string {
+	return text.toLowerCase().replaceAll("ς", "σ");
+}
+
 /** Offset in the original choice, even when lowercasing expands a letter such as İ. */
 function predictionPrefixEnd(choice: string, folded: string): number {
-	if (choice.slice(0, folded.length).toLowerCase() === folded) return folded.length;
-	if (!choice.toLowerCase().startsWith(folded)) return -1;
+	if (foldPrediction(choice.slice(0, folded.length)) === folded) return folded.length;
+	if (!foldPrediction(choice).startsWith(folded)) return -1;
 	let end = 0;
 	let remaining = folded.length;
 	for (const letter of choice) {
@@ -1584,7 +1590,6 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
-	// A context message can invalidate an offer without a reactive change to the source.
 	#offer() {
 		const source = this.#predictions();
 		const choices = source?.choices();
@@ -1599,7 +1604,7 @@ export class Composer {
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
 		if (this.#insertedPrediction?.choices === choices && this.#insertedPrediction.text === typed) return;
-		const folded = typed.toLowerCase();
+		const folded = foldPrediction(typed);
 		for (const [index, choice] of choices.entries()) {
 			const end = predictionPrefixEnd(choice, folded);
 			if (end >= 0 && end < choice.length) return { offer, index, suffix: choice.slice(end) };
@@ -1611,6 +1616,7 @@ export class Composer {
 		const shown = this.#shownPrediction();
 		if (!shown) return false;
 		const { source, choices } = shown.offer;
+		// A context message can invalidate the cached preview without a reactive change to the source.
 		if (source.choices()?.[shown.index] !== choices[shown.index]) return false;
 		const prefix = this.#text();
 		batch(() => {
@@ -1627,9 +1633,9 @@ export class Composer {
 		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return;
 		const inserted = this.#insertedPrediction;
 		if (inserted?.choices === choices && inserted.text === typed) return inserted;
-		const folded = typed.toLowerCase();
+		const folded = foldPrediction(typed);
 		const exact = choices.indexOf(typed);
-		const index = exact >= 0 ? exact : choices.findIndex(choice => choice.toLowerCase() === folded);
+		const index = exact >= 0 ? exact : choices.findIndex(choice => foldPrediction(choice) === folded);
 		if (index >= 0) return { choices, index, prefix: typed };
 	}
 
@@ -1638,7 +1644,7 @@ export class Composer {
 		const alternatives = this.#alternatives();
 		if (!alternatives) return false;
 		const { choices, prefix, index } = alternatives;
-		const folded = prefix.toLowerCase();
+		const folded = foldPrediction(prefix);
 		this.#closeCompletion();
 		this.#predictionPopup = alternatives;
 		this.#completion.set({

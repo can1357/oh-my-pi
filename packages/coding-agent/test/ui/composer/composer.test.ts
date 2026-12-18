@@ -138,7 +138,8 @@ describe("raw field selection", () => {
 	});
 	test("hides the alternate prediction hint while Tab cannot open the list", () => {
 		const { composer, type } = make({ text: "test" });
-		composer.setPredictions({ choices: () => ["test", "try again"], shown() {}, accepted() {} });
+		const choices = ["test", "try again"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
 		expect(rows(composer).join("")).toContain("1 more");
 		type(SELECT_ALL, "\t");
 		expect(rows(composer).join("")).not.toContain("1 more");
@@ -148,7 +149,8 @@ describe("raw field selection", () => {
 	});
 	test("Tab preserves selected text and Right collapses the selection before a ghost can complete it", () => {
 		const { composer, type } = make({ text: "test" });
-		composer.setPredictions({ choices: () => ["testing now"], shown() {}, accepted() {} });
+		const choices = ["testing now"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
 		composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "ing", wordCompletionFeedback() {} });
 
 		type(SELECT_ALL, "\t");
@@ -187,6 +189,16 @@ describe("prediction capitalization", () => {
 		expect(composer.text()).toBe("İD lookup");
 		type("\t", "\x1b[B", "\t");
 		expect(composer.text()).toBe("İD lint");
+	});
+
+	test("matches final and medial sigma without changing the typed prefix", () => {
+		const { composer, type } = make({ text: "ΟΣ" });
+		const choices = ["οσα", "οσο"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\t");
+		expect(composer.text()).toBe("ΟΣα");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("ΟΣο");
 	});
 
 	test("restores alternative switching and the typed prefix after undo", () => {
