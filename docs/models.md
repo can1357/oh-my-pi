@@ -1165,7 +1165,7 @@ String entries apply everywhere. Scoped entries apply when the current working d
 Both surfaces keep provider-prefixed concrete models visible and selectable.
 
 - `/model` / `/models` opens the model hub with role assignments and provider catalogs; the session-only picker changes the active model without saving a role assignment.
-- `omp models` (default `ls` action) prints provider-grouped tables of available **chat** models; `--kind <kind>` selects another catalog kind and `--kind all` includes every kind.
+- `omp models` (default `ls` action) prints provider-grouped tables of available **chat** models; `--kind <kind>` selects another catalog kind and `--kind all` includes every kind. Any built-in kind or kind registered by loaded extensions (as shown by `--kind all --json`) is accepted; an unknown kind exits 1 and lists the built-in and registered kinds plus `all`.
 - `omp models find <substring>` filters by provider, id, or name; `omp models refresh` forces an online catalog re-fetch ignoring the model cache TTL; a provider name doubles as an `ls` filter (e.g. `omp models openai-codex`).
 - `ls` and `find` read metadata only: they never run `!command` API keys or headers, so a provider whose key comes from a command is still listed but its catalog is not re-fetched. Only `omp models refresh` runs those commands.
 - Other flags: `--json`, `-e <path>` / `--extension <path>` (repeatable), `--no-extensions` (skip ambient discovery; explicit `-e` still loads), and `--config <overlay>` (repeatable).

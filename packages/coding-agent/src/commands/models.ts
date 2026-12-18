@@ -2,13 +2,10 @@
  * List, search, and refresh available models.
  */
 
-import { MODEL_KINDS, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { modelsHelp as commandHelp } from "../cli/command-help";
 import { resolveModelsArgs, runModelsCommand } from "../cli/models-cli";
-
-const MODEL_KIND_OPTIONS: readonly (ModelKind | "all")[] = [...MODEL_KINDS, "all"];
 
 export default class Models extends Command {
 	static description = commandHelp.description;
@@ -27,7 +24,6 @@ export default class Models extends Command {
 		json: Flags.boolean({ description: "Output JSON" }),
 		kind: Flags.string({
 			description: "Catalog kind to list",
-			options: MODEL_KIND_OPTIONS,
 			default: "chat",
 		}),
 		extension: Flags.string({
@@ -56,7 +52,7 @@ export default class Models extends Command {
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Models);
 		const { action, pattern } = resolveModelsArgs(args.action, args.pattern);
-		const kind = MODEL_KIND_OPTIONS.find(option => option === flags.kind) ?? "chat";
+		const kind = flags.kind ?? "chat";
 		await runModelsCommand({
 			action,
 			pattern,

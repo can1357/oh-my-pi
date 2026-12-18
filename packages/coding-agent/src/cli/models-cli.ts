@@ -8,9 +8,10 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { MODEL_KINDS, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
@@ -31,7 +32,7 @@ export interface ModelsCommandArgs {
 	flags: {
 		json?: boolean;
 		/** Catalog kind to list; defaults to chat models. */
-		kind?: ModelKind | "all";
+		kind?: string;
 		/** CLI `-e <path>` extension paths to load before listing (issue #905). */
 		extensions?: string[];
 		/** Skip extension discovery; only load explicit `extensions`. */
@@ -143,7 +144,7 @@ function boxTable(rows: string[][]): string[] {
 /** The two registry reads the listing performs; structural so rendering needs no full {@link ModelRegistry}. */
 export interface ModelsListingSource {
 	/** Return models available for the selected catalog kind, or every kind for `all`. */
-	getAvailable(kind?: ModelKind | "all"): Model<Api>[];
+	getAvailable(kind?: string): Model<Api>[];
 	getError(): ConfigError | undefined;
 }
 
@@ -153,7 +154,7 @@ export function renderProviderModels(
 	action: ModelsAction,
 	pattern: string | undefined,
 	json: boolean,
-	kind: ModelKind | "all" = "chat",
+	kind: string = "chat",
 ): void {
 	const available = source.getAvailable(kind);
 	const needle = pattern?.toLowerCase();
@@ -226,7 +227,7 @@ export interface RunModelsListingOptions {
 	pattern?: string;
 	json?: boolean;
 	/** Catalog kind to list; defaults to chat models. */
-	kind?: ModelKind | "all";
+	kind?: string;
 	/** CLI-supplied extension paths (e.g. from `-e <path>`). */
 	additionalExtensionPaths?: string[];
 	/** Extension paths configured under `extensions:` in user settings. */
@@ -235,6 +236,24 @@ export interface RunModelsListingOptions {
 	disabledExtensionIds?: string[];
 	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
 	disableExtensionDiscovery?: boolean;
+}
+
+/**
+ * Validate `--kind` after runtime providers load: built-ins and `all` are always accepted,
+ * and any other kind must be present in the registry (for example, registered by an extension).
+ */
+function validateModelKind(modelRegistry: ModelRegistry, kind: string): void {
+	if (kind === "all") return;
+	const builtIn = new Set<string>(MODEL_KINDS);
+	if (builtIn.has(kind)) return;
+	const registered = new Set<string>();
+	for (const model of modelRegistry.getAll("all")) {
+		const entryKind: string = modelKind(model);
+		if (entryKind !== "all" && !builtIn.has(entryKind)) registered.add(entryKind);
+	}
+	if (registered.has(kind)) return;
+	const options = [...MODEL_KINDS, ...[...registered].sort(), "all"];
+	throw new CliUsageError(`Expected --kind to be one of: ${options.join(", ")}; got "${kind}"`);
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
@@ -268,6 +287,9 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 		// Discover runtime (extension) provider catalogs now that they are registered.
 		await modelRegistry.refreshRuntimeProviders(action === "refresh" ? "online" : "online-if-uncached");
 
+		const kind = options.kind ?? "chat";
+		validateModelKind(modelRegistry, kind);
+
 		for (const warning of modelRegistry.drainConfigWarnings()) {
 			process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
 		}
@@ -280,7 +302,7 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
 			);
 		}
-		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
+		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, kind);
 	} finally {
 		await emitSessionShutdownEvent(extensionRunner);
 	}
