@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP servers that speak a 2025 handshake can ask you a question mid-call again: the handshake now declares form elicitation, and the server's `elicitation/create` opens the same form the 2026 path uses ([#21958](https://github.com/can1357/oh-my-pi/issues/21958)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
@@ -18,7 +22,6 @@
 
 ### Fixed
 
-- MCP servers that speak a 2025 handshake can ask you a question mid-call again: the handshake now declares form elicitation, and the server's `elicitation/create` opens the same form the 2026 path uses ([#21958](https://github.com/can1357/oh-my-pi/issues/21958)).
 - Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 - Spotlight no longer sends dummy ranking requests to check access or warm up. If Stencil Cloud rejects a ranking request because your omp pass is missing, you’re out of credit, or your plan is past due, Spotlight shows the reason once and pauses requests for a few hours.
 - Fixed unintended edits when a model quotes an edit payload from a file, webpage, or message. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that emit tool calls as text and is disabled when `tools.textToolCalls` is off.

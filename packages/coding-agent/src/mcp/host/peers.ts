@@ -5,7 +5,6 @@
  * the two apart, and re-adoption of subprocess peers after a daemon re-exec.
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { type } from "@oh-my-pi/omptype";
 import type { ManagedChild, ManagedChildState } from "../../daemon/module";
 import { type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
 import {
@@ -14,10 +13,12 @@ import {
 	MCP_PROTOCOL_VERSION,
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
 	type MCPDiscoverResult,
-	MCPElicitRequest,
+	type MCPElicitRequest,
+	type MCPElicitResult,
 	MCPErrorCode,
 	MCPMeta,
 	type MCPSubscriptionFilter,
+	readElicitAsk,
 	requestMeta,
 	subscriptionIdOf,
 } from "../protocol";
@@ -139,30 +140,57 @@ function discoverResultOf(value: unknown): MCPDiscoverResult | undefined {
 }
 
 /**
+ * What a handshake-era session answers besides `ping` and `roots/list`: the
+ * elicitation its `initialize` declared, asked of the request it is answering.
+ */
+interface LegacySessionAnswers {
+	/** Whether the handshake declared form elicitation. */
+	readonly elicit: boolean;
+	/** The ask put to the user of the call the server is answering, or a decline. */
+	ask(request: MCPElicitRequest): Promise<MCPElicitResult>;
+}
+
+/**
  * The server requests a handshake-era upstream may send: liveness, the
- * session's roots, and form elicitation when `elicit` says the handshake
- * declared it. A server that was not told it may ask is answered
- * `MethodNotFound`, as a modern client would.
+ * session's roots, and form elicitation when the handshake declared it. A
+ * server that was not told it may ask is answered `MethodNotFound`, as a
+ * modern client would.
  */
 function legacyRequestHandler(
 	deps: McpPeerDeps,
-	elicit: boolean,
+	answers: LegacySessionAnswers,
 ): (method: string, params: unknown) => Promise<unknown> {
 	return async (method, params) => {
 		if (method === "ping") return {};
 		if (method === "roots/list") return { roots: deps.roots() };
-		if (method === "elicitation/create" && elicit && deps.elicit) {
-			const request = MCPElicitRequest(params);
-			if (request instanceof type.errors) {
-				throw Object.assign(new Error(`Malformed elicitation/create: ${request.summary}`), {
+		if (method === "elicitation/create" && answers.elicit) {
+			const ask = readElicitAsk(params);
+			if ("problem" in ask) {
+				throw Object.assign(new Error(`Malformed elicitation/create: ${ask.problem}`), {
 					code: MCPErrorCode.InvalidParams,
 				});
 			}
-			// A session that cannot answer, or one that is gone, declines: the server asked a question
-			// nobody can put to the user, and a refusal is an answer it knows how to read.
-			return await deps.elicit(request).catch(() => ({ action: "decline" }));
+			return await answers.ask(ask.request);
 		}
 		throw Object.assign(new Error(`Unsupported server request: ${method}`), { code: MCPErrorCode.MethodNotFound });
+	};
+}
+
+/** The answer to a server's ask nobody can be found for: the server asked, and the user was not. */
+const ELICIT_DECLINED: MCPElicitResult = { action: "decline" };
+
+/**
+ * The asks each request of this peer can answer, by the upstream id the request
+ * was written with. A server names no call in `elicitation/create`, so the
+ * request that is upstream is the only owner an ask can have.
+ */
+type AskOwners = Map<string | number, (request: MCPElicitRequest) => Promise<MCPElicitResult>>;
+
+/** What a probe's throwaway session answers: roots only, since it declares roots only. */
+function probeAnswers(): LegacySessionAnswers {
+	return {
+		elicit: false,
+		ask: async () => ELICIT_DECLINED,
 	};
 }
 
@@ -666,6 +694,16 @@ const LEGACY_FILTERED_NOTIFICATIONS: Record<string, true> = {
 	[MCPNotificationMethods.RESOURCES_UPDATED]: true,
 };
 
+/** What one legacy peer is built from: the wire, its `initialize` session, and what it answers. */
+interface LegacyPeerOptions {
+	wire: PeerWire;
+	session: MCPInitializeResult;
+	/** Server notifications from before this peer existed. */
+	earlier: ServerNotification[];
+	/** Whether the handshake declared form elicitation. */
+	elicit: boolean;
+}
+
 /** A handshake-era server behind its `initialize` session, answering in MCP 2026-07-28 terms. */
 class LegacyPeer implements McpPeer {
 	readonly era = "legacy";
@@ -677,6 +715,8 @@ class LegacyPeer implements McpPeer {
 	readonly #subscribed = new Map<string, UriHold>();
 	/** Whether the handshake declared form elicitation, which a restored session must keep answering. */
 	readonly #elicit: boolean;
+	/** The requests upstream right now that can put an ask to their user, by upstream id. */
+	readonly #asks: AskOwners = new Map();
 	/**
 	 * Server-defined notifications that arrived while no subscription was
 	 * open; the first one to open receives them. Oldest dropped beyond
@@ -685,17 +725,18 @@ class LegacyPeer implements McpPeer {
 	readonly #backlog: ServerNotification[] = [];
 
 	/**
-	 * `wire`'s upstream already answers server requests
-	 * ({@link legacyRequestHandler}) and holds `session`. `earlier` are the
-	 * notifications the server sent before this peer existed: during the
+	 * `options.wire`'s upstream already answers server requests
+	 * ({@link legacyRequestHandler}) and holds `options.session`. `earlier` are
+	 * the notifications the server sent before this peer existed: during the
 	 * handshake, or before a re-exec.
 	 */
-	constructor(wire: PeerWire, session: MCPInitializeResult, earlier: ServerNotification[], elicit: boolean) {
+	constructor(options: LegacyPeerOptions) {
+		const { wire } = options;
 		this.#wire = wire;
-		this.#session = session;
-		this.#elicit = elicit;
+		this.#session = options.session;
+		this.#elicit = options.elicit;
 		this.closed = wire.closed;
-		for (const notification of earlier) this.#onNotification(notification.method, notification.params);
+		for (const notification of options.earlier) this.#onNotification(notification.method, notification.params);
 		wire.onNotification = (method, params) => this.#onNotification(method, params);
 		void wire.closed.then(() => {
 			this.#subscribed.clear();
@@ -764,20 +805,45 @@ class LegacyPeer implements McpPeer {
 			if (kept) legacyParams._meta = meta;
 		}
 
+		// The ask this request can answer, tracked under the id it goes upstream with.
+		const elicit = options?.elicit;
+		let upstreamId: string | number | undefined;
 		let result: Record<string, unknown>;
 		try {
-			result = await this.#wire.call(method, legacyParams, options);
+			result = await this.#wire.call(method, legacyParams, {
+				signal: options?.signal,
+				onProgress: options?.onProgress,
+				onRequestId: id => {
+					upstreamId = id;
+					if (elicit) this.#asks.set(id, elicit);
+				},
+			});
 		} catch (error) {
 			const unsupported = error instanceof MCPTransportError && error.rpc?.code === MCPErrorCode.MethodNotFound;
 			// Servers without resource templates commonly do not implement the method at all.
 			if (method !== "resources/templates/list" || !unsupported) throw error;
 			result = { resourceTemplates: [] };
+		} finally {
+			// Answered, failed or abandoned: nothing upstream can be asking about it any more.
+			if (upstreamId !== undefined) this.#asks.delete(upstreamId);
 		}
 		if (Object.hasOwn(LIST_METHODS, method)) {
 			return { ...result, resultType: "complete", ttlMs: MCP_LEGACY_TTL_MS, cacheScope: "private" };
 		}
 		if (method === "resources/read") return { ...result, resultType: "complete", ttlMs: 0, cacheScope: "private" };
 		return { ...result, resultType: "complete" };
+	}
+
+	/**
+	 * Put a server's `elicitation/create` to the user of the call it is
+	 * answering. The protocol names no call, so an ask has an owner only while
+	 * exactly one elicitable request is upstream; with none or several, nobody
+	 * is asked and the server is told the user declined.
+	 */
+	async askUser(request: MCPElicitRequest): Promise<MCPElicitResult> {
+		if (this.#asks.size !== 1) return ELICIT_DECLINED;
+		const [ask] = this.#asks.values();
+		return await ask(request).catch(() => ELICIT_DECLINED);
 	}
 
 	async listen(
@@ -936,10 +1002,10 @@ async function probeStdio(
 	signal: AbortSignal,
 ): Promise<McpProbeResult> {
 	// The probe's session is thrown away: it declares roots only, so it answers roots only.
-	upstream.onRequest = legacyRequestHandler(deps, false);
+	upstream.onRequest = legacyRequestHandler(deps, probeAnswers());
 	const started = performance.now();
 	await upstream.connect(deps.spawn, signal);
-	const initialized = await outcomeOf(openLegacySession(upstream, signal));
+	const initialized = await outcomeOf(openLegacySession(upstream, { signal }));
 	if ("error" in initialized) {
 		// The server refused the legacy handshake: it may be of the 2026-07-28
 		// era alone, so ask its own question before giving up.
@@ -1046,10 +1112,10 @@ async function probeHttp(spec: McpServerSpec, deps: McpPeerDeps, signal: AbortSi
 /** Confirm a handshake-era remote server with `initialize` on a throwaway session. */
 async function probeHandshake(spec: McpServerSpec, deps: McpPeerDeps, signal: AbortSignal): Promise<McpProbeResult> {
 	const legacy = upstreamFor(spec, "legacy");
-	legacy.onRequest = legacyRequestHandler(deps, false);
+	legacy.onRequest = legacyRequestHandler(deps, probeAnswers());
 	try {
 		await connectUpstream(legacy, deps, signal);
-		return { era: "legacy", discover: legacyDiscover(await openLegacySession(legacy, signal)) };
+		return { era: "legacy", discover: legacyDiscover(await openLegacySession(legacy, { signal })) };
 	} finally {
 		await legacy.close();
 	}
@@ -1098,15 +1164,27 @@ export const mcpUpstreams: McpUpstreams = {
 				return peer;
 			}
 			// One decision for the session: what the handshake declares is what the server may ask.
-			const elicit = deps.elicit !== undefined;
-			upstream.onRequest = legacyRequestHandler(deps, elicit);
+			const elicit = deps.canElicit?.() ?? false;
+			// The peer exists only once the handshake is done, and an ask can arrive before that.
+			const owner: { peer?: LegacyPeer } = {};
+			upstream.onRequest = legacyRequestHandler(deps, {
+				elicit,
+				ask: request => (owner.peer === undefined ? Promise.resolve(ELICIT_DECLINED) : owner.peer.askUser(request)),
+			});
 			// A server may notify as soon as it is initialized, before the peer exists to route it.
 			const earlier: ServerNotification[] = [];
 			wire.onNotification = (method, params) => {
 				earlier.push({ method, params });
 			};
 			await connectUpstream(upstream, deps, signal);
-			return new LegacyPeer(wire, await openLegacySession(upstream, signal, elicit), earlier, elicit);
+			const peer = new LegacyPeer({
+				wire,
+				session: await openLegacySession(upstream, { signal, elicit }),
+				earlier,
+				elicit,
+			});
+			owner.peer = peer;
+			return peer;
 		} catch (error) {
 			// Covers an abort mid-handshake too: the child must not outlive a start nobody waits for.
 			await upstream.close().catch(() => {});
@@ -1154,14 +1232,19 @@ export const mcpUpstreams: McpUpstreams = {
 		}
 		// A restored session keeps the handshake it was opened with: it was told either way already.
 		const elicit = saved.elicit === true;
-		upstream.onRequest = legacyRequestHandler(deps, elicit);
+		const owner: { peer?: LegacyPeer } = {};
+		upstream.onRequest = legacyRequestHandler(deps, {
+			elicit,
+			ask: request => (owner.peer === undefined ? Promise.resolve(ELICIT_DECLINED) : owner.peer.askUser(request)),
+		});
 		const earlier: ServerNotification[] = [];
 		for (const entry of Array.isArray(saved.backlog) ? saved.backlog : []) {
 			if (isRecord(entry) && typeof entry.method === "string" && isRecord(entry.params)) {
 				earlier.push({ method: entry.method, params: entry.params });
 			}
 		}
-		const peer = new LegacyPeer(wire, session, earlier, elicit);
+		const peer = new LegacyPeer({ wire, session, earlier, elicit });
+		owner.peer = peer;
 		upstream.adopt(child, position);
 		for (const uri of Array.isArray(saved.subscribed) ? saved.subscribed : []) {
 			if (typeof uri === "string") void wire.call("resources/unsubscribe", { uri }).catch(() => {});

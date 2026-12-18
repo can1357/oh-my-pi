@@ -29,9 +29,9 @@ import {
 import { routeProgressNotification, withProgressToken } from "./progress";
 import {
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
-	MCPElicitRequest,
 	MCPErrorCode,
 	type MCPElicitResult,
+	readElicitAsk,
 	subscriptionIdOf,
 	withRequestMeta,
 } from "./protocol";
@@ -48,7 +48,6 @@ import {
 
 const LISTEN_METHOD = "subscriptions/listen";
 const CANCELLED_METHOD = "notifications/cancelled";
-const INTERNAL_ERROR = -32603;
 
 const UpstreamStatus = type({
 	era: "'modern' | 'legacy'",
@@ -586,32 +585,30 @@ export class HostLink implements MCPTransport {
 	}
 
 	/**
-	 * Put the host's `elicitation/create` to the user of the request whose call
-	 * went upstream: the newest pending request that declared it can ask, which
-	 * is the one a handshake-era server is answering. Nobody to ask, or a form
-	 * that fails, is an error the host reads as a decline.
+	 * Put the host's `elicitation/create` to the user of the call it names: the
+	 * request a handshake-era server is answering, and only that call's own
+	 * context and form. A call that is gone, or one whose caller cannot ask,
+	 * leaves nobody to put the question to, which the host reads as a decline.
 	 */
 	async #asked(attached: Attached, id: string | number, params: unknown): Promise<void> {
 		const asked = isRecord(params) ? params : undefined;
-		const request = MCPElicitRequest(asked?.request);
-		if (request instanceof type.errors) {
-			this.#refused(attached, id, MCPErrorCode.InvalidParams, "Malformed elicitation");
+		const ask = readElicitAsk(asked?.request);
+		if ("problem" in ask) {
+			this.#refused(attached, id, MCPErrorCode.InvalidParams, `Malformed elicitation: ${ask.problem}`);
 			return;
 		}
-		let asking: PendingRequest | undefined;
-		for (const [, pending] of this.#pending) {
-			if (pending.elicit) asking = pending;
-		}
+		const call = asked?.call;
+		const asking = isRequestId(call) ? this.#pending.get(call) : undefined;
 		const elicit = asking?.elicit;
 		if (!asking || !elicit) {
-			this.#refused(attached, id, MCPErrorCode.MethodNotFound, "No session can ask its user");
+			this.#refused(attached, id, MCPErrorCode.MethodNotFound, "No call is waiting on this question");
 			return;
 		}
 		let result: MCPElicitResult;
 		try {
-			result = await elicit(this.#name, request, asking.signal);
+			result = await elicit(this.#name, ask.request, asking.signal);
 		} catch (error) {
-			this.#refused(attached, id, INTERNAL_ERROR, error instanceof Error ? error.message : "Elicitation failed");
+			this.#refused(attached, id, MCPErrorCode.InternalError, error instanceof Error ? error.message : "Failed");
 			return;
 		}
 		// The attachment this was asked over may be gone by the time the user answered.

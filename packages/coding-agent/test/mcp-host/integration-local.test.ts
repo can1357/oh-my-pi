@@ -9,10 +9,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import type { CustomToolContext, CustomToolResult } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { MCPToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { isAlive, waitFor } from "../fixtures/daemon-harness";
 import { TOOL_NAME as LEGACY_TOOL, TOOL_RESULT as LEGACY_RESULT } from "../fixtures/instructions-mcp";
@@ -73,18 +76,23 @@ describe("MCP through the in-process host", () => {
 	}
 
 	/** The JSON the fixture's `elicit` tool answered with. */
-	function answerOf(result: Awaited<ReturnType<MCPTool["execute"]>>): string {
+	function answerOf(result: CustomToolResult<MCPToolDetails>): string {
 		const first = result.content[0];
 		if (first?.type !== "text") throw new Error("the tool returned no text");
 		return first.text;
 	}
 
-	/** A tool call context whose UI submits the elicitation form with `confirm: true`. */
-	function userContext(): Parameters<MCPTool["execute"]>[3] {
-		return {
+	/**
+	 * A call context whose UI submits the elicitation form with `confirm: true`.
+	 * Only what an elicitation reads is built; the session manager and model
+	 * registry a form never touches are absent, as in the other MCP tool tests.
+	 */
+	function userContext(): CustomToolContext {
+		const context: Pick<CustomToolContext, "hasUI"> & { ui: Pick<ExtensionUIContext, "formDialog"> } = {
 			hasUI: true,
 			ui: { formDialog: async () => ({ data: { confirm: "true" } }) },
-		} as unknown as Parameters<MCPTool["execute"]>[3];
+		};
+		return context as CustomToolContext;
 	}
 
 	async function connected(configs: Record<string, MCPStdioServerConfig>, idleMs?: number): Promise<MCPManager> {

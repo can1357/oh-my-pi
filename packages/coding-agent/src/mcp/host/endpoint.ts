@@ -53,7 +53,15 @@ import {
 	mcpPublicIdentity,
 	OmpMeta,
 } from "./contract";
-import type { McpPeer, McpPeerDeps, McpPeerState, McpPeerSubscription, McpRoot, McpUpstreams } from "./peer";
+import type {
+	McpPeer,
+	McpPeerDeps,
+	McpPeerRequestOptions,
+	McpPeerState,
+	McpPeerSubscription,
+	McpRoot,
+	McpUpstreams,
+} from "./peer";
 import { cacheParamsKey, isFresh, MCP_ERA_RECHECK_MS, type McpCacheEntry, type McpStore } from "./store";
 
 type RequestId = string | number;
@@ -273,15 +281,30 @@ function isRequestId(value: unknown): value is RequestId {
 /** What the host tells a handshake-era server when no session can put its form to a user. */
 const ELICIT_DECLINED: MCPElicitResult = { action: "decline" };
 
-/** A session's answer as an {@link MCPElicitResult}: anything the form does not produce reads as a decline. */
+/** One accepted value, as the form produces it: anything else disqualifies the whole answer. */
+function elicitValueOf(value: unknown): MCPElicitValue | undefined {
+	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+	if (Array.isArray(value) && value.every(item => typeof item === "string")) return value;
+	return undefined;
+}
+
+/**
+ * A session's answer as an {@link MCPElicitResult}: only what a form produces
+ * is passed on to the server, and anything else reads as a decline.
+ */
 function elicitResultOf(value: unknown): MCPElicitResult {
 	if (!isRecord(value)) return ELICIT_DECLINED;
 	const { action, content } = value;
-	if (action === "accept" && isRecord(content)) {
-		return { action, content: content as Record<string, MCPElicitValue> };
-	}
 	if (action === "decline" || action === "cancel") return { action };
-	return ELICIT_DECLINED;
+	if (action !== "accept" || !isRecord(content)) return ELICIT_DECLINED;
+	// No prototype: a server may name a field `__proto__`, and its answer must be a field like any other.
+	const accepted: Record<string, MCPElicitValue> = Object.create(null);
+	for (const name in content) {
+		const item = elicitValueOf(content[name]);
+		if (item === undefined) return ELICIT_DECLINED;
+		accepted[name] = item;
+	}
+	return { action, content: accepted };
 }
 
 function parseRoots(value: unknown): McpRoot[] {
@@ -557,7 +580,9 @@ export class McpEndpoint implements ModuleUnit {
 				for (const link of this.#links) return link.roots;
 				return [];
 			},
-			elicit: request => this.#askUser(request),
+			// A handshake outlives the calls it serves, so the declaration cannot wait for one that
+			// shows a form; a session that cannot show it declines the ask when the server makes one.
+			canElicit: () => true,
 		};
 		const restore = options.restore;
 		if (restore) {
@@ -705,18 +730,17 @@ export class McpEndpoint implements ModuleUnit {
 
 	/**
 	 * Put a handshake-era server's `elicitation/create` to the session whose
-	 * request is upstream: only that session knows the tool call it belongs to
-	 * and can show the form. `decline` when no such session is left, or when it
+	 * request `call` is: only that call's user can be asked, and it is the one
+	 * the server is answering. `decline` when that session is gone, or when it
 	 * answers with anything but a result.
 	 */
-	async #askUser(request: MCPElicitRequest): Promise<MCPElicitResult> {
-		const link = this.#served;
-		if (!link || link.closed) return ELICIT_DECLINED;
+	async #askUser(link: Link, call: RequestId, request: MCPElicitRequest): Promise<MCPElicitResult> {
+		if (link.closed) return ELICIT_DECLINED;
 		const id = `omp/elicit/${++this.#asked}`;
 		const answered = Promise.withResolvers<MCPElicitResult>();
 		this.#elicitations.set(id, { link, answer: answered.resolve });
 		try {
-			link.send({ jsonrpc: "2.0", id, method: MCP_ELICIT_METHOD, params: { server: this.#name, request } });
+			link.send({ jsonrpc: "2.0", id, method: MCP_ELICIT_METHOD, params: { server: this.#name, call, request } });
 			return await answered.promise;
 		} finally {
 			this.#elicitations.delete(id);
@@ -802,7 +826,15 @@ export class McpEndpoint implements ModuleUnit {
 				: undefined;
 		let response: unknown;
 		try {
-			const result = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
+			const result = await this.#answer(
+				link,
+				id,
+				method,
+				forwarded,
+				meta[OmpMeta.cache],
+				controller.signal,
+				onProgress,
+			);
 			response = { jsonrpc: "2.0", id, result };
 		} catch (error) {
 			response = errorResponse(id, this.#encode(error));
@@ -815,6 +847,7 @@ export class McpEndpoint implements ModuleUnit {
 
 	async #answer(
 		link: Link,
+		id: RequestId,
 		method: string,
 		params: Record<string, unknown>,
 		hint: unknown,
@@ -829,8 +862,12 @@ export class McpEndpoint implements ModuleUnit {
 			hint === MCP_NO_STORE
 		) {
 			this.#served = link;
+			// The user of this call is the only one a handshake-era server can be asking about.
+			const elicit = mayAskUser(params)
+				? (request: MCPElicitRequest) => this.#askUser(link, id, request)
+				: undefined;
 			try {
-				return await this.#call(method, params, { signal, onProgress });
+				return await this.#call(method, params, { signal, onProgress, elicit });
 			} catch (error) {
 				this.#noteUnknownTool(method, error);
 				throw error;
@@ -869,7 +906,7 @@ export class McpEndpoint implements ModuleUnit {
 	async #call(
 		method: string,
 		params: Record<string, unknown>,
-		options: { signal: AbortSignal; onProgress?: (progress: Record<string, unknown>) => void },
+		options: McpPeerRequestOptions & { signal: AbortSignal },
 	): Promise<Record<string, unknown>> {
 		this.#inflight++;
 		this.#armIdle();

@@ -24,19 +24,29 @@ export const MCP_LEGACY_INITIALIZE_PARAMS: MCPInitializeParams = {
  * takes them as leave to call `elicitation/create` for the life of the session
  * it opens here, so they are decided per session, not per client.
  */
-export function legacyInitializeParams(elicit: boolean): MCPInitializeParams {
-	if (!elicit) return { ...MCP_LEGACY_INITIALIZE_PARAMS };
+export function legacyInitializeParams(options: LegacySessionOptions): Record<string, unknown> {
 	return {
 		...MCP_LEGACY_INITIALIZE_PARAMS,
-		capabilities: { ...MCP_LEGACY_INITIALIZE_PARAMS.capabilities, ...MCP_ASK_CAPABILITIES["elicitation/create"] },
-	};
+		capabilities: options.elicit
+			? { ...MCP_LEGACY_INITIALIZE_PARAMS.capabilities, ...MCP_ASK_CAPABILITIES["elicitation/create"] }
+			: MCP_LEGACY_INITIALIZE_PARAMS.capabilities,
+	} satisfies MCPInitializeParams;
+}
+
+/** What one handshake-era session is opened with. */
+export interface LegacySessionOptions {
+	/** Aborting cancels the handshake and rejects with the abort reason. */
+	signal?: AbortSignal;
+	/**
+	 * Declares form elicitation in the handshake, which is what lets the server
+	 * ask the user anything during the session; see {@link legacyInitializeParams}.
+	 */
+	elicit?: boolean;
 }
 
 /**
  * Open the `initialize` session on a connected `transport` and return the
- * server's answer. `elicit` declares form elicitation in the handshake, which
- * is what lets the server ask the user anything during the session; see
- * {@link legacyInitializeParams}.
+ * server's answer.
  *
  * The transport's `onRequest` handler must already be installed: a server may
  * ask for `roots/list` as soon as it has seen `notifications/initialized`.
@@ -47,11 +57,11 @@ export function legacyInitializeParams(elicit: boolean): MCPInitializeParams {
  */
 export async function openLegacySession(
 	transport: MCPTransport,
-	signal?: AbortSignal,
-	elicit = false,
+	options: LegacySessionOptions = {},
 ): Promise<MCPInitializeResult> {
+	const { signal } = options;
 	const session = parseInitializeResult(
-		await transport.request<unknown>("initialize", { ...legacyInitializeParams(elicit) }, { signal }),
+		await transport.request<unknown>("initialize", legacyInitializeParams(options), { signal }),
 	);
 	signal?.throwIfAborted();
 

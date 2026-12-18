@@ -9,6 +9,8 @@
  * - `capabilities`: returns the `capabilities` the client declared in `initialize`.
  * - `elicit`: sends `elicitation/create` and returns the client's answer, or
  *   the error it was refused with.
+ * - `hold`: leaves the call unanswered until a `release` call answers it.
+ * - `release`: answers every call a `hold` left open.
  * - `change`: sends `notifications/tools/list_changed`.
  * - `touch`: sends `notifications/resources/updated` for `arguments.uri`.
  * - `subscribed`: returns the URIs currently subscribed.
@@ -35,6 +37,8 @@ const subscribed = new Set<string>();
 let subscribeCalls = 0;
 /** Client requests waiting for an answer of ours, by the id we asked with; the value is the call's id. */
 const awaiting = new Map<string, { caller: string | number; kind: "roots" | "elicit" }>();
+/** Calls a `hold` tool left unanswered, by their id. */
+const holding = new Set<string | number>();
 let initializeCapabilities: unknown;
 let asked = 0;
 
@@ -52,6 +56,8 @@ const TOOLS = [
 	tool("elicit", "Asks the client's user to confirm, and returns the answer.", {
 		message: { type: "string", description: "What to ask." },
 	}),
+	tool("hold", "Leaves the call unanswered until a release call answers it."),
+	tool("release", "Answers every call a hold left open."),
 	tool("change", "Sends notifications/tools/list_changed."),
 	tool("touch", "Sends notifications/resources/updated for a URI.", { uri: { type: "string" } }),
 	tool("custom", "Sends count notifications/custom/tick.", { count: { type: "number" } }),
@@ -114,6 +120,16 @@ function handle(message: Message): void {
 					const request = `roots-${++asked}`;
 					awaiting.set(request, { caller: id, kind: "roots" });
 					write({ jsonrpc: "2.0", id: request, method: "roots/list" });
+					return;
+				}
+				case "hold":
+					holding.add(id);
+					return;
+				case "release": {
+					const released = [...holding];
+					holding.clear();
+					for (const caller of released) write({ jsonrpc: "2.0", id: caller, result: text("released") });
+					write({ jsonrpc: "2.0", id, result: text(released.length) });
 					return;
 				}
 				case "capabilities":

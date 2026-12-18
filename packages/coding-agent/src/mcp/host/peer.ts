@@ -29,12 +29,12 @@ export interface McpPeerDeps {
 	/** Roots answered to a handshake-era upstream's `roots/list`, read at call time. */
 	roots(): McpRoot[];
 	/**
-	 * Put a handshake-era upstream's `elicitation/create` to the session that
-	 * last sent a request upstream, and resolve with its answer. Without it the
-	 * handshake declares no elicitation and the server's ask is refused; a
-	 * session that cannot show a form, or one that is gone, is a decline.
+	 * Whether a session attached to this host can put a form to its user, read
+	 * at the `initialize` handshake: a handshake-era server takes the declared
+	 * capability as leave to ask for the life of the session it opens. Without
+	 * it the session declares roots only and the server's ask is refused.
 	 */
-	elicit?(request: MCPElicitRequest): Promise<MCPElicitResult>;
+	canElicit?(): boolean;
 }
 
 /** Options of {@link McpPeer.request}. */
@@ -43,6 +43,15 @@ export interface McpPeerRequestOptions {
 	signal?: AbortSignal;
 	/** Receives the `params` of each `notifications/progress` for this request, minus the token. */
 	onProgress?: (progress: Record<string, unknown>) => void;
+	/**
+	 * Puts a handshake-era upstream's `elicitation/create` to the user of this
+	 * request, for the asks that arrive while it is upstream: the server has no
+	 * way to name the call it is answering, so a request is the only owner an
+	 * ask can be attributed to. Undefined when this call's user cannot be
+	 * asked, and the peer declines an ask it cannot attribute to exactly one
+	 * such request.
+	 */
+	elicit?: (request: MCPElicitRequest) => Promise<MCPElicitResult>;
 }
 
 /** An open `subscriptions/listen` stream on a peer. */

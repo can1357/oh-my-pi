@@ -110,15 +110,9 @@ describe("legacy peer over a subprocess", () => {
 		expect(toolJson(result)).toEqual(ROOTS);
 	});
 
-	it("declares form elicitation on the handshake and puts the server's elicitation/create to the session", async () => {
+	it("declares form elicitation on the handshake and puts the server's elicitation/create to the call's user", async () => {
 		const asked: MCPElicitRequest[] = [];
-		peer = await mcpUpstreams.start(stdioSpec(LEGACY_SERVER), "legacy", {
-			...realDeps(),
-			elicit: async request => {
-				asked.push(request);
-				return { action: "accept", content: { confirm: true } };
-			},
-		});
+		peer = await mcpUpstreams.start(stdioSpec(LEGACY_SERVER), "legacy", { ...realDeps(), canElicit: () => true });
 		const capabilities = await peer.request("tools/call", {
 			name: "capabilities",
 			arguments: {},
@@ -126,7 +120,16 @@ describe("legacy peer over a subprocess", () => {
 		});
 		expect(toolJson(capabilities)).toEqual({ roots: { listChanged: false }, elicitation: { form: {} } });
 
-		const answer = await peer.request("tools/call", { name: "elicit", arguments: {}, _meta: requestMeta() });
+		const answer = await peer.request(
+			"tools/call",
+			{ name: "elicit", arguments: {}, _meta: requestMeta() },
+			{
+				elicit: async request => {
+					asked.push(request);
+					return { action: "accept", content: { confirm: true } };
+				},
+			},
+		);
 
 		expect(toolJson(answer)).toEqual({ action: "accept", content: { confirm: true } });
 		expect(asked).toEqual([
@@ -139,6 +142,28 @@ describe("legacy peer over a subprocess", () => {
 				},
 			},
 		]);
+	});
+
+	it("declines an ask whose owner it cannot tell: two calls that can both be asked are upstream", async () => {
+		const asked: MCPElicitRequest[] = [];
+		peer = await mcpUpstreams.start(stdioSpec(LEGACY_SERVER), "legacy", { ...realDeps(), canElicit: () => true });
+		const elicit = async (request: MCPElicitRequest) => {
+			asked.push(request);
+			return { action: "accept" as const, content: { confirm: true } };
+		};
+		// Held open, so the ask arrives while this call and the one asking are both upstream.
+		const held = peer.request("tools/call", { name: "hold", arguments: {}, _meta: requestMeta() }, { elicit });
+
+		const answer = await peer.request(
+			"tools/call",
+			{ name: "elicit", arguments: {}, _meta: requestMeta() },
+			{ elicit },
+		);
+		await peer.request("tools/call", { name: "release", arguments: {}, _meta: requestMeta() });
+		await held;
+
+		expect(toolJson(answer)).toEqual({ action: "decline" });
+		expect(asked).toEqual([]);
 	});
 
 	it("keeps the roots-only handshake and refuses elicitation when no session can ask its user", async () => {
