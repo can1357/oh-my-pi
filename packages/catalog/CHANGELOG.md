@@ -25,6 +25,10 @@
 - Stencil now appears first in `/login`, without the “invite only” label.
 - New sessions reuse the previously downloaded model catalog when it hasn’t changed, avoiding another download.
 
+### Fixed
+
+- Dynamically routed LiteLLM models now use the gateway’s reported cost for streaming Chat Completions, even when the routing alias has no catalog price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
