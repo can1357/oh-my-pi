@@ -149,6 +149,9 @@ export async function beginContainedSandboxTest(name: string): Promise<Contained
 	const artifacts = path.join(root, "artifacts");
 	const tmp = path.join(root, "tmp");
 	for (const dir of [workspace, outside, artifacts, tmp]) fs.mkdirSync(dir);
+	// TempDir caches the OS temp dir on its first relative-prefix use. Cache the real one now: first use
+	// under the spy below would pin it to this test's `tmp`, dead once the scratch tree is removed.
+	TempDir.createSync().removeSync();
 	// The sandbox always grants tmpdir; keep it away from the workspace and `outside`.
 	vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
 	const settings = await Settings.init({ inMemory: true, cwd: workspace });
