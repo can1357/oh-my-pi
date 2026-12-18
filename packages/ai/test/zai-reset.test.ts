@@ -15,7 +15,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { AuthStorage, type OAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { zaiMintKeyHook } from "@oh-my-pi/pi-ai/registry/oauth/zai";
+import { zaiProjectTokenHook } from "@oh-my-pi/pi-ai/registry/oauth/zai";
 import {
 	listZaiResetStatus,
 	requestZaiResetOpportunity,
@@ -625,7 +625,7 @@ describe("zai usage report resetCredits", () => {
 	});
 });
 
-describe("zaiMintKeyHook", () => {
+describe("zaiProjectTokenHook", () => {
 	function mintFetch(): FetchImpl {
 		return (async (url: string, init?: RequestInit) => {
 			const path = new URL(String(url)).pathname;
@@ -645,15 +645,15 @@ describe("zaiMintKeyHook", () => {
 			if (path.endsWith("/api_keys") && init?.method !== "POST") {
 				return Response.json([{ name: "oh-my-pi", apiKey: "key-1" }]);
 			}
-			if (/\/api_keys\/copy\//.test(path)) {
-				return Response.json({ code: 200, data: { secretKey: "sec-1" } });
+			if (path.endsWith("/access_tokens")) {
+				return Response.json({ code: 200, data: { enable: true, accessToken: "project-token", expiresIn: 3600 } });
 			}
 			return Response.json({ code: 404, msg: `unexpected ${path}` });
 		}) as unknown as FetchImpl;
 	}
 
-	it("banks both login JWTs before replacing access with the minted key", async () => {
-		const result = await zaiMintKeyHook(
+	it("banks both login JWTs before replacing access with the project token", async () => {
+		const result = await zaiProjectTokenHook(
 			{ refresh: "refresh-1", access: "maas-oauth-jwt", expires: 123 },
 			{
 				provider: "zai",
@@ -662,14 +662,15 @@ describe("zaiMintKeyHook", () => {
 				fetch: mintFetch(),
 			},
 		);
-		expect(result.access).toBe("key-1.sec-1");
+		expect(result.access).toBe("project-token");
+		expect(result.refresh).toBe("biz-token");
 		// Without the capture the reset JWTs were discarded at this exact step.
 		expect(result.zcodeJwt).toBe("zcode-jwt-255");
 		expect(result.zaiOauthJwt).toBe("maas-oauth-jwt");
 	});
 
 	it("still completes login when the exchange response carries no zcode token", async () => {
-		const result = await zaiMintKeyHook(
+		const result = await zaiProjectTokenHook(
 			{ refresh: "refresh-1", access: "maas-oauth-jwt", expires: 123 },
 			{
 				provider: "zai",
@@ -678,7 +679,7 @@ describe("zaiMintKeyHook", () => {
 				fetch: mintFetch(),
 			},
 		);
-		expect(result.access).toBe("key-1.sec-1");
+		expect(result.access).toBe("project-token");
 		expect("zcodeJwt" in result).toBe(false);
 		expect("zaiOauthJwt" in result).toBe(false);
 	});
