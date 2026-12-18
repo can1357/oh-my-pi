@@ -2085,7 +2085,15 @@ export class SessionManager {
 		const continuation = sessionFile === this.#sessionFile ? this.#continuationReason() : undefined;
 		const target = continuation !== undefined ? this.#moveOffSessionFile(continuation) : sessionFile;
 		const body = this.#serializeBody();
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		let ownershipBlocked = false;
+		const guardedCommit = () => {
+			if (commitGuard && !commitGuard()) return false;
+			if (target !== this.#sessionFile) return true;
+			if (this.#continuationReason() === undefined) return true;
+			ownershipBlocked = true;
+			return false;
+		};
+		const options = { expectedSize: this.#expectedDiskSize, commitGuard: guardedCommit };
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -2110,6 +2118,19 @@ export class SessionManager {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
+		}
+		if (ownershipBlocked) {
+			const lostContinuation = this.#continuationReason();
+			if (lostContinuation === undefined)
+				throw this.#latchIndeterminate(operationError, [
+					new Error("Session ownership became indeterminate during repair."),
+				]);
+			return this.#publishAuthoritativeBody(
+				this.#moveOffSessionFile(lostContinuation),
+				operationError,
+				commitGuard,
+				recoveries,
+			);
 		}
 		this.#recordFullRewrite(body.bytes);
 	}
@@ -2409,9 +2430,15 @@ export class SessionManager {
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
 				const body = this.#serializeBody();
+				let ownershipBlocked = false;
 				const options = {
 					expectedSize: this.#expectedDiskSize,
-					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+					commitGuard: () => {
+						if (this.#released || this.#diskEpoch !== epoch) return false;
+						if (this.#continuationReason() === undefined) return true;
+						ownershipBlocked = true;
+						return false;
+					},
 				};
 				try {
 					await (this.#storage.writeLinesAtomic
@@ -2442,6 +2469,13 @@ export class SessionManager {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
 					return false;
+				}
+				if (ownershipBlocked) {
+					const lostContinuation = this.#continuationReason();
+					if (lostContinuation === undefined) return false;
+					this.#moveOffSessionFile(lostContinuation);
+					this.#atomicRewriteDirty = true;
+					continue;
 				}
 				this.#recordFullRewrite(body.bytes);
 				this.#landedRewrite = { sessionFile, entryCount: body.stamp.entryCount, lastEntry: body.stamp.lastEntry };
@@ -3597,7 +3631,11 @@ export class SessionManager {
 			// even when the path stays the same.
 			await assertSourceIsOurs(this.#sessionFile);
 			this.#claimSession();
-			if (this.#sessionClaim?.release === undefined) {
+			if (
+				this.#sessionClaim?.release === undefined ||
+				this.#sessionClaim.sessionId !== this.#sessionId ||
+				this.#sessionClaim.lost
+			) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session "${this.#sessionFile}": another live omp process writes it. Nothing was moved.`,
 				);
@@ -3652,7 +3690,17 @@ export class SessionManager {
 				try {
 					if (sessionFileExisted && sessionPathChanged) {
 						// The drain awaited: re-check that both paths still hold the
-						// sessions we checked.
+						// sessions we checked, and that this process still owns the source lease.
+						this.#claimSession();
+						if (
+							this.#sessionClaim?.release === undefined ||
+							this.#sessionClaim.sessionId !== this.#sessionId ||
+							this.#sessionClaim.lost
+						) {
+							throw new SessionMoveRefusedError(
+								`Cannot move session "${oldSessionFile}": another live omp process writes it. Nothing was moved.`,
+							);
+						}
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
 						try {

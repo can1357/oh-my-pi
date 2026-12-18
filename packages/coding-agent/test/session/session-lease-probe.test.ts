@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -13,7 +13,7 @@ import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
-import { localLeaseHeld } from "../../src/session/lease-client";
+import { localLeaseBinding } from "../../src/session/lease-client";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
@@ -97,14 +97,15 @@ for await (const _ of console) {}`,
 	return child;
 }
 
-async function waitForLeaseLoss(id: string): Promise<void> {
+async function waitForLeaseDisconnection(id: string): Promise<void> {
 	await waitFor(async () => {
 		{
 			const { promise, resolve } = Promise.withResolvers<void>();
 			setImmediate(resolve);
 			await promise;
 		}
-		return !localLeaseHeld(getSessionsDir(), `session:${id}`);
+		const binding = localLeaseBinding(getSessionsDir(), `session:${id}`);
+		return binding === "offline" || binding === "lost";
 	}, "lease connection loss");
 }
 
@@ -243,6 +244,81 @@ describe("session lease bridge", () => {
 		next!.release();
 	}, 30_000);
 
+	it("reports an offline non-shared local reservation as held", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		const id = Bun.randomUUIDv7();
+		const lease = tryAcquireSessionLease(id);
+		expect(lease).not.toBeNull();
+		try {
+			expect(probeSessionLeases([id])).toEqual({ held: [id], unknown: [] });
+		} finally {
+			lease!.release();
+		}
+	});
+
+	it("keeps confirmed contention scoped to the contended session key", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-key-contention-");
+		const storage = new FileSessionStorage();
+		const id = Bun.randomUUIDv7();
+		const file = dir.join("owned.jsonl");
+		const first = storage.claimSession(id, file, { managed: true });
+		const second = storage.claimSession(id, file, { managed: true });
+		expect(first).not.toBeNull();
+		expect(second).not.toBeNull();
+		let peerClaimed = false;
+		try {
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			peerClaimed = await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+				profile: getSessionsDir(),
+				key: `session:${id}`,
+			});
+			expect(peerClaimed).toBe(true);
+			expect(storage.hasSessionClaim(id, file)).toBe(false);
+			first!();
+			const sibling = storage.claimSession(Bun.randomUUIDv7(), dir.join("sibling.jsonl"), { managed: true });
+			expect(sibling).not.toBeNull();
+			sibling!();
+		} finally {
+			first!();
+			second!();
+			if (peerClaimed) {
+				const peer = await daemonClient();
+				await peer.call(SESSION_LEASES_KIND, "release", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				});
+			}
+		}
+	}, 30_000);
+
+	it("re-enrolls a raw shared session claim after its daemon dies", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-raw-reconnect-");
+		const storage = new FileSessionStorage();
+		const id = Bun.randomUUIDv7();
+		const release = storage.claimSession(id, dir.join("replica.jsonl"));
+		expect(release).not.toBeNull();
+		try {
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"raw shared lease enrollment with the successor",
+			);
+		} finally {
+			release!();
+		}
+	}, 30_000);
+
 	it.each(["append", "rewrite"] as const)(
 		"continues in a separate journal on the first %s after losing ownership to a peer",
 		async operation => {
@@ -258,7 +334,7 @@ describe("session lease bridge", () => {
 				const originalBytes = fs.readFileSync(original);
 				process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
 				await closeDaemonClient();
-				await waitForLeaseLoss(id);
+				await waitForLeaseDisconnection(id);
 				const peer = await daemonClient();
 				daemon.track(peer.welcome.daemon.pid);
 				expect(
@@ -268,7 +344,14 @@ describe("session lease bridge", () => {
 					}),
 				).toBe(true);
 				try {
-					if (operation === "rewrite") await manager.rewriteEntries();
+					if (operation === "rewrite") {
+						await manager.rewriteEntries();
+						const rewrittenTo = manager.getSessionFile()!;
+						expect(rewrittenTo).not.toBe(original);
+						expect(manager.getHeader()?.continuationOf).toBe(id);
+						expect(fs.readFileSync(original)).toEqual(originalBytes);
+						expect(fs.existsSync(rewrittenTo)).toBe(true);
+					}
 					manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
 					manager.flushSync();
 					const continuation = manager.getSessionFile()!;
@@ -315,7 +398,105 @@ describe("session lease bridge", () => {
 		30_000,
 	);
 
-	it("keeps the original journal when the daemon restarts without a competing writer", async () => {
+	it("publishes an in-flight rewrite to a continuation when ownership is lost during staging", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-staged-rewrite-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const createFile = Bun.file;
+		const stagingReady = Promise.withResolvers<void>();
+		const releaseStaging = Promise.withResolvers<void>();
+		let intercepted = false;
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const originalBytes = fs.readFileSync(original);
+			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+				const file = createFile(input as string, options);
+				if (
+					intercepted ||
+					typeof input !== "string" ||
+					path.dirname(input) !== dir.path() ||
+					!input.endsWith(".tmp")
+				) {
+					return file;
+				}
+				intercepted = true;
+				const createWriter = file.writer.bind(file);
+				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
+					const sink = createWriter(writerOptions);
+					const end = sink.end.bind(sink);
+					vi.spyOn(sink, "end").mockImplementation(async () => {
+						stagingReady.resolve();
+						await releaseStaging.promise;
+						return end();
+					});
+					return sink;
+				});
+				return file;
+			});
+			const rewrite = manager.rewriteEntries();
+			await stagingReady.promise;
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			releaseStaging.resolve();
+			await rewrite;
+			const continuation = manager.getSessionFile()!;
+			expect(continuation).not.toBe(original);
+			expect(manager.getHeader()?.continuationOf).toBe(id);
+			expect(fs.readFileSync(original)).toEqual(originalBytes);
+			expect(fs.existsSync(continuation)).toBe(true);
+		} finally {
+			releaseStaging.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("refuses relocation after ownership is confirmed lost", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-refused-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const originalBytes = fs.readFileSync(original);
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			await expect(manager.moveTo(dir.join("next-cwd"), dir.join("target-sessions"))).rejects.toThrow(
+				"another live omp process writes it",
+			);
+			expect(manager.getSessionFile()).toBe(original);
+			expect(fs.readFileSync(original)).toEqual(originalBytes);
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("keeps the original journal when a write reaches the restart gap before the successor", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		using dir = TempDir.createSync("omp-lease-restart-");
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
@@ -327,10 +508,14 @@ describe("session lease bridge", () => {
 			await manager.flush();
 			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
 			await closeDaemonClient();
-			await waitForLeaseLoss(id);
+			await waitForLeaseDisconnection(id);
+			manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+			await manager.flush();
+			expect(manager.getSessionFile()).toBe(original);
+			expect(manager.getSessionId()).toBe(id);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
-			manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+			manager.appendMessage({ role: "user", content: "later", timestamp: 3 });
 			await manager.flush();
 			expect(manager.getSessionFile()).toBe(original);
 			expect(manager.getSessionId()).toBe(id);
@@ -354,7 +539,7 @@ describe("session lease bridge", () => {
 								? [entry.message.content]
 								: [],
 						),
-				).toEqual(["before", "after"]);
+				).toEqual(["before", "after", "later"]);
 			} finally {
 				await reopened.close();
 			}
@@ -381,7 +566,7 @@ describe("session lease bridge", () => {
 			await victim.flush();
 			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
 			await closeDaemonClient();
-			await waitForLeaseLoss(id);
+			await waitForLeaseDisconnection(id);
 			fs.copyFileSync(otherFile, original);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);

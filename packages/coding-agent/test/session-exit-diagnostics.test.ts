@@ -28,7 +28,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient } from "../src/daemon/client";
-import { localLeaseHeld } from "../src/session/lease-client";
+import { localLeaseBinding } from "../src/session/lease-client";
 import { SESSION_LEASES_KIND } from "../src/session/move-control";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../src/session/session-manager.ts");
@@ -277,8 +277,9 @@ describe("session exit diagnostics", () => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			setImmediate(resolve);
 			await promise;
-			return !localLeaseHeld(getSessionsDir(), `session:${id}`);
-		}, "writer lease loss");
+			const binding = localLeaseBinding(getSessionsDir(), `session:${id}`);
+			return binding === "offline" || binding === "lost";
+		}, "writer lease disconnection");
 
 		const peer = await daemonClient();
 		daemon.track(peer.welcome.daemon.pid);

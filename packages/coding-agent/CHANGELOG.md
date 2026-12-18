@@ -25,7 +25,7 @@
 - Opening a URL on Windows no longer lets typographic quotes (‘ ’ ‚ ‛) break out of the PowerShell command.
 - MCP OAuth logins refuse authorization URLs that are not http or https instead of handing them to the OS.
 - The browser relay accepts extension connections only from omp's registered extension installs.
-- Sessions keep saving in a linked continuation after losing their daemon lease or when another writer takes the journal, leaving the original file untouched ([#22817](https://github.com/can1357/oh-my-pi/pull/22817) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
+- Sessions keep saving in a linked continuation after losing their daemon lease or when another writer takes the journal, leaving the original file untouched ([#23348](https://github.com/can1357/oh-my-pi/pull/23348) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 - `ask` forms now wrap `<pre>` lines wider than the dialog instead of cutting them with `…` ([#23339](https://github.com/can1357/oh-my-pi/issues/23339))
 - The todo tool now accepts an operation whose JSON was encoded into its `op` argument instead of rejecting it as an invalid op value ([#23332](https://github.com/can1357/oh-my-pi/pull/23332) by [@Jayvinz](https://github.com/Jayvinz))
 - `provider/*` model globs now match every model of that provider, including model IDs that contain slashes ([#23334](https://github.com/can1357/oh-my-pi/pull/23334) by [@justdoGIT](https://github.com/justdoGIT)).

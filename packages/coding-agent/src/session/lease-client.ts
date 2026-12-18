@@ -94,7 +94,9 @@ class LeaseBridge {
 			if (lease.client !== this) continue;
 			lease.lost = true;
 			lease.client = undefined;
-			if (!lease.share || !lease.key.startsWith("session:")) watchOffline(lease, this.endpoint);
+			if (!lease.share || !lease.key.startsWith("session:") || lease.rawHolders > 0) {
+				watchOffline(lease, this.endpoint);
+			}
 		}
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
@@ -188,6 +190,7 @@ interface HeldLease {
 	session?: SessionOwnerInfo;
 	client?: LeaseBridge;
 	lost?: boolean;
+	contested?: boolean;
 	share: boolean;
 	refs: number;
 	rawHolders: number;
@@ -224,9 +227,13 @@ function enrollOffline(client: LeaseBridge): void {
 				params: { profile: lease.profile, key: lease.key, session: lease.session },
 			});
 			if (granted === null) return; // Endpoint present but still no running daemon.
-			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
-			lease.client = client;
-			lease.lost = false;
+			if (!granted) {
+				lease.contested = true;
+				lease.client = undefined;
+			} else {
+				lease.client = client;
+				lease.lost = false;
+			}
 		} catch (error) {
 			// The connection went away mid-pass: nothing was refused, so the next bridge retries.
 			if (client.lost) return;
@@ -244,9 +251,13 @@ function enrollLease(client: LeaseBridge, lease: HeldLease): void {
 			params: { profile: lease.profile, key: lease.key, session: lease.session },
 		});
 		if (granted === null) return;
-		if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
-		lease.client = client;
-		lease.lost = false;
+		if (!granted) {
+			lease.contested = true;
+			lease.client = undefined;
+		} else {
+			lease.client = client;
+			lease.lost = false;
+		}
 	} catch (error) {
 		if (client.lost) return;
 		failEnrollment(lease, error);
@@ -305,7 +316,7 @@ export function claimLease(
 	assertProfile(profile);
 	let held = heldKeys.get(key);
 	if (held) {
-		if (!share || !held.share || held.profile !== profile) return null;
+		if (!share || !held.share || held.profile !== profile || held.contested) return null;
 		recoverLost(held);
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
@@ -328,6 +339,7 @@ export function claimLease(
 		assertHeld: () => {
 			recoverLost(claim);
 			assertProfile(profile);
+			if (claim.contested) throw new Error(`Another writer holds ${key}`);
 		},
 		release: () => {
 			if (released) return;
@@ -354,32 +366,34 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 	const held = heldKeys.get(key);
 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
 	recoverLost(held);
+	if (held.contested) throw new Error(`Another writer holds ${key}`);
 	if (!held.client) {
 		enrolledBridge();
 		assertProfile(profile);
+		if (held.contested) throw new Error(`Another writer holds ${key}`);
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
 	held.session = session;
 }
 
-/** This realm owns the session as a writer, not as a GC reservation. */
+/** This realm holds the session key as a writer, even while its daemon connection is offline. */
 export function localLeaseHeld(profile: string, key: string): boolean {
 	const lease = heldKeys.get(key);
-	return lease?.profile === profile && lease.share && !lease.error && !lease.lost;
+	return lease?.profile === profile && lease.share === true;
 }
 
 export function localLeaseBinding(profile: string, key: string): "live" | "enrolled" | "offline" | "lost" {
 	const lease = heldKeys.get(key);
-	if (!lease || lease.profile !== profile || !lease.share || lease.error) return "lost";
+	if (!lease || lease.profile !== profile || !lease.share || lease.error || lease.contested) return "lost";
 	recoverLost(lease);
 	if (lease.client) return "live";
 	const client = bridge();
-	if (!client) return lease.lost ? "lost" : "offline";
+	if (!client) return "offline";
 	if (lease.lost) enrollLease(client, lease);
 	else if (offline.has(lease)) enrollOffline(client);
-	if (lease.error) return "lost";
+	if (lease.error || lease.contested) return "lost";
 	if (lease.client) return "enrolled";
-	return lease.lost ? "lost" : "offline";
+	return "offline";
 }
 
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {
@@ -399,7 +413,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	let failed = false;
 	const reserved = (id: string) => {
 		const lease = heldKeys.get(`session:${id}`);
-		return lease?.profile === profile && lease.share && !lease.error && !lease.lost;
+		return lease?.profile === profile && !lease.error && !lease.contested;
 	};
 	// A daemon that just left a request unanswered may hold any of them.
 	if (stalled(daemonTarget().endpoint)) failed = true;

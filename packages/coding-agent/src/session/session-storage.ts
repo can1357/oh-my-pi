@@ -1148,13 +1148,17 @@ export class FileSessionStorage implements SessionStorage {
 		});
 	}
 
-	/** A session claimed by this realm is not owned elsewhere. */
+	/** A session this realm still claims is not owned elsewhere until its replacement is confirmed. */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
+		if (sessionId === undefined) return false;
 		const profile = this.profile ?? getSessionsDir();
-		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
-		const { held, unknown } = probeSessionLeases([sessionId], profile);
-		return held.length !== 0 || unknown.length !== 0;
+		const key = `session:${sessionId}`;
+		if (!localLeaseHeld(profile, key)) {
+			const { held, unknown } = probeSessionLeases([sessionId], profile);
+			return held.length !== 0 || unknown.length !== 0;
+		}
+		return localLeaseBinding(profile, key) === "lost";
 	}
 
 	/**
