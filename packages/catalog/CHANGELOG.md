@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.8.2] - 2026-12-18
+
+### Breaking Changes
+
+- Removed the `stripDeepseekSpecialTokens` compatibility flag and the `strip-deepseek-special-tokens` catalog rule axis. DeepSeek replies now have these special tokens stripped automatically on all hosts.
+
 ### Added
 
 - Claude and OpenAI models used through omp pass (`stencil`) now support native context compaction when Stencil Cloud advertises the `compaction` capability.
@@ -9,10 +15,6 @@
 ### Changed
 
 - Providers that use the native Ollama API, including custom providers, can now recover text-formatted tool calls using catalog rules for DeepSeek, Kimi, and Qwen. The Ollama adapter also supports `compat.streamMarkupHealingPattern`.
-
-### Breaking Changes
-
-- Removed the `stripDeepseekSpecialTokens` compatibility flag and the `strip-deepseek-special-tokens` catalog rule axis. DeepSeek replies now have these special tokens stripped automatically on all hosts.
 
 ## [19.8.1] - 2026-12-18
 

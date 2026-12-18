@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.2] - 2026-12-18
+
 ### Added
 
 - Check Spotlight access through the auth gateway with `GET /v1/spotlight` without running a ranking.

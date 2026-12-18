@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.2] - 2026-12-18
+
 ### Added
 
 - Added `tools.textToolCalls` (on by default). Turn it off to prevent model-generated text from running as tool calls, including text calls from DeepSeek, Kimi K2, and Qwen on Ollama, in-band calls via `tools.format`, and inline edit recovery. These calls are reported as failed without running. When enabled, recovery may still mistake quoted content for an intended call.
