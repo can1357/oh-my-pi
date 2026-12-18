@@ -4,6 +4,7 @@
 
 ### Added
 
+- Subagents can call the host tools their agent definition lists, and a revive drops one the parent no longer offers ([#23330](https://github.com/can1357/oh-my-pi/pull/23330) by [@404khai](https://github.com/404khai))
 - Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
 ### Changed
 
