@@ -3513,13 +3513,28 @@ mod testing {
 		super::tool_process(command, None, super::ToolEnv::Cleared).output()
 	}
 
-	/// An executable file `name` in `dir` holding `body`.
+	/// An executable file `name` in `dir` holding `body`, written by a child
+	/// `/bin/sh`, then given mode 0755 by its path.
+	///
+	/// The tests run as threads of one process. While this process holds a
+	/// file open for writing, every child another thread forks gets a copy
+	/// of the descriptor and keeps it until the child execs or exits, and the
+	/// kernel refuses to run a file someone holds open for writing
+	/// (`ETXTBSY`, "Text file busy"). So the program is never opened here: a
+	/// child writes it and exits before this returns, and chmod(2) opens
+	/// nothing.
 	#[cfg(target_os = "linux")]
 	pub(crate) fn executable(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
 		use std::os::unix::fs::PermissionsExt as _;
 
 		let file = dir.join(name);
-		std::fs::write(&file, body).unwrap();
+		let status = std::process::Command::new("/bin/sh")
+			.args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
+			.arg(&file)
+			.arg(body)
+			.status()
+			.unwrap_or_else(|error| panic!("writing {}: {error}", file.display()));
+		assert!(status.success(), "writing {}: {status}", file.display());
 		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
 		file
 	}
