@@ -10,7 +10,13 @@ import {
 import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
-import { authoredPatchCompat, type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
+import {
+	authoredPatchCompat,
+	type ModelPatch,
+	mergeCompat,
+	mergeRemoteCompactionConfig,
+	normalizeCustomTokenLimit,
+} from "./model-patch";
 import { parseModelString } from "./model-selector";
 import type { ModelOverride, ProviderAuthMode } from "./models-config-schema";
 export interface CustomModelDefinitionLike extends ModelPatch {
@@ -193,9 +199,14 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		built.cost = { ...resolvedModel.cost };
 		delete built.cost.timeBased;
 	}
-	// Explicit custom limits outrank the catalog `limits-patch` buildModel applied.
-	if (resolvedModel.contextWindow !== undefined) built.contextWindow = resolvedModel.contextWindow;
-	if (resolvedModel.maxTokens !== undefined) built.maxTokens = resolvedModel.maxTokens;
+	// Explicit custom limits outrank the catalog `limits-patch` buildModel applied;
+	// discovery shape and cache only admit positive numbers or null.
+	if (resolvedModel.contextWindow !== undefined) {
+		built.contextWindow = normalizeCustomTokenLimit(resolvedModel.contextWindow);
+	}
+	if (resolvedModel.maxTokens !== undefined) {
+		built.maxTokens = normalizeCustomTokenLimit(resolvedModel.maxTokens);
+	}
 	return built;
 }
 
