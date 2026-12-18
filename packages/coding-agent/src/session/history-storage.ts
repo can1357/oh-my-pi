@@ -97,6 +97,28 @@ function historyFilterParams(filter: HistoryFilter): SQLQueryBindings[] {
 const HISTORY_FILTER_PARAMS = 4;
 
 /**
+ * A {@link HistoryFilter} as plain conditions, numbered from `?first`, and their bindings, for the reads an index
+ * on a filtered column serves: the `?n IS NULL OR` form of {@link historyFilterClause} keeps the planner off it.
+ */
+function historyFilterConditions(
+	filter: HistoryFilter,
+	first: number,
+): { conditions: string[]; params: SQLQueryBindings[] } {
+	const conditions: string[] = [];
+	const params: SQLQueryBindings[] = [];
+	const add = (condition: string, value: SQLQueryBindings) => {
+		conditions.push(`${condition} ?${first + params.length}`);
+		params.push(value);
+	};
+	const { since, until } = filter.window ?? {};
+	if (filter.cwd != null) add("cwd =", filter.cwd);
+	if (filter.sessionId != null) add("session_id =", filter.sessionId);
+	if (since !== undefined) add("created_at >=", since / 1000);
+	if (until !== undefined) add("created_at <", until / 1000);
+	return { conditions, params };
+}
+
+/**
  * Rows a reader may hand to callers. A damaged page cross-linked into
  * `history` decodes foreign bytes as rows (BLOB prompts and counters), which
  * would reach the editor as `Uint8Array`s.
@@ -175,6 +197,15 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
 `;
 
+/**
+ * Indexes of the reads filtered by project or by session, walked newest first. Made after the rebuild pass, which
+ * gives a store older than `session_id` that column.
+ */
+const HISTORY_FILTER_INDEX_DDL = `
+CREATE INDEX IF NOT EXISTS idx_history_cwd_created_at ON history(cwd, created_at);
+CREATE INDEX IF NOT EXISTS idx_history_session_created_at ON history(session_id, created_at);
+`;
+
 /** Rows {@link HistoryStorage.getRecent} reads first; checked on open for decoded foreign rows. */
 const RECENT_WINDOW = 100;
 
@@ -215,7 +246,6 @@ function reindexHistory(db: Database): void {
 /** Statements prepared on one connection; replaced together when the store is repaired. */
 interface HistoryStatements {
 	upsertRow: Statement;
-	recent: Statement;
 	search: Statement;
 	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
 	row: Statement<HistoryRow, [number]>;
@@ -244,8 +274,11 @@ export class HistoryStorage {
 
 	// Prepared statements, made by #attach for each connection
 	#stmts: HistoryStatements;
-	// Search scans by whether they query the full-text index and by term count ({@link #scanStmt}).
+	// Search scans by their SQL, which depends on whether they query the full-text index, the term count and which
+	// filter fields are set ({@link #scanStmt}).
 	#scanStmts = new Map<string, Statement<ScanRow, SQLQueryBindings[]>>();
+	// Recent-prompt reads by their SQL, which depends on which filter fields are set ({@link #recent}).
+	#recentStmts = new Map<string, Statement<HistoryRow, SQLQueryBindings[]>>();
 
 	private constructor(db: Database, dbPath: string) {
 		this.#dbPath = dbPath;
@@ -270,6 +303,7 @@ ${HISTORY_TABLE_DDL}
 		// the rebuild so the dump below always sees it.
 		this.#ensureColumn("use_count", "INTEGER NOT NULL DEFAULT 1");
 		const rebuilt = this.#rebuildHistory();
+		this.#db.run(HISTORY_FILTER_INDEX_DDL);
 
 		this.#db.run(`
 CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(prompt, content='history', content_rowid='id');
@@ -290,9 +324,6 @@ END;
 			}
 		}
 		this.#assertRecentWindowReadable();
-		const recent = this.#db.prepare(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", 1)} ORDER BY created_at DESC, id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 1}`,
-		);
 		const search = this.#db.prepare(
 			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 2}`,
 		);
@@ -315,7 +346,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		const row = this.#db.prepare<HistoryRow, [number]>(
 			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = ?1 AND ${readableRowClause("")}`,
 		);
-		return { upsertRow, recent, search, sessionMatches, row };
+		return { upsertRow, search, sessionMatches, row };
 	}
 
 	/**
@@ -385,8 +416,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#connected = false;
 		for (const stmt of this.#scanStmts.values()) stmt.finalize();
 		this.#scanStmts.clear();
+		for (const stmt of this.#recentStmts.values()) stmt.finalize();
+		this.#recentStmts.clear();
 		this.#stmts.upsertRow.finalize();
-		this.#stmts.recent.finalize();
 		this.#stmts.search.finalize();
 		this.#stmts.sessionMatches.finalize();
 		this.#stmts.row.finalize();
@@ -568,7 +600,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		try {
 			const queued = this.#queuedEntries();
 			// Each queued prompt can displace its own stored row, so read that many more.
-			const rows = this.#stmts.recent.all(...historyFilterParams(filter), safeLimit + queued.length) as HistoryRow[];
+			const rows = this.#recent(filter, safeLimit + queued.length);
 			return this.#withQueued(queued, rows, filter, safeLimit);
 		} catch (error) {
 			logger.error("HistoryStorage getRecent failed", { error: String(error) });
@@ -632,15 +664,15 @@ ON CONFLICT(prompt) DO UPDATE SET
 		limit: number,
 		filter: HistoryFilter,
 	): Generator<void, number[], void> {
-		const likes = terms.map(term => `%${escapeLikePattern(term)}%`);
-		const filterParams = historyFilterParams(filter);
 		try {
-			return yield* scanIds(this.#scanStmt(terms.length, true), [words.match, ...likes, ...filterParams], limit);
+			const { stmt, params } = this.#scanStmt(true, terms, words, filter);
+			return yield* scanIds(stmt, params, limit);
 		} catch (error) {
 			logger.debug("HistoryStorage full-text scan failed", { error: String(error) });
 		}
 		try {
-			return yield* scanIds(this.#scanStmt(terms.length, false), [...likes, ...filterParams], limit);
+			const { stmt, params } = this.#scanStmt(false, terms, words, filter);
+			return yield* scanIds(stmt, params, limit);
 		} catch (error) {
 			logger.error("HistoryStorage substring scan failed", { error: String(error) });
 			return [];
@@ -1001,30 +1033,53 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	/**
-	 * The newest-first scan of {@link #scanMatches}: `termCount` substring terms
-	 * from `?1` (`?2` with `fts`, whose `?1` is the full-text query), then the
-	 * {@link historyFilterClause} parameters. It returns the matches and the
-	 * {@link SCAN_BEAT} beats, never whole prompts; the full-text matches are
-	 * materialized once, on the first prompt no substring term finds.
+	 * The newest-first scan of {@link #scanMatches} and its bindings: a match on
+	 * every term as a substring or, with `fts`, on `words` in the full-text index.
+	 * It returns the matches and the {@link SCAN_BEAT} beats, never whole prompts;
+	 * the full-text matches are materialized once, on the first prompt no
+	 * substring term finds. A scan filtered by project or session walks that
+	 * column's index.
 	 */
-	#scanStmt(termCount: number, fts: boolean): Statement<ScanRow, SQLQueryBindings[]> {
-		const key = `${fts ? "fts" : "like"}:${termCount}`;
-		let stmt = this.#scanStmts.get(key);
-		if (stmt) return stmt;
-		const first = fts ? 2 : 1;
-		const likes = Array.from(
-			{ length: termCount },
-			(_, index) => `prompt LIKE ?${first + index} ESCAPE '\\' COLLATE NOCASE`,
-		).join(" AND ");
+	#scanStmt(
+		fts: boolean,
+		terms: string[],
+		words: WordQuery,
+		filter: HistoryFilter,
+	): { stmt: Statement<ScanRow, SQLQueryBindings[]>; params: SQLQueryBindings[] } {
+		const params: SQLQueryBindings[] = fts ? [words.match] : [];
+		const likes = terms
+			.map(term => {
+				params.push(`%${escapeLikePattern(term)}%`);
+				return `prompt LIKE ?${params.length} ESCAPE '\\' COLLATE NOCASE`;
+			})
+			.join(" AND ");
+		const filtered = historyFilterConditions(filter, params.length + 1);
+		params.push(...filtered.params);
+		const where = [readableRowClause(""), ...filtered.conditions].join(" AND ");
 		const hit = fts ? `((${likes}) OR id IN fts)` : `(${likes})`;
 		const matches = fts
 			? "WITH fts(id) AS MATERIALIZED (SELECT rowid FROM history_fts WHERE history_fts MATCH ?1) "
 			: "";
-		stmt = this.#db.prepare<ScanRow, SQLQueryBindings[]>(
-			`${matches}SELECT id, ${hit} AS hit FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", first + termCount)} AND (${hit} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`,
-		);
-		this.#scanStmts.set(key, stmt);
-		return stmt;
+		const sql = `${matches}SELECT id, ${hit} AS hit FROM history WHERE ${where} AND (${hit} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`;
+		let stmt = this.#scanStmts.get(sql);
+		if (!stmt) {
+			stmt = this.#db.prepare<ScanRow, SQLQueryBindings[]>(sql);
+			this.#scanStmts.set(sql, stmt);
+		}
+		return { stmt, params };
+	}
+
+	/** The newest `limit` readable stored prompts `filter` admits, newest first. */
+	#recent(filter: HistoryFilter, limit: number): HistoryRow[] {
+		const { conditions, params } = historyFilterConditions(filter, 1);
+		const where = [readableRowClause(""), ...conditions].join(" AND ");
+		const sql = `SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ?${params.length + 1}`;
+		let stmt = this.#recentStmts.get(sql);
+		if (!stmt) {
+			stmt = this.#db.prepare<HistoryRow, SQLQueryBindings[]>(sql);
+			this.#recentStmts.set(sql, stmt);
+		}
+		return stmt.all(...params, limit);
 	}
 
 	#toEntry(row: HistoryRow): HistoryEntry {

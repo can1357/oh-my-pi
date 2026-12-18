@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -623,3 +623,89 @@ function holdStoreFiles(dbPath: string): void {
 		return unlink(file);
 	});
 }
+
+/** The query plan of each statement `act` prepares that names `history`, planned with no bound values. */
+function plansPreparedBy(dbPath: string, act: () => void): string[] {
+	const prepare = spyOn(Database.prototype, "prepare");
+	let statements: string[];
+	try {
+		act();
+	} finally {
+		statements = prepare.mock.calls.map(call => String(call[0]));
+		prepare.mockRestore();
+	}
+	using reader = new Database(dbPath, { readonly: true });
+	return statements
+		.filter(sql => /\bhistory\b/.test(sql) && !/^\s*(PRAGMA|EXPLAIN)/i.test(sql))
+		.flatMap(sql => (reader.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map(row => row.detail));
+}
+
+// If this regresses, listing a project's or a session's prompts reads every stored prompt.
+it("reads a project's and a session's prompts through their indexes", () => {
+	tempDir = TempDir.createSync("@omp-history-storage-filter-index-");
+	const dbPath = tempDir.join("history.db");
+	HistoryStorage.open(dbPath);
+	HistoryStorage.close();
+	const writer = new Database(dbPath);
+	const insert = writer.prepare("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, ?, ?, ?)");
+	for (let i = 0; i < 40; i++) insert.run(`prompt ${i}`, LEGACY_TIMESTAMP + i, `/repo-${i % 4}`, `session-${i % 5}`);
+	insert.finalize();
+	writer.close();
+	let byProject: string[] = [];
+	let bySession: string[] = [];
+
+	const plans = plansPreparedBy(dbPath, () => {
+		const storage = HistoryStorage.open(dbPath);
+		byProject = storage.getRecent(2, { cwd: "/repo-1" }).map(entry => entry.prompt);
+		bySession = storage.getRecent(2, { sessionId: "session-2" }).map(entry => entry.prompt);
+	});
+
+	expect([byProject, bySession]).toEqual([
+		["prompt 37", "prompt 33"],
+		["prompt 37", "prompt 32"],
+	]);
+	expect(plans.some(detail => detail.includes("INDEX idx_history_cwd_created_at (cwd=?)"))).toBe(true);
+	expect(plans.some(detail => detail.includes("INDEX idx_history_session_created_at (session_id=?)"))).toBe(true);
+});
+
+// If this regresses, a search limited to one project reads every stored prompt of every project, also in a store
+// made before the project index.
+it("searches a project's prompts of a store made before its index through that index", () => {
+	tempDir = TempDir.createSync("@omp-history-storage-filtered-search-");
+	const dbPath = tempDir.join("history.db");
+	const previous = new Database(dbPath);
+	previous.exec(`
+		CREATE TABLE history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			prompt TEXT NOT NULL UNIQUE,
+			created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),
+			cwd TEXT,
+			session_id TEXT,
+			use_count INTEGER NOT NULL DEFAULT 1
+		);
+		CREATE INDEX idx_history_created_at ON history(created_at DESC);
+		CREATE VIRTUAL TABLE history_fts USING fts5(prompt, content='history', content_rowid='id');
+		CREATE TRIGGER history_ai AFTER INSERT ON history BEGIN
+			INSERT INTO history_fts(rowid, prompt) VALUES (new.id, new.prompt);
+		END;
+		CREATE TRIGGER history_ad AFTER DELETE ON history BEGIN
+			INSERT INTO history_fts(history_fts, rowid, prompt) VALUES ('delete', old.id, old.prompt);
+		END;
+		PRAGMA user_version = 1;
+	`);
+	const insert = previous.prepare("INSERT INTO history (prompt, created_at, cwd) VALUES (?, ?, ?)");
+	insert.run("run git commit later", LEGACY_TIMESTAMP, "/repo");
+	insert.run("unrelated text", LEGACY_TIMESTAMP + 1, "/repo");
+	insert.run("recommit the patch", LEGACY_TIMESTAMP + 2, "/other");
+	insert.finalize();
+	previous.close();
+	const storage = HistoryStorage.open(dbPath);
+	let inRepo: string[] = [];
+
+	const plans = plansPreparedBy(dbPath, () => {
+		inRepo = storage.search("mit", 10, { cwd: "/repo" }).map(entry => entry.prompt);
+	});
+
+	expect(inRepo).toEqual(["run git commit later"]);
+	expect(plans.some(detail => detail.includes("INDEX idx_history_cwd_created_at (cwd=?)"))).toBe(true);
+});
