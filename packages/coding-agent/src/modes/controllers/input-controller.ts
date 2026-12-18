@@ -105,6 +105,7 @@ import {
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
+	cfgSteeringTarget,
 	isContinueShortcut,
 	TOOL_ACTIVITY_MODES,
 } from "../settings";
@@ -1984,6 +1985,23 @@ export class InputController {
 				// Enter already cleared the editor synchronously. A later clear here
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
+				// answers without interrupting and steers the agent only with what it must act on.
+				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
+				// turn took steer as usual.
+				if (
+					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+					submittedMode !== "loop" &&
+					!inputAudios?.length &&
+					!text.startsWith("/") &&
+					!isCommandDraft(text, richText) &&
+					(await this.ctx.askBtwWhileWorking({
+						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						images,
+						draft: { text, richText, imageLinks: inputImageLinks },
+					}))
+				)
+					return;
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to

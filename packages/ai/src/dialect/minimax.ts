@@ -1,7 +1,9 @@
 import {
+	ANTHROPIC_RESULT_OPENERS,
 	ANTHROPIC_THINKING_TAG_PREFIXES,
 	AnthropicInbandScanner,
 	type AnthropicInbandScannerConfig,
+	invokeDialectMarkup,
 	invokeDialectRenderers,
 	renderFunctionResults,
 } from "./anthropic";
@@ -29,6 +31,8 @@ const MINIMAX_SCANNER_CONFIG: AnthropicInbandScannerConfig = {
 const definition: DialectDefinition = {
 	dialect: "minimax",
 	prompt: dialectPrompt,
+	resultOpeners: ANTHROPIC_RESULT_OPENERS,
+	markup: invokeDialectMarkup(MINIMAX_WRAPPER_TAGS),
 	createScanner: options => new AnthropicInbandScanner(options, MINIMAX_SCANNER_CONFIG),
 	...invokeDialectRenderers("minimax:tool_call", renderFunctionResults),
 };

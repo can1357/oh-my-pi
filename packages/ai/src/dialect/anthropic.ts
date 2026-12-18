@@ -1,3 +1,4 @@
+import { literalOpeners, type MarkupOpener } from "./markup";
 import { escapeXmlText, parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { ToolCall } from "../types";
 import dialectPrompt from "./anthropic.md" with { type: "text" };
@@ -586,9 +587,30 @@ export function invokeDialectRenderers(
 	};
 }
 
+export const ANTHROPIC_RESULT_OPENERS = ["<function_results>", "<tool_response>"] as const;
+
+/**
+ * The markup of a scanner of this family: any tag {@link parseTag} reads (open
+ * or close, under any namespace) whose local name the scanner acts on, plus
+ * the result openers.
+ */
+export function invokeDialectMarkup(wrapperTags: Readonly<Record<string, true>> = WRAPPER_TAGS): MarkupOpener[] {
+	// `parseTag` lowercases the local name, so every casing of it is the same tag.
+	const names = [...Object.keys(wrapperTags), "invoke", "parameter", ...Object.keys(THINKING_TAGS)]
+		.map(name => name.replace(/[a-z]/g, letter => `[${letter}${letter.toUpperCase()}]`))
+		.join("|");
+	return [
+		{ head: "<", tail: `\\s*/?\\s*(?:[A-Za-z_][\\w.-]*:)?(?:${names})(?![\\w.-])` },
+		...literalOpeners(ANTHROPIC_RESULT_OPENERS),
+	];
+}
+export const ANTHROPIC_MARKUP = invokeDialectMarkup();
+
 const definition: DialectDefinition = {
 	dialect: "anthropic",
 	prompt: dialectPrompt,
+	resultOpeners: ANTHROPIC_RESULT_OPENERS,
+	markup: ANTHROPIC_MARKUP,
 	createScanner: options => new AnthropicInbandScanner(options),
 	...invokeDialectRenderers("function_calls", renderFunctionResults),
 };

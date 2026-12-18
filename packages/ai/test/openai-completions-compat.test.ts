@@ -11,6 +11,8 @@ import {
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -1700,7 +1702,13 @@ describe("DeepSeek special tokens in outgoing text", () => {
 		["mistral", "deepseek-v4-1-flash-1017", "https://api.mistral.ai/v1"],
 	])("breaks DeepSeek tokens in every replayed text field on %s", (provider, id, baseUrl) => {
 		const model = completionsModel({ id, provider, baseUrl, reasoning: true });
-		const wire = JSON.stringify(convertMessages(model, quoting(model), model.compat));
+		// The request's defusing breaks them, reasoning and call arguments included, before the adapter converts it.
+		let defused: Context | undefined;
+		withDefusedToolMarkup(model, quoting(model), sent => {
+			defused = sent;
+			return new AssistantMessageEventStream();
+		});
+		const wire = JSON.stringify(convertMessages(model, defused ?? quoting(model), model.compat));
 		expect(wire).not.toContain(IMAGE_MARKER);
 		expect(wire).not.toContain("｜DSML｜");
 		expect(wire).toContain("plan <\u200b｜deepseek_image｜>");

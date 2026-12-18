@@ -39,6 +39,8 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { wrapLeakedThinkingStream } from "../utils/leaked-thinking-stream";
+import { replyCallGrammar } from "../utils/stream-markup-healing";
+import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getProxyForUrl } from "../utils/proxy";
@@ -1704,20 +1706,23 @@ const streamOpenAIResponsesOnce = (
  */
 export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) => {
 	const attemptContext: ResponsesAttemptContext = { mode: undefined, dropEncryptedReasoning: false };
-	const stream = withReplaySafeStreamRetry(
-		model,
-		context,
-		options,
-		(attemptModel, attemptContextMessages, attemptOptions) =>
-			streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
-		{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
-	);
-	// Kimi, DeepSeek and Qwen write tool calls as text on Responses hosts too
-	// (OpenRouter); heal them live like the chat-completions route does.
-	const toolCallPattern = model.compat.streamMarkupHealingPattern;
-	return toolCallPattern && toolCallPattern !== "thinking"
-		? wrapLeakedThinkingStream(stream, { toolCallPattern })
-		: stream;
+	// A host given a tool-call grammar writes calls as text on Responses too.
+	// Its request is defused and its reply healed here together, like the
+	// chat-completions route: no caller gets one without the other.
+	return withDefusedToolMarkup(model, context, wire => {
+		const stream = withReplaySafeStreamRetry(
+			model,
+			wire,
+			options,
+			(attemptModel, attemptContextMessages, attemptOptions) =>
+				streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
+			{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
+		);
+		const grammar = replyCallGrammar(model, options?.textToolCalls);
+		return grammar
+			? wrapLeakedThinkingStream(stream, { toolCallPattern: grammar.pattern, callsRun: grammar.runs, context: wire })
+			: stream;
+	});
 };
 
 function isResponsesPromptCacheableContentBlock(block: unknown): block is ResponseInputContent {

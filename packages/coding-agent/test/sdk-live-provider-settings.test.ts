@@ -50,7 +50,8 @@ describe("primary-agent provider settings changed mid-session", () => {
 			maxTokens: 1024,
 		} as ModelSpec<Api>) as Model<Api>;
 		kit = new LeanSessionKit("pi-live-provider-settings-", { keys: [model.provider] });
-		const settings = Settings.isolated({ "compaction.enabled": false });
+		// A forced in-band dialect takes effect only with text tool calls allowed.
+		const settings = Settings.isolated({ "compaction.enabled": false, "tools.textToolCalls": true });
 		const session = await kit.start({ settings, model, taskDepth: 1, agentId: "SubAgent" });
 
 		await session.sendUserMessage("first");

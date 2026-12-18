@@ -1,6 +1,7 @@
 import { TerminatorWait } from "./terminator-wait";
 import { decodeValue } from "./coercion";
 import { emitHermesToolCall } from "./hermes";
+import { literalOpeners } from "./markup";
 import type { InbandScanEvent, InbandScanner } from "./types";
 
 const PLURAL_OPEN = "<tool_calls>";
@@ -8,6 +9,8 @@ const PLURAL_CLOSE = "</tool_calls>";
 /** Singular `<tool_call>` sections: the Qwen-Coder chat-template leak shape. */
 const SINGULAR_OPEN = "<tool_call>";
 const SINGULAR_CLOSE = "</tool_call>";
+/** What opens a call for this scanner. */
+export const QWEN_XML_MARKUP = literalOpeners([PLURAL_OPEN, SINGULAR_OPEN]);
 const TOOL_ELEMENT = /^<([A-Za-z_][\w.-]*)(\s[^<>]*?)?\s*\/>$/s;
 const ATTRIBUTE = /([A-Za-z_][\w.-]*)\s*=\s*("([^"]*)"|'([^']*)')/g;
 const FUNCTION_BLOCK = /<function=([^<>=\s]+)>([\s\S]*?)<\/function(?:=[^>]*)?>/g;
