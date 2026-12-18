@@ -100,7 +100,7 @@ export function isAnthropicFastModeFallbackDisabled(
 	if (!providerSessionState || !isAnthropicMessagesModel(model)) return false;
 	const baseUrl = model.compat.firstPartyProvider
 		? resolveDirectAnthropicBaseUrl(model)
-		: normalizeAnthropicBaseUrl(model.baseUrl);
+		: (normalizeAnthropicBaseUrl(model.baseUrl) ?? "https://api.anthropic.com");
 	const key = anthropicProviderSessionStateKey(baseUrl, model.id);
 	const state = providerSessionState.get(key);
 	return state !== undefined && "fastModeDisabled" in state && state.fastModeDisabled === true;
