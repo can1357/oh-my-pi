@@ -884,6 +884,8 @@ export class RpcClient {
 			fastModeActive: state.fastModeActive === true,
 			slowModeSupported: state.slowModeSupported === true,
 			slowModeEnabled: state.slowModeEnabled === true,
+			advisorEnabled: state.advisorEnabled === true,
+			advisors: state.advisors ?? [],
 			goal: state.goal ?? null,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
