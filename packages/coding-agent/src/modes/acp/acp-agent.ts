@@ -4,7 +4,16 @@ import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDir,
+	getBlobsDir,
+	isEnoent,
+	logger,
+	normalizePathForComparison,
+	type postmortem,
+	prompt,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -1971,7 +1980,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		return await this.#openStoredSession(storedSession, cwd, mcpServers, sessionId);
 	}
 
 	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
@@ -1983,7 +1992,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		return await this.#openStoredSession(storedSession, cwd, mcpServers, sessionId);
 	}
 
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
@@ -2037,19 +2046,28 @@ export class AcpAgent implements Agent {
 	}
 
 	async #openStoredSession(
-		sessionPath: string,
+		storedSession: StoredSessionInfo,
 		cwd: string,
 		mcpServers: McpServer[],
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
+		const requestedCwd = path.resolve(cwd);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
-			await this.#createSession(path.resolve(cwd), {
+			await this.#createSession(requestedCwd, {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
 		try {
-			const success = await session.switchSession(sessionPath);
+			const success = await session.switchSession(storedSession.path);
 			if (!success) {
+				const recordedCwd = storedSession.cwd;
+				if (
+					recordedCwd &&
+					recordedCwd !== requestedCwd &&
+					normalizePathForComparison(recordedCwd) !== normalizePathForComparison(requestedCwd)
+				) {
+					throw new Error(`ACP session ${protocolSessionId} was recorded in ${recordedCwd}, not ${requestedCwd}`);
+				}
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}
 			await this.#leaveJournaledPlanMode(session);
@@ -2237,7 +2255,7 @@ export class AcpAgent implements Agent {
 	#assertMatchingCwd(session: AgentSession, cwd: string): void {
 		const expected = path.resolve(cwd);
 		const actual = path.resolve(session.sessionManager.getCwd());
-		if (actual !== expected) {
+		if (actual !== expected && normalizePathForComparison(actual) !== normalizePathForComparison(expected)) {
 			throw new Error(`ACP session ${session.sessionId} is already loaded for ${actual}, not ${expected}`);
 		}
 	}

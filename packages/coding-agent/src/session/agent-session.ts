@@ -118,6 +118,7 @@ import {
 	isRecord,
 	Laps,
 	logger,
+	normalizePathForComparison,
 	postmortem,
 	prompt,
 	Snowflake,
@@ -17502,7 +17503,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
 			} else {
-				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
+				if (
+					!options?.onCwdChange &&
+					recordedCwd !== previousSessionState.cwd &&
+					normalizePathForComparison(recordedCwd) !== normalizePathForComparison(previousSessionState.cwd)
+				) {
 					throw SESSION_CWD_CHANGE_REJECTED;
 				}
 				if (options?.onCwdChange) {

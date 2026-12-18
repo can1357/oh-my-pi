@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- ACP clients can load and resume sessions using a symlink-equivalent working directory. When the working directory differs, the error shows both paths ([#23311](https://github.com/can1357/oh-my-pi/issues/23311)).
+
 ## [19.8.1] - 2026-12-18
 
 ### Changed

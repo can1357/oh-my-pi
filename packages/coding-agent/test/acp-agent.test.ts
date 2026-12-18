@@ -2011,6 +2011,61 @@ describe("ACP agent", () => {
 		);
 	});
 
+	it("reopens stored sessions through symlink-equivalent cwd spellings but rejects a different directory", async () => {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-cwd-"));
+		cleanupRoots.push(root);
+		setAgentDir(path.join(root, "agent"));
+		const cwd = path.join(root, "workspace");
+		const alias = path.join(root, "alias");
+		await fs.promises.mkdir(cwd);
+		await fs.promises.symlink(cwd, alias, "junction");
+
+		const stored = SessionManager.create(alias);
+		const text = "Continue the workspace review";
+		stored.appendMessage(userMessage(text));
+		await stored.ensureOnDisk();
+		await stored.close();
+		const sessionId = stored.getSessionId();
+
+		const replayed: string[] = [];
+		const clientToAgent = new TransformStream<Uint8Array>();
+		const agentToClient = new TransformStream<Uint8Array>();
+		const client = new ClientSideConnection(
+			() => ({
+				requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+				sessionUpdate: async ({ update }) => {
+					if (update.sessionUpdate === "user_message_chunk" && update.content.type === "text") {
+						replayed.push(update.content.text);
+					}
+				},
+			}),
+			ndJsonStream(clientToAgent.writable, agentToClient.readable),
+		);
+		const server = createAcpConnection(
+			ndJsonStream(agentToClient.writable, clientToAgent.readable),
+			async cwd => createTestSession({ sessionManager: SessionManager.create(cwd) }).session,
+		);
+		try {
+			await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const params = { sessionId, cwd, mcpServers: [] };
+			await client.loadSession(params);
+			expect(replayed).toEqual([text]);
+			await client.resumeSession(params); // The session is already loaded under the recorded alias.
+			await client.closeSession({ sessionId });
+			await expect(client.loadSession({ ...params, cwd: root })).rejects.toMatchObject({
+				code: -32603,
+				data: { details: expect.stringContaining(`recorded in ${alias}, not ${root}`) },
+			});
+			await client.resumeSession(params); // Reopen from disk without replay.
+		} finally {
+			await clientToAgent.writable.close();
+			await server.closed;
+			await agentToClient.writable.close();
+			await client.closed;
+			await disposeTestSessions();
+		}
+	});
+
 	it("replays assistant tool calls and matching results without duplicating the start", async () => {
 		const { updates } = await replay([
 			userMessage("run tests"),
