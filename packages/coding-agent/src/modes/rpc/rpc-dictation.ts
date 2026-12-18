@@ -15,6 +15,12 @@ export type RpcDictationControllerFactory = (
 
 /** Standard base64, padded or unpadded, with no whitespace or foreign alphabet. */
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2,3})?$/;
+/** Decoded bytes accepted in one `dictation_audio` chunk (2 seconds at 16 kHz mono 16-bit PCM). */
+export const MAX_DICTATION_AUDIO_CHUNK_BYTES = 64 * 1024;
+/** Decoded bytes accepted in one client dictation capture (about 5.5 minutes at 16 kHz mono 16-bit PCM). */
+export const MAX_DICTATION_AUDIO_CAPTURE_BYTES = 10 * 1024 * 1024;
+/** Longest valid base64 string that can decode to one chunk within the limit. */
+const MAX_DICTATION_AUDIO_CHUNK_CHARS = 4 * Math.ceil(MAX_DICTATION_AUDIO_CHUNK_BYTES / 3);
 
 interface Capture {
 	id: string;
@@ -22,6 +28,8 @@ interface Capture {
 	controller: RpcDictationController;
 	/** The controller's audio callback while a client capture is open; cleared when it closes. */
 	clientAudio?: (error: Error | null, samples: Float32Array) => void;
+	/** Decoded bytes accepted for this capture so far. */
+	clientBytes: number;
 	committed: string;
 	volatile: string;
 	lastPreview: string;
@@ -95,6 +103,7 @@ export class RpcDictationBridge {
 						}
 					: undefined,
 			),
+			clientBytes: 0,
 			committed: "",
 			volatile: "",
 			lastPreview: "",
@@ -182,21 +191,39 @@ export class RpcDictationBridge {
 		}
 	}
 
-	/** Feeds base64 16-bit little-endian PCM (16 kHz, mono) from a client capture into the controller. */
+	/**
+	 * Feeds base64 16-bit little-endian PCM (16 kHz, mono) from a client capture into the controller.
+	 * Success means the chunk was accepted for transcription, not that the engine processed it; oversized
+	 * chunks and captures over budget fail and end the capture.
+	 */
 	audio(id: string, data: string): void {
 		const capture = this.#capture;
 		if (!capture || capture.id !== id) throw new Error(`No dictation capture ${id}`);
 		if (capture.source !== "client") throw new Error(`Dictation capture ${id} records the host's microphone`);
 		const onAudio = capture.clientAudio;
 		if (!onAudio) throw new Error(`Dictation capture ${id} is not recording`);
-		if (typeof data !== "string" || !BASE64_PATTERN.test(data)) {
-			throw new Error("Dictation audio must be base64");
+		if (typeof data !== "string") throw new Error("Dictation audio must be base64");
+		if (data.length > MAX_DICTATION_AUDIO_CHUNK_CHARS) {
+			this.#failCapture(capture, `Dictation audio chunk exceeds ${MAX_DICTATION_AUDIO_CHUNK_BYTES} bytes`);
+		}
+		if (!BASE64_PATTERN.test(data)) throw new Error("Dictation audio must be base64");
+		const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+		const decodedBytes = Math.floor((data.length * 3) / 4) - padding;
+		if (decodedBytes > MAX_DICTATION_AUDIO_CHUNK_BYTES) {
+			this.#failCapture(capture, `Dictation audio chunk exceeds ${MAX_DICTATION_AUDIO_CHUNK_BYTES} bytes`);
+		}
+		if (decodedBytes % 2 !== 0) throw new Error("Dictation audio must be 16-bit PCM");
+		if (capture.clientBytes + decodedBytes > MAX_DICTATION_AUDIO_CAPTURE_BYTES) {
+			this.#failCapture(
+				capture,
+				`Dictation audio exceeds the ${MAX_DICTATION_AUDIO_CAPTURE_BYTES} byte capture limit`,
+			);
 		}
 		const pcm = Buffer.from(data, "base64");
-		if (pcm.length % 2 !== 0) throw new Error("Dictation audio must be 16-bit PCM");
-		const samples = new Float32Array(pcm.length / 2);
+		const samples = new Float32Array(decodedBytes / 2);
 		const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
 		for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+		capture.clientBytes += decodedBytes;
 		onAudio(null, samples);
 	}
 
@@ -231,6 +258,12 @@ export class RpcDictationBridge {
 		if (!capture) return;
 		capture.stopping = true;
 		this.#finish(capture);
+	}
+
+	#failCapture(capture: Capture, message: string): never {
+		capture.error = message;
+		this.#finish(capture);
+		throw new Error(message);
 	}
 
 	#finish(capture: Capture): void {

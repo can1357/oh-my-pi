@@ -44,8 +44,7 @@ import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcLoopState } from "./rpc-loop";
-import type { BtwHistoryRecord, SavedBtwRecord } from "../../session/btw-history";
-import type { RpcDictationSource } from "./rpc-dictation";
+import type { SavedBtwRecord } from "../../session/btw-history";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -118,7 +117,8 @@ export type RpcCommand =
 	| { id?: string; type: "live_mute"; muted?: boolean }
 
 	// Draft-only speech-to-text
-	| { id?: string; type: "dictation_start"; captureId: string; source?: RpcDictationSource }
+	| { id?: string; type: "dictation_start"; captureId: string }
+	| { id?: string; type: "dictation_start_client"; captureId: string }
 	| { id?: string; type: "dictation_audio"; captureId: string; data: string }
 	| { id?: string; type: "dictation_stop" }
 
@@ -756,6 +756,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "live_mute"; success: true; data: { muted: boolean } }
 	// Draft-only speech-to-text
 	| { id?: string; type: "response"; command: "dictation_start"; success: true }
+	| { id?: string; type: "response"; command: "dictation_start_client"; success: true }
 	| { id?: string; type: "response"; command: "dictation_audio"; success: true }
 	| { id?: string; type: "response"; command: "dictation_stop"; success: true; data: { text: string } }
 	| { id?: string; type: "response"; command: "handoff"; success: true; data: RpcHandoffResult | null }

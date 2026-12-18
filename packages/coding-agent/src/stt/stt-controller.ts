@@ -40,11 +40,18 @@ export interface SttTarget {
 	deleteBeforeCursor(count: number): void;
 }
 
+/** A running capture; `stop()` ends audio delivery and releases the source. */
 export interface CaptureHandle {
 	stop(): void;
 }
 
-/** Opens the microphone; `signal` aborts a start the OS has not answered yet (an unanswered permission prompt). */
+/**
+ * Opens an audio source for the controller: the native microphone by default, or an injected source such as
+ * client-streamed PCM over RPC. `onAudio(error, samples)` reports each captured chunk as 16 kHz mono float
+ * samples with `error === null`, or a capture failure with `error` set and no samples. `signal` aborts a start
+ * that has not resolved yet (for example an unanswered microphone permission prompt). Calling `stop()` on the
+ * returned handle ends delivery for both native and injected sources.
+ */
 export type CaptureFactory = (
 	onAudio: (error: Error | null, samples: Float32Array) => void,
 	signal: AbortSignal,
@@ -500,6 +507,25 @@ export class STTController {
 		this.#streamCommitted = false;
 		this.#streamUtterance = "";
 		this.#streamAbort = new AbortController();
+		const failStreaming = (error: Error): void => {
+			if (this.#disposed || this.#stream !== stream || this.#state !== "recording") return;
+			logger.error("STT streaming capture failed", { error: error.message });
+			const activeRecorder = this.#streamRecorder;
+			this.#streamRecorder = null;
+			try {
+				activeRecorder?.stop();
+			} catch (cause) {
+				logger.debug("stt: microphone cleanup failed", {
+					error: cause instanceof Error ? cause.message : String(cause),
+				});
+			}
+			this.#streamAbort?.abort(error);
+			stream.cancel();
+			this.#streamEditor?.clearVolatileText();
+			this.#cleanupStream();
+			this.#setState("idle", options);
+			options.showWarning(error.message);
+		};
 		const stream = sttClient.startStream(modelKey, {
 			language: language || undefined,
 			signal: this.#streamAbort.signal,
@@ -525,6 +551,7 @@ export class STTController {
 					this.#streamEditor?.clearVolatileText();
 				}
 			},
+			onError: error => failStreaming(error),
 		});
 		this.#stream = stream;
 		let recorder: CaptureHandle;
@@ -532,22 +559,7 @@ export class STTController {
 			recorder = await this.#createCapture((error, samples) => {
 				if (this.#disposed || this.#stream !== stream || this.#state !== "recording") return;
 				if (error) {
-					logger.error("Native microphone capture failed", { error: error.message });
-					const activeRecorder = this.#streamRecorder;
-					this.#streamRecorder = null;
-					try {
-						activeRecorder?.stop();
-					} catch (cause) {
-						logger.debug("stt: microphone cleanup failed", {
-							error: cause instanceof Error ? cause.message : String(cause),
-						});
-					}
-					this.#streamAbort?.abort(error);
-					stream.cancel();
-					this.#streamEditor?.clearVolatileText();
-					this.#cleanupStream();
-					this.#setState("idle", options);
-					options.showWarning(error.message);
+					failStreaming(error);
 					return;
 				}
 				options.onLevel?.(rmsLevel(samples));

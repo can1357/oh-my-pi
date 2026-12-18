@@ -25,7 +25,6 @@ import type { RpcEntriesOptions, RpcEntriesResult } from "./rpc-compat";
 import type { ForgeItemFilter, ForgeItemList } from "../../tools/forge-items";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
-import type { RpcDictationSource } from "./rpc-dictation";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import {
 	DEFAULT_RPC_MESSAGE_PAGE_LIMIT,
@@ -1021,17 +1020,24 @@ export class RpcClient {
 	}
 
 	/**
-	 * Start draft-only dictation; resolves once recording, with frames delivered to onDictation.
-	 * `source` defaults to the host's microphone; `"client"` transcribes audio fed with
-	 * dictationAudio() instead. The deadline defaults to 10 minutes for cold model
-	 * initialization. A timeout does not cancel the server operation; call dictationStop()
-	 * to stop a pending or active capture.
+	 * Start draft-only dictation from the host microphone; resolves once recording, with frames
+	 * delivered to onDictation. The deadline defaults to 10 minutes for cold model initialization.
+	 * A timeout does not cancel the server operation; call dictationStop() to stop a pending or
+	 * active capture.
 	 */
-	async dictationStart(captureId: string, timeoutMs = 600_000, source?: RpcDictationSource): Promise<void> {
-		const response = await this.#send(
-			{ type: "dictation_start", captureId, ...(source === undefined ? {} : { source }) },
-			timeoutMs,
-		);
+	async dictationStart(captureId: string, timeoutMs = 600_000): Promise<void> {
+		const response = await this.#send({ type: "dictation_start", captureId }, timeoutMs);
+		this.#getData(response);
+	}
+
+	/**
+	 * Start draft-only dictation fed by client-streamed audio; resolves once the capture is ready,
+	 * with the host microphone left closed. Feed PCM with dictationAudio(), then call
+	 * dictationStop(). Servers that predate this command reject it instead of opening the microphone.
+	 * The deadline defaults to 10 minutes for cold model initialization.
+	 */
+	async dictationStartClient(captureId: string, timeoutMs = 600_000): Promise<void> {
+		const response = await this.#send({ type: "dictation_start_client", captureId }, timeoutMs);
 		this.#getData(response);
 	}
 
