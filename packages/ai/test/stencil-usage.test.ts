@@ -44,7 +44,7 @@ describe("Stencil Cloud usage", () => {
 		expect(first?.limits[0].window?.resetsAt).toBe(1_900_000_000_000);
 		expect(first?.metadata).toMatchObject({
 			subscriptionPlan: "omp pass Pro",
-			accountId: "wrk_test",
+			workspaceId: "wrk_test",
 			pollAfterMs: 15_000,
 		});
 
@@ -52,6 +52,37 @@ describe("Stencil Cloud usage", () => {
 		const second = await stencilUsageProvider.fetchUsage(params(), { ...ctx, previousReport: first ?? undefined });
 		expect(sent[1].headers.get("if-none-match")).toBe('"v1"');
 		expect(second?.limits).toEqual(first?.limits ?? []);
+	});
+
+	it("keeps the workspace account label for API keys but not unidentified OAuth members", async () => {
+		const ctx = { fetch: async () => Response.json(USAGE_BODY) };
+		const keyed = await stencilUsageProvider.fetchUsage(
+			{ ...params(), credential: { type: "api_key", apiKey: "key" } },
+			ctx,
+		);
+		expect(keyed?.metadata).toMatchObject({ accountId: "wrk_test", workspaceId: "wrk_test" });
+		const anonymous = await stencilUsageProvider.fetchUsage(params(), ctx);
+		expect(anonymous?.metadata?.accountId).toBeUndefined();
+	});
+
+	it("refreshes legacy workspace-attributed OAuth reports instead of revalidating them indefinitely", async () => {
+		const member = { accountId: "sub", email: "member@example.com" };
+		const report = await stencilUsageProvider.fetchUsage(
+			{ ...params(), credential: { ...params().credential, ...member } },
+			{
+				previousReport: {
+					provider: "stencil",
+					fetchedAt: 1,
+					limits: [],
+					metadata: { accountId: "wrk_test", email: member.email, etag: '"v1"' },
+				},
+				fetch: async (_, init) =>
+					new Headers(init?.headers).has("if-none-match")
+						? new Response(null, { status: 304 })
+						: Response.json(USAGE_BODY),
+			},
+		);
+		expect(report?.metadata).toMatchObject({ ...member, workspaceId: "wrk_test" });
 	});
 
 	it("parses the passive Stencil-Limit headers of an inference response", () => {

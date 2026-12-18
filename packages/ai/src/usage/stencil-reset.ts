@@ -20,6 +20,8 @@ import { parseStencilResetCredits, parseStencilUsageBody } from "./stencil";
 
 interface StencilResetAuth {
 	accessToken: string;
+	accountId?: string;
+	email?: string;
 	/** Model-row base URL or Cloud origin override; defaults to `STENCIL_CLOUD_URL`/production. */
 	baseUrl?: string;
 	fetch: FetchImpl;
@@ -80,7 +82,7 @@ export async function listStencilResetCredits(auth: StencilResetAuth): Promise<S
 		auth.signal?.throwIfAborted();
 		return null;
 	}
-	const report = parseStencilUsageBody(payload, endpoint, etag, Date.now()) ?? undefined;
+	const report = parseStencilUsageBody(payload, endpoint, etag, Date.now(), auth) ?? undefined;
 	const resets = parseStencilResetCredits(payload) ?? {
 		availableCount: 0,
 		redeemableCount: 0,

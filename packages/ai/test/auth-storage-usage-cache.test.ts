@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-storage";
 import type { AuthStorageOptions } from "@oh-my-pi/pi-ai/auth/types";
 import { usageCacheIdentity } from "@oh-my-pi/pi-ai/auth/usage-cache";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
@@ -765,6 +766,7 @@ describe("AuthStorage usage cache: header ingestion", () => {
 					if (++calls > 1) return new Response(null, { status: 304, headers: { etag: '"usage"' } });
 					return Response.json(
 						{
+							workspaceId: "wrk_shared",
 							plan: { status: "active", name: "omp pass Pro" },
 							windows: {
 								rolling5h: { usedFraction: 0.25 },
@@ -799,12 +801,16 @@ describe("AuthStorage usage cache: header ingestion", () => {
 		const [passive] = (await poll()) ?? [];
 		expect(passive?.limits.map(limit => limit.amount.used)).toEqual([50, 10]);
 		expect(passive?.metadata?.subscriptionPlan).toBe("omp pass Pro");
+		const member = { provider, accountId: "account-1", email: "stencil@example.com" };
+		expect(matchesUsageAccount(passive, member)).toBe(true);
+		expect(matchesUsageAccount(passive, { ...member, accountId: "account-2" })).toBe(false);
 		expect(calls).toBe(1);
 
 		clock.mockReturnValue(start + 90_000);
 		const [revalidated] = (await poll()) ?? [];
 		expect(calls).toBe(2);
 		expect(revalidated?.limits.map(limit => limit.amount.used)).toEqual([50, 10]);
+		expect(matchesUsageAccount(revalidated, member)).toBe(true);
 		clock.mockReturnValue(start + 120_000);
 		await poll();
 		expect(calls).toBe(2);
