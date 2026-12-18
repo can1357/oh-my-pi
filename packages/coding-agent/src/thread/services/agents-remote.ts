@@ -157,6 +157,9 @@ export class RemoteAgentLifecycle
 
 	/** Scoped teardown is main-thread-only, like `dispose`; nothing to release from a worker. */
 	async releaseRootSessions(_rootSessionIds: ReadonlySet<string>): Promise<void> {}
+
+	/** Root transfer is main-thread-only, like `releaseRootSessions`; nothing to move from a worker. */
+	transferRootSession(_previousRootId: string, _rootSessionId: string): void {}
 }
 
 /** Worker proxy of main's {@link IrcBusApi}. */

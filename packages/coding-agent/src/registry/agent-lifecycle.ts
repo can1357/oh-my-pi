@@ -118,6 +118,8 @@ export interface AdoptOptions {
 
 interface AdoptedAgent {
 	ref: AgentRef;
+	/** Owning conversation root captured at adoption; scoped cleanup filters on it, not the mutable history record. */
+	rootSessionId?: string;
 	idleTtlMs: number;
 	/** Idle-clock tick of the agent's latest transition to idle; lower = idle longer. */
 	idleSince: number;
@@ -206,6 +208,8 @@ export interface AgentLifecycleApi {
 	dispose(deadlineAt?: number): Promise<void>;
 	/** Release only the adopted agents owned by these roots, leaving other sessions' agents live. */
 	releaseRootSessions(rootSessionIds: ReadonlySet<string>): Promise<void>;
+	/** Move adopted agents of `previousRootId` onto `rootSessionId` (session fork/branch carry-over). */
+	transferRootSession(previousRootId: string, rootSessionId: string): void;
 }
 
 export class AgentLifecycleManager implements AgentLifecycleApi {
@@ -279,7 +283,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #reopens = new Map<string, ReopeningAgent>();
 	/** Releases can overlap; keep the exact ref fenced until the last one finishes. */
-	readonly #releasing = new WeakMap<AgentRef, ReleaseFence>();
+	readonly #releasing = new Map<AgentRef, ReleaseFence>();
 	#unsubscribe: (() => void) | undefined;
 	#persistedReviverFactory: PersistedSubagentReviverFactory | undefined;
 	/** Refs the persisted factory permanently refused; later wakes fail fast with the recorded reason. */
@@ -311,7 +315,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * (Agent Hub scan, collab mirror, resumed process) — they carry a sessionFile
 	 * but no adoption. Set by the top-level session, which owns the ambient deps
 	 * (auth, models, MCP, artifacts) the factory needs at revive time. `idleTtlMs`
-	 * is resolved per revive so a live `task.agentIdleTtlMs` change applies.
+	 * is resolved per revive so a live `task.agentIdleTtlMs` change applies. The factory
+	 * (and any parks it may revive) lives as long as this manager: a scoped release never
+	 * clears it, only {@link dispose} does, since a long-lived host's next session reuses it.
 	 */
 	setPersistedSubagentReviverFactory(factory: PersistedSubagentReviverFactory, idleTtlMs: () => number): void {
 		this.#persistedReviverFactory = factory;
@@ -339,6 +345,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		clearTimeout(existing?.timer);
 		const adopted: AdoptedAgent = {
 			ref,
+			rootSessionId: ref.history?.rootSessionId,
 			idleTtlMs: opts.idleTtlMs,
 			idleSince: ++this.#idleClock,
 			revive: opts.revive,
@@ -693,6 +700,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (revive) {
 				adoption = {
 					ref,
+					rootSessionId: prior?.rootSessionId ?? ref.history?.rootSessionId,
 					idleTtlMs: prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
 					// Restamped when the revived session goes idle.
 					idleSince: ++this.#idleClock,
@@ -837,6 +845,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, rootSessionIds);
 	}
 
+	/** Move every adopted agent owned by `previousRootId` onto `rootSessionId`, following a session fork/branch. */
+	transferRootSession(previousRootId: string, rootSessionId: string): void {
+		for (const adopted of this.#adopted.values()) {
+			if (adopted.rootSessionId === previousRootId) adopted.rootSessionId = rootSessionId;
+		}
+	}
+
 	/** Teardown everything; disposing the global manager makes its next owner a fresh instance. */
 	async dispose(deadlineAt: number = Date.now() + AGENT_RELEASE_GRACE_MS): Promise<void> {
 		this.#unsubscribe?.();
@@ -855,8 +870,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			rootSessionIds === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
 		for (const source of sources) {
 			for (const { ref } of source.values()) {
-				const rootId = ref.history?.rootSessionId;
+				const rootId = this.#adopted.get(ref.id)?.rootSessionId ?? ref.history?.rootSessionId;
 				if (rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId))) refs.add(ref);
+			}
+		}
+		if (rootSessionIds !== undefined) {
+			// An in-flight release (e.g. the global dispose at exit) removes adoption
+			// before its worker disposal settles; its fence is the only remaining
+			// handle, so a scoped release that arrives now must still join it rather
+			// than report nothing owned while that worker is still shutting down.
+			for (const ref of this.#releasing.keys()) {
+				const rootId = this.#adopted.get(ref.id)?.rootSessionId ?? ref.history?.rootSessionId;
+				if (rootId !== undefined && rootSessionIds.has(rootId)) refs.add(ref);
 			}
 		}
 		// A turn still running (a revived or woken agent) is cut off by this
@@ -883,33 +908,65 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				{ once: true },
 			);
 		}
-		await Promise.all(
-			Array.from(refs, async ref => {
-				const id = ref.id;
-				const fence = this.#releasing.get(ref);
-				// An in-flight removal already owns this ref's teardown. Wait for it:
-				// returning here would let the caller dispose shared kernels/MCP/LSP
-				// while the worker's dispose/onRelease are still running.
-				const scopedOptions: AgentReleaseOptions | undefined = scopedTeardown
-					? { ...(ref.status === "running" ? cutOff : undefined), signal: scopedTeardown.signal }
-					: ref.status === "running"
-						? cutOff
-						: undefined;
-				const release =
-					fence?.removals && fence.promise ? fence.promise : this.release(id, ref, scopedOptions).then(() => {});
+		const scopedOptionsFor = (ref: AgentRef): AgentReleaseOptions | undefined =>
+			scopedTeardown
+				? { ...(ref.status === "running" ? cutOff : undefined), signal: scopedTeardown.signal }
+				: ref.status === "running"
+					? cutOff
+					: undefined;
+		const releaseOne = async (ref: AgentRef): Promise<void> => {
+			const id = ref.id;
+			const fence = this.#releasing.get(ref);
+			// An in-flight removal already owns this ref's teardown. Wait for it:
+			// returning here would let the caller dispose shared kernels/MCP/LSP
+			// while the worker's dispose/onRelease are still running.
+			const release =
+				fence?.removals && fence.promise ? fence.promise : this.release(id, ref, scopedOptionsFor(ref)).then(() => {});
+			try {
+				await untilAborted(deadline, () => release);
+			} catch (error) {
+				if (Date.now() >= deadlineAt) {
+					trackLateCleanup(release, { id, resource: "adopted-agent" });
+				}
+				logger.warn("Agent cleanup exceeded its deadline", {
+					id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		};
+		// A killed agent of these roots may be mid-reopen (its factory probe in
+		// flight): fence its settlement — and release the fresh generation it
+		// resolves to — before the caller disposes shared kernels, or the reopen
+		// lands afterwards as an unattended live session. A refused reopen
+		// leaves the ref killed, with nothing to release.
+		const reopenings =
+			rootSessionIds === undefined
+				? []
+				: Array.from(this.#reopens.values()).filter(reopening => {
+						const rootId = reopening.ref.history?.rootSessionId;
+						return rootId !== undefined && rootSessionIds.has(rootId);
+					});
+		await Promise.all([
+			...Array.from(refs, ref => releaseOne(ref)),
+			...reopenings.map(async reopening => {
+				const id = reopening.ref.id;
+				const reopenRelease = reopening.promise.then(
+					reopened => this.release(id, reopened, scopedOptionsFor(reopened)).then(() => {}),
+					() => {},
+				);
 				try {
-					await untilAborted(deadline, () => release);
+					await untilAborted(deadline, () => reopenRelease);
 				} catch (error) {
 					if (Date.now() >= deadlineAt) {
-						trackLateCleanup(release, { id, resource: "adopted-agent" });
+						trackLateCleanup(reopenRelease, { id, resource: "adopted-agent" });
 					}
-					logger.warn("Agent cleanup exceeded its deadline", {
+					logger.warn("Agent reopen cleanup exceeded its deadline", {
 						id,
 						error: error instanceof Error ? error.message : String(error),
 					});
 				}
 			}),
-		);
+		]);
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {

@@ -671,6 +671,7 @@ import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-sta
 import type { AiuTotals } from "./aiu-billing";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
 import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
@@ -18962,6 +18963,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const ref of registry.list()) {
 			if (ref.history?.rootSessionId === previousSessionId) registry.setHistory(ref.id, { rootSessionId });
 		}
+		AgentLifecycleManager.global().transferRootSession(previousSessionId, rootSessionId);
 	}
 
 	/** Count the file-less subagents `observers` tracks live (a `--no-session` root's) in the tree spend. */
