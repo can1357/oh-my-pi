@@ -5,11 +5,18 @@
 ### Added
 
 - Added `tools.textToolCalls` (default on). Turn it off to stop text the model writes from becoming a tool call: DeepSeek, Kimi K2 and Qwen-on-Ollama calls written as text, in-band tool calling for models without tool support (`tools.format`), and inline edit recovery. Such a call is then shown as a failed tool call and nothing runs. This recovery is not sound: a call the model repeats from a file, a web page or an image cannot always be told from one it meant.
+- Set `steeringTarget` to `aside` to have messages you send while the agent works answered right away in the agent's voice instead of interrupting it; requests it must act on are passed to it as a steer, and anything still unanswered when it finishes goes to it as you wrote it.
+- `/btw` can look things up with read-only tools (`read`, `grep`, `glob`) when the conversation cannot answer, without touching the main agent's files or state.
 
 ### Fixed
 
 - Local models reappear when a server comes back online after a failed startup check. Login and restart retry immediately, and opening the model picker retries after a minute, even for an empty-key llama.cpp login ([#22515](https://github.com/can1357/oh-my-pi/issues/22515)).
 - An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls`.
+- An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
+
+### Changed
+
+- A steering prompt sent from a `/btw` answer (`app.btw.inject`, or steering with the side conversation) shows in the transcript as `btw → main` instead of as your own message.
 
 ## [19.8.1] - 2026-12-18
 

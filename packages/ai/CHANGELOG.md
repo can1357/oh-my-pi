@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block.
-- Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking.
+- Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block (reported by [@radkawar](https://github.com/radkawar)).
+- Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking (reported by [@radkawar](https://github.com/radkawar)).
 
 ### Changed
 

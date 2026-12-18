@@ -43,6 +43,7 @@ import {
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	type ThinkingLevel,
+	type ToolCallContext,
 	type ToolChoiceDirective,
 	type WireTools,
 	systemPromptHash,
@@ -87,7 +88,13 @@ import type {
 	ToolResultMessage,
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
-import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type Effort,
+	SERVICE_TIER_UNAVAILABLE_FEATURE,
+	serviceTierFamily,
+	streamSimple,
+	validateToolCall,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
@@ -96,7 +103,9 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
+	type CursorExecResolvedCarrier,
 	isSideRequestStart,
+	kCursorExecResolved,
 	markPerCallContextMessage,
 	markSideRequestStart,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -282,6 +291,7 @@ import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
 import sessionStopBlockedPrompt from "../prompts/system/session-stop-blocked.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
+import sideChannelReadToolsReminder from "../prompts/system/side-channel-read-tools.md" with { type: "text" };
 import titleCardPrompt from "../prompts/system/title-card.md" with { type: "text" };
 import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text" };
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
@@ -576,6 +586,7 @@ import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
 	type AdvisorStatusOverviewEntry,
+	type AdvisorToolFactory,
 	SessionAdvisors,
 	type SessionAdvisorsHost,
 } from "./session-advisors";
@@ -1159,6 +1170,18 @@ function captureLiveDumpState(ref: AgentRef): SessionDumpLiveState | undefined {
 	};
 }
 
+/** A side-turn tool call answered with `text` as an error, without running anything. */
+function sideToolResult(call: ToolCall, text: string): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text }],
+		isError: true,
+		timestamp: Date.now(),
+	};
+}
+
 /**
  * Why {@link AgentSession.runEphemeralTurn} would reject a `maxTokens` cap on `model`, or
  * `undefined` when it honors one.
@@ -1687,6 +1710,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
+	/** Fresh tool slates for side turns that may read (`EphemeralTurnOptions.readTools`); shared with advisors. */
+	readonly #sideTools: AdvisorToolFactory | undefined;
+	readonly #sideToolContext: AgentSessionConfig["sideGetToolContext"];
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
 	#projectScopeRefresher: (() => Promise<void>) | undefined;
@@ -3107,6 +3133,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
 		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		this.#sideTools = config.sideTools;
+		this.#sideToolContext = config.sideGetToolContext;
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -17114,7 +17142,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
-		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
+		if (args.readTools && args.tools === false)
+			throw new Error("readTools needs the tool catalog; omit tools: false.");
+		// Only names the factory can build: the reminder never offers a tool that would not run.
+		// Only side turns that may read pay for the factory's name probe.
+		const buildable = new Set(args.readTools ? this.#sideTools?.names() : undefined);
+		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name));
+		const toolRounds =
+			this.#sideTools && toolNames.length > 0 ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
+		const reminder =
+			toolRounds > 0
+				? prompt.render(sideChannelReadToolsReminder, {
+						tools: toolNames.join(", "),
+						rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
+					})
+				: sideChannelNoToolsReminder;
+		const snapshot = this.#buildEphemeralSnapshot(
+			args.promptText,
+			history,
+			promptImages,
+			args.conversationKey,
+			reminder,
+		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
 		const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
@@ -17155,7 +17204,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		// Apply after context transforms, without mutating a potentially shared context.
-		const context = obfuscateProviderContext(
+		let context = obfuscateProviderContext(
 			this.#obfuscator,
 			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
 		);
@@ -17182,46 +17231,84 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		};
 		assertEphemeralTurnReady();
+		// A fresh slate per turn: its tool session, not main's, keeps what the calls record.
+		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
+		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
+		const roundMessages: Message[] = [];
 		try {
-			const source = await this.#sideStreamFn(model, context, options);
-			const stream = obfuscateProviderStream(this.#obfuscator, source);
-			for await (const event of stream) {
-				if (event.type === "text_delta") {
-					providerReplyText += event.delta;
-					if (args.onTextDelta) {
-						const readyText = this.#obfuscator?.hasSecrets()
-							? stripPendingSecretPlaceholderSuffix(providerReplyText)
-							: providerReplyText;
-						if (readyText.length > emittedReplyText.length) {
-							const delta = readyText.slice(emittedReplyText.length);
-							emittedReplyText = readyText;
-							await args.onTextDelta(delta);
+			for (let round = 0; ; round++) {
+				// Rounds read as one reply: what the model wrote before its calls, then after them.
+				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
+				let roundMessage: AssistantMessage | undefined;
+				const source = await this.#sideStreamFn(model, context, options);
+				const stream = obfuscateProviderStream(this.#obfuscator, source);
+				for await (const event of stream) {
+					if (event.type === "text_delta") {
+						providerReplyText += event.delta;
+						if (args.onTextDelta) {
+							const readyText = this.#obfuscator?.hasSecrets()
+								? stripPendingSecretPlaceholderSuffix(providerReplyText)
+								: providerReplyText;
+							if (readyText.length > emittedReplyText.length) {
+								const delta = readyText.slice(emittedReplyText.length);
+								emittedReplyText = readyText;
+								await args.onTextDelta(delta);
+							}
 						}
+						continue;
 					}
-					continue;
+					if (event.type === "done") {
+						// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
+						// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
+						// see #4323) can hand back a message whose `content` was dropped or replaced with
+						// `undefined`. Downstream `.content.filter` at the sanitize step below would then
+						// crash the recap turn with `TypeError: undefined is not an object (evaluating
+						// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
+						// instead of turning a malformed side-channel response into a session-mute crash.
+						const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
+						roundMessage = { ...event.message, content: rawContent };
+						reportUsage(roundMessage);
+						break;
+					}
+					if (event.type === "error") {
+						reportUsage(event.error);
+						throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+					}
 				}
-				if (event.type === "done") {
-					// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
-					// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
-					// see #4323) can hand back a message whose `content` was dropped or replaced with
-					// `undefined`. Downstream `.content.filter` at the sanitize step below would then
-					// crash the recap turn with `TypeError: undefined is not an object (evaluating
-					// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
-					// instead of turning a malformed side-channel response into a session-mute crash.
-					const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
-					assistantMessage = { ...event.message, content: rawContent };
-					reportUsage(assistantMessage);
-					break;
-				}
-				if (event.type === "error") {
-					reportUsage(event.error);
-					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
-				}
+				assistantMessage = roundMessage;
+				if (!roundMessage || !slate || round > toolRounds) break;
+				const calls = roundMessage.content.filter(block => block.type === "toolCall");
+				// The main loop's rules: a call Cursor already resolved in-stream never runs again, and a reply cut
+				// off by the token limit may carry truncated arguments, so neither starts another round.
+				const resolved = calls.some(block => (block as CursorExecResolvedCarrier)[kCursorExecResolved] === true);
+				const runnableStop = roundMessage.stopReason === "toolUse" || roundMessage.stopReason === "stop";
+				if (calls.length === 0 || resolved || !runnableStop) break;
+				const batch = { batchId: `side:${Snowflake.next()}`, total: calls.length, toolCalls: calls };
+				// Past the budget, one last round answers every call with a refusal so the model replies.
+				const results = await Promise.all(
+					calls.map((call, index) =>
+						round < toolRounds
+							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+									batchId: batch.batchId,
+									index,
+									total: batch.total,
+									toolCalls: batch.toolCalls.map(({ id, name }) => ({ id, name })),
+								})
+							: sideToolResult(call, "The tool budget for this side turn is spent; answer from what you have."),
+					),
+				);
+				roundMessages.push(roundMessage, ...results);
+				assertEphemeralTurnReady();
+				context = obfuscateProviderContext(this.#obfuscator, {
+					...sideContext,
+					messages: [...sideContext.messages, ...roundMessages],
+				});
 			}
 		} catch (error) {
 			streamAbort.abort();
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
+			slate?.release?.();
 			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
 		}
 
@@ -17240,7 +17327,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
 			assistantMessage: sanitizedMessage,
+			messages: [...roundMessages, sanitizedMessage],
 		};
+	}
+
+	/**
+	 * Runs one side-turn tool call from the turn's own slate; a tool outside it is refused. Errors come back as
+	 * the call's result, like the main loop's. Images reach only a model that reads them.
+	 */
+	async #runSideTool(
+		call: ToolCall,
+		tools: ReadonlyMap<string, AgentTool>,
+		model: Model,
+		abort: AbortController,
+		callerSignal: AbortSignal | undefined,
+		toolCall: ToolCallContext,
+	): Promise<ToolResultMessage> {
+		const tool = tools.get(call.name);
+		if (!tool) {
+			return sideToolResult(
+				call,
+				`${call.name} does not run in a side turn; only ${[...tools.keys()].join(", ")} do.`,
+			);
+		}
+		try {
+			const context = this.#sideToolContext?.(toolCall);
+			const result = await tool.execute(
+				call.id,
+				validateToolCall([tool], call),
+				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
+				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
+				undefined,
+				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
+			);
+			const readsImages = model.input.includes("image");
+			return {
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: readsImages ? result.content : result.content.filter(block => block.type !== "image"),
+				isError: result.isError === true,
+				timestamp: Date.now(),
+			};
+		} catch (error) {
+			return sideToolResult(call, toError(error).message);
+		}
 	}
 
 	#prepareSideHistory(history: readonly Message[]): Promise<AgentMessage[]> {
@@ -17258,6 +17389,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		history?: readonly AgentMessage[],
 		images?: ImageContent[],
 		conversationKey?: string,
+		reminderText = sideChannelNoToolsReminder,
 	): AgentMessage[] {
 		const messages = [...this.messages];
 		const streaming = this.agent.state.streamMessage;
@@ -17297,7 +17429,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const reminder: AgentMessage = {
 			role: "developer",
-			content: [{ type: "text", text: sideChannelNoToolsReminder }],
+			content: [{ type: "text", text: reminderText }],
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
