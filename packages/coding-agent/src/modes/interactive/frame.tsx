@@ -17,6 +17,7 @@ import {
 	effect,
 	type JSXNode,
 	nativeRendering,
+	nativeSupports,
 	type Signal,
 	signal,
 	type UiNode,
@@ -37,6 +38,7 @@ import { getKeybindings } from "../../config/keybindings/keybindings";
 import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
+import { editInEditorLive, getTernEditorCommand } from "../../utils/external-editor";
 import {
 	DeferredCommand,
 	DeferredCommandModel,
@@ -401,13 +403,22 @@ export class AppFrame {
 				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
 			},
 		);
+		// A paste's pen button edits it in a Tern file block beside this pane, each save updating the chip.
+		const ternEditor = getTernEditorCommand();
 		this.composer.setSlots({
 			context: facts.context,
 			chips: (
 				<ComposerChips
 					composer={this.composer}
 					annotate={() => this.shell.native() && this.shell.host?.feature("annotate") === true}
-					editPaste={() => this.shell.native()}
+					preview={() => this.shell.native()}
+					overlays={this.shell.overlays}
+					supports={nativeSupports}
+					openEditor={
+						ternEditor === undefined
+							? undefined
+							: (text, extension, onSave) => editInEditorLive(ternEditor, text, onSave, { extension })
+					}
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
