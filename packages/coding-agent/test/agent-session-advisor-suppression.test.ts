@@ -141,7 +141,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			}),
 			sessionManager,
 			settings,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			advisorStreamFn: advisorMock?.stream,
 			advisorTools: opts.advisorTools ? fixedAdvisorTools(...opts.advisorTools) : undefined,
 			advisorGetToolContext: opts.advisorToolContext ? toolCall => ({ toolCall }) as AgentToolContext : undefined,

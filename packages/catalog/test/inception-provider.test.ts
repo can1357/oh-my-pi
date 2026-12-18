@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { inceptionModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { jsonFetch, listFetch, withTempDir } from "./helpers/ucatalog2";
+import { jsonFetch, listFetch } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 // /models publishes per-token decimal strings, but omits reasoning support.
 const CHAT = { supported_features: ["tools"], supported_endpoints: ["chat.completions"], input_modalities: ["text"] };
@@ -33,18 +33,15 @@ describe("Inception model discovery", () => {
 						],
 					},
 		);
-		await withTempDir(async dir => {
-			const options = {
-				...inceptionModelManagerOptions({ apiKey: "k", fetch }),
-				cacheDbPath: path.join(dir, "models.db"),
-			};
-			for (const outage of [false, true]) {
-				unavailable = outage;
-				expect((await resolveProviderModels(options, "online")).models.map(model => model.id)).toEqual([
-					"mercury-3",
-				]);
-			}
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = {
+			...inceptionModelManagerOptions({ apiKey: "k", fetch }),
+			cacheDbPath: ":memory:",
+		};
+		for (const outage of [false, true]) {
+			unavailable = outage;
+			expect((await resolveProviderModels(options, "online")).models.map(model => model.id)).toEqual(["mercury-3"]);
+		}
 	});
 
 	test("preserves live limits, converts per-token prices, and excludes non-chat endpoints", async () => {

@@ -5,7 +5,7 @@ import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
-import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
+import { authFixture, oauthCredential } from "./helpers/uai1";
 
 const PROVIDER = "unit-oauth-select";
 
@@ -27,7 +27,7 @@ async function seed(storage: AuthStorage, suffixes = ["a", "b", "c"]): Promise<v
 }
 
 describe("AuthStorage OAuth account selection", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 	afterEach(() => vi.restoreAllMocks());
 
 	test("oauth.accounts reports stored order, positions, and identity without refreshing", async () => {
@@ -77,34 +77,6 @@ describe("AuthStorage OAuth account selection", () => {
 		expect(restored.oauth.accounts(PROVIDER, "session-pin").find(account => account.active)?.credentialId).toBe(
 			target.credentialId,
 		);
-	});
-
-	test("reuses a pinned login with a null refresh token until expiry, then falls back on a dead grant", async () => {
-		const storage = fixture.auth;
-		await seed(storage, ["a", "b"]);
-		const [fallback, pinned] = storage.oauth.accounts(PROVIDER);
-		// A stored row can contain JSON null even though the typed login API requires a string.
-		using db = new Database(fixture.dbPath);
-		db.run("UPDATE auth_credentials SET data = json_set(data, '$.refresh', NULL) WHERE id = ?", [
-			pinned.credentialId,
-		]);
-		await storage.credentials.reload();
-		expect(storage.sessions.pin(PROVIDER, "session", pinned.credentialId)).toBe(true);
-
-		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
-		expect(await storage.keys.getWithCredential(PROVIDER, "session")).toMatchObject({
-			apiKey: "access-b",
-			credentialId: pinned.credentialId,
-		});
-		expect(refresh).not.toHaveBeenCalled();
-
-		db.run("UPDATE auth_credentials SET data = json_set(data, '$.expires', 1) WHERE id = ?", [pinned.credentialId]);
-		await storage.credentials.reload();
-		expect(await storage.keys.getWithCredential(PROVIDER, "session")).toMatchObject({
-			apiKey: "access-a",
-			credentialId: fallback.credentialId,
-		});
-		expect(storage.oauth.accounts(PROVIDER).map(account => account.credentialId)).toEqual([fallback.credentialId]);
 	});
 
 	test("inherited session affinity keeps usage rotation on the selected account", async () => {
@@ -282,5 +254,39 @@ describe("AuthStorage OAuth account selection", () => {
 		expect("accessToken" in result).toBe(false);
 		// Target-only: no sibling credential was refreshed/rotated on the failure path.
 		expect(seen).toEqual(["access-b"]);
+	});
+});
+
+describe("AuthStorage OAuth account selection over raw row edits", () => {
+	// A second connection rewrites the stored row, so these tests keep the store in a file.
+	const fixture = authFixture({ disk: true });
+	afterEach(() => vi.restoreAllMocks());
+
+	test("reuses a pinned login with a null refresh token until expiry, then falls back on a dead grant", async () => {
+		const storage = fixture.auth;
+		await seed(storage, ["a", "b"]);
+		const [fallback, pinned] = storage.oauth.accounts(PROVIDER);
+		// A stored row can contain JSON null even though the typed login API requires a string.
+		using db = new Database(fixture.dbPath);
+		db.run("UPDATE auth_credentials SET data = json_set(data, '$.refresh', NULL) WHERE id = ?", [
+			pinned.credentialId,
+		]);
+		await storage.credentials.reload();
+		expect(storage.sessions.pin(PROVIDER, "session", pinned.credentialId)).toBe(true);
+
+		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+		expect(await storage.keys.getWithCredential(PROVIDER, "session")).toMatchObject({
+			apiKey: "access-b",
+			credentialId: pinned.credentialId,
+		});
+		expect(refresh).not.toHaveBeenCalled();
+
+		db.run("UPDATE auth_credentials SET data = json_set(data, '$.expires', 1) WHERE id = ?", [pinned.credentialId]);
+		await storage.credentials.reload();
+		expect(await storage.keys.getWithCredential(PROVIDER, "session")).toMatchObject({
+			apiKey: "access-a",
+			credentialId: fallback.credentialId,
+		});
+		expect(storage.oauth.accounts(PROVIDER).map(account => account.credentialId)).toEqual([fallback.credentialId]);
 	});
 });

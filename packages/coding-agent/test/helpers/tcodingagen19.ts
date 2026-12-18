@@ -3,7 +3,6 @@
  * global settings, auth storage, bundled model registry and `claude-sonnet-4-5`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, vi } from "bun:test";
-import * as path from "node:path";
 import { Agent, type AgentOptions } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -57,9 +56,9 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 	const tempDir = TempDir.createSync("pi-mode-harness-");
 	const dir = tempDir.path();
 	await Settings.init({ inMemory: true, cwd: dir });
-	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	await options.setup?.({ dir, authStorage });
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected claude-sonnet-4-5 in the registry");
 	const sessionManager = options.sessionManager?.(dir) ?? SessionManager.create(dir, dir);

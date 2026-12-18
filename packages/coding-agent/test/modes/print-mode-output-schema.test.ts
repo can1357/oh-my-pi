@@ -106,7 +106,7 @@ describe("print mode with an output schema", () => {
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings: Settings.isolated({
 				"retry.enabled": false,

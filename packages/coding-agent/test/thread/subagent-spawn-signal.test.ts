@@ -99,7 +99,7 @@ describe("prewarmSubagentWorker", () => {
 		try {
 			const settings = Settings.isolated();
 			const auth = createInMemoryAuthStorage();
-			const modelRegistry = new ModelRegistry(auth);
+			const modelRegistry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 			try {
 				prewarmSubagentWorker(settings, modelRegistry, 9);
 				expect(pool.workers()).toEqual([]);

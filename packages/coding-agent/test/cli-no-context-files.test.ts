@@ -46,9 +46,9 @@ describe("--no-context-files", () => {
 			Bun.write(tempDir.join("home/.omp/agent/AGENTS.md"), `${USER_AGENTS_MARKER}\n`),
 			Bun.write(tempDir.join("extra-claude/CLAUDE.md"), `${EXTRA_CLAUDE_MARKER}\n`),
 		]);
-		authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(async () => {

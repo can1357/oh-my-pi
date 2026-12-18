@@ -163,7 +163,9 @@ describe("todo backend", () => {
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"), {
+				cacheDbPath: ":memory:",
+			}),
 			settings: Settings.isolated(backend === undefined ? {} : { "todo.backend": backend }),
 			sessionManager: SessionManager.inMemory(),
 			extensions,

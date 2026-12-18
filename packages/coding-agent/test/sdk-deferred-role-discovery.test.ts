@@ -114,6 +114,7 @@ describe("startup role resolution against providers outside the startup catalog"
 						const body = routes[String(input)];
 						return body ? Response.json(body) : new Response("not found", { status: 404 });
 					},
+					cacheDbPath: ":memory:",
 				});
 			},
 		});

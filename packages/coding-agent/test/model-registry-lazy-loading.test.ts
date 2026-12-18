@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -46,20 +46,30 @@ describe("ModelRegistry lazy bundled composition", () => {
 		return spy;
 	};
 
-	async function fixtureDir(name: string) {
+	/** `authOnDisk` keeps the auth store in `authDbPath` for a test that writes it through a second connection. */
+	async function fixtureDir(name: string, options?: { authOnDisk?: boolean }) {
 		const tempDir = TempDir.createSync(`model-registry-${name}-`);
 		cleanup.push(() => tempDir.remove().catch(() => {}));
 		const dir = tempDir.path();
 		const authDbPath = path.join(dir, "auth.db");
-		const authStorage = await AuthStorage.create(authDbPath);
+		const authStorage = await AuthStorage.create(options?.authOnDisk ? authDbPath : ":memory:");
 		cleanup.push(() => authStorage.close());
 		return { dir, authDbPath, authStorage };
 	}
 
 	/** Masks env credentials so only runtime keys and stored logins count as available. */
-	async function startupJudgeFixture(options?: { nativeOverride?: boolean; unreadableCache?: boolean }) {
-		const { dir, authDbPath, authStorage } = await fixtureDir("startup-judge");
-		const cacheDbPath = options?.unreadableCache ? dir : path.join(dir, "models.db");
+	async function startupJudgeFixture(options?: {
+		nativeOverride?: boolean;
+		unreadableCache?: boolean;
+		authOnDisk?: boolean;
+	}) {
+		const { dir, authDbPath, authStorage } = await fixtureDir("startup-judge", options);
+		// An unreadable cache needs a real path; any other cache lives in memory, held open for the test.
+		const cacheDbPath = options?.unreadableCache ? dir : ":memory:";
+		if (!options?.unreadableCache) {
+			const hold = retainModelCacheConnection(cacheDbPath);
+			cleanup.push(() => hold[Symbol.dispose]());
+		}
 		const modelsPath = path.join(dir, "models.yml");
 		const source = authStorage.keys.source.bind(authStorage.keys);
 		track(
@@ -124,7 +134,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 	});
 
 	test("accounts for a newly logged-in, cache-only judge outside the loaded provider roster", async () => {
-		const { registry, authStorage, authDbPath, cacheDbPath } = await startupJudgeFixture();
+		const { registry, authStorage, authDbPath, cacheDbPath } = await startupJudgeFixture({ authOnDisk: true });
 		const apiKey = "litellm-test-key";
 		const cacheProviderId = litellmModelManagerOptions({ apiKey }).cacheProviderId;
 		if (!cacheProviderId) throw new Error("LiteLLM must define a cache namespace");
@@ -252,7 +262,10 @@ describe("ModelRegistry lazy bundled composition", () => {
 				},
 			}),
 		);
-		const registry = new ModelRegistry(authStorage, configPath, { settings: Settings.isolated() });
+		const registry = new ModelRegistry(authStorage, configPath, {
+			settings: Settings.isolated(),
+			cacheDbPath: ":memory:",
+		});
 		if (reason === "registration") registry.registerProvider(competitor, { baseUrl: config.baseUrl });
 		const timing = track(spyOn(logger, "time"));
 		const result = await tryResolveStartupModelRole({ provider, pattern }, registry, undefined, () =>
@@ -279,7 +292,10 @@ describe("ModelRegistry lazy bundled composition", () => {
 	test("scoped snapshots retain live availability and cannot be mutated through returned arrays", async () => {
 		const { dir, authStorage } = await fixtureDir("scoped-snapshot");
 		const settings = Settings.isolated();
-		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), { settings });
+		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), {
+			settings,
+			cacheDbPath: ":memory:",
+		});
 		const provider = "snapshot-fixture";
 		const providers = new Set([provider]);
 		const ids = (kind?: "all") => registry.getAvailableForProviders(providers, kind).map(model => model.id);
@@ -328,7 +344,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 				}),
 			);
 		await writeConfig("Before", 8192);
-		const registry = new ModelRegistry(authStorage, configPath);
+		const registry = new ModelRegistry(authStorage, configPath, { cacheDbPath: ":memory:" });
 		const providers = new Set(["refresh-fixture"]);
 		const before = registry.getAvailableForProviders(providers)[0];
 		expect(before.name).toBe("Before");
@@ -344,7 +360,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 
 	test("a scoped listing follows replaced overlays, new providers and newly available credentials", async () => {
 		const { dir, authStorage } = await fixtureDir("scoped-registration");
-		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"));
+		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), { cacheDbPath: ":memory:" });
 		const providers = new Set(["scoped-a", "scoped-b", "scoped-c"]);
 		const register = (provider: string, id: string) =>
 			registry.registerProvider(provider, {
@@ -378,7 +394,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 					),
 				);
 			}
-			return new ModelRegistry(authStorage, path.join(dir, "models.yml"));
+			return new ModelRegistry(authStorage, path.join(dir, "models.yml"), { cacheDbPath: ":memory:" });
 		};
 		const sonnet = (models: readonly Model<Api>[]) =>
 			models.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5");

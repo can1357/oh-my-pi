@@ -743,10 +743,10 @@ describe("date-cwd reminder on the provider wire", () => {
 			contextWindow: 4096,
 			maxTokens: 1024,
 		} as ModelSpec<Api>) as Model<Api>;
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		cleanups.push(() => authStorage.close());
 		authStorage.keys.setRuntime(model.provider, "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 		const open = async (options: CreateAgentSessionOptions = {}) => {
 			({ session } = await createAgentSession({
 				cwd: tempDir.path(),

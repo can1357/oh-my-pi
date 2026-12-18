@@ -97,7 +97,7 @@ describe("integrations thread service", () => {
 		fs.mkdirSync(dir, { recursive: true });
 		frameLog = path.join(dir, "frames.log");
 		authStorage = createInMemoryAuthStorage();
-		registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"));
+		registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), { cacheDbPath: ":memory:" });
 		manager = new MCPManager(dir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		const configs: Record<string, MCPStdioServerConfig> = {
 			progress: { type: "stdio", command: process.execPath, args: [path.join(FIXTURES, "progress-mcp.ts")] },
@@ -317,7 +317,7 @@ describe("MCP tool views a worker opened on main", () => {
 		releases.push(() => removeSyncWithRetries(created));
 		const auth = createInMemoryAuthStorage();
 		releases.push(() => auth.close());
-		registry = new ModelRegistry(auth, path.join(created, "models.yml"));
+		registry = new ModelRegistry(auth, path.join(created, "models.yml"), { cacheDbPath: ":memory:" });
 		const mcp = new MCPManager(created, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		manager = mcp;
 		releases.push(() => mcp.disconnectAll());

@@ -12,6 +12,7 @@ import {
 	setDisabledProviders,
 } from "@oh-my-pi/pi-coding-agent/capability";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -977,12 +978,14 @@ describe("session upstream routing inheritance", () => {
 		const routedModel = parseModelPattern(ROUTED, [getBundledModel("openrouter", "z-ai/glm-4.7")!]).model;
 
 		using dir = TempDir.createSync("omp-subagent-upstream-");
-		const authStorage = await AuthStorage.create(dir.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openrouter", "test-key");
+		const settings = Settings.isolated({ "task.isolation.enabled": false });
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
 			authStorage,
-			settings: Settings.isolated({ "task.isolation.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" }),
+			settings,
 			sessionManager: SessionManager.inMemory(dir.path()),
 			model: routedModel,
 			enableMCP: false,

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -89,7 +90,7 @@ describe("ModelRegistry default custom models config", () => {
 		{ files: ["models.yaml", "models.json"], winner: "models.yaml" },
 	])("loads the default config $winner from $files", async ({ files, winner }) => {
 		for (const file of files) await writeProviders(fx.dir.join(file), { precedence: customProvider(file) });
-		const registry = new ModelRegistry(fx.auth);
+		const registry = new ModelRegistry(fx.auth, undefined, { cacheDbPath: ":memory:" });
 
 		for (const file of files) {
 			expect(registry.find("precedence", file)?.baseUrl).toBe(
@@ -108,7 +109,7 @@ describe("ModelRegistry default custom models config", () => {
 					fx.dir.join("models.yml"),
 					configured ? { stencil: { baseUrl: origin } } : {},
 				);
-				const registry = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+				const registry = new ModelRegistry(fx.auth, path, { fetch: offlineFetch, cacheDbPath: ":memory:" });
 				for (const [id, suffix] of [
 					["deepseek/deepseek-v4.1-flash", "/v1"],
 					["openai/gpt-6.2-sol", "/v1"],
@@ -125,6 +126,8 @@ describe("ModelRegistry default custom models config", () => {
 	});
 
 	test.each(["direct", "pi-native"] as const)("warm Stencil %s discovery isolates Max speeds", async transport => {
+		// The warm registry hydrates from the rows the first one cached; both use this one connection.
+		using _cache = retainModelCacheConnection(":memory:");
 		const provider = "stencil";
 		const id = "openai/gpt-6.2-sol";
 		const baseUrl = "https://pass.example.test";
@@ -158,11 +161,12 @@ describe("ModelRegistry default custom models config", () => {
 					],
 				});
 			},
+			cacheDbPath: ":memory:",
 		});
 		await registry.refreshProvider(provider, "online");
 		expect(registry.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
 
-		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch, cacheDbPath: ":memory:" });
 		const scope = new Set([provider]);
 		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
 		await warm.hydrateCredentialScopedModelCaches(scope);
@@ -189,7 +193,7 @@ describe("ModelRegistry default custom models config", () => {
 			"managed-primary": customProvider("local-vision", { imageInputDecoder: "stb" }),
 			"amazon-bedrock": { modelOverrides: { [OPUS]: { compat } } },
 		});
-		const registry = new ModelRegistry(fx.auth);
+		const registry = new ModelRegistry(fx.auth, undefined, { cacheDbPath: ":memory:" });
 
 		expect(registry.find("managed-primary", "local-vision")?.imageInputDecoder).toBe("stb");
 		expect(registry.find("amazon-bedrock", OPUS)?.compat).toMatchObject(compat);
@@ -251,7 +255,7 @@ describe("ModelRegistry default custom models config", () => {
 			"$name sets the warming lifetime, also after an offline rebuild",
 			async ({ yaml, runtime, promptCache, model }) => {
 				const modelsPath = await writeProviders(fx.dir.join("models.yml"), yaml ? { "amazon-bedrock": yaml } : {});
-				const registry = new ModelRegistry(fx.auth, modelsPath, { fetch: offlineFetch });
+				const registry = new ModelRegistry(fx.auth, modelsPath, { fetch: offlineFetch, cacheDbPath: ":memory:" });
 				if (runtime) registry.registerProvider("amazon-bedrock", runtime, "ext://runtime-cache-lifetime");
 				for (let rebuild = 0; rebuild < 2; rebuild++) {
 					if (rebuild) await registry.refresh("offline");

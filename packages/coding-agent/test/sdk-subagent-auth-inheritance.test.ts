@@ -151,7 +151,7 @@ describe("task subagent OAuth pin inheritance", () => {
 	) {
 		storages.push(auth);
 		await auth.credentials.set("anthropic", credentials);
-		const modelRegistry = new ModelRegistry(auth, tempDir.join("models.yml"));
+		const modelRegistry = new ModelRegistry(auth, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 		const resolvedSettings = Settings.isolated({
 			"compaction.enabled": false,
 			"task.batch": true,

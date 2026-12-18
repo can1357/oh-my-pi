@@ -66,7 +66,7 @@ export function resultText(result: ResultBlocks): string {
 }
 
 export function searchFixture(provider: string, authStorage: AuthStorage) {
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const model = modelRegistry.find("web", provider);
 	if (!model) throw new Error(`Expected bundled web/${provider} model`);
 	return (query: string) => ({ query, authStorage, model, modelRegistry, systemPrompt: `${provider} test prompt` });

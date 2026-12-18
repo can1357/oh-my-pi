@@ -156,7 +156,7 @@ describe("exact security OAuth resolver", () => {
 				return { ...credential, access: `access-${mints}`, expires: Date.now() + 3_600_000 };
 			});
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "security-broker-recovery-"));
-		const store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		const store = await SqliteAuthCredentialStore.open(":memory:");
 		await store.saveOAuth(provider, {
 			access: "access-0",
 			refresh: "refresh-0",

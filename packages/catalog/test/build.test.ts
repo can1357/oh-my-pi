@@ -8,7 +8,7 @@ import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { defaultSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import * as bundled from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -607,8 +607,16 @@ async function discoverOpenRouter(rows: object[]) {
 	return { options, specs, model };
 }
 
-/** `it` with a fresh, private model-cache database. */
+/** `it` with a fresh, private model cache in memory, held open for the whole test. */
 function cacheTest(name: string, run: (dbPath: string) => Promise<void>): void {
+	it(name, async () => {
+		using _cache = retainModelCacheConnection(":memory:");
+		await run(":memory:");
+	});
+}
+
+/** `it` with a fresh, private model-cache file, for tests that read or rewrite its rows through another connection. */
+function diskCacheTest(name: string, run: (dbPath: string) => Promise<void>): void {
 	it(name, async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-build-test-"));
 		try {
@@ -805,23 +813,32 @@ describe("model cache materialized round trip", () => {
 		expect(byId(offline.models, row.id)).toBe(row);
 	});
 
-	cacheTest("persists and directly restores fully resolved models with their sparse provenance", async cacheDbPath => {
-		const sparse = { supportsDeveloperRole: true } as const;
-		const modelSpec = chatSpec({ provider: PROVIDER, compat: sparse });
-		const options = { providerId: PROVIDER, staticModels: [], cacheDbPath };
-		const online = await resolveProviderModels({ ...options, fetchDynamicModels: async () => [modelSpec] }, "online");
-		const [persisted] = persistedModels<Model<"openai-completions">>(cacheDbPath);
-		expectFields(persisted, { compatConfig: sparse, identity: online.models[0]!.identity });
-		expectFields(persisted!.compat, { supportsDeveloperRole: true, isOpenRouterHost: false });
+	diskCacheTest(
+		"persists and directly restores fully resolved models with their sparse provenance",
+		async cacheDbPath => {
+			const sparse = { supportsDeveloperRole: true } as const;
+			const modelSpec = chatSpec({ provider: PROVIDER, compat: sparse });
+			const options = { providerId: PROVIDER, staticModels: [], cacheDbPath };
+			const online = await resolveProviderModels(
+				{ ...options, fetchDynamicModels: async () => [modelSpec] },
+				"online",
+			);
+			const [persisted] = persistedModels<Model<"openai-completions">>(cacheDbPath);
+			expectFields(persisted, { compatConfig: sparse, identity: online.models[0]!.identity });
+			expectFields(persisted!.compat, { supportsDeveloperRole: true, isOpenRouterHost: false });
 
-		// A compatible materialized row is trusted rather than sent back through buildModel.
-		persisted!.compat.supportsDeveloperRole = false;
-		const models = JSON.stringify([persisted]);
-		withDb(cacheDbPath, db => db.run("UPDATE model_cache SET models = ?", [models]));
-		const model = byId((await resolveProviderModels<"openai-completions">(options, "offline")).models, modelSpec.id);
-		expect(model?.compat.supportsDeveloperRole).toBe(false);
-		expect(model?.compatConfig).toEqual(sparse);
-	});
+			// A compatible materialized row is trusted rather than sent back through buildModel.
+			persisted!.compat.supportsDeveloperRole = false;
+			const models = JSON.stringify([persisted]);
+			withDb(cacheDbPath, db => db.run("UPDATE model_cache SET models = ?", [models]));
+			const model = byId(
+				(await resolveProviderModels<"openai-completions">(options, "offline")).models,
+				modelSpec.id,
+			);
+			expect(model?.compat.supportsDeveloperRole).toBe(false);
+			expect(model?.compatConfig).toEqual(sparse);
+		},
+	);
 
 	cacheTest("keeps bundled runner models when authoritative chat discovery collides or empties", async cacheDbPath => {
 		const image: ModelSpec = { ...chatSpec({ id: "collision", provider: PROVIDER }), ...imageRunner };
@@ -871,29 +888,32 @@ describe("model cache materialized round trip", () => {
 		expect(offline.models[0]?.cost.longContext).toEqual(longContext);
 	});
 
-	cacheTest("keeps rows materialized under another build or rules policy beside this build's row", async dbPath => {
-		const model = buildModel(chatSpec({ provider: PROVIDER }));
-		writeModelCache("stale-policy", Date.now(), [model], true, "", dbPath);
-		writeModelCache("other-policy", Date.now(), [model], true, "", dbPath);
-		withDb(dbPath, db => db.run("UPDATE model_cache SET materialization_policy = 'stale-builder:stale-rules'"));
+	diskCacheTest(
+		"keeps rows materialized under another build or rules policy beside this build's row",
+		async dbPath => {
+			const model = buildModel(chatSpec({ provider: PROVIDER }));
+			writeModelCache("stale-policy", Date.now(), [model], true, "", dbPath);
+			writeModelCache("other-policy", Date.now(), [model], true, "", dbPath);
+			withDb(dbPath, db => db.run("UPDATE model_cache SET materialization_policy = 'stale-builder:stale-rules'"));
 
-		// Another app version's rows read as absent and are not mass-deleted on
-		// open; this build's next write adds its own row instead of replacing theirs.
-		expect(cachedCount(dbPath, "stale-policy")).toBeUndefined();
-		expect(cacheRowCount(dbPath)).toBe(2);
-		writeModelCache("stale-policy", Date.now(), [model], true, "", dbPath);
-		expect([cachedCount(dbPath, "stale-policy"), cachedCount(dbPath, "other-policy")]).toEqual([1, undefined]);
-		expect(cacheRowCount(dbPath)).toBe(3);
-	});
+			// Another app version's rows read as absent and are not mass-deleted on
+			// open; this build's next write adds its own row instead of replacing theirs.
+			expect(cachedCount(dbPath, "stale-policy")).toBeUndefined();
+			expect(cacheRowCount(dbPath)).toBe(2);
+			writeModelCache("stale-policy", Date.now(), [model], true, "", dbPath);
+			expect([cachedCount(dbPath, "stale-policy"), cachedCount(dbPath, "other-policy")]).toEqual([1, undefined]);
+			expect(cacheRowCount(dbPath)).toBe(3);
+		},
+	);
 
-	cacheTest("invalidates schema-v10 rows that predate computer-use capability provenance", async dbPath => {
+	diskCacheTest("invalidates schema-v10 rows that predate computer-use capability provenance", async dbPath => {
 		writeModelCache(PROVIDER, Date.now(), [buildModel(respSpec({ ...hosts.openai, ...vision }))], true, "", dbPath);
 		withDb(dbPath, db => db.run("UPDATE model_cache SET version = 10"));
 		expect(cachedCount(dbPath, PROVIDER)).toBeUndefined();
 		expect(cacheRowCount(dbPath)).toBe(0);
 	});
 
-	cacheTest("keeps header-free v11/v12 rows until their own provider is rewritten", async dbPath => {
+	diskCacheTest("keeps header-free v11/v12 rows until their own provider is rewritten", async dbPath => {
 		const model = buildModel(chatSpec({ provider: PROVIDER }));
 		const providers = ["current", "v11", "v12"];
 		for (const providerId of providers) writeModelCache(providerId, Date.now(), [model], true, "", dbPath);
@@ -912,7 +932,7 @@ describe("model cache materialized round trip", () => {
 		expect(versions()).toEqual([current, 11, current]);
 	});
 
-	cacheTest("preserves computer-use provenance across cache restarts and endpoint reroutes", async cacheDbPath => {
+	diskCacheTest("preserves computer-use provenance across cache restarts and endpoint reroutes", async cacheDbPath => {
 		const common = { name: "GPT-5.4", requestModelId: "gpt-5.4", reasoning: true, ...vision };
 		const direct = respSpec({ ...common, id: "inferred-direct", ...hosts.openai });
 		const proxy = respSpec({ ...common, id: "inferred-proxy", provider: "gpt-proxy", baseUrl: GATEWAY });
@@ -943,7 +963,7 @@ describe("model cache materialized round trip", () => {
 		expect(byId(offline.models, "cache-only")).toMatchObject({ contextWindow: 96_000, maxTokens: 6_000 });
 	});
 
-	cacheTest("prunes an emptied catalog, retries after the short interval, caches recovery", async dbPath => {
+	diskCacheTest("prunes an emptied catalog, retries after the short interval, caches recovery", async dbPath => {
 		const model = chatSpec({ id: "going-away", provider: PROVIDER });
 		const source = discovery<ModelSpec[]>([model]);
 		let currentTime = 1_000_000;
@@ -1066,7 +1086,7 @@ describe("model cache materialized round trip", () => {
 		expect(source.fetches).toBe(2);
 	});
 
-	cacheTest("restores variant headers from the static base, legacy rows too (#6037/#6284)", async cacheDbPath => {
+	diskCacheTest("restores variant headers from the static base, legacy rows too (#6037/#6284)", async cacheDbPath => {
 		// Copilot `-1m` variants omit headers from the cache but recover them from the base's static headers.
 		const headers = { "X-GitHub-Api-Version": "2026-06-01" };
 		const base = chatSpec({ id: "sol", provider: PROVIDER, headers });

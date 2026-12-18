@@ -15,9 +15,9 @@ const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5");
 if (!MODEL) throw new Error("bundled test model missing");
 
 const cwd = process.cwd();
-const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 const settings = Settings.isolated({ "compaction.keepRecentTokens": 1 });
 
 const { session } = await createAgentSession({

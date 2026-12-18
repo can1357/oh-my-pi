@@ -110,7 +110,7 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 
 	function registryWith(providers: Record<string, object>): ModelRegistry {
 		fs.writeFileSync(modelsPath, JSON.stringify({ providers }));
-		return new ModelRegistry(authStorage, modelsPath);
+		return new ModelRegistry(authStorage, modelsPath, { cacheDbPath: ":memory:" });
 	}
 
 	/** Registry with a `custom-proxy/custom-model` openai-completions provider, plus `extra` provider fields. */

@@ -37,7 +37,9 @@ async function measureMissing(): Promise<ProbeResult> {
 	{
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const registry = new ModelRegistry(authStorage, path.join(root, "missing", "models.yml"));
+			const registry = new ModelRegistry(authStorage, path.join(root, "missing", "models.yml"), {
+				cacheDbPath: ":memory:",
+			});
 			const found = registry.find("anthropic", "claude-sonnet-4-5");
 			model = found && {
 				provider: found.provider,
@@ -93,7 +95,7 @@ async function measureCustom(configPath: string): Promise<ProbeResult> {
 	{
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const registry = new ModelRegistry(authStorage, configPath);
+			const registry = new ModelRegistry(authStorage, configPath, { cacheDbPath: ":memory:" });
 			const found = registry.find("lazy-models", "lazy-model");
 			model = found && {
 				provider: found.provider,

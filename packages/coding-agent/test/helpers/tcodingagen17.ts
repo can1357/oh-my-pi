@@ -66,7 +66,7 @@ export function useInteractiveMode(options: { streaming?: boolean; initialized?:
 		settingsDir = TempDir.createSync("pi-mode-fixture-settings-");
 		await Settings.init({ inMemory: true, cwd: settingsDir.path() });
 		authStorage = createInMemoryAuthStorage();
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 	beforeEach(() => {
 		tempDir = TempDir.createSync("pi-mode-fixture-");

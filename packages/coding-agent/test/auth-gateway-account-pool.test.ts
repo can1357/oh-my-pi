@@ -31,7 +31,7 @@ describe("auth-gateway account pool", () => {
 		process.env.PI_CODING_AGENT_DIR = tempDir;
 		setAgentDir(tempDir);
 		resetSettingsForTest();
-		brokerStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		brokerStore = await SqliteAuthCredentialStore.open(":memory:");
 		for (const account of ["allowed", "excluded"]) {
 			await brokerStore.saveOAuth("anthropic", {
 				access: `${account}-access`,

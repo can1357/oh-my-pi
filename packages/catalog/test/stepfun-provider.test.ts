@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { isStepfunChatModelId, stepfunModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { discoverById, listFetch, withTempDir } from "./helpers/ucatalog2";
+import { discoverById, listFetch } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 /** StepFun's documented three-tier ladder; the relay-host default spans minimal…xhigh. */
 const STEPFUN_LADDER = [Effort.Low, Effort.Medium, Effort.High];
@@ -80,20 +80,19 @@ describe("StepFun provider support", () => {
 		const { fetch } = listFetch(
 			bundled.filter(model => model.id !== "step-3.5-flash").map(model => ({ id: model.id })),
 		);
-		await withTempDir(async dir => {
-			const options = {
-				...stepfunModelManagerOptions({ apiKey: "stepfun-key", fetch }),
-				staticModels: bundled,
-				cacheDbPath: path.join(dir, "models.db"),
-			};
-			// The flag must be on the options `createModelManager()` consumes, not only the KDL descriptor.
-			expect(options.dynamicModelsAuthoritative).toBe(true);
-			const result = await resolveProviderModels(options, "online");
-			const ids = result.models.map(model => model.id);
-			expect(ids).not.toContain("step-3.5-flash");
-			expect(ids).toContain("step-5-preview");
-			expect(result.stale).toBe(false);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = {
+			...stepfunModelManagerOptions({ apiKey: "stepfun-key", fetch }),
+			staticModels: bundled,
+			cacheDbPath: ":memory:",
+		};
+		// The flag must be on the options `createModelManager()` consumes, not only the KDL descriptor.
+		expect(options.dynamicModelsAuthoritative).toBe(true);
+		const result = await resolveProviderModels(options, "online");
+		const ids = result.models.map(model => model.id);
+		expect(ids).not.toContain("step-3.5-flash");
+		expect(ids).toContain("step-5-preview");
+		expect(result.stale).toBe(false);
 	});
 
 	test.each([

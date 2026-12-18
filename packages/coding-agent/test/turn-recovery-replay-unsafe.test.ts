@@ -199,10 +199,13 @@ function continuationHost(message: AssistantMessage, options: HostOptions = {}, 
 describe("TurnRecovery replay-unsafe output classification", () => {
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("pi-turn-recovery-replay-");
-		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		// Live-role resolution filters by provider auth; pin a runtime key so host env credentials don't matter.
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() });
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			settings: Settings.isolated(),
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	afterAll(() => {

@@ -46,7 +46,7 @@ describe("ModelRegistry", () => {
 		modelsPath = path.join(tmpDir, "models.yaml");
 		authStorage = await AuthStorage.create(":memory:");
 		// An explicit modelsPath keeps the host's models.yaml out; the test runtime stubs #fetch.
-		registry = new ModelRegistry(authStorage, modelsPath);
+		registry = new ModelRegistry(authStorage, modelsPath, { cacheDbPath: ":memory:" });
 	});
 
 	afterEach(() => {
@@ -198,7 +198,7 @@ describe("ModelRegistry", () => {
 		const urls: string[] = [];
 		let rejectDiscovery = true;
 		registry = new ModelRegistry(authStorage, modelsPath, {
-			cacheDbPath: path.join(tmpDir, "models.db"),
+			cacheDbPath: ":memory:",
 			fetch: async input => {
 				const url = String(input);
 				urls.push(url);
@@ -225,6 +225,8 @@ describe("ModelRegistry", () => {
 	});
 
 	test("keeps an authHeader extension provider's cached catalog when a forced refresh fails (#18227)", async () => {
+		// The launches below read the catalog this one caches, so all of them use the cache file beside modelsPath.
+		registry = new ModelRegistry(authStorage, modelsPath);
 		let fail = false;
 		const register = (target: ModelRegistry) =>
 			target.registerProvider(

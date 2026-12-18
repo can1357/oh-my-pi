@@ -109,7 +109,9 @@ describe("TUI /resume and /move into another directory with Mnemopi memory", () 
 			agentDir,
 			sessionManager,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(root.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(root.path(), "models.yml"), {
+				cacheDbPath: ":memory:",
+			}),
 			settings,
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			toolNames: ["read"],

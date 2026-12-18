@@ -23,8 +23,8 @@ describe("--model role override thinking suffix", () => {
 	beforeAll(async () => {
 		tempDir = path.join(os.tmpdir(), `pi-cli-role-thinking-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

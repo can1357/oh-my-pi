@@ -1,9 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
-import { removeWithRetries } from "../../utils/src/temp";
 
 const PROVIDER = "cc-switch-zhipu-glm";
 const CODING_PLAN_BASE_URL = "https://open.bigmodel.cn/api/coding/paas/v4";
@@ -12,24 +8,20 @@ const RESET_WAIT_MS = 82 * 60_000;
 const HOUR_MS = 60 * 60 * 1000;
 
 describe("RateLimits rotate: custom Zhipu Coding Plan reset timezone", () => {
-	let tempDir = "";
 	let store: AuthCredentialStore | undefined;
 	let authStorage: AuthStorage | undefined;
 
 	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-zhipu-rotate-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		authStorage = new AuthStorage(store);
 		await authStorage.credentials.set(PROVIDER, [{ type: "api_key", key: API_KEY }]);
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		authStorage?.close();
 		store?.close();
 		store = undefined;
 		authStorage = undefined;
-		if (tempDir.length > 0) await removeWithRetries(tempDir);
-		tempDir = "";
 	});
 
 	test("blocks a custom Coding Plan credential until the Beijing reset, not eight hours later", async () => {

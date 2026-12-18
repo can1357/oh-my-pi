@@ -56,7 +56,9 @@ describe("AgentSession prewalk", () => {
 		tempDir = TempDir.createSync("pi-prewalk-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	afterEach(async () => {
@@ -317,6 +319,7 @@ describe("AgentSession prewalk", () => {
 		await Bun.write(modelsPath, Bun.YAML.stringify({ providers: { "prewalk-proxy": proxy } }));
 		const registry = new ModelRegistry(authStorage, modelsPath, {
 			settings: Settings.isolated({ extendedContext: false }),
+			cacheDbPath: ":memory:",
 		});
 		const row = registry.find("prewalk-proxy", "terra");
 		if (!row) throw new Error("Expected the custom prewalk-proxy/terra row");

@@ -16,7 +16,7 @@ it("rejects bare --resume with --no-session before opening the picker (#12008)",
 	const sessionDir = dir.path();
 	const header = { type: "session", id: "existing-session", cwd: sessionDir, timestamp: new Date().toISOString() };
 	await Bun.write(dir.join("existing.jsonl"), `${JSON.stringify(header)}\n`);
-	const auth = await AuthStorage.create(dir.join("auth.db"));
+	const auth = await AuthStorage.create(":memory:");
 	const args = [
 		"--no-session",
 		"--resume",

@@ -105,9 +105,9 @@ describe("searchCodex model selection", () => {
 		oauthOnlyAuthStorage = createAuthStorage();
 		oauthOnlyAuthStorage.keys.setRuntime("openai-codex", "official-oauth-token");
 		vi.spyOn(oauthOnlyAuthStorage.keys, "source").mockReturnValue({ kind: "oauth", concrete: true });
-		modelRegistry = new ModelRegistry(oauthAuthStorage, modelsYmlPath());
-		proxyModelRegistry = new ModelRegistry(proxyAuthStorage, modelsYmlPath());
-		oauthModelRegistry = new ModelRegistry(oauthOnlyAuthStorage, modelsYmlPath());
+		modelRegistry = new ModelRegistry(oauthAuthStorage, modelsYmlPath(), { cacheDbPath: ":memory:" });
+		proxyModelRegistry = new ModelRegistry(proxyAuthStorage, modelsYmlPath(), { cacheDbPath: ":memory:" });
+		oauthModelRegistry = new ModelRegistry(oauthOnlyAuthStorage, modelsYmlPath(), { cacheDbPath: ":memory:" });
 	});
 
 	function makeSearchParams(
@@ -169,7 +169,7 @@ describe("searchCodex model selection", () => {
 		const result = await searchCodex({
 			...makeSearchParams("email-only Codex search", mockCodexFetch()),
 			authStorage: emailOnlyAuthStorage,
-			modelRegistry: new ModelRegistry(emailOnlyAuthStorage, modelsYmlPath()),
+			modelRegistry: new ModelRegistry(emailOnlyAuthStorage, modelsYmlPath(), { cacheDbPath: ":memory:" }),
 		});
 
 		const headers = new Headers(capturedRequest?.headers);
@@ -191,7 +191,7 @@ describe("searchCodex model selection", () => {
 			const result = await searchCodex({
 				...makeSearchParams("env bearer codex search", mockCodexFetch(), selectedCodexModel),
 				authStorage: envAuthStorage,
-				modelRegistry: new ModelRegistry(envAuthStorage, modelsYmlPath()),
+				modelRegistry: new ModelRegistry(envAuthStorage, modelsYmlPath(), { cacheDbPath: ":memory:" }),
 			});
 
 			expect(await hasCodexSearch(envAuthStorage)).toBe(true);

@@ -149,7 +149,7 @@ export async function resumeThroughCli(
 	];
 	const parsed = parseArgs([...raw, "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"]);
 	parsed.sessionDir = temp.path();
-	const auth = await AuthStorage.create(temp.join("auth.db"));
+	const auth = await AuthStorage.create(":memory:");
 	const exitCodes: number[] = [];
 	const exited = new Error("process.exit called");
 	let stdout = "";

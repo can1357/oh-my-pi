@@ -29,7 +29,10 @@ const sseEvents = [
 describe("Codex web search broker auth", () => {
 	it("uses the selected Codex model while preserving broker-refreshed token and account metadata", async () => {
 		const authStorage = createInMemoryAuthStorage();
-		const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+		const modelRegistry = new ModelRegistry(authStorage, undefined, {
+			ignoreLocalModelConfig: true,
+			cacheDbPath: ":memory:",
+		});
 		const model = buildModel({
 			id: "selected-codex-grounding",
 			name: "Selected Codex Grounding",

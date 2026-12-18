@@ -255,7 +255,7 @@ describe("sumSubagentTreeCost", () => {
 		const auth = await AuthStorage.create(":memory:");
 		const sessions: AgentSession[] = [];
 		try {
-			const models = new ModelRegistry(auth);
+			const models = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 			const model = models.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
 			if (!model) throw new Error("Expected a bundled model");
 			const parentManager = SessionManager.inMemory();
@@ -326,7 +326,7 @@ describe("sumSubagentTreeCost", () => {
 		const lifecycle = new AgentLifecycleManager(registry);
 		let resumed: AgentSession | undefined;
 		try {
-			const models = new ModelRegistry(auth);
+			const models = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 			const model = models.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
 			if (!model) throw new Error("Expected a bundled model");
 			const manager = SessionManager.inMemory();
@@ -362,7 +362,7 @@ describe("sumSubagentTreeCost", () => {
 		const registry = new AgentRegistry();
 		const lifecycle = new AgentLifecycleManager(registry);
 		try {
-			const models = new ModelRegistry(auth);
+			const models = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 			const model = models
 				.getAll()
 				.find(candidate => candidate.provider === "github-copilot" && candidate.api === "anthropic-messages");

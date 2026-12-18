@@ -22,8 +22,8 @@ async function createMode(opts: { flushFails?: boolean } = {}) {
 	await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	const settings = Settings.isolated({ "compaction.enabled": false });
 
-	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-	const modelRegistry = new ModelRegistry(authStorage);
+	const authStorage = await AuthStorage.create(":memory:");
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
 
 	const initialTools = await createTools(

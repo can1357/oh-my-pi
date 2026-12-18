@@ -88,7 +88,7 @@ async function spawnAndPark() {
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const requests: RecordedRequest[] = [];
 	let requested = Promise.withResolvers<void>();
 	const mock = createMockModel({

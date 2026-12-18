@@ -5,7 +5,7 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import * as devinCliModule from "@oh-my-pi/pi-ai/registry/oauth/devin-cli";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 function countCredentialRows(dbPath: string, provider: string): number {
 	using db = new Database(dbPath, { readonly: true });
@@ -28,7 +28,7 @@ describe("AuthStorage api-key login upsert", () => {
 	// Most tests neutralize the env leg so ambient shell / ~/.env keys cannot
 	// hide the stored credential behavior under test. Login-persisted API keys
 	// have their own precedence coverage below.
-	const fixture = diskAuthFixture();
+	const fixture = authFixture({ disk: true });
 	// Prevent ambient environment keys from hiding stored-credential behavior.
 	let getEnvApiKeySpy: Mock<typeof envApiKey.getEnvApiKey>;
 	beforeEach(() => {

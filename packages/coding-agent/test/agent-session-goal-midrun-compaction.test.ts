@@ -91,7 +91,7 @@ describe("AgentSession mid-run threshold compaction", () => {
 		tempDir = TempDir.createSync("pi-agent-goal-midrun-compaction-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

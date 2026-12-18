@@ -47,9 +47,11 @@ describe("session-maintenance V2 compaction cache-key provenance", () => {
 			),
 			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
 		};
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime(goModel.provider, "go-token");
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model: goModel, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),

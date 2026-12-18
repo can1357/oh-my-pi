@@ -192,7 +192,7 @@ async function runCli(argv: string[], isTTY: boolean): Promise<CliRun> {
 	Object.defineProperty(process.stdin, "isTTY", { value: isTTY, configurable: true });
 	const rawArgs = [...argv, ...QUIET_FLAGS];
 	const parsed = parseArgs(rawArgs);
-	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	const run: CliRun = { error: undefined, manager: undefined };
 	try {
 		await runRootCommand(parsed, rawArgs, {

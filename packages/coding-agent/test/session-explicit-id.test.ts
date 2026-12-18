@@ -192,8 +192,10 @@ describe("RPC new_session sessionId", () => {
 
 	beforeAll(async () => {
 		shared = TempDir.createSync("omp-session-explicit-id-shared-");
-		authStorage = await AuthStorage.create(path.join(shared.path(), "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"));
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 	afterAll(() => {
 		authStorage.close();

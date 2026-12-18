@@ -29,9 +29,9 @@ describe("Eval first-call guide messages", () => {
 	beforeAll(async () => {
 		temp = TempDir.createSync("eval-prelude-guides-");
 		dir = temp.path();
-		authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 	afterAll(async () => {
 		for (const session of sessions) await session.dispose();

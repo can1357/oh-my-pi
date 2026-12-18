@@ -52,7 +52,7 @@ describe("default web chain", () => {
 		]) {
 			authStorage.keys.setRuntime(paid, `test-${paid}-key`);
 		}
-		modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		modelRegistry = new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" });
 		attempted = [];
 		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(grounded(recordAndFail));
 		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(grounded(recordAndFail));

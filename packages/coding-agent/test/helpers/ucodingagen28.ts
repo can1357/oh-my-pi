@@ -35,7 +35,7 @@ export function useModeHarness(prefix: string, rows: number, overrides: Record<s
 			overrides: { "git.enabled": false, ...overrides },
 		});
 		const authStorage = createInMemoryAuthStorage();
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
 		harness.session = new AgentSession({

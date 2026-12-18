@@ -48,7 +48,7 @@ function createRegistry(models: Model<Api>[], credentials: Record<string, string
 		if (credential !== undefined) authStorage.keys.setRuntime(model.provider, credential);
 		else if (!(model.provider in credentials)) authStorage.keys.setRuntime(model.provider, `key-${model.provider}`);
 	}
-	const registry = new ModelRegistry(authStorage);
+	const registry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	registry.getAvailable = (kind = "chat") =>
 		kind === "all" ? [...models] : models.filter(model => modelKind(model) === kind);
 	registry.getAll = () => [...models];

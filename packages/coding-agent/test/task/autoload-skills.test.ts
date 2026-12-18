@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import * as skillsModule from "@oh-my-pi/pi-coding-agent/extensibility/skills";
@@ -11,6 +12,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	childSessionDefaults,
 	executorOptions,
@@ -116,6 +118,8 @@ it("delivers a skill added after the parent session's skill list was loaded", as
 				return parentSkills;
 			},
 			refreshSkills,
+			// Without a session registry the executor discovers <agentDir>/agent.db and builds one over models.db.
+			modelRegistry: new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" }),
 		} as unknown as ToolSession;
 
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({

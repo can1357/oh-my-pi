@@ -71,9 +71,9 @@ describe("extension provider registration rollback", () => {
 
 	test("applies provider replacement after runtime initialization", async () => {
 		using tempDir = TempDir.createSync("provider-replacement-");
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.json"));
+			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.json"), { cacheDbPath: ":memory:" });
 			modelRegistry.registerProvider("cliproxyapi", testProviderConfig, "pi-cliproxyapi-provider");
 
 			const { runtime, load } = extensionHost();
@@ -113,7 +113,7 @@ describe("extension provider registration rollback", () => {
 			async (..._args: Parameters<typeof fetch>) => new Response(null, { status: 500 }),
 			{ preconnect: fetch.preconnect },
 		);
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"), { usageFetch });
+		const authStorage = await AuthStorage.create(":memory:", { usageFetch });
 		const provider = "extension-usage-provider";
 		const report: UsageReport = {
 			provider,
@@ -138,7 +138,7 @@ describe("extension provider registration rollback", () => {
 		};
 
 		try {
-			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.json"));
+			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.json"), { cacheDbPath: ":memory:" });
 			const { runtime, load } = extensionHost();
 			await load(pi => {
 				pi.registerProvider(provider, { apiKey: "extension-usage-key", usage: extensionUsage });

@@ -8,7 +8,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
-import { diskAuthFixture, oauthCredential, seededAuthStore } from "./helpers/uai1";
+import { authFixture, oauthCredential, seededAuthStore } from "./helpers/uai1";
 
 const EMAIL = "shared@example.com";
 const TEAM_ORG = "org-team-1111";
@@ -29,7 +29,7 @@ function orgCredential(suffix: string, orgId?: string, identity: IdentityKind = 
 }
 
 describe("anthropic org-scoped credential identity", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture({ disk: true });
 	const save = (suffix: string, orgId?: string, identity?: IdentityKind) =>
 		fixture.store.upsertAuthCredential("anthropic", orgCredential(suffix, orgId, identity));
 

@@ -1,11 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { CredentialRankingStrategy, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { opencodeGoRankingStrategy } from "@oh-my-pi/pi-ai/usage/opencode-go";
-import { removeWithRetries } from "../../utils/src/temp";
 
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -34,7 +30,6 @@ function rollingReport(usedFraction: number): UsageReport {
 }
 
 describe("AuthStorage OpenCode Go API-key session stickiness", () => {
-	let tempDir = "";
 	let store: AuthCredentialStore | null = null;
 	let authStorage: AuthStorage | null = null;
 	const usedByKey = new Map<string, number>();
@@ -51,8 +46,7 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 	};
 
 	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-opencode-go-sticky-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		opencodeGoStrategy = opencodeGoRankingStrategy;
 		authStorage = new AuthStorage(store, {
 			usageProviderResolver: provider => (provider === "opencode-go" ? usageProvider : undefined),
@@ -61,16 +55,12 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 		usedByKey.clear();
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		vi.restoreAllMocks();
 		authStorage?.close();
 		store?.close();
 		store = null;
 		authStorage = null;
-		if (tempDir.length > 0) {
-			await removeWithRetries(tempDir);
-		}
-		tempDir = "";
 	});
 
 	test("keeps a session on its pinned key after usage ranking flips, while a new session ranks", async () => {

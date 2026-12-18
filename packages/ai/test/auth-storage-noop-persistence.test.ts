@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 const PROVIDER = "unit-noop-persist-oauth";
 const SOURCE = "auth-storage-noop-persistence-test";
@@ -12,7 +12,7 @@ function farExpiry(): number {
 }
 
 describe("AuthStorage skips no-op agent.db writes", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture({ disk: true });
 	let minted = 0;
 	beforeEach(() => {
 		minted = 0;

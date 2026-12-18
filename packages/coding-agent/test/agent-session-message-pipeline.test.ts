@@ -272,7 +272,7 @@ describe("AgentSession message pipeline", () => {
 
 	async function sdkSession(model: Model<Api>, options: Partial<CreateAgentSessionOptions> = {}) {
 		const tempDir = TempDir.createSync("pi-message-pipeline-");
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		cleanups.push(() => {
 			authStorage.close();
 			tempDir.removeSync();
@@ -284,7 +284,7 @@ describe("AgentSession message pipeline", () => {
 			agentDir: tempDir.path(),
 			sessionManager,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			settings: isolated(),
 			model,
 			disableExtensionDiscovery: true,

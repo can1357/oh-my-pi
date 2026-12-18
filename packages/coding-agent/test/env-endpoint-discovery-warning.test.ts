@@ -17,6 +17,7 @@ test("surfaces a failed env-provider discovery after background startup", async 
 					fetch: async () => {
 						throw new Error("EHOSTUNREACH: connect failed");
 					},
+					cacheDbPath: ":memory:",
 				}),
 		});
 		const session = await kit.start();

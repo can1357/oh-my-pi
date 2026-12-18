@@ -1,7 +1,4 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { resolvedApiKeyBearer, withAuth } from "@oh-my-pi/pi-ai";
 import { AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
@@ -10,7 +7,6 @@ import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { CredentialRankingStrategy, UsageProvider } from "@oh-my-pi/pi-ai/usage";
-import { removeWithRetries } from "../../utils/src/temp";
 import { OAuthRefresher } from "../src/auth/refresh";
 
 const PROVIDER = "unit-rotate-oauth";
@@ -58,21 +54,18 @@ function anthropicModel404(modelId: string): ProviderHttpError {
 }
 
 describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
-	let tempDir: string;
 	let store: SqliteAuthCredentialStore;
 	let auth: AuthStorage;
 
 	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-rotate-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		auth = new AuthStorage(store, { usageProviderResolver: () => undefined });
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		vi.restoreAllMocks();
 		unregisterOAuthProviders(SOURCE);
 		store.close();
-		await removeWithRetries(tempDir);
 	});
 
 	function registerProvider(nextAccess = () => "minted-access"): void {
@@ -323,7 +316,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 			windowDefaults: { primaryMs: 60_000, secondaryMs: 60_000 },
 		};
 		auth.close();
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		auth = new AuthStorage(store, {
 			usageProviderResolver: provider => (provider === PROVIDER ? usageProvider : undefined),
 			rankingStrategyResolver: provider => (provider === PROVIDER ? rankingStrategy : undefined),

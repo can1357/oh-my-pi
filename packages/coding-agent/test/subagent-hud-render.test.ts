@@ -650,8 +650,8 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("pi-subagent-observer-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
+		authStorage = await AuthStorage.create(":memory:");
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
 		eventBus = new EventBus();
 		session = new AgentSession({

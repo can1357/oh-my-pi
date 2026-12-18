@@ -298,7 +298,7 @@ class RealSession {
 
 	static async create(): Promise<RealSession> {
 		const dir = TempDir.createSync("pi-skill-queue-real-");
-		const authStorage = await AuthStorage.create(path.join(dir.path(), "testauth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected built-in anthropic model to exist");
@@ -306,7 +306,7 @@ class RealSession {
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated(),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		});
 		return new RealSession(session, authStorage, dir);
 	}

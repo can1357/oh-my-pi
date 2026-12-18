@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { type AgentTool, type AgentToolContext, type ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -105,8 +104,8 @@ let modelRegistry: ModelRegistry;
 
 beforeAll(async () => {
 	root = TempDir.createSync("pi-tool-command-approval-");
-	authStorage = await AuthStorage.create(path.join(root.path(), "testauth.db"));
-	modelRegistry = new ModelRegistry(authStorage);
+	authStorage = await AuthStorage.create(":memory:");
+	modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 });
 afterAll(() => {
 	authStorage.close();

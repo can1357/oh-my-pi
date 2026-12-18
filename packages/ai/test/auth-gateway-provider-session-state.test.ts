@@ -8,7 +8,6 @@
  * re-pays the rejected round-trip that already taught the lesson.
  */
 import { describe, expect, it, spyOn } from "bun:test";
-import * as path from "node:path";
 import {
 	AUTH_GATEWAY_MAX_SESSION_STATES,
 	AuthGatewaySessionStateStore,
@@ -18,7 +17,6 @@ import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { Context, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
 import {
 	anthropicChunks,
@@ -157,8 +155,7 @@ describe("auth-gateway provider session state", () => {
 			retryAfterMs: 1_000,
 		},
 	])("$name", async ({ retryAfterMs }) => {
-		await using temp = await TempDir.create("gw-anthropic-model-404-");
-		const store: AuthCredentialStore = await SqliteAuthCredentialStore.open(path.join(temp.path(), "auth.db"));
+		const store: AuthCredentialStore = await SqliteAuthCredentialStore.open(":memory:");
 		if (!store.listCredentialBlocks) throw new Error("test setup lacks persisted credential blocks");
 		store.markCredentialSuspect = async () => {
 			throw new Error("A model 404 must not mark an OAuth credential suspect");

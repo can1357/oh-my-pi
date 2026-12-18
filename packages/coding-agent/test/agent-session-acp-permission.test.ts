@@ -307,7 +307,9 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 				? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
 				: SessionManager.inMemory(tempDir.path())),
 		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
-		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
+		modelRegistry: mock
+			? ({ getApiKey } as never)
+			: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 		toolRegistry,
 		toolCommands: options.toolCommands,
 		builtInToolNames: options.builtInToolNames,
@@ -339,7 +341,7 @@ async function makeRunner(config: Record<string, unknown>) {
 	authStorages.push(auth);
 	auth.keys.setRuntime("anthropic", "test-key");
 	const settings = Settings.isolated({ "compaction.enabled": false, ...config });
-	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 	const runner = new ExtensionRunner(
 		[],
 		new ExtensionRuntime(),

@@ -53,7 +53,7 @@ describe("AgentSession advisor provider-options parity", () => {
 		// Isolated discovery cache keeps the bundled catalog authoritative.
 		cacheDir = TempDir.createSync("pi-advisor-parity-cache-");
 		modelRegistry = new ModelRegistry(authStorage, cacheDir.join("models.yml"), {
-			cacheDbPath: cacheDir.join("models.db"),
+			cacheDbPath: ":memory:",
 		});
 		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	});
@@ -275,7 +275,7 @@ describe("AgentSession advisor provider-options parity", () => {
 				sessionManager.getSessionId(),
 			);
 			const registry = new ModelRegistry(pooledStorage, tempDir.join("models.yml"), {
-				cacheDbPath: tempDir.join("models.db"),
+				cacheDbPath: ":memory:",
 			});
 			const { mainAgent, advisor } = startAdvisor({
 				config: {

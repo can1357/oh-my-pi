@@ -38,7 +38,7 @@ describe("auth thread service", () => {
 
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-thread-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		storage = new AuthStorage(store);
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
 			const credential = credentials[provider];
@@ -58,7 +58,7 @@ describe("auth thread service", () => {
 				},
 			}),
 		);
-		registry = new ModelRegistry(storage, modelsPath, { cacheDbPath: path.join(tempDir, "models.db") });
+		registry = new ModelRegistry(storage, modelsPath, { cacheDbPath: ":memory:" });
 
 		const spawned = await spawnLinkedWorker(
 			new URL("../fixtures/auth-service-worker.ts", import.meta.url),

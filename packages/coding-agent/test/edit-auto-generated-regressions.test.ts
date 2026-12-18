@@ -61,13 +61,13 @@ async function promptWithToolCall(
 		},
 		streamFn,
 	});
-	const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
 		agent,
 		sessionManager: SessionManager.inMemory(tempDir),
 		settings: Settings.isolated(settingsOverrides),
-		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { cacheDbPath: ":memory:" }),
 	});
 	const abortSpy = vi.spyOn(agent, "abort");
 	try {

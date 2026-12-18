@@ -280,10 +280,10 @@ async function realReviver(cwd: string, init: InitContract, owner: ReviveOwnerOp
 	const ref = registerAgent("persisted-restricted", createRef(await createPersistedSession(cwd, init)));
 	const blockedPath = path.join(cwd, "blocked.txt");
 	await Bun.write(blockedPath, "private fixture");
-	const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	cleanups.push(() => authStorage.close());
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+	const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 	const reviver = await reviverFor(cwd, ref, { ...owner, authStorage, modelRegistry });
 	const revive = async () => {
 		const session = localSession(await reviver(ref));

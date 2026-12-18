@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import type { OAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { kiroModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
@@ -17,7 +17,8 @@ const ROSTERS: Record<string, unknown[]> = {
 	],
 };
 const fx = useRegistryFixture("pi-test-kiro-");
-const registry = (fetch: FetchImpl) => new ModelRegistry(fx.auth, fx.dir.join("models.json"), { fetch });
+const registry = (fetch: FetchImpl) =>
+	new ModelRegistry(fx.auth, fx.dir.join("models.json"), { fetch, cacheDbPath: ":memory:" });
 
 test("Kiro discovery lists every login's models and routes each to a login serving it", async () => {
 	await fx.auth.credentials.set(
@@ -46,7 +47,8 @@ test("Kiro discovery lists every login's models and routes each to a login servi
 });
 
 test("an offline ModelRegistry restores only the Kiro cache keyed by the stored login", async () => {
-	const cacheDbPath = fx.dir.join("models.db");
+	const cacheDbPath = ":memory:";
+	using _cache = retainModelCacheConnection(cacheDbPath);
 	const apiKey = (region: string) => encodeKiroCredential({ kind: "api_key", token: "ksk_key", region });
 	const discovered = { modelId: "kiro-discovered", supportedInputTypes: ["TEXT"], tokenLimits: LIMITS };
 	await resolveProviderModels(

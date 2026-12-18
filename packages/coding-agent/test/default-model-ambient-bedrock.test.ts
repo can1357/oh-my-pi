@@ -19,7 +19,7 @@ test.each([
 	const auth = createInMemoryAuthStorage();
 	try {
 		await auth.credentials.set("anthropic", [{ type: "api_key", key: "test-anthropic-key" }]);
-		const registry = new ModelRegistry(auth, dir.join("models.yml"));
+		const registry = new ModelRegistry(auth, dir.join("models.yml"), { cacheDbPath: ":memory:" });
 		const models = registry
 			.getAvailable()
 			.filter(model => model.provider === "amazon-bedrock" || model.provider === "anthropic");

@@ -134,7 +134,10 @@ describe("routing hint failure caching and shutdown", () => {
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const settings = Settings.isolated({ modelRoles: { smol: "anthropic/claude-sonnet-4-5" } });
-		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
+		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+			settings,
+			cacheDbPath: ":memory:",
+		});
 		vi.spyOn(agentCore, "instrumentedCompleteSimple").mockResolvedValue({
 			...createAssistantMessage(compressed),
 			stopReason,
@@ -455,6 +458,7 @@ function modelFixture(authStorages: AuthStorage[], modelRoles: Record<string, st
 	const settings = Settings.isolated({ modelRoles });
 	const registry = new ModelRegistry(authStorage, path.join(os.tmpdir(), `omp-skill-models-${Snowflake.next()}.yml`), {
 		settings,
+		cacheDbPath: ":memory:",
 	});
 	return { registry, settings };
 }

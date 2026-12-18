@@ -54,7 +54,10 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
-		modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+		modelRegistry = new ModelRegistry(authStorage, undefined, {
+			ignoreLocalModelConfig: true,
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	beforeEach(() => {

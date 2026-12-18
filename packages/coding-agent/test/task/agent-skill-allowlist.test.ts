@@ -84,7 +84,7 @@ async function skillParent(): Promise<SkillParent> {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const model = createMockModel({ handler });
-	const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"));
+	const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"), { cacheDbPath: ":memory:" });
 	const find = modelRegistry.find.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
 		provider === "mock" && id === model.id ? model : find(provider, id),

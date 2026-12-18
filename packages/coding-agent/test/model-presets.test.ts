@@ -81,10 +81,12 @@ describe("model presets", () => {
 
 	beforeAll(async () => {
 		fixtureDir = TempDir.createSync("pi-model-presets-fixture-");
-		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openrouter", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	afterEach(async () => {

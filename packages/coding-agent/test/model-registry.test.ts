@@ -12,7 +12,7 @@ import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-win
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
@@ -122,6 +122,7 @@ describe("ModelRegistry", () => {
 	let tempDir: string;
 	let modelsJsonPath: string;
 	let cacheDb: string;
+	let cacheHold: Disposable;
 	let authStorage: AuthStorage;
 	let restoreEnv: () => void;
 	const spies: Array<{ mockRestore: () => void }> = [];
@@ -132,7 +133,9 @@ describe("ModelRegistry", () => {
 		tempDir = path.join(os.tmpdir(), `pi-test-model-registry-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		modelsJsonPath = path.join(tempDir, "models.json");
-		cacheDb = path.join(tempDir, "models.db");
+		// One in-memory cache per test, held open so later registries read what earlier ones wrote.
+		cacheDb = ":memory:";
+		cacheHold = retainModelCacheConnection(cacheDb);
 		// Fake Copilot tokens must not reach github.com through the background billing probe.
 		authStorage = await AuthStorage.create(":memory:", { copilotBillingProbe: false });
 	});
@@ -142,6 +145,7 @@ describe("ModelRegistry", () => {
 		for (const spy of spies.splice(0)) spy.mockRestore();
 		restoreEnv();
 		authStorage.close();
+		cacheHold[Symbol.dispose]();
 		removeSyncWithRetries(tempDir);
 	});
 
@@ -152,13 +156,13 @@ describe("ModelRegistry", () => {
 	/** Registry over the per-test auth; `providers`, when given, becomes models.json first. */
 	function create(providers?: Providers, options?: RegistryOptions): ModelRegistry {
 		if (providers) writeConfig(providers);
-		return new ModelRegistry(authStorage, modelsJsonPath, options);
+		return new ModelRegistry(authStorage, modelsJsonPath, { cacheDbPath: cacheDb, ...options });
 	}
 
 	async function createFromYaml(providers: Providers): Promise<ModelRegistry> {
 		const modelsPath = path.join(tempDir, "models.yml");
 		await Bun.write(modelsPath, Bun.YAML.stringify({ providers }));
-		return new ModelRegistry(authStorage, modelsPath);
+		return new ModelRegistry(authStorage, modelsPath, { cacheDbPath: cacheDb });
 	}
 
 	/** Checks `provider/id`'s window, then flips extended context before each further expected window. */
@@ -1514,7 +1518,7 @@ describe("ModelRegistry", () => {
 					],
 				},
 			});
-			const cacheDbPath = path.join(tempDir, "copilot-models.db");
+			const cacheDbPath = ":memory:";
 			const copilotIds = (registry: ModelRegistry) =>
 				providerModels(registry, "github-copilot").map(model => model.id);
 			const registry = create(undefined, { fetch, cacheDbPath });
@@ -2065,6 +2069,8 @@ describe("ModelRegistry", () => {
 			);
 
 		test("legacy cached discovery sentinels are ignored after nullable limit cutover", () => {
+			// A raw connection rewrites the row, so this test keeps the cache in a file.
+			cacheDb = path.join(tempDir, "models.db");
 			// Legacy v5 row with retired sentinel limits; the schema bump must ignore
 			// it rather than treat 222222/8888 as real limits.
 			const legacy = row("openai", "gpt-4o", "openai-completions", PROXY, {
@@ -2283,7 +2289,10 @@ describe("ModelRegistry", () => {
 			const reference = { providers: { anthropic: customProvider(undefined, gateway) } };
 			fs.writeFileSync(referencePath, JSON.stringify(reference));
 			const referenceAuth = await AuthStorage.create(":memory:", { copilotBillingProbe: false });
-			const expectedIds = providerModels(new ModelRegistry(referenceAuth, referencePath), "anthropic")
+			const expectedIds = providerModels(
+				new ModelRegistry(referenceAuth, referencePath, { cacheDbPath: ":memory:" }),
+				"anthropic",
+			)
 				.map(model => model.id)
 				.sort();
 			referenceAuth.close();

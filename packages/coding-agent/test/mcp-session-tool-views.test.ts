@@ -558,7 +558,7 @@ describe("a parked subagent's MCP tool view", () => {
 		const auth = createInMemoryAuthStorage();
 		authStorage = auth;
 		releases.push(() => auth.close());
-		modelRegistry = new ModelRegistry(authStorage, modelsPath);
+		modelRegistry = new ModelRegistry(authStorage, modelsPath, { cacheDbPath: ":memory:" });
 		await modelRegistry.refresh();
 
 		const mcp = new MCPManager(cwd);

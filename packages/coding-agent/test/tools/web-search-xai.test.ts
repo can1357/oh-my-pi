@@ -74,7 +74,7 @@ describe("xAI web search provider", () => {
 	beforeEach(() => {
 		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		authStorage.keys.setRuntime("xai", "test-xai-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	function makeParams(
@@ -228,7 +228,7 @@ describe("xAI web search provider", () => {
 		const capture = captureFetch();
 		const oauthAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		oauthAuthStorage.keys.setRuntime("xai-oauth", "test-xai-oauth-token");
-		const oauthRegistry = new ModelRegistry(oauthAuthStorage);
+		const oauthRegistry = new ModelRegistry(oauthAuthStorage, undefined, { cacheDbPath: ":memory:" });
 		const oauthModel = xaiModel("grok-oauth-selected", "xai-oauth");
 
 		await searchXAI(makeParams(capture.fetchMock, oauthModel, oauthRegistry));
@@ -243,7 +243,7 @@ describe("xAI web search provider", () => {
 		const capture = captureFetch();
 		const proxyAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		proxyAuthStorage.keys.setRuntime("xai-oauth", "proxy-key");
-		const proxyRegistry = new ModelRegistry(proxyAuthStorage);
+		const proxyRegistry = new ModelRegistry(proxyAuthStorage, undefined, { cacheDbPath: ":memory:" });
 		const proxyModel = {
 			...xaiModel("grok-proxy", "xai-oauth", "https://proxy.example/v1/"),
 			headers: { "X-Proxy-Tenant": "tenant-1" },
@@ -264,7 +264,7 @@ describe("xAI web search provider", () => {
 		const oauthAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		oauthAuthStorage.keys.setRuntime("xai-oauth", "official-oauth-token");
 		vi.spyOn(oauthAuthStorage.keys, "source").mockReturnValue({ kind: "oauth", concrete: true });
-		const oauthRegistry = new ModelRegistry(oauthAuthStorage);
+		const oauthRegistry = new ModelRegistry(oauthAuthStorage, undefined, { cacheDbPath: ":memory:" });
 		const proxyModel = xaiModel("grok-oauth-proxy", "xai-oauth", "https://proxy.example/v1/");
 
 		try {
@@ -510,7 +510,7 @@ describe("xAI web search provider", () => {
 			return Promise.resolve(new Response("{}", { status: 200 }));
 		};
 		const emptyAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
-		const emptyRegistry = new ModelRegistry(emptyAuthStorage);
+		const emptyRegistry = new ModelRegistry(emptyAuthStorage, undefined, { cacheDbPath: ":memory:" });
 
 		try {
 			await searchXAI(makeParams(fetchMock, selectedXaiModel, emptyRegistry));

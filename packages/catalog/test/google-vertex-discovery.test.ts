@@ -1,8 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import {
 	googleModelManagerOptions,
@@ -13,7 +12,7 @@ import {
 	mapModelsDevToModels,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
-import { spec, withTempDir } from "./helpers/ucatalog2";
+import { spec } from "./helpers/ucatalog2";
 
 const VERTEX = "https://{location}-aiplatform.googleapis.com";
 const PROJECT = `${VERTEX}/v1/projects/{project}/locations/{location}`;
@@ -36,11 +35,10 @@ async function resolveOverStaleCache(
 	staticModels: Model[],
 	stale: Model[],
 ) {
-	return withTempDir(async dir => {
-		const cacheDbPath = path.join(dir, `${providerId}.db`);
-		writeModelCache(providerId, Date.now(), stale, true, "merge-v3:pre-upgrade", cacheDbPath);
-		return (await resolveProviderModels({ ...options, providerId, staticModels, cacheDbPath }, "offline")).models;
-	});
+	using _cache = retainModelCacheConnection(":memory:");
+	writeModelCache(providerId, Date.now(), stale, true, "merge-v3:pre-upgrade", ":memory:");
+	return (await resolveProviderModels({ ...options, providerId, staticModels, cacheDbPath: ":memory:" }, "offline"))
+		.models;
 }
 
 describe("google-vertex model catalog", () => {

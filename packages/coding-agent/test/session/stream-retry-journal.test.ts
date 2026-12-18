@@ -41,7 +41,7 @@ afterEach(() => vi.restoreAllMocks());
 it("journals an empty completion the retry replaced, counting it and the delivered reply once each", async () => {
 	using dir = TempDir.createSync("omp-stream-retry-journal-");
 	// The fake Copilot token must not reach github.com through the background billing probe.
-	const authStorage = await AuthStorage.create(path.join(dir.path(), "auth.db"), { copilotBillingProbe: false });
+	const authStorage = await AuthStorage.create(":memory:", { copilotBillingProbe: false });
 	authStorage.keys.setRuntime("github-copilot", "ghu_test");
 	const replies = [copilotReply("", 100_000_000), copilotReply("done", 400_000_000)];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -54,7 +54,7 @@ it("journals an empty completion the retry replaced, counting it and the deliver
 	const { session } = await createAgentSession({
 		...bareSessionOptions(dir.path()),
 		authStorage,
-		modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml")),
+		modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"), { cacheDbPath: ":memory:" }),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		model: getBundledModel("github-copilot", "claude-sonnet-4.5"),
 		cacheWarming: "off",

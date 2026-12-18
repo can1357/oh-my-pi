@@ -17,7 +17,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type AuthCredential, AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as codexUsage from "@oh-my-pi/pi-ai/usage/openai-codex";
-import { diskAuthFixture, seededAuthStore } from "./helpers/uai1";
+import { authFixture, seededAuthStore } from "./helpers/uai1";
 
 const EMAIL = "shared@example.com";
 const PERSONAL_WS = "ws-personal-1111";
@@ -55,7 +55,7 @@ function readIdentityRows(dbPath: string): Array<{ identity_key: string | null; 
 }
 
 describe("openai-codex workspace-scoped credential identity", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture({ disk: true });
 
 	it("stores a personal plan and an enterprise seat of one email side by side and updates same-workspace logins in place", async () => {
 		await fixture.store.upsertAuthCredential(

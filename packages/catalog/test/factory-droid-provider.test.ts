@@ -1,6 +1,5 @@
 import { describe, expect, it, setSystemTime } from "bun:test";
-import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
-import * as path from "node:path";
+import { fixtureModel } from "./helpers/ucatalog1";
 import { buildModel } from "../src/build";
 import { quotaTierFor } from "../src/compat/behavior";
 import {
@@ -24,6 +23,7 @@ import { getBundledModel, getFactoryDroidCreditRate } from "../src/models";
 import { resolveModelCacheProviderId } from "../src/provider-models/cache-provider-id";
 import { factoryDroidModelManagerOptions } from "../src/provider-models/special";
 import type { FetchImpl } from "../src/types";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
@@ -222,32 +222,31 @@ describe("Factory Droid model builder", () => {
 			const [discounted, restored] = rates?.effectiveRates ?? [];
 			if (!entry || !rates || !discounted || !restored) throw new Error("no registry model with dated credit rates");
 			const id = entry.spec.id;
-			await withTempDir(async dir => {
-				const cacheDbPath = path.join(dir, "models.db");
-				const up = factoryEndpoints();
-				const down: FetchImpl = async () => new Response("down", { status: 503 });
-				const resolve = (fetch: FetchImpl, mode: "online" | "offline") =>
-					resolveProviderModels(
-						{ ...factoryDroidModelManagerOptions({ apiKey: "token", fetch }), cacheDbPath },
-						mode,
-					);
-				try {
-					setSystemTime(new Date(discounted.effectiveFrom));
-					const inside = (await resolve(up, "online")).models.find(model => model.id === id);
-					expect(inside && getFactoryDroidCreditRate(inside)?.rate).toBe(discounted.input);
+			using _cache = retainModelCacheConnection(":memory:");
+			const cacheDbPath = ":memory:";
+			const up = factoryEndpoints();
+			const down: FetchImpl = async () => new Response("down", { status: 503 });
+			const resolve = (fetch: FetchImpl, mode: "online" | "offline") =>
+				resolveProviderModels(
+					{ ...factoryDroidModelManagerOptions({ apiKey: "token", fetch }), cacheDbPath },
+					mode,
+				);
+			try {
+				setSystemTime(new Date(discounted.effectiveFrom));
+				const inside = (await resolve(up, "online")).models.find(model => model.id === id);
+				expect(inside && getFactoryDroidCreditRate(inside)?.rate).toBe(discounted.input);
 
-					setSystemTime(new Date(restored.effectiveFrom));
-					for (const [fetch, mode] of [
-						[down, "offline"],
-						[down, "online"],
-					] as const) {
-						const cached = (await resolve(fetch, mode)).models.find(model => model.id === id);
-						expect(cached && getFactoryDroidCreditRate(cached)?.rate).toBe(restored.input ?? rates.input);
-					}
-				} finally {
-					setSystemTime();
+				setSystemTime(new Date(restored.effectiveFrom));
+				for (const [fetch, mode] of [
+					[down, "offline"],
+					[down, "online"],
+				] as const) {
+					const cached = (await resolve(fetch, mode)).models.find(model => model.id === id);
+					expect(cached && getFactoryDroidCreditRate(cached)?.rate).toBe(restored.input ?? rates.input);
 				}
-			});
+			} finally {
+				setSystemTime();
+			}
 		});
 	});
 
@@ -647,25 +646,24 @@ describe("Factory Droid model cache scope", () => {
 	});
 
 	it("restores the account's authoritative roster after WorkOS refresh", async () => {
-		await withTempDir(async dir => {
-			const cacheDbPath = path.join(dir, "models.db");
-			const original = factoryToken("org-A", "user-A", 1_000, "first");
-			const refreshed = factoryToken("org-A", "user-A", 2_000, "second");
-			await resolveProviderModels(
-				{
-					...factoryDroidModelManagerOptions({ apiKey: original }),
-					cacheDbPath,
-					fetchDynamicModels: async () => [buildFactoryDroidModel(registryModel("glm-5.3"))],
-				},
-				"online",
-			);
-			const restored = await resolveProviderModels(
-				{ ...factoryDroidModelManagerOptions({ apiKey: refreshed }), cacheDbPath },
-				"offline",
-			);
-			expect(restored.source).toBe("cache");
-			expect(restored.models.map(model => model.id)).toEqual(["glm-5.3"]);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const cacheDbPath = ":memory:";
+		const original = factoryToken("org-A", "user-A", 1_000, "first");
+		const refreshed = factoryToken("org-A", "user-A", 2_000, "second");
+		await resolveProviderModels(
+			{
+				...factoryDroidModelManagerOptions({ apiKey: original }),
+				cacheDbPath,
+				fetchDynamicModels: async () => [buildFactoryDroidModel(registryModel("glm-5.3"))],
+			},
+			"online",
+		);
+		const restored = await resolveProviderModels(
+			{ ...factoryDroidModelManagerOptions({ apiKey: refreshed }), cacheDbPath },
+			"offline",
+		);
+		expect(restored.source).toBe("cache");
+		expect(restored.models.map(model => model.id)).toEqual(["glm-5.3"]);
 	});
 });
 

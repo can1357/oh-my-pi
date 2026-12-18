@@ -201,7 +201,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 	test("the registry loads the model and reports the dropped modality once", async () => {
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const registry = new ModelRegistry(authStorage, writeModelsFile(videoModel));
+			const registry = new ModelRegistry(authStorage, writeModelsFile(videoModel), { cacheDbPath: ":memory:" });
 			// `omp models refresh` force-reparses; the constructor's warning must not be joined by a second copy.
 			await registry.refresh("offline", { refreshCommandCredentials: true });
 			expect(registry.getError()).toBeUndefined();

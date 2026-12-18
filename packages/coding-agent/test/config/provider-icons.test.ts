@@ -111,7 +111,7 @@ describe("writeProviderIconValue", () => {
 		fs.writeFileSync(file, "providerIcons:\n  ollama: cpu\n");
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const registry = new ModelRegistry(authStorage, file);
+			const registry = new ModelRegistry(authStorage, file, { cacheDbPath: ":memory:" });
 			showProviderIconsFrom(file);
 			expect(registry.getError()).toBeUndefined();
 			expect(registry.getDiscoverableProviders()).toContain("ollama");

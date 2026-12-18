@@ -22,12 +22,12 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
-	discoverAuthStorage,
 	type ExtensionContext,
 	type ExtensionFactory,
 	type ToolDefinition,
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -145,10 +145,9 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	// Run in reverse at teardown: gate releases registered after a session run before its dispose.
 	const cleanups: (() => unknown)[] = [];
 
-	// Built once and shared by every session: `ModelRegistry` + auth discovery dominate a cold
-	// boot and are identical for every test here.
+	// Built once and shared by every session: `ModelRegistry` construction dominates a cold boot and is
+	// identical for every test here.
 	let modelRegistry!: ModelRegistry;
-	let registryAuthDir: string;
 
 	const makeTempDir = (): string => {
 		const tempDir = path.join(os.tmpdir(), `pi-sdk-tool-activation-${Snowflake.next()}`);
@@ -158,9 +157,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	};
 
 	beforeAll(async () => {
-		registryAuthDir = path.join(os.tmpdir(), `pi-sdk-tool-activation-auth-${Snowflake.next()}`);
-		fs.mkdirSync(registryAuthDir, { recursive: true });
-		modelRegistry = new ModelRegistry(await discoverAuthStorage(registryAuthDir));
+		modelRegistry = new ModelRegistry(await AuthStorage.create(":memory:"), undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterEach(async () => {
@@ -171,9 +168,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	});
 
 	afterAll(() => {
-		// The discovered auth DB lives in registryAuthDir; Windows cannot delete it while open.
 		modelRegistry.authStorage.close();
-		removeSyncWithRetries(registryAuthDir);
 	});
 
 	// `rules: []` and `workspaceTree` short-circuit the slow startup scans irrelevant to activation.

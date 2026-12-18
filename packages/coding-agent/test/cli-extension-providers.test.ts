@@ -36,7 +36,7 @@ test("loadCliExtensionProviders makes one-shot CLI selectors resolve registered 
 			cwd: tmp.path(),
 			overrides: { extensions: [extPath], disabledExtensions: [] },
 		});
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const preferences = getModelMatchPreferences(settings);
 		const resolve = () => resolveCliModel({ cliModel: "bench-gw/bench-model", modelRegistry, preferences });
 		expect(resolve().model).toBeUndefined();

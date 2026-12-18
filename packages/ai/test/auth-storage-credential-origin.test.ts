@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { withEnv } from "./helpers";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 // Clear every env var the providers under test alias, so ambient shell / ~/.env
 // state can't leak an env origin into precedence assertions.
@@ -12,7 +12,7 @@ const SUPPRESS_ENV = {
 } as const;
 
 describe("AuthStorage.keys.source", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 
 	test("undefined when no auth is configured", async () => {
 		await withEnv(SUPPRESS_ENV, () => {

@@ -170,7 +170,7 @@ describe("Exa REST", () => {
 	] as const)("maps query directives in %s", async (query, cleanQuery, filters) => {
 		const f = fixture();
 		await withAuth(authStorage => {
-			const modelRegistry = new ModelRegistry(authStorage);
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 			const model = modelRegistry.find("web", "exa");
 			if (!model) throw new Error("Expected bundled web/exa model");
 			return new ExaProvider().search({
