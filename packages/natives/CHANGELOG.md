@@ -1,6 +1,10 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+
+- `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
+
 
 ## [19.7.1] - 2026-12-17
 
