@@ -223,6 +223,7 @@ omp auth-gateway check   [--strict] [--json]
 | `POST` | `/v1/messages`             | bearer | Anthropic Messages wire format                                                                                                                   |
 | `POST` | `/v1/responses`            | bearer | OpenAI Responses wire format                                                                                                                     |
 | `POST` | `/v1/pi/stream`            | bearer | Native `pi-ai` stream wire format                                                                                                                |
+| `GET`  | `/v1/tunnel`               | bearer | Delta tunnel (WebSocket, `omp-tunnel.v1`): carries POSTs to the inference routes above, each uploading only what changed since the session's previous request |
 | `POST` | `/v1/systemone`            | bearer | TypeSafe System One judgments (`judge` models, e.g. `typesafe/jev-latest`); `/alpha/decisions` is the OpenRouter Decisions alias                 |
 | `POST` | `/v1/images/generations`   | bearer | Image generation, OpenAI Images JSON wire; `/v1/images` is the OpenRouter alias (`image` models)                                                 |
 | `POST` | `/v1/images/edits`         | bearer | Image edits: OpenAI multipart or OpenRouter JSON input images                                                                                    |

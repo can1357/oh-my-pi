@@ -47,7 +47,11 @@ class Harness {
 	readonly transports: FakeTransport[] = [];
 	readonly loadSessions: string[] = [];
 	readonly sessions: string[] = [];
-	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
+	readonly geminiDir: string;
+
+	constructor(root = os.tmpdir()) {
+		this.geminiDir = fs.mkdtempSync(path.join(root, "agy-host-test-"));
+	}
 
 	schedule = (delayMs: number, callback: () => void): FakeTimer => {
 		const timer: FakeTimer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
@@ -193,7 +197,9 @@ it.each([
 );
 
 it.each(["fresh", "missing checkpoint"])("keeps the live conversation after a local replay refusal: %s", async kind => {
-	const harness = new Harness();
+	// A missing checkpoint searches every sibling account. Keep that search inside the fixture.
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-accounts-"));
+	const harness = new Harness(root);
 	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: harness.startTransport,
@@ -222,7 +228,7 @@ it.each(["fresh", "missing checkpoint"])("keeps the live conversation after a lo
 		expect(harness.loadSessions).toEqual([]);
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
 

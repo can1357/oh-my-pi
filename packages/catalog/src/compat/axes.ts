@@ -687,7 +687,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * How the provider's endpoint refreshes a prompt-cache entry without a real
 	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
 	 * the cache, and bills no output (first-party endpoint only). "replay":
-	 * re-send with a one-token output cap the wire enforces, read to terminal
+	 * re-send with the wire API's minimum output cap, read to terminal
 	 * usage. The coding agent's cache warmer reads it through
 	 * `compat/prompt-cache-refresh.ts`. Unassigned: no refresh, the entry
 	 * expires.

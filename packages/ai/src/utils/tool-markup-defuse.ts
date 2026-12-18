@@ -22,15 +22,26 @@ import type { MarkupOpener } from "../dialect/markup";
 import { QWEN_XML_MARKUP } from "../dialect/qwen-xml";
 import { THINKING_MARKUP } from "../dialect/thinking";
 import { reachesOfficialEndpoint } from "../providers/anthropic-state";
-import type { Api, AssistantMessage, Context, Message, Model, ToolCall } from "../types";
+import type { Api, AssistantMessage, Context, Message, Model, Tool, ToolCall } from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
 import { transformValue } from "./glyph-codec";
 import { replyCallGrammar, type StreamMarkupHealingPattern } from "./stream-markup-healing";
 
 const ZWSP = "\u200b";
 
-/** An edit payload's file header, which inline edit recovery reads. */
-const EDIT_PAYLOAD: MarkupOpener = { head: "@@", tail: ":open\\b" };
+/**
+ * An edit payload's header rows (`@@:open` opens a file, the rest an operation), which the edit
+ * tool and inline edit recovery read. The edit parser restores a copied one as text.
+ */
+const EDIT_PAYLOAD: MarkupOpener = { head: "@@", tail: ":(?:open|find|repn?|before|after)\\b" };
+
+/**
+ * {@link EDIT_PAYLOAD} anywhere but at the start of a row (after any backslashes): in an edit's own
+ * result, a column-zero header belongs to a copy-ready operation omp wrote, while the file excerpts
+ * the result quotes are behind line numbers. A row starts only after `\n`, as the edit parser splits
+ * rows (not `^`, which also matches after `\r`, U+2028 and U+2029).
+ */
+const EDIT_PAYLOAD_EXCERPT: MarkupOpener = { head: "(?<!(?<![^\\n])\\\\*)@@", tail: EDIT_PAYLOAD.tail };
 
 /** The markup of the scanner each healed call grammar is parsed by (see `MarkupHealingScanner`). */
 function patternMarkup(pattern: Exclude<StreamMarkupHealingPattern, "thinking">): readonly MarkupOpener[] {
@@ -46,9 +57,15 @@ interface Defuser {
 	readonly restore: TextMap;
 }
 
+/** Leaves text as it is: a layer with no markup to defuse. */
+const UNCHANGED: Defuser = { defuse: text => text, restore: text => text };
+
 /** Zero-width spaces already after an opener are kept and one more is added, so taking one out is lossless. */
 /** `moved` are spellings a model gives a defused opener when it copies one: restored, never written. */
 function compile(openers: readonly MarkupOpener[], moved: readonly MarkupOpener[] = []): Defuser {
+	// With no opener, the alternation would be empty and match at every position: a zero-width
+	// space after every character of the system prompt and of every replayed edit call.
+	if (openers.length === 0) return UNCHANGED;
 	const live = new RegExp(openers.map(({ head, tail }) => `${head}(?=${ZWSP}*${tail})`).join("|"), "gmu");
 	const defused = new RegExp(
 		[...openers, ...moved].map(({ head, tail }) => `${head}${ZWSP}(?=${ZWSP}*${tail})`).join("|"),
@@ -63,26 +80,52 @@ function compile(openers: readonly MarkupOpener[], moved: readonly MarkupOpener[
 interface RequestDefusers {
 	/** Replayed reasoning is defused too: only where the host's encoder reads special tokens out of it. */
 	readonly thinking: boolean;
-	/** For messages: the markup and, where calls are text, the edit payload header. */
+	/** For messages: the markup and, where calls are text or an edit payload tool is offered, the edit payload header. */
 	readonly content: Defuser;
 	/** For the system prompt, where omp documents the edit format itself: the markup alone. */
 	readonly instructions: Defuser;
+	/**
+	 * For an edit payload tool's ({@link Tool.editPayload}) calls: the markup alone. A header the model
+	 * copied stays defused for the payload's parser, and the edit's own headers are shown as written.
+	 */
+	readonly editCalls: Defuser;
+	/**
+	 * For an edit payload tool's results: the markup and the edit header in the file excerpts they quote,
+	 * while the copy-ready operations its errors suggest stay live ({@link EDIT_PAYLOAD_EXCERPT}).
+	 */
+	readonly editResults: Defuser;
+}
+
+/** The names a call to an edit payload tool among `tools` ({@link Tool.editPayload}) can carry. */
+export function editPayloadTools(tools: readonly Tool[] | undefined): ReadonlySet<string> {
+	const names = new Set<string>();
+	for (const tool of tools ?? []) {
+		if (!tool.editPayload) continue;
+		names.add(tool.name);
+		if (tool.customWireName) names.add(tool.customWireName);
+	}
+	return names;
 }
 
 const DEFUSERS = new Map<string, RequestDefusers>();
 
 /**
  * One layer covering everything a reply of `model` (in `dialect`, when in-band)
- * is parsed for; undefined when the reply is taken as written.
+ * is parsed for, and the edit payload header when the request offers an
+ * `editPayload` tool; undefined when nothing the model writes is parsed.
  */
-function defusersFor(model: Model<Api> | undefined, dialect?: Dialect): RequestDefusers | undefined {
+function defusersFor(
+	model: Model<Api> | undefined,
+	dialect?: Dialect,
+	editPayload = false,
+): RequestDefusers | undefined {
 	// Defused as on a request that lets text calls run: the stricter spelling costs nothing when they do not.
 	const grammar = model && replyCallGrammar(model, true);
 	const pattern = grammar?.pattern;
 	const reasoning = model !== undefined && !reachesOfficialEndpoint(model);
 	const encoder = model !== undefined && readsEncoderTokens(model);
-	if (!dialect && !pattern && !reasoning && !encoder) return undefined;
-	const key = `${dialect ?? ""}/${pattern ?? ""}/${grammar?.runs === true}/${reasoning}/${encoder}`;
+	if (!dialect && !pattern && !reasoning && !encoder && !editPayload) return undefined;
+	const key = `${dialect ?? ""}/${pattern ?? ""}/${grammar?.runs === true}/${reasoning}/${encoder}/${editPayload}`;
 	let defusers = DEFUSERS.get(key);
 	if (!defusers) {
 		const markup = [
@@ -93,10 +136,13 @@ function defusersFor(model: Model<Api> | undefined, dialect?: Dialect): RequestD
 		];
 		const callsAreText = dialect !== undefined || grammar?.runs === true;
 		const moved = pattern === "dsml" || encoder ? DEEPSEEK_MOVED_MARKUP : [];
+		const instructions = compile(markup, moved);
 		defusers = {
 			thinking: encoder,
-			content: compile(callsAreText ? [...markup, EDIT_PAYLOAD] : markup, moved),
-			instructions: compile(markup, moved),
+			content: compile(callsAreText || editPayload ? [...markup, EDIT_PAYLOAD] : markup, moved),
+			instructions,
+			editCalls: instructions,
+			editResults: compile([...markup, EDIT_PAYLOAD_EXCERPT], moved),
 		};
 		DEFUSERS.set(key, defusers);
 	}
@@ -104,8 +150,11 @@ function defusersFor(model: Model<Api> | undefined, dialect?: Dialect): RequestD
 }
 
 /** `message` with its text and call arguments defused; itself when nothing changed. */
-function defuseMessage(message: Message, defusers: RequestDefusers): Message {
-	const map = defusers.content.defuse;
+function defuseMessage(message: Message, defusers: RequestDefusers, editTools: ReadonlySet<string>): Message {
+	const map =
+		message.role === "toolResult" && editTools.has(message.toolName)
+			? defusers.editResults.defuse
+			: defusers.content.defuse;
 	let shown = message;
 	if (typeof message.content === "string") {
 		const content = map(message.content);
@@ -120,7 +169,8 @@ function defuseMessage(message: Message, defusers: RequestDefusers): Message {
 				return { ...block, text };
 			}
 			if (block.type === "toolCall") {
-				const args = transformValue(block.arguments, map) as typeof block.arguments;
+				const callMap = editTools.has(block.name) ? defusers.editCalls.defuse : map;
+				const args = transformValue(block.arguments, callMap) as typeof block.arguments;
 				if (args === block.arguments) return block;
 				changed = true;
 				return { ...block, arguments: args };
@@ -158,9 +208,11 @@ export function defuseInbandMessages(
 	messages: readonly Message[],
 	dialect: Dialect,
 	model?: Model<Api>,
+	tools?: readonly Tool[],
 ): readonly Message[] {
-	const defusers = defusersFor(model, dialect)!;
-	return mapChanged(messages, message => defuseMessage(message, defusers));
+	const editTools = editPayloadTools(tools);
+	const defusers = defusersFor(model, dialect, editTools.size > 0)!;
+	return mapChanged(messages, message => defuseMessage(message, defusers, editTools));
 }
 
 /** The system prompt of an in-band request: `base` defused, then the dialect's own `instructions`, live. */
@@ -178,10 +230,18 @@ export function inbandSystemPrompt(
 /**
  * `value` with the defusing of what the model copied into it undone: the
  * arguments of a call an in-band reply made, or reply text that becomes a call
- * argument after the stream (a recovered edit payload).
+ * argument after the stream (a recovered edit payload). For an edit payload
+ * (`editPayload`: arguments of a {@link Tool.editPayload} tool) a copied edit
+ * header stays defused: the payload's parser reads it as text.
  */
-export function restoreToolMarkup<T>(value: T, model: Model<Api> | undefined, dialect?: Dialect): T {
-	const restore = defusersFor(model, dialect)?.content.restore;
+export function restoreToolMarkup<T>(
+	value: T,
+	model: Model<Api> | undefined,
+	dialect?: Dialect,
+	editPayload = false,
+): T {
+	const defusers = defusersFor(model, dialect, editPayload);
+	const restore = (editPayload ? defusers?.editCalls : defusers?.content)?.restore;
 	return restore ? (transformValue(value, restore) as T) : value;
 }
 
@@ -189,8 +249,14 @@ export function restoreToolMarkup<T>(value: T, model: Model<Api> | undefined, di
  * Restore `message`'s visible text, so nothing defused is stored or shown. Only
  * once every recovery that reads that text has run: restored markup is live again.
  */
-export function restoreReplyText(message: AssistantMessage, model: Model<Api>, dialect?: Dialect): void {
-	const restore = defusersFor(model, dialect)?.content.restore;
+export function restoreReplyText(
+	message: AssistantMessage,
+	model: Model<Api>,
+	dialect?: Dialect,
+	/** Whether the request offered a {@link Tool.editPayload} tool, so its edit headers were defused too. */
+	editPayload = false,
+): void {
+	const restore = defusersFor(model, dialect, editPayload)?.content.restore;
 	if (!restore) return;
 	for (const block of message.content) {
 		if (block.type === "text") block.text = restore(block.text);
@@ -241,11 +307,12 @@ export function withDefusedToolMarkup(
 	context: Context,
 	dispatch: (context: Context) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	const defusers = context.markupDefused ? undefined : defusersFor(model);
+	const editTools = editPayloadTools(context.tools);
+	const defusers = context.markupDefused ? undefined : defusersFor(model, undefined, editTools.size > 0);
 	if (!defusers) return dispatch(context);
-	const { content, instructions } = defusers;
+	const { content, instructions, editCalls } = defusers;
 	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, instructions.defuse);
-	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers));
+	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools));
 	// Shown nothing defused, the model can copy nothing that needs restoring.
 	if (systemPrompt === context.systemPrompt && messages === context.messages) {
 		return dispatch({ ...context, markupDefused: true });
@@ -261,7 +328,8 @@ export function withDefusedToolMarkup(
 	const restoreCall = (block: ToolCall): void => {
 		if (restored.has(block)) return;
 		restored.add(block);
-		block.arguments = transformValue(block.arguments, content.restore) as ToolCall["arguments"];
+		const restore = editTools.has(block.name) ? editCalls.restore : content.restore;
+		block.arguments = transformValue(block.arguments, restore) as ToolCall["arguments"];
 	};
 	const restoreCalls = (message: AssistantMessage): void => {
 		for (const block of message.content) {

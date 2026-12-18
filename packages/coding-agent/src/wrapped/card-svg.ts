@@ -1,5 +1,5 @@
 /** The Wrapped deck's GIF frames, drawn in SVG for the native rasterizer. */
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { escapeXmlAttribute, sanitizeText } from "@oh-my-pi/pi-utils/sanitize-text";
 import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";

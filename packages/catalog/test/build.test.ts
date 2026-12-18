@@ -223,6 +223,7 @@ describe("buildModel", () => {
 	it.each<[string, string, Array<"text" | "image">]>([
 		["jev-latest", "typesafe", ["text", "image"]],
 		["jev-1.14.0", "typesafe", ["text", "image"]],
+		["jev-1.16.0", "typesafe", ["text", "image"]],
 		["jev-fast", "typesafe", ["text"]],
 		["jev-1.13", "typesafe", ["text"]],
 		["jev-latest", "unrelated-provider", ["text"]],
@@ -261,7 +262,7 @@ describe("buildModel", () => {
 			["google-generative-ai", "google", 32_768],
 			["google-vertex", "google-vertex", 65_536],
 		] as const;
-		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen"]) {
+		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-helium"]) {
 			for (const [api, provider, maxTokens] of surfaces) {
 				expect(buildModel(spec(api, { id, provider, maxTokens, baseUrl: "" })).maxTokens).toBe(262_144);
 			}

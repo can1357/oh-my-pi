@@ -249,17 +249,26 @@ class IssueIndexSync:
     async def sync_repo(self, repo: str) -> int:
         """Pull updated issues/PRs for one repo into the index. Returns count ingested."""
         started_at = _utcnow_iso()
-        watermark = self._db.issue_index_watermark(repo)
+        watermark = await asyncio.to_thread(self._db.issue_index_watermark, repo)
         since = _overlapped(watermark) if watermark else None
         ingested = 0
         exhausted = False
         last_seen = ""
-        for page in range(1, _MAX_PAGES_PER_TICK + 1):
-            batch = await self._github.list_issue_index_entries(repo, since=since, page=page, per_page=_PAGE_SIZE)
+
+        def _ingest(batch: list[IssueIndexEntry]) -> str:
+            # Runs in a worker thread: Database uses one shared sqlite3
+            # connection behind a blocking RLock, so calling it on the event
+            # loop can wedge request handling.
+            last = ""
             for entry in batch:
                 self._db.upsert_issue_index(entry)
-                if entry.updated_at > last_seen:
-                    last_seen = entry.updated_at
+                if entry.updated_at > last:
+                    last = entry.updated_at
+            return last
+
+        for page in range(1, _MAX_PAGES_PER_TICK + 1):
+            batch = await self._github.list_issue_index_entries(repo, since=since, page=page, per_page=_PAGE_SIZE)
+            last_seen = await asyncio.to_thread(_ingest, batch)
             ingested += len(batch)
             if len(batch) < _PAGE_SIZE:
                 exhausted = True
@@ -267,11 +276,11 @@ class IssueIndexSync:
         if exhausted:
             # Everything up to tick start is ingested; later updates are the
             # next tick's problem (or a webhook's).
-            self._db.set_issue_index_watermark(repo, started_at)
+            await asyncio.to_thread(self._db.set_issue_index_watermark, repo, started_at)
         elif last_seen:
             # Page budget hit mid-backfill: advance the watermark only to the
             # newest updated_at actually ingested, so the next tick resumes there.
-            self._db.set_issue_index_watermark(repo, last_seen)
+            await asyncio.to_thread(self._db.set_issue_index_watermark, repo, last_seen)
         log.info(
             "issue index synced",
             extra={"repo": repo, "ingested": ingested, "backfill": watermark is None, "complete": exhausted},
