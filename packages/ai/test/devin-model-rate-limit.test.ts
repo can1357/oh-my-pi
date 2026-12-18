@@ -133,12 +133,12 @@ describe("Devin model-specific rate limits", () => {
 		expect(await storage.keys.get(PROVIDER, "other-session", { modelId: OTHER_MODEL })).toMatch(/^login-[ab]$/);
 	});
 
-	it("still blocks the whole login for a cap not marked model-scoped", async () => {
+	it("still blocks the login's metered models for a cap not marked model-scoped", async () => {
 		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
 		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
 
-		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
-		expect(await health(OTHER_MODEL)).toBe("depleted");
+		expect(blocks("login-a").map(block => block.blockScope)).toEqual(["pool:metered"]);
+		expect(await health("gpt-6-3-astra")).toBe("depleted");
 	});
 
 	it("keeps the stated reset instead of stretching the block to an account usage window", async () => {

@@ -201,6 +201,7 @@ describe("Devin account usage", () => {
 			orgId: "org-42",
 			orgName: "Acme Robotics",
 			planType: "Devin Teams",
+			sweFree: true,
 			planEnd: PLAN_END_MS,
 			overageBalanceUsd: 2.5,
 		});
@@ -370,6 +371,74 @@ describe("Devin login ranking", () => {
 			const storage = new AuthStorage(store, { usageFetch });
 			await storage.reload();
 			expect(await storage.keys.get("devin", "session")).toContain("funded-token");
+		} finally {
+			store.close();
+		}
+	});
+});
+
+/** One Devin login on `teamsTier` whose weekly quota is spent with a negative on-demand balance. */
+async function spentDevinLogin(teamsTier: TeamsTier) {
+	const store = await SqliteAuthCredentialStore.open(":memory:");
+	await new AuthStorage(store).credentials.set("devin", [
+		{ type: "oauth", access: "spent-token", refresh: "spent-token", expires: 4_102_444_800_000 },
+	]);
+	const usageFetch = Object.assign(
+		async () =>
+			new Response(
+				userStatusPayload(
+					{ teamsTier, billingStrategy: BillingStrategy.QUOTA, hideDailyQuota: true },
+					{
+						email: "will@example.com",
+						userId: "user-1",
+						weeklyQuotaRemainingPercent: 0,
+						weeklyQuotaResetAtUnix: FUTURE_RESET_SECONDS,
+						overageBalanceMicros: -5_000_000n,
+					},
+				),
+				{ headers: { "content-type": "application/proto" } },
+			),
+		{ preconnect: fetch.preconnect },
+	);
+	const storage = new AuthStorage(store, { usageFetch });
+	await storage.reload();
+	const health = async (modelId: string) =>
+		(await storage.health.model("devin", { modelId, reserveFraction: 0 })).state;
+	return { store, storage, health };
+}
+
+describe("Devin free SWE models", () => {
+	test("serves SWE-2.1 on a Max plan whose weekly quota is spent, while paid models stay depleted", async () => {
+		const { store, health } = await spentDevinLogin(TeamsTier.DEVIN_MAX);
+		try {
+			expect(await health("swe-2-1")).not.toBe("depleted");
+			expect(await health("swe-2-flash")).not.toBe("depleted");
+			expect(await health("swe-2-1-ultrafast")).toBe("depleted");
+			expect(await health("gpt-6-3-astra")).toBe("depleted");
+		} finally {
+			store.close();
+		}
+	});
+
+	test.each([
+		["trial", TeamsTier.DEVIN_TRIAL],
+		["unknown", TeamsTier.UNSPECIFIED],
+	])("keeps SWE-2.1 metered on a %s plan", async (_label, tier) => {
+		const { store, health } = await spentDevinLogin(tier);
+		try {
+			expect(await health("swe-2-1")).toBe("depleted");
+		} finally {
+			store.close();
+		}
+	});
+
+	test("a spent quota refused on a paid model leaves the free models serving", async () => {
+		const { store, storage, health } = await spentDevinLogin(TeamsTier.DEVIN_MAX);
+		try {
+			expect(await storage.keys.get("devin", "session", { modelId: "gpt-6-3-astra" })).toContain("spent-token");
+			await storage.limits.markReached("devin", "session", { modelId: "gpt-6-3-astra", retryAfterMs: 3_600_000 });
+			expect(await health("swe-2-1")).not.toBe("depleted");
+			expect(await storage.keys.get("devin", "other", { modelId: "swe-2-1" })).toContain("spent-token");
 		} finally {
 			store.close();
 		}

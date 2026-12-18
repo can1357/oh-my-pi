@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them
 - Requests offering no tool-call markup to defuse are sent untouched, instead of gaining a zero-width space after every character of the system prompt and of replayed edit calls
 - The delta tunnel names a request's route without the path prefix of a server mounted behind a path-routing proxy, instead of every turn being refused and resent over HTTP.
 - The auth-gateway's `/v1/responses` stream no longer repeats a Gemini tool call's thought signature (often tens of KB) in every argument delta; the finished item still carries it for replay.
