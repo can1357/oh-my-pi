@@ -290,8 +290,10 @@ fn is_dotnet_format_noise(line: &str) -> bool {
 }
 
 fn is_msbuild_diagnostic(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	looks_like_msbuild_location(line) && (lower.contains("error") || lower.contains("warning"))
+	looks_like_msbuild_location(line)
+		&& primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("error") || lower.contains("warning")
+		})
 }
 
 fn looks_like_msbuild_location(line: &str) -> bool {
