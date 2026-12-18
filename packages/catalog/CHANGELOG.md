@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `qianfan` web-search grounding for Qianfan models, so they search through Baidu search on the model's own Qianfan key ([#22109](https://github.com/can1357/oh-my-pi/pull/22109) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass

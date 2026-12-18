@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native web search for Qianfan models through Baidu search (`baidu_search_v2`), with `site:` and date filters, on the selected model's Qianfan key ([#22109](https://github.com/can1357/oh-my-pi/pull/22109) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
