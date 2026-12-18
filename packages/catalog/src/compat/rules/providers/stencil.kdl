@@ -31,7 +31,7 @@ provider "stencil" {
 	// Cloud rejects request bodies over 64 MiB (413 body_too_large) on Messages,
 	// Responses and Chat Completions. Leave room for history, tools and the JSON
 	// envelope. A custom gateway keeps its own limits. Only budget tested routes.
-	models "openai/gpt-6.3-astra" "anthropic/claude-opus-5-5" "anthropic/claude-haiku-5-5" "google/gemini-4-neon" "deepseek/deepseek-v4.1-flash" {
+	models "openai/gpt-6.3-astra" "anthropic/claude-opus-5-5" "anthropic/claude-haiku-5-5" "google/gemini-4-neon" {
 		catalog-endpoint-budgets #true
 		request-body-byte-limit 67108864
 		inline-image-byte-budget 48000000
@@ -41,9 +41,17 @@ provider "stencil" {
 	models "openai/gpt-6.3-astra" {
 		official-image-count-budget 200
 	}
-	// Claude rejects 601 images; DeepSeek accepted 601 on the same gateway.
-	models "anthropic/claude-opus-5-5" "anthropic/claude-haiku-5-5" "deepseek/deepseek-v4.1-flash" {
+	// Claude rejects 601 images.
+	models "anthropic/claude-opus-5-5" "anthropic/claude-haiku-5-5" {
 		official-image-count-budget 600
+	}
+	// Cloud accepted 601 images; keep DeepSeek's documented 600
+	// (https://api-docs.deepseek.com/guides/vision#limits). A 20 MB image
+	// completed but 60 MB stalled, so don't extend up to Cloud's body cap.
+	models "deepseek/deepseek-v4.1-flash" {
+		catalog-endpoint-budgets #true
+		official-image-count-budget 600
+		inline-image-byte-budget 20000000
 	}
 	// Neon read the first and last markers in an 80-image, 32 MB request.
 	models "google/gemini-4-neon" {

@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Omp pass no longer limits SnapCompact archives and screenshots to five images on GPT-6.3 Astra, Claude Opus and Haiku 5.5, Gemini 4 Neon, and DeepSeek V4.1 Flash.
+- Omp pass raises the five-image limit for SnapCompact and screenshots, budgeting 48 MB on GPT-6.3 Astra, Claude Opus and Haiku 5.5 and Gemini 4 Neon, and 20 MB on DeepSeek V4.1 Flash.
 - LiteLLM's reported USD cost now takes precedence over static model pricing, including for free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ### Removed

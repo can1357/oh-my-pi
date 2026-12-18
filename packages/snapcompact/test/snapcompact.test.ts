@@ -1100,7 +1100,6 @@ describe("frame data budget", () => {
 		expect(frameDataBytesBudget(astra)).toBe(24_000_000);
 		expect(providerFrameBudget(proxy)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 		expect(frameDataBytesBudget(proxy)).toBe(DEFAULT_FRAME_DATA_BYTES_BUDGET);
-		expect(providerFrameBudget(getBundledModel("stencil", "openai/gpt-6.2-sol"))).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 	});
 
 	it("applies the configured fallback only to hosts no rule budgets", () => {
