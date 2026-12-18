@@ -134,6 +134,43 @@ describe("ModelsConfigSchema compat overrides", () => {
 				}),
 			),
 		).toBe(false);
+		// Survives JSON cache roundtrip when midTurnEffortFormat is configured only inside compat.whenThinking.
+		const whenThinkingOnly = buildModel({
+			...base,
+			compat: {
+				thinkingFormat: "qwen",
+				qwenTemplateReasoningEffort: false,
+				whenThinking: { qwenTemplateReasoningEffort: true, midTurnEffortFormat: "deepseek-system" },
+			},
+		});
+		expect(takesPerMessageEffort(whenThinkingOnly)).toBe(true);
+		expect(takesPerMessageEffort(JSON.parse(JSON.stringify(whenThinkingOnly)))).toBe(true);
+		// Dialect branches of chatCompletionsEmitsTopLevelEffort: zai-thinking-disabled & openrouter-enabled-false.
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					compat: {
+						thinkingFormat: "zai",
+						reasoningDisableMode: "zai-thinking-disabled",
+						supportsReasoningEffort: true,
+						midTurnEffortFormat: "deepseek-system",
+					},
+				}),
+			),
+		).toBe(true);
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					compat: {
+						thinkingFormat: "openrouter",
+						reasoningDisableMode: "openrouter-enabled-false",
+						midTurnEffortFormat: "deepseek-system",
+					},
+				}),
+			),
+		).toBe(true);
 		expect(
 			takesPerMessageEffort(
 				buildModel({

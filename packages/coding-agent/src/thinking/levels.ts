@@ -137,9 +137,10 @@ export function takesPerMessageEffort(model: Model): boolean {
 	const { compat } = model;
 	if (compat === undefined) return false;
 	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
-	if (model.api === "openai-completions" && "midTurnEffortFormat" in compat) {
+	if (model.api === "openai-completions" && "supportsReasoningParams" in compat) {
 		const effectiveCompat = "whenThinking" in compat && compat.whenThinking ? compat.whenThinking : compat;
 		if (
+			"midTurnEffortFormat" in effectiveCompat &&
 			effectiveCompat.midTurnEffortFormat === "deepseek-system" &&
 			chatCompletionsEmitsTopLevelEffort(effectiveCompat)
 		) {

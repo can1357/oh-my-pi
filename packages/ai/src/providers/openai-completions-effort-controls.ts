@@ -79,12 +79,24 @@ function isFoldableUserSideMessage(message: Message | undefined): boolean {
 function effortInsertIndex(messages: readonly Message[], end: number, foldUserAfterToolResult: boolean): number {
 	for (let i = end - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (message?.role === "assistant") return end;
+		if (message?.role === "assistant") {
+			if (shouldDropTruncatedThinkingOnlyAssistant(message)) continue;
+			return end;
+		}
 		if (message?.role === "user") {
 			if (foldUserAfterToolResult) {
 				let runStart = i;
-				while (runStart > 0 && isFoldableUserSideMessage(messages[runStart - 1])) {
-					runStart--;
+				while (runStart > 0) {
+					const prev = messages[runStart - 1];
+					if (isFoldableUserSideMessage(prev)) {
+						runStart--;
+						continue;
+					}
+					if (prev?.role === "assistant" && shouldDropTruncatedThinkingOnlyAssistant(prev)) {
+						runStart--;
+						continue;
+					}
+					break;
 				}
 				const before = runStart > 0 ? messages[runStart - 1] : undefined;
 				if (
