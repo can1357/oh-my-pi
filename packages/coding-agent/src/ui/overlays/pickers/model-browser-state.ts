@@ -56,7 +56,7 @@ import {
 	tieredPerf,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
@@ -226,7 +226,7 @@ export interface ModelBrowserView {
 	readonly query: string;
 	readonly cursor: number;
 	readonly focused: boolean;
-	readonly showProvider: boolean;
+	readonly providerPlacement: "prefix" | "suffix" | "none";
 	/** Rows in the window, from {@link start}. */
 	readonly rows: readonly (ModelRowView | null)[];
 	/** Visible rows in total (scrollbar). */
@@ -371,10 +371,7 @@ export class ModelBrowserState {
 		this.#showProvider.set(show);
 	}
 
-	/**
-	 * Whether picker rows' labels are model names instead of `provider/id` selectors: the switcher's,
-	 * whose logos name the provider and whose thinking chip names the highlighted model's selector.
-	 */
+	/** Show model names in the switcher; the selected model's exact selector is shown separately. */
 	setPickerNames(names: boolean): void {
 		this.#pickerNames.set(names);
 	}
@@ -689,16 +686,22 @@ export class ModelBrowserState {
 		}));
 	}
 
+	#displayName(item: ModelBrowserItem): string | undefined {
+		if (item.provider === "") return undefined;
+		return this.#pickerNames() || providerEntry(item.provider)?.useModelNamesInPicker ? item.model.name : undefined;
+	}
+
 	/** One model row's facts. */
 	rowView(item: ModelBrowserItem): ModelRowView {
 		const model = item.model;
 		const window = model.contextWindow ?? 0;
+		const displayName = this.#displayName(item);
 		return {
 			selector: item.selector,
 			provider: item.provider,
 			id: item.id,
 			...(item.labelColor ? { labelColor: item.labelColor } : {}),
-			...(providerEntry(item.provider)?.useModelNamesInPicker ? { displayName: model.name } : {}),
+			...(displayName !== undefined ? { displayName } : {}),
 			current: item.selector === this.#current(),
 			...(this.isOverContext(item) ? { overContext: tokenCount(window) } : {}),
 			...(intelligenceOf(model) !== undefined ? { intelligence: intelligenceOf(model) } : {}),
@@ -726,7 +729,7 @@ export class ModelBrowserState {
 			query: query.text,
 			cursor: query.cursor,
 			focused: this.#focused(),
-			showProvider: this.#showProvider(),
+			providerPlacement: !this.#showProvider() ? "none" : this.#pickerNames() ? "suffix" : "prefix",
 			rows: window,
 			total: rows.length,
 			start,
@@ -738,7 +741,7 @@ export class ModelBrowserState {
 			detail: selected
 				? {
 						facts: [
-							selected.model.name,
+							this.#pickerNames() && selected.provider !== "" ? selected.selector : selected.model.name,
 							...this.detailFacts(selected, { badges: true, description: true, symbol }),
 						],
 						...(this.isOverContext(selected)
@@ -753,12 +756,10 @@ export class ModelBrowserState {
 
 	// ─── Picker (`picker` kind) ─────────────────────────────────────────────
 
-	/** A picker row's label: a quick role's `@role` key, the model's name, or its selector. */
+	/** A picker row's label: a quick role's `@role` key, a model name, or a provider label and model id. */
 	pickerLabel(item: ModelBrowserItem): string {
 		if (item.provider === "") return item.id;
-		return this.#pickerNames() || providerEntry(item.provider)?.useModelNamesInPicker
-			? item.model.name
-			: item.selector;
+		return this.#displayName(item) ?? `${providerDisplayName(item.provider)}/${item.id}`;
 	}
 
 	/** The row store for the inputs as they are now: this browser's, the shared one, or a fresh one. */
@@ -829,13 +830,14 @@ export class ModelBrowserState {
 		});
 		// Quick-role rows (`@role`) name the role and trail the model they apply.
 		const quickRole = item.provider === "" && item.id.startsWith("@");
+		const label = this.pickerLabel(item);
 		const title = [
-			...(store.pickerNames && item.provider !== "" ? [item.selector] : []),
+			...(item.provider !== "" && label !== item.selector ? [item.selector] : []),
 			...(model.int != null && Number.isFinite(model.int) ? [`Intelligence ${Math.round(model.int)}`] : []),
 		].join(" · ");
 		const row: TspPickerItem = {
 			id: item.selector,
-			label: this.pickerLabel(item),
+			label,
 			mark: providerMark(model.provider),
 			mono: true,
 			...(quickRole ? { detail: `${model.provider}/${model.id}` } : {}),
@@ -948,7 +950,7 @@ export class ModelBrowserState {
 					while (end < rest.length && (rest[end] as ModelBrowserItem).provider === provider) end++;
 					order.push({
 						group: `provider:${provider}:${start}`,
-						label: connectedProviderName(provider),
+						label: providerDisplayName(provider),
 						count: end - start,
 					});
 					push(rest.slice(start, end));
@@ -995,12 +997,13 @@ export class ModelBrowserState {
 	// ─── Internals ──────────────────────────────────────────────────────────
 
 	#scopedHits(item: ModelBrowserItem, provider: string, model: string): [number, number][] | undefined {
-		const label = this.pickerLabel(item);
-		if (label !== item.selector) return fuzzyHits(label, model);
+		const name = this.#displayName(item);
+		if (name !== undefined) return fuzzyHits(name, model);
+		const providerLabel = providerDisplayName(item.provider);
 		const idHits = fuzzyHits(item.id, model) ?? [];
-		const offset = item.provider.length + 1;
+		const offset = providerLabel.length + 1;
 		const ranges = [
-			...(fuzzyHits(item.provider, provider) ?? []),
+			...(fuzzyHits(providerLabel, provider) ?? []),
 			...idHits.map(([start, end]): [number, number] => [start + offset, end + offset]),
 		];
 		return ranges.length > 0 ? ranges : undefined;

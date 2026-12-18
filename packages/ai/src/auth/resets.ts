@@ -12,6 +12,7 @@ import {
 	zaiResetTypeFromCreditId,
 	type ZaiResetAuth,
 } from "../usage/zai-reset";
+import { consumeStencilResetCredit, listStencilResetCredits } from "../usage/stencil-reset";
 import type { CredentialBlocks } from "./blocks";
 import { providerTypeKey } from "./blocks";
 import { raceSignal } from "./abort";
@@ -42,7 +43,14 @@ export interface ResetCreditsDeps {
 	blocks: CredentialBlocks;
 }
 
-/** Saved rate-limit resets (Codex / Claude / Z.AI coding plan): list offers, claim opportunities, redeem one per account. */
+const RESET_PROVIDERS: Record<string, true> = {
+	"openai-codex": true,
+	anthropic: true,
+	stencil: true,
+	zai: true,
+};
+
+/** Saved rate-limit resets (Codex / Claude / omp pass / Z.AI coding plan): list offers, claim opportunities, redeem one per account. */
 export class ResetCredits implements ResetsApi {
 	#deps: ResetCreditsDeps;
 	/** Manual and automatic attempts on one stored account share a mutation. */
@@ -55,8 +63,19 @@ export class ResetCredits implements ResetsApi {
 	 */
 	#pendingClaudeResets = new Map<
 		string,
-		{ creditId: string; requestId: string; startedAt: number; program?: string; remainingCount?: number }
+		{
+			creditId: string;
+			requestId: string;
+			startedAt: number;
+			program?: string;
+			remainingCount?: number;
+		}
 	>();
+	/**
+	 * omp pass consumes whose answer never arrived (transport error, 5xx) keep their
+	 * idempotency key, so the retry of the same credit cannot spend a second one.
+	 */
+	#pendingStencilResets = new Map<string, { creditId: string; requestId: string }>();
 
 	constructor(deps: ResetCreditsDeps) {
 		this.#deps = deps;
@@ -65,7 +84,7 @@ export class ResetCredits implements ResetsApi {
 	/** List live saved-reset balances and eligibility for one provider's stored OAuth accounts. */
 	async list(options?: ListResetCreditsOptions): Promise<ResetCreditAccountStatus[]> {
 		const provider = options?.provider ?? "openai-codex";
-		if (provider !== "openai-codex" && provider !== "anthropic" && provider !== "zai") return [];
+		if (!RESET_PROVIDERS[provider]) return [];
 		const baseUrl = options?.baseUrlResolver?.(provider);
 		if (provider !== "anthropic" && provider !== "zai") return this.#listAccounts(provider, baseUrl, options);
 		options?.signal?.throwIfAborted();
@@ -115,7 +134,12 @@ export class ResetCredits implements ResetsApi {
 					retryAfterMs = delay ?? 0;
 				},
 			};
-			const list = provider === "anthropic" ? await listClaudeResetCredits(auth) : await listCodexResetCredits(auth);
+			const list =
+				provider === "anthropic"
+					? await listClaudeResetCredits(auth)
+					: provider === "stencil"
+						? await listStencilResetCredits(auth)
+						: await listCodexResetCredits(auth);
 			if (!list)
 				return {
 					...base,
@@ -190,8 +214,13 @@ export class ResetCredits implements ResetsApi {
 	async redeem(options: RedeemResetCreditOptions): Promise<ResetCreditRedeemOutcome> {
 		const { target } = options;
 		const { provider, creditId } = target;
-		const identity = { provider, accountId: target.accountId, email: target.email, orgId: target.orgId };
-		if (provider !== "openai-codex" && provider !== "anthropic" && provider !== "zai") {
+		const identity = {
+			provider,
+			accountId: target.accountId,
+			email: target.email,
+			orgId: target.orgId,
+		};
+		if (!RESET_PROVIDERS[provider]) {
 			return { ...identity, ok: false, code: "unsupported_provider" };
 		}
 		const baseUrl = options.baseUrlResolver?.(provider);
@@ -239,8 +268,18 @@ export class ResetCredits implements ResetsApi {
 		accountKey: string,
 		options: { creditId?: string; baseUrl?: string; idempotencyKey?: string; signal?: AbortSignal },
 	): Promise<ResetCreditRedeemOutcome> {
-		const identity = { provider, accountId: access.accountId, email: access.email, orgId: access.orgId };
-		const auth = { ...access, baseUrl: options.baseUrl, fetch: this.#deps.usage.fetch, signal: options.signal };
+		const identity = {
+			provider,
+			accountId: access.accountId,
+			email: access.email,
+			orgId: access.orgId,
+		};
+		const auth = {
+			...access,
+			baseUrl: options.baseUrl,
+			fetch: this.#deps.usage.fetch,
+			signal: options.signal,
+		};
 		let creditId = options.creditId;
 		let result: ResetCreditRedeemOutcome;
 		let report: UsageReport | null = null;
@@ -271,7 +310,13 @@ export class ResetCredits implements ResetsApi {
 				pending = undefined;
 			}
 			if (pending) {
-				if (pending.creditId !== creditId) return { ...identity, ok: false, code: "reset_unconfirmed", creditId };
+				if (pending.creditId !== creditId)
+					return {
+						...identity,
+						ok: false,
+						code: "reset_unconfirmed",
+						creditId,
+					};
 				if (
 					pending.remainingCount !== undefined &&
 					selected.remainingCount !== undefined &&
@@ -286,7 +331,12 @@ export class ResetCredits implements ResetsApi {
 					return { ...identity, ok: false, code: "already_redeemed", creditId };
 				}
 				if (pending.program === "juniper_tide") {
-					return { ...identity, ok: false, code: "reset_unconfirmed", creditId };
+					return {
+						...identity,
+						ok: false,
+						code: "reset_unconfirmed",
+						creditId,
+					};
 				}
 			}
 			report = list.report ?? null;
@@ -368,6 +418,51 @@ export class ResetCredits implements ResetsApi {
 			result = used.ok
 				? { ...identity, ok: true, code: "reset", cleared: credit?.clears ?? [creditId], creditId }
 				: { ...identity, ok: false, code: used.code, reason: used.reason, creditId };
+		} else if (provider === "stencil") {
+			let pending = this.#pendingStencilResets.get(accountKey);
+			if (!creditId) {
+				// An unanswered consume is finished first: a fresh pick would be a second spend.
+				if (pending) {
+					creditId = pending.creditId;
+				} else {
+					const list = await listStencilResetCredits(auth);
+					if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
+					if (!list.nextCreditId || (list.redeemableCount ?? 0) < 1) {
+						return {
+							...identity,
+							ok: false,
+							code: list.availableCount > 0 && list.nextCreditId ? "ineligible" : "no_credit",
+							reason: list.reason,
+						};
+					}
+					creditId = list.nextCreditId;
+				}
+			} else if (pending && pending.creditId !== creditId) {
+				return {
+					...identity,
+					ok: false,
+					code: "reset_unconfirmed",
+					creditId: pending.creditId,
+				};
+			}
+			pending ??= { creditId, requestId: crypto.randomUUID() };
+			options.signal?.throwIfAborted();
+			this.#pendingStencilResets.set(accountKey, pending);
+			// An abort mid-flight throws with the key still pending: the request may have landed.
+			const consumed = await consumeStencilResetCredit({
+				...auth,
+				creditId,
+				redeemRequestId: pending.requestId,
+			});
+			// A definitive answer settles the key; only unanswered or 5xx attempts retry under it.
+			if (consumed.status !== 0 && consumed.status < 500) this.#pendingStencilResets.delete(accountKey);
+			result = {
+				...identity,
+				ok: consumed.ok,
+				code: consumed.code,
+				cleared: consumed.cleared,
+				creditId,
+			};
 		} else {
 			if (!creditId) {
 				const list = await listCodexResetCredits(auth);

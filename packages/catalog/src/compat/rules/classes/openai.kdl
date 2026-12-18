@@ -85,11 +85,14 @@ class "openai" {
 	// keeping top-level `tools` (and the cached prefix) unchanged. Documented with tool search,
 	// which the Responses API supports from GPT-5.4.
 	// https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input
-	// verified (2026-12-15): live requests through OpenRouter (gpt-5.4-mini, gpt-5.6-luna) and
-	// OpenCode Go (gpt-5.6-luna, gpt-6-luna) called a tool declared only by such an item and kept
-	// the cached prefix. ChatGPT's backend takes the item already (Responses Lite). Other hosts,
-	// proxies included, are unverified: one could strip the item silently, hiding the tool.
-	on "openai" "openai-codex" "opencode-go" {
+	// Evidence per host (2026-12-15):
+	// - opencode-go: live-verified (gpt-5.6-luna, gpt-6-luna): a tool declared only by such an
+	//   item was called and the cached prefix kept.
+	// - openai: enabled per the OpenAI spec above; not live-tested here.
+	// - openrouter: live-verified too (gpt-5.4-mini, gpt-5.6-luna), but not enabled.
+	// - openai-codex: not enabled; its persistent prompt cache folds tool changes at once.
+	// Other hosts, proxies included, are unverified: one could strip the item silently, hiding the tool.
+	on "openai" "opencode-go" {
 		revision ">=5.4" {
 			supports-additional-tools #true
 		}

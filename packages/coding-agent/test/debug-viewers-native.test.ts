@@ -2,13 +2,14 @@
  * The `/debug` viewers as Tern receives them: the raw SSE stream is a page of
  * its own (`omp.debug`) with the bar docked under it, the log viewer a bare
  * picker over the session, and the system, terminal and protocol reports
- * transcript blocks. Closing a viewer brings the debug menu back.
+ * transcript blocks. Closing a viewer returns to the session, not to the debug menu.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getLogPath } from "@oh-my-pi/pi-utils";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
+import { DEBUG_TOOLS, type DebugTool } from "../src/debug/menu";
 import { setImageBlobWriter } from "../src/ui/transcript/image-links";
 import { nativeShell } from "./helpers/native-shell";
 import { interactiveFixture } from "./helpers/ucodingagen25";
@@ -89,14 +90,21 @@ describe("debug viewers in a Tern terminal", () => {
 	const fixture = interactiveFixture("pi-debug-viewers-");
 
 	/** Open the debug menu and pick `entry` from it. */
-	const pick = async (ui: NativeDocument, entry: string): Promise<void> => {
+	const pick = async (ui: NativeDocument, entry: DebugTool): Promise<void> => {
 		await fixture.mode.showDebugSelector();
-		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: entry });
+		const item = String(DEBUG_TOOLS.findIndex(tool => tool.id === entry));
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item });
 	};
 	/** Whether the debug menu stands over the composer (Tern's `omp.dock.dialog`). */
 	const menuOpen = (ui: NativeDocument): boolean => {
 		const dialog = find(surfaceOf(ui, "inline")?.dock ?? [], node => sig(node) === "col:omp.dock.dialog");
 		return dialog !== undefined && find([dialog], node => node.k === "list") !== undefined;
+	};
+	/** After a viewer closed: a task later, the debug menu is still closed and the composer is back. */
+	const expectSession = async (ui: NativeDocument): Promise<void> => {
+		await Bun.sleep(0);
+		expect(menuOpen(ui)).toBe(false);
+		expect(has(ui, "editor")).toBe(true);
 	};
 	/** Run the click action `act` of the control that advertises it under `nodes`. */
 	const clickAction = (ui: NativeDocument, nodes: readonly TspNode[], act: string): void => {
@@ -105,7 +113,7 @@ describe("debug viewers in a Tern terminal", () => {
 		ui.send({ ev: "action", sf: ui.sf, id: control.id, act });
 	};
 
-	it("opens the raw SSE stream as an omp.debug page with the bar docked, and Escape returns to the menu", async () => {
+	it("opens the raw SSE stream as an omp.debug page with the bar docked, and Escape returns to the session", async () => {
 		await using ui = await nativeShell(fixture.mode.shell);
 		await pick(ui, "raw-sse");
 		await until(() => surfaceOf(ui, "screen") !== undefined);
@@ -128,9 +136,7 @@ describe("debug viewers in a Tern terminal", () => {
 
 		ui.type(ESCAPE);
 		await until(() => surfaceOf(ui, "screen") === undefined);
-		await until(() => menuOpen(ui));
-		const menu = find(surfaceOf(ui, "inline")!.dock, node => node.k === "card");
-		expect(menu && propsOf(menu)).toMatchObject({ head: "Debug Tools" });
+		await expectSession(ui);
 	});
 
 	it("streams captured frames into the page's block and closes from the bar's Close button", async () => {
@@ -155,14 +161,10 @@ describe("debug viewers in a Tern terminal", () => {
 
 		clickAction(ui, page().dock, "close");
 		await until(() => surfaceOf(ui, "screen") === undefined);
-		await until(() => menuOpen(ui));
-
-		ui.type(ESCAPE);
-		expect(has(ui, "card")).toBe(false);
-		expect(has(ui, "editor")).toBe(true);
+		await expectSession(ui);
 	});
 
-	it("opens the recent logs as a bare picker over the session: typing filters it, Escape returns to the menu", async () => {
+	it("opens the recent logs as a bare picker over the session: typing filters it, Escape returns to the session", async () => {
 		const marker = `debug-viewers-${Bun.randomUUIDv7()}`;
 		const logPath = getLogPath();
 		fs.mkdirSync(path.dirname(logPath), { recursive: true });
@@ -193,7 +195,7 @@ describe("debug viewers in a Tern terminal", () => {
 
 		ui.type(ESCAPE);
 		await until(() => !has(ui, "picker"));
-		await until(() => menuOpen(ui));
+		await expectSession(ui);
 	});
 
 	it("reports system info and terminal state as transcript blocks of one wrapped text between hidden rules", async () => {

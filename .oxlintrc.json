@@ -28,6 +28,28 @@
 		"eslint/no-unmodified-loop-condition": "off",
 		"eslint/no-unused-expressions": "off"
 	},
+	"overrides": [
+		{
+			"files": [
+				"packages/coding-agent/src/tiny/message-preproc.ts",
+				"packages/coding-agent/src/tiny/text.ts",
+				"packages/coding-agent/src/tools/html-form/**"
+			],
+			"rules": {
+				"eslint/no-restricted-imports": [
+					"error",
+					{
+						"paths": [
+							{
+								"name": "@oh-my-pi/pi-utils",
+								"message": "RPC hosts bundle this module for Node; import a pi-utils leaf such as @oh-my-pi/pi-utils/format, since the root pulls in bun:sqlite and bun:ffi."
+							}
+						]
+					}
+				]
+			}
+		}
+	],
 	"ignorePatterns": [
 		"**/vendor/**",
 		"**/node_modules/**",

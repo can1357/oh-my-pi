@@ -9,10 +9,12 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { holdBlockedStatus } from "../utils/run-status";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
-import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
+import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkWindows } from "./output-meta";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
-import { CONSOLE_SHEET, PtyConsole, PtyConsoleBar, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
+import { type ConsoleLine, minimizedConsoles } from "../ui/dock/jobs";
+import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
+import { consoleStateLabel } from "../ui/styles/panels/pty-console";
 import { sheetView } from "../ui/overlays/sheet";
 
 export interface BashInteractiveResult extends OutputSummary {
@@ -47,8 +49,8 @@ const INPUT_WAIT_POLLS = 2;
 const PROMPT_QUIET_MS = 2000;
 /** Keys sent this recently mean the user is at the console: a new wait sends no notification. */
 const USER_PRESENT_MS = 10_000;
-/** The widget key of a minimized console's bar. */
-const CONSOLE_BAR = "omp.console";
+/** Consoles started in this process, numbering their job lines. */
+let consoleCount = 0;
 
 /**
  * Shows the run as blocked on the user (title `!`, OSC 7501 `blocked`) while the console's program waits on
@@ -95,7 +97,7 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 
 /** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
 export async function runInteractiveBashPty(
-	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom" | "setWidget">,
+	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
 	options: {
 		command: string;
 		application: string;
@@ -117,11 +119,13 @@ export async function runInteractiveBashPty(
 	const sink = new OutputSink({
 		allocateArtifact: options.allocateArtifact,
 		sanitizeOutput: options.sanitizeOutput,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});
 	let teardown: (() => void) | undefined;
+	/** The console's sheet while it shows: the first one (from `onHandle`), or one shown again from its job line. */
+	let sheet: { close(): void } | undefined;
 	try {
 		return await ui.custom<BashInteractiveResult>(
 			(host, _theme, _keybindings, done) => {
@@ -155,24 +159,28 @@ export async function runInteractiveBashPty(
 				});
 				const inputWatch = watchInputWait(options.command, settings, session, model);
 				let finished = false;
-				// Tern minimizes the sheet: the program runs on behind a bar above the composer, which
-				// shows it again (as a sheet of its own) or force-kills the program.
+				// Tern minimizes the sheet: the program runs on behind a line among the turn's job lines,
+				// which shows it again (as a sheet of its own) or force-kills the program.
 				const native = nativeRendering();
-				let sheet: { close(): void } | undefined;
-				let minimized = false;
+				const line: ConsoleLine = {
+					id: `console-${++consoleCount}`,
+					command: options.command,
+					state: () => consoleStateLabel(model.state(), model.exitCode()),
+					start: Date.now(),
+					show: () => show(),
+					kill: () => model.kill(),
+				};
 				const consoleSheet = () =>
 					sheetView(native, CONSOLE_SHEET, PtyConsole({ model, onMinimize: native ? minimize : undefined }));
 				const minimize = (): void => {
-					if (finished || minimized) return;
-					minimized = true;
+					if (finished || untrack(minimizedConsoles).includes(line)) return;
 					sheet?.close();
 					sheet = undefined;
-					ui.setWidget(CONSOLE_BAR, () => PtyConsoleBar({ model, onShow: show }));
+					minimizedConsoles.update(list => [...list, line]);
 				};
 				const show = (): void => {
-					if (finished || !minimized) return;
-					minimized = false;
-					ui.setWidget(CONSOLE_BAR, undefined);
+					if (finished || !untrack(minimizedConsoles).includes(line)) return;
+					minimizedConsoles.update(list => list.filter(entry => entry !== line));
 					void ui.custom<void>(
 						(_host, _theme, _keybindings, close) => {
 							sheet = { close: () => close(undefined) };
@@ -185,7 +193,7 @@ export async function runInteractiveBashPty(
 					inputWatch.stop();
 					stopFitting();
 					model.dispose();
-					if (minimized) ui.setWidget(CONSOLE_BAR, undefined);
+					minimizedConsoles.update(list => list.filter(entry => entry !== line));
 					sheet?.close();
 				};
 				const finalize = ({ exitCode, cancelled, timedOut }: PtyRunResult): void => {
