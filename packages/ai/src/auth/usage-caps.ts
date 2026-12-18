@@ -1,6 +1,7 @@
 import * as AIError from "../error";
 import type { UsageLimit, UsageReport } from "../usage";
 import { resolveUsedFraction } from "../usage";
+import { windowResetAt } from "./usage-report";
 
 /** Float slack so a fraction derived as `used / limit` still reaches a cap it sits exactly on. */
 const CAP_BOUNDARY_EPSILON = 1e-9;
@@ -89,8 +90,7 @@ export function evaluateUsageCaps(
 		// it neither lifts the cap nor bounds the breach, which lasts until usage drops below the cap.
 		const resetLabel = limit.window?.resetLabel;
 		const incremental = resetLabel === "regen" || resetLabel === "tick";
-		const reported = incremental ? undefined : limit.window?.resetsAt;
-		const resetsAt = typeof reported === "number" && Number.isFinite(reported) ? reported : undefined;
+		const resetsAt = incremental ? undefined : windowResetAt(limit.window);
 		if (resetsAt !== undefined && resetsAt <= nowMs) continue;
 		if (usedFraction < cap.capPct / 100 - CAP_BOUNDARY_EPSILON) continue;
 		breaches.push({
