@@ -449,6 +449,27 @@ describe("ExtensionUiController editor UI", () => {
 		expect(h.screen()).not.toContain("first widget line");
 	});
 
+	it("reports a widget content that is not a factory instead of crashing the session", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setWidget("bad", { render: () => ["nope"] } as never);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining('widget "bad" failed to render'));
+		expect(h.ctx.hud.widgets.above().map(entry => entry.key)).not.toContain("bad");
+		h.screen();
+	});
+
+	it("reports a throwing widget factory once instead of crashing the session", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setWidget("bad", () => {
+			throw new Error("boom");
+		});
+		h.screen();
+		h.screen();
+		expect(h.ctx.showWarning).toHaveBeenCalledTimes(1);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining('widget "bad" failed to render: boom'));
+	});
+
 	it("hands raw terminal input to extension listeners, which can consume it", async () => {
 		const h = makeHarness();
 		const ui = await h.init();

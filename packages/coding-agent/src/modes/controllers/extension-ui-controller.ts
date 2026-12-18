@@ -74,7 +74,7 @@ import {
 	type SwipeCard,
 	type TextField,
 } from "../../tools/html-form/parse";
-import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
+import { extensionOutput, extensionTheme, renderExtension, singleNode } from "../../ui/extensions/render-output";
 import {
 	formMedia,
 	type HtmlFormAction,
@@ -521,14 +521,27 @@ export class ExtensionUiController {
 			this.ctx.hud.widgets.set(key, content, placement, owner);
 			return;
 		}
-		const factory = content as Exclude<ExtensionWidgetContent, readonly string[] | undefined>;
+		if (typeof content !== "function") {
+			// Extensions load without type checking, so a plain-JS caller can pass a rows object.
+			this.ctx.hud.widgets.set(key, undefined, placement, owner);
+			this.#reportRenderError(
+				`widget "${key}"`,
+				new TypeError("widget content must be a string array or a render function"),
+			);
+			return;
+		}
+		let reported = false;
 		this.ctx.hud.widgets.set(
 			key,
 			() => {
 				const revision = signal(0);
-				return extensionOutput(factory(this.#uiHost(revision), extensionTheme(currentTheme())), {
+				return renderExtension(() => content(this.#uiHost(revision), extensionTheme(currentTheme())), {
 					revision,
-					onError: error => this.#reportRenderError(`widget "${key}"`, error),
+					onError: error => {
+						if (reported) return;
+						reported = true;
+						this.#reportRenderError(`widget "${key}"`, error);
+					},
 				});
 			},
 			placement,
