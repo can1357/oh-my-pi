@@ -281,11 +281,12 @@ fn is_dotnet_boilerplate(line: &str) -> bool {
 }
 
 fn is_dotnet_format_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	is_dotnet_boilerplate(line)
-		|| lower.starts_with("formatting code files")
-		|| lower.starts_with("running formatters")
-		|| lower.starts_with("  formatted ") && !contains_diagnostic_signal(&lower)
+		|| starts_with(line, "formatting code files")
+		|| starts_with(line, "running formatters")
+		|| starts_with(line, "  formatted ")
+			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
 }
 
 fn is_msbuild_diagnostic(line: &str) -> bool {
