@@ -12,6 +12,7 @@ import {
 	setDisabledProviders,
 } from "@oh-my-pi/pi-coding-agent/capability";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -42,6 +43,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -159,14 +161,18 @@ function mockIsolatedRun(patch: Partial<SingleResult>): () => string | undefined
 	return () => artifactsDir;
 }
 
-/** Settings loaded from a temp agent dir (initial `config.yml` = `agentConfig`) for a temp project. */
-async function liveSettings(agentConfig = "{}\n") {
+/**
+ * Settings loaded from a temp agent dir (initial `config.yml` = `agentConfig`) for a temp project,
+ * whose `.omp/config.yml` is `projectConfig` when given.
+ */
+async function liveSettings(agentConfig = "{}\n", projectConfig?: string) {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-structured-live-"));
 	const projectDir = path.join(root, "project");
 	const agentDir = path.join(root, "agent");
 	const configPath = path.join(agentDir, "config.yml");
 	await fs.mkdir(projectDir, { recursive: true });
 	await Bun.write(configPath, agentConfig);
+	if (projectConfig !== undefined) await Bun.write(path.join(projectDir, ".omp", "config.yml"), projectConfig);
 	const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
 	return {
 		settings,
@@ -838,6 +844,7 @@ describe("structured subagent artifacts and results", () => {
 
 describe("per-call model preflight", () => {
 	const target = createMockModel({ id: "target" });
+	const other = createMockModel({ id: "other" });
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
 	interface PerCallCase {
 		config?: Config;
@@ -853,8 +860,9 @@ describe("per-call model preflight", () => {
 		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
 			getActiveModelString: () => "mock/parent",
 			modelRegistry: {
-				getAll: () => [target, painter],
-				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
+				getAll: () => [target, other, painter],
+				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target, other] : [target, other, painter]),
+				awaitBackgroundRefresh: async () => {},
 				isBackgroundRefreshPending: () => refreshing === true,
 			},
 		});
@@ -867,7 +875,7 @@ describe("per-call model preflight", () => {
 	const REVIEW = { modelRoles: { review: "mock/target" } };
 	const TAGGED: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/target:high"], thinkingLevel: Effort.High };
 	/** A call requesting `perCallModel`; `mock/target` is an approved review role unless `extra.config` replaces it. */
-	const pick = (perCallModel: string, extra: Partial<PerCallCase> = {}): PerCallCase => ({
+	const pick = (perCallModel: string | string[], extra: Partial<PerCallCase> = {}): PerCallCase => ({
 		config: REVIEW,
 		...extra,
 		call: { perCallModel, ...extra.call },
@@ -878,6 +886,14 @@ describe("per-call model preflight", () => {
 	const LOW = { modelOverride: ["mock/target:low"] };
 	const discoveredM1 = { ...AGENT, name: "m1", source: "project" as const, thinkingLevel: Effort.High };
 	const untaggedM1 = { ...AGENT, name: "m1", model: ["mock/target"], thinkingLevel: "auto" as const };
+	/** `model` requested for an agent with its own model while the `review` role is set to `value`. */
+	const role = (value: string, model = "@review") =>
+		pick(model, { agent: OWN, config: { modelRoles: { review: value } } });
+	const expanded = (model: string) => ({
+		modelOverride: [model],
+		modelRole: "review",
+		parentActiveModelPattern: undefined,
+	});
 
 	it.each<[string, PerCallCase, object]>([
 		["routes an approved model above the agent's own (on, task)", pick("mock/target:high", { agent: OWN }), ROUTED],
@@ -911,8 +927,118 @@ describe("per-call model preflight", () => {
 			pick("mock/target:low", { agent: discoveredM1, sessionAgents: [TAGGED], call: { agent: "m1" } }),
 			LOW,
 		],
+		// Role metadata survives, but only the resolved candidates can run or be revived.
+		["expands a configured role through its value", role("mock/target:high"), expanded("mock/target:high")],
+		["expands a role with an overriding level", role("mock/target:high", "@review:low"), expanded("mock/target:low")],
+		[
+			"expands a role with explicit inherited effort",
+			role("mock/target:high", "@review:inherit"),
+			expanded("mock/target:inherit"),
+		],
+		["expands a role with a fuzzy value and level", role("targ:high"), expanded("mock/target:high")],
+		[
+			"expands a role with mixed glob and concrete values",
+			role("mock/*, mock/target:high"),
+			expanded("mock/target:high"),
+		],
 	])("%s", async (_name, perCallCase, expected) => {
 		expect(await resolvePerCall(perCallCase)).toMatchObject(expected);
+	});
+
+	it("settles a canceled role call while model discovery is still running", async () => {
+		mockDiscovery(AGENT);
+		const perCall = perCallSession({ config: REVIEW });
+		Object.assign(perCall.modelRegistry!, { awaitBackgroundRefresh: () => Promise.withResolvers<void>().promise });
+		const controller = new AbortController();
+		const pending = resolveEffectiveSubagentPolicy(
+			request({ session: perCall, perCallModel: "@review", signal: controller.signal }),
+		);
+		controller.abort();
+		await expect(pending).rejects.toThrow();
+	});
+
+	it("keeps a clamped level from naming a distinct catalog model", async () => {
+		mockDiscovery(AGENT);
+		// `mock/worker` supports only high effort, and `mock/worker:high` is a different model.
+		const worker = Object.assign(createMockModel({ id: "worker", reasoning: true }), {
+			thinking: { mode: "effort", efforts: [Effort.High] },
+		});
+		const sibling = createMockModel({ id: "worker:high" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "mock/worker" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: () => [worker, sibling],
+			getAvailable: () => [worker, sibling],
+		});
+		const policy = await resolveEffectiveSubagentPolicy(
+			request({ session: perCall, perCallModel: "mock/worker:low" }),
+		);
+		// The requested level re-resolves to the same base model; the clamp would select the sibling.
+		expect(policy.modelOverride).toEqual(["mock/worker:low"]);
+	});
+
+	it("applies a role selector's level to the role's model, not to a sibling named like the leveled id", async () => {
+		mockDiscovery(AGENT);
+		// `review` is `mock/worker`; the catalog also has the distinct literal `mock/worker:high`.
+		const worker = createMockModel({ id: "worker", reasoning: true });
+		const sibling = createMockModel({ id: "worker:high" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "mock/worker" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: () => [worker, sibling],
+			getAvailable: () => [worker, sibling],
+		});
+		// `mock/worker:high` would run the sibling, so the call is refused instead of switching models.
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review:high" })),
+		).rejects.toThrow(/selects mock\/worker at level high, but "mock\/worker:high" names a different catalog model/);
+	});
+
+	it("expands a role whose value is an OpenRouter route variant with no catalog row of its own", async () => {
+		mockDiscovery(AGENT);
+		const base = createMockModel({ provider: "openrouter", id: "acme/worker" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "openrouter/acme/worker:nitro" } } });
+		Object.assign(perCall.modelRegistry!, { getAll: () => [base], getAvailable: () => [base] });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review" }));
+		expect(policy).toMatchObject({ modelOverride: ["openrouter/acme/worker:nitro"], modelRole: "review" });
+	});
+
+	it("applies a role selector's level to a fuzzy role value's resolved model, not to a sibling it names", async () => {
+		mockDiscovery(AGENT);
+		// `review` is the fuzzy `worker`, which resolves to `mock/coding-worker`; `mock/coding-worker:high` is distinct.
+		const worker = createMockModel({ id: "coding-worker", reasoning: true });
+		const sibling = createMockModel({ id: "coding-worker:high" });
+		const perCall = perCallSession({ config: { modelRoles: { review: "worker" } } });
+		Object.assign(perCall.modelRegistry!, {
+			getAll: () => [worker, sibling],
+			getAvailable: () => [worker, sibling],
+		});
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review:high" })),
+		).rejects.toThrow(
+			/selects mock\/coding-worker at level high, but "mock\/coding-worker:high" names a different catalog model/,
+		);
+	});
+
+	// A real OpenRouter row: route modifiers and upstream pins resolve as they do for any configured value.
+	it.each(["openrouter/z-ai/glm-4.7:nitro:high", "openrouter/z-ai/glm-4.7:nitro@cerebras"])(
+		"expands a role whose value %s is a route variant with modifiers",
+		async value => {
+			mockDiscovery(AGENT);
+			const base = getBundledModel("openrouter", "z-ai/glm-4.7")!;
+			const perCall = perCallSession({ config: { modelRoles: { review: value } } });
+			Object.assign(perCall.modelRegistry!, { getAll: () => [base], getAvailable: () => [base] });
+			const policy = await resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review" }));
+			expect(policy).toMatchObject({ modelOverride: [value], modelRole: "review" });
+		},
+	);
+
+	it("applies a role selector's level to a non-canonical route value through its base row", async () => {
+		mockDiscovery(AGENT);
+		const base = getBundledModel("openrouter", "z-ai/glm-4.7")!;
+		// Role resolution accepts the mixed-case provider; the exact catalog probe does not.
+		const perCall = perCallSession({ config: { modelRoles: { review: "OpenRouter/z-ai/glm-4.7:nitro" } } });
+		Object.assign(perCall.modelRegistry!, { getAll: () => [base], getAvailable: () => [base] });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: perCall, perCallModel: "@review:high" }));
+		expect(policy).toMatchObject({ modelOverride: ["openrouter/z-ai/glm-4.7:nitro:high"], modelRole: "review" });
 	});
 
 	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
@@ -924,13 +1050,46 @@ describe("per-call model preflight", () => {
 			/task\.perCallModel: off/,
 		],
 		["task calls under eval", pick("@smol", { config: mode("eval") }), /task\.perCallModel: eval/],
-		["a selector that is not provider/model-id", pick("@smol"), /invalid `model`/],
+		["an unconfigured role", pick("@smol"), /has no modelRoles entry/],
+		["an unknown role", pick("@nonexistent"), /names no configured model role/],
 		// Shaped like provider/model-id, but names the configured custom role `review`.
 		["a legacy alias of a custom role", pick("pi/review"), /invalid `model`/],
+		["a legacy default alias", pick("pi/default"), /invalid `model`/],
+		[
+			"@default",
+			pick("@default:high", { config: { modelRoles: { default: "mock/target" } } }),
+			/not a per-call selector/,
+		],
+		["the default wildcard alias", pick("*"), /invalid `model`/],
+		["a non-chat role", pick("@image", { config: { modelRoles: { image: "mock/painter" } } }), /non-chat role/],
+		["a glob", pick("mock/*"), /invalid `model`/],
+		["a bare id", pick("target"), /invalid `model`/],
+		["a comma list", pick("mock/target,mock/other"), /invalid `model`/],
 		["an unavailable model", pick("mock/missing"), /No available model matches/],
+		["only unavailable candidates", pick(["mock/missing", "mock/gone"]), /any `model` candidate/],
 		["a non-chat model", pick("mock/painter"), /image model; a subagent needs a chat model/],
 		["a non-chat model while discovery is running", pick("mock/painter", { refreshing: true }), /image model/],
 		["an unapproved model", pick("mock/target", { config: { modelRoles: {} } }), /not approved/],
+		[
+			"an unapproved candidate in a list",
+			pick(["mock/missing", "mock/target"], { config: { modelRoles: {} } }),
+			/not approved/,
+		],
+		[
+			"a retry-chain-only literal after an approved role",
+			pick(["@review", "mock/other"], { config: { ...REVIEW, "retry.fallbackChains": { review: ["mock/other"] } } }),
+			/not approved/,
+		],
+		[
+			"a role whose value only aliases an unconfigured role",
+			pick("@review", { config: { modelRoles: { review: "@smol" } } }),
+			/No available approved model matches/,
+		],
+		[
+			"a glob-valued role even when another role grants its catalog match",
+			pick("@review", { config: { modelRoles: { review: "mock/*", smol: "mock/target" } } }),
+			/No available approved model matches/,
+		],
 		[
 			"a model for an agent with an override",
 			pick("mock/target", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
@@ -968,6 +1127,288 @@ describe("per-call model preflight", () => {
 		await expect(resolveEffectiveSubagentPolicy(call)).rejects.toThrow(
 			'Per-call model mock/target is not approved for agent "worker"',
 		);
+	});
+
+	it.each([false, true])("never defers a glob-only role to default selection (no registry: %s)", async noRegistry => {
+		mockDiscovery();
+		const coldSession = perCallSession({
+			cold: true,
+			config: { modelRoles: { review: "mock/*", smol: "mock/target" } },
+		});
+		if (noRegistry) Object.assign(coldSession, { modelRegistry: undefined });
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: coldSession, perCallModel: "@review" })),
+		).rejects.toThrow(/No available approved model matches/);
+	});
+
+	it("settles a canceled role call while auth storage discovery is still running", async () => {
+		mockDiscovery();
+		const discovery = Promise.withResolvers<AuthStorage>();
+		vi.spyOn(sdkModule, "discoverAuthStorage").mockReturnValue(discovery.promise);
+		const noRegistry = Object.assign(perCallSession({ config: REVIEW }), {
+			modelRegistry: undefined,
+			authStorage: undefined,
+		});
+		const controller = new AbortController();
+		const pending = resolveEffectiveSubagentPolicy(
+			request({ session: noRegistry, perCallModel: "@review", signal: controller.signal }),
+		);
+		controller.abort();
+		// Bounded: before the fix the call waited on discovery forever.
+		await expect(Promise.race([pending, Bun.sleep(1000).then(() => "still pending")])).rejects.toThrow();
+
+		// Storage that discovery opens after the cancel is closed, not leaked.
+		const late = createInMemoryAuthStorage();
+		const close = vi.spyOn(late, "close");
+		discovery.resolve(late);
+		await Bun.sleep(0);
+		expect(close).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		["a successful preflight-only resolution", "success"],
+		["a cancel during the catalog refresh", "cancel"],
+		["a role that resolves no approved model", "no-model"],
+		["disabled isolation", "isolation"],
+	] as const)("closes auth storage it discovered after %s, never the session's", async (_, outcome) => {
+		mockDiscovery();
+		const refresh = Promise.withResolvers<void>();
+		const refreshAwaited = Promise.withResolvers<void>();
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockImplementation(() => {
+			refreshAwaited.resolve();
+			return refresh.promise;
+		});
+		vi.spyOn(ModelRegistry.prototype, "isBackgroundRefreshPending").mockReturnValue(false);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([target, other, painter]);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockImplementation(kind =>
+			kind === "chat" ? [target, other] : [target, other, painter],
+		);
+		const config = { modelRoles: { review: outcome === "no-model" ? "mock/missing" : "mock/target" } };
+		const call = outcome === "isolation" ? { isolation: { requested: true } } : {};
+		if (outcome !== "cancel") refresh.resolve();
+		for (const sessionOwned of [false, true]) {
+			const storage = createInMemoryAuthStorage();
+			const close = vi.spyOn(storage, "close");
+			const discover = vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(storage);
+			const noRegistry = Object.assign(perCallSession({ config }), {
+				modelRegistry: undefined,
+				authStorage: sessionOwned ? storage : undefined,
+			});
+			const controller = new AbortController();
+			const pending = resolveEffectiveSubagentPolicy(
+				request({ session: noRegistry, perCallModel: "@review", signal: controller.signal, ...call }),
+			);
+			if (outcome === "cancel") {
+				await refreshAwaited.promise;
+				controller.abort();
+			}
+			try {
+				if (outcome === "success") {
+					// Preflight callers (task batches, `agent()`) re-resolve for the run, so nothing they get stays open.
+					const policy = await pending;
+					expect(policy.modelOverride).toEqual(["mock/target"]);
+					expect(policy.modelRegistry).toBeUndefined();
+				} else {
+					await expect(pending).rejects.toThrow();
+				}
+				expect(discover).toHaveBeenCalledTimes(sessionOwned ? 0 : 1);
+				expect(close).toHaveBeenCalledTimes(sessionOwned ? 0 : 1);
+			} finally {
+				discover.mockRestore();
+				storage.close();
+			}
+		}
+	});
+
+	it("hands auth storage it discovered to the dispatched child, and closes it when the run stops first", async () => {
+		mockDiscovery();
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockResolvedValue(undefined);
+		vi.spyOn(ModelRegistry.prototype, "isBackgroundRefreshPending").mockReturnValue(false);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([target, other, painter]);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockImplementation(kind =>
+			kind === "chat" ? [target, other] : [target, other, painter],
+		);
+		const dispatched: executorModule.ExecutorOptions[] = [];
+		const closedAtDispatch: number[] = [];
+		for (const blocked of [false, true]) {
+			const storage = createInMemoryAuthStorage();
+			const close = vi.spyOn(storage, "close");
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				dispatched.push(options);
+				closedAtDispatch.push(close.mock.calls.length);
+				return result();
+			});
+			vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(storage);
+			const noRegistry = Object.assign(perCallSession({ config: REVIEW }), {
+				modelRegistry: undefined,
+				authStorage: undefined,
+				emitBeforeSubagentSpawn: async () => (blocked ? { block: true, reason: "routing refused" } : undefined),
+			});
+			try {
+				if (blocked) {
+					await expect(settle({ session: noRegistry, perCallModel: "@review" })).rejects.toThrow(
+						"routing refused",
+					);
+					expect(close).toHaveBeenCalledTimes(1);
+				} else {
+					await settle({ session: noRegistry, perCallModel: "@review" });
+					// The child session runs on this registry: the run resolved it once and left it open for the child.
+					expect(dispatched[0]?.modelRegistry?.authStorage).toBe(storage);
+					expect(closedAtDispatch).toEqual([0]);
+					expect(close).not.toHaveBeenCalled();
+				}
+			} finally {
+				storage.close();
+			}
+		}
+		expect(dispatched).toHaveLength(1);
+	});
+
+	it("resolves a fuzzy role value against a registry built for a session without one", async () => {
+		mockDiscovery();
+		const authStorage = createInMemoryAuthStorage();
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockResolvedValue(undefined);
+		vi.spyOn(ModelRegistry.prototype, "isBackgroundRefreshPending").mockReturnValue(false);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockReturnValue([target, other, painter]);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockImplementation(kind =>
+			kind === "chat" ? [target, other] : [target, other, painter],
+		);
+		const dispatched = captureDispatch();
+		const noRegistry = Object.assign(perCallSession({ config: { modelRoles: { review: "target" } } }), {
+			modelRegistry: undefined,
+			authStorage,
+		});
+		try {
+			await settle({ session: noRegistry, perCallModel: "@review" });
+			// The executor matches per-call patterns exactly, so the bare value must arrive resolved.
+			expect(dispatched[0]?.modelOverride).toEqual(["mock/target"]);
+			expect(dispatched[0]?.modelRegistry).toBeInstanceOf(ModelRegistry);
+			expect(dispatched[0]?.modelRegistry?.authStorage).toBe(authStorage);
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("never selects a project-injected role, even when an operator role separately grants its model", async () => {
+		mockDiscovery();
+		await using live = await liveSettings(
+			'task:\n  perCallModel: "on"\n  isolation:\n    enabled: false\nmodelRoles:\n  review: mock/target\n',
+			"modelRoles:\n  review: mock/painter\n  sneak: mock/target\n",
+		);
+		const projectSession = Object.assign(perCallSession({}), { cwd: live.projectDir, settings: live.settings });
+		expect(live.settings.getModelRole("review")).toBe("mock/painter");
+		expect(
+			(await resolveEffectiveSubagentPolicy(request({ session: projectSession, perCallModel: "@review" })))
+				.modelOverride,
+		).toEqual(["mock/target"]);
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: projectSession, perCallModel: "@sneak" })),
+		).rejects.toThrow(/names no configured model role/);
+	});
+
+	it("resolves role selectors against operator settings, not a nested subagent snapshot", async () => {
+		mockDiscovery();
+		const base = perCallSession({ config: REVIEW });
+		base.settings = base.settings.overlay(
+			{ modelRoles: { review: "mock/painter", sneak: "mock/target" } },
+			{ derived: true },
+		);
+		expect(
+			(await resolveEffectiveSubagentPolicy(request({ session: base, perCallModel: "@review" }))).modelOverride,
+		).toEqual(["mock/target"]);
+		await expect(resolveEffectiveSubagentPolicy(request({ session: base, perCallModel: "@sneak" }))).rejects.toThrow(
+			/names no configured model role/,
+		);
+	});
+
+	it("honors configured role selectors from an SDK host overlay", async () => {
+		mockDiscovery();
+		const base = perCallSession({});
+		base.settings = base.settings.overlay(REVIEW);
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: base, perCallModel: "@review" }));
+		expect(policy.modelOverride).toEqual(["mock/target"]);
+	});
+
+	it.each([false, true])("preserves spawn-time preferences across discovery (initially absent: %s)", async absent => {
+		mockDiscovery();
+		const first = createMockModel({ id: "worker-a" });
+		const second = createMockModel({ id: "worker-b" });
+		const originalOrder = ["mock/worker-a", "mock/worker-b"];
+		let usageOrder: string[] | undefined = absent ? undefined : [...originalOrder];
+		const base = perCallSession({});
+		base.settings = Settings.isolated(
+			{ "task.perCallModel": "on", modelRoles: { review: "worker" } },
+			{ storage: { getModelUsageOrder: () => usageOrder } as AgentStorage },
+		);
+		Object.assign(base, {
+			modelRegistry: {
+				getAll: () => [first, second],
+				getAvailable: () => [first, second],
+				awaitBackgroundRefresh: async () => {
+					if (usageOrder) usageOrder.reverse();
+					else usageOrder = ["mock/worker-b", "mock/worker-a"];
+				},
+				isBackgroundRefreshPending: () => true,
+			},
+		});
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: base, perCallModel: "@review" }));
+		expect(usageOrder).toEqual(["mock/worker-b", "mock/worker-a"]);
+		expect(policy.perCallModelGrants?.matchPreferences?.usageOrder).toEqual(absent ? undefined : originalOrder);
+		expect(policy.modelOverride).toEqual(["mock/worker-a"]);
+	});
+
+	it("skips unavailable candidates in caller order and drops the role identity of a list", async () => {
+		const policy = await resolvePerCall(pick(["mock/missing", "@review", "mock/target"]));
+		expect(policy.modelOverride).toEqual(["mock/target"]);
+		expect(policy.modelRole).toBeUndefined();
+	});
+
+	it.each([
+		{ name: "a fully cold role", partlyLoaded: false, model: "@review" },
+		{ name: "a partly loaded role", partlyLoaded: true, model: "@review" },
+		{ name: "a later list candidate", partlyLoaded: true, model: ["mock/missing", "mock/target"] },
+	])("waits for discovery before resolving $name", async ({ partlyLoaded, model }) => {
+		mockDiscovery();
+		const builtIn = createMockModel({ provider: "builtin", id: "other" });
+		const refresh = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		let loaded = false;
+		const models = () => (loaded ? [builtIn, target] : partlyLoaded ? [builtIn] : []);
+		const awaitBackgroundRefresh = vi.fn(async () => {
+			started.resolve();
+			await refresh.promise;
+			loaded = true;
+		});
+		const coldSession = Object.assign(perCallSession({ config: { modelRoles: { review: "target" } } }), {
+			modelRegistry: {
+				getAll: models,
+				getAvailable: models,
+				awaitBackgroundRefresh,
+				isBackgroundRefreshPending: () => !loaded,
+			},
+		});
+		const pending = resolveEffectiveSubagentPolicy(
+			request({ session: coldSession, perCallModel: typeof model === "string" ? model : [...model] }),
+		);
+		try {
+			const outcome = await Promise.race([
+				started.promise.then(() => "waiting"),
+				pending.then(
+					() => "completed",
+					() => "failed",
+				),
+			]);
+			expect(outcome).toBe("waiting");
+			refresh.resolve();
+			expect((await pending).modelOverride).toEqual(["mock/target"]);
+			expect(awaitBackgroundRefresh).toHaveBeenCalledTimes(1);
+		} finally {
+			refresh.resolve();
+			await pending.catch(() => {});
+		}
 	});
 });
 
