@@ -10,6 +10,9 @@ import { signal } from "../../reactive";
 export interface MarkdownLook {
 	readonly colorful: boolean;
 	readonly mermaid: boolean;
+	readonly mermaidPaddingX?: number;
+	readonly mermaidPaddingY?: number;
+	readonly mermaidBoxBorderPadding?: number;
 	readonly linkUrls: boolean;
 	/** Draw code blocks (fenced and indented) as dashed hairlines instead of literal ``` rows (default off). */
 	readonly codeFrame?: boolean;
@@ -22,12 +25,15 @@ export function markdownLook(): MarkdownLook {
 	return look();
 }
 
-/** Set the host's Markdown look (`tui.colorfulMarkdown`, `tui.renderMermaid`, `tui.showLinkUrl`, `tui.codeFrame`). */
+/** Set the host's Markdown look, including Mermaid layout. */
 export function setMarkdownLook(next: MarkdownLook): void {
 	const current = look();
 	if (
 		current.colorful !== next.colorful ||
 		current.mermaid !== next.mermaid ||
+		current.mermaidPaddingX !== next.mermaidPaddingX ||
+		current.mermaidPaddingY !== next.mermaidPaddingY ||
+		current.mermaidBoxBorderPadding !== next.mermaidBoxBorderPadding ||
 		current.linkUrls !== next.linkUrls ||
 		(current.codeFrame ?? false) !== (next.codeFrame ?? false)
 	)

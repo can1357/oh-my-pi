@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hosts can set `mermaidPaddingX`, `mermaidPaddingY`, and `mermaidBoxBorderPadding` through `setMarkdownLook` to adjust diagram spacing ([#23309](https://github.com/can1357/oh-my-pi/pull/23309) by [@jacobpatton](https://github.com/jacobpatton)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

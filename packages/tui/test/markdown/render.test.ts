@@ -470,6 +470,24 @@ describe("hyperlinks", () => {
 describe("host look", () => {
 	afterEach(() => setMarkdownLook({ colorful: true, mermaid: true, linkUrls: true }));
 
+	it("refits cached Mermaid blocks and streaming prefixes when spacing changes", () => {
+		const source = "```mermaid\nflowchart TD\n  Start-->Stop\n```\n\nAfter";
+		const wide = () => plain(source, 40, { stream: true });
+		const narrow = () => plain(source, 12);
+		expect(wide()).toContain("│ Start ├────►│ Stop │");
+		expect(narrow()).toContain("│ Start │");
+
+		const look = { colorful: true, mermaid: true, linkUrls: true, mermaidBoxBorderPadding: 0 };
+		setMarkdownLook(look);
+		expect(wide()).toContain("│Start├────►│Stop│");
+		setMarkdownLook({ ...look, mermaidPaddingX: 2 });
+		expect(wide()).toContain("│Start├─►│Stop│");
+		expect(narrow().join("\n")).toContain("│\n   ▼");
+		setMarkdownLook({ ...look, mermaidPaddingX: 2, mermaidPaddingY: 1 });
+		expect(narrow().join("\n")).toContain("└──┬──┘\n   ▼\n┌─────┐");
+		expect(wide()).toContain("After");
+	});
+
 	it("renders with the host's linkUrls unless the caller sets it", () => {
 		setMarkdownLook({ colorful: true, mermaid: true, linkUrls: false });
 		expect(plain("[docs](https://e.com/d)", 80, { hyperlinks: true })).toEqual(["docs"]);

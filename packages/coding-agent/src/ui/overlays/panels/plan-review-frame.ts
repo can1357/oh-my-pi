@@ -5,7 +5,7 @@
  * model slider and the options, then the key hints, the note editor or the
  * note chooser. Also where clicks land (option, Contents and body rows).
  */
-import { markdownLook } from "@oh-my-pi/pi-tui/text/markdown/look";
+import { type MarkdownLook, markdownLook } from "@oh-my-pi/pi-tui/text/markdown/look";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/render";
 import { padTo, replaceTabs, truncate, truncateMiddle, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -79,16 +79,16 @@ const CHIP_TEXT = "\x1b[38;2;0;0;0m";
 const kRendered = Symbol("omp.planReview.sectionRows");
 
 interface ThemeWithRows {
-	[kRendered]?: Map<string, string[]>;
+	[kRendered]?: { look: MarkdownLook; rows: Map<string, string[]> };
 }
 
 /** A section's Markdown rows at `width` (a blank row closes a section that ends in a blank line). */
 export function sectionRows(raw: string, width: number, theme: Theme): string[] {
 	const holder = theme as Theme & ThemeWithRows;
-	holder[kRendered] ??= new Map();
-	const cache = holder[kRendered];
 	const look = markdownLook();
-	const key = `${width}\u0000${look.colorful}\u0000${look.mermaid}\u0000${look.codeFrame ?? false}\u0000${raw}`;
+	if (holder[kRendered]?.look !== look) holder[kRendered] = { look, rows: new Map() };
+	const cache = holder[kRendered].rows;
+	const key = `${width}\u0000${raw}`;
 	let rows = cache.get(key);
 	if (!rows) {
 		rows = renderMarkdown(raw, width, { theme, paddingX: 1 });

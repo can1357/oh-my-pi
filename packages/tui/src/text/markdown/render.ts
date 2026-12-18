@@ -1345,6 +1345,7 @@ const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
  */
 function blockKey(width: number, options: MarkdownOptions, links: string): string | undefined {
 	if (options.linkTarget || options.marks) return undefined;
+	const look = markdownLook();
 	return [
 		themeCacheId(options.theme),
 		width,
@@ -1355,6 +1356,9 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		drawsLinkUrls(options),
 		options.textSizing ?? false,
 		options.mermaid ?? true,
+		look.mermaidPaddingX,
+		look.mermaidPaddingY,
+		look.mermaidBoxBorderPadding,
 		options.codeFrame ?? false,
 		options.textStyle ?? "",
 		options.codeIndent ?? 2,
