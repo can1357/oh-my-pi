@@ -16,7 +16,11 @@ BLOCKING agents return inline.
 
 # Inputs
 - `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
+{% if defaultAgent %}
   - Omit only for the default (`{{defaultAgent}}`); NEVER name it.
+{% else %}
+  - Required: name one of the agents below.
+{% endif %}
 {% if scoutAvailable %}
   - Read-only research MUST use `scout` only when files unknown.
 {% endif %}

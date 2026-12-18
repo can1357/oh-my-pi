@@ -13,6 +13,8 @@ export interface EvalToolDescriptionOptions {
 	js?: boolean;
 	/** Parent spawn policy: `true`/omitted unrestricted, `false`/`""` hides `agent()`, a comma list sets the default. */
 	spawns?: boolean | string | null;
+	/** `task.disabledAgents`: never advertised as the `agent()` default. */
+	disabledAgents?: readonly string[];
 	/** Advertise auto-backgrounding of long-running cells in the tool prompt. */
 	timedPromotion?: boolean;
 	/** Advertise `@tool` / `tool(fn)` and the `tools` spawn option (`eval.tools.enabled`). */
@@ -43,7 +45,7 @@ export interface EvalToolDescriptionOptions {
 }
 
 export function evalTemplateContext(options: EvalToolDescriptionOptions) {
-	const spawnPolicy = resolveSpawnPolicy(options.spawns ?? true);
+	const spawnPolicy = resolveSpawnPolicy(options.spawns ?? true, options.disabledAgents);
 	const timeoutDefault = clampTimeout("eval", undefined, options.maxTimeout);
 	return {
 		py: options.py ?? true,

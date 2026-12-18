@@ -3,8 +3,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { MISSING_AGENT_ERROR } from "@oh-my-pi/pi-coding-agent/task/spawn-policy";
 import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { mockDiscovery, taskResult, taskSession, taskText, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
 
@@ -46,6 +49,12 @@ describe("task async preflight", () => {
 			params: { agent: "task", name: "Disallowed", task: "Work." },
 			spawns: "scout",
 			expectation: "Cannot spawn 'task'",
+		},
+		{
+			name: "Missing",
+			params: { name: "Missing", task: "Work." },
+			settings: { "task.disabledAgents": ["task"] },
+			expectation: MISSING_AGENT_ERROR,
 		},
 	])(
 		"returns $name policy errors before registering an async job",
@@ -105,6 +114,45 @@ describe("task async preflight", () => {
 		// A blank selector is absence: the task uses its configured model, not a per-call route.
 		expect(runSubprocess.mock.calls[0]?.[0]?.perCallModelGrants).toBeUndefined();
 	});
+
+	it.each([
+		{ spawns: undefined, before: "[task]", after: "[]" },
+		{ spawns: "task,reviewer", before: "[task]", after: "[reviewer]" },
+	])(
+		"defaults an agent-less call to an agent re-enabled on disk (spawns=$spawns)",
+		async ({ spawns, before, after }) => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reenabled-agent-"));
+			const agentDir = path.join(root, "agent");
+			const configPath = path.join(agentDir, "config.yml");
+			await Bun.write(configPath, `task:\n  disabledAgents: ${before}\n`);
+			const settings = await Settings.loadIsolated({ cwd: root, agentDir });
+			try {
+				mockDiscovery([
+					{ ...taskAgent, blocking: true },
+					{ ...testAgent("reviewer"), blocking: true },
+				]);
+				const runSubprocess = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("Reenabled"));
+				const tool = await TaskTool.create(
+					taskSession(undefined, {
+						cwd: root,
+						settings,
+						asyncJobManager: manager(),
+						getSessionSpawns: () => spawns,
+					}),
+				);
+				await Bun.write(configPath, `task:\n  disabledAgents: ${after}\n`);
+
+				const result = await tool.execute("reenabled", { name: "Reenabled", task: "Work." } as TaskParams);
+
+				expect(taskText(result)).not.toContain(MISSING_AGENT_ERROR);
+				expect(runSubprocess.mock.calls[0]?.[0]?.agent.name).toBe("task");
+			} finally {
+				settings.cancelPendingSaves();
+				AgentStorage.close();
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("names the searched agent directories, home-shortened, when the agent is unknown", async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-unknown-agent-"));
