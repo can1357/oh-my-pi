@@ -205,6 +205,16 @@ describe("RPC local handoff (live server)", () => {
 				requests: ["Fix the path resolver."],
 			});
 			expect(await request({ type: "get_entries", id: "after" })).toEqual({ ...before, id: "after" });
+
+			// A focus would be dropped by the local brief, so the combination is refused.
+			expect(
+				await request({ type: "handoff", id: "focus", local: true, customInstructions: "parser only" }),
+			).toMatchObject({
+				id: "focus",
+				command: "handoff",
+				success: false,
+				error: "Local handoff does not take custom instructions",
+			});
 		} finally {
 			await server.close();
 		}
