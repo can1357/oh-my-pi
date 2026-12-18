@@ -274,6 +274,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	// Keyboard negotiation.
 	#kittyFlags: number | null = null;
+	#initialKittyFlags = 0;
 	#modifyOtherKeys = false;
 	#win32Input = false;
 	// Modes enabled after DECRQM confirmed them, restored on stop.
@@ -804,7 +805,14 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#popRestoreSequence(): string {
 		let out = "";
-		if (this.#kittyFlags !== null) out += "\x1b[<u";
+		if (this.#kittyFlags !== null) {
+			out += "\x1b[<u";
+			// iTerm2 can keep the CSI-u key mapper after a pop. Reassert the parent's
+			// flags without popping another level or changing a multiplexer's keyboard mode.
+			if (this.#identity.id === "iterm2" && !insideMultiplexer(this.#env)) {
+				out += `\x1b[=${this.#initialKittyFlags};1u`;
+			}
+		}
 		if (this.#titlePushed) out += "\x1b[23;0t";
 		if (this.#unicodeVersionPushed) out += WEZTERM_UNICODE_POP;
 		return out;
@@ -1172,6 +1180,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		// stay on only when a parent program already enabled them.
 		const flags = (this.#conpty ? 1 : 5) | (reported & 2);
 		out += `\x1b[>${flags}u`;
+		this.#initialKittyFlags = reported;
 		this.#kittyFlags = flags;
 		this.#decoder.kitty = true;
 		this.#port.write(out);

@@ -87,7 +87,10 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 	process.on("SIGINT", () => interrupt(130));
 	process.on("SIGTERM", () => stop(143));
 	process.on("SIGHUP", () => stop(129));
-	if (process.platform !== "win32") process.on("SIGQUIT", () => interrupt(131));
+	if (process.platform !== "win32") {
+		process.removeAllListeners("SIGQUIT");
+		process.on("SIGQUIT", () => interrupt(131));
+	}
 
 	let status: number;
 	try {

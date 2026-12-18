@@ -191,6 +191,7 @@ describe("postmortem expected cleanup errors", () => {
 			await repeated.promise;`,
 		],
 		["SIGHUP", "SIGHUP", 129, ""],
+		["SIGQUIT", "SIGQUIT", 131, ""],
 	])("prints recovery commands once when %s stop the process", async (_name, signal, exitCode, beforeSave) => {
 		const result = await runProbe(`${SAVED_HINT}
 			postmortem.register("session", async () => {

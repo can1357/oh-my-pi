@@ -19,6 +19,7 @@ export enum Reason {
 	SIGINT = "sigint", // Ctrl-C or SIGINT
 	SIGTERM = "sigterm", // SIGTERM
 	SIGHUP = "sighup", // SIGHUP
+	SIGQUIT = "sigquit", // Ctrl-\ or SIGQUIT
 	UNCAUGHT_EXCEPTION = "uncaught_exception", // Fatal exception
 	UNHANDLED_REJECTION = "unhandled_rejection", // Unhandled promise rejection
 	MANUAL = "manual", // Manual cleanup (not triggered by process)
@@ -612,7 +613,7 @@ function removeEmbeddedRejectionListener(): void {
 
 /**
  * Register a synchronous recovery command to print when the process exits
- * through an uncaught exception, an unhandled rejection, SIGTERM, or SIGHUP.
+ * through an uncaught exception, an unhandled rejection, SIGTERM, SIGHUP, or SIGQUIT.
  *
  * Providers are read once cleanup finishes (or hits its deadline), so they
  * report what teardown left behind: a session it saved or one it dropped.
@@ -894,6 +895,11 @@ export function installProcessHandlers(): void {
 			// keeps its screen, so the resume command survives the death.
 			await exitAfterSignal(Reason.SIGHUP, "\n[Stopped by SIGHUP]", 129); // 128 + SIGHUP (1)
 		});
+	if (process.platform !== "win32") {
+		process.on("SIGQUIT", async () => {
+			await exitAfterSignal(Reason.SIGQUIT, "\n[Stopped by SIGQUIT]", 131); // 128 + SIGQUIT (3)
+		});
+	}
 }
 
 /** Controls when a registered cleanup callback participates in cleanup passes. */

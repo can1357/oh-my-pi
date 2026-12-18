@@ -247,6 +247,29 @@ describe("ProcessTerminalInput keyboard negotiation", () => {
 		expect(h.input.switchScreen(false)).toEqual({ before: "", after: "" });
 	});
 
+	it("restores iTerm2's original keyboard mode on each handoff without popping the parent's stack", async () => {
+		const h = begin({ env: { TERM_PROGRAM: "iTerm.app" } });
+		h.feed("\x1b[?0u", DA1, DA1, DA1);
+		h.input.stop();
+		expect(h.out()).toEndWith("\x1b[<u\x1b[=0;1u");
+
+		h.writes.length = 0;
+		const restart = h.input.start();
+		h.feed("\x1b[?3u", DA1, DA1, DA1);
+		await restart;
+		h.events.emit("exit");
+		expect(h.out()).toEndWith("\x1b[<u\x1b[=3;1u");
+		expect(h.out().match(/\x1b\[<u/g)).toHaveLength(1);
+		expect(h.input.restoreSequence({ idempotentOnly: true })).not.toContain("\x1b[<u");
+	});
+
+	it("leaves keyboard restoration to the multiplexer inside iTerm2", () => {
+		const h = begin({ env: { TERM_PROGRAM: "iTerm.app", ...TMUX } });
+		h.feed("\x1b[?0u", DA1, DA1, DA1);
+		h.input.stop();
+		expect(h.out()).toEndWith("\x1b[<u");
+	});
+
 	it("gives the writer per-screen kitty bytes and pops the single push on stop", async () => {
 		const h = begin();
 		h.feed("\x1b[?1u", DA1, DA1, DA1);

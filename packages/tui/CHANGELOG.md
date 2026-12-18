@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Restored the shell's keyboard mode on exit in iTerm2 so Ctrl+D sends EOF again ([#23117](https://github.com/can1357/oh-my-pi/issues/23117)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

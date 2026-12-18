@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- CLI processes now run terminal and session cleanup before exiting with status 131 on `SIGQUIT` ([#23117](https://github.com/can1357/oh-my-pi/issues/23117)).
+
 ## [19.8.1] - 2026-12-18
 
 ### Fixed
