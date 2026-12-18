@@ -5322,6 +5322,7 @@ function drawLegend(items: readonly LegendItem[], left: number, right: number, y
 		items.map(item => item.name),
 		MAX_LEGEND_CHARS,
 	);
+	const fitted: { name: string; label: string; labelX: number; y: number; part: number; room: number }[] = [];
 	let x = left;
 	items.forEach((item, at) => {
 		const fullWidth = legendItemWidth(item);
@@ -5334,9 +5335,35 @@ function drawLegend(items: readonly LegendItem[], left: number, right: number, y
 		tones.forEach((tone, slot) => parts.push(dot(x + 13 + slot * 9, y, 4, tone, item.opacity)));
 		const labelX = x + 12 + 9 * tones.length;
 		const label = fitMiddleText(labels[at]!, right - labelX, TICK_SIZE);
+		const part = parts.length;
 		parts.push(text(labelX, y, label, { size: TICK_SIZE, fill: "muted" }));
+		fitted.push({ name: item.name, label, labelX, y, part, room: right - labelX });
 		x += 12 + 9 * tones.length + measure(label, TICK_SIZE) + 16;
 	});
+	const collisions = new Map<string, typeof fitted>();
+	for (const entry of fitted) {
+		const group = collisions.get(entry.label) ?? [];
+		group.push(entry);
+		collisions.set(entry.label, group);
+	}
+	for (const group of collisions.values()) {
+		if (group.length < 2 || new Set(group.map(entry => entry.name)).size < 2) continue;
+		const names = group.map(entry => entry.name);
+		const replacements = group.map((entry, at) => fitDifferingMiddle(names, at, entry.room, TICK_SIZE));
+		if (
+			new Set(replacements).size !== replacements.length ||
+			replacements.some(
+				(label, at) =>
+					isBlankLabel(label) ||
+					measure(label, TICK_SIZE) > group[at]!.room ||
+					measure(label, TICK_SIZE) > measure(group[at]!.label, TICK_SIZE),
+			)
+		)
+			throw new RangeError("Chart width leaves distinct legend identifiers indistinguishable");
+		group.forEach((entry, at) => {
+			parts[entry.part] = text(entry.labelX, entry.y, replacements[at]!, { size: TICK_SIZE, fill: "muted" });
+		});
+	}
 	return { height: y + 8, body: parts.join("") };
 }
 
@@ -5927,6 +5954,7 @@ function fitRowName(name: string, width: number, size: number): string {
 function fitCategoryText(name: string, width: number, size: number): string {
 	if (width <= 0) return "";
 	const fitted = fitText(name, width, size);
+	if (name.trim() && fitted.replaceAll("…", "").trim().length < 2) return "";
 	return measure(fitted, size) <= width ? fitted : width >= size ? "…" : "";
 }
 
@@ -6195,7 +6223,36 @@ function fitMiddleText(content: string, width: number, size: number): string {
 		} else high = mid - 1;
 	}
 	const middle = clipMiddle(content, best);
-	return measure(middle, size) <= width ? middle : fitText(content, width, size);
+	const fitted = measure(middle, size) <= width ? middle : fitText(content, width, size);
+	return width > 0 && !isBlankLabel(fitted) ? fitted : "";
+}
+
+/** Keep the differing segment of same-affix identifiers, eliding the shared context on both sides. */
+function fitDifferingMiddle(names: readonly string[], at: number, width: number, size: number): string {
+	const name = names[at]!;
+	let prefix = name.length;
+	let suffix = name.length;
+	for (const [index, other] of names.entries()) {
+		if (index === at) continue;
+		let lead = 0;
+		while (lead < name.length && lead < other.length && name[lead] === other[lead]) lead++;
+		prefix = Math.min(prefix, lead);
+		let tail = 0;
+		while (
+			tail < name.length - lead &&
+			tail < other.length - lead &&
+			name[name.length - 1 - tail] === other[other.length - 1 - tail]
+		)
+			tail++;
+		suffix = Math.min(suffix, tail);
+	}
+	const open = name.lastIndexOf("{", prefix);
+	const close = name.indexOf("}", name.length - suffix);
+	const start = open >= 0 ? open : prefix;
+	const end = close >= name.length - suffix ? close + 1 : name.length - suffix;
+	const differing = name.slice(start, end);
+	const middle = fitMiddleText(differing, width - measure("……", size), size);
+	return `…${middle}…`;
 }
 
 function token(name: string): string {

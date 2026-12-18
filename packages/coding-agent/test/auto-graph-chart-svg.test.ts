@@ -1077,6 +1077,55 @@ describe("chart width", () => {
 		}
 	});
 
+	it("keeps same-affix grouped legend identifiers distinct at the minimum viewport", () => {
+		const prefix = "本番環境の正常要求数測定値";
+		const suffix = "ワーカープール診断情報集計";
+		const oldName = `${prefix}{旧方式}${suffix}`;
+		const newName = `${prefix}{新方式}${suffix}`;
+		const table = analyzeTable(
+			["Worker", oldName, newName],
+			[
+				["Alpha", "10", "11"],
+				["Bravo", "20", "21"],
+				["Charlie", "30", "31"],
+				["Delta", "40", "41"],
+				["Echo", "50", "51"],
+				["Foxtrot", "60", "61"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("grouped");
+		const spec = buildChart(table, plan)!;
+		const wide = renderChartSvg(spec, { width: 720 });
+		expect(wide).toContain(`>${oldName}</text>`);
+		expect(wide).toContain(`>${newName}</text>`);
+		const svg = renderChartSvg(spec, { width: 320 });
+		const shown = [...svg.matchAll(/<text ([^>]*)>(本番環境[^<]*|…[^<]*)<\/text>/g)]
+			.filter(([, attrs]) => attrs!.includes('fill="var(--muted)"') && attrs!.includes('font-size="11"'))
+			.map(([, , content]) => content!);
+		expect(shown).toHaveLength(2);
+		expect(new Set(shown).size).toBe(2);
+		expect(shown.some(name => name.includes("旧方式"))).toBe(true);
+		expect(shown.some(name => name.includes("新方式"))).toBe(true);
+	});
+
+	it("rejects a status table whose value heading has no usable middle-fit budget", () => {
+		const table = analyzeTable(
+			["Service", "OS", "IO", "Latency"],
+			[
+				["Western", "**ok**", "FAIL", "100 ms"],
+				["iPhone", "FAIL", "ok", "200 ms"],
+				["Bravo", "ok", "FAIL", "300 ms"],
+				["Charlie", "FAIL", "ok", "400 ms"],
+				["Delta", "ok", "FAIL", "500 ms"],
+				["Echo", "FAIL", "ok", "600 ms"],
+			],
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		expect(spec.matrix).toHaveLength(2);
+		expect(() => renderChartSvg(spec, { width: 366 })).toThrow(RangeError);
+	});
+
 	it("draws the default width unless one is asked for, and keeps none past its call", () => {
 		const first = charts["grouped bars"]!();
 		expect(first).toContain('width="720" height="');
