@@ -8,7 +8,8 @@ import { getEnvApiKey } from "@oh-my-pi/pi-ai";
 import type { AgentStorageApi } from "../session/agent-storage";
 import { findCredential } from "./search/providers/utils";
 
-const FIRECRAWL_DEFAULT_BASE_URL = "https://api.firecrawl.dev/v2";
+/** The hosted Firecrawl API base. The Developer Index is hosted-only: a curated content index a self-hosted scrape server does not serve. */
+export const FIRECRAWL_DEFAULT_BASE_URL = "https://api.firecrawl.dev/v2";
 
 /** Self-hosted Firecrawl base URL from `FIRECRAWL_BASE_URL` (or its `FIRECRAWL_API_URL` alias), if configured. */
 export function configuredFirecrawlBaseUrl(): string | undefined {

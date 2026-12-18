@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the keyless `web/firecrawl-dev` search engine model for Firecrawl's Developer Index ([#21342](https://github.com/can1357/oh-my-pi/pull/21342) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass
