@@ -2680,6 +2680,8 @@ type SessionState struct {
 	AutoCompactionEnabled bool     `json:"autoCompactionEnabled"`
 	FastModeEnabled       bool     `json:"fastModeEnabled"`
 	FastModeActive        bool     `json:"fastModeActive"`
+	// Plan mode is on; `/plan on` and `/plan off` switch it.
+	PlanModeEnabled bool `json:"planModeEnabled"`
 	// Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
 	FastModeSupported *bool `json:"fastModeSupported,omitempty"`
 	// Larger context windows are on (`/extended-context`).
@@ -2738,6 +2740,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
+	d.defaulted("planModeEnabled", &out.PlanModeEnabled, `false`)
 	d.optional("fastModeSupported", &out.FastModeSupported)
 	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
 	d.defaulted("computerActive", &out.ComputerActive, `false`)
@@ -6168,7 +6171,9 @@ type SelectUiRequest struct {
 	ToolCallID *string `json:"toolCallId,omitempty"`
 	// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
 	ParentToolCallID *string `json:"parentToolCallId,omitempty"`
-	Timeout          *int64  `json:"timeout,omitempty"`
+	// Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.
+	PlanFilePath *string `json:"planFilePath,omitempty"`
+	Timeout      *int64  `json:"timeout,omitempty"`
 }
 
 func (v *SelectUiRequest) UnmarshalJSON(data []byte) error {
@@ -6191,6 +6196,7 @@ func (v *SelectUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("approval", &out.Approval)
 	d.optional("toolCallId", &out.ToolCallID)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
+	d.optional("planFilePath", &out.PlanFilePath)
 	d.optional("timeout", &out.Timeout)
 	if d.err != nil {
 		return d.err

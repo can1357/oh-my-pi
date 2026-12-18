@@ -102,6 +102,7 @@ import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
+import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
@@ -1815,6 +1816,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const sessionEvents = new RpcSessionEventForwarder(output);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
+	// Plan approvals are approval-flagged selects that name the plan file, so the host can open it.
+	const planController = new RpcPlanController(session, (request, signal) =>
+		requestRpcDialog(
+			pendingExtensionRequests,
+			output,
+			{ signal },
+			undefined,
+			{ method: "select", approval: true, ...request },
+			response => parseValueDialogResponse(response, undefined),
+		),
+	);
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
@@ -2325,6 +2337,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}
 							: undefined,
 						signal: builtinAbort.signal,
+						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
+						setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2732,6 +2746,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					},
 					todoPhases: session.getTodoPhases(),
 					fastModeEnabled: session.isFastModeEnabled(),
+					planModeEnabled: session.getPlanModeState()?.enabled === true,
 					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
 					fastModeActive: session.isFastModeActive(),
 					fastModeSupported: session.isFastModeSupported(),

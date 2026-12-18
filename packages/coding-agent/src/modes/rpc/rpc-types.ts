@@ -218,6 +218,8 @@ export interface RpcSessionState {
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
+	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
+	planModeEnabled: boolean;
 	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
 	fastModeSupported?: boolean;
 	/** Larger context windows are on (`/extended-context`). */
@@ -873,6 +875,8 @@ export type RpcExtensionUIRequest =
 			toolCallId?: string;
 			/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
 			parentToolCallId?: string;
+			/** Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise. */
+			planFilePath?: string;
 			timeout?: number;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }

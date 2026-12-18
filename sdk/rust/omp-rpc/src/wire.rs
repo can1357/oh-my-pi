@@ -3292,6 +3292,9 @@ pub struct SessionState {
 	pub fast_mode_enabled: bool,
 	#[serde(rename = "fastModeActive", default = "default_session_state_fast_mode_active")]
 	pub fast_mode_active: bool,
+	/// Plan mode is on; `/plan on` and `/plan off` switch it.
+	#[serde(rename = "planModeEnabled", default = "default_session_state_plan_mode_enabled")]
+	pub plan_mode_enabled: bool,
 	/// Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.
 	#[serde(rename = "fastModeSupported", default, skip_serializing_if = "Option::is_none")]
 	pub fast_mode_supported: Option<bool>,
@@ -4913,6 +4916,9 @@ pub struct SelectUiRequest {
 	/// On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
+	/// Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.
+	#[serde(rename = "planFilePath", default, skip_serializing_if = "Option::is_none")]
+	pub plan_file_path: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
 }
@@ -6580,6 +6586,10 @@ fn default_session_state_fast_mode_enabled() -> bool {
 }
 
 fn default_session_state_fast_mode_active() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_plan_mode_enabled() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
