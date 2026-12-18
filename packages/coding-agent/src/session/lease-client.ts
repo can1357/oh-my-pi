@@ -94,9 +94,7 @@ class LeaseBridge {
 			if (lease.client !== this) continue;
 			lease.lost = true;
 			lease.client = undefined;
-			if (!lease.share || !lease.key.startsWith("session:") || lease.rawHolders > 0) {
-				watchOffline(lease, this.endpoint);
-			}
+			watchOffline(lease, this.endpoint);
 		}
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
@@ -194,6 +192,8 @@ interface HeldLease {
 	share: boolean;
 	refs: number;
 	rawHolders: number;
+	fileValidation?: Set<string>;
+	sessionFiles?: Set<string>;
 	error?: Error;
 }
 const heldKeys = new Map<string, HeldLease>();
@@ -233,6 +233,7 @@ function enrollOffline(client: LeaseBridge): void {
 			} else {
 				lease.client = client;
 				lease.lost = false;
+				lease.fileValidation = lease.session !== undefined ? new Set(lease.sessionFiles) : undefined;
 			}
 		} catch (error) {
 			// The connection went away mid-pass: nothing was refused, so the next bridge retries.
@@ -257,6 +258,7 @@ function enrollLease(client: LeaseBridge, lease: HeldLease): void {
 		} else {
 			lease.client = client;
 			lease.lost = false;
+			lease.fileValidation = lease.session !== undefined ? new Set(lease.sessionFiles) : undefined;
 		}
 	} catch (error) {
 		if (client.lost) return;
@@ -317,6 +319,11 @@ export function claimLease(
 	let held = heldKeys.get(key);
 	if (held) {
 		if (!share || !held.share || held.profile !== profile || held.contested) return null;
+		if (session) {
+			held.sessionFiles ??= new Set();
+			held.sessionFiles.add(session.file);
+			held.fileValidation?.add(session.file);
+		}
 		recoverLost(held);
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
@@ -327,12 +334,26 @@ export function claimLease(
 		assertProfile(profile);
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		if (granted === false) return null;
-		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
+		held = {
+			key,
+			profile,
+			session,
+			client: granted === true ? client : undefined,
+			refs: 1,
+			rawHolders: 0,
+			share,
+			sessionFiles: session ? new Set([session.file]) : undefined,
+		};
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
 	}
 	const raw = session !== undefined && !managed;
-	if (raw) held.rawHolders++;
+	if (raw) {
+		held.rawHolders++;
+		if (!held.client && !held.error && !held.contested && !offline.has(held)) {
+			watchOffline(held, daemonTarget().endpoint);
+		}
+	}
 	const claim = held;
 	let released = false;
 	return {
@@ -374,6 +395,9 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 	}
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
 	held.session = session;
+	held.sessionFiles ??= new Set();
+	held.sessionFiles.add(session.file);
+	held.fileValidation?.add(session.file);
 }
 
 /** This realm holds the session key as a writer, even while its daemon connection is offline. */
@@ -386,7 +410,7 @@ export function localLeaseBinding(profile: string, key: string): "live" | "enrol
 	const lease = heldKeys.get(key);
 	if (!lease || lease.profile !== profile || !lease.share || lease.error || lease.contested) return "lost";
 	recoverLost(lease);
-	if (lease.client) return "live";
+	if (lease.client) return lease.fileValidation ? "enrolled" : "live";
 	const client = bridge();
 	if (!client) return "offline";
 	if (lease.lost) enrollLease(client, lease);
@@ -394,6 +418,26 @@ export function localLeaseBinding(profile: string, key: string): "live" | "enrol
 	if (lease.error || lease.contested) return "lost";
 	if (lease.client) return "enrolled";
 	return "offline";
+}
+
+/** A daemon-held claim whose reconnect is still unconfirmed; unlike an initially offline local claim, it cannot authorize relocation. */
+export function localLeaseReconnecting(profile: string, key: string): boolean {
+	const lease = heldKeys.get(key);
+	return (
+		lease?.profile === profile &&
+		lease.lost === true &&
+		lease.client === undefined &&
+		!lease.error &&
+		!lease.contested
+	);
+}
+
+/** The journal at a re-enrolled session claim's path still belongs to that session. */
+export function sessionLeaseFileVerified(profile: string, key: string, file: string): void {
+	const lease = heldKeys.get(key);
+	if (lease?.profile !== profile) return;
+	lease.fileValidation?.delete(file);
+	if (lease.fileValidation?.size === 0) lease.fileValidation = undefined;
 }
 
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {

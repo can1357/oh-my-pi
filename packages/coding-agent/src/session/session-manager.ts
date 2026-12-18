@@ -1444,9 +1444,11 @@ export class SessionManager {
 	 * once rename has landed (source gone). Never recreates a vacated source.
 	 * `null` outside an active relocation.
 	 */
-	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
+	#sessionFileRelocating: { source: string; dest: string; completion: Promise<void>; atDestination?: boolean } | null =
+		null;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
+	#authoritativeRepairs = 0;
 
 	#artifactManager: ArtifactManager | null = null;
 	#artifactManagerLocalRoot: string | null = null;
@@ -1704,16 +1706,14 @@ export class SessionManager {
 	 * session.
 	 */
 	#continuationReason(): SessionPersistenceNotice["reason"] | undefined {
+		if (this.#sessionFileRelocating) return undefined;
+		return this.#ownershipLossReason();
+	}
+
+	/** Ownership loss independent of relocation policy; atomic commit guards must never suppress it. */
+	#ownershipLossReason(): SessionPersistenceNotice["reason"] | undefined {
 		const sessionFile = this.#sessionFile;
-		if (
-			this.#released ||
-			this.#sessionFileRelocating ||
-			!this.#persist ||
-			!sessionFile ||
-			!this.#storage.claimSession
-		) {
-			return undefined;
-		}
+		if (this.#released || !this.#persist || !sessionFile || !this.#storage.claimSession) return undefined;
 		this.#claimSession();
 		const claim = this.#sessionClaim;
 		if (!claim || claim.sessionId !== this.#sessionId) return undefined;
@@ -1991,6 +1991,15 @@ export class SessionManager {
 	}
 
 	async #authoritativelyRewriteCurrentStateLocked(operationError: Error): Promise<void> {
+		this.#authoritativeRepairs++;
+		try {
+			await this.#authoritativelyRewriteCurrentStateCounted(operationError);
+		} finally {
+			this.#authoritativeRepairs--;
+		}
+	}
+
+	async #authoritativelyRewriteCurrentStateCounted(operationError: Error): Promise<void> {
 		if (this.#released) {
 			// Terminal seal: repair would reset the disk tail (escaping the
 			// close() serialization) and atomically publish #serializeBody() — after
@@ -2086,10 +2095,14 @@ export class SessionManager {
 		const target = continuation !== undefined ? this.#moveOffSessionFile(continuation) : sessionFile;
 		const body = this.#serializeBody();
 		let ownershipBlocked = false;
+		let publicationBlocked = false;
 		const guardedCommit = () => {
 			if (commitGuard && !commitGuard()) return false;
-			if (target !== this.#sessionFile) return true;
-			if (this.#continuationReason() === undefined) return true;
+			if (target !== this.#sessionFile) {
+				publicationBlocked = true;
+				return false;
+			}
+			if (this.#ownershipLossReason() === undefined) return true;
 			ownershipBlocked = true;
 			return false;
 		};
@@ -2119,8 +2132,30 @@ export class SessionManager {
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
+		if (publicationBlocked) {
+			const relocating = this.#sessionFileRelocating;
+			if (relocating) {
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				await relocating.completion;
+			}
+			const current = this.#sessionFile;
+			if (!current)
+				throw this.#latchIndeterminate(operationError, [new Error("Session file disappeared during repair.")]);
+			return this.#publishAuthoritativeBody(current, operationError, commitGuard, recoveries);
+		}
 		if (ownershipBlocked) {
-			const lostContinuation = this.#continuationReason();
+			const relocating = this.#sessionFileRelocating;
+			if (relocating) {
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				await relocating.completion;
+				const current = this.#sessionFile;
+				if (!current)
+					throw this.#latchIndeterminate(operationError, [new Error("Session file disappeared during repair.")]);
+				return this.#publishAuthoritativeBody(current, operationError, commitGuard, recoveries);
+			}
+			const lostContinuation = this.#ownershipLossReason();
 			if (lostContinuation === undefined)
 				throw this.#latchIndeterminate(operationError, [
 					new Error("Session ownership became indeterminate during repair."),
@@ -2264,9 +2299,9 @@ export class SessionManager {
 	#liveRelocationWritePath(): string | null {
 		const relocating = this.#sessionFileRelocating;
 		if (!relocating) return null;
-		if (relocating.copying && this.#storage.existsSync(relocating.source)) return relocating.source;
-		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
+		if (relocating.atDestination) return relocating.dest;
 		if (this.#storage.existsSync(relocating.source)) return relocating.source;
+		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
 		// Rename in flight with neither path visible (rare cross-device edge):
 		// fall back to destination so we do not recreate a vacated source.
 		return relocating.dest;
@@ -2288,8 +2323,15 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
-			const continuation = this.#continuationReason();
-			if (continuation !== undefined) targetPath = this.#moveOffSessionFile(continuation);
+			const ownershipLoss = this.#ownershipLossReason();
+			if (ownershipLoss !== undefined) {
+				if (this.#sessionFileRelocating) {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					return;
+				}
+				targetPath = this.#moveOffSessionFile(ownershipLoss);
+			}
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
@@ -2435,7 +2477,7 @@ export class SessionManager {
 					expectedSize: this.#expectedDiskSize,
 					commitGuard: () => {
 						if (this.#released || this.#diskEpoch !== epoch) return false;
-						if (this.#continuationReason() === undefined) return true;
+						if (this.#ownershipLossReason() === undefined) return true;
 						ownershipBlocked = true;
 						return false;
 					},
@@ -2471,6 +2513,11 @@ export class SessionManager {
 					return false;
 				}
 				if (ownershipBlocked) {
+					if (this.#sessionFileRelocating) {
+						this.#fileIsCurrent = false;
+						this.#rewriteRequired = true;
+						return false;
+					}
 					const lostContinuation = this.#continuationReason();
 					if (lostContinuation === undefined) return false;
 					this.#moveOffSessionFile(lostContinuation);
@@ -3626,20 +3673,50 @@ export class SessionManager {
 				);
 			}
 		};
+		const assertSourceOwnership = (source: string): void => {
+			if (!this.#storage.claimSession) return;
+			this.#claimSession();
+			const onDisk = readSessionHeaderIdSync(source);
+			if (onDisk !== undefined && onDisk !== this.#sessionId) {
+				throw new SessionMoveRefusedError(
+					`Cannot move session "${source}": the file now holds a different session. Nothing was moved.`,
+				);
+			}
+			if (
+				this.#sessionClaim?.release === undefined ||
+				this.#sessionClaim.sessionId !== this.#sessionId ||
+				this.#sessionClaim.lost ||
+				this.#storage.hasSessionClaim?.(this.#sessionId, source, { requireConfirmed: true }) === false
+			) {
+				throw new SessionMoveRefusedError(
+					`Cannot move session "${source}": another live omp process writes it. Nothing was moved.`,
+				);
+			}
+		};
+		const assertMoveOwnership = (source: string, dest: string): void => {
+			assertSourceOwnership(source);
+			if (
+				destination &&
+				this.#storage.hasSessionClaim?.(destination.id, dest, { requireConfirmed: true }) === false
+			) {
+				throw new SessionMoveRefusedError(
+					`Cannot move session to "${dest}": another live omp process writes the session there. Nothing was moved.`,
+				);
+			}
+		};
+		const assertRollbackDestinationIsOurs = (file: string): void => {
+			const id = readSessionHeaderIdSync(file);
+			if (id !== undefined && id !== this.#sessionId) {
+				throw new SessionMoveRefusedError(
+					`Cannot roll back session "${file}": the file now holds a different session. The moved journal was left in place.`,
+				);
+			}
+		};
 		if (this.#persist && this.#sessionFile && this.#storage.claimSession) {
 			// Every persisted move rewrites the journal (at least its header cwd),
 			// even when the path stays the same.
 			await assertSourceIsOurs(this.#sessionFile);
-			this.#claimSession();
-			if (
-				this.#sessionClaim?.release === undefined ||
-				this.#sessionClaim.sessionId !== this.#sessionId ||
-				this.#sessionClaim.lost
-			) {
-				throw new SessionMoveRefusedError(
-					`Cannot move session "${this.#sessionFile}": another live omp process writes it. Nothing was moved.`,
-				);
-			}
+			assertMoveOwnership(this.#sessionFile, expectedSessionFile ?? this.#sessionFile);
 			if (expectedSessionFile && path.resolve(this.#sessionFile) !== path.resolve(expectedSessionFile)) {
 				await claimDestination(expectedSessionFile);
 			}
@@ -3657,6 +3734,11 @@ export class SessionManager {
 		}
 
 		let sessionFileExisted = false;
+		const relocationCompletion = Promise.withResolvers<void>();
+		const finishRelocation = () => {
+			this.#sessionFileRelocating = null;
+			relocationCompletion.resolve();
+		};
 		// Track source+dest for concurrent completed appends during relocation
 		// (see `#sessionFileRelocating`). Existence of either path decides the
 		// live write target — not a `#diskEpoch` bump, which would cancel any
@@ -3665,7 +3747,7 @@ export class SessionManager {
 		if (this.#persist && this.#sessionFile) {
 			const source = this.#sessionFile;
 			const dest = path.join(nextSessionDir, path.basename(source));
-			this.#sessionFileRelocating = { source, dest };
+			this.#sessionFileRelocating = { source, dest, completion: relocationCompletion.promise };
 		}
 
 		try {
@@ -3689,28 +3771,31 @@ export class SessionManager {
 
 				try {
 					if (sessionFileExisted && sessionPathChanged) {
-						// The drain awaited: re-check that both paths still hold the
-						// sessions we checked, and that this process still owns the source lease.
-						this.#claimSession();
-						if (
-							this.#sessionClaim?.release === undefined ||
-							this.#sessionClaim.sessionId !== this.#sessionId ||
-							this.#sessionClaim.lost
-						) {
-							throw new SessionMoveRefusedError(
-								`Cannot move session "${oldSessionFile}": another live omp process writes it. Nothing was moved.`,
-							);
-						}
+						// The drain and header reads awaited: revalidate both leases synchronously
+						// immediately before the rename, with no yielding check left between them.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
+						assertMoveOwnership(oldSessionFile, newSessionFile);
 						try {
-							await fs.promises.rename(oldSessionFile, newSessionFile);
+							fs.renameSync(oldSessionFile, newSessionFile);
 						} catch (error) {
 							if (!isFsError(error) || error.code !== "EXDEV") throw error;
-							if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
-							await moveFileAcrossDevices(oldSessionFile, newSessionFile);
+							await moveFileAcrossDevices(oldSessionFile, newSessionFile, {
+								commitGuard: () => {
+									assertMoveOwnership(oldSessionFile, newSessionFile);
+									return true;
+								},
+								published: () => {
+									this.#sessionFile = newSessionFile;
+									if (this.#sessionFileRelocating) this.#sessionFileRelocating.atDestination = true;
+								},
+							});
 						}
 						sessionMoved = true;
+						// The renamed journal is authoritative immediately: ownership checks,
+						// concurrent writes, and rollback must not keep validating the vacated source.
+						this.#sessionFile = newSessionFile;
+						if (this.#sessionFileRelocating) this.#sessionFileRelocating.atDestination = true;
 					}
 
 					if (artifactPathChanged) {
@@ -3740,12 +3825,26 @@ export class SessionManager {
 
 					if (sessionMoved) {
 						try {
+							assertSourceOwnership(newSessionFile);
+							assertRollbackDestinationIsOurs(oldSessionFile);
 							try {
-								await fs.promises.rename(newSessionFile, oldSessionFile);
+								fs.renameSync(newSessionFile, oldSessionFile);
 							} catch (error) {
 								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+								await moveFileAcrossDevices(newSessionFile, oldSessionFile, {
+									commitGuard: () => {
+										assertSourceOwnership(newSessionFile);
+										assertRollbackDestinationIsOurs(oldSessionFile);
+										return true;
+									},
+									published: () => {
+										this.#sessionFile = oldSessionFile;
+										if (this.#sessionFileRelocating) this.#sessionFileRelocating.atDestination = false;
+									},
+								});
 							}
+							this.#sessionFile = oldSessionFile;
+							if (this.#sessionFileRelocating) this.#sessionFileRelocating.atDestination = false;
 						} catch (rollbackErr) {
 							throw new Error(
 								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
@@ -3772,7 +3871,7 @@ export class SessionManager {
 				this.#artifactManager = null;
 				this.#artifactManagerLocalRoot = null;
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
-				this.#sessionFileRelocating = null;
+				finishRelocation();
 			}
 
 			this.#cwd = resolvedCwd;
@@ -3798,25 +3897,33 @@ export class SessionManager {
 					this.#additionalDirectories.length > 0 ? this.#additionalDirectories : undefined;
 			}
 
-			// Rewrite at the new location when the file already existed (update cwd) or
-			// there is in-memory output worth materializing; otherwise stay lazy.
+			// Rewrite at the new location when the file already existed (update cwd),
+			// output must materialize, or relocation blocked a queued write; otherwise stay lazy.
 			const hasAssistant = this.#historyContainsAssistantMessage();
-			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
+			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant || this.#rewriteRequired)) {
 				this.#forceFileCreation = true;
 				await this.#rewriteAtomically();
 			}
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		} catch (error) {
-			try {
-				this.#updateOwner(this.#sessionFile, this.#cwd, this.#additionalDirectories);
-			} catch (restoreError) {
-				this.#moveWriter.failClosed();
-				throw new AggregateError([error, restoreError], "Cannot restore the journal owner's location");
+			if (this.#sessionClaim?.release) this.#claimSession();
+			const ownerRetained = this.#sessionClaim?.release !== undefined && !this.#sessionClaim.lost;
+			if (ownerRetained) {
+				try {
+					this.#updateOwner(this.#sessionFile, this.#cwd, this.#additionalDirectories);
+				} catch (restoreError) {
+					this.#moveWriter.failClosed();
+					throw new AggregateError([error, restoreError], "Cannot restore the journal owner's location");
+				}
+			}
+			finishRelocation();
+			if (this.#rewriteRequired && this.#persist && this.#sessionFile && this.#authoritativeRepairs === 0) {
+				this.#rewriteSynchronously();
 			}
 			throw error;
 		} finally {
-			this.#sessionFileRelocating = null;
+			finishRelocation();
 			// The destination is ours or untouched now.
 			destination?.release();
 		}
@@ -4096,12 +4203,16 @@ export class SessionManager {
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
-		// Closing gives up this process's ownership claims, those that switches in flight hold
-		// included; a later write reclaims the session.
-		SessionManager.#giveUpClaim(this.#sessionClaim);
-		this.#sessionClaim = undefined;
-		for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
-		this.#switchClaims.clear();
+		// Keep ownership while queued writes settle so their commit guards cannot
+		// accidentally take a fresh claim; release every claim when close returns.
+		using _claims = {
+			[Symbol.dispose]: () => {
+				SessionManager.#giveUpClaim(this.#sessionClaim);
+				this.#sessionClaim = undefined;
+				for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
+				this.#switchClaims.clear();
+			},
+		};
 		// A prior `flushSync` can self-conflict with this manager's own
 		// unconfirmed deferred publish; drain despite the latch so that
 		// publish can still confirm before we give up on the transcript.

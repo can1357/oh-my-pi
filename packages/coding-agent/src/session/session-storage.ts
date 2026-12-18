@@ -12,8 +12,10 @@ import {
 	claimLease,
 	type LeaseHandle,
 	localLeaseBinding,
+	localLeaseReconnecting,
 	localLeaseHeld,
 	probeSessionLeases,
+	sessionLeaseFileVerified,
 	updateSessionOwner,
 } from "./lease-client";
 export {
@@ -275,9 +277,12 @@ export interface SessionStorage {
 	 * Whether this realm still holds `sessionId`'s claim at `sessionPath` (see
 	 * `claimSession`), re-enrolling a lost lease when a daemon is reachable;
 	 * `false` when enrollment fails or when an offline lease's journal names
-	 * another session.
+	 * another session. With `requireConfirmed`, a lease disconnected from its
+	 * daemon is not ownership until enrollment confirms it again; a lease that
+	 * was offline from the start still counts because its first enrollment was
+	 * attempted synchronously above.
 	 */
-	hasSessionClaim?(sessionId: string, sessionPath: string): boolean;
+	hasSessionClaim?(sessionId: string, sessionPath: string, options?: { requireConfirmed?: boolean }): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -1126,13 +1131,17 @@ export class FileSessionStorage implements SessionStorage {
 		return lease?.release ?? null;
 	}
 
-	hasSessionClaim(sessionId: string, sessionPath: string): boolean {
+	hasSessionClaim(sessionId: string, sessionPath: string, options?: { requireConfirmed?: boolean }): boolean {
 		const profile = this.profile ?? getSessionsDir();
-		const binding = localLeaseBinding(profile, `session:${sessionId}`);
+		const key = `session:${sessionId}`;
+		const binding = localLeaseBinding(profile, key);
 		if (binding === "lost") return false;
+		if (options?.requireConfirmed && binding === "offline" && localLeaseReconnecting(profile, key)) return false;
 		if (binding === "live") return true;
 		const onDisk = readSessionHeaderIdSync(sessionPath);
-		return onDisk === undefined || onDisk === sessionId;
+		const matches = onDisk === undefined || onDisk === sessionId;
+		if (matches && binding === "enrolled") sessionLeaseFileVerified(profile, key, sessionPath);
+		return matches;
 	}
 
 	updateSessionOwner(

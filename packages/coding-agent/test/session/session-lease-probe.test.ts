@@ -14,6 +14,7 @@ import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
 import { localLeaseBinding } from "../../src/session/lease-client";
+import type { SessionEntry } from "../../src/session/session-entries";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
@@ -107,6 +108,19 @@ async function waitForLeaseDisconnection(id: string): Promise<void> {
 		const binding = localLeaseBinding(getSessionsDir(), `session:${id}`);
 		return binding === "offline" || binding === "lost";
 	}, "lease connection loss");
+}
+
+function userMessagesInJournal(file: string): string[] {
+	return fs
+		.readFileSync(file, "utf8")
+		.split("\n")
+		.filter(line => line.trim().length > 0)
+		.flatMap(line => {
+			const entry = JSON.parse(line) as SessionEntry;
+			return entry.type === "message" && entry.message.role === "user" && typeof entry.message.content === "string"
+				? [entry.message.content]
+				: [];
+		});
 }
 
 describe("session lease bridge", () => {
@@ -319,6 +333,33 @@ describe("session lease bridge", () => {
 		}
 	}, 30_000);
 
+	it("re-enrolls a raw shared claim that joins a disconnected managed claim", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-raw-join-reconnect-");
+		const storage = new FileSessionStorage();
+		const id = Bun.randomUUIDv7();
+		const managed = storage.claimSession(id, dir.join("managed.jsonl"), { managed: true });
+		expect(managed).not.toBeNull();
+		let raw: (() => void) | null | undefined;
+		try {
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			raw = storage.claimSession(id, dir.join("managed.jsonl"));
+			expect(raw).not.toBeNull();
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"joined raw shared lease enrollment with the successor",
+			);
+		} finally {
+			raw?.();
+			managed!();
+		}
+	}, 30_000);
+
 	it.each(["append", "rewrite"] as const)(
 		"continues in a separate journal on the first %s after losing ownership to a peer",
 		async operation => {
@@ -351,6 +392,7 @@ describe("session lease bridge", () => {
 						expect(manager.getHeader()?.continuationOf).toBe(id);
 						expect(fs.readFileSync(original)).toEqual(originalBytes);
 						expect(fs.existsSync(rewrittenTo)).toBe(true);
+						expect(userMessagesInJournal(rewrittenTo)).toEqual(["before"]);
 					}
 					manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
 					manager.flushSync();
@@ -457,8 +499,850 @@ describe("session lease bridge", () => {
 			expect(manager.getHeader()?.continuationOf).toBe(id);
 			expect(fs.readFileSync(original)).toEqual(originalBytes);
 			expect(fs.existsSync(continuation)).toBe(true);
+			expect(userMessagesInJournal(continuation)).toEqual(["before"]);
 		} finally {
 			releaseStaging.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not retain a session claim reacquired while closing", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-close-rewrite-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const createFile = Bun.file;
+		const stagingReady = Promise.withResolvers<void>();
+		const releaseStaging = Promise.withResolvers<void>();
+		let intercepted = false;
+		try {
+			await manager.ensureOnDisk();
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+				const file = createFile(input as string, options);
+				if (
+					intercepted ||
+					typeof input !== "string" ||
+					path.dirname(input) !== dir.path() ||
+					!input.endsWith(".tmp")
+				) {
+					return file;
+				}
+				intercepted = true;
+				const createWriter = file.writer.bind(file);
+				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
+					const sink = createWriter(writerOptions);
+					const end = sink.end.bind(sink);
+					vi.spyOn(sink, "end").mockImplementation(async () => {
+						stagingReady.resolve();
+						await releaseStaging.promise;
+						return end();
+					});
+					return sink;
+				});
+				return file;
+			});
+			const rewrite = manager.rewriteEntries();
+			await stagingReady.promise;
+			const closing = manager.close();
+			releaseStaging.resolve();
+			await Promise.all([rewrite, closing]);
+			expect(probeSessionLeases([id])).toEqual({ held: [], unknown: [] });
+		} finally {
+			releaseStaging.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not publish a staged rewrite over a peer while relocation drains", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-relocation-staged-rewrite-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const createFile = Bun.file;
+		const stagingReady = Promise.withResolvers<void>();
+		const releaseStaging = Promise.withResolvers<void>();
+		let intercepted = false;
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const originalBytes = fs.readFileSync(original);
+			const peerBytes = Buffer.from(originalBytes);
+			const beforeAt = peerBytes.indexOf("before");
+			expect(beforeAt).toBeGreaterThanOrEqual(0);
+			peerBytes.write("xxxxxx", beforeAt, "utf8");
+			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+				const file = createFile(input as string, options);
+				if (
+					intercepted ||
+					typeof input !== "string" ||
+					path.dirname(input) !== dir.path() ||
+					!input.endsWith(".tmp")
+				) {
+					return file;
+				}
+				intercepted = true;
+				const createWriter = file.writer.bind(file);
+				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
+					const sink = createWriter(writerOptions);
+					const end = sink.end.bind(sink);
+					vi.spyOn(sink, "end").mockImplementation(async () => {
+						stagingReady.resolve();
+						await releaseStaging.promise;
+						return end();
+					});
+					return sink;
+				});
+				return file;
+			});
+			const edited = manager
+				.getBranchView()
+				.find(entry => entry.type === "message" && entry.message.role === "user");
+			if (edited?.type !== "message" || edited.message.role !== "user" || typeof edited.message.content !== "string")
+				throw new Error("missing user entry");
+			edited.message.content = "edited";
+			const rewrite = manager.rewriteEntries();
+			await stagingReady.promise;
+			const targetSessions = dir.join("move-target-sessions");
+			const move = manager.moveTo(dir.join("move-target-cwd"), targetSessions);
+			const moveResult = move.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await waitFor(() => fs.existsSync(targetSessions), "relocation target creation");
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			fs.writeFileSync(original, peerBytes);
+			manager.appendMessage({ role: "user", content: "during", timestamp: 2 });
+			releaseStaging.resolve();
+			await rewrite;
+			const moveError = await moveResult;
+			expect(moveError).toBeInstanceOf(Error);
+			expect((moveError as Error).message).toContain("another live omp process writes it");
+			expect(fs.readFileSync(original)).toEqual(peerBytes);
+			const continuation = manager.getSessionFile();
+			expect(continuation).not.toBe(original);
+			expect(userMessagesInJournal(continuation!)).toEqual(["edited", "during"]);
+		} finally {
+			releaseStaging.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("revalidates relocation ownership after the final header reads", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-late-loss-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const readStarted = Promise.withResolvers<void>();
+		const releaseRead = Promise.withResolvers<void>();
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const targetSessions = dir.join("late-target-sessions");
+			const openFile = fs.promises.open;
+			vi.spyOn(fs.promises, "open").mockImplementation(async (file, flags, mode) => {
+				if (typeof file === "string" && file === original && fs.existsSync(targetSessions)) {
+					readStarted.resolve();
+					await releaseRead.promise;
+				}
+				return openFile(file, flags, mode);
+			});
+			const move = manager.moveTo(dir.join("late-target-cwd"), targetSessions);
+			const moveResult = move.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await readStarted.promise;
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			releaseRead.resolve();
+			const moveError = await moveResult;
+			expect(moveError).toBeInstanceOf(Error);
+			expect((moveError as Error).message).toContain("another live omp process writes it");
+			expect(fs.existsSync(original)).toBe(true);
+			expect(fs.existsSync(path.join(targetSessions, path.basename(original)))).toBe(false);
+		} finally {
+			releaseRead.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not publish authoritative recovery to a path relocation vacated", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-authoritative-move-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const createFile = Bun.file;
+		const stagingReady = Promise.withResolvers<void>();
+		const releaseStaging = Promise.withResolvers<void>();
+		let intercepted = false;
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+				const file = createFile(input as string, options);
+				if (
+					intercepted ||
+					typeof input !== "string" ||
+					path.dirname(input) !== dir.path() ||
+					!input.endsWith(".tmp")
+				) {
+					return file;
+				}
+				intercepted = true;
+				const createWriter = file.writer.bind(file);
+				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
+					const sink = createWriter(writerOptions);
+					const end = sink.end.bind(sink);
+					vi.spyOn(sink, "end").mockImplementation(async () => {
+						stagingReady.resolve();
+						await releaseStaging.promise;
+						return end();
+					});
+					return sink;
+				});
+				return file;
+			});
+			const recovery = manager.recoverPersistenceFromCurrentState();
+			await stagingReady.promise;
+			const targetSessions = dir.join("authoritative-target-sessions");
+			const move = manager.moveTo(dir.join("authoritative-target-cwd"), targetSessions);
+			await waitFor(() => fs.existsSync(path.join(targetSessions, path.basename(original))), "the moved journal");
+			releaseStaging.resolve();
+			await Promise.all([recovery, move]);
+			expect(fs.existsSync(original)).toBe(false);
+			const moved = manager.getSessionFile()!;
+			expect(moved).toBe(path.join(targetSessions, path.basename(original)));
+			expect(userMessagesInJournal(moved)).toEqual(["before"]);
+		} finally {
+			releaseStaging.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("finishes authoritative recovery after relocation refuses ownership loss", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-authoritative-refusal-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const createFile = Bun.file;
+		const stagingReady = Promise.withResolvers<void>();
+		const releaseStaging = Promise.withResolvers<void>();
+		const artifactStarted = Promise.withResolvers<void>();
+		const releaseArtifact = Promise.withResolvers<void>();
+		let intercepted = false;
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const oldArtifacts = original.slice(0, -".jsonl".length);
+			fs.mkdirSync(oldArtifacts, { recursive: true });
+			fs.writeFileSync(path.join(oldArtifacts, "artifact"), "saved");
+			const targetSessions = dir.join("authoritative-refusal-target-sessions");
+			const moved = path.join(targetSessions, path.basename(original));
+			const newArtifacts = moved.slice(0, -".jsonl".length);
+			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+				const file = createFile(input as string, options);
+				if (
+					intercepted ||
+					typeof input !== "string" ||
+					path.dirname(input) !== dir.path() ||
+					!input.endsWith(".tmp")
+				) {
+					return file;
+				}
+				intercepted = true;
+				const createWriter = file.writer.bind(file);
+				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
+					const sink = createWriter(writerOptions);
+					const end = sink.end.bind(sink);
+					vi.spyOn(sink, "end").mockImplementation(async () => {
+						stagingReady.resolve();
+						await releaseStaging.promise;
+						return end();
+					});
+					return sink;
+				});
+				return file;
+			});
+			const renameFile = fs.promises.rename;
+			vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				if (source === oldArtifacts && destination === newArtifacts) {
+					artifactStarted.resolve();
+					await releaseArtifact.promise;
+					const error = new Error("artifact move denied") as NodeJS.ErrnoException;
+					error.code = "EACCES";
+					throw error;
+				}
+				return renameFile(source, destination);
+			});
+			const recovery = manager.recoverPersistenceFromCurrentState().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await stagingReady.promise;
+			const move = manager.moveTo(dir.join("authoritative-refusal-cwd"), targetSessions);
+			const moveResult = move.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await artifactStarted.promise;
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			await waitFor(
+				() => localLeaseBinding(getSessionsDir(), `session:${id}`) === "lost",
+				"the victim to observe the peer claim",
+			);
+			releaseStaging.resolve();
+			await new Promise<void>(resolve => setImmediate(resolve));
+			releaseArtifact.resolve();
+			const [recoveryError, moveError] = await Promise.all([recovery, moveResult]);
+			expect(recoveryError).toBeUndefined();
+			expect(moveError).toBeInstanceOf(Error);
+			const journal = manager.getSessionFile()!;
+			expect(journal).not.toBe(original);
+			expect(manager.getHeader()?.continuationOf).toBe(id);
+			expect(userMessagesInJournal(journal)).toEqual(["before"]);
+		} finally {
+			releaseStaging.resolve();
+			releaseArtifact.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("materializes a header-only journal when relocation blocks its first publication", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-first-publish-move-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const createFile = Bun.file;
+		const stagingReady = Promise.withResolvers<void>();
+		const releaseStaging = Promise.withResolvers<void>();
+		let intercepted = false;
+		try {
+			const id = manager.getSessionId();
+			const original = manager.getSessionFile()!;
+			vi.spyOn(Bun, "file").mockImplementation((input, options) => {
+				const file = createFile(input as string, options);
+				if (
+					intercepted ||
+					typeof input !== "string" ||
+					path.dirname(input) !== dir.path() ||
+					!input.endsWith(".tmp")
+				) {
+					return file;
+				}
+				intercepted = true;
+				const createWriter = file.writer.bind(file);
+				vi.spyOn(file, "writer").mockImplementation(writerOptions => {
+					const sink = createWriter(writerOptions);
+					const end = sink.end.bind(sink);
+					vi.spyOn(sink, "end").mockImplementation(async () => {
+						stagingReady.resolve();
+						await releaseStaging.promise;
+						return end();
+					});
+					return sink;
+				});
+				return file;
+			});
+			const ensure = manager.ensureOnDisk();
+			await stagingReady.promise;
+			const move = manager.moveTo(dir.join("first-publish-cwd"), dir.join("first-publish-sessions"));
+			await waitFor(() => fs.existsSync(dir.join("first-publish-sessions")), "relocation target creation");
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			releaseStaging.resolve();
+			await Promise.all([ensure, move]);
+			const journal = manager.getSessionFile()!;
+			expect(journal).not.toBe(original);
+			expect(fs.existsSync(journal)).toBe(true);
+			expect(manager.getHeader()?.continuationOf).toBe(id);
+		} finally {
+			releaseStaging.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not overwrite a contested destination while relocation drains", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-occupied-drain-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const readStarted = Promise.withResolvers<void>();
+		const releaseRead = Promise.withResolvers<void>();
+		let foreignOwner: Awaited<ReturnType<typeof owner>> | undefined;
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const targetSessions = dir.join("occupied-target-sessions");
+			const target = path.join(targetSessions, path.basename(original));
+			const foreign = SessionManager.create(dir.path(), dir.join("foreign-sessions"), new FileSessionStorage());
+			let foreignBytes: string;
+			try {
+				await foreign.ensureOnDisk();
+				foreign.appendMessage({ role: "user", content: "remote", timestamp: 1 });
+				await foreign.flush();
+				foreignBytes = fs.readFileSync(foreign.getSessionFile()!, "utf8");
+			} finally {
+				await foreign.close();
+			}
+			const openFile = fs.promises.open;
+			vi.spyOn(fs.promises, "open").mockImplementation(async (file, flags, mode) => {
+				if (typeof file === "string" && file === original && fs.existsSync(targetSessions)) {
+					readStarted.resolve();
+					await releaseRead.promise;
+				}
+				return openFile(file, flags, mode);
+			});
+			const move = manager.moveTo(dir.join("occupied-target-cwd"), targetSessions);
+			const moveResult = move.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await readStarted.promise;
+			fs.writeFileSync(target, foreignBytes);
+			expect(foreignBytes.length).toBe(fs.statSync(original).size);
+			foreignOwner = await owner(foreign.getSessionId(), dir);
+			manager.appendMessage({ role: "user", content: "during", timestamp: 2 });
+			releaseRead.resolve();
+			const moveError = await moveResult;
+			expect(moveError).toBeInstanceOf(Error);
+			expect(fs.readFileSync(target, "utf8")).toBe(foreignBytes);
+			expect(userMessagesInJournal(original)).toEqual(["before", "during"]);
+		} finally {
+			releaseRead.resolve();
+			foreignOwner?.kill("SIGKILL");
+			await foreignOwner?.exited;
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not write post-rename appends to a recreated source", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-recreated-source-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const artifactStarted = Promise.withResolvers<void>();
+		const releaseArtifact = Promise.withResolvers<void>();
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const foreign = SessionManager.create(
+				dir.path(),
+				dir.join("foreign-source-sessions"),
+				new FileSessionStorage(),
+			);
+			let foreignBytes: string;
+			try {
+				await foreign.ensureOnDisk();
+				foreign.appendMessage({ role: "user", content: "remote", timestamp: 1 });
+				await foreign.flush();
+				foreignBytes = fs.readFileSync(foreign.getSessionFile()!, "utf8");
+			} finally {
+				await foreign.close();
+			}
+			expect(foreignBytes.length).toBe(fs.statSync(original).size);
+			const oldArtifacts = original.slice(0, -".jsonl".length);
+			fs.mkdirSync(oldArtifacts, { recursive: true });
+			fs.writeFileSync(path.join(oldArtifacts, "artifact"), "saved");
+			const targetSessions = dir.join("recreated-target-sessions");
+			const moved = path.join(targetSessions, path.basename(original));
+			const newArtifacts = moved.slice(0, -".jsonl".length);
+			const renameFile = fs.promises.rename;
+			vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				if (source === oldArtifacts && destination === newArtifacts) {
+					artifactStarted.resolve();
+					await releaseArtifact.promise;
+				}
+				return renameFile(source, destination);
+			});
+			const move = manager.moveTo(dir.join("recreated-target-cwd"), targetSessions);
+			await artifactStarted.promise;
+			fs.writeFileSync(original, foreignBytes);
+			manager.appendMessage({ role: "user", content: "during", timestamp: 2 });
+			expect(fs.readFileSync(original, "utf8")).toBe(foreignBytes);
+			releaseArtifact.resolve();
+			await move;
+			expect(fs.readFileSync(original, "utf8")).toBe(foreignBytes);
+			expect(userMessagesInJournal(manager.getSessionFile()!)).toEqual(["before", "during"]);
+		} finally {
+			releaseArtifact.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not roll back over a recreated source", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-rollback-occupied-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const artifactStarted = Promise.withResolvers<void>();
+		const releaseArtifact = Promise.withResolvers<void>();
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const foreign = SessionManager.create(
+				dir.path(),
+				dir.join("foreign-rollback-sessions"),
+				new FileSessionStorage(),
+			);
+			let foreignBytes: string;
+			try {
+				await foreign.ensureOnDisk();
+				foreign.appendMessage({ role: "user", content: "remote", timestamp: 1 });
+				await foreign.flush();
+				foreignBytes = fs.readFileSync(foreign.getSessionFile()!, "utf8");
+			} finally {
+				await foreign.close();
+			}
+			expect(foreignBytes.length).toBe(fs.statSync(original).size);
+			const oldArtifacts = original.slice(0, -".jsonl".length);
+			fs.mkdirSync(oldArtifacts, { recursive: true });
+			fs.writeFileSync(path.join(oldArtifacts, "artifact"), "saved");
+			const targetSessions = dir.join("rollback-occupied-target-sessions");
+			const moved = path.join(targetSessions, path.basename(original));
+			const newArtifacts = moved.slice(0, -".jsonl".length);
+			const renameFile = fs.promises.rename;
+			vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				if (source === oldArtifacts && destination === newArtifacts) {
+					artifactStarted.resolve();
+					await releaseArtifact.promise;
+					const error = new Error("artifact move denied") as NodeJS.ErrnoException;
+					error.code = "EACCES";
+					throw error;
+				}
+				return renameFile(source, destination);
+			});
+			const move = manager.moveTo(dir.join("rollback-occupied-target-cwd"), targetSessions);
+			const moveResult = move.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await artifactStarted.promise;
+			fs.writeFileSync(original, foreignBytes);
+			releaseArtifact.resolve();
+			const moveError = await moveResult;
+			expect(moveError).toBeInstanceOf(Error);
+			expect(fs.readFileSync(original, "utf8")).toBe(foreignBytes);
+			expect(fs.existsSync(moved)).toBe(true);
+		} finally {
+			releaseArtifact.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("validates each shared session path after reconnect", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-shared-validation-");
+		const storage = new FileSessionStorage();
+		const first = SessionManager.create(dir.path(), dir.path(), storage);
+		let second: SessionManager | undefined;
+		try {
+			await first.ensureOnDisk();
+			const firstFile = first.getSessionFile()!;
+			const id = first.getSessionId();
+			first.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await first.flush();
+			const secondSessions = dir.join("shared-copy-sessions");
+			fs.mkdirSync(secondSessions, { recursive: true });
+			const secondFile = path.join(secondSessions, path.basename(firstFile));
+			fs.copyFileSync(firstFile, secondFile);
+			second = await SessionManager.open(secondFile, secondSessions, storage);
+			second.appendMessage({ role: "user", content: "setup", timestamp: 2 });
+			await second.flush();
+			const foreign = SessionManager.create(
+				dir.path(),
+				dir.join("foreign-shared-sessions"),
+				new FileSessionStorage(),
+			);
+			let foreignBytes: string;
+			try {
+				await foreign.ensureOnDisk();
+				foreign.appendMessage({ role: "user", content: "remote", timestamp: 1 });
+				await foreign.flush();
+				foreignBytes = fs.readFileSync(foreign.getSessionFile()!, "utf8");
+			} finally {
+				await foreign.close();
+			}
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			fs.writeFileSync(secondFile, foreignBytes);
+			daemon.track((await daemonClient()).welcome.daemon.pid);
+			await waitFor(() => {
+				const binding = localLeaseBinding(getSessionsDir(), `session:${id}`);
+				return binding === "live" || binding === "enrolled";
+			}, "the shared claim's re-enrollment");
+			expect(storage.hasSessionClaim(id, firstFile)).toBe(true);
+			second.appendMessage({ role: "user", content: "second", timestamp: 3 });
+			await second.flush();
+			expect(fs.readFileSync(secondFile, "utf8")).toBe(foreignBytes);
+			expect(second.getSessionFile()).not.toBe(secondFile);
+			expect(userMessagesInJournal(second.getSessionFile()!)).toEqual(["before", "setup", "second"]);
+		} finally {
+			await second?.close();
+			await first.close();
+		}
+	}, 30_000);
+
+	it("moves a lazy draft after late daemon enrollment", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-lazy-move-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		try {
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const id = manager.getSessionId();
+			await waitFor(
+				async () =>
+					(
+						await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", {
+							profile: getSessionsDir(),
+							ids: [id],
+						})
+					)[0],
+				"lazy draft enrollment",
+			);
+			const original = manager.getSessionFile()!;
+			const targetSessions = dir.join("lazy-target-sessions");
+			await manager.moveTo(dir.join("lazy-target-cwd"), targetSessions);
+			expect(manager.getSessionFile()).toBe(path.join(targetSessions, path.basename(original)));
+		} finally {
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("validates a moved shared journal after reconnect", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-moved-shared-validation-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		let copy: SessionManager | undefined;
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const originalBytes = fs.readFileSync(original, "utf8");
+			const targetSessions = dir.join("moved-shared-target-sessions");
+			await manager.moveTo(dir.join("moved-shared-target-cwd"), targetSessions);
+			const moved = manager.getSessionFile()!;
+			expect(moved).not.toBe(original);
+			fs.writeFileSync(original, originalBytes);
+			copy = await SessionManager.open(original, dir.path(), storage);
+			copy.appendMessage({ role: "user", content: "copy", timestamp: 2 });
+			await copy.flush();
+			const foreign = SessionManager.create(
+				dir.path(),
+				dir.join("foreign-moved-sessions"),
+				new FileSessionStorage(),
+			);
+			let foreignBytes: string;
+			try {
+				await foreign.ensureOnDisk();
+				foreign.appendMessage({ role: "user", content: "remote", timestamp: 1 });
+				await foreign.flush();
+				foreignBytes = fs.readFileSync(foreign.getSessionFile()!, "utf8");
+			} finally {
+				await foreign.close();
+			}
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			fs.writeFileSync(moved, foreignBytes);
+			daemon.track((await daemonClient()).welcome.daemon.pid);
+			await waitFor(() => {
+				const binding = localLeaseBinding(getSessionsDir(), `session:${id}`);
+				return binding === "live" || binding === "enrolled";
+			}, "the moved shared claim's re-enrollment");
+			expect(storage.hasSessionClaim(id, original)).toBe(true);
+			manager.appendMessage({ role: "user", content: "after", timestamp: 3 });
+			await manager.flush();
+			expect(fs.readFileSync(moved, "utf8")).toBe(foreignBytes);
+			expect(manager.getSessionFile()).not.toBe(moved);
+			expect(userMessagesInJournal(manager.getSessionFile()!)).toEqual(["before", "after"]);
+		} finally {
+			await copy?.close();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("revalidates relocation ownership after a cross-device copy", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-exdev-loss-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const copyStarted = Promise.withResolvers<void>();
+		const releaseCopy = Promise.withResolvers<void>();
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const targetSessions = dir.join("exdev-target-sessions");
+			const target = path.join(targetSessions, path.basename(original));
+			const renameFile = fs.renameSync;
+			vi.spyOn(fs, "renameSync").mockImplementation((source, destination) => {
+				if (source === original && destination === target) {
+					const error = new Error("cross-device link not permitted") as NodeJS.ErrnoException;
+					error.code = "EXDEV";
+					throw error;
+				}
+				return renameFile(source, destination);
+			});
+			const copyFile = fs.promises.copyFile;
+			vi.spyOn(fs.promises, "copyFile").mockImplementation(async (source, destination, mode) => {
+				if (source === original && typeof destination === "string" && destination.startsWith(`${target}.`)) {
+					const copied = copyFile(source, destination, mode);
+					copyStarted.resolve();
+					await releaseCopy.promise;
+					return copied;
+				}
+				return copyFile(source, destination, mode);
+			});
+			const move = manager.moveTo(dir.join("exdev-target-cwd"), targetSessions);
+			const moveResult = move.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await copyStarted.promise;
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			const connecting = daemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await connecting;
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			releaseCopy.resolve();
+			const moveError = await moveResult;
+			expect(moveError).toBeInstanceOf(Error);
+			expect((moveError as Error).message).toContain("another live omp process writes it");
+			expect(fs.existsSync(original)).toBe(true);
+			expect(fs.existsSync(target)).toBe(false);
+		} finally {
+			releaseCopy.resolve();
+			vi.restoreAllMocks();
+			await manager.close();
+		}
+	}, 30_000);
+
+	it("does not roll back a moved journal after ownership is lost", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-move-rollback-loss-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+		const artifactStarted = Promise.withResolvers<void>();
+		const releaseArtifact = Promise.withResolvers<void>();
+		try {
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			await manager.flush();
+			const oldArtifacts = original.slice(0, -".jsonl".length);
+			fs.mkdirSync(oldArtifacts, { recursive: true });
+			fs.writeFileSync(path.join(oldArtifacts, "artifact"), "saved");
+			const targetSessions = dir.join("rollback-target-sessions");
+			const moved = path.join(targetSessions, path.basename(original));
+			const newArtifacts = moved.slice(0, -".jsonl".length);
+			const renameFile = fs.promises.rename;
+			vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				if (source === oldArtifacts && destination === newArtifacts) {
+					artifactStarted.resolve();
+					await releaseArtifact.promise;
+					const error = new Error("artifact move denied") as NodeJS.ErrnoException;
+					error.code = "EACCES";
+					throw error;
+				}
+				return renameFile(source, destination);
+			});
+			const move = manager.moveTo(dir.join("rollback-target-cwd"), targetSessions);
+			const moveResult = move.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await artifactStarted.promise;
+			expect(fs.existsSync(moved)).toBe(true);
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
+			await waitForLeaseDisconnection(id);
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+					profile: getSessionsDir(),
+					key: `session:${id}`,
+				}),
+			).toBe(true);
+			releaseArtifact.resolve();
+			const moveError = await moveResult;
+			expect(moveError).toBeInstanceOf(Error);
+			expect(fs.existsSync(moved)).toBe(true);
+			expect(fs.existsSync(original)).toBe(false);
+		} finally {
+			releaseArtifact.resolve();
 			vi.restoreAllMocks();
 			await manager.close();
 		}
@@ -490,6 +1374,12 @@ describe("session lease bridge", () => {
 				"another live omp process writes it",
 			);
 			expect(manager.getSessionFile()).toBe(original);
+			expect(fs.readFileSync(original)).toEqual(originalBytes);
+			manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+			await manager.flush();
+			const continuation = manager.getSessionFile()!;
+			expect(continuation).not.toBe(original);
+			expect(userMessagesInJournal(continuation)).toEqual(["before", "after"]);
 			expect(fs.readFileSync(original)).toEqual(originalBytes);
 		} finally {
 			await manager.close();
@@ -570,6 +1460,11 @@ describe("session lease bridge", () => {
 			fs.copyFileSync(otherFile, original);
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"the victim's re-enrolled claim",
+			);
 			victim.appendMessage({ role: "user", content: "after", timestamp: 2 });
 			await victim.flush();
 			expect(fs.readFileSync(original)).toEqual(otherBytes);
