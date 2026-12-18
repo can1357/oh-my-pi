@@ -2103,10 +2103,44 @@ function applyResponsesStableEffort(
 			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.effortControls
 			: providerSessionState.effortControls,
 	);
+	const minimized = minimizedResponsesEffort(model, options);
 	params.reasoning = {
 		...reasoning,
-		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options)),
+		effort: planStableOpenAIEffort(
+			state,
+			input,
+			effort,
+			minimized && hasMidConversationConsecutiveUserItems(input) ? undefined : minimized,
+		),
 	};
+}
+
+/**
+ * Whether the transcript carries back-to-back user items before its last
+ * assistant item. omp injects dynamic notices (e.g. `<system-notice> Tool
+ * command inventory changed...`) as separate user messages, so a side turn
+ * replaying the conversation can hold a `user, user` pair with assistant items
+ * still ahead. On the Responses API a `configuration_update` item sent over
+ * such a prefix defeats the prompt cache — the whole suffix after the last
+ * assistant item bills as uncached — while the same item over a single-user
+ * prefix still hits (can1357/oh-my-pi#23285). Requests serving that shape run
+ * at the session's effort instead of minimizing it; the minimization only
+ * saves output tokens, a full-cache miss costs far more input tokens.
+ */
+function hasMidConversationConsecutiveUserItems(input: ResponseInput): boolean {
+	let lastAssistant = -1;
+	for (let i = 0; i < input.length; i++) {
+		const item = input[i]!;
+		if ("role" in item && item.role === "assistant") lastAssistant = i;
+	}
+	let previousUser = false;
+	for (let i = 0; i <= lastAssistant; i++) {
+		const item = input[i]!;
+		const isUser = "role" in item && item.role === "user";
+		if (isUser && previousUser) return true;
+		previousUser = isUser;
+	}
+	return false;
 }
 
 /** The model's lowest effort on the wire when the caller asked to minimize it (`minimizeEffort`). */

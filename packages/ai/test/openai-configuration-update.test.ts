@@ -427,4 +427,39 @@ describe("openai-responses configuration_update", () => {
 			expect(response.stopReason).toBe("stop");
 		}
 	});
+
+	it("keeps a minimized side request at the session effort over consecutive user messages", async () => {
+		// The dynamic `<system-notice>` inventory message rides as a separate user
+		// message, so the replayed prefix holds user, user; sending a
+		// `configuration_update` over that shape defeats the prompt cache
+		// (can1357/oh-my-pi#23285). The request runs at the session's effort instead.
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+			return sse(`resp_${bodies.length}`);
+		};
+		const run = (messages: Context["messages"], options: { sessionId: string; parentSessionId?: string; minimizeEffort?: boolean }) =>
+			streamOpenAIResponses(
+				model,
+				{ systemPrompt: ["stable system"], messages },
+				{ apiKey: "test", fetch, providerSessionState, reasoning: "medium", ...options },
+			).result();
+		const first = { role: "user" as const, content: "first", timestamp: 1 };
+		const reply = await run([first], { sessionId: "astra" });
+		const notice = {
+			role: "user" as const,
+			content: "<system-notice> Tool command inventory changed...",
+			timestamp: 2,
+		};
+		const prompt = { role: "user" as const, content: "predict", timestamp: 3 };
+		await run([first, notice, reply, prompt], {
+			sessionId: "astra:side:1",
+			parentSessionId: "astra",
+			minimizeEffort: true,
+		});
+		expect(bodies).toHaveLength(2);
+		expect(requestEffort(bodies[1])).toBe("medium");
+		expect(inputItems(bodies[1]).some(item => item.type === "configuration_update")).toBe(false);
+	});
 });
