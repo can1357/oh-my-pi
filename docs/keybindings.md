@@ -88,7 +88,7 @@ app.stt.pushToTalk: []
 app.stt.toggle: Ctrl+Shift+S
 ```
 
-While speech-to-text is enabled, non-printable keys and chords assigned to `app.stt.pushToTalk` are reserved: a tap is swallowed instead of running its normal editing or application action. A plain printable key tap still types normally. Text-assistance transformations from initial taps are preserved; only unchanged literal repeat text is removed when a hold is recognized. Each configured alternative is independent; alternating between alternatives does not combine them into one hold. Hold detection requires a terminal that delivers key auto-repeat.
+While speech-to-text is enabled, non-printable keys and chords assigned to `app.stt.pushToTalk` are reserved: a tap is swallowed instead of running its normal editing or application action. A plain printable key tap still types normally. Text-assistance transformations from initial taps are preserved; only unchanged literal repeat text is removed when a hold is recognized. Each configured alternative is independent; alternating between alternatives does not combine them into one hold. Tern reports the hold itself (the key held for 300 ms with no other key pressed), so a held key types nothing further while you dictate and fast repeated taps never start one. In other terminals, hold detection follows key auto-repeat and requires a terminal that delivers it.
 
 ### Click to dictate in Tern
 
