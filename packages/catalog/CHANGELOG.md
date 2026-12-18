@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `web/serpapi` search engine model and SerpApi API-key login (`/login serpapi` or `SERPAPI_API_KEY`) ([#22067](https://github.com/can1357/oh-my-pi/pull/22067) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass

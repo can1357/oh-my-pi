@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `web/serpapi` search engine (`SERPAPI_API_KEY` or `/login serpapi`): Google results through SerpApi, kept out of the default `web` chain because each request spends a search of the plan ([#22067](https://github.com/can1357/oh-my-pi/pull/22067) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
