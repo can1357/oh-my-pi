@@ -53,6 +53,8 @@ export interface ApiKeyResolveContext {
  */
 export interface ResolvedApiKey {
 	apiKey: string;
+	/** Custom sign-in that minted this subscription key, never inferred from the provider's other credentials. */
+	subscriptionLoginHook?: string;
 	/** Durable row id of the credential that supplied this bearer, when known. */
 	credentialId?: number;
 	/**

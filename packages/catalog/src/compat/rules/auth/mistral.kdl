@@ -1,5 +1,4 @@
-// Browser sign-in mirrors the Mistral Vibe CLI and mints a regular API key billed
-// against the plan's Vibe Code quota; the hook returns it as a plain API key.
+// Only keys minted by this login use the Vibe subscription. Console keys stay metered.
 auth "mistral" {
 	name "Mistral"
 	env "MISTRAL_API_KEY"
