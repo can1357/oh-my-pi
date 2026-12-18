@@ -777,6 +777,28 @@ describe("NativeJudge", () => {
 		expect(sent[3].body.state).toEqual([request.state, ...smallParts]);
 	});
 
+	it("posts Stencil Cloud systemone images as OpenRouter media parts, never TypeSafe's refused header", async () => {
+		const { sent, fetch } = recorder();
+		const image = { type: "image" as const, data: JEV_PNG, mimeType: "image/png" };
+		await native({
+			api: "stencil-systemone",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test/v1",
+			model: "jev-latest",
+			supportsImages: true,
+			fetch,
+		}).judge({ ...request, images: [image] });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://cloud.example.test/v1/systemone");
+		expect(sent[0].body.state).toEqual([
+			request.state,
+			{ type: "image_url", image_url: { url: `data:image/png;base64,${JEV_PNG}` } },
+		]);
+		expect(sent[0].body).not.toHaveProperty("assets");
+		expect(imageHeader(sent[0])).toBeNull();
+	});
+
 	it("posts OpenRouter decisions with the model's compat routing and extraBody, carrying the billed cost", async () => {
 		const pin = { only: ["typesafe"], allow_fallbacks: false, data_collection: "deny" };
 		// A relay base URL: the Decisions API is OpenRouter's own, so routing applies off openrouter.ai too.
