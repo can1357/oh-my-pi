@@ -25,6 +25,7 @@ import {
 	PublicLiveAdapter,
 	parseStencilStartReply,
 	STENCIL_LIVE_LABEL,
+	STENCIL_TURN_QUIET_MS,
 	stencilUpgradeRefusal,
 	toPublicLiveMessage,
 } from "./public-protocol";
@@ -330,6 +331,8 @@ export class LiveTransport {
 	#sendTail: Promise<void> = Promise.resolve();
 	#muted = false;
 	#unexpectedFailureReported = false;
+	/** Ends the assistant's turn on Stencil Cloud once its transcript goes quiet. */
+	#assistantQuiet: Timer | undefined;
 	readonly #abortListener: () => void;
 
 	constructor(options: LiveTransportOptions) {
@@ -759,11 +762,25 @@ export class LiveTransport {
 	#handleSidebandEvent(payload: string): void {
 		if (this.#state === "closed") return;
 		if (this.#adapter) {
-			for (const event of this.#adapter.receive(payload)) this.#dispatchEvent(event);
+			for (const event of this.#adapter.receive(payload)) {
+				if (event.type === "output_transcript.added") this.#armAssistantQuiet();
+				this.#dispatchEvent(event);
+			}
 			return;
 		}
 		const event = parseLiveServerEvent(payload);
 		if (event) this.#dispatchEvent(event);
+	}
+
+	/** (Re)starts the quiet timer that ends the assistant's open turn on Stencil Cloud. */
+	#armAssistantQuiet(): void {
+		clearTimeout(this.#assistantQuiet);
+		this.#assistantQuiet = setTimeout(() => {
+			this.#assistantQuiet = undefined;
+			if (this.#state === "closed" || !this.#adapter) return;
+			for (const event of this.#adapter.endAssistantTurn()) this.#dispatchEvent(event);
+		}, STENCIL_TURN_QUIET_MS);
+		this.#assistantQuiet.unref?.();
 	}
 
 	#handleServerEvent(payload: string): void {
@@ -881,6 +898,8 @@ export class LiveTransport {
 				await this.#requestFinalUsage(sideband);
 			}
 		} finally {
+			clearTimeout(this.#assistantQuiet);
+			this.#assistantQuiet = undefined;
 			this.#options.signal?.removeEventListener("abort", this.#abortListener);
 			this.#sideband = undefined;
 			this.#peer = undefined;

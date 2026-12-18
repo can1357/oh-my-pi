@@ -7,7 +7,7 @@
 - Added `tools.textToolCalls` (default on). Turn it off to stop text the model writes from becoming a tool call: DeepSeek, Kimi K2 and Qwen-on-Ollama calls written as text, in-band tool calling for models without tool support (`tools.format`), and inline edit recovery. Such a call is then shown as a failed tool call and nothing runs. This recovery is not sound: a call the model repeats from a file, a web page or an image cannot always be told from one it meant.
 - Set `steeringTarget` to `aside` to have messages you send while the agent works answered right away in the agent's voice instead of interrupting it; requests it must act on are passed to it as a steer, and anything still unanswered when it finishes goes to it as you wrote it.
 - `/btw` can look things up with read-only tools (`read`, `grep`, `glob`) when the conversation cannot answer, without touching the main agent's files or state.
-- `/live` voice calls can run on Stencil Cloud, billed to your omp pass, without an OpenAI Codex login. The new `live.provider` setting picks the service: `auto` (default) uses Codex when you are signed in to OpenAI Codex and Stencil Cloud otherwise; `codex` or `stencil` forces one.
+- `/live` voice calls can run on Stencil Cloud, billed to your omp pass, without an OpenAI Codex login. The new `live.provider` setting picks the service: `auto` (default) uses Codex when you are signed in to OpenAI Codex and Stencil Cloud otherwise; `codex` or `stencil` forces one. There, the assistant's turn ends after a couple of seconds of quiet, so it finishes even if you say nothing.
 
 ### Fixed
 

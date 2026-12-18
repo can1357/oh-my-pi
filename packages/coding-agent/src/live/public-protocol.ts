@@ -17,6 +17,12 @@ export const STENCIL_LIVE_MODEL = "openai/gpt-live-1.1" as const;
 /** Prefix of user-facing errors from Stencil Cloud's live socket. */
 export const STENCIL_LIVE_LABEL = "Stencil live";
 
+/**
+ * Quiet after the assistant's last transcript fragment that ends its turn. The public dialect marks no
+ * turn end, and its fragments arrive paced with the speech, a few hundred milliseconds apart.
+ */
+export const STENCIL_TURN_QUIET_MS = 2_000;
+
 /** First message on Stencil Cloud's live socket: the session and the WebRTC offer Cloud signals with. */
 export type StencilSessionStart = {
 	type: "session.start";
@@ -138,8 +144,9 @@ export function toPublicLiveMessage(message: LiveClientMessage): PublicLiveClien
 /**
  * Turns the public server events into omp's. Public transcripts are bare fragments without turns, and a
  * delegation carries no task text, so this keeps the open turn of each role: a role's turn ends when the
- * other role speaks, the user's before a delegation (whose request is the user's last turn), and both
- * when the session closes.
+ * other role speaks, the assistant's also after {@link STENCIL_TURN_QUIET_MS} of quiet (timed by the
+ * caller, through {@link PublicLiveAdapter.endAssistantTurn}), the user's before a delegation (whose
+ * request is the user's last turn), and both when the session closes.
  */
 export class PublicLiveAdapter {
 	/** Text of each role's open turn so far. */
@@ -174,6 +181,11 @@ export class PublicLiveAdapter {
 			default:
 				return [{ type: "unknown", wireType: event.type }];
 		}
+	}
+
+	/** Ends the assistant's open turn once it has been quiet; nothing when no turn is open. */
+	endAssistantTurn(): LiveServerEvent[] {
+		return this.#finish("assistant");
 	}
 
 	/** One role's fragment: the other role's turn ends, and this role's open turn grows. */

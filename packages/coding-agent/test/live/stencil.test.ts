@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import {
 	buildDelegationContextAppend,
@@ -6,7 +6,11 @@ import {
 	buildSessionStateUpdate,
 	type LiveServerEvent,
 } from "@oh-my-pi/pi-coding-agent/live/protocol";
-import { PublicLiveAdapter, toPublicLiveMessage } from "@oh-my-pi/pi-coding-agent/live/public-protocol";
+import {
+	PublicLiveAdapter,
+	STENCIL_TURN_QUIET_MS,
+	toPublicLiveMessage,
+} from "@oh-my-pi/pi-coding-agent/live/public-protocol";
 import { LiveTransport, resolveLiveProvider } from "@oh-my-pi/pi-coding-agent/live/transport";
 
 /** Variables that would hand the test a real Stencil credential or Cloud deployment. */
@@ -270,6 +274,48 @@ describe("live transport on Stencil Cloud", () => {
 			]);
 			expect(transport.usage).toEqual({ usage: { seconds: 12, active_seconds: 9 }, final: true });
 		} finally {
+			await transport.close();
+			cloud.server.stop(true);
+		}
+	});
+
+	test("the assistant's turn ends once its transcript goes quiet, without the user speaking", async () => {
+		const said = Promise.withResolvers<void>();
+		const events: LiveServerEvent[] = [];
+		let cloudSocket: Bun.ServerWebSocket<undefined> | undefined;
+		const cloud = stencilCloud((event, socket) => {
+			if (event.type !== "session.start") return;
+			cloudSocket = socket;
+			socket.send(
+				JSON.stringify({
+					type: "session.created",
+					session: { id: "live_1" },
+					transport: { type: "webrtc", sdp: "v=0 answer" },
+				}),
+			);
+		});
+		const transport = stencilTransport(event => {
+			events.push(event);
+			if (event.type === "output_transcript.added" && event.item.text === "All green.") said.resolve();
+		});
+		try {
+			await transport.connect();
+			vi.useFakeTimers();
+			for (const [delta, start] of [
+				["All ", 0],
+				["green.", 300],
+			] as const) {
+				cloudSocket?.send(
+					JSON.stringify({ type: "session.output_transcript.delta", delta, start_ms: start, end_ms: start + 300 }),
+				);
+			}
+			await said.promise;
+			vi.advanceTimersByTime(STENCIL_TURN_QUIET_MS - 1);
+			expect(events.some(event => event.type === "turn.done")).toBe(false);
+			vi.advanceTimersByTime(1);
+			expect(events.at(-1)).toEqual({ type: "turn.done", turn: { role: "assistant", transcript: "All green." } });
+		} finally {
+			vi.useRealTimers();
 			await transport.close();
 			cloud.server.stop(true);
 		}
