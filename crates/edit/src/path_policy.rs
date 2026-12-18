@@ -735,36 +735,29 @@ fn generated_marker(header: &str) -> Option<String> {
 }
 
 fn comment_styles(display: &str) -> Vec<&'static str> {
-	let name = display
-		.replace('\\', "/")
-		.rsplit('/')
-		.next()
-		.unwrap_or("")
-		.to_ascii_lowercase();
-	if matches!(name.as_str(), "dockerfile" | "makefile" | "justfile") {
+	let name = display.rsplit(['/', '\\']).next().unwrap_or("");
+	let any_of =
+		|value: &str, list: &[&str]| list.iter().any(|item| value.eq_ignore_ascii_case(item));
+	if any_of(name, &["dockerfile", "makefile", "justfile"]) {
 		return vec!["hash"];
 	}
-	let ext = Path::new(&name)
+	let ext = Path::new(name)
 		.extension()
 		.and_then(|x| x.to_str())
 		.unwrap_or("");
-	if [
+	if any_of(ext, &[
 		"c", "cc", "cpp", "cs", "dart", "go", "h", "hpp", "java", "js", "jsx", "kt", "kts", "mjs",
 		"cjs", "php", "rs", "scala", "swift", "ts", "tsx",
-	]
-	.contains(&ext)
-	{
+	]) {
 		vec!["slash"]
-	} else if [
+	} else if any_of(ext, &[
 		"py", "rb", "sh", "bash", "zsh", "yml", "yaml", "toml", "ini", "cfg", "conf", "env", "pl",
 		"r",
-	]
-	.contains(&ext)
-	{
+	]) {
 		vec!["hash"]
-	} else if ext == "sql" {
+	} else if ext.eq_ignore_ascii_case("sql") {
 		vec!["sql"]
-	} else if ["html", "htm", "xml", "svg", "xhtml"].contains(&ext) {
+	} else if any_of(ext, &["html", "htm", "xml", "svg", "xhtml"]) {
 		vec!["html"]
 	} else {
 		vec![]
