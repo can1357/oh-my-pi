@@ -68,6 +68,7 @@ import {
 	isLocalAgentSession,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import { newerTaskFrame } from "../session/transcript/tool-execution";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -622,6 +623,9 @@ export class RemoteAgentSession implements AgentViewSession {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
+			compactionHistoryLimit: options?.compactionHistoryLimit,
+			collectReplaySources: options?.collectReplaySources,
+			keepBackgroundResult: options?.keepBackgroundResult,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -1182,8 +1186,12 @@ export class RemoteAgentSession implements AgentViewSession {
 			case "tool_execution_update":
 				this.#activeUpdates.set(event.toolCallId, event);
 				return;
-			case "tool_execution_end":
+			case "tool_execution_start":
 				this.#activeUpdates.delete(event.toolCallId);
+				return;
+			case "tool_execution_end":
+				if (!newerTaskFrame(event.toolName, event.result.details, this.#activeUpdates.get(event.toolCallId)))
+					this.#activeUpdates.delete(event.toolCallId);
 				return;
 		}
 	}

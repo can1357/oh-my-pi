@@ -31,8 +31,10 @@ function parentMessage(body: string): AgentMessage {
 describe("task agent revived after its run ended", () => {
 	const jobManager = useJobManagers();
 
-	it("reports the new run's job, progress, and outcome on the task call that spawned it", async () => {
-		mockDiscovery([AGENT]);
+	it.each([false, true])("reports the new run on its original call (blocking sibling: %p)", async mixed => {
+		mockDiscovery([AGENT, { ...testAgent("scout"), blocking: true }]);
+		const ready = Promise.withResolvers<string>();
+		const release = Promise.withResolvers<void>();
 		const manager = jobManager();
 		let observer: WakeObserver | undefined;
 		const child = fakeSession({
@@ -46,6 +48,10 @@ describe("task agent revived after its run ended", () => {
 		});
 		let spawned: executorModule.ExecutorOptions | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			if (options.agent.name === "scout") {
+				await release.promise;
+				return taskResult(options.id, "scout");
+			}
 			spawned = options;
 			// The run registers its agent, which stays messageable after the run ends.
 			AgentRegistry.global().register({
@@ -56,14 +62,27 @@ describe("task agent revived after its run ended", () => {
 				session: child.session,
 				status: "idle",
 			});
+			ready.resolve(options.id);
 			return taskResult(options.id, "worker", { exitCode: 1, error: "connection dropped" });
 		});
 		const frames: AgentToolResult<TaskToolDetails>[] = [];
-		const tool = await TaskTool.create(taskSession({}, { asyncJobManager: manager, getAgentId: () => "Parent" }));
-		const started = await tool.execute("tc-task", { agent: "worker", task: "Do the work." }, undefined, update => {
+		const tool = await TaskTool.create(
+			taskSession({ "task.batch": mixed }, { asyncJobManager: manager, getAgentId: () => "Parent" }),
+		);
+		const worker = { agent: "worker", task: "Do the work." };
+		const params = mixed
+			? {
+					context: "ctx",
+					tasks: [
+						{ ...worker, name: "WorkerOne" },
+						{ agent: "scout", name: "ScoutOne", task: "Research." },
+					],
+				}
+			: worker;
+		const call = tool.execute("tc-task", params, undefined, update => {
 			frames.push(update);
 		});
-		const agentId = started.details!.async!.jobId;
+		const agentId = mixed ? await ready.promise : (await call).details!.async!.jobId;
 		await manager.getJob(agentId)?.promise.catch(() => {});
 		expect(frames.at(-1)?.details?.async).toEqual({ state: "failed", jobId: agentId, type: "task" });
 		const firstRunFrames = frames.length;
@@ -79,20 +98,32 @@ describe("task agent revived after its run ended", () => {
 		const finish = observer?.([parentMessage("retry")]);
 		const rerunJobId = `${agentId}-2`;
 		expect(frames.slice(firstRunFrames).at(-1)?.details).toMatchObject({
-			async: { state: "running", jobId: rerunJobId },
-			progress: [{ id: agentId, status: "running" }],
+			async: { state: "running", jobId: rerunJobId, wakeRevision: 1 },
 		});
+		expect(frames.at(-1)?.details?.progress?.find(row => row.id === agentId)?.status).toBe("running");
+		if (mixed) {
+			release.resolve();
+			const returned = await call;
+			expect(returned.details?.results.map(row => row.id)).toEqual(["ScoutOne"]);
+			expect(returned.details?.async).toMatchObject({
+				state: "running",
+				jobId: agentId,
+				jobIds: [agentId, rerunJobId],
+				wakeRevision: 1,
+			});
+		}
 
 		child.say({ role: "assistant", content: [{ type: "text", text: "fixed it" }], stopReason: "stop" });
 		await finish?.(undefined);
 		await manager.getJob(rerunJobId)?.promise;
 
 		const last = frames.at(-1);
+		expect(last?.details?.async?.wakeRevision).toBeGreaterThan(1);
 		expect(last?.content).toEqual([{ type: "text", text: "fixed it" }]);
 		expect(last?.details).toMatchObject({
 			async: { state: "completed", jobId: rerunJobId },
-			progress: [{ id: agentId, status: "completed" }],
 		});
+		expect(last?.details?.progress?.find(row => row.id === agentId)?.status).toBe("completed");
 
 		// Once the registry drops the agent, its sink (and the call it reports on) is released.
 		AgentRegistry.global().unregister(agentId);

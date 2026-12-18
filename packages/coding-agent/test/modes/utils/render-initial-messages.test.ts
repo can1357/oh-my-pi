@@ -149,6 +149,34 @@ async function rendered(messages: AgentMessage[], options?: RenderOptions) {
 }
 
 describe("UiHelpers.renderInitialMessages", () => {
+	it("restores the previous exchange on a rewind to a terminal compaction instead of leaving just a divider", async () => {
+		resetSettingsForTest();
+		await Settings.init({
+			inMemory: true,
+			overrides: { "display.collapseCompacted": false, "display.compactionHistoryLimit": 1 },
+		});
+		const manager = SessionManager.inMemory();
+		const first = manager.appendMessage({ role: "user", content: "First request", timestamp: 1 });
+		manager.appendMessage(assistant([{ type: "text", text: "First answer" }]));
+		const marker = manager.appendCompaction("summary", undefined, first, 9000);
+		manager.appendMessage({ role: "user", content: "Second request", timestamp: 2 });
+		manager.appendMessage(assistant([{ type: "text", text: "Second answer" }]));
+		const h = makeRenderCtx(transcriptWith());
+		h.transcriptSpy.mockImplementation(options => manager.buildSessionContext({ transcript: true, ...options }));
+		await h.helpers.renderInitialMessages();
+		expect(h.text()).toContain("Second request");
+		expect(h.text()).not.toContain("First request");
+		const second = h.helpers.transcriptMessages().find(m => m.role === "user");
+		if (!second) throw new Error("Missing rewind target");
+		manager.branch(marker);
+		if (!h.helpers.truncateTranscriptFromMessage(second))
+			await h.helpers.renderInitialMessages({ clearTerminalHistory: true });
+		const text = h.text();
+		expect(text).toContain("First request");
+		expect(text).toContain("First answer");
+		expect(text).not.toContain("Second request");
+	});
+
 	it("renders the collapsed live display transcript, never the LLM context, without clearing scrollback", async () => {
 		const transcript = transcriptWith();
 		const harness = makeRenderCtx(transcript);
@@ -161,6 +189,45 @@ describe("UiHelpers.renderInitialMessages", () => {
 		expect(llmContextSpy).not.toHaveBeenCalled();
 		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true });
 		expect(harness.commits()).toEqual([false]);
+	});
+
+	it("keeps a delegated request across a cut while replaying only the voice rows inside the window", async () => {
+		resetSettingsForTest();
+		await Settings.init({
+			inMemory: true,
+			overrides: { "display.collapseCompacted": false, "display.compactionHistoryLimit": 1 },
+		});
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "Previous typed prompt", timestamp: 1 });
+		manager.appendMessage(assistant([{ type: "text", text: "Previous answer" }]));
+		manager.appendCustomEntry(LIVE_TRANSCRIPT_ENTRY_TYPE, { role: "user", text: "Earlier speech" });
+		const request = manager.appendCustomMessageEntry(LIVE_DELEGATION_MESSAGE_TYPE, "Inspect session", true);
+		manager.appendMessage(
+			assistant([{ type: "text", text: "Hidden work" }], {
+				stopReason: "toolUse",
+				usage: { ...ZERO_USAGE, input: 30, output: 2, totalTokens: 32 },
+			}),
+		);
+		manager.appendCompaction("summary", undefined, request, 9000);
+		manager.appendCustomEntry(LIVE_TRANSCRIPT_ENTRY_TYPE, { role: "user", text: "Visible speech" });
+		manager.appendCustomEntry(LIVE_TRANSCRIPT_ENTRY_TYPE, { role: "assistant", text: "Spoken reply" });
+		manager.appendMessage(
+			assistant([{ type: "text", text: "Finished work" }], {
+				usage: { ...ZERO_USAGE, input: 10, output: 3, totalTokens: 13 },
+			}),
+		);
+		const harness = makeRenderCtx(options => manager.buildSessionContext({ transcript: true, ...options }), {
+			sessionManager: manager,
+		});
+		await harness.helpers.renderInitialMessages();
+		const rows = renderTranscript(harness.ctx);
+		const markers = ["Delegated to agent · Inspect session", "Visible speech", "Spoken reply", "Finished work"];
+		expect(rows.flatMap(row => markers.filter(marker => row.includes(marker)))).toEqual(markers);
+		expect(harness.text()).not.toMatch(/Previous typed prompt|Earlier speech|Hidden work/);
+		expect(count(harness.text(), "45 tok this turn")).toBe(1);
+		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toMatch(
+			/Earlier speech|Visible speech|Spoken reply/,
+		);
 	});
 
 	it("replays old voice turns in journal order and leaves the coding turn and context intact", async () => {

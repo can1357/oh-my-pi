@@ -12,7 +12,12 @@ import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { backgroundJobIds, jobResultOf } from "../../src/session/transcript/tool-execution";
 import { InputController } from "../../src/modes/controllers/input-controller";
+import { EventController } from "../../src/modes/controllers/event-controller";
+import { UiHelpers } from "../../src/modes/utils/ui-helpers";
+import { cfgDisplayCollapseCompacted, cfgDisplayCompactionHistoryLimit } from "../../src/modes/settings";
+import { createInteractiveModeContext, renderTranscript } from "../helpers/interactive-mode-context";
 import { SessionFocusController } from "../../src/modes/controllers/session-focus-controller";
 import { SessionStatusLine } from "../../src/modes/interactive/status-line";
 import type { InteractiveModeContext } from "../../src/modes/types";
@@ -217,6 +222,184 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 }
 
 describe("focused view of a worker-homed agent session", () => {
+	it("keeps a reused task's live updates in order when an older job finishes", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		const updates: unknown[] = [];
+		cleanups.push(
+			remote.subscribe(event => {
+				if (event.type === "tool_execution_update") updates.push(event.partialResult.details);
+			}),
+		);
+		await remote.settleInFlightMessagePersistence();
+		await probe.reusedTask("W1", "start");
+		await probe.reusedTask("W1", "progress");
+		await probe.reusedTask("W1", "late-progress");
+		await probe.reusedTask("W1", "late");
+		const jobs = () =>
+			remote.sessionManager.getEntries().flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details));
+		await waitFor(() => jobs().includes("older"));
+		await probe.reusedTask("W1", "complete");
+		await waitFor(() => jobs().includes("newer"));
+		expect(updates).toEqual([
+			{ async: { jobId: "newer", state: "running", type: "task" } },
+			{ async: { jobId: "newer", state: "completed", type: "task" } },
+		]);
+		expect(jobs()).toEqual(["older", "newer"]);
+	}, 60000);
+
+	it("keeps the newest task in the live mirror and its next snapshot when an older job finishes", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		let off = remote.subscribe(() => {});
+		cleanups.push(() => off());
+		await remote.settleInFlightMessagePersistence();
+		const progress = () => remote.activeToolExecutionUpdates().map(frame => frame.partialResult.content[0]);
+		await probe.reusedTask("W1", "start");
+		await probe.reusedTask("W1", "progress");
+		await probe.reusedTask("W1", "late-progress");
+		await probe.reusedTask("W1", "late");
+		await remote.settleInFlightMessagePersistence();
+		expect(progress()).toEqual([{ type: "text", text: "newer running" }]);
+		off();
+		await remote.settleInFlightMessagePersistence();
+		await probe.reusedTask("W1", "complete");
+		await remote.settleInFlightMessagePersistence();
+		expect(progress()).toEqual([{ type: "text", text: "newer running" }]);
+		off = remote.subscribe(() => {});
+		await remote.settleInFlightMessagePersistence();
+		expect(progress()).toEqual([{ type: "text", text: "newer completed" }]);
+		expect(
+			remote.sessionManager.getEntries().flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details)),
+		).toEqual(["older", "newer"]);
+	}, 60000);
+
+	it.each(["before", "after"])(
+		"streams foreground bash output when the older job ends %s it",
+		async order => {
+			const probe = await startWorker();
+			await probe.open("W1", await mainRegistry(), {});
+			const remote = mirrorOf("W1");
+			const updates: unknown[] = [];
+			let off = remote.subscribe(event => {
+				if (event.type === "tool_execution_update") updates.push(event.partialResult);
+			});
+			cleanups.push(() => off());
+			await remote.settleInFlightMessagePersistence();
+			await probe.reusedBash("W1", "start");
+			if (order === "before") await probe.reusedBash("W1", "late");
+			await remote.settleInFlightMessagePersistence();
+			expect(updates).toEqual([
+				{ content: [{ type: "text", text: "foreground output" }], details: { terminalId: "terminal-2" } },
+			]);
+			off();
+			await remote.settleInFlightMessagePersistence();
+			off = remote.subscribe(() => {});
+			await remote.settleInFlightMessagePersistence();
+			expect(remote.activeToolExecutionUpdates().map(event => event.partialResult)).toEqual(updates);
+			await probe.reusedBash("W1", "end");
+			await probe.reusedBash("W1", "late");
+			await probe.reusedBash("W1", "late");
+			await remote.settleInFlightMessagePersistence();
+			expect(remote.activeToolExecutionUpdates()).toHaveLength(0);
+			expect(
+				remote.sessionManager.getEntries().flatMap(entry => backgroundJobIds(jobResultOf(entry)?.result.details)),
+			).toEqual(["older"]);
+		},
+		60000,
+	);
+
+	it("keeps the same live wake before and after resubscribing to a worker", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		let off = remote.subscribe(() => {});
+		cleanups.push(() => off());
+		await remote.settleInFlightMessagePersistence();
+		await probe.delayedWake("W1", false);
+		await remote.settleInFlightMessagePersistence();
+		const frames = () => remote.activeToolExecutionUpdates().map(event => event.partialResult.content[0]);
+		expect(frames()).toEqual([{ type: "text", text: "running" }]);
+		off();
+		await remote.settleInFlightMessagePersistence();
+		off = remote.subscribe(() => {});
+		await remote.settleInFlightMessagePersistence();
+		expect(frames()).toEqual([{ type: "text", text: "running" }]);
+		await probe.delayedWake("W1", true);
+		await remote.settleInFlightMessagePersistence();
+		expect(frames()).toEqual([{ type: "text", text: "failed" }]);
+		expect(remote.sessionManager.getEntries().filter(entry => jobResultOf(entry))).toHaveLength(1);
+	}, 60000);
+
+	it("keeps a quick completion without a progress frame after a late end on the same ID", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		cleanups.push(remote.subscribe(() => {}));
+		await remote.settleInFlightMessagePersistence();
+		await probe.reusedTask("W1", "start");
+		await probe.reusedTask("W1", "late");
+		await remote.settleInFlightMessagePersistence();
+		expect(remote.activeToolExecutionUpdates()).toEqual([]);
+		await probe.reusedTask("W1", "complete");
+		await remote.settleInFlightMessagePersistence();
+		expect(remote.activeToolExecutionUpdates().map(frame => frame.partialResult.content[0])).toEqual([
+			{ type: "text", text: "newer completed" },
+		]);
+	}, 60000);
+
+	it("keeps an earlier prompt and completed worker tool hidden across a bounded focus replay", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		cfgDisplayCollapseCompacted.set(Settings.instance, false);
+		cfgDisplayCompactionHistoryLimit.set(Settings.instance, 1);
+		const ctx = createInteractiveModeContext({ initialChatRendered: false, settings: Settings.instance });
+		const ui = new UiHelpers(ctx);
+		ctx.eventController = new EventController(ctx);
+		const focus = new SessionFocusController(ctx, AgentRegistry.global(), () => AgentLifecycleManager.global());
+		Object.defineProperty(ctx, "viewSession", { configurable: true, get: () => focus.target ?? ctx.session });
+		ctx.addMessageToChat = ui.addMessageToChat.bind(ui);
+		ctx.renderSessionContext = ui.renderSessionContext.bind(ui);
+		ctx.renderSessionContextIncrementally = ui.renderSessionContextIncrementally.bind(ui);
+		cleanups.push(() => {
+			focus.dispose();
+			ctx.unsubscribe?.();
+			ctx.eventController.dispose();
+			for (const component of ctx.pendingTools.values()) component.seal();
+		});
+		const received: string[] = [];
+		ctx.renderInitialMessages = async options => {
+			if (options?.focus && !received.length) {
+				const off = remote.subscribe(event => {
+					if (event.type === "message_start" && event.message.role === "user") received.push(event.type);
+					if (event.type === "tool_execution_start" || event.type === "tool_execution_end")
+						received.push(event.type);
+				});
+				try {
+					await probe.compactTool("W1");
+					await remote.settleInFlightMessagePersistence();
+				} finally {
+					off();
+				}
+			}
+			await ui.renderInitialMessages(options);
+		};
+		await focus.focusAgent("W1");
+		await ctx.eventController.runSerialized(async () => {});
+		expect(focus.target).toBe(remote);
+		expect(received).toEqual(["message_start", "tool_execution_start", "tool_execution_end"]);
+		const full = remote.buildTranscriptSessionContext({ collapseCompactedHistory: false });
+		expect(full.messages.some(m => m.role === "user" && m.content === "HIDDEN_PROMPT")).toBe(true);
+		expect(full.messages.some(m => m.role === "toolResult" && m.toolCallId === "hidden-call")).toBe(true);
+		const live = renderTranscript(ctx).join("\n");
+		expect(live).toContain("RETAINED_PROMPT");
+		expect(live).not.toMatch(/HIDDEN_PROMPT|HIDDEN_PATTERN|HIDDEN_OUTPUT/);
+		expect(ctx.pendingTools.has("hidden-call")).toBe(false);
+	}, 60_000);
+
 	it("attaches, rebuilds the transcript, streams deltas in order, and steers from the composer", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});

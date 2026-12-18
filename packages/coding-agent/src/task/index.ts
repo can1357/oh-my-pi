@@ -1373,6 +1373,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		let primaryJobId = asyncSpawns[0].agentId;
 		/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per build. */
 		const wakeRuns = new Map<string, WakeJobUpdate>();
+		let wakeRevision = 0;
 		const syncResults: SingleResult[] = [];
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncUsage: Usage | undefined;
@@ -1384,6 +1385,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const wake = wakeRuns.get(spawn.agentId);
 				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
 			});
+			// A mixed call may return while a revived child is running under a new ID.
+			// A focus rebuild then sees only the wake in the job manager's snapshot.
+			const jobIds = started.map(entry => entry.jobId);
+			for (const wake of wakeRuns.values()) {
+				if (wake.state === "running" && wake.jobId !== jobId) jobIds.push(wake.jobId);
+			}
 			return {
 				projectAgentsDir: syncProjectAgentsDir,
 				results: [...syncResults],
@@ -1394,7 +1401,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				async: {
 					state: asyncCallState(spawns, progress),
 					jobId,
-					...(started.length > 1 ? { jobIds: started.map(entry => entry.jobId) } : {}),
+					...(wakeRevision ? { wakeRevision } : {}),
+					// A wake has a fresh job ID but still updates the original task card.
+					...(jobIds.length > 1 || (jobIds.length === 1 && jobId !== jobIds[0]) ? { jobIds } : {}),
 					type: "task",
 				},
 			};
@@ -1426,6 +1435,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
 				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
+					wakeRevision++;
 					wakeRuns.set(spawn.agentId, update);
 					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
 				});

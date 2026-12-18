@@ -622,7 +622,29 @@ The underlying model is append-only tree + mutable leaf pointer:
 
 ## Context Reconstruction (`buildSessionContext`)
 
-`buildSessionContext(entries, leafId?, byId?, options?)` resolves what is sent to the model. `options.transcript: true` instead builds a display transcript. Full transcript mode preserves compactions inline; `collapseCompactedHistory` renders only the current compacted tail, and `keepDanglingToolCalls` preserves still-running tool calls during a mid-turn UI rebuild.
+`buildSessionContext(entries, leafId?, byId?, options?)` resolves what is sent to the model. `options.transcript: true` builds a display transcript. Full transcript mode preserves compactions inline. `collapseCompactedHistory` renders only the current compacted tail. During streaming, `AgentSession.buildTranscriptSessionContext({ keepInFlightToolCalls: true })` preserves still-running tool calls across a UI rebuild.
+
+For a shorter live transcript, set `display.collapseCompacted` to `false` and
+`display.compactionHistoryLimit` to a positive integer. With a limit of 3,
+the view starts at the third most recent compaction on the selected branch.
+When a turn spans the cut, its request and steering messages appear above
+the divider. Pending calls and calls matching visible results are kept there
+too. A background job that is still running keeps its card across a focus
+change. Turn totals include earlier steps hidden by the limit. Earlier
+compactions and intermediate work stay hidden, even in a single long turn.
+The interactive view replays saved voice turns inside the window in journal
+order. These display rows do not start a coding turn or add to its usage.
+A coding request delegated by the voice model can anchor a turn above the
+divider. A delegation made while the agent is busy stays with the request it steered.
+
+If the history ends at a compaction, the last request and final
+answer remain visible until a new turn starts. Any positive limit stops at
+the last `/clear`, even when fewer than N compactions have occurred since.
+A replacement of a snapcompact marker counts once.
+
+The default limit of 0 keeps full inline history. With `display.collapseCompacted`
+enabled the existing collapsed view takes precedence. The limit affects only
+live presentation. It leaves the session file, model context and full export intact.
 
 Algorithm:
 

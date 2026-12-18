@@ -146,6 +146,58 @@ describe("EventController async update finalization", () => {
 		expect(isSettled(card.block.node)).toBe(true);
 	});
 
+	it("does not settle a new foreground command when an older bash on the same ID completes", async () => {
+		const fixture = setup(true);
+		const old = await fixture.start("tc-bash", "bash", { command: "first" });
+		await fixture.feed(bashEnd());
+		const next = await fixture.start("tc-bash", "bash", { command: "second" });
+		const result = { content: [{ type: "text", text: "Foreground output" }], details: {} };
+		await fixture.feed(update("tc-bash", "bash", result), jobFrame("Old command finished", "completed", 0));
+		expect(fixture.pending.get("tc-bash")).toBe(next);
+		expect(next).not.toBe(old);
+		expect(blockText(next.block)).not.toContain("Old command finished");
+		expect(blockText(next.block)).toContain("Foreground output");
+		await fixture.feed(end("tc-bash", "bash", result));
+		expect(blockText(next.block)).toContain("Foreground output");
+		expect(fixture.pending.has("tc-bash")).toBe(false);
+	});
+
+	it.each(["before", "after"])("renders a wake failure %s a delayed completed return", async timing => {
+		const fixture = setup(true);
+		const card = await startTask(fixture);
+		const wake = (state: TaskState, wakeRevision: number) => {
+			const result = taskResult(state, "Wake " + state);
+			return update("tc-task", "task", {
+				...result,
+				details: { ...result.details, async: { state, jobId: "Job2", jobIds: ["Job1"], wakeRevision } },
+			});
+		};
+		await fixture.feed(taskUpdate("completed", "Old"), wake("running", 1));
+		if (timing === "before") await fixture.feed(wake("failed", 2));
+		await fixture.feed(taskEnd("completed", "Old"));
+		if (timing === "after") {
+			expect(fixture.pending.get("tc-task")).toBe(card);
+			await fixture.feed(wake("failed", 2));
+		}
+		expect(fixture.pending.has("tc-task")).toBe(false);
+		expect(blockText(card.block)).toContain("Wake failed");
+	});
+
+	it("keeps a mixed task parked if a wake supersedes its first completion", async () => {
+		const fixture = setup(true);
+		const card = await startTask(fixture);
+		const wake = (state: TaskState) => {
+			const result = taskResult(state, `Wake ${state}`);
+			result.details.async = { state, jobId: "Job2", jobIds: ["Job1"], type: "task" };
+			return update("tc-task", "task", result);
+		};
+		await fixture.feed(taskUpdate("completed", "Old outcome"), wake("running"), taskEnd("running", "Inline results"));
+		expect(fixture.pending.get("tc-task")).toBe(card);
+		await fixture.feed(wake("completed"));
+		expect(fixture.pending.has("tc-task")).toBe(false);
+		expect(blockText(card.block)).toContain("Wake completed");
+	});
+
 	it("keeps a parked background block across the next agent turn and finalizes it when its jobs settle", async () => {
 		const fixture = setup();
 		const card = await startTask(fixture);
