@@ -2093,9 +2093,12 @@ export class Composer {
 			!signal.aborted &&
 			revision === this.#revision &&
 			cursor === this.#cursor();
+		// Providers read the flattened draft, where a chip is only its label: a token reaching into
+		// one (the `#1` of `📷 #1`) is the chip's text, not the user's, and could never be replaced.
+		const inChip = (prefix: string) => this.#document.peek().overlapsAtom(cursor - prefix.length, cursor);
 		const show = (result: AutocompleteSuggestions | null) => {
 			if (!current()) return;
-			if (!result?.items.length) {
+			if (!result?.items.length || inChip(result.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
@@ -2113,7 +2116,7 @@ export class Composer {
 
 		const showMention = (snapshot: UnifiedMentionSnapshot | null, isFinal: boolean) => {
 			if (!current()) return;
-			if (!snapshot) {
+			if (!snapshot || inChip(snapshot.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
@@ -2624,9 +2627,24 @@ export class Composer {
 	handleDraftKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#finishJump(key)) return true;
+		const bindings = getKeybindings();
+		const open = this.#completion();
+		// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
+		const up = open?.mention !== undefined && nativeRendering();
+		const completionNav = open?.items.length
+			? bindings.matches(key, up ? "tui.select.down" : "tui.select.up")
+				? "prev"
+				: bindings.matches(key, up ? "tui.select.up" : "tui.select.down")
+					? "next"
+					: bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp")
+						? "pagePrev"
+						: bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown")
+							? "pageNext"
+							: undefined
+			: undefined;
 		const vim = this.#vim;
 		if (vim) {
-			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && this.#completion() !== null) {
+			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && open) {
 				this.#closeCompletion();
 				return true;
 			}
@@ -2634,13 +2652,13 @@ export class Composer {
 				this.#typingAt = -1;
 				this.#provisionalSpace = undefined;
 			}
-			if (vim.handle(key)) {
+			// A menu reopened with Tab owns its navigation keys before Vim treats them as motions.
+			if (!completionNav && vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
 			}
 		}
 		if (this.#backslashSubmit(key)) return true;
-		const bindings = getKeybindings();
 		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
 		if (this.#handleKill(key, bindings)) return true;
 		if (!vim && bindings.matches(key, "tui.editor.redo")) {
@@ -2652,7 +2670,6 @@ export class Composer {
 		const right = bindings.matches(key, "tui.editor.cursorRight");
 		// Tab leaves the selection intact; the field handles Right by collapsing it.
 		if ((tab || right) && this.#hasSelection()) return tab;
-		const open = this.#completion();
 		if (open) {
 			if (bindings.matches(key, "tui.select.cancel")) {
 				this.#closeCompletion();
@@ -2680,16 +2697,11 @@ export class Composer {
 				}
 			}
 			const count = open.items.length;
-			// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
-			const up = open.mention !== undefined && nativeRendering();
 			let selected: number;
-			if (bindings.matches(key, up ? "tui.select.down" : "tui.select.up"))
-				selected = (open.selected + count - 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.up" : "tui.select.down"))
-				selected = (open.selected + 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp"))
-				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
-			else if (bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown"))
+			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
+			else if (completionNav === "next") selected = (open.selected + 1) % count;
+			else if (completionNav === "pagePrev") selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
+			else if (completionNav === "pageNext")
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
 				if (submit || key.raw === "\n") {

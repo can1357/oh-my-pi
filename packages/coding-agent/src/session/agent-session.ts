@@ -127,6 +127,7 @@ import {
 	isRecord,
 	Laps,
 	logger,
+	normalizePathForComparison,
 	postmortem,
 	prompt,
 	Snowflake,
@@ -887,6 +888,17 @@ export class SessionBusyError extends Error {
 	}
 }
 
+/**
+ * A local turn was refused because the session is a collab guest's replica
+ * ({@link AgentSession.setCollabReplica}): the host runs every turn of it.
+ */
+export class CollabReplicaTurnError extends Error {
+	constructor() {
+		super("This session mirrors a collab host: its turns run on the host, not here.");
+		this.name = "CollabReplicaTurnError";
+	}
+}
+
 /** Result of {@link AgentSession.navigateTree}. */
 export interface NavigateTreeResult {
 	editorText?: string;
@@ -1494,8 +1506,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#stopTimeTodoRemindersEnabled = true;
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
+	/** A refused plan waits for the user's feedback: no `ask`/`propose` reminder until their next turn. */
+	#planDecisionAwaitsUser = false;
 	readonly #todo: TodoTracker;
 	readonly #scheduledPrompts: PromptScheduler;
+	/** Set while a collab guest mirrors this session ({@link setCollabReplica}). */
+	#collabReplica = false;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
 	readonly #autoParallel: AutoParallelCoordinator;
 	readonly #modelMentions: ModelMentionRegistry;
@@ -2868,8 +2884,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.emitNotice("error", `Prewalk: failed to update the todo tool: ${error}`, "prewalk");
 				}
 			},
-			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
-				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames),
+			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames, options) =>
+				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames, options),
+			proposeHeadRefresh: () => this.proposeHeadRefresh(),
 			getAllToolNames: () => this.getAllToolNames(),
 			getActiveToolNames: () => this.getActiveToolNames(),
 			getEnabledToolNames: () => this.getEnabledToolNames(),
@@ -4316,7 +4333,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The handler can ask the user to approve the plan mid-turn (ACP), so it runs as a {@link waitForUser}. */
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
-		this.#planProposalHandler = handler ? title => this.waitForUser(() => handler(title)) : undefined;
+		this.#planProposalHandler = handler
+			? (title, signal) => this.waitForUser(() => handler(title, signal))
+			: undefined;
 	}
 
 	#sessionBeforeSwitchReconciler: (() => Promise<void>) | undefined;
@@ -5214,12 +5233,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scheduledPrompts;
 	}
 
+	/** Whether a collab guest mirrors this session, so the host runs its turns. */
+	get isCollabReplica(): boolean {
+		return this.#collabReplica;
+	}
+
+	/**
+	 * Mark this session as a collab guest's replica, or release it. While marked, no local
+	 * request is sent: a prompt, side turn, side request, compaction or branch summary throws
+	 * {@link CollabReplicaTurnError}, idle compaction skips, and scheduled prompts wait. Any
+	 * other main-loop request (continue, retry, queued input) is refused in the session's
+	 * stream. The host owns the conversation; a local turn would run the
+	 * host's transcript on this process's credentials and break the host's prompt cache.
+	 */
+	setCollabReplica(replica: boolean): void {
+		this.#collabReplica = replica;
+	}
+
 	/**
 	 * Send a due scheduled prompt as the user's turn, queued behind a running one. A prompt the
 	 * session refuses before taking it goes back to the host like any dropped prompt.
 	 */
 	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
-		if (this.#isDisposed) return "busy";
+		if (this.#isDisposed || this.#collabReplica) return "busy";
 		if (this.isCompacting) return "busy";
 		const admitted = Promise.withResolvers<void>();
 		let taken = false;
@@ -9721,8 +9757,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		nonMCPToolNames: string[],
 		nonMCPMountedToolNames: string[],
 		registeredToolNames: readonly string[],
+		options?: { leavingPlanMode?: boolean },
 	): Promise<void> {
-		return this.#tools.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames);
+		return this.#tools.restoreNonMCPToolPresentation(
+			nonMCPToolNames,
+			nonMCPMountedToolNames,
+			registeredToolNames,
+			options,
+		);
 	}
 
 	/** Current enabled eval prelude definitions. */
@@ -9952,6 +9994,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		if (this.#collabReplica) return Promise.reject(new CollabReplicaTurnError());
 		if (this.#projectMoveInput)
 			return this.#projectMoveInput.promise.then(() => this.compact(customInstructions, options));
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
@@ -10008,7 +10051,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// pass like the todo reminder and session_stop hook — defer it until nothing can
 		// resume the session, so the resumed turn keeps its context (the threshold path
 		// compacts if still needed).
-		if (this.#projectMoveInput || this.#runActive || this.#wakeSources()) return;
+		if (this.#projectMoveInput || this.#runActive || this.#wakeSources() || this.#collabReplica) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -10397,9 +10440,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.state;
 	}
 
+	/** Whether the session was started with `--plan-yolo`, which plans and approves on its own. */
+	get planYoloConfigured(): boolean {
+		return this.#prewalk.planYoloConfigured;
+	}
+
+	/** Lets a plan-mode turn end without `ask` or `propose` until the user's next turn, e.g. after a refused plan. */
+	awaitUserBeforePlanDecision(): void {
+		this.#planDecisionAwaitsUser = true;
+	}
+
 	setPlanModeState(state: PlanModeState | undefined): void {
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
-		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) this.#forceHeadEvent();
+		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) {
+			this.#forceHeadEvent();
+			this.#planDecisionAwaitsUser = false;
+		}
 		this.#planModeState = state;
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
@@ -10999,6 +11055,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
+		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		return this.#admitSubmission(() => this.#prompt(text, options));
 	}
 
@@ -11088,6 +11145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.autoResumeSuppressed = false;
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;
+		this.#planDecisionAwaitsUser = false;
 		// A user turn owns the next decision; drop a queued forced choice from
 		// a reminder continuation this prompt just preempted.
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
@@ -12913,6 +12971,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		using _writer = this.#independentMoveWriter.enter();
 		const attribution = options?.attribution ?? "user";
+		// A user's steer or follow-up is the feedback a refused plan waits for.
+		if (attribution === "user" && mode !== "aside") this.#planDecisionAwaitsUser = false;
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
@@ -15477,6 +15537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
+			await this.#reconcileModeAfterTransition();
 
 			this.#recordActivation();
 			// Emit session_switch event with reason "fork" to hooks
@@ -15822,6 +15883,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Reports whether Fast or Ultrafast service is realized by the active model. */
 	isFastModeActive(): boolean {
 		return this.#models.isFastModeActive();
+	}
+
+	/** Reports whether Fast can be turned on for the active model; turning it off never depends on it. */
+	isFastModeSupported(): boolean {
+		return this.#models.isFastModeSupported();
 	}
 
 	/** Returns the fast tier a fresh session on `model` realizes from configured `tier.*` settings. */
@@ -16322,6 +16388,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		if (assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
+			return false;
+		}
+		if (this.#planDecisionAwaitsUser) {
 			return false;
 		}
 
@@ -17005,6 +17074,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link prepareConversationRequest}; release the side session with {@link releaseSideSession}.
 	 */
 	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions {
+		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		const parentSessionId = this.sessionId;
 		return this.prepareSimpleStreamOptions(
 			{
@@ -17096,6 +17166,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
@@ -17635,11 +17706,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
 			} else {
-				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
+				// Compared through the filesystem: a symlink spelling of the same directory is no move (#23311).
+				const previousCwd = normalizePathForComparison(previousSessionState.cwd);
+				if (!options?.onCwdChange && normalizePathForComparison(recordedCwd) !== previousCwd) {
 					throw SESSION_CWD_CHANGE_REJECTED;
 				}
 				if (options?.onCwdChange) {
-					if (path.resolve(newCwd) !== path.resolve(previousSessionState.cwd)) {
+					if (normalizePathForComparison(newCwd) !== previousCwd) {
 						cwdChangeTarget = newCwd;
 						if (!(await options.onCwdChange(newCwd, previousSessionState.cwd))) {
 							throw SESSION_CWD_CHANGE_REJECTED;
@@ -18380,6 +18453,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requireIdle?: boolean;
 		} = {},
 	): Promise<NavigateTreeResult> {
+		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
+		if (options.summarize && this.#collabReplica) throw new CollabReplicaTurnError();
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
