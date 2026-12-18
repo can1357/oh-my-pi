@@ -23,7 +23,7 @@ async function build(
 			...session,
 		} as never,
 		hostFeatures,
-		async () => fileCommands,
+		{ loadFileCommands: async () => fileCommands },
 	);
 	return { byName: Object.fromEntries(commands.map(command => [command.name, command])), loaded };
 }
