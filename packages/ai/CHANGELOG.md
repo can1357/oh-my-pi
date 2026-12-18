@@ -12,8 +12,7 @@
 
 ### Fixed
 
-- Antigravity CLI steering no longer gives up after the 5s cancellation timeout or the 60s startup timeout while the previous model call settles; the steer acceptance wait now uses `steerTimeoutMs` only.
-
+- Fixed Antigravity CLI steering giving up after the 5s cancellation timeout while the previous model call settles; steer acceptance now has its own 120s timeout ([#23238](https://github.com/can1357/oh-my-pi/pull/23238) by [@koeria](https://github.com/koeria))
 
 ## [19.8.0] - 2026-12-17
 
