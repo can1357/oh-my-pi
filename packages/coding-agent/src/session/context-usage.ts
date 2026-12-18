@@ -1,4 +1,4 @@
-import type { AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, Tokenizer, WireTools } from "@oh-my-pi/pi-agent-core";
 import type { CompactionSettings } from "@oh-my-pi/pi-agent-core/compaction";
 import { effectiveReserveTokens, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Tool as AiTool, Model } from "@oh-my-pi/pi-ai";
@@ -122,6 +122,9 @@ export interface NonMessageTokenSource {
 		readonly state?: {
 			readonly tools?: readonly ContextTool[];
 		};
+		readonly wireTools?: WireTools;
+		readonly intentTracing?: boolean;
+		contextTools?(): ToolSchemaSource | undefined;
 		/**
 		 * Whether requests to `model` ship description-stripped tool specs because
 		 * the catalog rides in the system prompt (`Agent.prunesToolDescriptions`).
@@ -194,7 +197,7 @@ interface ToolSchemaTokenCache {
 	revision: number;
 	byTokenizer: WeakMap<
 		Tokenizer,
-		{ revision: number; sourceRevision: number; pruneDescriptions: boolean; tokens: number }
+		{ revision: number; sourceRevision: number; pruneDescriptions: boolean; normalized: boolean; tokens: number }
 	>;
 }
 
@@ -255,6 +258,8 @@ export interface ToolSchemaFragments {
 
 /** How {@link toolSchemaFragments} renders one tool definition. */
 export interface ToolSchemaFragmentOptions {
+	/** The schema is already on the wire and the description already includes any examples. */
+	normalized?: boolean;
 	/** Also return `display`: the same fragments with the schema JSON indented by this many spaces. */
 	displayIndent?: number;
 	/**
@@ -270,12 +275,12 @@ export interface ToolSchemaFragmentOptions {
  * the same schema conversion.
  */
 export function toolSchemaFragments(tool: ContextTool, options: ToolSchemaFragmentOptions = {}): ToolSchemaFragments {
-	const { displayIndent, pruneDescriptions = false } = options;
+	const { displayIndent, pruneDescriptions = false, normalized = false } = options;
 	// Extension-supplied tools may carry a non-string name/description or a
 	// parameters value whose wire schema stringifies to `undefined` (e.g. a
 	// callable schema that escaped normalization). A non-string fragment is
 	// fatal inside the native tokenizer, so only real strings are kept.
-	const { name, description, parameters } = tool;
+	const { name, description } = tool;
 	const fragments: string[] = [];
 	const display: string[] | undefined = displayIndent === undefined ? undefined : [];
 	const push = (wire: string, shown: string = wire): void => {
@@ -285,20 +290,19 @@ export function toolSchemaFragments(tool: ContextTool, options: ToolSchemaFragme
 	if (typeof name === "string") push(name);
 	if (!pruneDescriptions && typeof description === "string") push(description);
 	try {
-		const wireTool: AiTool = {
-			name,
-			description,
-			parameters: parameters as AiTool["parameters"],
-			examples: tool.examples,
-		};
-		const fullSchema = toolWireSchema(wireTool) ?? {};
-		const wireSchema = pruneDescriptions ? stripSchemaDescriptions(fullSchema) : fullSchema;
+		let wireSchema: AiTool["parameters"];
+		if (normalized) {
+			wireSchema = tool.parameters;
+		} else {
+			const schema = toolWireSchema(tool) ?? {};
+			wireSchema = pruneDescriptions ? stripSchemaDescriptions(schema) : schema;
+		}
 		const wireJson = JSON.stringify(wireSchema);
 		if (typeof wireJson === "string")
 			push(wireJson, display ? JSON.stringify(wireSchema, null, displayIndent) : wireJson);
 		// The agent loop appends rendered examples to the wire description,
 		// which pruning empties.
-		const examplesBlock = pruneDescriptions ? undefined : renderToolExamples(wireTool);
+		const examplesBlock = pruneDescriptions || normalized ? undefined : renderToolExamples(tool);
 		if (examplesBlock) push(examplesBlock);
 	} catch (error) {
 		// Schema may contain functions or cycles.
@@ -308,11 +312,9 @@ export function toolSchemaFragments(tool: ContextTool, options: ToolSchemaFragme
 }
 
 /** Inputs that select which tool-schema estimate applies, beyond the roster and tokenizer. */
-export interface ToolSchemaEstimateOptions {
+export interface ToolSchemaEstimateOptions extends Pick<ToolSchemaFragmentOptions, "normalized" | "pruneDescriptions"> {
 	/** Caller settings/source revision; a change invalidates the cached estimate. */
 	sourceRevision?: number;
-	/** Count the description-stripped specs sent when the catalog rides in the system prompt. */
-	pruneDescriptions?: boolean;
 }
 
 /**
@@ -329,17 +331,18 @@ export function estimateToolSchemaTokens(
 	tokenizer: Tokenizer,
 	options: ToolSchemaEstimateOptions = {},
 ): number {
-	const { sourceRevision = 0, pruneDescriptions = false } = options;
+	const { sourceRevision = 0, pruneDescriptions = false, normalized = false } = options;
 	const cache = toolSchemaTokenCache(tools);
 	const cached = cache.byTokenizer.get(tokenizer);
 	if (
 		cached?.revision === cache.revision &&
 		cached.sourceRevision === sourceRevision &&
-		cached.pruneDescriptions === pruneDescriptions
+		cached.pruneDescriptions === pruneDescriptions &&
+		cached.normalized === normalized
 	)
 		return cached.tokens;
 
-	const fragments = tools.flatMap(tool => toolSchemaFragments(tool, { pruneDescriptions }).fragments);
+	const fragments = tools.flatMap(tool => toolSchemaFragments(tool, options).fragments);
 	const counter: SchemaTokenizer = tokenizer;
 	const previous = counter[LAST_TOOL_SCHEMA_ESTIMATE];
 	let tokens: number;
@@ -353,7 +356,13 @@ export function estimateToolSchemaTokens(
 		tokens = tokenizer.countTokens(fragments);
 		if (Object.isExtensible(counter)) counter[LAST_TOOL_SCHEMA_ESTIMATE] = { fragments, tokens };
 	}
-	cache.byTokenizer.set(tokenizer, { revision: cache.revision, sourceRevision, pruneDescriptions, tokens });
+	cache.byTokenizer.set(tokenizer, {
+		revision: cache.revision,
+		sourceRevision,
+		pruneDescriptions,
+		normalized,
+		tokens,
+	});
 	return tokens;
 }
 
@@ -378,12 +387,16 @@ export function estimateContextToolSchemaTokens(
  * change (`Agent.prunesToolDescriptions`) changes how much of each spec ships.
  */
 // The per-turn threshold and compaction paths call these helpers repeatedly.
-// Cache by prompt, prompt sources, roster, tokenizer, revision, model schema policy,
-// and prune mode; setSystemPrompt/setTools replace their arrays rather than mutating them.
+// A new committed head can replace the specs without replacing the live roster, and
+// switching models can make a pinned head inapplicable even with the same tokenizer.
 interface NonMessageTokenCache {
 	systemPromptRef: readonly string[];
 	promptSourcesRef: SystemPromptSources | undefined;
 	toolsRef: ToolSchemaSource;
+	wireRef: WireTools | undefined;
+	modelRef: Model | undefined;
+	intentTracing: boolean | undefined;
+	toolsTokens: number;
 	toolSchemasInContext: boolean;
 	pruneToolDescriptions: boolean;
 	toolsRevision: number;
@@ -419,15 +432,21 @@ function nonMessageTokenCacheEntry(
 ): NonMessageTokenCache {
 	const cachedSession: CachedNonMessageTokenSource = session;
 	const systemPromptRef = session.systemPrompt ?? EMPTY_STRING_PARTS;
-	const toolsRef = session.agent?.state?.tools ?? EMPTY_TOOLS;
-	const toolSchemasInContext = session.model?.toolSchemasInContext !== false;
-	const pruneToolDescriptions = session.agent?.prunesToolDescriptions?.(session.model) === true;
+	const { agent, model } = session;
+	const toolsRef = agent?.state?.tools ?? EMPTY_TOOLS;
+	const wireRef = agent?.wireTools;
+	const intentTracing = agent?.intentTracing;
+	const toolSchemasInContext = model?.toolSchemasInContext !== false;
+	const pruneToolDescriptions = agent?.prunesToolDescriptions?.(model) === true;
 	const toolsRevision = getToolSchemaMetadataRevision(toolsRef);
 	let entry = cachedSession[NON_MESSAGE_TOKEN_CACHE];
 	if (
 		entry &&
 		entry.systemPromptRef === systemPromptRef &&
 		entry.toolsRef === toolsRef &&
+		entry.wireRef === wireRef &&
+		entry.modelRef === model &&
+		entry.intentTracing === intentTracing &&
 		entry.toolSchemasInContext === toolSchemasInContext &&
 		entry.pruneToolDescriptions === pruneToolDescriptions &&
 		entry.toolsRevision === toolsRevision &&
@@ -436,10 +455,20 @@ function nonMessageTokenCacheEntry(
 	) {
 		return entry;
 	}
+	const normalized = toolSchemasInContext && model ? agent?.contextTools?.() : undefined;
 	entry = {
 		systemPromptRef,
 		promptSourcesRef: undefined,
 		toolsRef,
+		wireRef,
+		modelRef: model,
+		intentTracing,
+		toolsTokens: estimateContextToolSchemaTokens(normalized ?? toolsRef, tokenizer, model, {
+			// A normalized array is a snapshot, not a roster of live getters.
+			sourceRevision: normalized ? 0 : sourceRevision,
+			pruneDescriptions: pruneToolDescriptions,
+			normalized: normalized !== undefined,
+		}),
 		toolSchemasInContext,
 		pruneToolDescriptions,
 		toolsRevision,
@@ -452,6 +481,15 @@ function nonMessageTokenCacheEntry(
 	return entry;
 }
 
+/** The same tool charge used in the non-message total, including for provider usage anchors. */
+export function computeSessionToolSchemaTokens(
+	session: NonMessageTokenSource,
+	tokenizer: Tokenizer,
+	sourceRevision = 0,
+): number {
+	return nonMessageTokenCacheEntry(session, tokenizer, sourceRevision).toolsTokens;
+}
+
 export function computeNonMessageTokens(
 	session: NonMessageTokenSource,
 	tokenizer: Tokenizer,
@@ -459,14 +497,7 @@ export function computeNonMessageTokens(
 ): number {
 	const entry = nonMessageTokenCacheEntry(session, tokenizer, sourceRevision);
 	if (entry.tokens !== undefined) return entry.tokens;
-	const systemPromptParts = session.systemPrompt ?? EMPTY_STRING_PARTS;
-	const tools = session.agent?.state?.tools ?? EMPTY_TOOLS;
-	const tokens =
-		tokenizer.countTokens(Array.from(systemPromptParts, part => part ?? "")) +
-		estimateContextToolSchemaTokens(tools, tokenizer, session.model, {
-			sourceRevision,
-			pruneDescriptions: entry.pruneToolDescriptions,
-		});
+	const tokens = tokenizer.countTokens(Array.from(entry.systemPromptRef, part => part ?? "")) + entry.toolsTokens;
 	entry.tokens = tokens;
 	return tokens;
 }
@@ -486,11 +517,7 @@ export function computeNonMessageBreakdown(
 	const promptSourcesRef = session.systemPromptSources;
 	if (entry.breakdown && entry.promptSourcesRef === promptSourcesRef) return entry.breakdown;
 	entry.promptSourcesRef = promptSourcesRef;
-	const tools = session.agent?.state?.tools ?? EMPTY_TOOLS;
-	const toolsTokens = estimateContextToolSchemaTokens(tools, tokenizer, session.model, {
-		sourceRevision,
-		pruneDescriptions: entry.pruneToolDescriptions,
-	});
+	const { toolsTokens } = entry;
 	const systemPromptParts = session.systemPrompt ?? EMPTY_STRING_PARTS;
 	const { byBlock } = claimPromptSources(systemPromptParts, promptSourcesRef);
 	let skillsTokens = 0;

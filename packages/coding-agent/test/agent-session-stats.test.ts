@@ -208,7 +208,9 @@ describe("AgentSession session stats", () => {
 			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
 		};
 		const { session, agent, sessionManager } = createTestSession({ model: inlineModel, tools: [tool] });
-		const schemaTokens = estimateToolSchemaTokens(agent.state.tools, agent.tokenizer);
+		agent.intentTracing = true;
+		agent.commitWireTools();
+		const schemaTokens = estimateToolSchemaTokens(agent.normalizedTools(), agent.tokenizer);
 		const promptTokens = schemaTokens + 1_000;
 		const messages: Message[] = [
 			{ role: "user", content: "Look up the account.", timestamp: 1 },
