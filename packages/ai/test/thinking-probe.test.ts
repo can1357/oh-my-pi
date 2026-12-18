@@ -1,6 +1,6 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { describe, expect, it, spyOn } from "bun:test";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
@@ -591,4 +591,55 @@ describe("unknown-model thinking negotiation", () => {
 			else expect(test.saved()).toBeUndefined();
 		},
 	);
+});
+
+describe("capability probe queue priority", () => {
+	it("forwards requestPriority to the probe, so a backgrounded probe cannot pass a foreground request", async () => {
+		await using temp = await TempDir.create("thinking-probe-priority-");
+		const model = deepseekModel();
+		const dbPath = temp.join("models.db");
+		// One in-flight lane: the holder's stream parks, then a backgrounded
+		// request's capability probe (priority 0) and a foreground request
+		// (priority 1) queue behind it. The foreground must dispatch first.
+		const holder = Promise.withResolvers<void>();
+		const dispatches: string[] = [];
+		let real = 0;
+		const fetch = mockFetch((_url, init) => {
+			const body = bodyRecord(init);
+			const probe = isCapabilityProbe(body);
+			dispatches.push(probe ? "probe" : `real-${++real}`);
+			if (dispatches.length === 1) return holder.promise.then(() => chatSuccess());
+			return chatSuccess(probe ? 0 : 2);
+		});
+		const stream = (options: SimpleStreamOptions) =>
+			streamSimple(model, context, {
+				apiKey: "test",
+				fetch,
+				thinkingCapabilityDbPath: dbPath,
+				maxInFlightRequests: { "hosted-deepseek": 1 },
+				...options,
+			}).result();
+
+		const parked = stream({});
+		// Deterministic queue sync: both waiters (the probe and the foreground
+		// request) have entered the limiter before the holder releases.
+		const queued = new Promise<void>(resolve => {
+			let waits = 0;
+			__providerInFlightForTesting.setWaitObserver(() => {
+				if (++waits >= 2) resolve();
+			});
+		});
+		const backgrounded = stream({ reasoning: Effort.High, requestPriority: 0 });
+		const foreground = stream({ requestPriority: 1 });
+		await queued;
+		holder.resolve();
+		await Promise.all([parked, backgrounded, foreground]);
+
+		// The foreground request (priority 1) is granted before the backgrounded
+		// session's capability probe (priority 0).
+		expect(dispatches[0]).toBe("real-1");
+		expect(dispatches[1]).toBe("real-2");
+		expect(dispatches[2]).toBe("probe");
+		__providerInFlightForTesting.setWaitObserver(undefined);
+	}, 20_000);
 });

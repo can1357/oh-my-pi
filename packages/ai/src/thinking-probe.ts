@@ -146,6 +146,10 @@ async function probeRequest<TApi extends Api>(
 			maxHttpAttempts: 1,
 			maxRetryDelayMs: 0,
 			maxInFlightRequests: options.maxInFlightRequests,
+			// The probe competes for the same lane as the real request: keep its
+			// queue priority so a backgrounded session's probe cannot pass a
+			// foreground request (and a foreground probe cannot pass background).
+			requestPriority: options.requestPriority,
 			beforeDispatch: options.beforeDispatch,
 			streamFirstEventTimeoutMs: PROBE_TIMEOUT_MS,
 			streamIdleTimeoutMs: PROBE_TIMEOUT_MS,

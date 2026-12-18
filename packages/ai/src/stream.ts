@@ -347,11 +347,9 @@ function grantLocalSlots(lane: string, slots: LocalSlots): void {
  * 1. Subagent backgrounding is the coding-agent layer's call — it pins the
  * child session's `providers.requestPriority` setting to 0 and that flows in
  * as an explicit option here — so pi-ai itself stays process-agnostic.
- * `options` is untyped here: the dispatch wrapper's generic constraint predates
- * the field, while real callers pass full stream options that carry it.
  */
-function requestSlotPriority(options: unknown): number {
-	const explicit = (options as { requestPriority?: unknown } | undefined)?.requestPriority;
+function requestSlotPriority(options: Pick<StreamOptions, "requestPriority"> | undefined): number {
+	const explicit = options?.requestPriority;
 	if (typeof explicit === "number" && Number.isFinite(explicit)) return explicit;
 	return 1;
 }
@@ -415,7 +413,10 @@ export const __providerInFlightForTesting = {
 };
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "headers"> & {
+	TOptions extends Pick<
+		StreamOptions,
+		"signal" | "maxInFlightRequests" | "beforeDispatch" | "headers" | "requestPriority"
+	> & {
 		apiKey?: ApiKey;
 		extraHeaders?: Record<string, string>;
 	},
