@@ -4,7 +4,7 @@
  */
 import { describe, expect, test, vi } from "bun:test";
 import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
-import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import { bubbleEvent, keypathOf, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
@@ -160,6 +160,62 @@ describe("raw field selection", () => {
 		expect(rows(composer).join("")).toContain("ing");
 		type("\t");
 		expect(composer.text()).toBe("testing ");
+	});
+});
+
+describe("previewing prediction alternatives", () => {
+	const cycle = "\x1b.";
+	test("previews matching alternatives by key and tap without inserting or changing their ranks", () => {
+		const { composer, type, sent } = make();
+		const accepted: number[] = [];
+		const choices = ["ship it", "run tests", "review", "run lint"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: rank => accepted.push(rank) });
+		expect(rows(composer).join("")).toContain("1/4");
+		type(cycle, cycle, cycle);
+		expect(rows(composer).join("")).toContain("run lint");
+		type(cycle);
+		expect(rows(composer).join("")).toContain("ship it");
+		type("run");
+		expect(rows(composer).join("")).toContain("1/2");
+		const bar = composer.node.children().find(node => node.key() === "bar")!;
+		const counter = bar.children().find(node => node.props().role === "omp.composer.cycle")!;
+		const path = pathTo([composer.node], counter);
+		expect(counter.props().actions).toMatchObject({ click: "cyclePrediction" });
+		bubbleEvent(path, { type: "action", key: keypathOf(path), act: "cyclePrediction", mods: [] });
+		expect(rows(composer).join("")).toContain("2/2");
+		expect(composer.text()).toBe("run");
+		expect(accepted).toEqual([]);
+		type("\t");
+		expect(composer.text()).toBe("run lint");
+		expect(accepted).toEqual([3]);
+		expect(sent).toEqual([]);
+	});
+
+	test("gives the suffix priority in narrow fields and resets the preview on a fresh offer", () => {
+		const { composer, type } = make();
+		const choices = signal(["one", "two"]);
+		composer.setPredictions({ choices, shown() {}, accepted() {} });
+		type(cycle);
+		expect(rows(composer, 16).join("")).toContain("two");
+		expect(rows(composer, 16).join("")).not.toContain("2/2");
+		choices.set(["new", "other"]);
+		type("\x1b[C");
+		expect(composer.text()).toBe("new");
+	});
+
+	test("honors a rebound preview key and yields the default to a user binding", async () => {
+		await withKeybindings({ "tui.input.cyclePrediction": "alt+j" }, () => {
+			const { composer, type } = make();
+			composer.setPredictions({ choices: () => ["one", "two"], shown() {}, accepted() {} });
+			type(cycle, "\x1bj", "\t");
+			expect(composer.text()).toBe("two");
+		});
+		await withKeybindings({ "tui.editor.cursorLeft": "alt+." }, () => {
+			const { composer, type } = make({ text: "run" });
+			composer.setPredictions({ choices: () => ["run tests", "run lint"], shown() {}, accepted() {} });
+			type(cycle);
+			expect(composer.cursor()).toBe(2);
+		});
 	});
 });
 

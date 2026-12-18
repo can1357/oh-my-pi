@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Display a key hint after an editor suggestion when there is room for both.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

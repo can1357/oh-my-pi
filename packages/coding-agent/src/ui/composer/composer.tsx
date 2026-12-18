@@ -1571,16 +1571,38 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
-	/** The prediction shown as ghost text: its index and the part not yet typed. */
-	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
+	/** The preview belongs to one offer. A new source or a fresh set of choices starts at the first match. */
+	readonly #preview = computed(() => {
 		const choices = this.#predictions()?.choices();
-		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
-		const typed = this.#text();
-		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
-		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
-		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
+		if (choices?.length) return { choices, rank: signal<number | undefined>(undefined) };
 	});
+
+	/** Keep original ranks for acceptance even when typing narrows the counter to a subset. */
+	readonly #shownPrediction = computed(() => {
+		const preview = this.#preview();
+		if (!preview || this.#completion() !== null || this.#hasSelection()) return;
+		const typed = this.#text();
+		if (typed.includes("\n") || this.#cursor() !== typed.length) return;
+		const { choices } = preview;
+		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return;
+		const matches: number[] = [];
+		for (const [rank, choice] of choices.entries()) {
+			if (typed.length < choice.length && choice.startsWith(typed)) matches.push(rank);
+		}
+		if (!matches.length) return;
+		const position = Math.max(0, matches.indexOf(preview.rank() ?? -1));
+		const index = matches[position]!;
+		const counter = matches.length > 1 ? `${position + 1}/${matches.length}` : undefined;
+		return { index, suffix: choices[index]!.slice(typed.length), preview, matches, position, counter };
+	});
+
+	#cyclePrediction(): boolean {
+		const shown = this.#shownPrediction();
+		if (!shown?.counter || this.#notice()) return false;
+		const { preview, matches, position } = shown;
+		preview.rank.set(matches[(position + 1) % matches.length]);
+		return true;
+	}
 
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
@@ -2719,6 +2741,7 @@ export class Composer {
 			return true;
 		}
 		if (right) return this.#acceptPrediction() || this.#acceptWord(false);
+		if (bindings.matches(key, "tui.input.cyclePrediction") && this.#cyclePrediction()) return true;
 		if (bindings.matches(key, "tui.editor.cursorUp")) return this.#historyUp();
 		if (bindings.matches(key, "tui.editor.cursorDown")) return this.#historyDown();
 		if (bindings.matches(key, "tui.editor.jumpForward")) this.#jump = "forward";
@@ -3127,8 +3150,11 @@ export class Composer {
 			const caretFocus = terminal ? this.#caretFocus() : undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
+			const counter = this.#shownPrediction()?.counter;
+			const cycle = counter && actionKey("tui.input.cyclePrediction");
 			return {
 				decor: termDecor(),
+				...(cycle ? { ghostHint: `${counter} ${cycle} next` } : {}),
 				caret: terminal ? "none" : m === "insert" || m === "replace" ? "underline" : "block",
 				caretEnd: terminal
 					? "none"
@@ -3274,6 +3300,21 @@ export class Composer {
 						actions={{ click: "composer.to.clear" }}
 					/>
 				</row>
+			);
+		};
+		const cycleControl = (): JSXNode => {
+			const counter = this.#shownPrediction()?.counter;
+			if (!counter || this.#notice()) return null;
+			const [key] = getKeybindings().keysFor("tui.input.cyclePrediction");
+			return (
+				<text
+					key="cycle"
+					actions={{ click: "cyclePrediction" }}
+					role="omp.composer.cycle"
+					text={counter}
+					title={key ? `Next suggestion  ${formatTooltipKey(key)}` : "Next suggestion"}
+					wrap="none"
+				/>
 			);
 		};
 		const submitControl = (): JSXNode =>
@@ -3521,6 +3562,8 @@ export class Composer {
 				onAction={(act, event) => {
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
+					} else if (act === "cyclePrediction") {
+						this.#cyclePrediction();
 					} else if (act === "composer.to.clear") {
 						this.clearAddress();
 					} else if (!this.#actionHandlers.some(handler => handler(act, event.value))) {
@@ -3548,6 +3591,7 @@ export class Composer {
 					{() => this.#slots().rate}
 					{() => this.#slots().extras ?? <row key="gap" grow={1} />}
 					{() => this.#slots().usage}
+					{cycleControl}
 					{() => this.#slots().dictation}
 					{submitControl}
 				</row>

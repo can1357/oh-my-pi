@@ -317,6 +317,8 @@ export interface EditorTermRange {
 
 /** Terminal-only look facts of an `editor`/`input` node (its `term` prop). */
 export type EditorTerm = {
+	/** Dim trailing key hint, omitted when the suggestion needs the space. */
+	readonly ghostHint?: string;
 	/** Ranges drawn instead of `decor` (when the terminal look differs from the native one). */
 	readonly decor?: readonly EditorTermRange[];
 	/** The caret over a character: inverse block (default), underline, or nothing (the hardware cursor alone). */
@@ -666,6 +668,9 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 				if (ghost) {
 					tail += `${theme.style("dim", ghost)}${base[0]}`;
 					width += visibleWidth(ghost);
+					const hint = term?.ghostHint;
+					if (hint && ghost === props.ghost && width + 2 + visibleWidth(hint) <= Math.min(wrapWidth, room))
+						tail += `  ${theme.style("dim", hint)}${base[0]}`;
 				}
 			}
 		}

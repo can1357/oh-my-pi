@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Preview the next matching composer prediction with `Alt+.` or by tapping the counter in Tern. Press `Tab` or `Right` to insert it.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
