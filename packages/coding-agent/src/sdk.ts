@@ -283,12 +283,13 @@ import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
+	getRetryFallbackRevertPolicy,
 	installRetryFallbackRole,
 	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
-import { describeUsageFallback } from "./session/retry-fallback-reason";
+import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
@@ -3917,7 +3918,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? availableModels
 				: allEnabledModels;
 			let usageFallbackTriggered = false;
-			let usageFallbackReason: { from: string; reason: string } | undefined;
+			/** The first model the usage preflight skipped: its pattern, selector and health. */
+			let usageFallbackReason: { pattern: string; from: string; health: ModelUsageHealth } | undefined;
+			const noteUsageFallback = (
+				pattern: string,
+				model: Model,
+				thinkingLevel: ConfiguredThinkingLevel | undefined,
+				health: ModelUsageHealth,
+			) => {
+				usageFallbackTriggered = true;
+				usageFallbackReason ??= {
+					pattern,
+					from: formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel),
+					health,
+				};
+			};
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
@@ -3966,14 +3981,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 						}
 						if (modelFallbackEnabled) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -3987,14 +3995,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							modelFallbackEnabled &&
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -4063,8 +4064,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				// Only a skip of the chain's own primary holds; a model skipped later in the chain is not
+				// what the session returns to.
 				initialRetryFallback =
-					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
+					retryFallback && usageFallbackReason?.pattern === retryFallback.originalSelector
+						? {
+								...retryFallback,
+								usageHold: { checkAfter: earliestUsageReset(usageFallbackReason.health, Date.now()) },
+							}
+						: retryFallback;
 				modelFallbackMessage = undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
@@ -4075,7 +4083,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						formatModelStringWithRouting(selectedModel),
 						effectiveThinkingLevel,
 					);
-					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
+					const reason = describeUsageFallback(
+						usageFallbackReason.health,
+						cfgRetryUsageReservePct.get(settings),
+						initialRetryFallback?.usageHold !== undefined &&
+							getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
+					);
+					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
