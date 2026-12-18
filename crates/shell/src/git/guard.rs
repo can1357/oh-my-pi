@@ -952,24 +952,35 @@ impl<'a> Invocation<'a> {
 					at += 1;
 				},
 				"-c" => {
-					let setting = args.get(at)?.to_ascii_lowercase();
-					if let Some(value) = setting.strip_prefix("submodule.recurse") {
-						recurse = Some(!matches!(value, "=false" | "=no" | "=off" | "=0"));
+					let setting = args.get(at)?;
+					if let Some(value) = setting
+						.get(..17)
+						.filter(|key| key.eq_ignore_ascii_case("submodule.recurse"))
+						.map(|_| &setting[17..])
+					{
+						recurse = Some(
+							!["=false", "=no", "=off", "=0"]
+								.iter()
+								.any(|off| value.eq_ignore_ascii_case(off)),
+						);
 					}
 					at += 1;
 				},
 				"--config-env" => {
 					// Its value comes from the environment; assume it turns
 					// recursion on.
-					let setting = args.get(at)?.to_ascii_lowercase();
-					if setting.starts_with("submodule.recurse=") {
+					if args
+						.get(at)?
+						.get(..18)
+						.is_some_and(|key| key.eq_ignore_ascii_case("submodule.recurse="))
+					{
 						recurse = Some(true);
 					}
 					at += 1;
 				},
 				arg if arg
-					.to_ascii_lowercase()
-					.starts_with("--config-env=submodule.recurse=") =>
+					.get(..31)
+					.is_some_and(|key| key.eq_ignore_ascii_case("--config-env=submodule.recurse=")) =>
 				{
 					recurse = Some(true);
 				},
