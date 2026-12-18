@@ -527,7 +527,7 @@ function validateObjectKeywords(
 	const properties = isRecord(schema.properties) ? schema.properties : {};
 	if (isRequiredSet(schema.required)) {
 		for (const key of schema.required) {
-			if (!(key in value)) {
+			if (!Object.hasOwn(value, key)) {
 				pushIssue(issues, [...path, key], "is required", { keyword: "required" });
 				valid = false;
 			}
@@ -535,7 +535,7 @@ function validateObjectKeywords(
 	}
 
 	for (const key in properties) {
-		if (!(key in value)) continue;
+		if (!Object.hasOwn(value, key)) continue;
 		valid = validateSchemaNode(properties[key], value[key], [...path, key], ctx, issues) && valid;
 	}
 
@@ -570,11 +570,11 @@ function validateObjectKeywords(
 		const dependentRequired = schema.dependentRequired;
 		for (const key in dependentRequired) {
 			const deps = dependentRequired[key];
-			if (!(key in value)) continue;
+			if (!Object.hasOwn(value, key)) continue;
 			if (!Array.isArray(deps)) continue;
 			for (const dep of deps) {
 				if (typeof dep !== "string") continue;
-				if (!(dep in value)) {
+				if (!Object.hasOwn(value, dep)) {
 					pushIssue(issues, [...path, dep], `is required when "${key}" is present`, {
 						keyword: "dependentRequired",
 					});
@@ -587,7 +587,7 @@ function validateObjectKeywords(
 	if (isRecord(schema.dependentSchemas)) {
 		const dependentSchemas = schema.dependentSchemas;
 		for (const key in dependentSchemas) {
-			if (!(key in value)) continue;
+			if (!Object.hasOwn(value, key)) continue;
 			valid = validateSchemaNode(dependentSchemas[key], value, path, ctx, issues) && valid;
 		}
 	}

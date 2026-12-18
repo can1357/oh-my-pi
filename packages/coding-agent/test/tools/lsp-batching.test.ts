@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
+import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
@@ -14,6 +17,7 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-
 import { addFileWriteFallback } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { cleanupTempDirs, commitFiles, initRepo, tempDir as repoDir } from "../helpers/tcodingagen38";
 
 function createFormatter(format: (filePath: string, content: string) => Promise<string>): ServerConfig {
 	return {
@@ -119,6 +123,72 @@ describe("createLspWritethrough batching", () => {
 		expect(loadConfig).toHaveBeenCalledTimes(1);
 		expect(await Bun.file(file("a.ts")).text()).toBe("const applied = true;\n");
 		expect((await fs.stat(file("b.ts"))).isDirectory()).toBe(true);
+	});
+});
+
+/**
+ * The batch flush formats every entry of a multi-write message after the earlier calls returned; their
+ * formatter rewrites belong to the agent that wrote them, as a single formatted write's do (#23250).
+ */
+describe("write tool batch flush under lsp.formatOnWrite", () => {
+	let sessionManager: SessionManager;
+	let authStorage: AuthStorage;
+
+	beforeEach(async () => {
+		sessionManager = SessionManager.inMemory(os.tmpdir());
+		authStorage = await AuthStorage.create(":memory:");
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		const formatter = createFormatter(async (_filePath, content) => content.replaceAll("=1", " = 1;"));
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["formatter", formatter]]);
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		authStorage.close();
+		await sessionManager.close();
+		await cleanupTempDirs();
+	});
+
+	it("journals the formatting of earlier entries, so commit.draft selects them whole", async () => {
+		const root = await repoDir("omp-lsp-batch-journal-");
+		await initRepo(root);
+		await commitFiles(root, { "a.ts": "const a = 0;\n", "b.ts": "const b = 0;\n" });
+		const journal = ChangeJournal.at(await repoDir("omp-lsp-batch-journal-artifacts-"));
+		const session: ToolSession = {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.formatOnWrite": true, "lsp.diagnosticsOnWrite": false }),
+			enableLsp: true,
+			recordFileChange: ({ tool, path, before, after }) =>
+				journal.recordChange({ agent: "Main", tool, path, before, after }),
+		};
+		const context: AgentToolContext = {
+			sessionManager,
+			modelRegistry: new ModelRegistry(authStorage, path.join(root, ".models.yml")),
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+		const batchId = `journal-batch-${crypto.randomUUID()}`;
+		const calls = [
+			{ id: "a", name: "write" },
+			{ id: "b", name: "write" },
+		];
+		const tool = new WriteTool(session);
+		for (const [index, { id }] of calls.entries()) {
+			const toolCall: ToolCallContext = { batchId, index, total: calls.length, toolCalls: calls };
+			const params = { path: path.join(root, `${id}.ts`), content: `const ${id}=1\n` };
+			await tool.execute(id, params, undefined, undefined, { ...context, toolCall });
+		}
+		await journal.flush();
+
+		expect(await Bun.file(path.join(root, "a.ts")).text()).toBe("const a = 1;\n");
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		expect(draft.selection().map(change => change.path)).toEqual(["a.ts", "b.ts"]);
+		expect(draft.summary()).not.toContain("unrecorded change");
 	});
 });
 
