@@ -122,6 +122,21 @@ describe("task schema per-call model field", () => {
 	afterEach(() => vi.restoreAllMocks());
 });
 
+describe("task schema wake field", () => {
+	it.each([false, true])("accepts wake at the top level and per item of a batch (isolation %p)", async isolation => {
+		const tool = await toolFor({ "task.batch": true, "task.isolation.enabled": isolation });
+		const parsed = (tool.parameters as (input: unknown) => unknown)({
+			context: "Shared goal.",
+			wake: "all",
+			tasks: [{ task: "Map the auth module.", solutionSpace: "c", wake: "each" }],
+		});
+		expect(parsed instanceof type.errors ? parsed.summary : parsed).toMatchObject({
+			wake: "all",
+			tasks: [{ wake: "each" }],
+		});
+	});
+});
+
 describe("task spawn validation", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();

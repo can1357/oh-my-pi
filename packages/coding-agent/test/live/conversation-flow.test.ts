@@ -47,14 +47,19 @@ interface SentMessage {
 	delegation_item_id?: string;
 	channel?: string;
 	content?: { text: string }[];
+	state?: string;
+	call_id?: string;
+	output?: string;
+	text?: string;
 }
 
 /** A started call over a stubbed transport and session; `server` and `emit` feed realtime and session events. */
-async function startCall(history: AgentMessage[] = []) {
+async function startCall(history: AgentMessage[] = [], options?: { endpoint?: string }) {
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
 	let emit: ((event: AgentSessionEvent) => void) | undefined;
 	const sent: SentMessage[] = [];
 	const delegated: AgentMessage[] = [];
+	const controlCalls: string[] = [];
 	let busy = false;
 	const awaitedSends: { count: number; resolve: () => void }[] = [];
 	const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
@@ -78,7 +83,7 @@ async function startCall(history: AgentMessage[] = []) {
 	const session = {
 		modelRegistry: { authStorage: {} },
 		model: { provider: "openai-codex" },
-		settings: Settings.isolated({}),
+		settings: Settings.isolated(options?.endpoint ? { "live.endpoint": options.endpoint } : {}),
 		sessionId: "s1",
 		messages: history,
 		get isStreaming() {
@@ -100,6 +105,16 @@ async function startCall(history: AgentMessage[] = []) {
 				timestamp: ++clock,
 			});
 		},
+		abort: async () => {
+			controlCalls.push("abort");
+			busy = false;
+		},
+		steer: async (text: string) => {
+			controlCalls.push(`steer:${text}`);
+		},
+		followUp: async (text: string) => {
+			controlCalls.push(`follow_up:${text}`);
+		},
 	} as unknown as LiveSessionControllerOptions["session"];
 	const controller = new LiveSessionController({
 		session,
@@ -112,6 +127,8 @@ async function startCall(history: AgentMessage[] = []) {
 	return {
 		controller,
 		sent,
+		controlCalls,
+		server,
 		/** What the coding agent's model reads for each delegated request, in order. */
 		backendSees: () => convertToLlm(delegated).map(textOf),
 		/** Resolves once `count` messages went out; `stop` drops sends still queued when it begins. */
@@ -293,5 +310,72 @@ describe("live call started mid-session", () => {
 		await call.controller.stop();
 
 		expect(call.transportOptions()?.initialItems).toEqual([]);
+	});
+});
+
+describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in", () => {
+	test("pushes replaceable live state on tool events and uses response.speak for concise final answers", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.server({ type: "session.started", session: { id: "rtc_custom" } });
+		call.delegate("d1", "Run the unit tests");
+		call.setBusy(true);
+		call.emit({
+			type: "tool_execution_start",
+			toolCallId: "t1",
+			toolName: "bash",
+			args: { command: "bun test" },
+			intent: "run tests",
+		});
+		call.emit({ type: "tool_execution_end", toolCallId: "t1", toolName: "bash", result: {}, isError: false });
+		call.setBusy(false);
+		call.answer(assistant("All twelve tests passed."));
+		call.emit({ type: "agent_end", messages: [] });
+		await call.sends(5);
+		await call.controller.stop();
+
+		const stateUpdates = call.sent.filter(m => m.type === "session.state.update").map(m => m.state);
+		expect(stateUpdates.some(s => s?.includes("running_tools: bash(run tests)"))).toBe(true);
+		expect(stateUpdates.some(s => s?.includes("recent_tools: bash(run tests):ok"))).toBe(true);
+		expect(call.sent.find(m => m.type === "response.speak")).toEqual({
+			type: "response.speak",
+			text: "All twelve tests passed.",
+			delegation_item_id: "d1",
+		});
+	});
+
+	test("executes abort, steer, follow_up, and status control actions directly on the session", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.setBusy(true);
+		call.server({ type: "control.requested", call_id: "c_steer", control: { action: "steer", text: "skip lint" } });
+		call.server({
+			type: "control.requested",
+			call_id: "c_follow",
+			control: { action: "follow_up", text: "check git status" },
+		});
+		call.server({ type: "control.requested", call_id: "c_status", control: { action: "status" } });
+		call.server({ type: "control.requested", call_id: "c_abort", control: { action: "abort" } });
+		// 4 control.result messages plus 2 session.state.update transitions (busy -> idle).
+		await call.sends(6);
+		await call.controller.stop();
+
+		expect(call.controlCalls).toEqual(["steer:skip lint", "follow_up:check git status", "abort"]);
+		const results = call.sent.filter(m => m.type === "control.result");
+		expect(results.map(r => r.call_id).sort()).toEqual(["c_abort", "c_follow", "c_status", "c_steer"]);
+		expect(results.find(r => r.call_id === "c_abort")?.output).toContain("Aborted");
+	});
+
+	test("records exact heard text on barge-in for subsequent delegation context", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
+		call.server({
+			type: "turn.interrupted",
+			heard_text: "I found two failing tests",
+			full_text: "I found two failing tests in auth and billing.",
+		});
+		call.delegate("d2", "Fix only the first one");
+		await call.controller.stop();
+
+		const [promptText] = call.backendSees();
+		expect(promptText).toContain("I found two failing tests [interrupted]");
+		expect(promptText).not.toContain("in auth and billing");
 	});
 });

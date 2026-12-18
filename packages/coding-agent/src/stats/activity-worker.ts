@@ -2,14 +2,15 @@
  * Stats activity worker thread. Spawned by `activity-client.ts` as a Bun
  * `Worker` (re-entered through the agent CLI's hidden
  * `__omp_worker_stats_activity` selector, or loaded directly outside a CLI
- * host). Owns the stats DB handle for the `/usage` heatmap load so the
- * synchronous SQLite work never runs on the TUI thread; the parent terminates
- * the worker once `done` arrives.
+ * host). Owns the stats DB handle for the `/usage` heatmap load and the Wrapped
+ * recap so the synchronous SQLite work never runs on the TUI thread; the parent
+ * terminates the worker once its request settles.
  */
 import { parentPort } from "node:worker_threads";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { getDailyActivity, readDailyActivity } from "@oh-my-pi/omp-stats/db";
 import type { DailyActivityPoint } from "@oh-my-pi/omp-stats/shared-types";
+import { computeWrappedReport } from "@oh-my-pi/omp-stats/wrapped";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import type { StatsActivityWorkerInbound, StatsActivityWorkerOutbound } from "./activity-protocol";
 
@@ -55,11 +56,23 @@ async function handleLoad(id: string): Promise<void> {
 	}
 }
 
+async function handleWrapped(id: string, year: number): Promise<void> {
+	try {
+		await syncAllSessions();
+		send({ type: "wrapped", id, report: await computeWrappedReport(year) });
+	} catch (error) {
+		send({ type: "error", id, error: error instanceof Error ? error.message : String(error) });
+	}
+}
+
 function handle(data: unknown): void {
 	const message = data as StatsActivityWorkerInbound;
 	switch (message.type) {
 		case "load":
 			void handleLoad(message.id);
+			return;
+		case "wrapped":
+			void handleWrapped(message.id, message.year);
 			return;
 	}
 }

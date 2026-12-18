@@ -1,7 +1,9 @@
 //! Snapcompact frame rendering.
 //!
-//! Resolve one installed outline face for the entire transcript, then render
-//! pre-normalized text on a fixed grid using only that face. Text
+//! Resolve one outline face for the entire transcript, then render
+//! pre-normalized text on a fixed grid using only that face. Installed faces
+//! come first; a bundled `DejaVu Sans Mono` subset backs them on systems with
+//! no covering face, such as fontless containers. Text
 //! normalization, pagination, and provider-specific shapes live in
 //! `packages/snapcompact`.
 
@@ -57,6 +59,16 @@ const DIM_OFF: u32 = 0x0f;
 /// newline runs to it.
 const FULL_BLOCK: u32 = 0x2588;
 
+/// `DejaVu Sans Mono` 2.37 subset to Latin, Greek, Cyrillic, punctuation,
+/// arrows, math, technical, box-drawing, block and geometric glyphs (see
+/// `data/README.md`). Decompressed only when no installed face covers a
+/// transcript.
+static BUNDLED_FONT: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+	zstd::decode_all(&include_bytes!("../data/dejavu-sans-mono.ttf.zst")[..])
+		.expect("snapcompact: bundled font decode failed")
+		.into_boxed_slice()
+});
+
 struct LoadedFace {
 	font: Font,
 	/// `cmap` bytes copied from the same font snapshot as `font`, so lookup IDs
@@ -64,18 +76,66 @@ struct LoadedFace {
 	cmap: Box<[u8]>,
 }
 
-struct SystemFace {
-	id:       ID,
+impl LoadedFace {
+	fn parse(data: &[u8], collection_index: u32) -> Option<Self> {
+		let cmap = cmap_table(data, collection_index)?;
+		let font = Font::from_bytes(data, FontSettings {
+			collection_index,
+			load_substitutions: false,
+			..FontSettings::default()
+		})
+		.ok()?;
+		Some(Self { font, cmap })
+	}
+}
+
+fn cmap_table(data: &[u8], collection_index: u32) -> Option<Box<[u8]>> {
+	Face::parse(data, collection_index)
+		.ok()?
+		.raw_face()
+		.table(Tag::from_bytes(b"cmap"))
+		.map(Box::from)
+}
+
+enum FaceSource {
+	Installed(ID),
+	Bundled,
+}
+
+impl FaceSource {
+	fn cmap(&self) -> Option<Box<[u8]>> {
+		match *self {
+			Self::Installed(id) => read_cmap(id),
+			Self::Bundled => cmap_table(&BUNDLED_FONT, 0),
+		}
+	}
+
+	fn load(&self) -> Option<LoadedFace> {
+		match *self {
+			Self::Installed(id) => system_font_db()
+				.with_face_data(id, LoadedFace::parse)
+				.flatten(),
+			Self::Bundled => LoadedFace::parse(&BUNDLED_FONT, 0),
+		}
+	}
+}
+
+struct CandidateFace {
+	source:   FaceSource,
 	/// Reject non-covering faces without loading all of their glyph outlines.
 	cmap:     OnceLock<Option<Box<[u8]>>>,
 	outlines: OnceLock<Option<LoadedFace>>,
 }
 
-impl SystemFace {
+impl CandidateFace {
+	const fn new(source: FaceSource) -> Self {
+		Self { source, cmap: OnceLock::new(), outlines: OnceLock::new() }
+	}
+
 	fn covers(&self, chars: &[char]) -> bool {
 		let Some(subtable) = self
 			.cmap
-			.get_or_init(|| read_cmap(self.id))
+			.get_or_init(|| self.source.cmap())
 			.as_deref()
 			.and_then(cmap::Table::parse)
 			.and_then(select_unicode_subtable)
@@ -89,26 +149,7 @@ impl SystemFace {
 			return false;
 		}
 
-		let Some(loaded) = self
-			.outlines
-			.get_or_init(|| {
-				system_font_db().with_face_data(self.id, |data, collection_index| {
-					let cmap = Face::parse(data, collection_index)
-						.ok()?
-						.raw_face()
-						.table(Tag::from_bytes(b"cmap"))
-						.map(Box::from)?;
-					let font = Font::from_bytes(data, FontSettings {
-						collection_index,
-						load_substitutions: false,
-						..FontSettings::default()
-					})
-					.ok()?;
-					Some(LoadedFace { font, cmap })
-				})?
-			})
-			.as_ref()
-		else {
+		let Some(loaded) = self.outlines.get_or_init(|| self.source.load()).as_ref() else {
 			return false;
 		};
 		let Some(subtable) = cmap::Table::parse(&loaded.cmap).and_then(select_unicode_subtable)
@@ -131,13 +172,7 @@ fn read_cmap(id: ID) -> Option<Box<[u8]>> {
 	if let Source::File(path) = &source {
 		return read_file_cmap(path, index);
 	}
-	db.with_face_data(id, |data, index| {
-		let face = Face::parse(data, index).ok()?;
-		face
-			.raw_face()
-			.table(Tag::from_bytes(b"cmap"))
-			.map(Box::from)
-	})?
+	db.with_face_data(id, cmap_table)?
 }
 
 /// Read the `cmap` table of face `index` in an sfnt file or collection.
@@ -186,27 +221,29 @@ fn read_file_cmap(path: &Path, index: u32) -> Option<Box<[u8]>> {
 	Some(table)
 }
 
-struct SystemFonts {
-	faces:       Vec<SystemFace>,
+struct CandidateFaces {
+	/// Installed faces in CJK preference order, then the bundled face.
+	faces:       Vec<CandidateFace>,
 	latin_order: Vec<usize>,
 }
 
-static SYSTEM_FONTS: LazyLock<SystemFonts> = LazyLock::new(|| {
-	let mut faces: Vec<_> = system_font_db()
+static CANDIDATE_FACES: LazyLock<CandidateFaces> = LazyLock::new(|| {
+	let mut installed: Vec<_> = system_font_db()
 		.faces()
 		.filter(|face| !is_last_resort(face))
 		.collect();
-	faces.sort_by_key(|&face| face_rank(face, true));
-	let mut latin_order: Vec<_> = (0..faces.len()).collect();
-	latin_order.sort_by_key(|&index| face_rank(faces[index], false));
-	SystemFonts {
-		faces: faces
+	installed.sort_by_key(|&face| face_rank(face, true));
+	let mut latin_order: Vec<_> = (0..installed.len()).collect();
+	latin_order.sort_by_key(|&index| face_rank(installed[index], false));
+	// The bundled face ranks last in both orders: an installed face that covers
+	// the transcript keeps drawing it exactly as before.
+	latin_order.push(installed.len());
+	CandidateFaces {
+		faces: installed
 			.into_iter()
-			.map(|face| SystemFace {
-				id:       face.id,
-				cmap:     OnceLock::new(),
-				outlines: OnceLock::new(),
-			})
+			.map(|face| FaceSource::Installed(face.id))
+			.chain([FaceSource::Bundled])
+			.map(CandidateFace::new)
 			.collect(),
 		latin_order,
 	}
@@ -273,7 +310,7 @@ fn resolve_font(chars: &str) -> Option<u32> {
 	// Check non-ASCII glyphs first: they rule out most candidate faces faster.
 	chars.sort_unstable_by_key(char::is_ascii);
 	let cjk = chars.iter().any(|&ch| is_wide(ch as u32));
-	let fonts = &*SYSTEM_FONTS;
+	let fonts = &*CANDIDATE_FACES;
 	(0..fonts.faces.len())
 		.map(|index| if cjk { index } else { fonts.latin_order[index] })
 		.find(|&index| fonts.faces[index].covers(&chars))
@@ -836,7 +873,8 @@ pub struct SnapcompactRenderOptions {
 	pub columns:     Option<u32>,
 }
 
-/// Select one installed face covering every supplied printable character.
+/// Select one face covering every supplied printable character: an installed
+/// face when one does, else the bundled `DejaVu Sans Mono` subset.
 ///
 /// Runs on a worker: the first call reads every installed face's `cmap` and
 /// parses covering faces' outlines. The caller supplies distinct scalars,
@@ -898,7 +936,7 @@ fn render_snapcompact_png_sync(
 			"Frame size {size} cannot fit a {target_w}x{target_h} cell grid (repeat {repeat})"
 		)));
 	}
-	let (font, subtable) = SYSTEM_FONTS
+	let (font, subtable) = CANDIDATE_FACES
 		.faces
 		.get(options.font_id as usize)
 		.and_then(|face| {
@@ -1053,9 +1091,8 @@ mod tests {
 	}
 
 	#[test]
-	fn system_face_renders_ink_and_rejects_unsupported_input() {
-		// Minimal installations may have no fonts at all.
-		let Some(id) = resolve_font("Ab") else { return };
+	fn resolved_face_renders_ink_and_rejects_unsupported_input() {
+		let id = resolve_font("Ab").expect("the bundled face covers ASCII");
 		// Reject unsupported characters even after the grid's clipping boundary.
 		let too_long = "Ab".repeat(64) + "\u{10ffff}";
 		let error = render_snapcompact_png_sync(too_long, options(64, id)).unwrap_err();
@@ -1074,8 +1111,38 @@ mod tests {
 	}
 
 	#[test]
+	fn bundled_face_draws_transcripts_without_installed_fonts() {
+		// A fontless system's only candidate: the face after every installed one.
+		let face = CandidateFace::new(FaceSource::Bundled);
+		let text = "?Az09~éß€αΣЖ→≈≤±×µ°…“”—•─│▒■";
+		assert!(face.covers(&text.chars().collect::<Vec<_>>()));
+		assert!(!face.covers(&['漢']));
+		let loaded = face
+			.outlines
+			.get()
+			.and_then(Option::as_ref)
+			.expect("covering face loads");
+		let subtable = cmap::Table::parse(&loaded.cmap)
+			.and_then(select_unicode_subtable)
+			.expect("bundled face has a Unicode cmap");
+		let grid = Grid { cols: 16, rows: 4, repeat: 1, cell_w: 8, cell_h: 16 };
+		let params = RenderParams {
+			size:       128,
+			grid:       &grid,
+			doc:        false,
+			black_ink:  true,
+			wide_cells: true,
+		};
+		let encoded = render_png_with_face(text, &params, &loaded.font, subtable).expect("render");
+		let png = image::load_from_memory(&STANDARD.decode(&*encoded).expect("base64 PNG"))
+			.expect("decode PNG")
+			.into_rgb8();
+		assert!((0..16).any(|y| (8..16).any(|x| png.get_pixel(x, y).0 != PALETTE[0])));
+	}
+
+	#[test]
 	fn frame_height_hugs_rows_and_columns_must_be_valid() {
-		let Some(id) = resolve_font("A") else { return };
+		let id = resolve_font("A").expect("the bundled face covers ASCII");
 		let text = "A".repeat(16 * 5);
 		let png = render(&text, options(128, id));
 		assert_eq!(png.dimensions(), (128, 80));

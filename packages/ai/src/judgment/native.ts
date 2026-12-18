@@ -47,6 +47,7 @@ import {
 	naceWire,
 	openrouterDecisionsWire,
 	referencedImageAssets,
+	stencilSystemOneWire,
 	typesafeWire,
 	workersAiWire,
 } from "./systemone";
@@ -76,6 +77,7 @@ const JUDGMENT_WIRES = {
 	"google-decisions": googleDecisionsWire,
 	"liquid-systemone": liquidWire,
 	"nace-systemone": naceWire,
+	"stencil-systemone": stencilSystemOneWire,
 } as const satisfies Partial<Record<Api, JudgmentWire>>;
 
 /** APIs {@link NativeJudge} can serve. */

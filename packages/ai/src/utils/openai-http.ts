@@ -127,6 +127,8 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
+				// A relayed 5xx carrying a usage-policy refusal fails identically on replay.
+				!AIError.isPromptPolicyRefusal(bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
 			// Bun's native fetch enforces a hard ~300s pre-response timeout (issue #2422).
 			// Cold large-context streams legitimately exceed it; the caller's

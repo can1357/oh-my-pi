@@ -1304,6 +1304,37 @@ describe("ModelRegistry", () => {
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
 		});
 
+		test("an authored maxTokens, not the 64k OpenAI-compatible clamp, caps the request", async () => {
+			const groqId = "llama-3.1-8b-instant";
+			const registry = create({
+				radiance: customProvider("openai-completions", PROXY, { id: "qwen-next", maxTokens: 131_072 }),
+				groq: { modelOverrides: { [groqId]: { maxTokens: 100_000 } } },
+			});
+			const catalogRow = getBundledModels("groq").find(model => model.id === groqId);
+			const sentMaxTokens = async (model: Model | undefined) => {
+				if (!model) throw new Error("expected model");
+				let body: Record<string, unknown> = {};
+				const fetch: FetchImpl = async (_input, init) => {
+					body = JSON.parse(String(init?.body));
+					const chunk = { id: "c", object: "chat.completion.chunk", created: 0, model: "m" };
+					const events = [
+						{ ...chunk, choices: [{ index: 0, delta: { content: "OK" } }] },
+						{ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+					];
+					const payload = `${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+					return new Response(payload, { headers: { "Content-Type": "text/event-stream" } });
+				};
+				const context = { messages: [{ role: "user" as const, content: "Reply OK.", timestamp: 0 }] };
+				await streamSimple(model, context, { apiKey: "k", fetch }).result();
+				return body.max_completion_tokens ?? body.max_tokens;
+			};
+			expect(await sentMaxTokens(registry.find("radiance", "qwen-next"))).toBe(131_072);
+			expect(await sentMaxTokens(registry.find("groq", groqId))).toBe(100_000);
+			// The catalog's own 131072 stays clamped: only config-authored limits are trusted.
+			expect(catalogRow?.maxTokens).toBe(131_072);
+			expect(await sentMaxTokens(catalogRow)).toBe(64_000);
+		});
+
 		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
 			const id = "kimi-k2.7-code";
 			const reference = resolveModelReference(id, getBundledModelReferenceIndex());

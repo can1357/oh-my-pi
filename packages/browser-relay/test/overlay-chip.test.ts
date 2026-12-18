@@ -41,6 +41,13 @@ it("names a held gesture through jitter, wheel and key input, drag, and release"
 		[pointer("move", 10), "Dragging"],
 		[pointer("release", 10), "Dragging"],
 		[pointer("move", 40), "Moving"],
+		// A held button whose press this overlay never saw is a drag; a move with none held ends a press whose
+		// release went undrawn.
+		[{ kind: "move", x: 50, y: 10, buttons: 1 }, "Dragging"],
+		[pointer("release", 50), "Dragging"],
+		[press, "Clicking"],
+		[{ kind: "move", x: 30, y: 10, buttons: 0 }, "Moving"],
+		[pointer("move", 50), "Moving"],
 	];
 	let gesture = NO_GESTURE;
 	for (const [input, verb] of sequence) {

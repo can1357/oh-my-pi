@@ -475,6 +475,38 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 	});
 });
 
+describe("runSubprocess user-tagged model agents", () => {
+	/** Spawns `m1`, tagged with the Anthropic model, under an OpenAI parent whose credentials always work. */
+	const spawnTagged = (available: Model[], taggedKey: string | undefined) =>
+		spawnWith({
+			agent: { ...taskAgent, name: "m1", model: [selectorOf(sonnet())] },
+			pinnedModel: true,
+			parentActiveModelPattern: selectorOf(sol()),
+			modelRegistry: fakeModelRegistry(available, async model =>
+				model.provider === "anthropic" ? taggedKey : "test-key",
+			),
+		});
+
+	it("runs the tagged model while its provider has credentials", async () => {
+		const { result, forwarded } = await spawnTagged([sonnet(), sol()], "test-key");
+
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.model?.provider).toBe("anthropic");
+	});
+
+	it.each([
+		["has no usable credentials", [sonnet(), sol()], "/login anthropic"],
+		["is no longer available", [sol()], "not an available model"],
+	])("refuses the spawn, never running the parent's model, when the model %s", async (_, available, reason) => {
+		const { result, spy } = await spawnTagged(available, undefined);
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain(selectorOf(sonnet()));
+		expect(result.stderr).toContain(reason);
+		expect(spy).not.toHaveBeenCalled();
+	});
+});
+
 describe("runSubprocess follows the parent's MCP manager", () => {
 	const FIXTURE_PATH = path.join(import.meta.dir, "..", "fixtures", "many-tools-mcp.ts");
 	const fixtureConfig = (): MCPStdioServerConfig => ({

@@ -353,6 +353,8 @@ export interface CompiledBehavior {
 	cursorParameters: CompiledCursorParameter[];
 	quotaTiers: CompiledQuotaRule[];
 	hostedDefaults: CompiledHostedDefault[];
+	/** Bare wire ids for Stencil Cloud's dedicated Spotlight endpoint, default first. */
+	spotlightModels: string[];
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
 	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];

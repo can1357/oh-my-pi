@@ -1,0 +1,1031 @@
+/*
+ * omp Wrapped in Tern: a dark page, the segmented progress bar, one portrait card in its category's gradient
+ * (huge numeral, unit, copy, a small CSS visual at the bottom) and the keys under it. Cards fly in and out in
+ * perspective. Sizes come from generated classes (`h0`–`h100` heights, `w*` widths, `x*` lefts, `p*` ring fill)
+ * appended by `index.tsx`, since `el` takes no inline styles.
+ */
+.wr {
+	position: relative;
+	width: 100%;
+	height: 100%;
+	min-height: 100%;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 12px;
+	padding: 14px 0;
+	overflow: hidden;
+	color: #fff;
+	font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+	background: radial-gradient(ellipse at 50% 0%, #1b1530 0%, #0b0b10 60%);
+}
+
+/* ─── Progress ───────────────────────────────────────────────────────────── */
+
+.wr-bar {
+	display: flex;
+	gap: 3px;
+	width: min(400px, 92%);
+	flex: none;
+}
+.wr-seg {
+	flex: 1;
+	height: 3px;
+	border-radius: 2px;
+	background: rgb(255 255 255 / 22%);
+	overflow: hidden;
+}
+.wr-seg.done {
+	background: #fff;
+}
+.wr-fill {
+	width: 0;
+	height: 100%;
+	background: #fff;
+	animation: wr-fill 8s linear forwards;
+}
+.wr.paused .wr-fill {
+	animation-play-state: paused;
+}
+@keyframes wr-fill {
+	from {
+		width: 0;
+	}
+	to {
+		width: 100%;
+	}
+}
+
+/* ─── Deck and card ──────────────────────────────────────────────────────── */
+
+.wr-deck {
+	position: relative;
+	width: min(400px, 92%);
+	height: min(700px, calc(100% - 70px));
+	min-height: 420px;
+	perspective: 1400px;
+	flex: none;
+}
+.wr-under {
+	position: absolute;
+	inset: 0;
+	border-radius: 26px;
+	transform: translateY(12px) scale(0.96) rotate(2deg);
+	background: rgb(255 255 255 / 6%);
+	box-shadow: 0 10px 30px rgb(0 0 0 / 40%);
+}
+.wr-card {
+	position: absolute;
+	inset: 0;
+	border-radius: 26px;
+	padding: 24px;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	box-shadow: 0 18px 50px rgb(0 0 0 / 55%);
+	transform-origin: 50% 100%;
+}
+.wr-card.time {
+	background: linear-gradient(160deg, #1ed760 0%, #0c8a52 45%, #062a1b 100%);
+}
+.wr-card.voice {
+	background: linear-gradient(160deg, #ff5ca8 0%, #9b2bd6 55%, #2a0a45 100%);
+}
+.wr-card.models {
+	background: linear-gradient(160deg, #5b95ff 0%, #3b2fd6 55%, #0d0b3d 100%);
+}
+.wr-card.agent {
+	background: linear-gradient(160deg, #ffb347 0%, #ff5f2e 50%, #4a1206 100%);
+}
+.wr-card.projects {
+	background: linear-gradient(160deg, #36e3e8 0%, #1689a3 50%, #062a33 100%);
+}
+.wr-card.intro {
+	background: radial-gradient(ellipse at 50% 115%, #5a0e7a 0%, #160b33 45%, #05050d 100%);
+	border: 1px solid rgb(255 43 214 / 45%);
+}
+.wr-card.outro {
+	background: linear-gradient(160deg, #ff8a3d 0%, #c2185b 45%, #4a0e6e 80%, #1a0630 100%);
+}
+
+.wr-card.in.fwd {
+	animation: wr-rise 0.65s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.wr-card.out.fwd {
+	z-index: 2;
+	animation: wr-fly 0.65s cubic-bezier(0.5, 0, 0.9, 0.5) both;
+}
+.wr-card.in.back {
+	z-index: 2;
+	animation: wr-fly 0.65s cubic-bezier(0.1, 0.5, 0.2, 1) reverse both;
+}
+.wr-card.out.back {
+	animation: wr-rise 0.65s ease-in reverse both;
+}
+@keyframes wr-rise {
+	from {
+		transform: translateY(26px) scale(0.92) rotateX(14deg);
+		opacity: 0.2;
+	}
+	to {
+		transform: none;
+		opacity: 1;
+	}
+}
+@keyframes wr-fly {
+	from {
+		transform: none;
+		opacity: 1;
+	}
+	to {
+		transform: translateX(-130%) translateY(-30px) rotate(-22deg) rotateY(38deg);
+		opacity: 0;
+	}
+}
+
+/* Tern's per-glyph reveal: a new card's numeral rises into place. */
+.wr-card.in .wr-big {
+	-stencil-text-effect: reveal;
+	-stencil-text-offset: 0 16px;
+	-stencil-text-blur: 6px;
+	-stencil-text-stagger: 0.06;
+	animation: wr-reveal 0.6s ease-out both;
+}
+.wr-card.intro.in .wr-big,
+.wr-card.outro.in .wr-big {
+	animation:
+		wr-reveal 0.6s ease-out both,
+		wr-shimmer 3s linear infinite;
+}
+@keyframes wr-reveal {
+	from {
+		-stencil-progress: 0;
+	}
+	to {
+		-stencil-progress: 1;
+	}
+}
+/* The outro's confetti burst (Tern's particles, clocked by the animation). */
+.wr-confetti {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	-stencil-particles: particles(confetti, 7, 160, 2.4s, 160);
+	animation: wr-burst 2.4s linear both;
+}
+@keyframes wr-burst {
+	from {
+		-stencil-time: 0s;
+	}
+	to {
+		-stencil-time: 2.4s;
+	}
+}
+
+.wr-n {
+	position: absolute;
+	top: 20px;
+	right: 22px;
+	font-size: 12px;
+	font-weight: 800;
+	opacity: 0.55;
+}
+.wr-k {
+	font-size: 11px;
+	text-transform: uppercase;
+	letter-spacing: 1.6px;
+	font-weight: 800;
+	opacity: 0.85;
+	margin-bottom: 14px;
+}
+.wr-big {
+	font-size: 66px;
+	font-weight: 900;
+	line-height: 0.95;
+	letter-spacing: -2.5px;
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
+}
+.wr-big.s {
+	font-size: 44px;
+	letter-spacing: -1.4px;
+}
+.wr-big.xs {
+	font-size: 34px;
+	letter-spacing: -1px;
+}
+.wr-unit {
+	font-size: 18px;
+	font-weight: 800;
+	margin-top: 8px;
+	opacity: 0.95;
+}
+.wr-copy {
+	font-size: 15px;
+	line-height: 1.4;
+	margin-top: 14px;
+	opacity: 0.93;
+}
+.wr-viz {
+	margin-top: auto;
+	padding-top: 14px;
+}
+.wr-foot {
+	font-size: 10px;
+	opacity: 0.6;
+	margin-top: 8px;
+}
+
+/* Click halves: back on the left, next on the right. */
+.wr-hit {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	width: 50%;
+	z-index: 5;
+	background: transparent !important;
+}
+.wr-hit.l {
+	left: 0;
+}
+.wr-hit.r {
+	right: 0;
+}
+
+.wr-hint {
+	display: flex;
+	gap: 14px;
+	font-size: 12px;
+	opacity: 0.6;
+	flex: none;
+}
+.wr-hint .on {
+	color: #ffd54a;
+	opacity: 1;
+	font-weight: 700;
+}
+
+/* ─── Intro (cracktro) ───────────────────────────────────────────────────── */
+
+.wr-stars,
+.wr-stars2 {
+	position: absolute;
+	inset: 0;
+	background-image:
+		radial-gradient(circle 2px at 20px 30px, #fff 40%, transparent),
+		radial-gradient(circle 1.5px at 90px 120px, #cfe8ff 40%, transparent),
+		radial-gradient(circle 1.5px at 150px 60px, #fff 40%, transparent),
+		radial-gradient(circle 2px at 60px 170px, #ffd6f5 40%, transparent),
+		radial-gradient(circle 1.5px at 180px 190px, #fff 40%, transparent);
+	background-size: 200px 200px;
+	animation: wr-stars 14s linear infinite;
+	opacity: 0.85;
+}
+.wr-stars2 {
+	background-size: 130px 130px;
+	animation-duration: 7s;
+	opacity: 0.5;
+}
+@keyframes wr-stars {
+	from {
+		background-position: 0 0;
+	}
+	to {
+		background-position: -200px 0;
+	}
+}
+.wr-card.intro .wr-k {
+	color: #7ee0ff;
+	letter-spacing: 4px;
+}
+.wr-card.intro .wr-big,
+.wr-card.outro .wr-big {
+	font-size: 96px;
+	background-image: linear-gradient(90deg, #ff2bd6, #00e5ff, #f9f871, #ff2bd6);
+	background-size: 300% 100%;
+	background-clip: text;
+	color: transparent;
+	animation: wr-shimmer 3s linear infinite;
+}
+.wr-card.outro .wr-big {
+	background-image: linear-gradient(90deg, #fff, #f9f871, #ffd6f5, #fff);
+}
+@keyframes wr-shimmer {
+	from {
+		background-position: 0% 0;
+	}
+	to {
+		background-position: 300% 0;
+	}
+}
+.wr-card.intro .wr-unit {
+	letter-spacing: 6px;
+	text-transform: uppercase;
+	font-size: 15px;
+	color: #ff8fe8;
+}
+.wr-card.intro > * {
+	position: relative;
+}
+.wr-card.intro > .wr-stars,
+.wr-card.intro > .wr-stars2 {
+	position: absolute;
+}
+.wr-copper {
+	height: 6px;
+	margin: 8px -24px 0;
+	background: linear-gradient(90deg, #ff2bd6, #6a2bff, #00e5ff, #f9f871, #ff2bd6);
+	background-size: 200% 100%;
+	animation: wr-shimmer 2s linear infinite;
+	opacity: 0.85;
+}
+.wr-scroll {
+	overflow: hidden;
+	white-space: nowrap;
+	margin: 10px -24px 0;
+	font-family: ui-monospace, Menlo, monospace;
+	font-size: 15px;
+	font-weight: 700;
+	color: #7ee0ff;
+	text-shadow: 0 0 8px #00e5ff;
+}
+.wr-scroll-t {
+	display: inline-block;
+	padding-left: 100%;
+	animation: wr-marquee 22s linear infinite;
+}
+@keyframes wr-marquee {
+	from {
+		transform: translateX(0);
+	}
+	to {
+		transform: translateX(-100%);
+	}
+}
+
+/* ─── Visuals ────────────────────────────────────────────────────────────── */
+
+.wr-ring {
+	position: relative;
+	width: 160px;
+	height: 160px;
+	margin: 0 auto;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+}
+.wr-arc {
+	position: absolute;
+	inset: 0;
+	border-radius: 50%;
+	background: conic-gradient(#fff 0 var(--p), rgb(255 255 255 / 18%) var(--p) 100%);
+	mask-image: radial-gradient(circle closest-side, transparent 80%, #000 81%);
+}
+.wr-ring .lbl {
+	font-size: 30px;
+	font-weight: 900;
+}
+.wr-ring .cap {
+	font-size: 10px;
+	opacity: 0.8;
+}
+
+.wr-bars {
+	display: flex;
+	align-items: flex-end;
+	gap: 3px;
+	height: 120px;
+}
+.wr-col {
+	position: relative;
+	flex: 1;
+	height: 100%;
+	display: flex;
+	align-items: flex-end;
+	gap: 1px;
+}
+.wr-b {
+	flex: 1;
+	border-radius: 3px 3px 0 0;
+	background: rgb(255 255 255 / 45%);
+	min-height: 2px;
+}
+.wr-b.hot {
+	background: #fff;
+}
+.wr-b.two {
+	background: #ffd54a;
+}
+.wr-pk {
+	position: absolute;
+	top: -16px;
+	left: 50%;
+	transform: translateX(-50%);
+	font-size: 10px;
+	font-weight: 800;
+	white-space: nowrap;
+}
+.wr-lbls {
+	display: flex;
+	gap: 3px;
+	margin-top: 4px;
+	font-size: 9px;
+	opacity: 0.75;
+}
+.wr-lbls > * {
+	flex: 1;
+	text-align: center;
+	white-space: nowrap;
+}
+.wr-legend {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 12px;
+	margin-top: 6px;
+	font-size: 9.5px;
+	opacity: 0.85;
+}
+.wr-sw {
+	display: inline-block;
+	width: 8px;
+	height: 8px;
+	border-radius: 2px;
+	margin-right: 4px;
+	background: #fff;
+}
+.wr-sw.dim {
+	background: rgb(255 255 255 / 45%);
+}
+.wr-sw.off {
+	background: rgb(255 255 255 / 12%);
+}
+.wr-sw.two {
+	background: #ffd54a;
+}
+
+.wr-books {
+	display: flex;
+	align-items: flex-end;
+	justify-content: center;
+	gap: 3px;
+	height: 120px;
+	border-bottom: 3px solid rgb(255 255 255 / 70%);
+}
+.wr-bk {
+	width: 15px;
+	border-radius: 2px 2px 0 0;
+	background: #fff;
+	box-shadow: inset -3px 0 0 rgb(0 0 0 / 12%);
+}
+.wr-bk:nth-child(4n + 2) {
+	background: #ffd6ec;
+}
+.wr-bk:nth-child(4n + 3) {
+	background: #ffd54a;
+}
+.wr-bk:nth-child(4n + 4) {
+	background: rgb(255 255 255 / 60%);
+}
+
+.wr-grid {
+	display: grid;
+	grid-auto-flow: column;
+	gap: 1.5px;
+	grid-auto-columns: minmax(0, 1fr);
+}
+.wr-grid.r7 {
+	grid-template-rows: repeat(7, 6px);
+}
+.wr-grid.big {
+	gap: 4px;
+	grid-auto-flow: row;
+	grid-template-columns: repeat(14, 1fr);
+}
+.wr-grid.big > * {
+	height: 14px;
+}
+.wr-q {
+	border-radius: 1.5px;
+	background: rgb(255 255 255 / 12%);
+}
+.wr-q.on {
+	background: #fff;
+}
+.wr-q.dim {
+	background: rgb(255 255 255 / 45%);
+}
+.wr-q.nil {
+	background: transparent;
+}
+
+.wr-line {
+	display: flex;
+	align-items: stretch;
+	height: 110px;
+	gap: 2px;
+}
+.wr-lc {
+	position: relative;
+	flex: 1;
+}
+.wr-stem {
+	position: absolute;
+	bottom: 0;
+	left: calc(50% - 1px);
+	width: 2px;
+	background: rgb(255 255 255 / 25%);
+}
+.wr-dot {
+	position: absolute;
+	left: calc(50% - 5px);
+	width: 10px;
+	height: 10px;
+	margin-bottom: -5px;
+	border-radius: 50%;
+	background: #fff;
+	box-shadow: 0 0 0 3px rgb(255 255 255 / 20%);
+}
+.wr-dot .v {
+	position: absolute;
+	bottom: 14px;
+	left: 50%;
+	transform: translateX(-50%);
+	font-size: 11px;
+	font-weight: 800;
+}
+
+.wr-meters {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+.wr-m {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 11.5px;
+}
+.wr-m .lab {
+	width: 92px;
+	font-weight: 700;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.wr-m .trk {
+	flex: 1;
+	height: 14px;
+	border-radius: 7px;
+	background: rgb(255 255 255 / 16%);
+	overflow: hidden;
+}
+.wr-m .fil {
+	height: 100%;
+	border-radius: 7px;
+	background: linear-gradient(90deg, rgb(255 255 255 / 75%), #fff);
+}
+.wr-m .val {
+	width: 44px;
+	text-align: right;
+	font-size: 10.5px;
+	opacity: 0.85;
+}
+
+.wr-tl {
+	position: relative;
+	height: 70px;
+}
+.wr-tl .ln {
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 28px;
+	height: 3px;
+	border-radius: 2px;
+	background: rgb(255 255 255 / 25%);
+}
+.wr-tl .sp {
+	position: absolute;
+	top: 24px;
+	height: 11px;
+	border-radius: 6px;
+	background: linear-gradient(90deg, rgb(255 255 255 / 55%), #fff);
+}
+.wr-tl.night .sp {
+	background: linear-gradient(90deg, #3b2fd6, #7a5cff 45%, #ffd54a);
+}
+.wr-tl .pt {
+	position: absolute;
+	top: 22px;
+	width: 15px;
+	height: 15px;
+	margin-left: -7.5px;
+	border-radius: 50%;
+	background: #fff;
+	box-shadow: 0 0 0 4px rgb(255 255 255 / 25%);
+}
+.wr-tl .lab,
+.wr-tl .sub {
+	position: absolute;
+	font-size: 10.5px;
+	font-weight: 700;
+	white-space: nowrap;
+	transform: translateX(-50%);
+}
+.wr-tl .lab {
+	top: 0;
+}
+.wr-tl .sub {
+	top: 46px;
+	font-weight: 400;
+	opacity: 0.8;
+}
+.wr-tl .start {
+	transform: none;
+}
+.wr-tl .end {
+	transform: translateX(-100%);
+}
+.wr-cap {
+	text-align: center;
+	font-size: 10.5px;
+	opacity: 0.75;
+	margin-top: 6px;
+}
+
+.wr-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	font-size: 12px;
+}
+.wr-list.dense {
+	gap: 2px;
+	font-size: 10.8px;
+}
+.wr-li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+.wr-li .ld {
+	width: 44px;
+	flex: none;
+	text-align: right;
+	font-size: 10.5px;
+	opacity: 0.8;
+}
+.wr-list.dense .ld {
+	width: 28px;
+	text-align: left;
+	font-weight: 700;
+	opacity: 0.7;
+}
+.wr-li .dt {
+	width: 9px;
+	height: 9px;
+	flex: none;
+	border-radius: 50%;
+	background: #fff;
+}
+.wr-li .mk {
+	font-weight: 800;
+	flex: none;
+}
+.wr-li .tx {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	opacity: 0.9;
+	min-width: 0;
+}
+.wr-li .tx.q {
+	font-style: italic;
+}
+
+.wr-rc {
+	background: #fbfaf6;
+	color: #222;
+	border-radius: 6px;
+	padding: 12px 14px;
+	font-family: ui-monospace, Menlo, monospace;
+	font-size: 11.5px;
+	box-shadow: 0 8px 18px rgb(0 0 0 / 35%);
+	transform: rotate(-1.5deg);
+}
+.wr-rc .rh {
+	text-align: center;
+	font-weight: 800;
+	letter-spacing: 2px;
+	margin-bottom: 8px;
+}
+.wr-rc .rl,
+.wr-rc .rt {
+	display: flex;
+	justify-content: space-between;
+	padding: 2px 0;
+}
+.wr-rc .rt {
+	border-top: 1px dashed #999;
+	margin-top: 6px;
+	padding-top: 6px;
+	font-weight: 800;
+}
+.wr-rc .rf {
+	font-size: 9px;
+	color: #777;
+	margin-top: 6px;
+	text-align: center;
+}
+
+.wr-key {
+	width: 96px;
+	height: 96px;
+	margin: 0 auto 16px;
+	border-radius: 18px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: linear-gradient(180deg, #fff, #e3e3e8);
+	color: #222;
+	font-size: 24px;
+	font-weight: 900;
+	box-shadow:
+		0 7px 0 #a9a9b4,
+		0 14px 26px rgb(0 0 0 / 45%);
+	animation: wr-press 1.8s ease-in-out infinite;
+}
+@keyframes wr-press {
+	0%,
+	70%,
+	100% {
+		transform: none;
+		box-shadow:
+			0 7px 0 #a9a9b4,
+			0 14px 26px rgb(0 0 0 / 45%);
+	}
+	80% {
+		transform: translateY(6px);
+		box-shadow:
+			0 1px 0 #a9a9b4,
+			0 4px 10px rgb(0 0 0 / 45%);
+	}
+}
+.wr-jar {
+	position: relative;
+	width: 140px;
+	height: 130px;
+	margin: 0 auto;
+	border: 3px solid rgb(255 255 255 / 75%);
+	border-radius: 16px 16px 26px 26px;
+	background: rgb(255 255 255 / 12%);
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: space-between;
+	padding: 10px 8px;
+}
+.wr-jar .lid {
+	position: absolute;
+	top: -12px;
+	left: 14px;
+	right: 14px;
+	height: 10px;
+	border-radius: 4px;
+	background: rgb(255 255 255 / 75%);
+}
+.wr-jar .jl {
+	font-size: 11px;
+	font-weight: 900;
+	letter-spacing: 1px;
+	background: #fff;
+	color: #6a1b9a;
+	padding: 2px 8px;
+	border-radius: 4px;
+}
+.wr-coins {
+	display: flex;
+	flex-wrap: wrap-reverse;
+	justify-content: center;
+	gap: 2px;
+}
+.wr-coin {
+	width: 24px;
+	height: 9px;
+	border-radius: 50%;
+	background: #ffd54a;
+	border: 1px solid #c79a00;
+}
+
+.wr-fan {
+	position: relative;
+	height: 120px;
+}
+.wr-ray {
+	position: absolute;
+	bottom: 10px;
+	left: calc(50% - 1px);
+	width: 2px;
+	height: 100px;
+	background: linear-gradient(0deg, rgb(255 255 255 / 30%), #fff);
+	transform-origin: 50% 100%;
+}
+.wr-ray::after {
+	content: "";
+	position: absolute;
+	top: -5px;
+	left: -4px;
+	width: 10px;
+	height: 10px;
+	border-radius: 50%;
+	background: #fff;
+}
+.wr-root {
+	position: absolute;
+	bottom: 0;
+	left: calc(50% - 12px);
+	width: 24px;
+	height: 24px;
+	border-radius: 50%;
+	background: #fff;
+	box-shadow: 0 0 0 5px rgb(255 255 255 / 25%);
+}
+
+.wr-tree {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+}
+.wr-tree .rt {
+	width: 18px;
+	height: 18px;
+	border-radius: 50%;
+	background: #fff;
+	box-shadow: 0 0 0 5px rgb(255 255 255 / 25%);
+}
+.wr-tree .bus {
+	width: 86%;
+	height: 16px;
+	border: 2px solid rgb(255 255 255 / 70%);
+	border-bottom: 0;
+	border-radius: 8px 8px 0 0;
+	margin-top: 10px;
+}
+.wr-tree .lvl {
+	display: flex;
+	justify-content: space-between;
+	width: 90%;
+}
+.wr-tree .nd {
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	background: #fff;
+}
+.wr-tree .lvl.sm {
+	margin-top: 8px;
+}
+.wr-tree .lvl.sm .nd {
+	width: 6px;
+	height: 6px;
+	background: rgb(255 255 255 / 70%);
+}
+
+.wr-eras {
+	display: flex;
+	gap: 3px;
+}
+.wr-em {
+	flex: 1;
+	height: 30px;
+	border-radius: 5px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 9px;
+	font-weight: 800;
+	color: #1a1a2e;
+	background: rgb(255 255 255 / 12%);
+}
+.g0 {
+	background: #fff;
+}
+.g1 {
+	background: #a5c4ff;
+}
+.g2 {
+	background: #ffd54a;
+}
+.g3 {
+	background: #7ee0ff;
+}
+.g4 {
+	background: #ff8fc8;
+}
+.g5 {
+	background: rgb(255 255 255 / 40%);
+}
+
+.wr-dots {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 3px;
+}
+.wr-d {
+	width: 11px;
+	height: 11px;
+	border-radius: 2.5px;
+}
+
+.wr-sum {
+	display: flex;
+	flex-direction: column;
+	background: rgb(0 0 0 / 22%);
+	border-radius: 14px;
+	padding: 6px 16px;
+}
+.wr-sr {
+	display: flex;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 8px 0;
+	font-size: 14px;
+	border-bottom: 1px solid rgb(255 255 255 / 18%);
+}
+.wr-sr:last-child {
+	border-bottom: 0;
+}
+.wr-sr .v {
+	font-weight: 800;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* ─── Retro screen ───────────────────────────────────────────────────────── */
+
+/*
+ * Tern's `retro()` and `crt()` filters draw the presentation as an 8-bit picture on a CRT: the page on a 1px grid
+ * in a dithered 6-level palette with faint scanlines, the hero numerals on a chunkier 3px grid (finer print would
+ * not survive it), all of it monospace, on a curved tube with an aperture grille and glow that flickers faintly
+ * while a refresh band rolls down it. A Tern without them drops the filters (one sheet error per rule) and keeps
+ * the smooth look.
+ */
+.wr {
+	font-family: ui-monospace, "SF Mono", Menlo, monospace;
+	filter: retro(1px 6 0.22) crt(0.6 0.45 0.45) brightness(1);
+	animation: wr-flicker 0.11s steps(2) infinite;
+}
+@keyframes wr-flicker {
+	from {
+		filter: retro(1px 6 0.22) crt(0.6 0.45 0.45) brightness(1);
+	}
+	to {
+		filter: retro(1px 6 0.22) crt(0.6 0.45 0.45) brightness(1.04);
+	}
+}
+.wr::after {
+	content: "";
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: -20%;
+	height: 20%;
+	pointer-events: none;
+	background: linear-gradient(transparent, rgb(255 255 255 / 6%), transparent);
+	animation: wr-refresh 6s linear infinite;
+}
+@keyframes wr-refresh {
+	to {
+		transform: translateY(700%);
+	}
+}
+.wr-big {
+	filter: retro(3px 4 0.35);
+}
+
+/* ─── Offer sheet ────────────────────────────────────────────────────────── */
+
+.wr-offer {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 4px 2px;
+}
+.wr-offer .t {
+	font-size: 17px;
+	font-weight: 800;
+	background-image: linear-gradient(90deg, #ff2bd6, #6a2bff, #00e5ff, #ff2bd6);
+	background-size: 300% 100%;
+	background-clip: text;
+	color: transparent;
+	animation: wr-shimmer 4s linear infinite;
+}
+.wr-offer .s {
+	font-size: 12.5px;
+	opacity: 0.75;
+	font-variant-numeric: tabular-nums;
+}

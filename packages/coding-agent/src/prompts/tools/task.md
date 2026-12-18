@@ -23,6 +23,12 @@ BLOCKING agents return inline.
   - Prefer one agent to investigate + edit.
 {% if batchEnabled %}
 - `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+{% if asyncEnabled %}
+- `wake`: `"each"` (default) delivers results as they land; `"all"` holds each briefly for its siblings (a slow one never holds the rest), then delivers them as one follow-up, and `wait` returns the batch.
+  - `"each"`: each result actionable alone (integrate a slice while others run; act on the first finisher).
+  - `"all"`: you act only on the set (merge scout or reviewer findings, compare designs, verify slices at the join). One result alone would get only "noted, waiting on the others" → `"all"`.
+  - Top level: call default; a `tasks[]` item's `wake` overrides it (e.g. `"each"` for the result that unblocks you).
+{% endif %}
 {% endif %}
 {% if steps %}
 - `steps`: ordered stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned.
@@ -84,5 +90,5 @@ Tasks NEVER run full builds or whole test suites mid-flight; you run those once 
 # Available Agents
 {% if spawningDisabled %}Agent spawning is currently disabled.
 {% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<MDL id="<N>" agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.
-{% endif %}{% for agent in agents %}- `{{ agent.name }}`{% if agent.models %} (configured models: {% if agent.modelRole %}`{{ agent.modelRole }}` = {% endif %}{{ agent.models | join("`, else `") | wrap("`", "`") }}; your model if none is usable){% endif %}{% if agent.readOnly %} (read-only, no edits){% endif %}{% if agent.tools %} (tools: {{ agent.tools | join(", ") }}){% endif %}{% if agent.blocking %} (BLOCKING; inline result){% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{ agent.description }}
+{% endif %}{% for agent in agents %}- `{{ agent.name }}`{% if agent.models %} (configured models: {% if agent.modelRole %}`{{ agent.modelRole }}` = {% endif %}{{ agent.models | join("`, else `") | wrap("`", "`") }}; {% if agent.pinned %}spawn fails if it is unusable{% else %}your model if none is usable{% endif %}){% endif %}{% if agent.readOnly %} (read-only, no edits){% endif %}{% if agent.tools %} (tools: {{ agent.tools | join(", ") }}){% endif %}{% if agent.blocking %} (BLOCKING; inline result){% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{ agent.description }}
 {% endfor %}{% endif %}

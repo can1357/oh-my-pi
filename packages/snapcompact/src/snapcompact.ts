@@ -2,7 +2,8 @@
  * Snapcompact compaction: archive conversation history as dense bitmap images.
  *
  * Instead of asking an LLM to summarize discarded history, the serialized
- * conversation is rendered into PNG frames using a single installed font that vision
+ * conversation is rendered into PNG frames using a single font (installed, else the
+ * natives' bundled DejaVu Sans Mono subset) that vision
  * models read back directly, like an archivist at a snapcompact frame
  * reader. Frames are `frameSize` wide; their height hugs the text rows
  * actually printed, with a 64px floor for vision processors that reject
@@ -1362,7 +1363,7 @@ interface FontFit {
 }
 
 /**
- * Pick one installed face for normalized text. A face that covers every character
+ * Pick one face for normalized text: an installed one, else the bundled fallback. A face that covers every character
  * is used as is. Otherwise ASCII is admitted first, then the other characters most
  * frequent first, each only while some face still covers the admitted set; the rest
  * fall back to `?`, so a handful of stray glyphs must not veto the whole transcript.

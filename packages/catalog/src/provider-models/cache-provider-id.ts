@@ -13,6 +13,7 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { OTARI_US_BASE_URL } from "../wire/otari";
+import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
 
 export interface ModelCacheProviderIdOptions extends AccountScope {
 	apiKey?: string;
@@ -40,6 +41,8 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// is authoritative, so a shared namespace would serve one workspace's ids,
 	// prices, and limits to another workspace's key for the full TTL.
 	otari: true,
+	// The pass advertises premium speeds only to a Max workspace.
+	stencil: true,
 	// LiteLLM virtual keys have different /v1/models rosters on the same proxy.
 	litellm: true,
 	// Kiro's namespace is scoped per login route (OAuth) or per key and region
@@ -60,20 +63,30 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	verda: true,
 };
 
+function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
+	return new Bun.CryptoHasher("sha256")
+		.update(baseUrl)
+		.update("\0")
+		.update(apiKey ?? "")
+		.digest("hex");
+}
+
 /**
  * Cache namespace for a provider's auth-gateway roster (`transport: "pi-native"`).
  * Scoped by gateway and configured bearer: a client-scoped gateway token lists
  * only its granted models and the roster replaces the provider's catalog, so
  * another gateway's or token's rows must never serve this one. `apiKey` is the
  * configured value (a literal, env name, or `!command`), never resolved, so
- * startup can name the namespace without running a command. Distinct from the
- * provider's own namespace, which holds its direct roster.
+ * startup can name the namespace without running a command. Stencil instead
+ * uses the resolved bearer: the same configured env name can switch workspaces.
+ * Distinct from the provider's own namespace, which holds its direct roster.
  */
 export function resolvePiNativeModelCacheProviderId(
 	providerId: string,
 	scope: { baseUrl: string; apiKey?: string },
 ): string {
 	const baseUrl = scope.baseUrl.trim().replace(/\/+$/, "");
+	if (providerId === "stencil") return `stencil:pi-native-v2:${stencilCacheScope(baseUrl, scope.apiKey)}`;
 	return `${providerId}:pi-native-v1:${Bun.hash(`${scope.apiKey ?? ""}\u0000${baseUrl}`).toString(36)}`;
 }
 
@@ -212,6 +225,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// `/v1`-suffixed one; both must land on one namespace.
 			return `charm-hyper:models-v1:${Bun.hash(normalizeCharmHyperBaseUrl(options.baseUrl)).toString(36)}`;
 		}
+		case "stencil":
+			return `stencil:models-v2:${stencilCacheScope(normalizeStencilCloudOrigin(options.baseUrl), options.apiKey)}`;
 		case "kimi-code":
 		case "kimi-code-global": {
 			// The `/coding/v1/models` roster depends on the subscription plan behind

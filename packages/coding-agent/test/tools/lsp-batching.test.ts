@@ -110,13 +110,15 @@ describe("createLspWritethrough batching", () => {
 	it("flushes earlier entries when the final batch write fails", async () => {
 		const { write, file, loadConfig, getServers } = batchWriter();
 		await write("a.ts", "const applied = true;\n", false);
-		vi.spyOn(Bun, "write").mockRejectedValueOnce(new Error("ENOSPC"));
-		await expect(write("b.ts", "const failed = true;\n", true)).rejects.toThrow("ENOSPC");
+		await fs.mkdir(file("b.ts"));
+		await expect(write("b.ts", "const failed = true;\n", true)).rejects.toMatchObject({
+			code: process.platform === "win32" ? expect.stringMatching(/^(EISDIR|EPERM|EACCES)$/) : "EISDIR",
+		});
 
 		expect(getServers).toHaveBeenCalledTimes(1);
 		expect(loadConfig).toHaveBeenCalledTimes(1);
 		expect(await Bun.file(file("a.ts")).text()).toBe("const applied = true;\n");
-		expect(await Bun.file(file("b.ts")).exists()).toBe(false);
+		expect((await fs.stat(file("b.ts"))).isDirectory()).toBe(true);
 	});
 });
 

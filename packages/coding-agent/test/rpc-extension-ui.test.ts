@@ -608,7 +608,12 @@ export default function (pi) {
 			await rpc.close();
 		}
 		const selects = rpc.frames.filter(frame => frame.type === "extension_ui_request" && frame.method === "select");
-		expect(selects).toEqual([expect.objectContaining({ options: expect.arrayContaining(["Deny"]), approval: true })]);
+		// The prompt names the same call the host saw start, so it can show the prompt on that call.
+		const started = rpc.frames.filter(frame => frame.type === "tool_execution_start").map(frame => frame.toolCallId);
+		expect(started).toEqual([expect.stringMatching(/^bash-/)]);
+		expect(selects).toEqual([
+			expect.objectContaining({ options: expect.arrayContaining(["Deny"]), approval: true, toolCallId: started[0] }),
+		]);
 	}, 60_000);
 });
 
@@ -661,10 +666,12 @@ describe("RPC select, input, and dialog requests", () => {
 		expect(await result).toBe("Deploy");
 	});
 
-	it("select carries approval=true when set", async () => {
+	it("select carries approval=true and the gated call ids when set", async () => {
 		const dialog = dialogHarness();
 		const result = requestRpcSelect(dialog.pendingRequests, dialog.output, "Action", ["Approve", "Deny"], {
 			approval: true,
+			toolCallId: "inner-call",
+			parentToolCallId: "eval-call",
 		});
 		expect(dialog.wire()).toEqual({
 			type: "extension_ui_request",
@@ -673,6 +680,8 @@ describe("RPC select, input, and dialog requests", () => {
 			title: "Action",
 			options: ["Approve", "Deny"],
 			approval: true,
+			toolCallId: "inner-call",
+			parentToolCallId: "eval-call",
 		});
 		dialog.respond({ value: "Approve" });
 		expect(await result).toBe("Approve");

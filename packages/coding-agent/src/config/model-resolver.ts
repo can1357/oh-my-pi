@@ -441,7 +441,9 @@ interface ModelPoolIndexes {
 
 const kPoolIndexes = Symbol("model-resolver.poolIndexes");
 type IndexedPool = readonly Model<Api>[] & { [kPoolIndexes]?: ModelPoolIndexes };
-let recentPoolIndexes: WeakRef<ModelPoolIndexes> | undefined;
+/** Most-recent-first pool indexes; several slots so alternating role pools (session, `widget`, `tiny`) all hit. */
+const recentPoolIndexes: WeakRef<ModelPoolIndexes>[] = [];
+const RECENT_POOL_SLOTS = 4;
 
 /**
  * Registry refresh/discovery replaces model rows, but availability and role filters allocate
@@ -450,15 +452,21 @@ let recentPoolIndexes: WeakRef<ModelPoolIndexes> | undefined;
  */
 function indexesForPool(rows: IndexedPool): ModelPoolIndexes {
 	if (rows[kPoolIndexes]) return rows[kPoolIndexes];
-	const recent = recentPoolIndexes?.deref();
-	let index: ModelPoolIndexes;
-	if (recent && recent.rows.length === rows.length && rows.every((row, i) => row === recent.rows[i])) {
-		index = recent;
-	} else {
+	let index: ModelPoolIndexes | undefined;
+	for (let slot = 0; slot < recentPoolIndexes.length; slot++) {
+		const recent = recentPoolIndexes[slot].deref();
+		if (recent && recent.rows.length === rows.length && rows.every((row, i) => row === recent.rows[i])) {
+			index = recent;
+			recentPoolIndexes.unshift(...recentPoolIndexes.splice(slot, 1));
+			break;
+		}
+	}
+	if (!index) {
 		// Remember the ordered references, not the caller's mutable array: a later
 		// filter must not match an old index if the original array was repurposed.
 		index = { rows: Object.isFrozen(rows) ? rows : rows.slice() };
-		recentPoolIndexes = new WeakRef(index);
+		recentPoolIndexes.unshift(new WeakRef(index));
+		recentPoolIndexes.length = Math.min(recentPoolIndexes.length, RECENT_POOL_SLOTS);
 	}
 	if (Object.isExtensible(rows)) rows[kPoolIndexes] = index;
 	return index;
@@ -941,6 +949,27 @@ function matchExactModel(
 	return undefined;
 }
 
+const kLowerKeys = Symbol("model-resolver.lowerKeys");
+interface LowerKeys {
+	id: string;
+	name: string | undefined;
+}
+type LowerKeyedModel = Model<Api> & { [kLowerKeys]?: LowerKeys };
+
+/**
+ * Lower-cased id/name of a model row for partial matching, memoized on the row (rows are replaced,
+ * never edited, when their metadata changes). Non-enumerable so a spread-derived row recomputes its own.
+ */
+function lowerModelKeys(model: LowerKeyedModel): LowerKeys {
+	const cached = model[kLowerKeys];
+	if (cached) return cached;
+	const keys = { id: model.id.toLowerCase(), name: model.name?.toLowerCase() };
+	if (Object.isExtensible(model)) {
+		Object.defineProperty(model, kLowerKeys, { value: keys, configurable: true });
+	}
+	return keys;
+}
+
 function matchPartialModel(
 	modelPattern: string,
 	availableModels: Model<Api>[],
@@ -981,9 +1010,8 @@ function matchPartialModel(
 		let haveAlias = false;
 		let newestDateId: string | undefined;
 		for (const model of availableModels) {
-			if (!model.id.toLowerCase().includes(lowerPattern) && !model.name?.toLowerCase().includes(lowerPattern)) {
-				continue;
-			}
+			const keys = lowerModelKeys(model);
+			if (!keys.id.includes(lowerPattern) && !keys.name?.includes(lowerPattern)) continue;
 			if (isAlias(model.id)) {
 				if (!haveAlias) candidates.length = 0;
 				haveAlias = true;

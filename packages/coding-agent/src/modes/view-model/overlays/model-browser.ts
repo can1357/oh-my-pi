@@ -973,13 +973,26 @@ export function rankModelItems(
 
 // ─── Facts ──────────────────────────────────────────────────────────────────
 
+/** The pricing state the model or its catalog policy declares, rate card or not. */
+function pricingDeclaration(model: Model): unknown {
+	return model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+}
+
 /** Non-rate pricing state; apply catalog policy to snapshots without a baked declaration. */
 function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed"> | undefined {
-	const declared = model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+	const declared = pricingDeclaration(model);
 	if (declared !== "free" && declared !== "included" && declared !== "variable" && declared !== "unknown") {
 		return undefined;
 	}
 	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
+}
+
+/**
+ * `text` struck through when the plan includes the model and its rate card is the list price (the omp
+ * pass): U+0336 overlays each character, so the strike survives every renderer as plain text.
+ */
+function listPrice(model: Model, text: string): string {
+	return pricingDeclaration(model) === "included" ? text.replace(/./gu, "$&\u0336") : text;
 }
 
 /** No token price and no subscription-credit charge (unless a pricing state is declared). */
@@ -1030,7 +1043,7 @@ function priceWith(model: Model, sep: string): string {
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
-	return withCreditBadge(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
+	return withCreditBadge(model, listPrice(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`));
 }
 
 /** `$3/15` per-million price column. */
@@ -1041,7 +1054,9 @@ export function formatCostPair(model: Model): string {
 /** `$3/15 per M`, or the declared pricing state in words. */
 export function formatCostDetail(model: Model): string {
 	const declared = declaredPricingStatus(model);
-	return declared !== undefined ? PRICING_LABELS[declared].detail : `${formatCostPair(model)} per M`;
+	return declared !== undefined
+		? PRICING_LABELS[declared].detail
+		: `${formatCostPair(model)} per M${pricingDeclaration(model) === "included" ? " (included)" : ""}`;
 }
 
 /**
@@ -1072,11 +1087,15 @@ export function previewPrice(model: Model): string {
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
-	const parts = [`$${formatCostLeg(cost.input)} in`, `$${formatCostLeg(cost.output)} out`];
-	if (cost.cacheRead > 0) parts.push(`$${formatCostLeg(cost.cacheRead)} cache`);
+	const parts = [
+		`${listPrice(model, `$${formatCostLeg(cost.input)}`)} in`,
+		`${listPrice(model, `$${formatCostLeg(cost.output)}`)} out`,
+	];
+	if (cost.cacheRead > 0) parts.push(`${listPrice(model, `$${formatCostLeg(cost.cacheRead)}`)} cache`);
 	const priced = withCreditBadge(model, parts.join(" · "));
 	const note = nextCreditRateNote(model);
-	return note ? `${priced} (${note}) per M` : `${priced} per M`;
+	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
+	return `${priced}${note ? ` (${note})` : ""} per M${included}`;
 }
 
 /** Fact columns of a model picker; the lowest priority hides first. */

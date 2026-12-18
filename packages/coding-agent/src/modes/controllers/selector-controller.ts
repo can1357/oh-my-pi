@@ -340,7 +340,12 @@ export class SelectorController {
 	 * whatever `tui.mouse` says for the session underneath.
 	 */
 	#showScreen(view: () => JSXNode, options: OverlayOptions = {}): OverlayHandle {
-		return this.ctx.shell.overlays.show(view, { ...options, mouse: "any", blockUnderlyingFocus: true });
+		// Tern draws a menu as a sheet beside or over the session, which hides it only when modal.
+		return this.ctx.shell.overlays.show(view, {
+			...options,
+			mouse: "any",
+			blockUnderlyingFocus: !this.ctx.shell.native(),
+		});
 	}
 
 	/**
@@ -784,6 +789,10 @@ export class SelectorController {
 					target.setText(text);
 				},
 				onCancel: done,
+				schedule: (run, ms) => {
+					const timer = setTimeout(run, ms);
+					return () => clearTimeout(timer);
+				},
 			}),
 		);
 	}

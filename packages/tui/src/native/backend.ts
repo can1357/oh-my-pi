@@ -34,7 +34,7 @@ import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-p
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
-import type { UiNode } from "../node";
+import { isModalOverlay, type UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
 import { nativeStylesheets } from "./stylesheets";
@@ -156,6 +156,8 @@ function toUiEvent(
 			return { type: "undo", key };
 		case "send":
 			return { type: "send", key, text: event.text };
+		case "hold":
+			return { type: "hold", key, held: event.key, on: event.on };
 		case "focus":
 			return { type: "focus", key };
 		default:
@@ -636,11 +638,7 @@ export class NativeBackend {
 			if (!handled && ui.type === "focus") {
 				// A pointer focus request can arrive after a modal took the keys.
 				// Sheets without a modal barrier (e.g. docked prefs) still yield focus.
-				const modal = this.#focusPath().findLast(node => {
-					if (node.kind !== "overlay") return false;
-					const props = node.props();
-					return "modal" in props && props.modal === true && !props.hidden;
-				});
+				const modal = this.#focusPath().findLast(isModalOverlay);
 				if (!modal || path.includes(modal)) this.#surface.focus(path.at(-1)!);
 			}
 			if (!handled && ui.type === "action")

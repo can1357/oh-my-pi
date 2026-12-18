@@ -248,6 +248,8 @@ export interface AgentStorageApi {
 	getModelPerf(): Map<string, ModelPerfStats>;
 	/** Claim a one-time notice across every process sharing the database. */
 	claimNotice(key: string, expiresAtMs: number): boolean;
+	/** Whether a live claim of `key` exists, without claiming it. */
+	noticeClaimed(key: string): boolean;
 }
 
 /**
@@ -800,6 +802,21 @@ FROM model_usage_legacy
 			return claim.run(key, expiresAtMs).changes > 0;
 		} catch (error) {
 			logger.warn("AgentStorage failed to claim notice", { key, error: String(error) });
+			return false;
+		}
+	}
+
+	/**
+	 * Whether `key` holds an unexpired claim, without claiming it: lets a caller skip costly
+	 * preparation for a notice already shown. Failures are logged and return false; the
+	 * claim itself still decides whether the notice shows.
+	 */
+	noticeClaimed(key: string): boolean {
+		try {
+			using read = this.#db.prepare("SELECT 1 FROM notice_claims WHERE key = ? AND expires_at_ms > ?");
+			return read.get(key, Date.now()) !== null;
+		} catch (error) {
+			logger.warn("AgentStorage failed to read notice claim", { key, error: String(error) });
 			return false;
 		}
 	}

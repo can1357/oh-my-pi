@@ -2,7 +2,7 @@
 
 - SQLite: file.db tables; :table schema/rows; :table:key by primary key; ?limit=, ?where=, ?q=SELECT.
 - Archives: ZIP/JAR/APK/WHL, compressed TAR, RAR/7z/ISO/CAB/DEB/RPM/CPIO/AR/LZH/ARJ/ASAR, compressed streams; member via archive.ext:member/path.
-- JSON/JSONL/NDJSON: file.json?q=<jq filter>
+- JSON/JSONL/NDJSON: file.json?q=<jq filter>; also applies to archive members, located internal files, SSH files, and `git://show` files.
   - &raw=true unquoted strings, &compact=true one-line values, &offset=&limit= page array elements or result values.
   - `&` inside the filter → %26.
   - Output is text, not one JSON document; follow its continuation hint for the next page.

@@ -18,7 +18,10 @@
  * 2. **Owner invalidation.** `pruneToolOutputs` / `pruneSupersededToolResults`,
  *    `applyShakeRegion`, and `stripImagesFromMessage` rewrite message content in
  *    place under a stable identity. Each MUST call {@link invalidateMessageCache}
- *    on the mutated message before the next convert/estimate pass. Invalidation
+ *    on the mutated message before the next convert/estimate pass. The
+ *    coding-agent's cold-history stow calls it too: it keeps a message's content
+ *    but moves it to disk, and a surviving convert memo would pin the old payload
+ *    in memory. Invalidation
  *    bumps a symbol-keyed version tag on the message itself, so every live
  *    `Tokenizer` memo drops its stale entry at once without registering
  *    anywhere; the convert cache lives in another package and subscribes via
@@ -82,7 +85,8 @@ export function isEstimateCacheable(message: AgentMessage): boolean {
 /**
  * Drop every cached derivation of `message` after an in-place rewrite. Owners of
  * mutation (prune, shake, strip-images) call this at the mutation seam so the
- * next convert/estimate pass recomputes from the new content.
+ * next convert/estimate pass recomputes from the new content; cold-history stow
+ * calls it so no memo keeps a payload moved to disk reachable.
  */
 export function invalidateMessageCache(message: AgentMessage): void {
 	const versioned = message as VersionedMessage;

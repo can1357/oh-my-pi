@@ -174,6 +174,111 @@ export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined
 	return { width, height, pixels };
 }
 
+/** Base64 length past which {@link isBlankImage} skips decoding: one colour compresses far smaller in every web format. */
+const BLANK_IMAGE_MAX_BASE64 = 64 * 1024;
+/**
+ * Levels a channel of a lossy image (JPEG, lossy WebP) may span and still count as one colour: the
+ * codec shades a flat colour unevenly, by up to 10 levels at quality 50. A lossless image counts
+ * only when it is exactly one colour.
+ */
+const LOSSY_BLANK_SPREAD = 12;
+
+/**
+ * Whether `image` decodes to one colour, or to nothing visible: what a web page shows while the
+ * picture it stands for loads (a chat app's grey box, a 1×1 spacer). An animation is never blank,
+ * its later frames unseen, and neither is an image that does not decode or whose decode would
+ * take more than `budget.pixels`; a decode spends its pixels from `budget`.
+ */
+export async function isBlankImage(image: ImageContent, budget: { pixels: number }): Promise<boolean> {
+	if (image.data.length > BLANK_IMAGE_MAX_BASE64) return false;
+	const bytes = Buffer.from(image.data, "base64");
+	const metadata = parseImageMetadata(bytes);
+	const size = (metadata?.width ?? 0) * (metadata?.height ?? 0);
+	if (size === 0 || size > budget.pixels || isAnimated(bytes)) return false;
+	budget.pixels -= size;
+	let decoded: RgbaPixels | undefined;
+	try {
+		decoded = await readRgba(new Bun.Image(bytes));
+	} catch {
+		return false;
+	}
+	if (!decoded) return false;
+	const spread = isLossy(bytes) ? LOSSY_BLANK_SPREAD : 0;
+	const { pixels } = decoded;
+	const low = pixels.slice(0, 4);
+	const high = pixels.slice(0, 4);
+	let varied = false;
+	let visible = false;
+	for (let i = 0; i < pixels.length && !(varied && visible); i++) {
+		const channel = i & 3;
+		const value = pixels[i];
+		if (value < low[channel]) low[channel] = value;
+		else if (value > high[channel]) high[channel] = value;
+		varied ||= high[channel] - low[channel] > spread;
+		visible ||= channel === 3 && value !== 0;
+	}
+	return !(varied && visible);
+}
+
+/** The `length` ASCII characters of `bytes` at `offset`: a format's magic or a chunk's type. */
+function fourcc(bytes: Uint8Array, offset: number, length = 4): string {
+	return String.fromCharCode(...bytes.subarray(offset, offset + length));
+}
+
+/** Whether `bytes` are a JPEG or a lossy (`VP8 `) WebP. */
+function isLossy(bytes: Uint8Array): boolean {
+	if (bytes[0] === 0xff && bytes[1] === 0xd8) return true;
+	if (fourcc(bytes, 0) !== "RIFF" || fourcc(bytes, 8) !== "WEBP") return false;
+	// Walk the RIFF chunks: an extended (`VP8X`) WebP holds its image in a later one.
+	let offset = 12;
+	while (offset + 8 <= bytes.length) {
+		const type = fourcc(bytes, offset);
+		if (type === "VP8 ") return true;
+		if (type === "VP8L") return false;
+		const size =
+			(bytes[offset + 4] | (bytes[offset + 5] << 8) | (bytes[offset + 6] << 16) | (bytes[offset + 7] << 24)) >>> 0;
+		offset += 8 + size + (size & 1);
+	}
+	return false;
+}
+
+/** Whether `bytes` hold more than one frame: an APNG, an animated WebP, or a GIF with several images. */
+function isAnimated(bytes: Uint8Array): boolean {
+	if (readPngHeaderDimensions(bytes)) {
+		// An APNG declares its animation (`acTL`) before its first image data.
+		for (let offset = 8; offset + 8 <= bytes.length; offset += 12 + readUint32BE(bytes, offset)) {
+			const type = fourcc(bytes, offset + 4);
+			if (type === "acTL") return true;
+			if (type === "IDAT") return false;
+		}
+		return false;
+	}
+	if (fourcc(bytes, 0) === "RIFF" && fourcc(bytes, 8) === "WEBP")
+		return fourcc(bytes, 12) === "VP8X" && (bytes[20] & 0x02) !== 0;
+	if (fourcc(bytes, 0, 6) !== "GIF87a" && fourcc(bytes, 0, 6) !== "GIF89a") return false;
+	// Walk the GIF's blocks, counting image descriptors; a block no decoder reads ends the walk unsure.
+	let offset = 13;
+	if (bytes[10] & 0x80) offset += 3 << ((bytes[10] & 7) + 1);
+	let frames = 0;
+	while (offset < bytes.length) {
+		const block = bytes[offset];
+		if (block === 0x3b) break;
+		if (block === 0x2c) {
+			if (++frames > 1) return true;
+			const packed = bytes[offset + 9];
+			offset += 11 + (packed & 0x80 ? 3 << ((packed & 7) + 1) : 0);
+		} else if (block === 0x21) {
+			offset += 2;
+		} else {
+			return true;
+		}
+		// Data sub-blocks, up to an empty one.
+		while (offset < bytes.length && bytes[offset] !== 0) offset += bytes[offset] + 1;
+		offset++;
+	}
+	return false;
+}
+
 /**
  * `input` scaled to fit a `side`×`side` square without distorting it, centered on
  * transparency, as PNG (avatars and logos): a 300×100 banner becomes 64×21 in the
