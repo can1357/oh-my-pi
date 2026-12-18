@@ -421,6 +421,47 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 		expect(switchedProvider.fetch.bodies[0]!.reasoning_effort).toBe("max");
 		expect(wireShape(switchedProvider.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
 
+		// Same provider/model id but different api (e.g. openai-responses -> openai-completions) must re-baseline.
+		const otherApiTurn = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					{ ...okTurn1.result, api: "openai-responses" },
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(otherApiTurn.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(wireShape(otherApiTurn.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
+
+		// Retrying after a dropped empty error turn places the directive before the user turn being retried, not after.
+		const retryAfterDropped = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					okTurn1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+					{ ...failed.result, content: [] },
+				],
+			},
+			[deltaStream([{ content: "ok" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(retryAfterDropped.fetch.bodies[0]!.reasoning_effort).toBe("low");
+		expect(wireShape(retryAfterDropped.fetch.bodies[0]!)).toEqual([
+			"system",
+			"user",
+			"assistant",
+			"effort:100",
+			"user",
+		]);
+
 		// An aborted assistant turn carrying visible text (not dropped by truncated-thinking) must still be skipped.
 		const abortedTurn = {
 			...okTurn1.result,
@@ -724,6 +765,53 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 			{ reasoning: Effort.Low },
 		);
 		expect(wireShape(unanswered.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "tool", "effort:50"]);
+
+		// Dropped error/truncated-thinking assistant turn between toolResult and retry user must not break folding.
+		const droppedBetween = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "check", timestamp: 1 },
+					turn1.result,
+					toolResult("call_1", "file body", { timestamp: 2 }),
+					{ ...turn1.result, stopReason: "error", content: [] },
+					{ role: "user", content: "retry", timestamp: 3 },
+				],
+			},
+			[deltaStream([{ content: "done" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(wireShape(droppedBetween.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "tool", "effort:50"]);
+
+		// Non-foldable messages (providerPayload / developer additionalTools) break the fold run, so directive precedes user.
+		for (const blocker of [
+			{
+				role: "user" as const,
+				content: "native",
+				providerPayload: { type: "openaiResponsesHistory" as const, provider: "openai", items: [] },
+				timestamp: 3,
+			},
+			{ role: "developer" as const, content: "", additionalTools: [], timestamp: 3 },
+		]) {
+			const blocked = await runStream(
+				model,
+				{
+					systemPrompt: ["System."],
+					messages: [
+						{ role: "user", content: "check", timestamp: 1 },
+						turn1.result,
+						toolResult("call_1", "file body", { timestamp: 2 }),
+						blocker,
+						{ role: "user", content: "after blocker", timestamp: 4 },
+					],
+				},
+				[deltaStream([{ content: "done" }])],
+				{ reasoning: Effort.Low },
+			);
+			const shape = wireShape(blocked.fetch.bodies[0]!);
+			expect(shape.slice(-2)).toEqual(["effort:50", "user"]);
+		}
 
 		// Preserves `requiresAssistantAfterToolResult` synthetic assistant bridge even with an intervening effort directive.
 		const bridgeModel = { ...base, compat: { ...base.compat, requiresAssistantAfterToolResult: true } };
