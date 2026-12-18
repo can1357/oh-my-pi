@@ -83,14 +83,63 @@ async function installDeclaredDependencies(dir: string, pluginName: string): Pro
 }
 
 /**
- * Copy `sourcePath` into the cache, returning the absolute cache path.
+ * Copy `sourcePath` into a new staging directory in `cacheDir` and install its declared
+ * dependencies there, returning the staging path for {@link publishStagedPlugin}.
+ *
+ * The copy sits beside the cache versions, so publishing is a rename, but outside the cache key
+ * namespace, so orphan cleanup never sees it as a cached version. Each call stages under a unique
+ * name and changes no cached version, so slow copies and installs need no cache lock. On failure
+ * the staging directory is removed; otherwise the caller publishes or removes it.
+ */
+export async function stagePlugin(sourcePath: string, cacheDir: string, pluginName: string): Promise<string> {
+	await fs.mkdir(cacheDir, { recursive: true });
+	const stagingPath = path.join(cacheDir, `.staging-${crypto.randomUUID()}`);
+	try {
+		await fs.cp(sourcePath, stagingPath, { recursive: true });
+		await installDeclaredDependencies(stagingPath, pluginName);
+	} catch (err) {
+		await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
+		throw err;
+	}
+	return stagingPath;
+}
+
+/**
+ * Move a {@link stagePlugin} copy to a target resolved by {@link getCachedPluginPath}.
  *
  * Idempotent: if the target already exists it is replaced, so a partial previous cache is never
- * silently reused. The copy is made beside the target and swapped in by two renames; the previous
- * copy is deleted only after the new one is in place, so a running session that reads the plugin
- * during a same-version reinstall finds it missing only between the two renames, not for the
- * whole recursive delete. Declared dependencies are installed in the copy before it replaces the
- * cached one, so a failed install leaves the previous copy in place.
+ * silently reused. The staged copy is swapped in by two renames; the previous copy is deleted only
+ * after the new one is in place, so a running session that reads the plugin during a same-version
+ * reinstall finds it missing only between the two renames, not for the whole recursive delete.
+ * On failure the previous copy is put back; the caller owns the staging directory.
+ */
+export async function publishStagedPlugin(stagingPath: string, targetPath: string): Promise<void> {
+	// Beside the target for the rename, outside the cache key namespace like the staging copy.
+	const previousPath = path.join(path.dirname(targetPath), `.previous-${crypto.randomUUID()}`);
+	let movedAside = false;
+	try {
+		try {
+			await fs.rename(targetPath, previousPath);
+			movedAside = true;
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+		}
+		await fs.rename(stagingPath, targetPath);
+	} catch (err) {
+		if (movedAside) await fs.rename(previousPath, targetPath).catch(() => {});
+		throw err;
+	}
+	if (movedAside) {
+		// The new copy is in place, so the install succeeded: a leftover old copy only takes disk space.
+		await fs.rm(previousPath, { recursive: true, force: true }).catch(error => {
+			logger.warn("Could not remove the previous plugin cache copy", { path: previousPath, error });
+		});
+	}
+}
+
+/**
+ * Copy `sourcePath` into the cache, returning the absolute cache path: {@link stagePlugin} then
+ * {@link publishStagedPlugin}, so a failed dependency install leaves the previous copy in place.
  */
 export async function cachePlugin(
 	sourcePath: string,
@@ -100,39 +149,13 @@ export async function cachePlugin(
 	version: string,
 ): Promise<string> {
 	const targetPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
-
-	// Ensure cache directory exists before writing into it
-	await fs.mkdir(cacheDir, { recursive: true });
-
-	// Copy to a staging directory first, then rename into place.
-	// This prevents destroying an active install if fs.cp fails mid-copy.
-	const suffix = Date.now();
-	const stagingPath = `${targetPath}.staging-${suffix}`;
-	const previousPath = `${targetPath}.previous-${suffix}`;
-	let movedAside = false;
+	const stagingPath = await stagePlugin(sourcePath, cacheDir, pluginName);
 	try {
-		await fs.cp(sourcePath, stagingPath, { recursive: true });
-		await installDeclaredDependencies(stagingPath, pluginName);
-		try {
-			await fs.rename(targetPath, previousPath);
-			movedAside = true;
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-		}
-		await fs.rename(stagingPath, targetPath);
+		await publishStagedPlugin(stagingPath, targetPath);
 	} catch (err) {
-		// Clean up staging dir on any failure; put an existing targetPath back
-		if (movedAside) await fs.rename(previousPath, targetPath).catch(() => {});
 		await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
 		throw err;
 	}
-	if (movedAside) {
-		// The new copy is in place, so the install succeeded: a leftover old copy only takes disk space.
-		await fs.rm(previousPath, { recursive: true, force: true }).catch(error => {
-			logger.warn("Could not remove the previous plugin cache copy", { path: previousPath, error });
-		});
-	}
-
 	return targetPath;
 }
 
@@ -156,29 +179,86 @@ export async function removeCachedPlugin(
 	await fs.rm(targetPath, { recursive: true, force: true });
 }
 
-/**
- * Remove all cache entries whose full path is not in `installedPaths`.
- *
- * Returns the count of removed directories. If `cacheDir` does not exist,
- * returns `{ removed: 0 }` rather than throwing.
- */
-export async function cleanOrphanedCache(cacheDir: string, installedPaths: Set<string>): Promise<{ removed: number }> {
-	let entries: string[];
+/** List cache version directory names, ignoring in-progress swap copies, links, and unrelated entries. */
+export async function listCacheVersions(cacheDir: string, pluginId?: string): Promise<string[]> {
+	let entries: nodeFs.Dirent[];
 	try {
-		entries = await fs.readdir(cacheDir);
+		entries = await fs.readdir(cacheDir, { withFileTypes: true });
 	} catch (err) {
-		if (isEnoent(err)) return { removed: 0 };
+		if (isEnoent(err)) return [];
 		throw err;
 	}
 
-	let removed = 0;
+	const versions: string[] = [];
 	for (const entry of entries) {
-		const fullPath = path.join(cacheDir, entry);
-		if (!installedPaths.has(fullPath)) {
-			await fs.rm(fullPath, { recursive: true, force: true });
-			removed++;
+		if (!entry.isDirectory()) continue;
+		const match = /^([^_]+)___([^_]+)___(.+)$/.exec(entry.name);
+		if (!match) continue;
+		const [, market, name, version] = match;
+		// Older installers do not take the cache lock. During their two-rename swap the
+		// Date.now()-suffixed directories may be the only copies usable for publish or rollback.
+		if (/\.(?:staging|previous)-\d{13}$/.test(version)) continue;
+		if (!isValidNameSegment(market) || !isValidNameSegment(name) || !isValidVersionForCache(version)) continue;
+		if (!pluginId || `${name}@${market}` === pluginId) versions.push(entry.name);
+	}
+	return versions;
+}
+
+export interface PluginCacheCleanup {
+	removed: number;
+	/** Unreferenced-on-record versions retained because we don't know every project that may use them. */
+	retainedLegacy?: number;
+	/** Registry files whose project directories were unavailable, so their saved references were retained. */
+	unavailableProjects?: string[];
+}
+
+/** Match registry paths and their real targets to the same case-folded keys used during cleanup. */
+export async function referencedCacheVersions(
+	cacheDir: string,
+	installedPaths: Iterable<string>,
+): Promise<Set<string>> {
+	const root = path.resolve(cacheDir).toLowerCase();
+	const referenced = new Set<string>();
+	let realRoot: string | undefined;
+	const retain = (root: string, installPath: string) => {
+		const [entry] = path.relative(root, installPath.toLowerCase()).split(path.sep, 1);
+		if (entry && entry !== "..") referenced.add(entry);
+	};
+	for (const installPath of installedPaths) {
+		retain(root, path.resolve(installPath));
+		try {
+			realRoot ??= (await fs.realpath(cacheDir)).toLowerCase();
+			retain(realRoot, await fs.realpath(installPath));
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
 		}
 	}
 
-	return { removed };
+	return referenced;
+}
+
+/** Remove unreferenced version directories, retaining any that predate trustworthy project tracking. */
+export async function cleanOrphanedCache(
+	cacheDir: string,
+	installedPaths: ReadonlySet<string>,
+	pluginId?: string,
+	pinned: readonly string[] = [],
+): Promise<PluginCacheCleanup> {
+	const versions = await listCacheVersions(cacheDir, pluginId);
+	if (versions.length === 0) return { removed: 0 };
+	const referenced = await referencedCacheVersions(cacheDir, installedPaths);
+	const legacy = new Set(pinned.map(name => name.toLowerCase()));
+	let removed = 0;
+	let retainedLegacy = 0;
+	for (const entry of versions) {
+		const key = entry.toLowerCase();
+		if (referenced.has(key)) continue;
+		if (legacy.has(key)) {
+			retainedLegacy++;
+			continue;
+		}
+		await fs.rm(path.join(cacheDir, entry), { recursive: true, force: true });
+		removed++;
+	}
+	return retainedLegacy > 0 ? { removed, retainedLegacy } : { removed };
 }

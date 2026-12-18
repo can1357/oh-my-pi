@@ -45,6 +45,7 @@ export interface PluginCommandArgs {
 	flags: {
 		json?: boolean;
 		fix?: boolean;
+		forgetMissing?: string;
 		force?: boolean;
 		dryRun?: boolean;
 		local?: boolean;
@@ -76,6 +77,10 @@ function refuseDryRun(flags: { dryRun?: boolean }, command: string): void {
  * Run a plugin command.
  */
 export async function runPluginCommand(cmd: PluginCommandArgs): Promise<void> {
+	if (cmd.flags.forgetMissing !== undefined && (cmd.action !== "doctor" || !cmd.flags.fix)) {
+		console.error(chalk.red(`--forget-missing requires '${APP_NAME} plugin doctor --fix'.`));
+		process.exit(1);
+	}
 	const manager = new PluginManager();
 
 	switch (cmd.action) {
@@ -754,12 +759,49 @@ async function handleLink(
 	}
 }
 
-async function handleDoctor(
-	manager: PluginManager,
-	flags: { json?: boolean; fix?: boolean; dryRun?: boolean },
-): Promise<void> {
+async function handleDoctor(manager: PluginManager, flags: PluginCommandArgs["flags"]): Promise<void> {
 	if (flags.fix) refuseDryRun(flags, "doctor --fix");
 	const checks = await manager.doctor({ fix: flags.fix });
+	if (flags.fix) {
+		try {
+			const { removed, retainedLegacy, unavailableProjects } = await (
+				await makeMarketplaceManager()
+			).cleanPluginCache({ forgetMissing: flags.forgetMissing });
+			if (flags.forgetMissing) {
+				checks.push({
+					name: "Marketplace cache",
+					status: "ok",
+					message: `Forgot deleted project registry: ${flags.forgetMissing}`,
+					fixed: true,
+				});
+			}
+			if (removed) {
+				checks.push({
+					name: "Marketplace cache",
+					status: "ok",
+					message: `Unused plugin versions removed: ${removed}`,
+					fixed: true,
+				});
+			}
+			if (retainedLegacy) {
+				checks.push({
+					name: "Marketplace cache",
+					status: "warning",
+					message: `Kept ${retainedLegacy} legacy plugin version(s) that may still be in use by other projects`,
+				});
+			}
+			for (const file of unavailableProjects ?? []) {
+				checks.push({
+					name: "Marketplace cache",
+					status: "warning",
+					message: `Kept last known versions for ${file}. Restore the registry and rerun doctor --fix. Only for a permanently deleted project, use doctor --fix --forget-missing <absolute registry path>.`,
+				});
+			}
+		} catch (error) {
+			if (flags.forgetMissing !== undefined) throw error;
+			checks.push({ name: "Marketplace cache", status: "warning", message: `Cleanup skipped: ${error}` });
+		}
+	}
 
 	if (flags.json) {
 		console.log(JSON.stringify(checks, null, 2));
