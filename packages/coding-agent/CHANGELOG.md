@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Keep your capitalization when you type the start of a composer prediction and accept it or choose another matching suggestion.
+- Keep your capitalization when you type the start of a composer prediction and accept it or choose another matching suggestion ([#23313](https://github.com/can1357/oh-my-pi/pull/23313) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.1] - 2026-12-18
 
