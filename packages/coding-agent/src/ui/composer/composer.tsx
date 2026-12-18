@@ -1565,10 +1565,16 @@ export class Composer {
 		this.#predictions.set(predictions);
 	}
 
+	/** A selection can end at the caret too, but inserting a suffix would replace it. */
+	#hasSelection(): boolean {
+		const range = this.field.fieldSelection!.range(this.#cursor()) ?? this.#vim?.selection();
+		return !!range && range.from < range.to;
+	}
+
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
 	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
 		const choices = this.#predictions()?.choices();
-		if (!choices?.length || this.#completion() !== null) return undefined;
+		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
 		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
@@ -1607,7 +1613,7 @@ export class Composer {
 	/** The word completion shown as ghost text at the end of the caret's line (never over a prediction). */
 	readonly #shownWord = computed((): string | undefined => {
 		const source = this.#words();
-		if (!source || this.#completion() !== null || this.#shownPrediction()) return undefined;
+		if (!source || this.#completion() !== null || this.#shownPrediction() || this.#hasSelection()) return undefined;
 		source.revision();
 		const at = this.#wordQuery();
 		if (!at) return undefined;
@@ -1663,7 +1669,7 @@ export class Composer {
 		if (prediction) return prediction.suffix;
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
-		if (choices && choices.length > 1 && !typed.includes("\n") && choices.includes(typed)) {
+		if (choices && choices.length > 1 && !this.#hasSelection() && !typed.includes("\n") && choices.includes(typed)) {
 			const tab = actionKey("tui.input.tab");
 			if (tab) return ` ${tab} ${choices.length - 1} more`;
 		}
@@ -2659,6 +2665,8 @@ export class Composer {
 		const submit = bindings.matches(key, "tui.input.submit");
 		const tab = bindings.matches(key, "tui.input.tab");
 		const right = bindings.matches(key, "tui.editor.cursorRight");
+		// Tab leaves the selection intact; the field handles Right by collapsing it.
+		if ((tab || right) && this.#hasSelection()) return tab;
 		if (open) {
 			if (bindings.matches(key, "tui.select.cancel")) {
 				this.#closeCompletion();
@@ -2701,7 +2709,6 @@ export class Composer {
 				const atEnd =
 					right &&
 					open.items[open.selected]?.inlineAction?.accept !== "pick" &&
-					!this.field.fieldSelection?.range(this.#cursor()) &&
 					(this.#cursor() === this.#text().length || this.#text()[this.#cursor()] === "\n");
 				if (tab || atEnd) {
 					this.#accept(open, "complete");
@@ -2721,8 +2728,7 @@ export class Composer {
 			void this.#complete(true);
 			return true;
 		}
-		if (right && this.field.fieldSelection!.anchor === null)
-			return this.#acceptPrediction() || this.#acceptWord(false);
+		if (right) return this.#acceptPrediction() || this.#acceptWord(false);
 		if (bindings.matches(key, "tui.editor.cursorUp")) return this.#historyUp();
 		if (bindings.matches(key, "tui.editor.cursorDown")) return this.#historyDown();
 		if (bindings.matches(key, "tui.editor.jumpForward")) this.#jump = "forward";
