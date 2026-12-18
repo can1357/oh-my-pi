@@ -183,7 +183,7 @@ import {
 	resolveConfiguredThinkingLevel,
 } from "../thinking/levels";
 
-import { isMCPToolName } from "../tools/builtin-names";
+import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../plan-mode/plan-tools";
 import type { LspStartupServerInfo } from "../tools";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
 import { resolveToCwd } from "../tools/path-utils";
@@ -1439,6 +1439,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Leaving restored the local transcript while the guest held it, so its blocks re-ask the presenters. */
 	setCollabGuest(guest: CollabGuestLink | undefined): void {
 		this.#collabGuest = guest;
+		// The host runs every turn of a joined room: this process sends none while it is a guest. Marked
+		// from the claim on, so the host's scheduled prompts the replica switch re-arms can never fire.
+		this.session.setCollabReplica(guest !== undefined);
 		if (!guest) this.#syncTranscriptPresenters();
 	}
 	#streamPublisher: StreamPublisher | undefined;
@@ -1465,7 +1468,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#headerBlocks: TranscriptBlock[] = [];
 	/** The theme load failure last warned about, so a repeated fallback does not warn again. */
 	#warnedThemeLoadError: string | undefined;
-	#planModePreviousToolPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
+	#planModePreviousToolPresentation: PlanToolSnapshot | undefined;
 	/** Goal mode owns the `goal` tool in the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
 	// From `/guided-goal` kickoff until the interview ends; while set, short replies like "c" are answers.
@@ -4714,10 +4717,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}): Promise<void> {
 		if (this.planModeEnabled) {
 			const previousModel = this.#planModePreviousModelState;
-			this.session.setPlanModeState(undefined);
 			try {
 				await this.#restorePrePlanToolPresentation();
 			} finally {
+				this.session.setPlanModeState(undefined);
 				this.session.setPlanProposalHandler?.(null);
 				this.planModeEnabled = false;
 				this.planModePlanFilePath = undefined;
@@ -4880,40 +4883,32 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		const planFilePath = options?.planFilePath ?? (await this.#getPlanFilePath());
-		const previousTools = this.session.getEnabledToolNames();
-		const previousMountedTools = this.session.getMountedToolCommandNames();
-		// The plan is drafted with `write`: activate it only as the built-in (#3165); an extension `write` would
-		// break plan mode's read-only guard, so it is dropped (#14030).
-		const builtInWrite = this.session.hasBuiltInTool("write");
-		if (!builtInWrite && previousTools.includes("write")) {
+		// The plan is drafted with the built-in `write` (#3165); an extension `write` would break plan mode's
+		// read-only guard, so it is dropped (#14030).
+		if (!this.session.hasBuiltInTool("write") && this.session.getEnabledToolNames().includes("write")) {
 			this.showWarning("Plan mode: the `write` tool is provided by an extension and stays disabled while planning.");
 		}
-		const uniquePlanTools = [
-			...new Set([...previousTools.filter(name => name !== "write"), ...(builtInWrite ? ["write"] : [])]),
-		];
 
-		this.#planModePreviousToolPresentation = {
-			enabled: previousTools.filter(name => !isMCPToolName(name)),
-			mounted: previousMountedTools.filter(name => !isMCPToolName(name)),
-			registered: this.session.getAllToolNames(),
-		};
 		this.planModePlanFilePath = planFilePath;
 		this.planModeEnabled = true;
 		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
 		this.lastAssistantUsage = undefined;
-
-		// Plan mode state lands before the tool partition (it decides how `propose` is presented).
-		const previousPlanModeState = this.session.getPlanModeState();
-		this.session.setPlanModeState({
-			enabled: true,
-			planFilePath,
-			workflow: options?.workflow ?? "parallel",
-			reentry: this.#planModeHasEntered,
-		});
+		// Recorded before the switch, so a teardown racing it still has the selection to restore.
+		const snapshot = snapshotPlanTools(this.session);
+		this.#planModePreviousToolPresentation = snapshot;
 		try {
-			await this.session.setActiveToolsByName(uniquePlanTools);
+			await enterPlanTools(
+				this.session,
+				{
+					enabled: true,
+					planFilePath,
+					workflow: options?.workflow ?? "parallel",
+					reentry: this.#planModeHasEntered,
+				},
+				snapshot,
+			);
 		} catch (error) {
-			this.session.setPlanModeState(previousPlanModeState);
+			this.#planModePreviousToolPresentation = undefined;
 			this.planModeEnabled = false;
 			throw error;
 		}
@@ -4954,11 +4949,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/** Restores the tools plan mode replaced and clears plan state; a failed restore keeps both. */
 	async #restorePrePlanToolPresentation(): Promise<void> {
 		const previous = this.#planModePreviousToolPresentation;
-		if (previous) {
-			await this.session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
-		}
+		if (previous) await leavePlanTools(this.session, previous);
+		else this.session.setPlanModeState(undefined);
 	}
 
 	async #exitPlanMode(): Promise<void> {
@@ -4983,7 +4978,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const planModeModelState = this.session.model
 			? { model: this.session.model, thinkingLevel: this.session.configuredThinkingLevel() }
 			: undefined;
-		this.session.setPlanModeState(undefined);
 		try {
 			await this.#restorePrePlanToolPresentation();
 			if (this.#planModePreviousModelState && !approval?.deferModelRestore) {
@@ -5553,11 +5547,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
-		const previousPresentation = this.#planModePreviousToolPresentation ?? {
-			enabled: this.session.getEnabledToolNames().filter(name => !isMCPToolName(name)),
-			mounted: this.session.getMountedToolCommandNames().filter(name => !isMCPToolName(name)),
-			registered: this.session.getAllToolNames(),
-		};
+		const previousPresentation = this.#planModePreviousToolPresentation ?? snapshotPlanTools(this.session);
 
 		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
 		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
