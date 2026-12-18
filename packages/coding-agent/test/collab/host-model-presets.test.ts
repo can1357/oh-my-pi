@@ -4,8 +4,7 @@
  * clearing, deleting, saving or editing a preset changes what it reports, even while the model and
  * thinking level stay the same.
  */
-import { afterEach, beforeEach, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -18,6 +17,7 @@ import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-comman
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { hostContext, joinWelcomed, runDeferred, startHost, until } from "../helpers/tcodingagen21";
+import { useSettingsSandbox } from "../helpers/tcodingagen35-settings";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 const SONNET = "anthropic/claude-sonnet-4-5";
@@ -139,54 +139,53 @@ it("re-emits state with the new active preset on switch and clear while model an
 	expect(cleared?.thinkingLevel).toBe(thinkingLevel);
 });
 
-it("re-emits state when a project config reload invalidates the active preset without changing effective roles", async () => {
-	const dir = await TempDir.create("pi-collab-model-presets-reload-");
-	dirs.push(dir);
-	const projectDir = path.join(dir.path(), "project");
-	const agentDir = path.join(dir.path(), "agent");
-	await fs.mkdir(projectDir, { recursive: true });
-	await Bun.write(
-		path.join(agentDir, "config.yml"),
-		`modelRoles:\n  default: ${SONNET}\nmodelPresets:\n  alpha:\n    modelRoles: {}\n`,
-	);
-	const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
-	const { session } = createTestSession({ settings });
-	const host = await startHost(hostContext({ settings, session, sessionManager: session.sessionManager }));
-	const frames: CollabFrame[] = [];
-	await joinWelcomed(host.link, { name: "guest", onFrame: frame => frames.push(frame) });
-	expect(welcomeState(frames).modelPresets).toEqual({ names: ["alpha"], active: null });
+describe("project config reload", () => {
+	const box = useSettingsSandbox();
 
-	// Wait for the post-welcome debounced state refresh to settle before changing config, so
-	// only a listener on the reload itself can trigger the next broadcast.
-	session.setModelPreset({ preset: "alpha" });
-	await until(
-		() => stateFrames(frames).some(state => state.modelPresets?.active === "alpha"),
-		"the host never reported the switched preset",
-	);
-	const initial = stateFrames(frames).find(state => state.modelPresets?.active === "alpha");
-	if (!initial) throw new Error("the host never reported the switched preset");
-	expect(initial.modelPresets).toEqual({ names: ["alpha"], active: "alpha" });
+	it("re-emits state when a project config reload invalidates the active preset without changing effective roles", async () => {
+		await Bun.write(
+			box.configPath,
+			`modelRoles:\n  default: ${SONNET}\nmodelPresets:\n  alpha:\n    modelRoles: {}\n`,
+		);
+		const settings = await Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir });
+		const { session } = createTestSession({ settings });
+		const host = await startHost(hostContext({ settings, session, sessionManager: session.sessionManager }));
+		const frames: CollabFrame[] = [];
+		await joinWelcomed(host.link, { name: "guest", onFrame: frame => frames.push(frame) });
+		expect(welcomeState(frames).modelPresets).toEqual({ names: ["alpha"], active: null });
 
-	// The project entry shadows the global preset whole and lacks `modelRoles`, while the
-	// merged `modelPresets` record and effective roles/thinking stay the same.
-	await Bun.write(path.join(projectDir, ".omp", "config.yml"), "modelPresets:\n  alpha: {}\n");
-	const beforeReload = stateFrames(frames).length;
-	await settings.reloadFromDisk();
-	expect(settings.getModelRoles().default).toBe(SONNET);
+		// Wait for the post-welcome debounced state refresh to settle before changing config, so
+		// only a listener on the reload itself can trigger the next broadcast.
+		session.setModelPreset({ preset: "alpha" });
+		await until(
+			() => stateFrames(frames).some(state => state.modelPresets?.active === "alpha"),
+			"the host never reported the switched preset",
+		);
+		const initial = stateFrames(frames).find(state => state.modelPresets?.active === "alpha");
+		if (!initial) throw new Error("the host never reported the switched preset");
+		expect(initial.modelPresets).toEqual({ names: ["alpha"], active: "alpha" });
 
-	await until(
-		() =>
-			stateFrames(frames)
-				.slice(beforeReload)
-				.some(state => state.modelPresets?.active === null),
-		"the host never invalidated the active preset after the project config reload",
-	);
-	const reloaded = stateFrames(frames)
-		.slice(beforeReload)
-		.find(state => state.modelPresets?.active === null);
-	expect(reloaded?.modelPresets).toEqual({ names: ["alpha"], active: null });
-	expect(reloaded?.model?.id).toBe(initial.model?.id);
-	expect(reloaded?.thinkingLevel).toBe(initial.thinkingLevel);
+		// The project entry shadows the global preset whole and lacks `modelRoles`, while the
+		// merged `modelPresets` record and effective roles/thinking stay the same.
+		await Bun.write(path.join(box.cwd, ".omp", "config.yml"), "modelPresets:\n  alpha: {}\n");
+		const beforeReload = stateFrames(frames).length;
+		await settings.reloadFromDisk();
+		expect(settings.getModelRoles().default).toBe(SONNET);
+
+		await until(
+			() =>
+				stateFrames(frames)
+					.slice(beforeReload)
+					.some(state => state.modelPresets?.active === null),
+			"the host never invalidated the active preset after the project config reload",
+		);
+		const reloaded = stateFrames(frames)
+			.slice(beforeReload)
+			.find(state => state.modelPresets?.active === null);
+		expect(reloaded?.modelPresets).toEqual({ names: ["alpha"], active: null });
+		expect(reloaded?.model?.id).toBe(initial.model?.id);
+		expect(reloaded?.thinkingLevel).toBe(initial.thinkingLevel);
+	});
 });
 
 it("re-emits state when preset delete, save or a role edit changes names or the active preset", async () => {
