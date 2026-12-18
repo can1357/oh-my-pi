@@ -20,7 +20,6 @@
 ### Fixed
 
 - Fixed `--mode json` ending the run on a transient provider error (such as `504 Upstream idle timeout exceeded`) that arrived after the reply had streamed some text; the turn is now retried like in text mode, and the failed attempt's `message_end` (`stopReason: "error"`) followed by `auto_retry_start` marks it as discarded. A stream that stalls after text still continues from that text ([#22088](https://github.com/can1357/oh-my-pi/pull/22088) by [@abilliontokens](https://github.com/abilliontokens))
-- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
