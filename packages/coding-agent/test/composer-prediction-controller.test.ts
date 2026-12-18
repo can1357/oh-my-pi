@@ -24,6 +24,7 @@ import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
+import { typeKeys } from "./helpers/tcodingagen30-composer";
 
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
@@ -367,14 +368,21 @@ describe("ComposerPredictionController", () => {
 				excludeFromContext,
 				timestamp,
 			}) as AgentMessage;
-		const { controller, messages, reply } = harness();
+		const { controller, editor, messages, reply } = harness();
+		editor.setPredictions({
+			choices: () => controller.choices,
+			shown() {},
+			accepted: rank => controller.accepted(rank),
+		});
 		controller.request();
 		messages.push(extensionRow(2, true));
 		await reply(0, "now run the tests");
 		expect(controller.choices).toEqual(["now run the tests"]);
-
+		typeKeys(editor, "No");
 		messages.push(extensionRow(3, false));
 		expect(controller.choices).toBeUndefined();
+		typeKeys(editor, "w", "\t");
+		expect(editor.text()).toBe("Now");
 	});
 
 	it("drops a reply that lands after cancel or a newer request", async () => {

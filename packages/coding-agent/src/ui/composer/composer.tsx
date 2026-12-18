@@ -307,6 +307,20 @@ export interface ComposerPredictions {
 	accepted(rank: number): void;
 }
 
+/** Offset in the original choice, even when lowercasing expands a letter such as İ. */
+function predictionPrefixEnd(choice: string, folded: string): number {
+	if (choice.slice(0, folded.length).toLowerCase() === folded) return folded.length;
+	if (!choice.toLowerCase().startsWith(folded)) return -1;
+	let end = 0;
+	let remaining = folded.length;
+	for (const letter of choice) {
+		end += letter.length;
+		remaining -= letter.toLowerCase().length;
+		if (remaining <= 0) return remaining === 0 ? end : -1;
+	}
+	return -1;
+}
+
 /**
  * Prose word completion (`WordCompletionProvider`): the rest of the word ending at the caret shows
  * as ghost text when the caret ends its line; Tab inserts it and a space, Right just the word.
@@ -559,7 +573,7 @@ export class Composer {
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
 	/** Keep the typed prefix when switching between matching alternatives after insertion. */
-	#insertedPrediction?: { choices: readonly string[]; index: number; prefix: string; revision: number };
+	#insertedPrediction?: { choices: readonly string[]; index: number; prefix: string; text: string };
 	#predictionPopup?: { choices: readonly string[]; prefix: string };
 
 	readonly #completion: Signal<Completion | null> = signal<Completion | null>(null);
@@ -1570,11 +1584,12 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
-	readonly #offer = computed(() => {
+	// A context message can invalidate an offer without a reactive change to the source.
+	#offer() {
 		const source = this.#predictions();
 		const choices = source?.choices();
 		if (source && choices?.length) return { source, choices };
-	});
+	}
 
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
 	readonly #shownPrediction = computed(() => {
@@ -1583,14 +1598,12 @@ export class Composer {
 		const { choices } = offer;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		if (this.#insertedPrediction?.choices === choices && this.#insertedPrediction.revision === this.#revision)
-			return undefined;
-		// Slice before folding: a lowercase mapping can change the number of UTF-16 code units.
+		if (this.#insertedPrediction?.choices === choices && this.#insertedPrediction.text === typed) return;
 		const folded = typed.toLowerCase();
-		const index = choices.findIndex(
-			choice => typed.length < choice.length && choice.slice(0, typed.length).toLowerCase() === folded,
-		);
-		return index < 0 ? undefined : { offer, index, suffix: choices[index]!.slice(typed.length) };
+		for (const [index, choice] of choices.entries()) {
+			const end = predictionPrefixEnd(choice, folded);
+			if (end >= 0 && end < choice.length) return { offer, index, suffix: choice.slice(end) };
+		}
 	});
 
 	/** Insert the rest of the shown prediction (never submits). */
@@ -1598,26 +1611,27 @@ export class Composer {
 		const shown = this.#shownPrediction();
 		if (!shown) return false;
 		const { source, choices } = shown.offer;
+		if (source.choices()?.[shown.index] !== choices[shown.index]) return false;
 		const prefix = this.#text();
 		batch(() => {
 			this.#insert(shown.suffix);
-			this.#insertedPrediction = { choices, index: shown.index, prefix, revision: this.#revision };
+			this.#insertedPrediction = { choices, index: shown.index, prefix, text: this.#text() };
 		});
 		source.accepted(shown.index);
 		return true;
 	}
 
-	readonly #alternatives = computed(() => {
+	#alternatives() {
 		const choices = this.#offer()?.choices;
 		const typed = this.#text();
 		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return;
 		const inserted = this.#insertedPrediction;
-		if (inserted?.choices === choices && inserted.revision === this.#revision) return inserted;
+		if (inserted?.choices === choices && inserted.text === typed) return inserted;
 		const folded = typed.toLowerCase();
 		const exact = choices.indexOf(typed);
 		const index = exact >= 0 ? exact : choices.findIndex(choice => choice.toLowerCase() === folded);
 		if (index >= 0) return { choices, index, prefix: typed };
-	});
+	}
 
 	/** Over a draft equal to one of two or more predictions: list them all, that one selected. */
 	#listPredictions(): boolean {
@@ -1628,10 +1642,10 @@ export class Composer {
 		this.#closeCompletion();
 		this.#predictionPopup = alternatives;
 		this.#completion.set({
-			items: choices.map(value => ({
-				value,
-				label: value.slice(0, prefix.length).toLowerCase() === folded ? prefix + value.slice(prefix.length) : value,
-			})),
+			items: choices.map(value => {
+				const end = predictionPrefixEnd(value, folded);
+				return { value, label: end < 0 ? value : prefix + value.slice(end) };
+			}),
 			prefix: "",
 			selected: index,
 		});
@@ -2348,7 +2362,7 @@ export class Composer {
 			const text = item.label ?? value;
 			batch(() => {
 				this.#change(0, this.#text().length, text, text.length, "edit");
-				this.#insertedPrediction = { choices, index, prefix, revision: this.#revision };
+				this.#insertedPrediction = { choices, index, prefix, text };
 			});
 			offer.source.accepted(index);
 			return;

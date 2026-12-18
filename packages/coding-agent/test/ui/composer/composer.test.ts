@@ -181,9 +181,24 @@ describe("prediction capitalization", () => {
 
 	test("inserts just the suffix with Right even when folding expands the prefix", () => {
 		const { composer, type } = make({ text: "İD" });
-		composer.setPredictions({ choices: () => ["İd lookup"], shown() {}, accepted() {} });
+		const choices = ["İd lookup", "i\u0307d lint"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
 		type("\x1b[C");
 		expect(composer.text()).toBe("İD lookup");
+		type("\t", "\x1b[B", "\t");
+		expect(composer.text()).toBe("İD lint");
+	});
+
+	test("restores alternative switching and the typed prefix after undo", () => {
+		const { composer, type } = make({ text: "Ru" });
+		const choices = ["run", "run tests"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\t", "!", "\x1f");
+		expect(composer.text()).toBe("Run");
+		type("\t");
+		expect(composer.text()).toBe("Run");
+		type("\x1b[B", "\t");
+		expect(composer.text()).toBe("Run tests");
 	});
 });
 
