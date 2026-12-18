@@ -115,6 +115,35 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		return summaryMessage(messages).blocks?.filter(block => block.type === "image").length ?? 0;
 	}
 
+	it("archives delivered job reports as bounded output without copying unrelated or excluded notices", async () => {
+		sessionManager.appendCustomMessageEntry("async-result", "lint finished: no errors", true);
+		sessionManager.appendCustomMessageEntry(
+			"async-result",
+			"hidden result",
+			false,
+			undefined,
+			"agent",
+			undefined,
+			true,
+		);
+		sessionManager.appendCustomMessageEntry("session-agent-notice", "transient reminder", true);
+		sessionManager.appendCustomMessageEntry(
+			"async-result",
+			[{ type: "text", text: `build log: ${"x".repeat(3000)}exit code 17` }],
+			true,
+		);
+		userTurn("continue ".repeat(6000));
+		await session.compact(undefined, { mode: "snapcompact" });
+		const archive = snapcompact.getPreservedArchive(compactionEntry().preserveData)!;
+		const text = snapcompact.archiveSourceText(archive)!;
+		expect(text).toContain("lint finished: no errors");
+		expect(text).toContain("build log:");
+		expect(text).toContain("exit code 17");
+		expect(text).not.toContain("x".repeat(2500));
+		expect(text).not.toContain("hidden result");
+		expect(text).not.toContain("transient reminder");
+	});
+
 	it("passes a maxFrames whose full projection (frames + text edges + base) fits the budget", async () => {
 		// ~100k tokens of kept-recent leaves ~70k headroom: the regime where a too-small cap reserve overflows (#3249).
 		const model = session.model!;
