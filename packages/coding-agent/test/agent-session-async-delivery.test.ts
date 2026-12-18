@@ -30,6 +30,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import {
+	ASYNC_INLINE_RESULT_MAX_CHARS,
 	type AsyncResultDetails,
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
@@ -70,6 +71,8 @@ interface StartOptions {
 	sessionManager?: SessionManager;
 	settings?: Settings;
 	extension?: (api: ExtensionAPI, manager: AsyncJobManager) => void;
+	/** Retention of a borrowed manager's settled rows; the manager's default when omitted. */
+	retentionMs?: number;
 }
 
 async function startSession(options: StartOptions = {}) {
@@ -78,7 +81,9 @@ async function startSession(options: StartOptions = {}) {
 	authStorages.push(authStorage);
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const jobs = options.jobs ?? "borrowed";
-	const manager = new AsyncJobManager(jobs === "owned" ? { retentionMs: 60_000 } : {});
+	const manager = new AsyncJobManager(
+		jobs === "owned" ? { retentionMs: 60_000 } : { retentionMs: options.retentionMs },
+	);
 	if (jobs !== "none") AsyncJobManager.setInstance(manager);
 	const settings = options.settings ?? Settings.isolated();
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
@@ -273,6 +278,278 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(session.wakeSources).toBeUndefined();
 		expect(manager.isJobResultConsumed("sub-job")).toBe(true);
 		expect(contextText(mock)).toContain("QUEUED RESULT");
+	});
+
+	// Each member is formatted from its job row, so the rows must outlive the release even with no retention.
+	it.each([undefined, 0])("batches a released wave around a spilling member (retentionMs %p)", async retentionMs => {
+		const sessionManager = SessionManager.inMemory();
+		const save = sessionManager.saveArtifact.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "saveArtifact").mockImplementation(async content => {
+			spilling.resolve();
+			await spill.promise;
+			return save(content);
+		});
+		const { manager } = await startSession({ agentId: "Lead", sessionManager, retentionMs });
+		const enqueued: string[] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind === "async-result") enqueued.push((entry as AsyncResultEntry).jobId);
+			return enqueue(kind, entry);
+		});
+		const wave = { ownerId: "Lead", deliveryGroup: "wave:1" };
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "large", async () => large, { ...wave, id: "Large" });
+		manager.register("task", "small", async () => "SMALL-RESULT", { ...wave, id: "Small" });
+		await spilling.promise;
+		expect(enqueued).toEqual([]);
+
+		spill.resolve();
+		await settleOwnedJobs(manager);
+		expect(enqueued).toEqual(["Large", "Small"]);
+		const messages = asyncResultMessages();
+		expect(messages).toHaveLength(1);
+		expect(textOf(messages[0]!.content)).toContain("LARGE-RESULT");
+		expect(textOf(messages[0]!.content)).toContain("SMALL-RESULT");
+	});
+
+	it("keeps a wave together when a wait watches and releases a member while a sibling spills", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const save = sessionManager.saveArtifact.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		const { manager } = await startSession({ agentId: "Lead", sessionManager });
+		vi.spyOn(sessionManager, "saveArtifact").mockImplementation(async content => {
+			// A wait starts watching the sibling while the wave formats.
+			manager.watchJobs(["Small"]);
+			spilling.resolve();
+			await spill.promise;
+			return save(content);
+		});
+		const enqueued: string[][] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind === "async-result") enqueued.push([(entry as AsyncResultEntry).jobId]);
+			return enqueue(kind, entry);
+		});
+		const wave = { ownerId: "Lead", deliveryGroup: "wave:1" };
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "small", async () => "SMALL-RESULT", { ...wave, id: "Small" });
+		manager.register("task", "large", async () => large, { ...wave, id: "Large" });
+		await spilling.promise;
+		// One macrotask turn lets the sibling finish formatting under the watch (no wall-clock delay).
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		// The wait ends without consuming either result.
+		manager.unwatchJobs(["Small"]);
+		spill.resolve();
+		await settleOwnedJobs(manager);
+
+		expect(enqueued.flat()).toEqual(["Small", "Large"]);
+		const messages = asyncResultMessages();
+		expect(messages).toHaveLength(1);
+		expect(textOf(messages[0]!.content)).toContain("LARGE-RESULT");
+		expect(textOf(messages[0]!.content)).toContain("SMALL-RESULT");
+	});
+
+	it("settles a wave sibling's delivery when a batch-level manager read throws", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const save = sessionManager.saveArtifact.bind(sessionManager);
+		const { manager } = await startSession({ agentId: "Lead", sessionManager });
+		const isDeliverySuppressed = manager.isDeliverySuppressed.bind(manager);
+		let failNext = false;
+		let failed = false;
+		vi.spyOn(manager, "isDeliverySuppressed").mockImplementation(jobId => {
+			if (failNext) {
+				failNext = false;
+				throw new Error("rpc timed out");
+			}
+			return isDeliverySuppressed(jobId);
+		});
+		vi.spyOn(sessionManager, "saveArtifact").mockImplementation(async content => {
+			const artifactId = await save(content);
+			// The batch's first read after every member formatted fails once, as a worker RPC timing out would.
+			if (!failed) failNext = failed = true;
+			return artifactId;
+		});
+		const wave = { ownerId: "Lead", deliveryGroup: "wave:1" };
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "small", async () => "SMALL-RESULT", { ...wave, id: "Small" });
+		manager.register("task", "large", async () => large, { ...wave, id: "Large" });
+		await manager.waitForOwnerJobs("Lead");
+
+		expect(await manager.drainDeliveries({ filter: { ownerId: "Lead" }, timeoutMs: 2_000 })).toBe(true);
+		expect(failed).toBe(true);
+		await session.waitForRunEnd();
+		const text = asyncResultMessages()
+			.map(message => textOf(message.content))
+			.join("\n");
+		expect(text).toContain("LARGE-RESULT");
+		expect(text).toContain("SMALL-RESULT");
+	});
+
+	it("delivers a reused job id's new wave result after its earlier wave sibling was consumed mid-batch", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const save = sessionManager.saveArtifact.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "saveArtifact").mockImplementation(async content => {
+			spilling.resolve();
+			await spill.promise;
+			return save(content);
+		});
+		const { manager } = await startSession({ agentId: "Lead", sessionManager, retentionMs: 0 });
+		const enqueued: string[] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind === "async-result") enqueued.push((entry as AsyncResultEntry).result);
+			return enqueue(kind, entry);
+		});
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "large", async () => large, { ownerId: "Lead", deliveryGroup: "wave:1", id: "Large" });
+		manager.register("task", "small", async () => "SMALL-1", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:1",
+			id: "Small",
+		});
+		await spilling.promise;
+		// A wait takes the sibling's result while the leader still formats the batch.
+		manager.acknowledgeDeliveries(["Small"]);
+		manager.evictCompletedJobs({ ownerId: "Lead" });
+		spill.resolve();
+		await settleOwnedJobs(manager);
+
+		manager.register("task", "small", async () => "SMALL-2", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:2",
+			id: "Small",
+		});
+		await settleOwnedJobs(manager);
+		expect(enqueued.some(result => result.includes("SMALL-2"))).toBe(true);
+	});
+
+	it("enqueues a wave leader once when a reused job id's earlier result still sits on the yield queue", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const save = sessionManager.saveArtifact.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "saveArtifact").mockImplementation(async content => {
+			spilling.resolve();
+			await spill.promise;
+			return save(content);
+		});
+		const { manager } = await startSession({ agentId: "Lead", sessionManager, retentionMs: 30 });
+		const enqueued: string[] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		const parked = Promise.withResolvers<void>();
+		const firstQueued = Promise.withResolvers<void>();
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind !== "async-result") return enqueue(kind, entry);
+			const { jobId, result } = entry as AsyncResultEntry;
+			enqueued.push(jobId);
+			// The first run's result stays on the queue (a busy owner) while its row expires.
+			if (result.includes("SMALL-1")) {
+				firstQueued.resolve();
+				return parked.promise as never;
+			}
+			return enqueue(kind, entry);
+		});
+		manager.register("task", "small", async () => "SMALL-1", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:1",
+			id: "Small",
+		});
+		await firstQueued.promise;
+		await Bun.sleep(60);
+		expect(manager.getJob("Small")).toBeUndefined();
+
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "large", async () => large, { ownerId: "Lead", deliveryGroup: "wave:2", id: "Large" });
+		manager.register("task", "small", async () => "SMALL-2", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:2",
+			id: "Small",
+		});
+		await spilling.promise;
+		await Bun.sleep(0);
+		spill.resolve();
+		parked.resolve();
+		await settleOwnedJobs(manager);
+		expect(enqueued.filter(jobId => jobId === "Large")).toEqual(["Large"]);
+	});
+
+	it("batches a reused job id's new wave sibling with its leader while a stale claim from its earlier wave remains", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const save = sessionManager.saveArtifact.bind(sessionManager);
+		const spills = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		let spillCalls = 0;
+		const spill = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "saveArtifact").mockImplementation(async content => {
+			spills[spillCalls++]?.resolve();
+			await spill.promise;
+			return save(content);
+		});
+		const { manager } = await startSession({ agentId: "Lead", sessionManager, retentionMs: 0 });
+		const enqueued: string[] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind === "async-result") enqueued.push((entry as AsyncResultEntry).jobId);
+			return enqueue(kind, entry);
+		});
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "large", async () => large, { ownerId: "Lead", deliveryGroup: "wave:1", id: "Large" });
+		manager.register("task", "small", async () => "SMALL-1", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:1",
+			id: "Small",
+		});
+		await spills[0]!.promise;
+		// A wait takes the sibling before its own delivery runs; its claim stays while the first leader formats.
+		manager.acknowledgeDeliveries(["Small"]);
+		manager.evictCompletedJobs({ ownerId: "Lead" });
+
+		manager.register("task", "large", async () => large, { ownerId: "Lead", deliveryGroup: "wave:2", id: "Large2" });
+		manager.register("task", "small", async () => "SMALL-2", {
+			ownerId: "Lead",
+			deliveryGroup: "wave:2",
+			id: "Small",
+		});
+		// The second wave's leader is formatting its batch.
+		await spills[1]!.promise;
+		// The new sibling waits for its leader's batch instead of leaving alone.
+		expect(enqueued).toEqual([]);
+		spill.resolve();
+		await settleOwnedJobs(manager);
+		// The two waves' artifact writes may finish in either order; each wave stays whole and in order.
+		expect(enqueued.filter(jobId => jobId !== "Large")).toEqual(["Large2", "Small"]);
+		expect(enqueued.filter(jobId => jobId === "Large")).toEqual(["Large"]);
+	});
+
+	it("leaves a wave member for redelivery when a wait starts watching it as its delivery begins", async () => {
+		const { manager } = await startSession({ agentId: "Lead" });
+		const finish = Promise.withResolvers<string>();
+		manager.register("task", "watched", () => finish.promise, { ownerId: "Lead", deliveryGroup: "wave:1", id: "W" });
+		const getJob = manager.getJob.bind(manager);
+		let armed = true;
+		vi.spyOn(manager, "getJob").mockImplementation(id => {
+			// The wait's watch lands after the sink's first suppression check, before the wave batch forms.
+			if (armed && id === "W") {
+				armed = false;
+				queueMicrotask(() => manager.watchJobs(["W"]));
+			}
+			return getJob(id);
+		});
+		finish.resolve("WATCHED-RESULT");
+		await manager.waitForOwnerJobs("Lead");
+		await manager.drainDeliveries({ filter: { ownerId: "Lead" } });
+		expect(armed).toBe(false);
+		expect(manager.isJobResultConsumed("W")).toBe(false);
+
+		manager.unwatchJobs(["W"]);
+		await settleOwnedJobs(manager);
+		expect(asyncResultMessages().some(message => textOf(message.content).includes("WATCHED-RESULT"))).toBe(true);
 	});
 
 	it("records a finished /tan for the next prompt without waking the owner or relaying its report", async () => {
