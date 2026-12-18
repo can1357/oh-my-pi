@@ -13,7 +13,7 @@ import type { CustomMessagePayload } from "../../session/messages";
 import * as typebox from "../legacy-typebox";
 import { assertBunCanImport } from "../module-path";
 import { resolvePath, withHostGuard } from "../utils";
-import { execCommand } from "./runner";
+import { execCommand } from "../../exec/exec";
 import type { ExecOptions, HookAPI, HookFactory, HookMessageRenderer, RegisteredCommand } from "./types";
 
 /**

@@ -880,10 +880,6 @@ fn compile_with_provider(
 	let result = compile_sequence(&mut make_providers, &mut empty_line, context)?;
 	context.script_end = make_providers.end_origin();
 
-	// Comment-out the following to show the compiled script.
-	#[cfg(any())]
-	dbg!(&result);
-
 	// Link branch commands to the target label commands.
 	populate_label_map(result.clone(), context);
 	populate_range_commands(result.clone(), context);
