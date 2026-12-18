@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native web search for Moonshot (Kimi Open Platform) models through Web Search Pro, with `site:` and date filters, on the selected model's `MOONSHOT_API_KEY` ([#22106](https://github.com/can1357/oh-my-pi/pull/22106) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"

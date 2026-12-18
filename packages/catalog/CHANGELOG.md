@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `moonshot` web-search grounding for Moonshot (Kimi Open Platform) models ([#22106](https://github.com/can1357/oh-my-pi/pull/22106) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - omp pass (`stencil`) models now carry their list prices and are marked included in the pass
