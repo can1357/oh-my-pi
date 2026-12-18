@@ -9,7 +9,7 @@
  * surface on that identity tuple.
  */
 
-import { quotaTierFor, quotaTierLabels } from "@oh-my-pi/pi-catalog/compat/behavior";
+import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import {
 	BillingStrategy,
 	GetUserStatusRequestSchema,
@@ -365,12 +365,11 @@ function devinQuotaLimits(report: UsageReport, context?: CredentialRankingContex
 }
 
 /**
- * Backoff scope for a model's `quota-tiers provider="devin"` tier, so a spent
- * quota refused on a metered model leaves the free SWE models serving.
+ * Backoff scope of a spent quota on a plan that leaves the free SWE models
+ * unmetered: only the models the quota meters honour it. Any other refusal
+ * keeps the default account-wide scope.
  */
-function devinBlockScope(context: CredentialRankingContext | undefined): string {
-	return `pool:${(context?.modelId && quotaTierFor(PROVIDER, context.modelId)) || "metered"}`;
-}
+const METERED_BLOCK_SCOPE = "pool:metered";
 
 /** Ranks Devin logins by their daily and weekly quota windows; only those can block a login. */
 export const devinRankingStrategy: CredentialRankingStrategy = {
@@ -390,9 +389,19 @@ export const devinRankingStrategy: CredentialRankingStrategy = {
 		const quotaLimits = devinQuotaLimits(report);
 		return quotaLimits.length > 0 ? quotaLimits : report.limits;
 	},
-	blockScope: devinBlockScope,
+	// Free models check only the account-wide scope; everything else also
+	// honours a spent quota confined to the metered models.
 	blockScopes(context) {
-		return context ? [devinBlockScope(context)] : quotaTierLabels(PROVIDER).map(tier => `pool:${tier}`);
+		return context?.modelId !== undefined && quotaTierFor(PROVIDER, context.modelId) === SWE_FREE_TIER
+			? []
+			: [METERED_BLOCK_SCOPE];
+	},
+	usageLimitBlockScope(report) {
+		return report.metadata?.[SWE_FREE_METADATA] === true ? METERED_BLOCK_SCOPE : undefined;
+	},
+	// A login that serves the model for free outranks one that would spend quota on it.
+	hasPriorityBoost(_primary, _primaryUncapped, context, report) {
+		return report ? devinQuotaExempt(report, context) : false;
 	},
 	windowDefaults: { primaryMs: DAY_MS, secondaryMs: WEEK_MS },
 };

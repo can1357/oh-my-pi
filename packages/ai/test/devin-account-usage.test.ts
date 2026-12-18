@@ -311,9 +311,9 @@ const FUTURE_RESET_SECONDS = 4_102_444_800n;
 /**
  * Stores one Devin login per token, all under one email, and answers each login's
  * GetUserStatus with its weekly quota left (percent), on-demand balance (micros),
- * and a plan-period prompt-credit bucket already spent.
+ * optional plan tier, and a plan-period prompt-credit bucket already spent.
  */
-async function devinLogins(logins: Record<string, [number, bigint]>) {
+async function devinLogins(logins: Record<string, [number, bigint, TeamsTier?]>) {
 	const store = await SqliteAuthCredentialStore.open(":memory:");
 	const tokens = Object.keys(logins);
 	await new AuthStorage(store).credentials.set(
@@ -323,10 +323,10 @@ async function devinLogins(logins: Record<string, [number, bigint]>) {
 	const usageFetch = Object.assign(
 		async (_input: string | URL | Request, init?: RequestInit) => {
 			const request = fromBinary(GetUserStatusRequestSchema, new Uint8Array(init?.body as Uint8Array));
-			const [weeklyQuotaRemainingPercent, overageBalanceMicros] =
+			const [weeklyQuotaRemainingPercent, overageBalanceMicros, teamsTier] =
 				logins[tokens.find(token => request.metadata?.apiKey.includes(token)) ?? ""];
 			const payload = userStatusPayload(
-				{ billingStrategy: BillingStrategy.QUOTA, hideDailyQuota: true, monthlyPromptCredits: 500 },
+				{ teamsTier, billingStrategy: BillingStrategy.QUOTA, hideDailyQuota: true, monthlyPromptCredits: 500 },
 				{
 					email: "will@example.com",
 					userId: "user-1",
@@ -404,7 +404,7 @@ async function spentDevinLogin(teamsTier: TeamsTier) {
 	await storage.reload();
 	const health = async (modelId: string) =>
 		(await storage.health.model("devin", { modelId, reserveFraction: 0 })).state;
-	return { store, storage, health };
+	return { store, health };
 }
 
 describe("Devin free SWE models", () => {
@@ -432,13 +432,16 @@ describe("Devin free SWE models", () => {
 		}
 	});
 
-	test("a spent quota refused on a paid model leaves the free models serving", async () => {
-		const { store, storage, health } = await spentDevinLogin(TeamsTier.DEVIN_MAX);
+	test("prefers a login that serves SWE-2.1 for free over one that would spend quota on it", async () => {
+		const { store, usageFetch } = await devinLogins({
+			"trial-token": [80, 0n, TeamsTier.DEVIN_TRIAL],
+			"max-token": [0, 0n, TeamsTier.DEVIN_MAX],
+		});
 		try {
-			expect(await storage.keys.get("devin", "session", { modelId: "gpt-6-3-astra" })).toContain("spent-token");
-			await storage.limits.markReached("devin", "session", { modelId: "gpt-6-3-astra", retryAfterMs: 3_600_000 });
-			expect(await health("swe-2-1")).not.toBe("depleted");
-			expect(await storage.keys.get("devin", "other", { modelId: "swe-2-1" })).toContain("spent-token");
+			const storage = new AuthStorage(store, { usageFetch });
+			await storage.reload();
+			expect(await storage.keys.get("devin", "free", { modelId: "swe-2-1" })).toContain("max-token");
+			expect(await storage.keys.get("devin", "paid", { modelId: "gpt-6-3-astra" })).toContain("trial-token");
 		} finally {
 			store.close();
 		}
