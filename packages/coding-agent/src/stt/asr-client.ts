@@ -44,6 +44,8 @@ export interface SttStreamOptions {
 	onSegment?: (text: string, index: number) => void;
 	/** The accelerated device failed to load the model; the worker runs on `fallbackDevice` instead. */
 	onDeviceFallback?: (fallback: SttDeviceFallback) => void;
+	/** The stream failed before `stop()`; the handle stops accepting audio. */
+	onError?: (error: Error) => void;
 }
 
 export interface SttDeviceFallback {
@@ -57,6 +59,7 @@ interface StreamState {
 	onPartial: ((text: string) => void) | undefined;
 	onSegment: ((text: string, index: number) => void) | undefined;
 	onDeviceFallback: ((fallback: SttDeviceFallback) => void) | undefined;
+	onError: ((error: Error) => void) | undefined;
 	resolve: (text: string) => void;
 	reject: (error: Error) => void;
 	/** Run `apply` (resolve/reject) once, then unregister the stream. */
@@ -138,6 +141,7 @@ export class SttClient {
 			onPartial: options.onPartial,
 			onSegment: options.onSegment,
 			onDeviceFallback: options.onDeviceFallback,
+			onError: options.onError,
 			resolve,
 			reject,
 			finish,
@@ -195,8 +199,10 @@ export class SttClient {
 			if (message.type === "error") {
 				const stream = this.#streams.get(message.id);
 				if (stream) {
+					const error = new Error(message.error);
 					this.#host.emitProgress({ modelKey: stream.modelKey, status: "error" }, message.error);
-					stream.finish(() => stream.reject(new Error(message.error)));
+					stream.finish(() => stream.reject(error));
+					stream.onError?.(error);
 				}
 			}
 			return;
@@ -220,6 +226,7 @@ export class SttClient {
 		for (const stream of Array.from(this.#streams.values())) {
 			this.#host.emitProgress({ modelKey: stream.modelKey, status: "error" }, error.message);
 			stream.finish(() => stream.reject(error));
+			stream.onError?.(error);
 		}
 	}
 }
