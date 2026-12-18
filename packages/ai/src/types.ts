@@ -1823,6 +1823,21 @@ export interface ResponsesToolControls {
 	redefined?: Tool[];
 }
 
+/**
+ * Effort controls an OpenAI Chat Completions request kept stable (`midTurnEffortFormat`),
+ * recorded on its response so later requests over the same transcript keep the top-level
+ * `reasoning_effort` pinned and replay mid-conversation effort directives byte-identically.
+ */
+export interface OpenAICompletionsEffortControls {
+	/**
+	 * `context.messages.length` of the request that produced this response, i.e. the response's
+	 * own index. A record found at another index belongs to a rewritten history and is not replayed.
+	 */
+	messageIndex: number;
+	/** Top-level pinned wire effort and the wire effort in force at the end of this request. */
+	effort: { topLevel: string; tail: string };
+}
+
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
 export type AssistantRetryRecoveryKind = "credential" | "model" | "wait" | "plain";
 
@@ -2018,6 +2033,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
 	responsesToolControls?: ResponsesToolControls;
+	/** Mid-conversation effort controls an OpenAI Chat Completions request kept stable; see {@link OpenAICompletionsEffortControls}. */
+	completionsEffortControls?: OpenAICompletionsEffortControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */

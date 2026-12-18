@@ -4,6 +4,7 @@ import { STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort"
 import {
 	MODEL_KINDS,
 	MODEL_TOKENIZERS,
+	type OpenAIMidTurnEffortFormat,
 	type OpenAIReasoningDisableMode,
 	type OpenAIReasoningFormat,
 	RUNNER_API_KINDS,
@@ -113,6 +114,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"thinkingFormat?": type.enumerated(...axisValues<OpenAIReasoningFormat>("thinking-format")),
 		"reasoningDisableMode?": type.enumerated(...reasoningDisableModes()),
 		"qwenTemplateReasoningEffort?": "boolean",
+		"midTurnEffortFormat?": type.enumerated(...axisValues<OpenAIMidTurnEffortFormat>("mid-turn-effort-format")),
 		"openRouterRouting?": OpenRouterRoutingSchema,
 		"vercelGatewayRouting?": VercelGatewayRoutingSchema,
 		"extraBody?": { "[string]": "unknown" },
