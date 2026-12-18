@@ -6,6 +6,14 @@
 
 - Added the keyless `web/sec` SEC EDGAR full-text search engine model outside the `web` role defaults ([#22075](https://github.com/can1357/oh-my-pi/pull/22075) by [@Xytronix](https://github.com/Xytronix))
 
+### Changed
+
+- omp pass (`stencil`) models now carry their list prices and are marked included in the pass
+
+### Fixed
+
+- Fixed the omp pass DeepSeek V4.1 Flash context window: 1M tokens instead of 128K
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
