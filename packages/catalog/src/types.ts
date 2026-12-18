@@ -58,10 +58,12 @@ export const RUNNER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"stencil-systemone",
 	"openai-images",
 	"openrouter-images",
 	"xai-tts",
 	"openai-speech",
+	"xiaomi-tts",
 	"openai-embeddings",
 	"openrouter-rerank",
 	"openrouter-video",
@@ -78,10 +80,12 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"workers-ai-systemone": "judge",
 	"liquid-systemone": "judge",
 	"nace-systemone": "judge",
+	"stencil-systemone": "judge",
 	"openai-images": "image",
 	"openrouter-images": "image",
 	"xai-tts": "tts",
 	"openai-speech": "tts",
+	"xiaomi-tts": "tts",
 	"openai-embeddings": "embedding",
 	"openrouter-rerank": "rerank",
 	"openrouter-video": "video",
@@ -653,8 +657,6 @@ export interface OpenAICompat {
 	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
-	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
-	stripDeepseekSpecialTokens?: boolean;
 	/**
 	 * Break DeepSeek chat-template special tokens (`<｜…｜>`, `｜DSML｜`) quoted in outgoing
 	 * message text, so the encoder neither rejects them (V4.1's image-placeholder
@@ -1124,7 +1126,6 @@ export interface ResolvedOpenAISharedCompat {
 	 */
 	splitToolCalls: boolean;
 	requiresAssistantContentForToolCalls: boolean;
-	stripDeepseekSpecialTokens: boolean;
 	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 	/** See {@link OpenAICompat.streamRevision}. */
 	streamRevision?: OpenAICompat["streamRevision"];
@@ -1208,7 +1209,6 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresToolResultName"
 			| "requiresAssistantAfterToolResult"
 			| "requiresAssistantContentForToolCalls"
-			| "stripDeepseekSpecialTokens"
 			| "stripThinkingHistory"
 			| "streamMarkupHealingPattern"
 			| "reasoningDeltasMayBeCumulative"
@@ -1295,6 +1295,13 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * `developer` items opts out in its provider rules or `models.yml` compat.
 	 */
 	uncachedInstructions: boolean;
+	/**
+	 * Whether the model accepts developer-role `additional_tools` input items, which make tools
+	 * callable from their position in the conversation. Lets a request add tools mid-conversation
+	 * while top-level `tools` stays byte-stable. Rule-owned: GPT-5.4 and later; used on official
+	 * endpoints only.
+	 */
+	supportsAdditionalTools: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1490,6 +1497,13 @@ export interface GoogleCompat {
 	base64SkipThoughtSignature?: boolean;
 	/** Whether multimodal (non-text) functionResponse parts are accepted (Gemini 3+). */
 	multimodalFunctionResponse?: boolean;
+	/**
+	 * Accepts `toolConfig.functionCallingConfig.streamFunctionCallArguments` (Vertex,
+	 * Gemini 3+), so a call's arguments can stream as `partialArgs` instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
+	 */
+	streamFunctionCallArguments?: boolean;
 	/** Stream-watchdog first-event timeout in ms; 0 disables it. */
 	streamFirstEventTimeoutMs?: number;
 	/** Stream-watchdog idle-timeout floor in ms. */
@@ -1523,6 +1537,7 @@ export type ResolvedGoogleCompat = Required<
 		| "supportsSamplingParams"
 		| "samplingParameters"
 		| "base64SkipThoughtSignature"
+		| "streamFunctionCallArguments"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
 	>
@@ -1532,6 +1547,7 @@ export type ResolvedGoogleCompat = Required<
 	supportsSamplingParams?: boolean;
 	samplingParameters?: readonly SamplingParameterName[];
 	base64SkipThoughtSignature?: boolean;
+	streamFunctionCallArguments?: boolean;
 	maxImageDimension?: number;
 	maxImagePayloadBytes?: number;
 };
@@ -1542,10 +1558,25 @@ export interface OllamaCompat {
 	stripThinkingHistory?: boolean;
 	/** See {@link BedrockCompat.supportsSamplingParams}. */
 	supportsSamplingParams?: boolean;
+	/** See {@link OpenAICompat.streamMarkupHealingPattern}. Default: `thinking`. */
+	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 }
 
 export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
-	Pick<OllamaCompat, "supportsSamplingParams">;
+	Pick<OllamaCompat, "supportsSamplingParams" | "streamMarkupHealingPattern">;
+
+/** Gemini Interactions API compatibility resolved by the catalog. */
+export interface GoogleInteractionsCompat {
+	/**
+	 * Accepts `generation_config.stream_function_call_arguments` (v1beta, Gemini 3+),
+	 * so a call's arguments can stream as `arguments_delta` chunks instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
+	 */
+	streamFunctionCallArguments?: boolean;
+}
+
+export type ResolvedGoogleInteractionsCompat = Required<GoogleInteractionsCompat>;
 
 /** Sparse, user-authored compat overrides for a given API (models.json / config vocabulary). */
 export type CompatConfigOf<TApi extends Api> = TApi extends
@@ -1564,9 +1595,11 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 				? DevinCompat
 				: TApi extends "google-generative-ai" | "google-vertex"
 					? GoogleCompat
-					: TApi extends "ollama-chat"
-						? OllamaCompat
-						: undefined;
+					: TApi extends "google-interactions"
+						? GoogleInteractionsCompat
+						: TApi extends "ollama-chat"
+							? OllamaCompat
+							: undefined;
 
 /** Resolved compat for a given API: complete record, materialized once by `buildModel`. */
 export type CompatOf<TApi extends Api> = TApi extends "openrouter"
@@ -1586,9 +1619,11 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 							? ResolvedDevinCompat
 							: TApi extends "google-generative-ai" | "google-vertex"
 								? ResolvedGoogleCompat
-								: TApi extends "ollama-chat"
-									? ResolvedOllamaCompat
-									: undefined;
+								: TApi extends "google-interactions"
+									? ResolvedGoogleInteractionsCompat
+									: TApi extends "ollama-chat"
+										? ResolvedOllamaCompat
+										: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name

@@ -243,6 +243,8 @@ export function resolveModelServiceTier(
 	const family = serviceTierFamily(model);
 	if (!family) return undefined;
 	const tier = tiers[family];
+	// The pass is strictly opt-in per model and tier: never degrade Ultrafast to Fast.
+	if (model.provider === "stencil") return shouldSendServiceTier(tier, model) ? tier : undefined;
 	if (tier !== "ultrafast" || shouldSendServiceTier(tier, model)) return tier;
 	return realizesPriorityServiceTier("priority", model) ? "priority" : tier;
 }
@@ -274,6 +276,13 @@ export function shouldSendServiceTier(
 ): boolean {
 	if (!serviceTier || serviceTier === "auto") return false;
 	const provider = typeof target === "string" ? target : target?.provider;
+	if (provider === "stencil") {
+		return (
+			typeof target === "object" &&
+			(serviceTier === "priority" || serviceTier === "ultrafast") &&
+			target.serviceTiers?.includes(serviceTier) === true
+		);
+	}
 	if (
 		typeof target !== "string" &&
 		target?.api === "openai-codex-responses" &&
@@ -349,6 +358,7 @@ export function realizesPriorityServiceTier(
 	model: ServiceTierModel,
 ): boolean {
 	if (serviceTier !== "priority") return false;
+	if (model.provider === "stencil") return shouldSendServiceTier(serviceTier, model);
 	if (model.provider === "anthropic") return true;
 	if (model.api === "devin-agent") return model.priorityLane !== undefined;
 	if (model.provider === "openrouter") {
@@ -386,6 +396,9 @@ export function getPremiumServiceTierRequests(
 	options?: { served?: boolean },
 ): number {
 	const provider = model.provider;
+	if (provider === "stencil") {
+		return options?.served === true && (serviceTier === "priority" || serviceTier === "ultrafast") ? 1 : 0;
+	}
 	if (serviceTier === "ultrafast") {
 		if (provider !== "openai" && provider !== "openai-codex") return 0;
 		return options?.served === true || shouldSendServiceTier("ultrafast", model) ? 1 : 0;
@@ -406,6 +419,8 @@ export function getPremiumServiceTierRequests(
 /** Parse a provider-reported `service_tier` echo into a known tier, or `undefined` for anything else. */
 export function parseServiceTier(value: unknown): ServiceTier | undefined {
 	switch (value) {
+		case "fast":
+			return "priority";
 		case "auto":
 		case "default":
 		case "flex":
@@ -488,6 +503,23 @@ export interface ProviderRetry {
 	reason?: string;
 	/** Wait before the next attempt (ms). */
 	delayMs: number;
+}
+
+/**
+ * A sticky serialization change a provider made for the rest of its provider
+ * session (e.g. strict tools disabled after a grammar 400): later requests for
+ * unchanged input serialize to different bytes than earlier ones. Reported
+ * through {@link StreamOptions.onProviderLatch} once, when the latch flips.
+ */
+export interface ProviderLatch {
+	/** `Model.provider` of the request that flipped the latch. */
+	provider: string;
+	/** `Model.api` of the request that flipped the latch. */
+	api: string;
+	/** `Model.id` of the request that flipped the latch. */
+	modelId: string;
+	/** Latch identifier, e.g. `"strict-tools"`, `"thinking-replay"`, `"cache-control"`, `"native-history"`. */
+	name: string;
 }
 
 export interface ProviderResponseMetadata {
@@ -574,6 +606,14 @@ export type OpenAIResponseInclude =
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 export interface StreamOptions {
+	/**
+	 * Whether a tool call the model writes as text runs, for models the
+	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
+	 * the model meant cannot always be told from call syntax it repeats out of
+	 * a file, a page or an image. Off, such a call is reported as a failed
+	 * tool call and nothing runs.
+	 */
+	textToolCalls?: boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
@@ -716,6 +756,14 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
+	 * Gemini: stream function-call arguments as they are generated, on models whose
+	 * catalog row accepts it (`compat.streamFunctionCallArguments`: Vertex and the
+	 * Interactions API, Gemini 3+). Off unless `true`: with it on, Gemini fails
+	 * calls with long arguments as `malformed_tool_call` far more often. Ignored
+	 * elsewhere.
+	 */
+	streamFunctionCallArguments?: boolean;
+	/**
 	 * Request the Daybreak Blue cyber access program on Codex when the account
 	 * is eligible (see `openai-codex/access-programs.ts`). `false` omits
 	 * `access_programs`. Unset falls back to the host's
@@ -849,6 +897,15 @@ export interface StreamOptions {
 	 * retries. Diagnostic only: providers ignore observer failures.
 	 */
 	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>) => void;
+	/**
+	 * Optional observer of sticky provider-session serialization changes: called
+	 * once when a provider flips a latch that alters the bytes of later requests
+	 * for unchanged input (see {@link ProviderLatch}). Only reported when the
+	 * latch persists past the request (in `providerSessionState` or the reply's
+	 * persisted provider payload). Diagnostic only: providers ignore observer
+	 * failures.
+	 */
+	onProviderLatch?: (latch: ProviderLatch) => void;
 	/**
 	 * Aborting this signal ends the request the way the stream idle watchdog does:
 	 * the stream fails with a retryable `StreamTimeoutError` (the "stalled" error),
@@ -1037,6 +1094,12 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	syntheticApiFormat?: "openai" | "anthropic";
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
+	/**
+	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
+	 * since the session's previous request. Applies to providers whose catalog rule sets
+	 * `supports-delta-tunnel`; default off.
+	 */
+	deltaTunnel?: boolean;
 	/**
 	 * OpenRouter routing-variant suffix automatically appended to model IDs when
 	 * the request targets OpenRouter (`model.provider === "openrouter"`). Common
@@ -1601,7 +1664,30 @@ export interface DeveloperMessage {
 	userInitiated?: boolean;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
+	/**
+	 * Set only on the message the OpenAI Responses provider inserts for a developer-role
+	 * `additional_tools` input item (see {@link ResponsesToolControls}); never stored.
+	 */
+	additionalTools?: Tool[];
 	timestamp: number; // Unix timestamp in milliseconds
+}
+
+/**
+ * The tool declaration an OpenAI Responses request kept stable (`supportsAdditionalTools`),
+ * recorded on its response so later requests over the same transcript replay a byte-identical
+ * prefix: top-level `tools` stays `declared`, and tools enabled since ride `additional_tools`
+ * items at the position each was first sent. Source tool names, not wire names.
+ */
+export interface ResponsesToolControls {
+	/**
+	 * `context.messages.length` of the request that produced this response, i.e. the response's
+	 * own index. A record found at another index belongs to a rewritten history and is not replayed.
+	 */
+	messageIndex: number;
+	/** Top-level `tools` in wire order. */
+	declared: string[];
+	/** Tools this request added in an `additional_tools` item placed right before its response. */
+	added: string[];
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
@@ -1786,6 +1872,8 @@ export interface AssistantMessage {
 	 * requests over the same transcript replay a byte-identical prefix.
 	 */
 	requestControls?: AnthropicRequestControls;
+	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
+	responsesToolControls?: ResponsesToolControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
@@ -2130,6 +2218,12 @@ export type ToolExample<TArgs = Record<string, unknown>> =
 	| ToolCompareExample<TArgs>
 	| ToolNoteExample;
 
+/** The grammar a custom (freeform) tool's raw input follows; see {@link Tool.customFormat}. */
+export interface CustomToolFormat {
+	syntax: "lark" | "regex";
+	definition: string;
+}
+
 export interface Tool<TParameters extends TSchema = TSchema> {
 	name: string;
 	description: string;
@@ -2145,7 +2239,7 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	 * this tool as `{type: "custom", format: {type: "grammar", …}}` instead of a
 	 * JSON function tool. Other providers ignore the field.
 	 */
-	customFormat?: { syntax: "lark" | "regex"; definition: string };
+	customFormat?: CustomToolFormat;
 	/**
 	 * Optional wire-level name used when this tool is emitted as a custom tool
 	 * (e.g. OpenAI's `{type: "custom"}` shape). Models trained on specific tool
@@ -2177,6 +2271,11 @@ export interface Context {
 	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
 	 */
 	inactiveTools?: Tool[];
+	/**
+	 * Set on the wire copy of a request once the markup its reply is parsed for has been defused
+	 * (`utils/tool-markup-defuse.ts`): no later layer defuses it again, and whoever set it restores the reply.
+	 */
+	markupDefused?: true;
 }
 
 export type AssistantMessageEvent =

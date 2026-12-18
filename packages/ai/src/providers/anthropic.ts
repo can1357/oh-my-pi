@@ -31,6 +31,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { reportProviderLatch } from "../utils/provider-latch";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
@@ -173,6 +174,7 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
+import { applyStencilSpeedHeader, recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
 import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
@@ -283,6 +285,8 @@ const killSwitchBetas: ReadonlySet<string> = new Set([
 	midConversationToolChangesBeta,
 ]);
 
+const nativeSpeedBetas = new Set([fastModeBeta]);
+
 /** Remove the `dropped` betas from every `anthropic-beta` entry (any casing); the input when unchanged. */
 function stripHeaderBetas(headers: Record<string, string>, dropped: ReadonlySet<string>): Record<string, string> {
 	let stripped: Record<string, string> | undefined;
@@ -351,6 +355,11 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	threads: AnthropicThreadChains;
 	/** `anthropic-beta` values the endpoint refused for this credential: withheld from every request. */
 	rejectedBetas: Set<string>;
+	/**
+	 * Whether a request crossed the many-image threshold: the tighter cap then stays for the session so
+	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
+	 */
+	manyImageCapEngaged: boolean;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -360,6 +369,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		reportedPrefixDroppedThinking: new Set(),
 		threads: new Map(),
 		rejectedBetas: new Set(),
+		manyImageCapEngaged: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
 			stopClaudeCacheKeepalive(sessionId);
@@ -370,6 +380,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
 			state.rejectedBetas.clear();
+			state.manyImageCapEngaged = false;
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -433,6 +444,7 @@ function getAnthropicProviderSessionState(
 		existing.cacheControlOptionsUnsupported ??= false;
 		existing.threads ??= new Map();
 		existing.rejectedBetas ??= new Set();
+		existing.manyImageCapEngaged ??= false;
 	} else {
 		store.set(key, state);
 	}
@@ -654,6 +666,7 @@ export interface AnthropicOptions extends StreamOptions {
 export type AnthropicClientOptionsArgs = {
 	model: Model<"anthropic-messages">;
 	apiKey: string;
+	serviceTier?: ServiceTier;
 	extraBetas?: string[];
 	stream?: boolean;
 	interleavedThinking?: boolean;
@@ -892,12 +905,19 @@ function sumUsageTokens(usage: Usage): void {
 	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
+/** Anthropic's spend/processing `service_tier` is not its speed. Only usage.speed attests Fast. */
+function recordAnthropicSpeed(output: AssistantMessage, model: Model<Api>, usage: AnthropicWireUsage): void {
+	if (model.provider !== "stencil" || (usage.speed !== "fast" && usage.speed !== "standard")) return;
+	output.serviceTier = recordStencilServedTier(model, output.usage, usage.speed === "fast" ? "priority" : "default");
+}
+
 /** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
 function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
 	if (!isRecord(body) || !isRecord(body.usage)) {
 		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
 	}
 	const usage = body.usage as AnthropicWireUsage;
+	recordAnthropicSpeed(output, model, usage);
 	applyAnthropicUsageExtras(output.usage, usage);
 	setAnthropicUsageCounts(output.usage, usage);
 	sumUsageTokens(output.usage);
@@ -1766,6 +1786,7 @@ const streamAnthropicOnce = (
 				clientArgs = {
 					model,
 					apiKey,
+					serviceTier: options?.serviceTier,
 					extraBetas,
 					stream: true,
 					interleavedThinking: options?.interleavedThinking ?? true,
@@ -1822,7 +1843,18 @@ const streamAnthropicOnce = (
 				url: `${baseUrl}/v1/messages${isOAuthToken ? "?beta=true" : ""}`,
 				body,
 			});
-			const preparedContext = await prepareAnthropicImageContext(context, model);
+			const preparedImages = await prepareAnthropicImageContext(
+				context,
+				model,
+				providerSessionState?.manyImageCapEngaged ?? false,
+			);
+			const preparedContext = preparedImages.context;
+			// Once engaged the cap is sticky, so images change size at most once per session: a latch
+			// only when that first engagement re-encoded images already sent at full size.
+			if (providerSessionState && preparedImages.manyImageCap && !providerSessionState.manyImageCapEngaged) {
+				providerSessionState.manyImageCapEngaged = true;
+				if (preparedImages.tightCapResized) reportProviderLatch(options, model, "image-cap");
+			}
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
 				const built = buildParams(model, preparedContext, isOAuthToken, options, {
@@ -2022,6 +2054,7 @@ const streamAnthropicOnce = (
 				if (mode !== "transient") providerRetryAttempt = 0;
 				output.content.length = 0;
 				output.model = sourceModel.id;
+				output.serviceTier = undefined;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
 				output.errorMessage = undefined;
@@ -2052,6 +2085,7 @@ const streamAnthropicOnce = (
 				return prepareParams();
 			};
 			const applyWireUsage = (source: AnthropicWireUsage): void => {
+				recordAnthropicSpeed(output, sourceModel, source);
 				applyAnthropicUsageExtras(output.usage, source);
 				const compacted = applyCompactionIterationUsage(output.usage, source);
 				sumUsageTokens(output.usage);
@@ -2168,6 +2202,23 @@ const streamAnthropicOnce = (
 					) {
 						perRequestHeaders = withBeta(contextManagementBeta);
 					}
+				}
+				if (model.provider === "stencil") {
+					stripStencilBodySpeed(params);
+					if (params.anthropic_beta?.includes(fastModeBeta)) {
+						params.anthropic_beta = params.anthropic_beta.filter(beta => beta !== fastModeBeta);
+					}
+					// The fallback array can belong to the caller; another (direct Anthropic) turn may reuse it.
+					if (params.fallbacks?.some(entry => "speed" in entry || "service_tier" in entry)) {
+						params.fallbacks = params.fallbacks.map(entry => {
+							if (!("speed" in entry || "service_tier" in entry)) return entry;
+							const clean = { ...entry };
+							stripStencilBodySpeed(clean);
+							return clean;
+						});
+					}
+					if (perRequestHeaders) perRequestHeaders = stripHeaderBetas(perRequestHeaders, nativeSpeedBetas);
+					if (options?.client) applyStencilSpeedHeader((perRequestHeaders ??= {}), model, options.serviceTier);
 				}
 				const sentBetaHeader =
 					getHeaderCaseInsensitive(perRequestHeaders ?? {}, "anthropic-beta") ??
@@ -2704,7 +2755,10 @@ const streamAnthropicOnce = (
 							model: model.id,
 							error: await finalizeErrorMessage(streamFailure, rawRequestDump),
 						});
-						if (providerSessionState) providerSessionState.strictToolsDisabled = true;
+						if (providerSessionState && !providerSessionState.strictToolsDisabled) {
+							providerSessionState.strictToolsDisabled = true;
+							reportProviderLatch(options, model, "strict-tools");
+						}
 						disableStrictTools = true;
 						await replay("forfeit");
 						continue;
@@ -2776,7 +2830,11 @@ const streamAnthropicOnce = (
 						logger.warn("anthropic: thinking prefix changed, stripping bound thinking and retrying", routeLog);
 						prefixBindingRetryAttempted = true;
 						prefixMismatchBehavior = undefined;
+						const droppedBefore = providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0;
 						dropAllThinking = !rememberPrefixBindingFailure(params, streamFailureMessage, providerSessionState);
+						if ((providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0) > droppedBefore) {
+							reportProviderLatch(options, model, "thinking-prefix-drop");
+						}
 						await replay("forfeit");
 						continue;
 					}
@@ -2794,7 +2852,11 @@ const streamAnthropicOnce = (
 						);
 						latestTurnThinkingRetryAttempted = true;
 						if (providerSessionState) {
+							const droppedBefore = providerSessionState.prefixDroppedThinkingBlocks.size;
 							for (const key of latestTurnKeys) providerSessionState.prefixDroppedThinkingBlocks.add(key);
+							if (providerSessionState.prefixDroppedThinkingBlocks.size > droppedBefore) {
+								reportProviderLatch(options, model, "thinking-prefix-drop");
+							}
 						} else {
 							dropAllThinking = true;
 						}
@@ -2806,7 +2868,10 @@ const streamAnthropicOnce = (
 						!isThinkingPrefixBindingError(streamFailureMessage) &&
 						isInvalidThinkingSignatureError(streamFailureMessage);
 					if (signatureRejected && !forceDemoteUnsignedThinking) {
-						if (providerSessionState) providerSessionState.replayUnsignedThinkingDisabled = true;
+						if (providerSessionState && !providerSessionState.replayUnsignedThinkingDisabled) {
+							providerSessionState.replayUnsignedThinkingDisabled = true;
+							reportProviderLatch(options, model, "unsigned-thinking-replay");
+						}
 						forceDemoteUnsignedThinking = true;
 						logger.warn(
 							"anthropic: signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying",
@@ -2818,7 +2883,10 @@ const streamAnthropicOnce = (
 					// Demotion only rewrites unsigned blocks: when every replayed signature is
 					// foreign (a failover proxy swapped upstreams), drop all replayed thinking.
 					if (signatureRejected && !dropAllThinking) {
-						if (providerSessionState) providerSessionState.thinkingReplayDisabled = true;
+						if (providerSessionState && !providerSessionState.thinkingReplayDisabled) {
+							providerSessionState.thinkingReplayDisabled = true;
+							reportProviderLatch(options, model, "thinking-replay");
+						}
 						droppedAllThinkingForSignature = true;
 						dropAllThinking = true;
 						logger.warn(
@@ -2848,7 +2916,10 @@ const streamAnthropicOnce = (
 						AIError.isFastModeUnsupported(streamFailure)
 					) {
 						logger.debug("anthropic: fast mode unsupported, retrying without speed", modelError);
-						if (providerSessionState) providerSessionState.fastModeDisabled = true;
+						if (providerSessionState && !providerSessionState.fastModeDisabled) {
+							providerSessionState.fastModeDisabled = true;
+							reportProviderLatch(options, model, "fast-mode");
+						}
 						dropFastMode = true;
 						await replay("forfeit", "keepTransformations");
 						continue;
@@ -2983,7 +3054,12 @@ const streamAnthropicOnce = (
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			const disabled: DisabledFeature[] = [];
-			if (dropFastMode && model.compat.firstPartyProvider && options?.serviceTier === "priority") {
+			if (
+				dropFastMode &&
+				model.provider !== "stencil" &&
+				model.compat.firstPartyProvider &&
+				options?.serviceTier === "priority"
+			) {
 				disabled.push("priority");
 			}
 			if (forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking) {
@@ -2997,8 +3073,15 @@ const streamAnthropicOnce = (
 			// Latch a `cache_control` refusal only now that its replay carried a turn.
 			// When both rungs ran, the field refusal is what the next turn starts from.
 			if (providerSessionState) {
-				if (cacheControlRejectionReplayed) providerSessionState.cacheControlUnsupported = true;
-				else if (cacheControlOptionRejectionReplayed) providerSessionState.cacheControlOptionsUnsupported = true;
+				if (cacheControlRejectionReplayed) {
+					if (!providerSessionState.cacheControlUnsupported) {
+						providerSessionState.cacheControlUnsupported = true;
+						reportProviderLatch(options, model, "cache-control");
+					}
+				} else if (cacheControlOptionRejectionReplayed && !providerSessionState.cacheControlOptionsUnsupported) {
+					providerSessionState.cacheControlOptionsUnsupported = true;
+					reportProviderLatch(options, model, "cache-control-options");
+				}
 			}
 			markMissingCopilotUsageFrame(model, output);
 			stream.push({ type: "done", reason: output.stopReason, message: withRetained(retained) });
@@ -3302,7 +3385,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const cacheStrippedHeaders = dropPromptCacheBetas
 		? stripHeaderBetas(mergedRequestHeaders, promptCacheBetas)
 		: mergedRequestHeaders;
-	const defaultHeaders = buildAnthropicHeaders({
+	let defaultHeaders = buildAnthropicHeaders({
 		apiKey,
 		baseUrl,
 		isOAuth: oauthToken,
@@ -3340,6 +3423,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		affinitySessionId,
 		compat,
 	});
+	if (model.provider === "stencil") {
+		defaultHeaders = stripHeaderBetas(defaultHeaders, nativeSpeedBetas);
+		applyStencilSpeedHeader(defaultHeaders, model, args.serviceTier);
+	}
 
 	if (model.provider === "cloudflare-ai-gateway") {
 		return result({ isOAuthToken: false, apiKey: null, authToken: null }, defaultHeaders);
@@ -3936,7 +4023,10 @@ type AnthropicParamBuildOptions = {
 
 /** Fast mode: a KDL fast-mode SKU, or a priority-tier request to first-party Anthropic. */
 function wantsAnthropicFastMode(model: Model<"anthropic-messages">, options: AnthropicOptions | undefined): boolean {
-	return model.compat.fastMode === true || (model.compat.firstPartyProvider && options?.serviceTier === "priority");
+	return (
+		model.provider !== "stencil" &&
+		(model.compat.fastMode === true || (model.compat.firstPartyProvider && options?.serviceTier === "priority"))
+	);
 }
 
 /** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
@@ -4555,17 +4645,10 @@ function encodeAnthropicMessages(
 		targetCredentialId: opts?.credentialId,
 	});
 	// Strict validators (DeepSeek) need thinking on every assistant turn after the last user text.
-	const padsThinkingWindow =
+	// Every thinking-less turn is padded, not just that window: older turns accept the pad, and a
+	// position-dependent pad would vanish from already-sent bytes once a new user prompt arrives.
+	const padsThinkingPresence =
 		opts?.thinkingEnabled === true && !opts.dropAllThinking && model.compat.requiresThinkingPresence === true;
-	const thinkingWindowStart = padsThinkingWindow
-		? transformedMessages.findLastIndex(
-				message =>
-					(message.role === "user" || message.role === "developer") &&
-					(typeof message.content === "string"
-						? message.content.trim().length > 0
-						: message.content.some(block => block.type === "text" && block.text.trim().length > 0)),
-			)
-		: -1;
 	// The unanswered turn: only there does unsupported media fail the request.
 	let unansweredUserIndex = -1;
 	if (!opts?.compactionRequest) {
@@ -4740,9 +4823,9 @@ function encodeAnthropicMessages(
 				blocks.push(...nonToolUse, ...toolUse);
 			}
 			if (blocks.length === 0) continue;
-			// Inside the strict window a turn without a `thinking` block (only that
-			// type counts) gets a non-blank pad: litellm drops blank ones.
-			if (padsThinkingWindow && i > thinkingWindowStart && !blocks.some(block => block.type === "thinking")) {
+			// A turn without a `thinking` block (only that type counts) gets a
+			// non-blank pad: litellm drops blank ones.
+			if (padsThinkingPresence && !blocks.some(block => block.type === "thinking")) {
 				blocks.unshift({ type: "thinking", thinking: "(no reasoning was returned for this turn)", signature: "" });
 			}
 			const assistantParam: AnthropicMessageParam = { role: "assistant", content: blocks };

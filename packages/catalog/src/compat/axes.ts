@@ -28,6 +28,7 @@ export type CompatRecordName =
 	| "bedrock"
 	| "devin"
 	| "google"
+	| "google-interactions"
 	| "request"
 	| "ollama";
 
@@ -200,9 +201,9 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-configuration-update": wire("supportsConfigurationUpdate", ["openai-responses"]),
 	"supports-steering": wire("supportsSteering", ["openai-responses"]),
 	"uncached-instructions": wire("uncachedInstructions", ["openai-responses"]),
-	"strip-deepseek-special-tokens": wire("stripDeepseekSpecialTokens", OAI),
+	"supports-additional-tools": wire("supportsAdditionalTools", ["openai-responses"]),
 	"neutralize-deepseek-special-tokens": wire("neutralizeDeepseekSpecialTokens", ["openai"]),
-	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", OAI, "scalar", [
+	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", [...OAI, "ollama"], "scalar", [
 		"kimi",
 		"dsml",
 		"qwen",
@@ -321,6 +322,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"base64-skip-thought-signature": wire("base64SkipThoughtSignature", ["google"]),
 	"supports-function-part-id": wire("supportsFunctionPartId", ["google"]),
+	"stream-function-call-arguments": wire("streamFunctionCallArguments", ["google", "google-interactions"]),
 
 	// ── wire: shared across surfaces ──
 	/**
@@ -372,6 +374,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 
 	// ── catalog metadata ──
 	"supports-websockets": { key: "supportsWebsockets", set: "catalog", shape: "scalar", values: [true, false] },
+	/** The provider serves the `omp-tunnel.v1` WebSocket tunnel at `/v1/tunnel` of its origin; enablement is the client's. */
+	"supports-delta-tunnel": { key: "supportsDeltaTunnel", set: "catalog", shape: "scalar", values: [true, false] },
 	"apply-patch-tool-type": {
 		key: "applyPatchToolType",
 		set: "catalog",
@@ -394,6 +398,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["ascii", "google"],
 	},
 	"tool-call-name-max-length": { key: "toolCallNameMaxLength", set: "catalog", shape: "scalar" },
+	/** Replay drops tool calls whose arguments never parsed (`__parseError`), together with their results. */
+	"drop-unparsed-tool-calls": {
+		key: "dropUnparsedToolCalls",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"preserves-max-output-tokens": {
 		key: "preservesMaxOutputTokens",
 		set: "catalog",
@@ -455,6 +466,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	},
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
+	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.
@@ -695,6 +707,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"remote-image-urls": { key: "remoteImageUrls", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
+	/** Chat Completions usage.cost is the authoritative USD charge when valid. */
+	"reports-completions-cost": {
+		key: "reportsCompletionsCost",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
 	"max-context-window": { key: "maxContextWindow", set: "catalog", shape: "scalar" },
 	/**
@@ -829,6 +848,7 @@ export const API_COMPAT_RECORDS: Readonly<Record<string, readonly CompatRecordNa
 	"devin-agent": ["devin"],
 	"google-generative-ai": ["google"],
 	"google-vertex": ["google"],
+	"google-interactions": ["google-interactions"],
 };
 
 /** Axis assignments of one rule block, split by namespace and keyed by resolved field. */

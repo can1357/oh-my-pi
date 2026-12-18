@@ -882,7 +882,6 @@ export class MCPAddWizardModel {
 	#moveSelection(delta: number): void {
 		const count = this.#maxIndex() + 1;
 		this.selected = (this.selected + delta + count) % count;
-		this.#show();
 	}
 
 	#goBack(): void {

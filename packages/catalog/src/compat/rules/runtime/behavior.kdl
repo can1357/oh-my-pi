@@ -67,11 +67,6 @@ behavior {
 	// from seeding cross-provider bare-id enrichment references (#10932).
 	reference-isolated-providers "cline-pass"
 
-	// These hosts reuse an unchanged message prefix across turns; history
-	// rewrites otherwise discard their warm prompt cache.
-	append-only-context-providers "deepseek" "ollama" "ollama-cloud" "lm-studio" "llama.cpp" \
-		"google" "google-vertex"
-
 	// Discovered Responses/Codex models receive these additional operations.
 	model-operations provider="openai" {
 		exact "o3"
@@ -170,6 +165,8 @@ behavior {
 
 	// Provider-default wire model for model-less hosted search operations.
 	hosted-default provider="kimi-search" model="kimi-for-coding"
+	// Bare wire ids for Stencil Cloud's /v1/spotlight, default first. Not chat or /v1/rerank models.
+	spotlight-models "whiskers-latest" "whiskers-1.0.0"
 	// LiteLLM publishes task-specific endpoint models beside conversational
 	// models. Exact mode metadata avoids brittle model-name heuristics while
 	// unknown and malformed future values remain selectable.
@@ -299,6 +296,13 @@ behavior {
 		route "openai-completions" prefix="gemini-" prefix="kimi-" prefix="gpt-4" prefix="gpt-3.5" \
 			exact="grok-code-fast-1" exact="raptor-mini"
 	}
+	// Stencil Cloud (omp pass) serves each vendor on its native wire: OpenAI
+	// reasoning models refuse tools with reasoning on chat completions, and
+	// Claude is served best by Messages. Ids keep their vendor prefix on the wire.
+	api-routes provider="stencil" default="openai-completions" {
+		route "openai-responses" prefix="openai/"
+		route "anthropic-messages" prefix="anthropic/"
+	}
 	// Command Code serves Claude ids through its Anthropic-compatible Messages
 	// endpoint and everything else through chat completions or Responses
 	// (`supported_endpoints` on /provider/v1/models). Chat completions rejects
@@ -335,6 +339,14 @@ behavior {
 	// other namespace stays on chat completions.
 	api-routes provider="zenmux" default="openai-completions" {
 		route "anthropic-messages" prefix="anthropic/"
+	}
+	// Bedrock Mantle serves each model on one wire (probed per model in
+	// us-east-1, 2026-12): Claude only at /anthropic/v1/messages; the OpenAI
+	// frontier GPTs, Grok, and Gemma 4 only at /openai/v1/responses; every other
+	// model (gpt-oss included) at /v1/chat/completions.
+	api-routes provider="bedrock-mantle" default="openai-completions" {
+		route "anthropic-messages" prefix="anthropic."
+		route "openai-responses" prefix="openai.gpt-5" prefix="openai.gpt-6" prefix="xai." prefix="google.gemma-4"
 	}
 	// GLM-5.3-Flash is available on Z.AI's native chat-completions API but
 	// not its Anthropic-compatible coding endpoint (#10539).
@@ -448,9 +460,10 @@ behavior {
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
 	// Bedrock lists conversational SKUs OMP cannot drive over Converse
-	// tool-calling: Jamba, Titan Text Express, and Mistral 7B v0.
+	// tool-calling: Jamba, Titan Text Express, Mistral 7B v0, and TwelveLabs
+	// Pegasus (video analysis over InvokeModel only).
 	exclude-models provider="amazon-bedrock" prefix="ai21.jamba" prefix="amazon.titan-text-express" \
-		prefix="mistral.mistral-7b-instruct-v0"
+		prefix="mistral.mistral-7b-instruct-v0" prefix="twelvelabs.pegasus"
 	model-limits provider="alibaba-token-plan" {
 		limits "qwen3.6-plus" context=1000000 max-tokens=65536
 		limits "qwen3.8-max" context=1000000 max-tokens=131072
@@ -500,6 +513,7 @@ behavior {
 	// Built-in default model selector chains per agent role, most preferred
 	// first; the coding agent reads them through `roleDefaultModels()`.
 	role-defaults "smol" {
+		model "stencil/deepseek/deepseek-v4.1-flash"
 		model "claude-haiku-5-5"
 		model "claude-haiku-5.5"
 		model "haiku-5-5"
@@ -541,6 +555,7 @@ behavior {
 		model "google-ai-ultra/gemini-3.5-flash-lite"
 	}
 	role-defaults "slow" {
+		model "stencil/openai/gpt-6.3-astra"
 		model "openai-codex/gpt-5.6-sol"
 		model "gpt-5.6-sol"
 		model "anthropic/claude-fable-5-2"
@@ -616,12 +631,14 @@ behavior {
 		model "local/fluid-speech-pro"
 	}
 	// Pinned: TypeSafe's `jev-latest` alias moves only after a release ships (jev-1.14.0 shipped 2026-10-14; the alias moved 2026-10-22).
+	// Stencil and OpenRouter carry jev-1.16; TypeSafe and OpenCode Zen still top out at 1.14.
 	role-defaults "judge" {
+		model "stencil/jev-1.16.0"
 		model "typesafe/jev-1.14.0"
 		// OpenCode's limited-time free Jev, for Go and Zen logins.
 		model "opencode-go/jev-1.13-free"
 		model "opencode-zen/jev-1.13-free"
-		model "openrouter/typesafe/jev-1.14"
+		model "openrouter/typesafe/jev-1.16"
 		model "opencode-zen/jev-1.14"
 		model "@tiny"
 		model "@smol"

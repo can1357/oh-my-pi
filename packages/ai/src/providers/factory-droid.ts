@@ -362,6 +362,7 @@ type ForwardedOptions = Pick<
 	| "onResponse"
 	| "onSseEvent"
 	| "onProviderRetry"
+	| "onProviderLatch"
 	| "providerRetryWait"
 	| "acceptEmptyResponse"
 	| "maxRetryDelayMs"
@@ -369,6 +370,7 @@ type ForwardedOptions = Pick<
 	| "streamFirstEventTimeoutMs"
 	| "maxTokens"
 	| "waitForTerminalDrain"
+	| "textToolCalls"
 > & { apiKey: string; headers: Record<string, string> };
 
 /** One resolved request attempt, shared by every wire encoder. */
@@ -756,6 +758,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				options,
 				forwarded: {
 					apiKey: harnessToken,
+					textToolCalls: options?.textToolCalls,
 					signal: options?.signal,
 					fetch: options?.fetch,
 					credentialId: options?.credentialId,
@@ -765,6 +768,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
 					onProviderRetry: options?.onProviderRetry,
+					onProviderLatch: options?.onProviderLatch,
 					providerRetryWait: options?.providerRetryWait,
 					acceptEmptyResponse: options?.acceptEmptyResponse,
 					maxRetryDelayMs: options?.maxRetryDelayMs,

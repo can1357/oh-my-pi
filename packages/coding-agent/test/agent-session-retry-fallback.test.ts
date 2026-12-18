@@ -139,7 +139,7 @@ async function promptRenderingFallback(
 			},
 		},
 	});
-	await run.session.refreshBaseSystemPrompt();
+	await run.session.proposeHeadRefresh();
 	stats.rebuilds = 0;
 	return { ...run, stats };
 }
@@ -352,6 +352,14 @@ function frozenClock(): (ms: number) => void {
 	};
 }
 
+/**
+ * The session's tool registry for `tools` handed to the scripted agent: a model switch re-resolves the
+ * active tools against the registry, so tools living only on the agent would drop off at the first hop.
+ */
+function registryOf(tools: AgentTool<any, any>[]): Map<string, AgentTool> {
+	return new Map(tools.map(tool => [tool.name, tool as AgentTool]));
+}
+
 /** A tool named `name` that moves the clock `advance` controls by its `ms` argument; `moves` records each call. */
 function clockTool(advance: (ms: number) => void, name = "wait") {
 	const toolSchema = type({ ms: type("number") });
@@ -411,6 +419,7 @@ async function primedFallback(
 		chains: [fallback],
 		settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1, ...setup.settings },
 		agent: { state: { tools: setup.tools ?? [] } },
+		session: { toolRegistry: registryOf(setup.tools ?? []) },
 		respond: (model, { attempt }) => {
 			if (sel(model) === SONNET) return attempt === 0 ? RATE_LIMITED : { content: ["answer"] };
 			return attempt === 1 ? reply(run, model, advance) : { content: ["answer"] };
@@ -856,18 +865,17 @@ describe("AgentSession retry fallback", () => {
 		expect(session.agent.state.systemPrompt).toEqual(["edit:replace"]);
 	});
 
-	// Re-rendering the prompt on a fallback hop changes the Model line and every byte after it, so
-	// Anthropic rewrites the whole cached conversation once per hop and again on the restore.
-	it("keeps the rendered system prompt across a retry-fallback hop that leaves the edit mode alone", async () => {
+	// Each model keeps its own head: the fallback's cache is separate from the primary's, so its first
+	// request renders the fallback's policy once, and staying on it never re-renders.
+	it("renders the fallback's own head once on a retry-fallback hop that leaves the edit mode alone", async () => {
 		const { session, contexts, stats } = await promptRenderingFallback(h, modelPrompt);
 
 		await turn(session, "Force a fallback that keeps the edit mode");
 
 		expect(sel(session.model!)).toBe(MINI);
-		expect(stats.rebuilds).toBe(0);
-		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${SONNET}`], [`model:${SONNET}`]]);
-		// A deliberate switch after the hop compares against the model the prompt describes, so it
-		// still renders the fallback's policy.
+		expect(stats.rebuilds).toBe(1);
+		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${SONNET}`], [`model:${MINI}`]]);
+		// A deliberate switch onto the model the head was already folded for keeps that head.
 		await session.setModel(bundled(MINI));
 		expect(stats.rebuilds).toBe(1);
 		expect(session.agent.state.systemPrompt).toEqual([`model:${MINI}`]);
@@ -889,7 +897,7 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "Fail over to the fallback");
 		expect(sel(session.model!)).toBe(MINI);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		expect(session.agent.state.systemPrompt).toEqual([`model:${MINI}`]);
 
 		primaryDown = false;
@@ -1375,6 +1383,7 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested } = h.fallback({
 			settings: FAIL_CLOSED,
 			agent: { state: { tools: [consume] } },
+			session: { toolRegistry: registryOf([consume]) },
 			respond: () => {
 				if (viaTool) {
 					return { content: [{ type: "toolCall", id: "tool-1", name: "consume", arguments: { value: "done" } }] };
@@ -2348,7 +2357,7 @@ describe("AgentSession retry fallback", () => {
 				model,
 				chains: [],
 				settings: { "retry.maxRetries": 3 },
-				session: { thinkingLevel: Effort.Medium },
+				session: { thinkingLevel: Effort.Medium, toolRegistry: registryOf([tool]) },
 				agent: { state: { tools: [tool], thinkingLevel: Effort.Medium } },
 				respond: (_, { attempt }) => {
 					if (attempt === 1 || attempt === 2) return reasoningRefusal(undefined);
@@ -3186,6 +3195,7 @@ describe("AgentSession retry fallback", () => {
 			chains: [MINI],
 			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
 			agent: { state: { tools: [tool] } },
+			session: { toolRegistry: registryOf([tool]) },
 			// The primary cools for 200ms: the first wait ends inside the cooldown, the second past it.
 			respond: { [SONNET]: [failure], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
 		});
@@ -3208,6 +3218,7 @@ describe("AgentSession retry fallback", () => {
 			chains: [GPT4O],
 			settings: { ...COMPACTING, ...COOLDOWN_REVERT },
 			agent: { state: { tools: [tool] } },
+			session: { toolRegistry: registryOf([tool]) },
 			respond: { [MINI]: [RATE_LIMITED], [GPT4O]: [{ content: [BIG_TEXT, waitCall(240)] }] },
 		});
 
@@ -3345,6 +3356,7 @@ describe("AgentSession retry fallback", () => {
 				chains: [MINI],
 				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
 				agent: { state: { tools: [tool] } },
+				session: { toolRegistry: registryOf([tool]) },
 				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
 			});
 			await turn(run.session, "Fall back inside the primary's cooldown");
@@ -3415,6 +3427,7 @@ describe("AgentSession retry fallback", () => {
 				chains: [MINI],
 				settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
 				agent: { state: { tools: [tool] } },
+				session: { toolRegistry: registryOf([tool]) },
 				respond: { [SONNET]: [RATE_LIMITED], [MINI]: [{ content: ["primed"] }, { content: [waitCall(240)] }] },
 			});
 			await turn(run.session, "Fall back inside the primary's cooldown");
@@ -3856,6 +3869,30 @@ describe("AgentSession retry fallback", () => {
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
 	});
 
+	it("revokes a pass speed on discovery even when the selected model and window stay the same", async () => {
+		const model = catalogModel({
+			provider: "stencil",
+			api: "openai-responses",
+			id: "openai/gpt-6.2-sol",
+			baseUrl: "https://pass.example.test/v1",
+			contextWindow: 128_000,
+			serviceTiers: ["priority", "ultrafast"],
+		});
+		const { promise: discovered, resolve: settleDiscovery } = Promise.withResolvers<void>();
+		vi.spyOn(h.registry, "awaitInitialBackgroundRefresh").mockReturnValue(discovered);
+		vi.spyOn(h.registry, "find").mockReturnValue({ ...model, serviceTiers: ["priority"] });
+		const { session } = h.fallback({
+			model,
+			session: { rebindModelAfterDiscovery: true, serviceTierByFamily: { openai: "ultrafast" } },
+		});
+		expect(session.isFastModeActive()).toBe(true);
+		const changed = nextSessionEvent(session, "model_changed");
+		settleDiscovery();
+		await changed;
+		expect(session.isFastModeActive()).toBe(false);
+		expect(session.model && session.effectiveServiceTier(session.model)).toBeUndefined();
+	});
+
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({
@@ -3925,6 +3962,7 @@ describe("AgentSession retry fallback", () => {
 			model: GEMINI_1_5,
 			settings: { "retry.maxRetries": 1 },
 			agent: { state: { tools: [tool] } },
+			session: { toolRegistry: registryOf([tool]) },
 			respond: {
 				[GEMINI_1_5]: [{ content: [toolCall], stopReason: "error", errorMessage: MALFORMED_FUNCTION_CALL }],
 			},
@@ -4114,6 +4152,26 @@ describe("AgentSession retry fallback", () => {
 		// new session id, so both drop, leaving only the model this session currently points at.
 		vi.spyOn(session.sessionManager, "getSessionId").mockReturnValue("some-other-session");
 		expect(session.servingModel).toEqual(servedBy(MINI, false));
+	});
+
+	it("carries an explicit pick beside the served attribution until the pick answers", async () => {
+		const { session } = h.fallback({ chains: [MINI] });
+
+		await turn(session, "Do the work on the primary");
+		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+
+		// The user picks another model: the hub names it at once, still crediting the primary's work.
+		await session.setModelTemporary(bundled(MINI));
+		expect(session.servingModel).toMatchObject({
+			selector: SONNET,
+			isFallback: false,
+			picked: { modelIdentity: MINI },
+		});
+		expect(session.servingModel).toBe(session.servingModel);
+
+		await turn(session, "Answer on the pick");
+		expect(session.servingModel?.picked).toBeUndefined();
+		expect(session.servingModel).toMatchObject({ modelIdentity: MINI, isFallback: false });
 	});
 
 	it("reports the fallback selector once the target serves a turn and carries it across a fork", async () => {

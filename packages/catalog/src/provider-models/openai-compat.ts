@@ -71,8 +71,11 @@ import {
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
 import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
+import { bedrockRuntimeReference } from "./amazon-bedrock";
+import { bedrockFoundationName, bedrockProfileName } from "./bedrock-profiles";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
+import { readCatalogCopy, writeCatalogCopy } from "./catalog-copy";
 import { getClinePassModelMetadata } from "./cline-pass";
 import type { ModelManagerConfig } from "./descriptor-types";
 import { filterModelsDevCatalogRows } from "./models-dev-policies";
@@ -88,6 +91,13 @@ const MODELS_DEV_URL = "https://catalog.stencil.so/models.json.zstd";
 
 /** Little-endian magic number opening every zstd frame (RFC 8878). */
 const ZSTD_MAGIC = 0xfd2fb528;
+
+/**
+ * Marks a session's first catalog request (value `new`). The server logs one
+ * row per session, so it counts that request's 304 (a copy kept from an
+ * earlier session is still current) in place of the download it saved.
+ */
+const CATALOG_SESSION_HEADER = "Catalog-Session";
 
 const ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 const ANTHROPIC_OAUTH_BETA =
@@ -195,27 +205,64 @@ function fetchRevalidatedWellKnownModelsWithTimeout(
 	return withOpenAICompatibleDiscoveryTimeout(timeoutMs, signal => fetchRevalidatedWellKnownModels(fetchImpl, signal));
 }
 
+/**
+ * Revalidates the session's payload, or on its first request the copy an
+ * earlier session kept; downloads the catalog when neither is current.
+ */
 async function fetchCatalogPayload(
 	fetchImpl: FetchImpl,
 	session: CatalogSession,
 	signal?: AbortSignal,
 ): Promise<unknown> {
+	if (session.hasPayload) {
+		const response = await requestCatalog(fetchImpl, { etag: session.etag, signal });
+		return response.status === 304 ? session.payload : acceptCatalog(session, response);
+	}
+	const copy = await readCatalogCopy();
+	const response = await requestCatalog(fetchImpl, { etag: copy?.etag, sessionStart: true, signal });
+	if (response.status !== 304 || !copy) return acceptCatalog(session, response);
+	try {
+		return keepCatalog(session, await decodeCatalog(copy.body), copy.etag);
+	} catch (error) {
+		logger.debug("models catalog copy unusable; downloading it again", { error: String(error) });
+		return acceptCatalog(session, await requestCatalog(fetchImpl, { signal }));
+	}
+}
+
+function requestCatalog(
+	fetchImpl: FetchImpl,
+	options: { etag?: string | null; sessionStart?: boolean; signal?: AbortSignal },
+): Promise<Response> {
 	const headers: Record<string, string> = {
 		Accept: "application/zstd, application/json",
 		"User-Agent": USER_AGENT,
 	};
-	if (session.hasPayload && session.etag) headers["If-None-Match"] = session.etag;
-	const response = await fetchImpl(MODELS_DEV_URL, { method: "GET", headers, signal });
-	if (response.status === 304 && session.hasPayload) return session.payload;
+	if (options.etag) headers["If-None-Match"] = options.etag;
+	if (options.sessionStart) headers[CATALOG_SESSION_HEADER] = "new";
+	return fetchImpl(MODELS_DEV_URL, { method: "GET", headers, signal: options.signal });
+}
+
+/** Decodes a full catalog response and keeps it for the session and, given an ETag, for later sessions. */
+async function acceptCatalog(session: CatalogSession, response: Response): Promise<unknown> {
 	if (!response.ok) throw new Error(`models catalog fetch failed: ${response.status}`);
-	const bytes = new Uint8Array(await response.arrayBuffer());
-	const isZstd = bytes.length >= 4 && new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
-	const text = new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(bytes) : bytes);
-	const payload: unknown = JSON.parse(text);
+	const body = new Uint8Array(await response.arrayBuffer());
+	const payload = await decodeCatalog(body);
+	const etag = response.headers.get("etag");
+	if (etag) await writeCatalogCopy({ etag, body });
+	return keepCatalog(session, payload, etag);
+}
+
+function keepCatalog(session: CatalogSession, payload: unknown, etag: string | null): unknown {
 	session.payload = payload;
-	session.etag = response.headers.get("etag");
+	session.etag = etag;
 	session.hasPayload = true;
 	return payload;
+}
+
+/** Parses a catalog body served zstd-compressed or as plain JSON. */
+async function decodeCatalog(body: Uint8Array): Promise<unknown> {
+	const isZstd = body.length >= 4 && new DataView(body.buffer, body.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
+	return JSON.parse(new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(body) : body));
 }
 
 /** The wire values (any array) that name omp effort tiers, in canonical order; `undefined` when none do. */
@@ -3226,15 +3273,50 @@ function museSparkLineageSpec(id: string): ModelSpec<"openai-responses"> | undef
 	return { ...lineage, id, name: contributor ? `Muse Spark ${revision} (C)` : `Muse Spark ${revision}` };
 }
 
-const BEDROCK_MANTLE_BASE_URL = "https://bedrock-mantle.{region}.api.aws/openai/v1";
+const BEDROCK_MANTLE_APIS = ["anthropic-messages", "openai-completions", "openai-responses"] as const;
+/** Mantle's endpoint per wire; `api-routes` in `runtime/behavior.kdl` picks each model's wire. */
+const BEDROCK_MANTLE_BASE_URLS: Record<(typeof BEDROCK_MANTLE_APIS)[number], string> = {
+	"anthropic-messages": "https://bedrock-mantle.{region}.api.aws/anthropic",
+	"openai-completions": "https://bedrock-mantle.{region}.api.aws/v1",
+	"openai-responses": "https://bedrock-mantle.{region}.api.aws/openai/v1",
+};
 const BEDROCK_MANTLE_MODEL_BY_ID = new Map(
 	seedModels<"openai-responses">("bedrock-mantle").map(model => [model.id, model]),
 );
 
-export function bedrockMantleModelManagerOptions(
-	config: ModelManagerConfig = {},
-): ModelManagerOptions<"openai-responses"> {
-	const discoveryBaseUrl = (config.baseUrl ?? BEDROCK_MANTLE_BASE_URL).replace(/\/openai\/v1\/?$/, "/v1");
+/**
+ * Mantle `/v1/models` rows carry only ids. Mantle is a second front door to
+ * Bedrock's own models and rates, so an id without a Mantle seed borrows the
+ * intrinsic facts (name, modalities, limits, price) of the same foundation
+ * model's Bedrock Runtime row; wire policy (thinking, caching) re-derives for
+ * the Mantle route. Ids Bedrock Runtime does not list stay unpriced, not free.
+ */
+function mapBedrockMantleModel(entry: OpenAICompatibleModelRecord, defaults: ModelSpec<Api>): ModelSpec<Api> | null {
+	// The roster also lists models the account cannot invoke (`status: "unavailable"`).
+	if (entry.status !== undefined && entry.status !== "available") return null;
+	const api = routedApi("bedrock-mantle", defaults.id, BEDROCK_MANTLE_APIS);
+	if (!api) return null;
+	const routed: ModelSpec<Api> = { ...defaults, api, baseUrl: BEDROCK_MANTLE_BASE_URLS[api] };
+	const seed = BEDROCK_MANTLE_MODEL_BY_ID.get(defaults.id);
+	if (seed) return mapWithBundledReference(entry, routed, seed);
+	const runtime = bedrockRuntimeReference(defaults.id);
+	if (!runtime) return { ...routed, pricingStatus: "unknown" };
+	return {
+		...routed,
+		name: bedrockFoundationName(runtime.name),
+		reasoning: runtime.reasoning,
+		input: runtime.input,
+		cost: runtime.cost,
+		contextWindow: runtime.contextWindow,
+		maxTokens: runtime.maxTokens,
+	};
+}
+
+export function bedrockMantleModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
+	const discoveryBaseUrl = (config.baseUrl ?? BEDROCK_MANTLE_BASE_URLS["openai-responses"]).replace(
+		/\/openai\/v1\/?$/,
+		"/v1",
+	);
 	return {
 		providerId: "bedrock-mantle",
 		staticModels: seedModels<"openai-responses">("bedrock-mantle"),
@@ -3242,17 +3324,12 @@ export function bedrockMantleModelManagerOptions(
 		dynamicModelsAuthoritative: true,
 		...(config.authenticated && {
 			fetchDynamicModels: () =>
-				fetchOpenAICompatibleModels({
-					api: "openai-responses",
+				fetchOpenAICompatibleModels<Api>({
+					api: "openai-completions",
 					provider: "bedrock-mantle",
 					baseUrl: discoveryBaseUrl,
 					fetch: config.fetch,
-					mapModel: (entry, defaults) =>
-						mapWithBundledReference(
-							entry,
-							{ ...defaults, baseUrl: BEDROCK_MANTLE_BASE_URL },
-							BEDROCK_MANTLE_MODEL_BY_ID.get(defaults.id),
-						),
+					mapModel: mapBedrockMantleModel,
 				}),
 		}),
 	};
@@ -5304,22 +5381,17 @@ export const MODELS_DEV_PROVIDER_DESCRIPTORS: readonly ModelsDevProviderDescript
 		{
 			// Undrivable SKUs are rule-owned (`runtime/behavior.kdl` exclude-models).
 			filterModel: (id, m) => m.tool_call === true && !isExcludedModel("amazon-bedrock", id),
-			transformModel: (model, modelId, m) => {
-				const crossRegionId = bedrockCrossRegionId(modelId);
-				const bedrockModel: ModelSpec<Api> = {
+			transformModel: (model, modelId) => {
+				const profile = (id: string): ModelSpec<Api> => ({
 					...model,
-					id: crossRegionId,
-					name: toModelName(m.name, crossRegionId),
-				};
+					id,
+					name: bedrockProfileName(id, model.name),
+				});
+				const bedrockModel = profile(bedrockCrossRegionId(modelId));
 				// Bare `anthropic.` ids also get EU and GovCloud (`us-gov.`) geo profiles; without
 				// them GovCloud ids are rejected or misrouted onto commercial geos.
 				if (modelId.split(".", 1)[0] !== "anthropic") return bedrockModel;
-				const displayName = toModelName(m.name, modelId);
-				return [
-					bedrockModel,
-					{ ...bedrockModel, id: `eu.${modelId}`, name: `${displayName} (EU)` },
-					{ ...bedrockModel, id: `us-gov.${modelId}`, name: `${displayName} (GovCloud)` },
-				];
+				return [bedrockModel, profile(`eu.${modelId}`), profile(`us-gov.${modelId}`)];
 			},
 		},
 	),

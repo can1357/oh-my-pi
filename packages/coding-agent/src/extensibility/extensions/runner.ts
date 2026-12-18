@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AcpToolApprovals } from "../../session/acp-tool-approvals";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -652,6 +653,8 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
+	/** Set by the owning session while its ACP client can answer permission requests. */
+	acpToolApprovals: AcpToolApprovals | undefined;
 	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({
 		hasHandlers: type => this.hasHandlers(type),
@@ -2957,7 +2960,16 @@ export class ExtensionRunner {
 		return transformed;
 	}
 
-	async emitContext(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> {
+	/**
+	 * Runs the `context` hooks over the request's messages. `onRewrite` hears, with the paths of the
+	 * extensions whose handlers returned messages, when a history message now carries different
+	 * bytes than it did on the previous pass: an extension rewrote what an earlier request sent.
+	 */
+	async emitContext(
+		messages: AgentMessage[],
+		signal?: AbortSignal,
+		onRewrite?: (extensions: string[]) => void,
+	): Promise<AgentMessage[]> {
 		// Check if any extensions actually have context handlers before building
 		// the context object or cloning; this runs on every provider request.
 		if (!this.hasHandlers("context")) return messages;
@@ -2984,6 +2996,7 @@ export class ExtensionRunner {
 			setContextHistoryIndex(message, index);
 		}
 
+		const rewriters: string[] = [];
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("context");
 			if (!handlers || handlers.length === 0) continue;
@@ -3002,6 +3015,7 @@ export class ExtensionRunner {
 
 				if (handlerResult && (handlerResult as ContextEventResult).messages) {
 					const nextMessages = (handlerResult as ContextEventResult).messages!;
+					if (!rewriters.includes(ext.path)) rewriters.push(ext.path);
 					for (let index = 0; index < nextMessages.length; index++) {
 						const message = nextMessages[index];
 						if (!message || getContextHistoryIndex(message) !== undefined) continue;
@@ -3024,6 +3038,10 @@ export class ExtensionRunner {
 			}
 		}
 
+		// A changed projection rewrites the cached prefix only when a stable message follows it; a
+		// changed tail (a hook decorating the newest message each call) is per-call, not a rewrite.
+		let changedBefore = false;
+		let rewrote = false;
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index]!;
 			const historyIndex = getContextHistoryIndex(message);
@@ -3033,17 +3051,24 @@ export class ExtensionRunner {
 			clearContextHistoryIndex(message);
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
 			if (unchanged) {
+				// A hook that stops rewriting a message it rewrote before moves the sent bytes back:
+				// a change like any other.
+				const reverted = (this.#contextProjections.get(historyMessage) ?? null) !== null;
 				this.#contextProjections.set(historyMessage, null);
 				// Hand back the original: `structuredClone` drops symbol-keyed provenance (per-call
 				// context, side-turn boundaries), and conversion caches key on message identity.
 				currentMessages[index] = historyMessage;
+				if (changedBefore) rewrote = true;
+				if (reverted) changedBefore = true;
 				continue;
 			}
-			if (!historyMessage || !this.#isRepeatedProjection(historyMessage, message)) {
-				markPerCallContextMessage(message);
-			}
+			const projection = historyMessage ? this.#projectionChange(historyMessage, message) : "new";
+			if (projection !== "same") markPerCallContextMessage(message);
+			if (projection === "same" && changedBefore) rewrote = true;
+			if (projection === "changed") changedBefore = true;
 		}
 		for (const message of messages) clearContextHistoryIndex(message);
+		if (rewrote) onRewrite?.(rewriters);
 		// An aborted handler is skipped and its input kept unchanged. Never hand that
 		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
 		signal?.throwIfAborted();
@@ -3057,16 +3082,16 @@ export class ExtensionRunner {
 	 * Anthropic breakpoint off every message a tool loop appends. A projection
 	 * that later differs is marked per-call from then on, call by call.
 	 */
-	#isRepeatedProjection(historyMessage: AgentMessage, message: AgentMessage): boolean {
+	#projectionChange(historyMessage: AgentMessage, message: AgentMessage): "same" | "changed" | "unhashable" {
 		let projection: number | bigint;
 		try {
 			projection = Bun.hash(JSON.stringify(message));
 		} catch {
-			return false;
+			return "unhashable";
 		}
 		const previous = this.#contextProjections.get(historyMessage);
 		this.#contextProjections.set(historyMessage, projection);
-		return previous === undefined || previous === projection;
+		return previous === undefined || previous === projection ? "same" : "changed";
 	}
 
 	/** Runs request payload hooks with the model used for that provider request. */
