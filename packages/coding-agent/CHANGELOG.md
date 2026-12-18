@@ -9,7 +9,7 @@
 ### Fixed
 
 - An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
-- In Ghostty with inline graphics enabled, Braille spinners in the status line, tool cards and other TUI views are vertically centered without stretching the animation, including custom theme spinners.
+- In Ghostty with inline graphics enabled, Braille spinners in the status line, tool cards and other TUI views are vertically centered without stretching the animation, including custom theme spinners ([#23319](https://github.com/can1357/oh-my-pi/pull/23319) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
 
 ## [19.8.1] - 2026-12-18
 
