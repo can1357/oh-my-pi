@@ -262,7 +262,7 @@ describe("buildModel", () => {
 			["google-generative-ai", "google", 32_768],
 			["google-vertex", "google-vertex", 65_536],
 		] as const;
-		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen"]) {
+		for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-helium"]) {
 			for (const [api, provider, maxTokens] of surfaces) {
 				expect(buildModel(spec(api, { id, provider, maxTokens, baseUrl: "" })).maxTokens).toBe(262_144);
 			}
