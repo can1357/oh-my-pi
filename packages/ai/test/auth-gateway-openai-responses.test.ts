@@ -1024,6 +1024,23 @@ describe("openai-responses encodeStream", () => {
 		expect(framesOf(frames, "response.completed")).toMatchObject([{ response: { output: [{ id: "sig_late" }] } }]);
 	});
 
+	it("keeps a streamed tool call's item ID when the final message adds parts ahead of it", async () => {
+		const call: ToolCall = { type: "toolCall", id: "call_d", name: "math", arguments: { a: 1 } };
+		const partial = responsesAssistant([call], { stopReason: "toolUse" });
+		const final = responsesAssistant([{ type: "thinking", thinking: "late" }, call], { stopReason: "toolUse" });
+		const frames = await encodeFrames(final, [
+			{ type: "start", partial },
+			{ type: "toolcall_start", contentIndex: 0, partial },
+			{ type: "toolcall_delta", contentIndex: 0, delta: '{"a":1}', partial },
+			{ type: "toolcall_end", contentIndex: 0, toolCall: call, partial },
+			{ type: "done", reason: "toolUse", message: final },
+		]);
+		const [done] = framesOf(frames, "response.output_item.done").map(data => data.item as ResponsesItem);
+		expect(framesOf(frames, "response.completed")).toMatchObject([
+			{ response: { output: [{ type: "reasoning" }, { type: "function_call", call_id: "call_d", id: done.id }] } },
+		]);
+	});
+
 	it("does not reuse a streamed item ID for a final item of another type", async () => {
 		const text = { type: "text" as const, text: "hi", textSignature: JSON.stringify({ v: 1, id: "msg_1" }) };
 		const partial = responsesAssistant([text]);

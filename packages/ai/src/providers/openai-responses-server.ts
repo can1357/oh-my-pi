@@ -768,6 +768,14 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 		const item = streamed?.[out.length];
 		return item?.type === type ? item.id : undefined;
 	};
+	// A tool call is matched by its call ID, which the drift cannot move; each streamed item is reused once.
+	const streamedCalls = new Map<string, OutputItem[]>();
+	for (const item of streamed ?? []) {
+		if (!item || item.type === "message" || item.type === "reasoning") continue;
+		const sameId = streamedCalls.get(item.call_id);
+		if (sameId) sameId.push(item);
+		else streamedCalls.set(item.call_id, [item]);
+	}
 	let pendingMessage: MessageOutputItem | null = null;
 	let pendingMessageSignature: { id: string; phase?: AssistantItemPhase } | undefined;
 	const flushMessage = () => {
@@ -802,8 +810,8 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 			out.push(buildReasoningItem(part, streamedId("reasoning")));
 		} else if (part.type === "toolCall") {
 			flushMessage();
-			const finished = streamed?.[out.length];
-			if (finished && "call_id" in finished && finished.call_id === wireCallId(part.id)) {
+			const finished = streamedCalls.get(wireCallId(part.id))?.shift();
+			if (finished) {
 				out.push(finished);
 				continue;
 			}
