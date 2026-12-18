@@ -21,6 +21,7 @@ import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { KITTY } from "../../ui/transcript/figures/harness";
@@ -956,6 +957,61 @@ describe("BtwController while working", () => {
 		for (let tick = 0; tick < 1000 && !done(); tick++) await Promise.resolve();
 		expect(done()).toBe(true);
 	}
+
+	function presentLongReply(ctx: Ctx): string[] {
+		const lines = Array.from({ length: 70 }, (_, i) => `ANSWER-${String(i + 1).padStart(2, "0")}`);
+		ctx.present(() => jsx("col", { children: lines.map(t => jsx("text", { spans: [{ t }] })) }));
+		return lines;
+	}
+
+	it("keeps all of a later reply in scrollback and on screen after an aside passes to the agent", async () => {
+		const prompt = mainPrompt();
+		const turn = answering("<inject>Use blue for the banner.</inject>");
+		const session = fakeSession(turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+		const term = createTestTerminal(() => ({}), { surface: ctx.shell.surface, rows: 39, columns: 103 });
+		try {
+			await controller.askWhileWorking(said("use blue"));
+			await until(() => heldCard(ctx).includes("Passed to the agent"));
+			controller.endWorkingSpan("finished");
+			const lines = presentLongReply(ctx);
+			term.render();
+
+			expect(term.history().some(row => row.includes("Passed to the agent"))).toBe(true);
+			expect([...term.history(), ...term.screen()].filter(row => row.startsWith("ANSWER-"))).toEqual(lines);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("keeps the card out of scrollback until a pending hand-back is refused and returned to the editor", async () => {
+		const admission = Promise.withResolvers<boolean>();
+		const prompt = vi.fn<MainPrompt>(() => admission.promise);
+		const session = fakeSession(hanging(), { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const composer = fakeComposer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+		const term = createTestTerminal(() => ({}), { surface: ctx.shell.surface, rows: 39, columns: 103 });
+		try {
+			await controller.askWhileWorking(said("use blue"));
+			controller.endWorkingSpan("finished");
+			await until(() => prompt.mock.calls.length === 1);
+			const lines = presentLongReply(ctx);
+			term.render();
+			expect(term.history().some(row => row.includes("use blue"))).toBe(false);
+
+			admission.resolve(false);
+			await until(() => composer.text() === "use blue");
+			term.render();
+			expect(term.history().some(row => row.includes("Back in the editor"))).toBe(true);
+			expect([...term.history(), ...term.screen()].filter(row => row.startsWith("ANSWER-"))).toEqual(lines);
+		} finally {
+			admission.resolve(false);
+			term.dispose();
+		}
+	});
 
 	it("steers a held block the moment it closes, once, and keeps status answers and follow-ups to the side topic", async () => {
 		const first = Promise.withResolvers<TurnResult>();

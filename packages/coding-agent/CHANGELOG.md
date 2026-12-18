@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With `steeringTarget: aside`, completed aside cards scroll into history instead of hiding the beginning of later replies ([#23338](https://github.com/can1357/oh-my-pi/issues/23338)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
