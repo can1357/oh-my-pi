@@ -3,7 +3,7 @@ import { providerBaseUrl, seedModels } from "../compat/providers";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
 import type { ModelManagerOptions } from "../model-manager";
 import { getBundledModels } from "../models";
-import type { Api, Model, ModelSpec } from "../types";
+import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "../types";
 import { normalizeStencilCloudOrigin, STENCIL_PROVIDER, stencilModelBaseUrl } from "../wire/stencil-cloud";
 import { createReferenceResolver, toModelSpec } from "./bundled-references";
 import { resolveModelCacheProviderId } from "./cache-provider-id";
@@ -33,9 +33,24 @@ function listPriceCost(entry: OpenAICompatibleModelRecord): ModelSpec<Api>["cost
 }
 
 /**
+ * Cloud's `compaction` capability as the row's provider-native compaction: a Messages row declares Cloud's
+ * endpoint for Anthropic's on-demand beta, a Responses row takes both OpenAI lanes (`compaction_trigger`
+ * streams and `/v1/responses/compact`). Any other row is explicitly off, so a roster that drops the
+ * capability revokes it: discovery merges keep the fields a fresh row omits.
+ */
+function remoteCompactionFor(api: Api, capabilities: readonly unknown[]): RemoteCompactionConfig {
+	if (capabilities.includes("compaction")) {
+		if (api === "anthropic-messages") return { api: "anthropic-messages", enabled: true };
+		if (api === "openai-responses") return { enabled: true, v2StreamingEnabled: true };
+	}
+	return { enabled: false };
+}
+
+/**
  * One `GET /v1/models` row on the wire `api-routes provider="stencil"` assigns it. Cloud reports the
- * name, context window, capabilities and list price (`pricing-status "included"` strikes it through);
- * the output budget and thinking ladder come from the vendor's bundled row for the same bare id.
+ * name, context window, capabilities (`compaction`: see {@link remoteCompactionFor}) and list price
+ * (`pricing-status "included"` strikes it through); the output budget and thinking ladder come from the
+ * vendor's bundled row for the same bare id.
  * Rows Cloud does not stream (Spotlight's ranker) or marks unavailable are skipped.
  */
 export function mapStencilModel(
@@ -77,6 +92,7 @@ export function mapStencilModel(
 		],
 		contextWindow,
 		maxTokens,
+		remoteCompaction: remoteCompactionFor(api, capabilities),
 	};
 }
 

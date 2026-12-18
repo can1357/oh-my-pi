@@ -6,14 +6,19 @@
 
 - Added DeepSeek-Flash to `minimax-code` and `minimax-code-cn` (Token Plan / M Plan only; 1M context, 393,216 max output, thinking can be turned off); Token Plan login now validates the key with DeepSeek-Flash ([#22799](https://github.com/can1357/oh-my-pi/pull/22799) by [@SaladDay](https://github.com/SaladDay))
 
-### Removed
+## [19.8.2] - 2026-12-18
 
-- Removed the `stripDeepseekSpecialTokens` compat flag (`strip-deepseek-special-tokens` rule axis); the DeepSeek reply scanner now drops those tokens on every host.
+### Breaking Changes
+
+- Removed the `stripDeepseekSpecialTokens` compatibility flag and the `strip-deepseek-special-tokens` catalog rule axis. DeepSeek replies now have these special tokens stripped automatically on all hosts.
+
+### Added
+
+- Claude and OpenAI models used through omp pass (`stencil`) now support native context compaction when Stencil Cloud advertises the `compaction` capability.
 
 ### Changed
 
-- Qwen tool calls written as text are recovered on any provider that speaks Ollama's own API, including ones you define yourself.
-- The Ollama adapter takes its text tool-call grammar from the catalog rules (DeepSeek, Kimi, Qwen) and accepts `compat.streamMarkupHealingPattern`.
+- Providers that use the native Ollama API, including custom providers, can now recover text-formatted tool calls using catalog rules for DeepSeek, Kimi, and Qwen. The Ollama adapter also supports `compat.streamMarkupHealingPattern`.
 
 ## [19.8.1] - 2026-12-18
 

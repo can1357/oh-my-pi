@@ -120,6 +120,10 @@ Client-generated remote protocol headers take precedence over configured headers
 
 Remote HTTP and SSE transports do not impose an additional socket-idle timeout. Without an applicable MCP deadline, a silent connection can wait indefinitely; cancel the call or close the transport to stop it. A quiet stream alone does not prove that its peer is still reachable.
 
+## Large servers as namespaces
+
+A server with more than `mcp.namespaceThreshold` enabled tools (default `12`; `0` disables) presents as one namespace instead of one tool per entry. While `bash` runs tool commands it is one command, `mcp-<server>` (the sanitized server name, as in `mcp__<server>_<tool>`); while `eval` is active it is one global named like an `mcp.evalNamespaces` global. When at least two prefixes of three or more tools each cover half of the server's tools, and a prefix is not a generic verb such as `get` or `list`, the tools split into groups: `mcp-stencil_admin auth get_user --id …` in bash, `await stencil_admin.auth.get_user({ id })` in eval. `mcp-<server> --help`, `mcp-<server> <group> --help` and `help://eval/<server>.<group>` list the commands on demand; `mcp-<server> auth_get_user` also accepts the server's own tool name. Member tools keep their `mcp__<server>_<tool>` registry names, so `tools.approval` policies written for them still apply.
+
 ## Where servers run, and when they are shared
 
 OMP sessions do not start MCP servers themselves. Every configured server is hosted by the per-user omp daemon and each session attaches to it. With `mcp.shared` off, or when the daemon cannot be reached, the same host runs inside the session and shares only between sessions of that process.
