@@ -6,6 +6,29 @@
 
 - Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 
+### Changed
+
+- omp pass (`stencil`) models now carry their list prices and are marked included in the pass
+
+### Fixed
+
+- Fixed the omp pass DeepSeek V4.1 Flash context window: 1M tokens instead of 128K
+
+## [19.8.0] - 2026-12-17
+
+### Added
+
+- Added jev-1.16 to the catalog, served through Stencil and OpenRouter
+- Added the `stencil` provider for the omp pass. It discovers models from Stencil Cloud, uses each vendor’s native API, and supports `jev-*` judge models. Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment.
+- GPT-6.3 Astra on the omp pass now advertises audio input support, even when using the bundled catalog offline.
+- Added the `supports-delta-tunnel` provider rule to indicate support for the WebSocket delta tunnel at `/v1/tunnel`. Stencil enables this rule.
+
+### Changed
+
+- Default model selection for the smol, slow, and judge roles now prefers Stencil-hosted models
+- Stencil now appears first in `/login`, without the “invite only” label.
+- New sessions reuse the previously downloaded model catalog when it hasn’t changed, avoiding another download.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
