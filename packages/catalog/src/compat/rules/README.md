@@ -492,6 +492,7 @@ provider "sakana" {
     base-url "https://api.sakana.ai/v1" {         // optional managed deployment URL (chat,
         env "SAKANA_BASE_URL"                     // discovery, usages, search); optional override env
     }
+    reported-cost "total"                       // usage.cost in USD; "credits" adds upstream BYOK spend
     dynamic-models-authoritative #true            // discovery replaces bundled rows
     allow-unauthenticated #true                   // runtime manager without a key
     skip-cross-provider-reference-fills #true     // generator never backfills from same-id rows elsewhere

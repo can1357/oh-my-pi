@@ -18,7 +18,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ContextUsage } from "../../extensibility/extensions/types";
-import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
@@ -218,6 +218,10 @@ export interface RpcSessionState {
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -229,6 +233,10 @@ export interface RpcSessionState {
 	slowModeScope?: "session" | "global";
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** The advisor setting is on for this session, even when no advisor model resolved. */
+	advisorEnabled: boolean;
+	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. An entry with `model` has a live runtime attached (it can still report `error` or `quota_exhausted`); without `model` it cannot review. */
+	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model">>;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;

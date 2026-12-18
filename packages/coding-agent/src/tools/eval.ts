@@ -51,7 +51,12 @@ import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
 import { formatOutputNotice } from "./output-meta-format";
-import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
+import {
+	resolveArtifactSpillThreshold,
+	resolveOutputMaxColumns,
+	resolveOutputSinkArtifactMaxBytes,
+	resolveOutputSinkWindows,
+} from "./output-meta";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
@@ -628,7 +633,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		const outputSink = new OutputSink({
 			allocateArtifact: session.allocateOutputArtifact,
-			headBytes: resolveOutputSinkHeadBytes(session.settings),
+			...resolveOutputSinkWindows(session.settings),
 			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 			maxColumns: resolveOutputMaxColumns(session.settings),
 			onChunk: chunk => {
@@ -745,7 +750,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					? formatLogLines(
 							cellStatus.statusEvents ?? [],
 							loggedLines,
-							DEFAULT_MAX_BYTES -
+							resolveArtifactSpillThreshold(session.settings) -
 								(notice ? Buffer.byteLength(notice, "utf-8") + 2 : 0) -
 								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
 								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),
