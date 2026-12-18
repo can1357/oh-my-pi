@@ -2899,7 +2899,6 @@ export function convertMessages(
 		const systemControl = completionsSystemControlOf(msg);
 		if (systemControl !== undefined) {
 			params.push({ role: "system", content: systemControl });
-			lastRole = "system";
 			continue;
 		}
 		// Some providers (e.g. Mistral/Devstral) don't allow user messages directly after tool results

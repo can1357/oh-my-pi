@@ -1,7 +1,7 @@
 import type { OpenAIMidTurnEffortFormat } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { Context, DeveloperMessage, Message, Model, OpenAICompletionsEffortControls } from "../types";
-import { setCompletionsSystemControl } from "../utils/block-symbols";
+import { completionsSystemControlOf, setCompletionsSystemControl } from "../utils/block-symbols";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "./transform-messages";
 
 /**
@@ -56,18 +56,44 @@ function readLiveEffortControls(
 }
 
 /**
+ * True when `foldUserMessagesIntoToolResults` folds `message` into a preceding `toolResult`.
+ */
+function isFoldableUserSideMessage(message: Message | undefined): boolean {
+	if (!message) return false;
+	if (message.role !== "user" && message.role !== "developer") return false;
+	if (message.providerPayload) return false;
+	if (message.role === "developer" && (message.additionalTools || completionsSystemControlOf(message) !== undefined)) {
+		return false;
+	}
+	return true;
+}
+
+/**
  * Slot for a mid-turn effort control of the request answered at `end`: before its
  * user message, or at `end` inside a tool loop after the latest tool result.
- * When `foldUserAfterToolResult` is enabled, a steering `user` directly following
- * a `toolResult` folds into that `toolResult`, so placing the directive at `end`
- * avoids splitting them apart.
+ * When `foldUserAfterToolResult` is enabled, any contiguous run of foldable
+ * `user`/`developer` messages after a `toolResult` (or after an unanswered
+ * `assistant` `toolCall`, for which `transformMessages` synthesizes a `toolResult`)
+ * folds into that `toolResult`, so placing the directive at `end` keeps the run intact.
  */
 function effortInsertIndex(messages: readonly Message[], end: number, foldUserAfterToolResult: boolean): number {
 	for (let i = end - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message?.role === "assistant") return end;
 		if (message?.role === "user") {
-			if (foldUserAfterToolResult && messages[i - 1]?.role === "toolResult") return end;
+			if (foldUserAfterToolResult) {
+				let runStart = i;
+				while (runStart > 0 && isFoldableUserSideMessage(messages[runStart - 1])) {
+					runStart--;
+				}
+				const before = runStart > 0 ? messages[runStart - 1] : undefined;
+				if (
+					before?.role === "toolResult" ||
+					(before?.role === "assistant" && before.content.some(block => block.type === "toolCall"))
+				) {
+					return end;
+				}
+			}
 			return i;
 		}
 	}

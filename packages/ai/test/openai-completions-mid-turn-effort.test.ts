@@ -403,6 +403,46 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 		);
 		expect(switched.fetch.bodies[0]!.reasoning_effort).toBe("max");
 		expect(wireShape(switched.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
+
+		const otherProvider = studioDeepseek({ provider: "studio-ablated" });
+		const switchedProvider = await runStream(
+			otherProvider,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					okTurn1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(switchedProvider.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(wireShape(switchedProvider.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
+
+		// An aborted assistant turn carrying visible text (not dropped by truncated-thinking) must still be skipped.
+		const abortedTurn = {
+			...okTurn1.result,
+			stopReason: "aborted" as const,
+			content: [{ type: "text" as const, text: "partial answer" }],
+			completionsEffortControls: { messageIndex: 1, effort: { topLevel: "low", tail: "low" } },
+		};
+		const afterAborted = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					abortedTurn,
+					{ role: "user", content: "continue", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "ok" }])],
+			{ reasoning: Effort.Max },
+		);
+		expect(afterAborted.fetch.bodies[0]!.reasoning_effort).toBe("max");
+		expect(wireShape(afterAborted.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
 	}, 10_000);
 
 	it("rejects prototype keys, out-of-range/non-canonical budgets, and malformed persisted controls without crashing", async () => {
@@ -552,6 +592,49 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 		expect(turn2.fetch.bodies[0]!.reasoning_effort).toBeUndefined();
 		expect(wireShape(turn2.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user"]);
 		expect(turn2.result.completionsEffortControls).toBeUndefined();
+
+		// Template-kwarg strip fallback (symbol) keeps top-level reasoning_effort intact, so mid-turn controls stay active.
+		const stripState = new Map();
+		const stripTurn1 = await runStream(
+			model,
+			{ systemPrompt: ["System."], messages: [{ role: "user", content: "one", timestamp: 1 }] },
+			[
+				new Response(
+					JSON.stringify({
+						error: { message: "render_template() got multiple values for keyword argument 'reasoning_effort'" },
+					}),
+					{ status: 500 },
+				),
+				deltaStream([{ content: "a1" }]),
+			],
+			{ reasoning: Effort.Low, providerSessionState: stripState },
+		);
+		expect(stripTurn1.result.completionsEffortControls).toEqual({
+			messageIndex: 1,
+			effort: { topLevel: "low", tail: "low" },
+		});
+		const stripTurn2 = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					stripTurn1.result,
+					{ role: "user", content: "two", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "a2" }])],
+			{ reasoning: Effort.Max, providerSessionState: stripState },
+		);
+		expect(stripTurn2.fetch.bodies[0]!.reasoning_effort).toBe("low");
+		expect(
+			(stripTurn2.fetch.bodies[0]!.chat_template_kwargs as Record<string, unknown> | undefined)?.reasoning_effort,
+		).toBeUndefined();
+		expect(wireShape(stripTurn2.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "effort:100", "user"]);
+		expect(stripTurn2.result.completionsEffortControls).toEqual({
+			messageIndex: 3,
+			effort: { topLevel: "low", tail: "max" },
+		});
 	}, 10_000);
 
 	it("keeps mid-turn directives unfused under foldUserAfterToolResult while still folding steered user turns", async () => {
@@ -606,5 +689,66 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 		const toolMsg = (steered.fetch.bodies[0]!.messages as Array<{ role: string; content: string }>)[3]!;
 		expect(toolMsg.content).toContain("file body");
 		expect(toolMsg.content).toContain("chillax");
+
+		// Multi-message steering run (`toolResult`, `developer`, `user`, `user`) keeps the entire run folded.
+		const multiSteer = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "check", timestamp: 1 },
+					turn1.result,
+					toolResult("call_1", "file body", { timestamp: 2 }),
+					{ role: "developer", content: "hook reminder", timestamp: 3 },
+					{ role: "user", content: "steer 1", timestamp: 4 },
+					{ role: "user", content: "chillax", timestamp: 5 },
+				],
+			},
+			[deltaStream([{ content: "done" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(wireShape(multiSteer.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "tool", "effort:50"]);
+
+		// Unanswered toolCall + user (synthesized toolResult) also keeps the user folded before the effort directive.
+		const unanswered = await runStream(
+			model,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "check", timestamp: 1 },
+					turn1.result,
+					{ role: "user", content: "stop now", timestamp: 2 },
+				],
+			},
+			[deltaStream([{ content: "done" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(wireShape(unanswered.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "tool", "effort:50"]);
+
+		// Preserves `requiresAssistantAfterToolResult` synthetic assistant bridge even with an intervening effort directive.
+		const bridgeModel = { ...base, compat: { ...base.compat, requiresAssistantAfterToolResult: true } };
+		const bridged = await runStream(
+			bridgeModel,
+			{
+				systemPrompt: ["System."],
+				messages: [
+					{ role: "user", content: "check", timestamp: 1 },
+					turn1.result,
+					toolResult("call_1", "file body", { timestamp: 2 }),
+					{ role: "user", content: "continue", timestamp: 3 },
+				],
+			},
+			[deltaStream([{ content: "done" }])],
+			{ reasoning: Effort.Low },
+		);
+		expect(wireShape(bridged.fetch.bodies[0]!)).toEqual([
+			"system",
+			"user",
+			"assistant",
+			"tool",
+			"effort:50",
+			"assistant",
+			"user",
+		]);
 	}, 10_000);
 });

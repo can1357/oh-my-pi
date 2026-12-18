@@ -110,6 +110,41 @@ describe("ModelsConfigSchema compat overrides", () => {
 				}),
 			),
 		).toBe(false);
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					compat: { supportsReasoningParams: false, midTurnEffortFormat: "deepseek-system" },
+				}),
+			),
+		).toBe(false);
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					compat: { qwenTemplateReasoningEffort: true, whenThinking: { midTurnEffortFormat: "none" } },
+				}),
+			),
+		).toBe(false);
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					compat: { qwenTemplateReasoningEffort: true, whenThinking: { omitReasoningEffort: true } },
+				}),
+			),
+		).toBe(false);
+		expect(
+			takesPerMessageEffort(
+				buildModel({
+					...base,
+					api: "openrouter",
+					provider: "openrouter",
+					baseUrl: "https://openrouter.ai/api/v1",
+					compat: { midTurnEffortFormat: "deepseek-system" },
+				}),
+			),
+		).toBe(false);
 		const corrupted = buildModel({ ...base, compat: { qwenTemplateReasoningEffort: true } });
 		expect(
 			takesPerMessageEffort({
