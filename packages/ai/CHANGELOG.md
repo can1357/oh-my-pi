@@ -4,7 +4,8 @@
 
 ### Changed
 
-- Usage-aware fallback now respects OpenCode Go's monthly allowance on paid models.
+- Usage-aware fallback now respects OpenCode Go's monthly allowance on paid models ([#23353](https://github.com/can1357/oh-my-pi/pull/23353) by [@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
+
 ### Added
 
 - `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
