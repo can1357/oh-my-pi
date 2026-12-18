@@ -112,7 +112,7 @@ export function prepareMistralVibeRequest(
 		return undefined;
 	}
 	const cache = resolveCacheRetention(options.cacheRetention) !== "none";
-	const resolvedSessionId = mistralVibeSessionId(cache ? options.sessionId : undefined);
+	const resolvedSessionId = mistralVibeSessionId(options.sessionId);
 	for (const target of [headers, requestHeaders]) {
 		setHeaderIfAbsent(target, "User-Agent", MISTRAL_VIBE_USER_AGENT);
 		if (cache) setHeaderIfAbsent(target, "x-affinity", resolvedSessionId);

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import { mistralUsageProvider } from "../src/usage/mistral";
 import { recordingFetch } from "./helpers/tai12";
 
@@ -97,6 +98,41 @@ describe("Mistral billing usage", () => {
 	it("keeps the included allowance when subscription access fails", async () => {
 		const report = await usage({ api_budget: monthly }, 200, new Error("offline"));
 		expect(report?.limits[0]?.notes).toEqual(["57.5% left", "API pay-as-you-go: unknown"]);
+	});
+
+	it("keeps both budgets when the subscription lookup outlasts the usage deadline", async () => {
+		const report = await mistralUsageProvider.fetchUsage(
+			{ ...params, signal: AbortSignal.timeout(20) },
+			{
+				fetch: async (url, init) => {
+					if (String(url).endsWith("/subscription")) {
+						return untilAborted(init?.signal, Promise.withResolvers<Response>().promise);
+					}
+					return Response.json({ vibe_budget: { ...monthly, payg_enabled: false }, api_budget: monthly });
+				},
+			},
+		);
+		expect(report?.limits.map(limit => limit.notes)).toEqual([
+			["57.5% left", "Vibe Code pay-as-you-go: off"],
+			["57.5% left", "API pay-as-you-go: unknown"],
+		]);
+	});
+
+	it("propagates explicit cancellation while waiting for the subscription", async () => {
+		const controller = new AbortController();
+		const result = mistralUsageProvider.fetchUsage(
+			{ ...params, signal: controller.signal },
+			{
+				fetch: async (url, init) => {
+					if (String(url).endsWith("/subscription")) {
+						controller.abort(new Error("cancelled usage"));
+						init?.signal?.throwIfAborted();
+					}
+					return Response.json({ api_budget: monthly });
+				},
+			},
+		);
+		await expect(result).rejects.toThrow("cancelled usage");
 	});
 
 	it("does not treat missing or malformed data as available quota", async () => {

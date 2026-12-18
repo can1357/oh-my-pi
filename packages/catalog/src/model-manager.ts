@@ -112,7 +112,7 @@ export type ModelResolutionSource = "bundled" | "cache" | "models.dev" | "provid
 /**
  * Resolution result.
  *
- * `stale` is false when the resolved catalog is authoritative for the selected provider:
+ * `stale` tracks refresh status, not whether the returned IDs replace bundled models. It is false when:
  * - a provider endpoint fetch succeeded in this call (an empty catalog is still
  *   authoritative for the cycle, so downstream pruning of removed models runs),
  * - a models.dev fetch succeeded for a provider without endpoint discovery,
@@ -122,6 +122,8 @@ export type ModelResolutionSource = "bundled" | "cache" | "models.dev" | "provid
 export interface ModelResolutionResult<TApi extends Api = Api> {
 	models: Model<TApi>[];
 	stale: boolean;
+	/** A previous authoritative discovery still limits the roster even when it needs a refresh. */
+	retainedCacheIds?: boolean;
 	source: ModelResolutionSource;
 	updatedAt?: number;
 	/** Why the provider's endpoint fetcher threw this call; the models then come from cache, models.dev or bundled data. */
@@ -440,10 +442,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		mergeAuthority,
 		fetchedDynamicModels?.explicitKindModels,
 	);
+	const retainedCacheIds = !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0;
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
 			? retainModelIds(mergedModels, dynamicModels)
-			: !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0
+			: retainedCacheIds
 				? retainModelIds(mergedModels, usableCachedModels)
 				: mergedModels,
 	);
@@ -544,6 +547,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	return {
 		models,
 		stale: !resolutionAuthoritative,
+		...(retainedCacheIds && !cacheHasUnresolvedHeaders && { retainedCacheIds: true }),
 		source,
 		...(remoteUpdatedAt !== undefined
 			? { updatedAt: remoteUpdatedAt }
