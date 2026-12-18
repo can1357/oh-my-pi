@@ -53,6 +53,7 @@ async function openSettings(session: AgentSession, settings: Settings) {
 		statusLine: createInteractiveModeContext().statusLine,
 		shell: {
 			focus: () => {},
+			native: () => false,
 			overlays: {
 				show: (factory: () => unknown) => {
 					createRoot(factory);

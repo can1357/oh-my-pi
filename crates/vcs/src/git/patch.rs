@@ -11,6 +11,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	fs,
+	ops::Bound,
 	path::{Component, Path, PathBuf},
 };
 
@@ -119,6 +120,7 @@ impl GitRepo {
 			let lock = lock_index(&repo, options.index_path.as_deref())?;
 			let mut state = index_map_at(&repo, options.index_path.as_deref())?;
 			apply_patches_to_map(&repo, &mut state, &patches, options)?;
+			reject_file_directory_conflicts(&state, &patches, options.reverse)?;
 			return write_index_map_at(&repo, &state, options.index_path.as_deref(), lock);
 		}
 		let mut filter = apply_filter(&repo, &patches, options.reverse)?;
@@ -142,7 +144,14 @@ impl GitRepo {
 			let mut filter = apply_filter(&repo, &patches, options.reverse)?;
 			patch_worktree_map(self, &repo, &mut filter, &patches, options.reverse)?
 		};
-		match apply_patches_to_map(&repo, &mut state, &patches, options) {
+		let applied = apply_patches_to_map(&repo, &mut state, &patches, options).and_then(|()| {
+			if options.cached {
+				reject_file_directory_conflicts(&state, &patches, options.reverse)
+			} else {
+				Ok(())
+			}
+		});
+		match applied {
 			Ok(()) => Ok(true),
 			Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => Ok(false),
 			Err(err) => Err(err),
@@ -1252,6 +1261,44 @@ fn apply_patches_to_map(
 			&& target_path != Some(path)
 		{
 			state.remove(path);
+		}
+	}
+	Ok(())
+}
+
+/// Refuse an index in which a path the patches wrote is both a file and a
+/// directory, as `git apply --cached` does: a tree written from it would hold
+/// duplicate entries that `git fsck` and remotes reject (issue #23214). Runs
+/// once all patches are applied, so a deletion later in the patch set may
+/// clear the way for an earlier addition.
+fn reject_file_directory_conflicts(
+	state: &BTreeMap<String, FileEntry>,
+	patches: &[FilePatch],
+	reverse: bool,
+) -> Result<()> {
+	for patch in patches {
+		let Some(path) = patch_sides(patch, reverse).1 else {
+			continue;
+		};
+		if !state.contains_key(path) {
+			continue;
+		}
+		let conflict = path
+			.match_indices('/')
+			.map(|(at, _)| &path[..at])
+			.find(|dir| state.contains_key(*dir))
+			.or_else(|| {
+				let prefix = format!("{path}/");
+				state
+					.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+					.next()
+					.is_some_and(|(child, _)| child.starts_with(&prefix))
+					.then_some(path)
+			});
+		if let Some(conflict) = conflict {
+			return Err(Error::PatchFailed {
+				message: format!("'{conflict}' appears as both a file and as a directory"),
+			});
 		}
 	}
 	Ok(())
@@ -3104,6 +3151,48 @@ mod tests {
 			.expect("write ours mixed tree");
 		let oracle_tree = git_with_index(temp.path(), &oracle_index, &["write-tree"]);
 		assert_eq!(ours_tree, oracle_tree.trim());
+	}
+
+	#[test]
+	fn patch_cached_refuses_a_path_that_is_both_file_and_directory() {
+		let temp = init(&[("a/X/f", b"hi\n")]);
+		let repository = repo(temp.path());
+		let cached = ApplyOptions { cached: true, ..Default::default() };
+		let link = "diff --git a/a/X b/a/X\nnew file mode 120000\n--- /dev/null\n+++ b/a/X\n@@ -0,0 \
+		            +1 @@\n+target\n\\ No newline at end of file\n";
+		let delete = "diff --git a/a/X/f b/a/X/f\ndeleted file mode 100644\n--- a/a/X/f\n+++ \
+		              /dev/null\n@@ -1 +0,0 @@\n-hi\n";
+
+		// The link alone would leave `a/X` beside `a/X/f`: git refuses that
+		// index.
+		assert!(
+			!repository
+				.can_apply_patch(link, &cached)
+				.expect("check link")
+		);
+		let err = repository
+			.apply_patch(link, &cached)
+			.expect_err("link over a tracked directory");
+		assert!(
+			err.to_string()
+				.contains("'a/X' appears as both a file and as a directory"),
+			"{err}"
+		);
+		assert_eq!(git(temp.path(), &["ls-files", "-s"]).lines().count(), 1);
+
+		// With the directory's file deleted later in the same patch set, it
+		// applies.
+		let both = format!("{link}{delete}");
+		repository
+			.apply_patch(&both, &cached)
+			.expect("link replacing the directory");
+		let staged = git(temp.path(), &["ls-files", "-s"]);
+		assert!(
+			staged.starts_with("120000 ")
+				&& staged.ends_with("\ta/X\n")
+				&& staged.lines().count() == 1,
+			"{staged}"
+		);
 	}
 
 	#[test]

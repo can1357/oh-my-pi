@@ -43,6 +43,7 @@ import {
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	type ThinkingLevel,
+	type ToolCallContext,
 	type ToolChoiceDirective,
 	type WireTools,
 	systemPromptHash,
@@ -87,7 +88,13 @@ import type {
 	ToolResultMessage,
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
-import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type Effort,
+	SERVICE_TIER_UNAVAILABLE_FEATURE,
+	serviceTierFamily,
+	streamSimple,
+	validateToolCall,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
@@ -96,7 +103,9 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
+	type CursorExecResolvedCarrier,
 	isSideRequestStart,
+	kCursorExecResolved,
 	markPerCallContextMessage,
 	markSideRequestStart,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -138,6 +147,8 @@ import {
 	type MentionChipHost,
 	obfuscateRichText,
 	parseTypedRichText,
+	maskAtoms,
+	unmaskAtoms,
 	richTextToLlmText,
 	richTextToPlainCopy,
 	SessionAtomRefs,
@@ -280,6 +291,7 @@ import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
 import sessionStopBlockedPrompt from "../prompts/system/session-stop-blocked.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
+import sideChannelReadToolsReminder from "../prompts/system/side-channel-read-tools.md" with { type: "text" };
 import titleCardPrompt from "../prompts/system/title-card.md" with { type: "text" };
 import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text" };
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
@@ -574,6 +586,7 @@ import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
 	type AdvisorStatusOverviewEntry,
+	type AdvisorToolFactory,
 	SessionAdvisors,
 	type SessionAdvisorsHost,
 } from "./session-advisors";
@@ -1157,6 +1170,18 @@ function captureLiveDumpState(ref: AgentRef): SessionDumpLiveState | undefined {
 	};
 }
 
+/** A side-turn tool call answered with `text` as an error, without running anything. */
+function sideToolResult(call: ToolCall, text: string): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text }],
+		isError: true,
+		timestamp: Date.now(),
+	};
+}
+
 /**
  * Why {@link AgentSession.runEphemeralTurn} would reject a `maxTokens` cap on `model`, or
  * `undefined` when it honors one.
@@ -1528,6 +1553,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/**
+	 * Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
+	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
+	 */
+	readonly #waveClaims = new Map<string, { generation: number; receipt: Promise<void> }>();
+	/**
+	 * Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again.
+	 * Maps job id to the queued job generation: a reused job id's new run is not the queued one.
+	 */
+	readonly #waveQueued = new Map<string, number>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
 	#passiveCutoff = 0;
 
@@ -1675,6 +1710,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
+	/** Fresh tool slates for side turns that may read (`EphemeralTurnOptions.readTools`); shared with advisors. */
+	readonly #sideTools: AdvisorToolFactory | undefined;
+	readonly #sideToolContext: AgentSessionConfig["sideGetToolContext"];
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
 	#projectScopeRefresher: (() => Promise<void>) | undefined;
@@ -3095,6 +3133,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
 		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		this.#sideTools = config.sideTools;
+		this.#sideToolContext = config.sideGetToolContext;
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -3351,6 +3391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rebuildSystemPrompt: config.rebuildSystemPrompt,
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
+			mcpNamespaceThreshold: config.mcpNamespaceThreshold,
 			evalBoundToolNames: config.evalBoundToolNames,
 			toolCommands: config.toolCommands,
 			setActiveToolNames: config.setActiveToolNames,
@@ -4504,6 +4545,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// queued, so a prior session's background job cannot inject into the next
 		// transcript.
 		this.#asyncDeliveryEpoch += 1;
+		this.#waveClaims.clear();
 		this.yieldQueue.clear("async-result");
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
 		this.yieldQueue.clear("passive-job-result");
@@ -4830,22 +4872,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
-			throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
-		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
+		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
+		if (!entry) return;
 		const passive = job?.holdsRun === false;
 		const delivery = this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>(
 			passive ? "passive-job-result" : "async-result",
-			{
-				jobId,
-				result: formatted,
-				job,
-				durationMs,
-				epoch,
-			},
+			entry,
 		);
 		if (!passive) return delivery;
 		try {
@@ -4855,6 +4888,133 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 			throw error;
 		}
+	}
+
+	/**
+	 * One formatted async-result entry; undefined once the session, its generation, or the delivery moved on.
+	 * `checkSuppressed: false` leaves the watch/acknowledgement check to the caller (see {@link #deliverWave}).
+	 */
+	async #asyncResultEntry(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		text: string,
+		job: AsyncJob | undefined,
+		epoch: number,
+		checkSuppressed = true,
+	): Promise<AsyncResultEntry | undefined> {
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
+		if (this.#isDisposed) return;
+		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
+			throw new Error(CLOSED_ASYNC_DELIVERY);
+		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
+			throw new Error(yieldQueueStaleMessage("async-result"));
+		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+		return { jobId, result: formatted, job, durationMs, epoch };
+	}
+
+	/**
+	 * A released `wake: "all"` wave queues one delivery per member; formatting each on its own could reorder them,
+	 * or split them across follow-ups when an artifact write outlasts the idle window. The first member to arrive
+	 * formats every member still owed and enqueues them together in registration order; the others take the
+	 * receipts it left them.
+	 */
+	async #deliverWave(manager: AsyncJobManagerApi, job: AsyncJob, text: string, epoch: number): Promise<void> {
+		// The release queues its members synchronously, so one microtask later every one of them is pending.
+		await Promise.resolve();
+		const claimed = this.#waveClaims.get(job.id);
+		if (claimed) {
+			this.#waveClaims.delete(job.id);
+			if (claimed.generation === job.generation) return claimed.receipt;
+		}
+		if (this.#isDisposed) return;
+		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
+		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
+		// Job rows list in registration order; this member reads as the row its delivery carries.
+		const members = manager
+			.getAllJobs({ ownerId: job.ownerId })
+			.filter(
+				member =>
+					member.id === job.id ||
+					(member.deliveryGroup === job.deliveryGroup &&
+						this.#waveClaims.get(member.id)?.generation !== member.generation &&
+						this.#waveQueued.get(member.id) !== member.generation &&
+						manager.isDeliveryPending(member.id) &&
+						!manager.isDeliverySuppressed(member.id)),
+			)
+			.map(member => (member.id === job.id ? job : member));
+		if (!members.includes(job)) members.unshift(job);
+		const receipts = members.map(member => {
+			const receipt = Promise.withResolvers<void>();
+			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
+			receipt.promise.catch(() => {});
+			if (member !== job)
+				this.#waveClaims.set(member.id, { generation: member.generation, receipt: receipt.promise });
+			return receipt;
+		});
+		const entries = await Promise.allSettled(
+			members.map(member => {
+				const result = member === job ? text : member.status === "completed" ? member.resultText : member.errorText;
+				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch, false);
+			}),
+		);
+		// Receipts before `next` are settled or handed to the yield queue.
+		let next = 0;
+		try {
+			// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
+			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
+			// or comes back when the watch ends, and the next batch collects them together.
+			const deferred = members.some(
+				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
+			);
+			for (; next < entries.length; next++) {
+				const settled = entries[next]!;
+				const index = next;
+				const { resolve, reject } = receipts[index]!;
+				if (settled.status === "rejected") {
+					reject(settled.reason);
+					continue;
+				}
+				const entry = settled.value;
+				if (deferred) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				if (!entry) {
+					resolve();
+					continue;
+				}
+				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
+				if (manager.isDeliverySuppressed(entry.jobId)) {
+					reject(new Error(yieldQueueStaleMessage("async-result")));
+					continue;
+				}
+				const generation = members[index]!.generation;
+				this.#waveQueued.set(entry.jobId, generation);
+				this.yieldQueue
+					.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
+					.finally(() => {
+						if (this.#waveQueued.get(entry.jobId) === generation) this.#waveQueued.delete(entry.jobId);
+					})
+					.then(resolve, reject);
+			}
+			// A sibling consumed meanwhile (a `wait` took it) never delivers: drop the claim its delivery would have taken.
+			for (const member of members) {
+				const claim = this.#waveClaims.get(member.id);
+				if (claim?.generation !== member.generation) continue;
+				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
+					this.#waveClaims.delete(member.id);
+			}
+		} catch (error) {
+			// A manager read failed (a worker's RPC can time out): settle every receipt not yet handed off and drop its
+			// claim, so each of those members' deliveries retries instead of awaiting a batch that never finishes.
+			for (let index = next; index < members.length; index++) {
+				const receipt = receipts[index]!;
+				receipt.reject(error);
+				const memberId = members[index]!.id;
+				if (this.#waveClaims.get(memberId)?.receipt === receipt.promise) this.#waveClaims.delete(memberId);
+			}
+		}
+		return receipts[members.indexOf(job)]!.promise;
 	}
 
 	/**
@@ -10205,6 +10365,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async refreshScopedModels(): Promise<void> {
 		try {
 			await this.#scopedModelsRefresher?.();
+			const current = this.model;
+			if (current?.provider === "stencil") await this.#rebindDiscoveredModel(current);
 		} catch (error) {
 			logger.warn("Scoped model refresh failed", { error: String(error) });
 		}
@@ -11052,6 +11214,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
+	/**
+	 * Expand `text` — typed as `richText` describes, or a command's rewrite of it — keeping the atoms
+	 * the user chose explicitly: they are masked so the expansion cannot mangle or re-resolve them.
+	 * Text that `expand` leaves as typed keeps its whole document.
+	 */
+	#expandKeepingAtoms(
+		text: string,
+		typed: string,
+		richText: readonly RichTextPart[] | undefined,
+		expand: (text: string) => string,
+	): { text: string; richText: readonly RichTextPart[] | undefined } {
+		if (richText === undefined) return { text: expand(text), richText: undefined };
+		// Commands and templates only expand `/…` text; a typed prompt has nothing to rewrite.
+		if (text === typed && !text.startsWith("/")) return { text, richText };
+		// The command name stays visible to the expander; only its arguments are masked.
+		const argsStart = text.startsWith("/") ? text.indexOf(" ") : 0;
+		const masked = argsStart === -1 ? undefined : maskAtoms(text, richText, argsStart);
+		const input = masked?.text ?? text;
+		const expanded = expand(input);
+		if (expanded === input && text === typed) return { text, richText };
+		if (!masked) return { text: expanded, richText: undefined };
+		const parts = unmaskAtoms(expanded, masked.atoms);
+		return { text: richTextToLlmText(parts), richText: parts };
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
@@ -11149,20 +11336,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					text = customResult;
 				}
 			}
-
-			// Try file-based slash commands (markdown files from commands/ directories)
-			// Only if text still starts with "/" (wasn't transformed by custom command)
-			if (text.startsWith("/")) {
-				text = expandSlashCommand(text, this.#slashCommands);
-			}
 		}
 
-		// Expand file-based prompt templates if requested
-		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
+		// File-based slash commands (markdown files from commands/ directories), only while the text
+		// still starts with "/" (not transformed away by a custom command), then prompt templates.
+		const expanded = this.#expandKeepingAtoms(
+			text,
+			typedText,
+			options?.synthetic ? undefined : options?.richText,
+			value => {
+				if (!expandPromptTemplates) return value;
+				const command = value.startsWith("/") ? expandSlashCommand(value, this.#slashCommands) : value;
+				return expandPromptTemplate(command, [...this.#promptTemplates]);
+			},
+		);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
-			templated,
-			options?.synthetic || templated !== typedText ? undefined : options?.richText,
+			expanded.text,
+			expanded.richText,
 			!options?.synthetic && options?.attribution !== "agent",
 			{ images: options?.images, audios: options?.audios },
 		);
@@ -12453,14 +12644,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expanded = this.#expandKeepingAtoms(text, text, options?.richText, value =>
+			expandPromptTemplate(value, [...this.#promptTemplates]),
+		);
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		const preparing = this.#queueUserMessage(expanded, images, "steer", {
+		const preparing = this.#queueUserMessage(expanded.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
-			richText: expanded === text ? options?.richText : undefined,
+			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
@@ -12517,16 +12710,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const expandedText =
-			options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, [...this.#promptTemplates]);
+		const expand = (value: string) =>
+			options?.expandPromptTemplates === false ? value : expandPromptTemplate(value, [...this.#promptTemplates]);
 		// Stamp before image preprocessing so a queued image follow-up measures
 		// from the operator's submission.
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
-			await this.#queueUserMessage(expandedText, images, "followUp", {
+			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
+			await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
-				richText: expandedText === text ? options?.richText : undefined,
+				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
@@ -12538,7 +12732,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueues as a user-role message) and place the developer message
 		// directly on the follow-up queue.
 		const normalizedImages = await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
+		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
@@ -12906,9 +13100,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await batch.prepare(async draft => {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
-			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
-			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
-			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
+			const expanded = this.#expandKeepingAtoms(
+				text,
+				text,
+				typeof draft === "string" ? undefined : draft.richText,
+				value => expandPromptTemplate(value, [...this.#promptTemplates]),
+			);
+			const input = await this.#prepareUserInput(expanded.text, expanded.richText, true, { deferMentions: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
@@ -15790,6 +15988,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = this.model;
 		if (!model) return undefined;
 		if (model.provider === "anthropic") return { kind: "anthropic" };
+		if (model.provider === "stencil") return undefined;
 		const family = serviceTierFamily(model);
 		return family && isServiceTierForFamily(family, "flex") ? { kind: "flex", family } : undefined;
 	}
@@ -16945,7 +17144,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
-		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
+		if (args.readTools && args.tools === false)
+			throw new Error("readTools needs the tool catalog; omit tools: false.");
+		// Only names the factory can build: the reminder never offers a tool that would not run.
+		// Only side turns that may read pay for the factory's name probe.
+		const buildable = new Set(args.readTools ? this.#sideTools?.names() : undefined);
+		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name));
+		const toolRounds =
+			this.#sideTools && toolNames.length > 0 ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
+		const reminder =
+			toolRounds > 0
+				? prompt.render(sideChannelReadToolsReminder, {
+						tools: toolNames.join(", "),
+						rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
+					})
+				: sideChannelNoToolsReminder;
+		const snapshot = this.#buildEphemeralSnapshot(
+			args.promptText,
+			history,
+			promptImages,
+			args.conversationKey,
+			reminder,
+		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
 		const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
@@ -16986,7 +17206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		// Apply after context transforms, without mutating a potentially shared context.
-		const context = obfuscateProviderContext(
+		let context = obfuscateProviderContext(
 			this.#obfuscator,
 			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
 		);
@@ -17013,46 +17233,84 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		};
 		assertEphemeralTurnReady();
+		// A fresh slate per turn: its tool session, not main's, keeps what the calls record.
+		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
+		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
+		const roundMessages: Message[] = [];
 		try {
-			const source = await this.#sideStreamFn(model, context, options);
-			const stream = obfuscateProviderStream(this.#obfuscator, source);
-			for await (const event of stream) {
-				if (event.type === "text_delta") {
-					providerReplyText += event.delta;
-					if (args.onTextDelta) {
-						const readyText = this.#obfuscator?.hasSecrets()
-							? stripPendingSecretPlaceholderSuffix(providerReplyText)
-							: providerReplyText;
-						if (readyText.length > emittedReplyText.length) {
-							const delta = readyText.slice(emittedReplyText.length);
-							emittedReplyText = readyText;
-							await args.onTextDelta(delta);
+			for (let round = 0; ; round++) {
+				// Rounds read as one reply: what the model wrote before its calls, then after them.
+				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
+				let roundMessage: AssistantMessage | undefined;
+				const source = await this.#sideStreamFn(model, context, options);
+				const stream = obfuscateProviderStream(this.#obfuscator, source);
+				for await (const event of stream) {
+					if (event.type === "text_delta") {
+						providerReplyText += event.delta;
+						if (args.onTextDelta) {
+							const readyText = this.#obfuscator?.hasSecrets()
+								? stripPendingSecretPlaceholderSuffix(providerReplyText)
+								: providerReplyText;
+							if (readyText.length > emittedReplyText.length) {
+								const delta = readyText.slice(emittedReplyText.length);
+								emittedReplyText = readyText;
+								await args.onTextDelta(delta);
+							}
 						}
+						continue;
 					}
-					continue;
+					if (event.type === "done") {
+						// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
+						// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
+						// see #4323) can hand back a message whose `content` was dropped or replaced with
+						// `undefined`. Downstream `.content.filter` at the sanitize step below would then
+						// crash the recap turn with `TypeError: undefined is not an object (evaluating
+						// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
+						// instead of turning a malformed side-channel response into a session-mute crash.
+						const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
+						roundMessage = { ...event.message, content: rawContent };
+						reportUsage(roundMessage);
+						break;
+					}
+					if (event.type === "error") {
+						reportUsage(event.error);
+						throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+					}
 				}
-				if (event.type === "done") {
-					// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
-					// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
-					// see #4323) can hand back a message whose `content` was dropped or replaced with
-					// `undefined`. Downstream `.content.filter` at the sanitize step below would then
-					// crash the recap turn with `TypeError: undefined is not an object (evaluating
-					// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
-					// instead of turning a malformed side-channel response into a session-mute crash.
-					const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
-					assistantMessage = { ...event.message, content: rawContent };
-					reportUsage(assistantMessage);
-					break;
-				}
-				if (event.type === "error") {
-					reportUsage(event.error);
-					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
-				}
+				assistantMessage = roundMessage;
+				if (!roundMessage || !slate || round > toolRounds) break;
+				const calls = roundMessage.content.filter(block => block.type === "toolCall");
+				// The main loop's rules: a call Cursor already resolved in-stream never runs again, and a reply cut
+				// off by the token limit may carry truncated arguments, so neither starts another round.
+				const resolved = calls.some(block => (block as CursorExecResolvedCarrier)[kCursorExecResolved] === true);
+				const runnableStop = roundMessage.stopReason === "toolUse" || roundMessage.stopReason === "stop";
+				if (calls.length === 0 || resolved || !runnableStop) break;
+				const batch = { batchId: `side:${Snowflake.next()}`, total: calls.length, toolCalls: calls };
+				// Past the budget, one last round answers every call with a refusal so the model replies.
+				const results = await Promise.all(
+					calls.map((call, index) =>
+						round < toolRounds
+							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+									batchId: batch.batchId,
+									index,
+									total: batch.total,
+									toolCalls: batch.toolCalls.map(({ id, name }) => ({ id, name })),
+								})
+							: sideToolResult(call, "The tool budget for this side turn is spent; answer from what you have."),
+					),
+				);
+				roundMessages.push(roundMessage, ...results);
+				assertEphemeralTurnReady();
+				context = obfuscateProviderContext(this.#obfuscator, {
+					...sideContext,
+					messages: [...sideContext.messages, ...roundMessages],
+				});
 			}
 		} catch (error) {
 			streamAbort.abort();
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
+			slate?.release?.();
 			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
 		}
 
@@ -17071,7 +17329,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
 			assistantMessage: sanitizedMessage,
+			messages: [...roundMessages, sanitizedMessage],
 		};
+	}
+
+	/**
+	 * Runs one side-turn tool call from the turn's own slate; a tool outside it is refused. Errors come back as
+	 * the call's result, like the main loop's. Images reach only a model that reads them.
+	 */
+	async #runSideTool(
+		call: ToolCall,
+		tools: ReadonlyMap<string, AgentTool>,
+		model: Model,
+		abort: AbortController,
+		callerSignal: AbortSignal | undefined,
+		toolCall: ToolCallContext,
+	): Promise<ToolResultMessage> {
+		const tool = tools.get(call.name);
+		if (!tool) {
+			return sideToolResult(
+				call,
+				`${call.name} does not run in a side turn; only ${[...tools.keys()].join(", ")} do.`,
+			);
+		}
+		try {
+			const context = this.#sideToolContext?.(toolCall);
+			const result = await tool.execute(
+				call.id,
+				validateToolCall([tool], call),
+				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
+				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
+				undefined,
+				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
+			);
+			const readsImages = model.input.includes("image");
+			return {
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: readsImages ? result.content : result.content.filter(block => block.type !== "image"),
+				isError: result.isError === true,
+				timestamp: Date.now(),
+			};
+		} catch (error) {
+			return sideToolResult(call, toError(error).message);
+		}
 	}
 
 	#prepareSideHistory(history: readonly Message[]): Promise<AgentMessage[]> {
@@ -17089,6 +17391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		history?: readonly AgentMessage[],
 		images?: ImageContent[],
 		conversationKey?: string,
+		reminderText = sideChannelNoToolsReminder,
 	): AgentMessage[] {
 		const messages = [...this.messages];
 		const streaming = this.agent.state.streamMessage;
@@ -17128,7 +17431,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const reminder: AgentMessage = {
 			role: "developer",
-			content: [{ type: "text", text: sideChannelNoToolsReminder }],
+			content: [{ type: "text", text: reminderText }],
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
@@ -18754,7 +19057,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * List live saved-reset eligibility. An explicit provider lists only that
-	 * provider; the public default aggregates Codex and Claude independently.
+	 * provider; the public default aggregates Codex, Claude and omp pass independently.
 	 */
 	async listResetCredits(signal?: AbortSignal, provider?: string): Promise<ResetCreditAccountStatus[]> {
 		const options = {
@@ -18765,11 +19068,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (provider) {
 			return this.#modelRegistry.authStorage.resets.list({ ...options, provider });
 		}
-		const [codex, claude] = await Promise.all([
+		const [codex, claude, stencil] = await Promise.all([
 			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "openai-codex" }),
 			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "anthropic" }),
+			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "stencil" }),
 		]);
-		return [...codex, ...claude];
+		return [...codex, ...claude, ...stencil];
 	}
 	/**
 	 * Ask before spending resets whose governing window is unset and return the
@@ -19611,7 +19915,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its context window changed, fold
+	 * active selector post-discovery and, when its window or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -19627,9 +19931,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// switched models while discovery was in flight.
 		const current = this.model;
 		if (!current || !routedModelsAreEqual(current, boundAtStartup)) return;
+		await this.#rebindDiscoveredModel(current);
+	}
+
+	async #rebindDiscoveredModel(current: Model): Promise<void> {
 		const found = this.#modelRegistry.find(current.provider, current.id);
-		const refreshed = found && this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, current), this.settings);
-		if (!refreshed || refreshed.contextWindow === current.contextWindow) return;
+		const speedsChanged =
+			current.provider === "stencil" &&
+			(["priority", "ultrafast"] as const).some(
+				tier => !!current.serviceTiers?.includes(tier) !== !!found?.serviceTiers?.includes(tier),
+			);
+		// If discovery delisted the bound row, it no longer offers any pass speeds.
+		const refreshed = found
+			? this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, current), this.settings)
+			: speedsChanged
+				? { ...current, serviceTiers: [] }
+				: undefined;
+		if (!refreshed || (!speedsChanged && refreshed.contextWindow === current.contextWindow)) return;
 		this.agent.setModel(refreshed);
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;

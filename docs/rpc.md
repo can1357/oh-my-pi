@@ -1387,6 +1387,13 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      `approval?: boolean` is `true` on tool-approval selects (and when an
      extension passes `approval: true`), so hosts can render the prompt as a
      permission request; it is omitted otherwise and never sent as `false`.
+     A tool-approval select also carries `toolCallId?: string`, the id of the
+     gated call, so hosts can show the prompt on that call. A call dispatched
+     from inside another call (an eval cell or a `bash` tool command) adds
+     `parentToolCallId?: string`, the id of that enclosing call; its
+     `toolCallId` is the inner call's id, which has no `tool_execution_start`
+     of its own, so hosts show the prompt on the `parentToolCallId` call. A
+     direct call's `toolCallId` is the one on its `tool_execution_start`.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support
@@ -1621,11 +1628,14 @@ process exits.
 
 ### Custom live endpoint
 
-Live sessions signal Codex with the session's ChatGPT (Codex) sign-in. Set
-`live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
-to run every live session (`/live`, `live_start`, `live_connect`, extension
-`startLive`) on that server instead; no Codex sign-in is needed, and offline mode
-(`models.offline`) allows it. Empty uses Codex. The server speaks the public
+Live sessions run on the service `live.provider` picks: Codex with the session's
+ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
+omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
+Stencil Cloud). Set `live.endpoint` to a server's base URL (for example
+`http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
+`live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
+sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
+`live.provider`. The server speaks the public
 OpenAI Realtime WebRTC API relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body

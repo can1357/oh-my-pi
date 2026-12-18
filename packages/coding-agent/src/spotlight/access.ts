@@ -2,7 +2,8 @@
  * Who may call Spotlight, in one place: the auxiliary-model policy gate, clients built on it, and what is known of a
  * session's access without the network. Shaping, `find`, compaction, and `omp spot` all go through these.
  */
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
@@ -21,7 +22,7 @@ export function spotlightAllowed(
 ): boolean {
 	return (
 		(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-		(url === DEFAULT_SPOTLIGHT_URL && sessionProvider === "stencil")
+		(url === stencilCloudUrl("/v1/spotlight") && sessionProvider === "stencil")
 	);
 }
 
@@ -29,6 +30,8 @@ export function spotlightAllowed(
 export interface CreateSpotlightClientOptions {
 	/** Provider of the session's model, read per request; omitted outside a session. */
 	sessionProvider?: () => string | undefined;
+	/** The agent session id, read per request; omitted outside a session. */
+	sessionId?: () => string | undefined;
 	/** Defaults to a {@link StencilCredential} on the stored stencil.so login. */
 	credential?: StencilCredential;
 	/** Defaults to `spotlight.timeoutMs`. */
@@ -41,13 +44,16 @@ export interface CreateSpotlightClientOptions {
  */
 export function createSpotlightClient(settings: Settings, options: CreateSpotlightClientOptions = {}): SpotlightClient {
 	const url = cfgSpotlightUrl.get(settings);
+	const storage = settings.getStorage();
 	return new SpotlightClient({
 		url,
 		model: cfgSpotlightModel.get(settings),
 		timeoutMs: options.timeoutMs ?? cfgSpotlightTimeoutMs.get(settings),
 		credential: options.credential,
 		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
-		storage: settings.getStorage(),
+		sessionId: options.sessionId,
+		storage,
+		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),
 	});
 }
 
@@ -57,7 +63,7 @@ export type SpotlightSessionAccess = "granted" | "unknown" | "unavailable";
 /**
  * What is known, without hitting the network, of whether Spotlight serves this session:
  * - `unavailable`: {@link spotlightAllowed} forbids it, no Stencil credential exists (`STENCIL_API_KEY`,
- *   `authStorage`, or Tern), or Cloud refused the account (403 `waitlisted`/`forbidden`).
+ *   `authStorage`, or Tern), or Cloud refused the account (403 `waitlisted`/`forbidden`, or a 402).
  * - `granted`: permitted, and the account's verdict ({@link spotlightAccess}, shared through agent.db) grants it.
  * - `unknown`: permitted and credentialed, but no verdict for the account stands.
  */

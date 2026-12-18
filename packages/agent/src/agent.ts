@@ -292,6 +292,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * Authoritative when set (like {@link serviceTierResolver}): replaces {@link dialect}.
 	 */
 	dialectResolver?: (model: Model) => Dialect | undefined;
+	/** Whether text the model writes may become a tool call: healed text calls and in-band dialects. On unless `false`; not sound. */
+	textToolCalls?: boolean;
 	/**
 	 * When owned tool calling is active and the model fabricates a tool result
 	 * mid-turn: `true` (default) aborts the provider request immediately; `false`
@@ -509,6 +511,8 @@ export class Agent {
 	#wireTools?: WireTools;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
+	/** Whether text the model writes may become a tool call (`StreamOptions.textToolCalls`); applies from the next request. */
+	textToolCalls: boolean;
 	#abortOnFabricatedToolResult?: boolean;
 	#getToolChoice?: () => ToolChoiceDirective | undefined;
 	#onToolChoiceUnavailable?: () => void;
@@ -642,6 +646,7 @@ export class Agent {
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
 		this.#dialect = opts.dialect;
 		this.#dialectResolver = opts.dialectResolver;
+		this.textToolCalls = opts.textToolCalls !== false;
 		this.#abortOnFabricatedToolResult = opts.abortOnFabricatedToolResult;
 		this.#getToolChoice = opts.getToolChoice;
 		this.#onToolChoiceUnavailable = opts.onToolChoiceUnavailable;
@@ -1024,6 +1029,8 @@ export class Agent {
 	}
 
 	#ownedDialect(model: Model): Dialect | undefined {
+		// An in-band dialect turns the model's text into calls: only with text tool calls allowed.
+		if (!this.textToolCalls) return undefined;
 		return (
 			(this.#dialectResolver ? this.#dialectResolver(model) : this.#dialect) ??
 			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT)
@@ -1142,6 +1149,7 @@ export class Agent {
 			thinkingBudgets: this.#thinkingBudgets,
 			maxRetryDelayMs: this.#maxRetryDelayMs,
 			kimiApiFormat: this.#kimiApiFormat,
+			textToolCalls: this.textToolCalls,
 		};
 	}
 
@@ -1204,7 +1212,7 @@ export class Agent {
 		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model, signal);
 		if (purpose === "side") return this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
 		if (!ownedDialect || !context.tools?.length) return context;
-		return { messages: encodeInbandToolHistory(context.messages, ownedDialect, context.tools) };
+		return { messages: encodeInbandToolHistory(context.messages, ownedDialect, context.tools, model) };
 	}
 
 	subscribe(fn: (e: AgentEvent) => void): () => void {
@@ -2377,11 +2385,12 @@ export class Agent {
 			},
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
+			textToolCalls: this.textToolCalls,
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
 			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,
 			transformAssistantMessage: this.transformAssistantMessage
-				? (message, signal) => this.transformAssistantMessage?.(message, signal)
+				? (message, signal, request) => this.transformAssistantMessage?.(message, signal, request)
 				: undefined,
 			transformAssistantMessagePreservesToolCalls: this.transformAssistantMessagePreservesToolCalls,
 			onAssistantMessageEvent: this.#onAssistantMessageEvent,

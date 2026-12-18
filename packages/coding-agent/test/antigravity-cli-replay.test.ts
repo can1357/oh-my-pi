@@ -37,7 +37,7 @@ function createReplaySession(
 ) {
 	harness.authStorage.keys.setRuntime(model.provider, "test-key");
 	const prompts: ContentBlock[][] = [];
-	const host = new AgyHost(harness.cwd, {
+	const host = new AgyHost({
 		startTransport: async options => {
 			const exit = Promise.withResolvers<number>();
 			return {
@@ -79,7 +79,7 @@ function createReplaySession(
 			streamFn: (model, context) => {
 				const stream = new AssistantMessageEventStream();
 				const writer = new StepWriter(model, stream);
-				void host.step(model, context, {}, writer).catch(async error => {
+				void host.step(model, context, { geminiDir: harness.cwd }, writer).catch(async error => {
 					writer.fail(
 						await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id }),
 					);
@@ -135,11 +135,16 @@ it("retries with only the follow-up when shake restores the live conversation", 
 		[request, call, rewritten, answer, recent, answer],
 		{ "compaction.methodOrder": ["shake"] },
 	);
-	session.providerSessionState.set(`antigravity-acp:test:${session.sessionId}`, host);
+	session.providerSessionState.set(`antigravity-acp:${session.sessionId}`, host);
 	try {
 		const original = [request, call, toolResult("old", "read", "original")];
 		for (const messages of [original, [...original, answer, recent]]) {
-			await host.step(model, { messages }, {}, new StepWriter(model, new AssistantMessageEventStream()));
+			await host.step(
+				model,
+				{ messages },
+				{ geminiDir: harness.cwd },
+				new StepWriter(model, new AssistantMessageEventStream()),
+			);
 		}
 		const liveId = host.conversationId;
 		const followUp = "Check the next file";
@@ -195,10 +200,11 @@ it.each(["keeps", "removes"])("restores a GLM checkpoint after shake when the tr
 	answer.providerPayload = {
 		type: "antigravityCli",
 		conversationId: crypto.randomUUID(),
-		digest: transcriptDigest(inband ? encodeInbandToolHistory(prefix, "glm") : prefix),
+		digest: transcriptDigest(inband ? encodeInbandToolHistory(prefix, "glm", [], model) : prefix),
 		checkpoint: { steps: 1, generations: 1, executions: 1 },
 	};
 	const fork = crypto.randomUUID();
+	vi.spyOn(store, "locateConversation").mockReturnValue(harness.cwd);
 	vi.spyOn(store, "forkConversation").mockReturnValue(fork);
 	const { host, session, prompts, compactions, shakeRetries } = createReplaySession(
 		[...prefix, ...logInspection()],
@@ -242,6 +248,7 @@ it.each(["restore", "over limit"])("sizes a shake retry with the SDK date/cwd re
 			digest: transcriptDigest(prefix.messages),
 			checkpoint: { steps: 1, generations: 1, executions: 1 },
 		};
+		vi.spyOn(store, "locateConversation").mockReturnValue(harness.cwd);
 		vi.spyOn(store, "forkConversation").mockReturnValue(fork);
 	}
 	const { host, session, prompts, compactions, shakeRetries } = createReplaySession(
@@ -295,6 +302,7 @@ it.each([
 			digest: transcriptDigest(convertToLlm(wrapSteeringForModel(messages), model)),
 			checkpoint: { steps: 1, generations: 1, executions: 1 },
 		};
+		vi.spyOn(store, "locateConversation").mockReturnValue(harness.cwd);
 		vi.spyOn(store, "forkConversation").mockReturnValue(fork);
 	}
 	messages.push(...logInspection(tail));
