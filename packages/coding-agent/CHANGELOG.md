@@ -9,6 +9,7 @@
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- Fixed `/live` voice calls running the same request twice when the voice model repeats a delegation before you speak again. The repeat now starts no second agent turn and is closed without a second readout of the answer, as long as no speech from you was detected in between and the answer is under a minute old with no agent update since. Anything detected between two identical requests, any other request in between, or a stale answer makes the repeat run ([#23745](https://github.com/can1357/oh-my-pi/pull/23745) by [@svnscha](https://github.com/svnscha))
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added

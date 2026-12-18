@@ -659,6 +659,26 @@ describe("context held while the user speaks across a route switch", () => {
 		await call.controller.stop();
 	});
 
+	test("the same words spoken on the new media after an unfinished turn on the old one are new caller input", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		vi.advanceTimersByTime(USER_TURN_STALE_MS + 1);
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		const delegate = (id: string) =>
+			second?.event({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: "Yes" }] },
+			});
+		delegate("d1");
+		second?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		delegate("d2");
+		expect(call.delegations()).toBe(2);
+		await call.controller.stop();
+	});
+
 	test("the same words spoken on the new media after an unfinished turn on the old one open the gate", async () => {
 		const call = await startRoutedCall(HOST);
 		vi.useFakeTimers();
@@ -813,6 +833,39 @@ describe("context held while the user speaks across a route switch", () => {
 		await settle();
 		const results = call.transports.flatMap(transport => transport.sent).filter(m => m.type === "control.result");
 		expect(results).toEqual([]);
+		await call.controller.stop();
+	});
+
+	test("a repeat arriving on media a queued switch is about to close is not folded and never reaches the next media", async () => {
+		const call = await startRoutedCall(HOST);
+		const gate1 = call.deferNextConnect();
+		const switching1 = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		await settle();
+		const second = call.transports[1];
+		const gate2 = call.deferNextConnect();
+		const request = { type: "input_text" as const, text: "Main" };
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [request] },
+		});
+		const switching2 = call.controller.switchRoute({ kind: "host", inputDevice: MAC_MIC.id });
+		// The voice of the closing media repeats the request, then the run ends before the connection is up.
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d2", content: [request] },
+		});
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		gate1.resolve();
+		await settle();
+		gate2.resolve();
+		await switching1;
+		await switching2;
+		await settle();
+		const third = call.transports[2];
+		expect(contexts(second?.sent)).toEqual([]);
+		expect(contexts(third?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+		]);
 		await call.controller.stop();
 	});
 
@@ -1063,4 +1116,65 @@ describe("a final that completes while a switch is queued", () => {
 			await call.controller.stop();
 		});
 	}
+});
+
+describe("a refused switch keeps duplicate detection", () => {
+	test("an identical repeat after a refused model switch is still folded into the request", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		const delegation = (id: string) =>
+			first?.event({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: "Main" }] },
+			});
+		delegation("d1");
+		await expect(call.controller.switchModel("xai/grok-voice-3.0")).rejects.toThrow("live.model");
+		delegation("d2");
+		expect(call.delegations()).toBe(1);
+		await call.controller.stop();
+	});
+});
+
+describe("the note closing a repeated request", () => {
+	test("is dropped with its media and never spoken as an update on the next one", async () => {
+		const answers: PromiseWithResolvers<void>[] = [];
+		const remote: RemoteAudioEndpoints = {
+			state: () => ({ endpoints: [] }),
+			offer: async call => `offer from ${call}`,
+			answer: async () => {
+				await answers.shift()?.promise;
+			},
+			mute: async () => {},
+			close: async () => {},
+		};
+		const call = routedCall(HOST, [], remote);
+		await call.controller.start();
+		const gate = Promise.withResolvers<void>();
+		answers.push(gate);
+		const switchA = call.controller.switchRoute({ kind: "remote", endpoint: "viewer-a", label: "viewer-a" });
+		for (let i = 0; i < 30; i += 1) await Promise.resolve();
+		const onA = call.transports[1];
+		const delegation = (id: string) =>
+			onA?.event({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: "Main" }] },
+			});
+		delegation("d1");
+		const draft = assistant("Fixed on main.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		call.emit({ type: "agent_end", messages: [draft] });
+		const switchHost = call.controller.switchRoute({ kind: "host" });
+		delegation("d2");
+		expect(call.delegations()).toBe(1);
+		gate.resolve();
+		await Promise.all([switchA, switchHost]);
+		for (let i = 0; i < 30; i += 1) await Promise.resolve();
+		const texts = call.transports.flatMap(transport =>
+			transport.sent.flatMap(message => ("content" in message ? [message.content[0]?.text ?? ""] : [])),
+		);
+		expect(texts.some(text => text.includes("Fixed on main."))).toBe(true);
+		expect(texts.some(text => text.includes("Nothing new to report"))).toBe(false);
+		await call.controller.stop();
+	});
 });
