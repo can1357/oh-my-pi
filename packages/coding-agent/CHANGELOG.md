@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed rejected Responses cache refreshes and excess output during adaptive Claude replays ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
 ### Added
 
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
@@ -27,6 +24,7 @@
 - Collapsed inline SVG source to a short `/copy` hint on text-only terminals when SVG rendering is enabled ([#23146](https://github.com/can1357/oh-my-pi/pull/23146) by [@Yahiro025](https://github.com/Yahiro025)).
 - MCP tool calls that pass an optional empty-string argument now keep it only when the server's schema explicitly accepts `""` (enum, const, or a matching pattern); empty strings that the schema rejects — including a non-string property or a broken server-supplied pattern — are still dropped as placeholders and can no longer abort the call ([#23198](https://github.com/can1357/oh-my-pi/pull/23198) by [@koeria](https://github.com/koeria)).
 - Repeated empty `wait` calls now trip the tool-call loop guard despite the wait exemption, so an agent stuck in a wait loop is redirected instead of looping indefinitely ([#23194](https://github.com/can1357/oh-my-pi/pull/23194) by [@daemonsysph](https://github.com/daemonsysph))
+- Fixed rejected Responses cache refreshes and excess output during adaptive Claude replays ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - `bash` and `eval` now honor `tools.artifactSpillThreshold`, `tools.artifactTailBytes` and `tools.artifactTailLines` for their inline output; previously it stayed near 50 KB regardless ([#23172](https://github.com/can1357/oh-my-pi/issues/23172))
 - Resuming or switching to a session recorded under a symlink spelling of the same directory (e.g. `/tmp/x` vs `/private/tmp/x`) no longer rejects the switch or adopts the recorded spelling, so a second ACP `session/load`/`session/resume` with that cwd keeps working ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), ported from [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria))
 
