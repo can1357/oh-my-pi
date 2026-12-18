@@ -262,16 +262,41 @@ effect(cfgProvidersMaxInFlightRequests, limits =>
 // through the session/settings graph.
 installDaemonProviderSlotBroker();
 
+/**
+ * Queue priority for this session's provider-slot requests: when a credential
+ * lane frees, higher-priority waiters are granted first (FIFO within a level).
+ * Configuration-only (settings.json or the CLI): the settings UI intentionally
+ * hides free-form numbers. Main sessions default to 1; subagent sessions pin 0
+ * only while `providers.prioritizeForegroundRequests` is enabled, and nested
+ * subagents then hold the same 0 as their parent subagent — requests tie FIFO
+ * between them. A root configured at 0 ties its children too; one configured
+ * below 0 queues behind them. An explicit per-request requestPriority option
+ * still wins over all of it.
+ */
 export const cfgProvidersRequestPriority = register({
 	id: "providers.requestPriority",
 	type: "number",
 	default: 1,
+});
+
+/**
+ * Whether subagent sessions queue their provider-slot requests behind the
+ * root session's (priority 0 against the root's 1). Default off: every request
+ * competes FIFO on a capped lane, exactly as before this scheduling existed,
+ * and `providers.requestPriority` still reorders requests explicitly. While
+ * on, a sustained foreground burst can starve backgrounded subagent requests —
+ * their turns resume when the foreground traffic lets up.
+ */
+export const cfgProvidersPrioritizeForegroundRequests = register({
+	id: "providers.prioritizeForegroundRequests",
+	type: "boolean",
+	default: false,
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Request Priority",
+		label: "Prioritize Foreground Requests",
 		description:
-			"Queue priority for this session's provider-slot requests: when a credential lane frees, higher-priority waiters are granted first (FIFO within a level). Main sessions default to 1; subagent sessions pin 0 so a parent dispatch never queues behind its own children. A per-request requestPriority option still wins.",
+			"On providers with an in-flight request limit, queue subagent requests behind the root session's requests instead of sharing the lane FIFO. Sustained foreground bursts can starve subagent requests while this is on; off (the default) preserves first-come-first-served for everyone. A session's providers.requestPriority and per-request requestPriority options apply either way.",
 	},
 });
 

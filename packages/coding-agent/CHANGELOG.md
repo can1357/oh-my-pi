@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ## [19.8.1] - 2026-12-18
+### Added
+
+- New `providers.requestPriority` setting (configuration-only, default 1): the queue priority a session's requests carry on providers with an in-flight limit, where higher-priority waiters are granted first. New `providers.prioritizeForegroundRequests` setting (default off): pins subagent sessions to priority 0 so they queue behind the root session's requests while it is on — FIFO is preserved by default, and a sustained foreground burst can starve backgrounded subagents while it is enabled. Session-owned side requests (job widgets, captions) carry the session's priority, as does the thinking capability probe.
 
 ### Changed
 

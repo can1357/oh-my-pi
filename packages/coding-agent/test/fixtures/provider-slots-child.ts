@@ -57,8 +57,13 @@ const write = (name: string): void => {
 };
 
 // The session this child plays: a main session (priority 1 by default) or a
-// spawned subagent session (createSubagentSettings pins priority 0).
-const settings = mode === "subagent" ? createSubagentSettings(Settings.isolated()) : Settings.isolated();
+// spawned subagent session (createSubagentSettings pins priority 0 while
+// providers.prioritizeForegroundRequests is on — enabled here, since these
+// children exist to exercise the prioritized scheduling).
+const settings =
+	mode === "subagent"
+		? createSubagentSettings(Settings.isolated({ "providers.prioritizeForegroundRequests": true }))
+		: Settings.isolated();
 const streamFn = createSettingsAwareStreamFn(settings);
 
 registerMockApi();
