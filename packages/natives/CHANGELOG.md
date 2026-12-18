@@ -12,7 +12,7 @@
 
 ### Added
 
-- Added `releaseUnusedPages()`, which schedules native heap page reclamation through the idle trimmer once JS-side native objects such as unloaded speech models are freed.
+- Added `releaseUnusedPages()`, which schedules native heap page reclamation through the idle trimmer once JS-side native objects such as unloaded speech models are freed ([#23166](https://github.com/can1357/oh-my-pi/pull/23166) by [@mttzzz](https://github.com/mttzzz)).
 
 ## [19.8.1] - 2026-12-18
 
