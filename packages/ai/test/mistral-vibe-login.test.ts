@@ -194,7 +194,7 @@ describe("mistral vibe sign-in persistence", () => {
 		});
 		expect(outcome).toEqual({ type: "api_key" });
 		expect(fixture.store.listAuthCredentials("mistral").map(row => row.credential)).toEqual([
-			expect.objectContaining({ type: "api_key", key: "vibe-key" }),
+			expect.objectContaining({ type: "api_key", key: "vibe-key", source: "login" }),
 		]);
 	});
 });

@@ -6,7 +6,7 @@
  *     (HTTP 410 once expired, 429 when polled too often).
  *  3. POST /api/vibe/sign-in/{process_id}/exchange { exchange_token, code_verifier } -> { api_key }
  *
- * The minted key is a regular Mistral API key billed against the plan's Vibe Code quota.
+ * The key itself is ordinary. The stored login source distinguishes it from a console key.
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, ptree } from "@oh-my-pi/pi-utils";
