@@ -212,9 +212,7 @@ export class SessionMemory {
 			signal?.throwIfAborted();
 			// The refusal never carries the repair's failure as its cause: classifiers read causes, and a transient- or
 			// auth-looking one would make retry, fallback and credential handling act on a request that was never sent.
-			logger.warn("Memory repair failed; refusing the request until memory is republished", {
-				error: String(error),
-			});
+			logger.warn("Memory repair failed; refusing the request until memory is republished", { error });
 			throw refuseMemoryRequest(onRefusal);
 		}
 		signal?.throwIfAborted();

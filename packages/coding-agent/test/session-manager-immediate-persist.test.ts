@@ -251,7 +251,6 @@ describe("SessionManager JSONL software-crash durability", () => {
 		expect(failures).toHaveLength(1);
 	});
 
-	// Failure mode: reporting one persistence observer's throw skips later observers and replaces the latched disk error.
 	it.each(refusalDisplayRows())(
 		"notifies later persistence observers after a %s observer failure",
 		async (_label, failure) => {

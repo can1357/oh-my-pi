@@ -909,7 +909,6 @@ interface PromptCacheShape {
 	retention: string;
 }
 
-/** Text of an outside callback failure, even when its string conversion throws. */
 function callbackFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);

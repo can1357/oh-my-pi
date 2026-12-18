@@ -170,7 +170,6 @@ export interface ToolCallPreflight {
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
 let extensionHandlerTimeoutMs = EXTENSION_HANDLER_TIMEOUT_MS;
 
-/** Text of an extension failure, even when its string conversion throws. */
 function extensionFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);

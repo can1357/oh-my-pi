@@ -2,18 +2,15 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSessionConfig } from "../src/session/agent-session-types";
-import { useSessionHarness } from "./helpers/agent-session-8";
+import { inlineExtensionRunner, useSessionHarness } from "./helpers/agent-session-8";
 import { refusalDisplayRows } from "../../agent/test/helpers";
 
 describe("AgentSession concurrent disposal", () => {
@@ -26,12 +23,9 @@ describe("AgentSession concurrent disposal", () => {
 		AsyncJobManager.resetForTests();
 	});
 
-	/** A real session whose rejected negative-tree dispose is cleaned up locally, rather than retried by the harness. */
 	async function callbackSession(factory: ExtensionFactory) {
 		const manager = SessionManager.inMemory(harness.cwd);
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(factory, harness.cwd, new EventBus(), runtime, "dispose-test");
-		const runner = new ExtensionRunner([extension], runtime, harness.cwd, manager, harness.modelRegistry);
+		const runner = await inlineExtensionRunner(harness, manager, factory);
 		const model = createMockModel({ handler: { content: ["done"] } });
 		let disconnected = 0;
 		const session = new AgentSession({

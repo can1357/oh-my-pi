@@ -1,7 +1,6 @@
 import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
-import { errorMessage, logger, toError } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 
-/** Receipt failures remain reportable even when the dispatcher's thrown value cannot be printed. */
 function dispatcherFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);
@@ -164,8 +163,8 @@ export class YieldQueue {
 				await this.#options.injectIdle(delivery.messages);
 				delivery.commit();
 			} catch (error) {
-				delivery.discard(toError(error));
-				logger.warn("Yield queue idle dispatch failed", { error: errorMessage(error) });
+				delivery.discard(error instanceof Error ? error : new Error(dispatcherFailureText(error)));
+				logger.warn("Yield queue idle dispatch failed", { error });
 			}
 			return;
 		}
@@ -179,9 +178,9 @@ export class YieldQueue {
 				this.#options.injectStreaming(built.message);
 				this.#resolveEntries(built.entries);
 			} catch (error) {
-				const dispatchError = toError(error);
+				const dispatchError = error instanceof Error ? error : new Error(dispatcherFailureText(error));
 				this.#rejectEntries(built.entries, dispatchError);
-				logger.warn("Yield queue streaming dispatch failed", { kind, error: errorMessage(error) });
+				logger.warn("Yield queue streaming dispatch failed", { kind, error });
 			}
 		}
 	}
@@ -267,7 +266,7 @@ export class YieldQueue {
 			});
 		} catch (error) {
 			this.#idleFlushPending = false;
-			logger.warn("Yield queue idle flush scheduling failed", { error: errorMessage(error) });
+			logger.warn("Yield queue idle flush scheduling failed", { error });
 		}
 	}
 

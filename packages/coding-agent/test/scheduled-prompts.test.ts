@@ -4,6 +4,7 @@
  * sends a cancelled one.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { scheduler as eventLoop } from "node:timers/promises";
 import type { UsageLimit } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -20,7 +21,7 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
-import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { refuseFirstPreparation, refusalDisplayRows } from "../../agent/test/helpers";
 import { recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
 
 afterEach(disposeTestSessions);
@@ -282,9 +283,9 @@ it("releases a refused cohort once when the person's scheduled prompt becomes du
 	expect(recordedUserMessages(session.messages, scheduled)).toBe(1);
 });
 
-// The scheduler intentionally detaches its timer task. Observe that public process boundary in a child so the
-// frozen-head conversion rejection cannot become this test runner's unhandled rejection or leave a retry timer.
-const scheduledFailureProgram = `
+// Runs in a child: bun test fails the running test on an unhandled rejection, even one a process listener takes, and a
+// delivery catch that throws rejects the scheduler's detached timer task.
+const isolatedSchedulerProgram = `
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -294,11 +295,10 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { refusalDisplayRows } from ${JSON.stringify(path.join(import.meta.dir, "../../agent/test/helpers.ts"))};
 const label = process.argv[1];
 const cwd = process.argv[2];
-const failure = label === "Error" ? new Error("outside error listener failed")
-  : label === "null-prototype" ? Object.create(null)
-  : { toString() { throw new Error("outside string conversion failed"); } };
+const [, failure] = refusalDisplayRows().find(([name]) => name === label);
 const auth = await AuthStorage.create(":memory:");
 auth.keys.setRuntime("anthropic", "test-key");
 const manager = SessionManager.inMemory(cwd);
@@ -331,12 +331,14 @@ auth.close();
 process.stdout.write(JSON.stringify({ dropped, remaining }));
 `;
 
-it.each(["Error", "null-prototype", "throwing toString"])(
+// Failure mode: an unprintable error-listener failure escapes the delivery catch, so the prompt is neither reported
+// dropped nor retired.
+it.each(refusalDisplayRows().map(([label]) => label))(
 	"reports the scheduled prompt dropped and retires it after a %s outside command failure",
 	async label => {
 		const dir = TempDir.createSync("pi-scheduled-failure-");
 		try {
-			const child = Bun.spawn([process.execPath, "-e", scheduledFailureProgram, label, dir.path()], {
+			const child = Bun.spawn([process.execPath, "-e", isolatedSchedulerProgram, label, dir.path()], {
 				stdout: "pipe",
 				stderr: "pipe",
 			});

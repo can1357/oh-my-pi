@@ -3920,7 +3920,6 @@ describe("direct-loop StreamFn refusal ownership", () => {
 			it.each(refusals)("keeps the %s refusal accepted before cancellation", async (_, refusal) => {
 				const { outcome, notifications } = await cancelDuringStream("before", refusal);
 
-				expect(notifications).toHaveLength(1);
 				expect(notifications).toEqual([refusal]);
 				expect(outcome.rejected).toBe(true);
 				expect(outcome.error).toBe(refusal);

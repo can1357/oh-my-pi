@@ -19,6 +19,7 @@
 - Interrupting a paused `wait` tool no longer hangs the agent; a request refused while paused still cannot start the tool ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Low-level `agentLoop`/`agentLoopDetailed` calls that create their own fallback refusal record ignore custom-stream refusals reported after cancellation, their deadline or completion; supplied refusal owners keep their existing acceptance and deadline semantics ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A failing listener no longer skips later listeners, and unprintable tool-result callback failures are reported safely ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A short summary refused or failed with an unprintable value is skipped instead of failing the compaction ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.10] - 2026-12-09
 

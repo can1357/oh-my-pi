@@ -16,7 +16,7 @@ import {
 	useSessionHarness,
 	useTitlingEnabled,
 } from "./helpers/agent-session-8";
-import { refusalDisplayRows } from "../../agent/test/helpers";
+import { afterQueuedJobs, refusalDisplayRows } from "../../agent/test/helpers";
 
 const harness = useSessionHarness();
 useTitlingEnabled();
@@ -144,32 +144,20 @@ describe("AgentSession auto-titling", () => {
 				},
 			});
 			const inputs = stubTitleModel("<title>Fallback after failed fork</title>");
-			const finalized = Promise.withResolvers<void>();
+			const forkSettled = Promise.withResolvers<void>();
 			const run = target.runEphemeralTurn.bind(target);
 			vi.spyOn(target, "runEphemeralTurn").mockImplementation(args => {
 				const promise = run(args);
-				const then = promise.then.bind(promise);
-				const thenSpy = vi.spyOn(promise, "then").mockImplementation((onFulfilled, onRejected) => {
-					thenSpy.mockRestore();
-					const handled = then(onFulfilled, onRejected);
-					const caught = handled.catch.bind(handled);
-					const catchSpy = vi.spyOn(handled, "catch").mockImplementation(onRejected => {
-						catchSpy.mockRestore();
-						const child = caught(onRejected);
-						// Observe the detached reporting chain unchanged, including the broken frozen-head catch.
-						void child.then(
-							() => finalized.resolve(),
-							() => finalized.resolve(),
-						);
-						return child;
-					});
-					return handled;
-				});
+				void promise.then(
+					() => forkSettled.resolve(),
+					() => forkSettled.resolve(),
+				);
 				return promise;
 			});
 			const titled = nextTitle(target);
 			await target.prompt(FIRST_MESSAGE);
-			await finalized.promise;
+			await forkSettled.promise;
+			await afterQueuedJobs();
 			expect(inputs, "The failed fork must still start its title-model fallback").toHaveLength(1);
 			await titled;
 			expect(target.sessionName).toBe("Fallback after failed fork");

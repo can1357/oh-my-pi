@@ -3,7 +3,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type CompactionSettings, compact, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createAssistantMessage } from "./helpers";
+import { createAssistantMessage, refusalDisplayRows } from "./helpers";
 import { makePreparation, sonnet, textReply } from "./helpers/tagent2";
 
 // The short summary is a display-only field: its failure modes must not discard a
@@ -75,6 +75,26 @@ describe("compaction short summary isolation", () => {
 	])("a %s short summary keeps the full summary and omits shortSummary", async (_name, reply) => {
 		await expectKeepsFullSummaryOnly({ completeImpl: completeWith(reply) });
 	});
+
+	// Failure mode: an unprintable refusal of the short summary escapes its failure conversion and fails the compaction
+	// in place of the returned result without `shortSummary`.
+	test.each(refusalDisplayRows())(
+		"a short summary its caller refused with a %s keeps the full summary and omits shortSummary",
+		async (_label, refusal) => {
+			let admissions = 0;
+			const outcome = await run({
+				beforeDispatch: () => {
+					if (admissions++ > 0) throw refusal;
+				},
+				completeImpl: async (_model, _ctx, options) => {
+					await options?.beforeDispatch?.();
+					return textReply(FULL_SUMMARY);
+				},
+			}).catch((error: unknown) => error);
+			expect(outcome).toMatchObject({ summary: expect.stringContaining(FULL_SUMMARY) });
+			expect(outcome).not.toHaveProperty("shortSummary");
+		},
+	);
 
 	test("an aborted short-summary response cancels the compaction", async () => {
 		const aborted = { ...createAssistantMessage([], "aborted"), errorMessage: "Request was aborted" };

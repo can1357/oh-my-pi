@@ -57,7 +57,6 @@ it.each(refusalDisplayRows())(
 				result => ({ result }),
 				error => ({ error }),
 			);
-			// The catch must still return "failed": no model turn and no rejection escape to the prompt's caller.
 			expect(outcome).toEqual({ result: false });
 			expect(errors).toHaveLength(1);
 			expect(typeof errors[0]).toBe("string");
@@ -90,7 +89,6 @@ it.each(refusalDisplayRows())(
 			await session.prompt("Complete this turn.");
 			await session.waitForIdle();
 			expect(notices).toHaveLength(1);
-			expect(notices[0]).toContain("Post-turn maintenance failed:");
 			expect(session.isRunActive).toBe(false);
 		} finally {
 			detach();

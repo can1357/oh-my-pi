@@ -917,7 +917,10 @@ describe("AgentSession aside delivery", () => {
 		expect(events).toEqual(["idle", "reported", "observed"]);
 	});
 
-	/** Observe one detached public wake chain without changing its result, including a broken containment catch. */
+	/**
+	 * Settles with the wake chain's outcome: bun test fails the running test on an unhandled rejection, even one a
+	 * process listener takes.
+	 */
 	function nextWakeFinalization(session: AgentSession): Promise<{ rejected: boolean }> {
 		const finalized = Promise.withResolvers<{ rejected: boolean }>();
 		const ready = session.whenWorkPoolYieldSettled();

@@ -266,7 +266,7 @@ describe("AgentSession listener failure containment", () => {
 			const rejection = Promise.withResolvers<void>();
 			const settlement = Promise.withResolvers<{ rejected: boolean }>();
 			const originalCatch = rejection.promise.catch.bind(rejection.promise);
-			// Observe only this subscriber-owned promise. The real catch runs unchanged; consume its child immediately.
+			// bun test fails the running test on an unhandled rejection, even one a process listener takes.
 			const catchSpy = vi.spyOn(rejection.promise, "catch").mockImplementation(onRejected => {
 				const child = originalCatch(onRejected);
 				void child.then(

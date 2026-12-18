@@ -170,6 +170,25 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		return elicitations;
 	}
 
+	async function attachFailingSelect(session: AgentSession, failure: unknown): Promise<() => number> {
+		await attachAcpClient(session, true);
+		let questions = 0;
+		await initializeExtensions(session, {
+			mode: "rpc",
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+			uiContext: Object.create(session.extensionRunner!.getUIContext(), {
+				select: {
+					value: async () => {
+						questions++;
+						throw failure;
+					},
+				},
+			}),
+		});
+		return () => questions;
+	}
+
 	async function trigger(session: AgentSession) {
 		mockSchedulerWaitWithClock();
 		await session.prompt("trigger a codex usage limit");
@@ -181,27 +200,12 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		"keeps consent fail-closed and ends the turn after a %s select failure",
 		async (_label, failure) => {
 			const { session, targets } = buildSession(4 * MINUTE, true);
-			await attachAcpClient(session, true);
-			const runner = session.extensionRunner!;
-			let questions = 0;
-			await initializeExtensions(session, {
-				mode: "rpc",
-				reportSendError: () => {},
-				reportRuntimeError: () => {},
-				uiContext: Object.create(runner.getUIContext(), {
-					select: {
-						value: async () => {
-							questions++;
-							throw failure;
-						},
-					},
-				}),
-			});
+			const questions = await attachFailingSelect(session, failure);
 			const outcome = await trigger(session).then(
 				() => ({ rejected: false }),
 				() => ({ rejected: true }),
 			);
-			expect(questions).toBe(1);
+			expect(questions()).toBe(1);
 			expect(outcome).toEqual({ rejected: false });
 			expect(targets).toEqual([]);
 			expect(session.isRunActive).toBe(false);
@@ -232,24 +236,10 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 				status,
 				{ ...status, credentialId: 2, accountId: "acct-b", email: "other@example.com" },
 			]);
-			await attachAcpClient(session, true);
-			let questions = 0;
-			await initializeExtensions(session, {
-				mode: "rpc",
-				reportSendError: () => {},
-				reportRuntimeError: () => {},
-				uiContext: Object.create(session.extensionRunner!.getUIContext(), {
-					select: {
-						value: async () => {
-							questions++;
-							throw failure;
-						},
-					},
-				}),
-			});
+			const questions = await attachFailingSelect(session, failure);
 			await trigger(session);
 			expect(targets.map(target => target.credentialId)).toEqual([1]);
-			expect(questions).toBe(1);
+			expect(questions()).toBe(1);
 			expect(session.agent.state.messages.at(-1)).toMatchObject({
 				role: "assistant",
 				stopReason: "stop",

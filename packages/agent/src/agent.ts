@@ -93,7 +93,6 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 	);
 }
 
-/** Display text never throws or replaces a caught value; ordinary messages stay verbatim. */
 function refusalDisplayMessage(value: unknown, fallback = "Request refused"): string {
 	try {
 		return formatErrorMessage(value);

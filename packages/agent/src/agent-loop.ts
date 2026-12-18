@@ -1382,7 +1382,6 @@ async function runLoopBody(
 	if (!runRefusal) {
 		const refused = new AbortController();
 		const onRefusal = config.onDispatchRefusal;
-		// Only the loop-created record retires with this loop; supplied records keep their owner's lifetime.
 		const fallback = createDispatchRefusalRecord(error => {
 			refused.abort(error);
 			onRefusal?.(error);

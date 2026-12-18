@@ -26,39 +26,6 @@ import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { refusalDisplayRows } from "../../agent/test/helpers";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
-const callbackHarness = useSessionHarness({ anthropic: "test-key", openai: "test-key" });
-
-// Failure mode: reporting think-tool construction failure skips the temporary selection's effort restoration and journal.
-it.each(refusalDisplayRows())(
-	"restores temporary-model effort after a %s think-tool callback failure",
-	async (_label, failure) => {
-		let called = 0;
-		const { session } = callbackHarness.create({
-			settings: { "compaction.enabled": false, externalThinking: true },
-			createThinkTool: async () => {
-				called++;
-				throw failure;
-			},
-		});
-		const target = getBundledModel("openai", "gpt-5");
-		if (!target) throw new Error("Expected external-thinking model fixture");
-		const outcome = await session.setModelTemporary(target, Effort.High).then(
-			() => ({ rejected: false }),
-			() => ({ rejected: true }),
-		);
-		expect(called).toBe(1);
-		expect(outcome).toEqual({ rejected: false });
-		expect(session.thinkingLevel).toBe(Effort.High);
-		expect(session.sessionManager.getEntries()).toContainEqual(
-			expect.objectContaining({
-				type: "model_change",
-				model: "openai/gpt-5",
-				role: TEMPORARY_MODEL_CHANGE_ROLE,
-			}),
-		);
-	},
-);
-
 function anthropic(id: string): Model<Api> {
 	const model = getBundledModel("anthropic", id);
 	if (!model) throw new Error(`Expected anthropic model ${id} to exist`);
@@ -107,6 +74,39 @@ describe("AgentSession model persistence", () => {
 		session = undefined;
 		tempDir.removeSync();
 	});
+
+	const callbackHarness = useSessionHarness({ anthropic: "test-key", openai: "test-key" });
+
+	// Failure mode: reporting think-tool construction failure skips the temporary selection's effort restoration and journal.
+	it.each(refusalDisplayRows())(
+		"restores temporary-model effort after a %s think-tool callback failure",
+		async (_label, failure) => {
+			let called = 0;
+			const { session } = callbackHarness.create({
+				settings: { "compaction.enabled": false, externalThinking: true },
+				createThinkTool: async () => {
+					called++;
+					throw failure;
+				},
+			});
+			const target = getBundledModel("openai", "gpt-5");
+			if (!target) throw new Error("Expected external-thinking model fixture");
+			const outcome = await session.setModelTemporary(target, Effort.High).then(
+				() => ({ rejected: false }),
+				() => ({ rejected: true }),
+			);
+			expect(called).toBe(1);
+			expect(outcome).toEqual({ rejected: false });
+			expect(session.thinkingLevel).toBe(Effort.High);
+			expect(session.sessionManager.getEntries()).toContainEqual(
+				expect.objectContaining({
+					type: "model_change",
+					model: "openai/gpt-5",
+					role: TEMPORARY_MODEL_CHANGE_ROLE,
+				}),
+			);
+		},
+	);
 
 	function routedModel(upstream: string): Model<Api> {
 		const selector = `${GLM}@${upstream}`;

@@ -126,7 +126,6 @@ describe("AsyncJobManager", () => {
 		},
 	);
 
-	// Failure mode: a settle listener's warning skips the owner's later listener after the job has completed.
 	test.each(refusalDisplayRows())(
 		"notifies later job-settle listeners after a %s listener failure",
 		async (_label, failure) => {
@@ -161,14 +160,16 @@ describe("AsyncJobManager", () => {
 		let settled = 0;
 		manager.onDeliverySettled(() => {
 			settled++;
-			// Stop retries only after the owner has observed the completed first attempt.
-			manager.watchJobs([id]);
+			stopDeliveryRetries();
 		});
 		manager.registerDeliverySink("owner", async () => {
 			entered.resolve();
 			await release.promise;
 		});
 		const id = manager.register("task", "delivery job", async () => "done", { ownerId: "owner" });
+		function stopDeliveryRetries() {
+			manager.watchJobs([id]);
+		}
 		try {
 			await manager.waitForAll();
 			await entered.promise;
@@ -183,7 +184,6 @@ describe("AsyncJobManager", () => {
 		}
 	});
 
-	// Failure mode: the first delivery-settle listener's warning skips the owner's later settlement callback.
 	test.each(refusalDisplayRows())(
 		"notifies later delivery-settle listeners after a %s listener failure",
 		async (_label, failure) => {
@@ -212,6 +212,38 @@ describe("AsyncJobManager", () => {
 				expect(manager.getDeliveryState({ ownerId: "owner" }).pendingJobIds).toEqual([]);
 			} finally {
 				release.resolve();
+				await manager.dispose({ timeoutMs: 200 }).catch(() => false);
+			}
+		},
+	);
+
+	test.each(refusalDisplayRows())(
+		"notifies later job-change listeners after a %s listener failure",
+		async (_label, failure) => {
+			const { manager } = recordingManager();
+			let notified = 0;
+			let later = 0;
+			manager.onJobsChanged(() => {
+				if (notified++ === 0) throw failure;
+			});
+			manager.onJobsChanged(() => {
+				later++;
+			});
+			let thrown: unknown;
+			try {
+				manager.register("task", "changing job", async () => "done");
+			} catch (error) {
+				thrown = error;
+			}
+			try {
+				const outcome = await manager.waitForAll().then(
+					() => ({ rejected: false }),
+					() => ({ rejected: true }),
+				);
+				expect(later, "Every job change must reach the later listener").toBe(notified);
+				expect({ thrown, outcome }).toEqual({ thrown: undefined, outcome: { rejected: false } });
+				await manager.drainDeliveries();
+			} finally {
 				await manager.dispose({ timeoutMs: 200 }).catch(() => false);
 			}
 		},

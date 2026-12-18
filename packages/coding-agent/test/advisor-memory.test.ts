@@ -1058,6 +1058,29 @@ describe("advisor memory context", () => {
 		},
 	);
 
+	// Failure mode: an unprintable repair failure escapes the repair catch before it records the memory refusal, so
+	// the prompt fails with the conversion error in place of the refusal.
+	it.each(refusalDisplayRows())("refuses a prompt while memory repair fails with a %s", async (_label, failure) => {
+		tempDir = TempDir.createSync("pi-memory-repair-value-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-REPAIR-VALUE-MEMORY");
+		const { session: advised } = await startAdvised("local");
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("Establish the published memory.");
+		requests.length = 0;
+		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async () => {
+			throw failure;
+		});
+		const outcome = await advised.prompt("Primary request after clear.").then(
+			() => undefined,
+			error => error,
+		);
+		expect(requests).toHaveLength(0);
+		expectMemoryRefusal(outcome, advised);
+	});
+
 	// Failure mode: a queued follow-up refused at delivery goes back to its queue and the settle drain reclaims it at
 	// once, refusing it again and again; or the refused follow-up is lost.
 	it("refuses a queued follow-up once while repair fails, keeps it queued, then delivers it", async () => {
@@ -1172,7 +1195,6 @@ describe("advisor memory context", () => {
 		},
 	);
 
-	// Failure mode: displaying the first stop handler's failure skips later handlers of the terminal refused turn.
 	it.each(refusalDisplayRows())(
 		"keeps a refused turn and its later stop handler after a %s handler failure",
 		async (_label, failure) => {
@@ -3200,9 +3222,6 @@ describe("compaction refusal settlement and display", () => {
 		expect(advised.isCompacting).toBe(false);
 	});
 
-	// Failure mode: a manual_compaction_end subscriber throws an unprintable value during a memory-refused manual
-	// compaction; #emit's catch converts it with String() and throws, replacing the refusal, skipping later
-	// subscribers and aborting the finally block before isCompacting and agent reconnect finish.
 	it.each(refusalDisplayRows())(
 		"keeps a memory-refused manual compaction's refusal, later subscriber and cleanup when a %s subscriber throws",
 		async (_label, failure) => {
@@ -3278,12 +3297,6 @@ describe("compaction refusal settlement and display", () => {
 			const speculationStarted = testHold();
 			const captured = configureMaintenance(host => ({
 				...host,
-				prepareMemoryRequest: async (signal, onRefusal) => {
-					const ready = await host.prepareMemoryRequest(signal, onRefusal);
-					return () => {
-						ready();
-					};
-				},
 				sideStreamFn: async (requestModel, context, options) => {
 					await speculationStarted.wait();
 					return host.sideStreamFn(requestModel, context, options);

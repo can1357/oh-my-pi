@@ -170,7 +170,6 @@ describe("AgentSession.switchSession", () => {
 				.switchSession(targetFile, {
 					onCwdChange: async () => {
 						if (++changes === 1) {
-							// This command captures the switch's pending destination; only finishSessionTransition releases it.
 							void session.executeBash("rollback-owned-command").then(
 								() => {
 									bashFinished = true;
@@ -189,13 +188,12 @@ describe("AgentSession.switchSession", () => {
 					result => ({ result, error: undefined }),
 					(error: unknown) => ({ result: undefined, error }),
 				);
-			// Check the released lease before finishing bash: its ordinary journal append may claim it again.
-			const disposed = session.isDisposed;
-			const leased = isSessionLeaseHeld(originalId);
+			const disposedBeforeBashFinishes = session.isDisposed;
+			const leasedBeforeBashFinishes = isSessionLeaseHeld(originalId);
 			release.resolve();
 			await afterQueuedJobs();
-			expect(disposed, "A failed cwd rollback must begin disposal").toBe(true);
-			expect(leased, "A failed cwd rollback must release the outgoing session claim").toBe(false);
+			expect(disposedBeforeBashFinishes, "A failed cwd rollback must begin disposal").toBe(true);
+			expect(leasedBeforeBashFinishes, "A failed cwd rollback must release the outgoing session claim").toBe(false);
 			expect(bashFinished, "A failed cwd rollback must settle the pending bash destination").toBe(true);
 			expect(bashError).toBeUndefined();
 			expect(changes).toBe(2);

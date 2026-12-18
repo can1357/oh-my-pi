@@ -15,7 +15,6 @@ import type { HandedOffJob } from "../session/agent-session-types";
 import { yieldQueueStaleMessage } from "../session/yield-queue";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
-/** Text for job state and delivery retries, even when outside code throws an unprintable value. */
 function jobFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);
@@ -685,10 +684,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			try {
 				listener(jobId);
 			} catch (error) {
-				logger.warn("Async job change listener failed", {
-					jobId,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				logger.warn("Async job change listener failed", { jobId, error });
 			}
 		}
 	}

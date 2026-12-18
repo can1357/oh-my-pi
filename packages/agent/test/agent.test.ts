@@ -55,24 +55,6 @@ type ValueTool = AgentTool<typeof valueSchema, { value: string }>;
 
 afterEach(() => vi.restoreAllMocks());
 
-// Preservation control: the core subscriber catch already logs the raw failure at the frozen head.
-it.each(refusalDisplayRows())(
-	"notifies later Agent subscribers after a %s subscriber failure",
-	async (_label, failure) => {
-		const { agent } = mockAgent([{ content: ["subscriber survived"] }]);
-		agent.subscribe(() => {
-			throw failure;
-		});
-		const events = record(agent);
-		await agent.prompt("Notify subscribers.");
-		expect(events.at(-1)?.type).toBe("agent_end");
-		expect(lastAssistant(agent)).toMatchObject({
-			content: [{ type: "text", text: "subscriber survived" }],
-			stopReason: "stop",
-		});
-	},
-);
-
 /** Tool answering `name:value`; `onExecute` observes each call first. */
 function valueTool(name: string, onExecute?: (value: string) => void, extra: Partial<ValueTool> = {}): ValueTool {
 	return {
@@ -269,6 +251,23 @@ function steering(attribution: "agent" | "user", customType?: string): AgentMess
 }
 
 describe("Agent", () => {
+	it.each(refusalDisplayRows())(
+		"notifies later Agent subscribers after a %s subscriber failure",
+		async (_label, failure) => {
+			const { agent } = mockAgent([{ content: ["subscriber survived"] }]);
+			agent.subscribe(() => {
+				throw failure;
+			});
+			const events = record(agent);
+			await agent.prompt("Notify subscribers.");
+			expect(events.at(-1)?.type).toBe("agent_end");
+			expect(lastAssistant(agent)).toMatchObject({
+				content: [{ type: "text", text: "subscriber survived" }],
+				stopReason: "stop",
+			});
+		},
+	);
+
 	it.each([
 		{
 			label: "agent-authored steering as a parent steering message",
@@ -919,13 +918,10 @@ describe("Agent", () => {
 					sanitizeToolText: text => text.replaceAll("original refusal", "MASKED"),
 				},
 			);
-			const outcome = await agent.prompt("Transform this result.").then(
-				() => ({ rejected: false }),
-				() => ({ rejected: true }),
-			);
+			const outcome = await settleOutcome(agent.prompt("Transform this result."));
 			// The buffered result must still reach the transcript after the catch.
 			expect(await transformed).toMatchObject({ result: { content: [{ type: "text", text: "reserved result" }] } });
-			expect(outcome).toEqual({ rejected: false });
+			expect(outcome.rejected).toBe(false);
 			expect(toolResults(agent)).toMatchObject([
 				{ toolCallId: call.id, content: [{ type: "text", text: "reserved result" }] },
 			]);

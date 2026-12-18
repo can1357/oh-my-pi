@@ -168,3 +168,98 @@ for (const stage of ["stale check", "build"] as const) {
 		},
 	);
 }
+
+// Failure mode: an unprintable idle injection failure escapes the catch before the delivered receipts reject.
+test.each(refusalDisplayRows())(
+	"rejects delivered receipts after a %s idle injection failure",
+	async (_label, failure) => {
+		const queue = new YieldQueue({
+			isStreaming: () => true,
+			injectIdle: async () => {
+				throw failure;
+			},
+			scheduleIdleFlush: () => {},
+		});
+		queue.register<AsyncEntry>("async-result", { build: buildAsyncMessage });
+		const receipt = queue
+			.enqueueWithReceipt<AsyncEntry>("async-result", { jobId: "idle", result: "idle batch" })
+			.then(
+				() => ({ error: undefined }),
+				(error: unknown) => ({ error }),
+			);
+		const flushed = queue.flush("idle").then(
+			() => ({ rejected: false }),
+			() => ({ rejected: true }),
+		);
+		const settled = await Promise.race([receipt, afterQueuedJobs().then(() => ({ error: undefined }))]);
+		expect(settled.error, "The delivered entry's receipt must reject with an Error").toBeInstanceOf(Error);
+		if (failure instanceof Error) expect(settled.error).toBe(failure);
+		expect(await flushed).toEqual({ rejected: false });
+	},
+);
+
+// Failure mode: an unprintable streaming injection failure escapes the catch before its receipts reject, and the
+// flush never reaches the later batches.
+test.each(refusalDisplayRows())(
+	"rejects receipts and keeps later batches after a %s streaming injection failure",
+	async (_label, failure) => {
+		const injected: AgentMessage[] = [];
+		let injections = 0;
+		const queue = new YieldQueue({
+			isStreaming: () => true,
+			injectStreaming: message => {
+				if (injections++ === 0) throw failure;
+				injected.push(message);
+			},
+			injectIdle: async () => {},
+			scheduleIdleFlush: () => {},
+		});
+		queue.register<AsyncEntry>("failing", { build: buildAsyncMessage });
+		queue.register<AsyncEntry>("later", { build: buildAsyncMessage });
+		const receipt = queue
+			.enqueueWithReceipt<AsyncEntry>("failing", { jobId: "failing", result: "failing batch" })
+			.then(
+				() => ({ error: undefined }),
+				(error: unknown) => ({ error }),
+			);
+		const later = queue.enqueueWithReceipt<AsyncEntry>("later", { jobId: "later", result: "later batch" });
+		const flushed = queue.flush("streaming").then(
+			() => ({ rejected: false }),
+			() => ({ rejected: true }),
+		);
+		const settled = await Promise.race([receipt, afterQueuedJobs().then(() => ({ error: undefined }))]);
+		expect(settled.error, "The failed injection's receipts must reject with an Error").toBeInstanceOf(Error);
+		if (failure instanceof Error) expect(settled.error).toBe(failure);
+		expect(await flushed).toEqual({ rejected: false });
+		expect(injected).toMatchObject([{ content: "later batch" }]);
+		await later;
+	},
+);
+
+// Failure mode: an unprintable scheduling failure escapes enqueue after it stored the entry, so its caller never
+// gets the receipt.
+test.each(refusalDisplayRows())(
+	"returns a deliverable receipt after a %s idle-flush scheduling failure",
+	async (_label, failure) => {
+		const queue = new YieldQueue({
+			isStreaming: () => false,
+			injectIdle: async () => {},
+			scheduleIdleFlush: () => {
+				throw failure;
+			},
+		});
+		queue.register<AsyncEntry>("async-result", { build: buildAsyncMessage });
+		let receipt: Promise<void> | undefined;
+		let thrown: unknown;
+		try {
+			receipt = queue.enqueueWithReceipt<AsyncEntry>("async-result", { jobId: "queued", result: "queued batch" });
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown, "Enqueue must return the stored entry's receipt").toBeUndefined();
+		const delivery = queue.takeIdle();
+		expect(delivery.messages).toMatchObject([{ content: "queued batch" }]);
+		delivery.commit();
+		await receipt;
+	},
+);
