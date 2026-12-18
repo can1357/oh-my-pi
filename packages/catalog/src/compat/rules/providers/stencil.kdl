@@ -17,8 +17,10 @@ provider "stencil" {
 		env "STENCIL_CLOUD_URL"
 	}
 	dynamic-models-authoritative #true
-	// A vendor's pay-as-you-go prices are not prices for the pass.
+	// The roster's `listPrice` is the only list price for the pass; no same-id fills.
 	skip-cross-provider-reference-fills #true
+	// The pass includes every model: costs are list prices, shown struck through.
+	pricing-status "included"
 	use-model-names-in-picker #true
 	// The roster's `contextWindow` is what Cloud admits for the pass.
 	context-window-authoritative #true
@@ -26,104 +28,104 @@ provider "stencil" {
 	// and Chat Completions; `providers.stencilDeltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
 
-	// Public fallback for cold starts. Cloud reports pass usage in pool windows,
-	// not per-token prices. Live /v1/models replaces the chat roster.
+	// Public fallback for cold starts; costs mirror Cloud's primary-route list
+	// prices. Live /v1/models replaces the chat roster.
 	seed api="openai-responses" base-url="https://cloud.stencil.so/v1" {
 		model "google/gemini-4-neon" name="Gemini 4 Neon" api="openai-completions" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=3 output=15 cache-read=0.15 cache-write=3.75
 			limits context=1048576 max-tokens=262144
 			supports-tools #true
 		}
 		model "google/gemini-4-carbon" name="Gemini 4 Carbon" api="openai-completions" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=4 output=20 cache-read=0.2 cache-write=5
 			limits context=1048576 max-tokens=262144
 			supports-tools #true
 		}
 		model "google/gemini-4-hydrogen" name="Gemini 4 Hydrogen" api="openai-completions" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=1.5 output=7.5 cache-read=0.075 cache-write=1.875
 			limits context=1048576 max-tokens=262144
 			supports-tools #true
 		}
 		model "deepseek/deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" api="openai-completions" {
 			reasoning #true
 			input "text"
-			cost input=0 output=0 cache-read=0 cache-write=0
-			limits context=131072 max-tokens=131072
+			cost input=0.15 output=0.6 cache-read=0.003 cache-write=0
+			limits context=1048576 max-tokens=384000
 			supports-tools #true
 		}
 		model "anthropic/claude-opus-5-5" name="Claude Opus 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=4 output=20 cache-read=0.2 cache-write=5
 			limits context=1000000 max-tokens=128000
 			supports-tools #true
 		}
 		model "anthropic/claude-fable-5-2" name="Claude Fable 5.2" api="anthropic-messages" base-url="https://cloud.stencil.so" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=8 output=40 cache-read=0.2 cache-write=10
 			limits context=1000000 max-tokens=128000
 			supports-tools #true
 		}
 		model "anthropic/claude-sonnet-5-5" name="Claude Sonnet 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=2 output=10 cache-read=0.1 cache-write=2.5
 			limits context=1000000 max-tokens=128000
 			supports-tools #true
 		}
 		model "anthropic/claude-haiku-5-5" name="Claude Haiku 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=0.1 output=0.5 cache-read=0.01 cache-write=0.125
 			limits context=1000000 max-tokens=128000
 			supports-tools #true
 		}
 		model "openai/gpt-6.3-astra" name="GPT-6.3 Astra" {
 			reasoning #true
 			input "text" "image" "audio"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=8 output=40 cache-read=0.4 cache-write=10
 			limits context=1050000 max-tokens=128000
 			supports-tools #true
 		}
 		model "openai/gpt-6.2-astra" name="GPT-6.2 Astra" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=8 output=40 cache-read=0.4 cache-write=10
 			limits context=1050000 max-tokens=128000
 			supports-tools #true
 		}
 		model "openai/gpt-6-astra" name="GPT-6 Astra" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=10 output=50 cache-read=1 cache-write=12.5
 			limits context=1050000 max-tokens=128000
 			supports-tools #true
 		}
 		model "openai/gpt-6.2-sol" name="GPT-6.2 Sol" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=2 output=10 cache-read=0.1 cache-write=2.5
 			limits context=1050000 max-tokens=128000
 			supports-tools #true
 		}
 		model "openai/gpt-6.1-terra" name="GPT-6.1 Terra" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=1 output=5 cache-read=0.05 cache-write=1.25
 			limits context=1050000 max-tokens=128000
 			supports-tools #true
 		}
 		model "openai/gpt-6-luna" name="GPT-6 Luna" {
 			reasoning #true
 			input "text" "image"
-			cost input=0 output=0 cache-read=0 cache-write=0
+			cost input=0.1 output=0.5 cache-read=0.01 cache-write=0.125
 			limits context=1050000 max-tokens=128000
 			supports-tools #true
 		}
