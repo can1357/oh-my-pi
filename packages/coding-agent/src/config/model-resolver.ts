@@ -134,16 +134,14 @@ export interface ScopedModel {
 }
 
 function matchingGlobModels(pattern: string, availableModels: readonly Model<Api>[]): Model<Api>[] {
-	// Provider wildcard fast path: `provider/*` matches every model of a single provider
-	// without globbing; preserves exact matching for nested ids such as
-	// `openrouter/~typesafe/jev-latest`; a bare `*` keeps full-glob behavior.
-	const providerOnly = /^([a-z0-9][a-z0-9._-]*)\/\*$/i.exec(pattern);
-	if (providerOnly) {
-		const provider = providerOnly[1].toLowerCase();
-		return availableModels.filter(model => model.provider.toLowerCase() === provider);
-	}
-	const glob = new Bun.Glob(pattern.toLowerCase());
+	const lowered = pattern.toLowerCase();
+	// A glob `*` stops at `/`, so `provider/*` alone would miss slashful ids such as
+	// `openrouter/openai/gpt-4o`: it also takes every model of that provider. The glob
+	// still runs, so `openai/*` keeps matching bare ids like OpenRouter's `openai/gpt-4o`.
+	const provider = /^([a-z0-9][a-z0-9._-]*)\/\*$/.exec(lowered)?.[1];
+	const glob = new Bun.Glob(lowered);
 	return availableModels.filter(model => {
+		if (provider !== undefined && model.provider.toLowerCase() === provider) return true;
 		const fullId = `${model.provider}/${model.id}`;
 		return glob.match(fullId.toLowerCase()) || glob.match(model.id.toLowerCase());
 	});

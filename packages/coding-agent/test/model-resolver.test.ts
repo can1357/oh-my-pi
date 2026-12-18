@@ -1349,6 +1349,12 @@ describe("filterAvailableModelsByEnabledPatterns", () => {
 			[QWEN, "openrouter/openai/gpt-4o:extended", "openrouter/z-ai/glm-4.7", "openrouter/deepseek/deepseek-v4-pro"],
 		],
 		["provider wildcard does not match other providers", mockModels, ["openai/*"], ["openai/gpt-4o"]],
+		[
+			"provider-shaped glob still matches a gateway's bare slashful id",
+			openRouterModels,
+			["openai/*"],
+			["openrouter/openai/gpt-4o:extended"],
+		],
 		["evaluates globs against the bare model id", mockModels, ["claude-*"], [SONNET]],
 		["preserves literal :max in globs", maxSuffixModels, ["nanogpt/*:max"], ["nanogpt/coding-router:max"]],
 		["combines glob and exact patterns", mockModels, ["anthropic/*", "openai/gpt-4o"], [SONNET, "openai/gpt-4o"]],
