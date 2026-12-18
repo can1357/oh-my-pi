@@ -35,6 +35,7 @@
 - `bash` and `eval` now honor `tools.artifactSpillThreshold`, `tools.artifactTailBytes` and `tools.artifactTailLines` for their inline output; previously it stayed near 50 KB regardless ([#23172](https://github.com/can1357/oh-my-pi/issues/23172))
 - Resuming or switching to a session recorded under a symlink spelling of the same directory (e.g. `/tmp/x` vs `/private/tmp/x`) no longer rejects the switch or adopts the recorded spelling, so a second ACP `session/load`/`session/resume` with that cwd keeps working ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), ported from [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria))
 - Fixed `omp auth-broker serve` rejecting every client with 401 when two brokers started for the first time at the same moment; concurrent first runs of the auth broker and auth gateway now share one bearer token ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
+- Kept custom gateway credentials out of public Spotlight requests ([#21822](https://github.com/can1357/oh-my-pi/pull/21822) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.8.2] - 2026-12-18
 
@@ -909,7 +910,6 @@
 - Sessions launched with flags are resumed again after a Rex restart: the OSC 7577 resume report puts `--restore` right after the command ([#21769](https://github.com/can1357/oh-my-pi/issues/21769), [#21787](https://github.com/can1357/oh-my-pi/pull/21787) by [@koeria](https://github.com/koeria))
 - A kept-alive subagent restarted by an advisor now delivers its revised result to the parent when it consumed a parent steer ([#21768](https://github.com/can1357/oh-my-pi/issues/21768), [#21806](https://github.com/can1357/oh-my-pi/pull/21806) by [@koeria](https://github.com/koeria))
 - A new session whose memory context reset fails (Mnemopi, Hindsight) keeps answering prompts instead of going silent ([#21762](https://github.com/can1357/oh-my-pi/pull/21762) by [@sjawhar](https://github.com/sjawhar))
-- Kept custom gateway credentials out of public Spotlight requests ([#21822](https://github.com/can1357/oh-my-pi/pull/21822) by [@jchanghong023](https://github.com/jchanghong023)).
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `computer` results repeating the macOS secure-input note on every run while a password field kept focus; it now comes in full with the first run after secure input turns on or its holder changes, and later runs while it holds carry a one-line reminder ([#21667](https://github.com/can1357/oh-my-pi/pull/21667) by [@will-bogusz](https://github.com/will-bogusz))

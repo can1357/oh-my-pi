@@ -13,9 +13,14 @@ export function readSpotlightCloudApiKey(): string | undefined {
 }
 
 /** True when the configured Stencil issuer is the fixed public Cloud issuer. */
-export function isPublicStencilIssuer(): boolean {
-	const issuer = Bun.env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
+export function isPublicStencilIssuer(env: Record<string, string | undefined> = Bun.env): boolean {
+	const issuer = env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
 	return !issuer || issuer === STENCIL_ISSUER;
+}
+
+/** Whether `token` is a JWT issued by the fixed public Stencil issuer. */
+export function isPublicStencilAccessToken(token: string): boolean {
+	return decodeJwtPayload(token)?.iss?.replace(/\/+$/, "") === STENCIL_ISSUER;
 }
 
 /** Public-issuer Spotlight OAuth only: the selector filters stored rows by issuer before any
@@ -38,7 +43,6 @@ export async function resolveSpotlightCloudOAuth(
 		if (error instanceof AIError.OAuthRefreshUnavailableError) return undefined;
 		throw error;
 	}
-	const tokenIssuer = oauth && decodeJwtPayload(oauth.accessToken)?.iss;
-	if (tokenIssuer === STENCIL_ISSUER || tokenIssuer === `${STENCIL_ISSUER}/`) return oauth;
+	if (oauth && isPublicStencilAccessToken(oauth.accessToken)) return oauth;
 	return undefined;
 }

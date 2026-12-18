@@ -1,4 +1,5 @@
 import {
+	isPublicStencilAccessToken,
 	isPublicStencilIssuer,
 	readSpotlightCloudApiKey,
 	resolveSpotlightCloudOAuth,
@@ -22,7 +23,22 @@ export type StencilAuthPeek = { status: "present"; token?: string } | { status: 
 export function peekStencilAuth(
 	authStorage?: AuthStorage,
 	env: Record<string, string | undefined> = process.env,
+	scope: StencilCredentialScope = "generic",
 ): StencilAuthPeek {
+	if (scope === "spotlight-cloud") {
+		const cloudKey = env[SPOTLIGHT_CLOUD_KEY_ENV]?.trim();
+		if (cloudKey) return { status: "present", token: cloudKey };
+		if (authStorage) {
+			const cred = authStorage.credentials.get(STREAM_AUTH_PROVIDER);
+			if (cred?.type === "oauth" && isPublicStencilAccessToken(cred.access))
+				return { status: "present", token: cred.access };
+		}
+		if (!isPublicStencilIssuer(env)) return { status: "missing" };
+		const tern = ternStencilTokenState(env);
+		if (tern.state === "token" && isPublicStencilAccessToken(tern.token)) return { status: "present", token: tern.token };
+		if (tern.state === "unknown") return { status: "unknown" };
+		return { status: "missing" };
+	}
 	const fromEnv = env[STREAM_AUTH_ENV]?.trim();
 	if (fromEnv) return { status: "present", token: fromEnv };
 	if (authStorage) {
@@ -40,7 +56,7 @@ export function peekStencilAuth(
 }
 
 /** Which endpoint family a {@link StencilCredential} may be spent on. */
-type StencilCredentialScope = "generic" | "spotlight-cloud" | "spotlight-gateway";
+export type StencilCredentialScope = "generic" | "spotlight-cloud" | "spotlight-gateway";
 
 /**
  * Bearer credential presented to Stencil services (`omp stream`, `omp clip`,
@@ -92,7 +108,9 @@ export class StencilCredential {
 			if (key) return key;
 			const oauth = await resolveSpotlightCloudOAuth(await this.#openStorage());
 			if (oauth) return oauth.accessToken;
-			return isPublicStencilIssuer() ? await ternStencilToken() : null;
+			if (!isPublicStencilIssuer()) return null;
+			const tern = await ternStencilToken();
+			return tern && isPublicStencilAccessToken(tern) ? tern : null;
 		}
 		const fromEnv = process.env[STREAM_AUTH_ENV]?.trim();
 		if (fromEnv) return fromEnv;

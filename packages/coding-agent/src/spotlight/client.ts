@@ -12,8 +12,14 @@ import type { SpotlightThinking } from "./types";
 const ACCESS_TIMEOUT_MS = 5_000;
 /** Retry inconclusive access checks at most once per minute across sessions and processes. */
 const ACCESS_RETRY_MS = 60_000;
+/** The credential scope `url` may be spent on: the public Cloud host (any scheme or trailing root dot) vs any gateway. */
+export function spotlightCredentialScope(url: string): "spotlight-cloud" | "spotlight-gateway" {
+	if (!URL.canParse(url)) return "spotlight-gateway";
+	const host = new URL(url).hostname.replace(/\.$/, "");
+	return host === new URL(stencilCloudUrl("/v1/spotlight")).hostname ? "spotlight-cloud" : "spotlight-gateway";
+}
+
 /** How long a refusal of the account (403 `waitlisted`/`forbidden`, or a 402) stands before it asks again. */
-const SPOTLIGHT_CLOUD_ORIGIN = new URL(stencilCloudUrl("/v1/spotlight")).origin;
 export const DENIED_BACKOFF_MS = 6 * 60 * 60_000;
 /** How long a 200 stands for a credential without an expiry (an API key); a login token's stands until it expires. */
 const GRANTED_TTL_MS = 6 * 60 * 60_000;
@@ -273,10 +279,10 @@ export class SpotlightClient {
 		this.url = options.url || stencilCloudUrl("/v1/spotlight");
 		this.model = options.model || STENCIL_SPOTLIGHT_MODELS[0];
 		this.#timeoutMs = options.timeoutMs;
-		this.#cloud = URL.canParse(this.url) && new URL(this.url).origin === SPOTLIGHT_CLOUD_ORIGIN;
+		this.#cloud = spotlightCredentialScope(this.url) === "spotlight-cloud";
 		const scope = this.#cloud ? "spotlight-cloud" : "spotlight-gateway";
 		this.#credential = (options.credential ?? new StencilCredential(undefined, scope)).forScope(scope);
-		this.#ownsCredential = options.credential === undefined;
+		this.#ownsCredential = this.#credential !== options.credential;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);
 		this.#sessionId = options.sessionId;

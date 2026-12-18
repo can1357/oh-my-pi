@@ -398,7 +398,7 @@ describe("Spotlight request transport", () => {
 	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
 		const url = "http://spotlight.test/v1/spotlight";
 		const settings = Settings.isolated({ "spotlight.url": url, ...(model && { "spotlight.model": model }) });
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch((input, init) => {
@@ -434,7 +434,7 @@ describe("Spotlight request transport", () => {
 
 	it("names omp and the live session on each ranking, and no session outside one", async () => {
 		const sent: Headers[] = [];
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		let sessionId: string | undefined = "session-1";
 		const client = new SpotlightClient({
@@ -556,7 +556,7 @@ describe("spotlight access verdicts in agent.db", () => {
 		fetchImpl: typeof fetch,
 		probeLockPath?: string,
 	) => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue(token);
 		return new SpotlightClient({ url, timeoutMs: 2_000, credential, fetch: fetchImpl, storage, probeLockPath });
 	};
