@@ -81,6 +81,10 @@ export interface ArtifactManagerApi {
 	/** Absent for third-party writers that cannot promise a safe move. */
 	readonly projectMoveWriter?: ProjectMoveWriter;
 	adoptProjectPaths?(paths: readonly ProjectPathMove[]): void;
+	/** Called when `adoptContinuation` moves the owning session's directory. */
+	onContinuation?(listener: () => void): () => void;
+	/** Re-root a child journal path under an earlier session directory onto the active one. */
+	rebaseContinuationFile?(file: string): string;
 	/** The `local://` root spills live in; may not exist until the first spill is saved. */
 	readonly dir: string;
 	/**
@@ -135,6 +139,8 @@ export class ArtifactManager implements ArtifactManagerApi {
 	#sessionDir: string | null;
 	#initPromise: Promise<void> | null = null;
 	#ready: Promise<void> | undefined;
+	readonly #continuationListeners = new Set<() => void>();
+	readonly #continuationMoves: ProjectPathMove[] = [];
 
 	/**
 	 * @param dir The `local://` root that holds spill files. Created lazily on first save.
@@ -165,10 +171,27 @@ export class ArtifactManager implements ArtifactManagerApi {
 	}
 
 	adoptContinuation(dir: string, sessionDir: string | null, ready: Promise<void>): void {
+		const previous = this.#sessionDir;
 		this.#dir = dir;
 		this.#sessionDir = sessionDir;
 		this.#ready = ready;
 		this.#initPromise = null;
+		if (previous !== null && sessionDir !== null && previous !== sessionDir) {
+			this.#continuationMoves.push({ from: previous, to: sessionDir });
+			for (const listener of this.#continuationListeners) listener();
+		}
+	}
+
+	onContinuation(listener: () => void): () => void {
+		this.#continuationListeners.add(listener);
+		return () => {
+			this.#continuationListeners.delete(listener);
+		};
+	}
+
+	rebaseContinuationFile(file: string): string {
+		for (const move of this.#continuationMoves) file = remapMovePath(file, [move]);
+		return file;
 	}
 
 	recordChange(input: ChangeInput): void {

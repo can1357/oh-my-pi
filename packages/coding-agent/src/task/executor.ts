@@ -5326,7 +5326,9 @@ function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Mod
 function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 	return async expectedAgentRef => {
 		const { id } = capture.spec.prompt;
-		const reopened = await SessionManager.open(capture.sessionFile, undefined, capture.sessionStorage, {
+		const openFile =
+			capture.parentArtifactManager?.rebaseContinuationFile?.(capture.sessionFile) ?? capture.sessionFile;
+		const reopened = await SessionManager.open(openFile, undefined, capture.sessionStorage, {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
@@ -5340,6 +5342,15 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		if (capture.parentArtifactManager) {
 			reopened.adoptArtifactManager(capture.parentArtifactManager);
 		}
+		const followRevivedLocation = (): void => {
+			const live = reopened.getSessionFile();
+			if (!live) return;
+			capture.sessionFile = live;
+			capture.wake.sessionFile = live;
+			if (expectedAgentRef.sessionFile !== live) expectedAgentRef.sessionFile = live;
+		};
+		followRevivedLocation();
+		reopened.onLocationChanged(followRevivedLocation);
 		// The stash died with the parked manager: hand the pending, never-promoted
 		// family candidate to the fresh one so the first eligible request after
 		// revival still finds and persists it.
@@ -5569,7 +5580,8 @@ async function runSubprocessOnThisThread({ options, resultRoot }: SubagentRunReq
 		? { dir: options.artifactsDir, parent: resultRoot === "parent" ? options.parentArtifactManager : undefined }
 		: undefined;
 	if (options.artifactsDir) {
-		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
+		const captured = path.join(options.artifactsDir, `${id}.jsonl`);
+		subtaskSessionFile = options.parentArtifactManager?.rebaseContinuationFile?.(captured) ?? captured;
 	}
 
 	const settings = options.settings ?? Settings.isolated();
@@ -5659,7 +5671,7 @@ async function runSubprocessOnThisThread({ options, resultRoot }: SubagentRunReq
 		(toolNames === undefined || toolNames.includes("write"));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
-	const sessionFile = subtaskSessionFile ?? null;
+	let sessionFile: string | null = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
 		: agent.spawns === undefined
@@ -5707,6 +5719,7 @@ async function runSubprocessOnThisThread({ options, resultRoot }: SubagentRunReq
 	let releaseIrcWakes: (() => void) | undefined;
 	let registryAbortUnsubscribe: (() => void) | null = null;
 	let reviveSession: AgentReviver | null = null;
+	let reviveCapture: WarmReviveCapture | undefined;
 	const wakeOptions: IrcWakeTurnMonitorOptions = {
 		id,
 		index,
@@ -6197,6 +6210,16 @@ async function runSubprocessOnThisThread({ options, resultRoot }: SubagentRunReq
 			if (options.parentArtifactManager) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
+			const followJournalLocation = (): void => {
+				const live = sessionManager.getSessionFile();
+				if (!live) return;
+				sessionFile = live;
+				subtaskSessionFile = live;
+				wakeOptions.sessionFile = live;
+				if (reviveCapture) reviveCapture.sessionFile = live;
+			};
+			followJournalLocation();
+			sessionManager.onLocationChanged(followJournalLocation);
 			sessionOpenedAt = performance.now();
 			await refreshSubagentIrcRoot(sessionSpec.prompt, sessionManager, sessionFile);
 
@@ -6316,7 +6339,7 @@ async function runSubprocessOnThisThread({ options, resultRoot }: SubagentRunReq
 			// subagent to commit its own todo list before the hand-off.
 			const isParentOwnedTool = (name: string): boolean => !prewalk && name === "todo";
 			if (sessionFile !== null) {
-				const reviveCapture: WarmReviveCapture = {
+				const liveCapture: WarmReviveCapture = {
 					sessionFile,
 					driver,
 					sessionStorage: sessionManager.getStorage(),
@@ -6330,11 +6353,12 @@ async function runSubprocessOnThisThread({ options, resultRoot }: SubagentRunReq
 					agentName: agent.name,
 					pendingCacheCandidate: undefined,
 				};
-				trackSubagentSettings(session, reviveCapture);
-				trackSubagentPendingCandidate(session, reviveCapture);
+				reviveCapture = liveCapture;
+				trackSubagentSettings(session, liveCapture);
+				trackSubagentPendingCandidate(session, liveCapture);
 				trackSubagentIrcRoster(session, sessionSpec.prompt);
-				trackSubagentSkillVisibility(session, reviveCapture);
-				reviveSession = createWarmSubagentReviver(reviveCapture);
+				trackSubagentSkillVisibility(session, liveCapture);
+				reviveSession = createWarmSubagentReviver(liveCapture);
 			}
 
 			// Emit lifecycle start event

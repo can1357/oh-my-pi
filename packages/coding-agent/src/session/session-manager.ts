@@ -1642,6 +1642,7 @@ export class SessionManager {
 
 	#artifactManager: ArtifactManager | null = null;
 	#adoptedArtifactManager: ArtifactManagerApi | null = null;
+	#adoptedContinuationUnsubscribe: (() => void) | undefined;
 	#projectLocation = new ProjectLocation();
 	readonly #snapshotResources = new WeakMap<
 		SessionManagerStateSnapshot,
@@ -3523,7 +3524,7 @@ export class SessionManager {
 		this.#turnOutputBaseline = 0;
 		this.#turnEvalOutput = 0;
 		this.#artifactManager = null;
-		this.#adoptedArtifactManager = null;
+		this.#setAdoptedArtifactManager(null);
 
 		if (this.#persist) {
 			this.#sessionFile =
@@ -3770,7 +3771,7 @@ export class SessionManager {
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
-		if (options?.persist !== false) clone.#adoptedArtifactManager = this.#adoptedArtifactManager;
+		if (options?.persist !== false) clone.#setAdoptedArtifactManager(this.#adoptedArtifactManager);
 		if (persist && this.#pendingArtifactCopy && this.#pendingArtifactCopy.sessionFile === this.#sessionFile) {
 			const { sessionFile, done } = this.#pendingArtifactCopy;
 			const inherited = { sessionFile, done, hops: new Map<string, ArtifactCopyHop>(), inherited: true };
@@ -3835,7 +3836,7 @@ export class SessionManager {
 				this.#artifactManager.adoptContinuation(root, sessionDir, ready ?? Promise.resolve());
 			else this.#artifactManager = new ArtifactManager(root, sessionDir, ready);
 		}
-		this.#adoptedArtifactManager = artifacts?.adopted ?? null;
+		this.#setAdoptedArtifactManager(artifacts?.adopted ?? null);
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 	}
@@ -5071,6 +5072,8 @@ export class SessionManager {
 		if (this.#released) return;
 		this.#released = true;
 		this.#diskEpoch++;
+		this.#adoptedContinuationUnsubscribe?.();
+		this.#adoptedContinuationUnsubscribe = undefined;
 	}
 
 	/**
@@ -5378,8 +5381,64 @@ export class SessionManager {
 		return artifactsDirectoryFor(this.#sessionFile);
 	}
 
-	adoptArtifactManager(manager: ArtifactManagerApi): void {
+	#childJournalOrigins?: Map<string, { ino: bigint; dev: bigint; size: number; mtimeNs: bigint }>;
+
+	#setAdoptedArtifactManager(manager: ArtifactManagerApi | null): void {
+		this.#adoptedContinuationUnsubscribe?.();
+		this.#adoptedContinuationUnsubscribe = undefined;
+		if (this.#adoptedArtifactManager !== manager) this.#childJournalOrigins = undefined;
 		this.#adoptedArtifactManager = manager;
+		if (!manager?.onContinuation || !this.#persist) return;
+		const follow = () => this.#rebaseAdoptedJournal(manager);
+		this.#adoptedContinuationUnsubscribe = manager.onContinuation(follow);
+		follow();
+	}
+
+	adoptArtifactManager(manager: ArtifactManagerApi): void {
+		this.#setAdoptedArtifactManager(manager);
+	}
+
+	#rebaseAdoptedJournal(manager: ArtifactManagerApi): void {
+		const previous = this.#sessionFile;
+		if (!previous || this.#released || this.#sessionFileRelocating || !(this.#storage instanceof FileSessionStorage))
+			return;
+		const next = manager.rebaseContinuationFile?.(previous);
+		if (!next || next === previous || !this.#sessionClaim?.release) return;
+		try {
+			this.verifyProjectJournal([]);
+			this.#assertMoveSourceCurrent(previous);
+			const source = this.#journalIdentity(previous);
+			const origin = this.#childJournalOrigins?.get(next);
+			fs.mkdirSync(path.dirname(next), { recursive: true });
+			this.#updateOwner(next, this.#cwd, this.#additionalDirectories);
+			try {
+				this.#closeWriterEventually();
+				if (source && origin) {
+					this.#storage.writeTextSync(next, this.#storage.readTextSync(previous), {
+						expectedIdentity: origin,
+						expectedSize: origin.size,
+						commitGuard: () => this.#journalIdentity(next)?.mtimeNs === origin.mtimeNs,
+					});
+				} else if (source) {
+					fs.copyFileSync(previous, next, fs.constants.COPYFILE_EXCL);
+				}
+			} catch (error) {
+				this.#updateOwner(previous, this.#cwd, this.#additionalDirectories);
+				throw error;
+			}
+			if (source) (this.#childJournalOrigins ??= new Map()).set(previous, source);
+			this.#childJournalOrigins?.delete(next);
+			this.#sessionFile = next;
+			this.#landedRewrite = undefined;
+			this.#recordJournalBaseline(next);
+			this.#notifyLocationListeners();
+		} catch (error) {
+			logger.warn("Failed to transfer child journal to continuation", {
+				previous,
+				next,
+				error: toError(error).message,
+			});
+		}
 	}
 
 	getArtifactManager(): ArtifactManagerApi {
