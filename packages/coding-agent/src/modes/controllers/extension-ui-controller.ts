@@ -1161,6 +1161,7 @@ export class ExtensionUiController {
 				title: question,
 				options: [...rows, ASK_SKIP_CARD_OPTION],
 				helpText: guestAskHelpText("select"),
+				cardName: card.name,
 				...(formHtml === undefined ? {} : { formHtml }),
 			},
 			signal,

@@ -158,7 +158,13 @@ export const Composer = memo(function Composer({
 	if (uiRequest && canPrompt) {
 		return (
 			<div className="sh-composer sh-composer-ask">
-				{uiRequest.formHtml !== undefined && <AskContext html={uiRequest.formHtml} title={uiRequest.title} />}
+				{uiRequest.formHtml !== undefined && (
+					<AskContext
+						html={uiRequest.formHtml}
+						title={uiRequest.title}
+						cardName={uiRequest.kind === "select" ? uiRequest.cardName : undefined}
+					/>
+				)}
 				<div className="sh-ask-title">{uiRequest.title}</div>
 				{uiRequest.kind === "select" ? (
 					<AskOptions request={uiRequest} onPick={label => client.sendUiResponse(uiRequest.reqId, label)} />
