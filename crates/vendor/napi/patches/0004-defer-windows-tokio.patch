@@ -1,5 +1,16 @@
 --- a/src/tokio_runtime.rs
 +++ b/src/tokio_runtime.rs
+@@ -1,10 +1,7 @@
+ #[cfg(all(
+   not(feature = "noop"),
+-  any(
+-    all(feature = "async-runtime", feature = "tokio_rt"),
+-    target_family = "wasm"
+-  )
++  any(feature = "tokio_rt", target_family = "wasm")
+ ))]
+ use std::sync::atomic::{AtomicBool, Ordering};
+ #[cfg(not(feature = "noop"))]
 @@ -1342,12 +1342,11 @@ fn create_runtime() -> Runtime {
  /// construction — it can never trigger a fresh one). Lets the combined-build shutdown path
  /// drain a lazily-created runtime without forcing `RT`'s construction. (`LazyLock::get` would

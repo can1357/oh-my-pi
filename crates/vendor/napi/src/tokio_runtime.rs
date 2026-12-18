@@ -1,9 +1,6 @@
 #[cfg(all(
   not(feature = "noop"),
-  any(
-    all(feature = "async-runtime", feature = "tokio_rt"),
-    target_family = "wasm"
-  )
+  any(feature = "tokio_rt", target_family = "wasm")
 ))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(feature = "noop"))]
