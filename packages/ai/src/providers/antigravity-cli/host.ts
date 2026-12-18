@@ -280,14 +280,15 @@ export class AgyHost implements ProviderSessionState {
 	#resumableLedger(): Ledger | undefined {
 		if (!this.#conversation) return undefined;
 		// A reloaded conversation can take a late result without an in-process parked call.
-		if (this.#conversation.loaded && this.#ledger?.pendingToolCallId !== undefined && !this.#pending) return undefined;
+		if (this.#conversation.loaded && this.#ledger?.pendingToolCallId !== undefined && !this.#pending)
+			return undefined;
 		if (this.#pending?.requestMoved && this.#pending.state !== "detached") return undefined;
 		return this.#ledger;
 	}
 
 	/** Check a compacted retry against the retained conversation without starting or forking it. */
-	exceedsReplayTextLimit(messages: readonly Message[]): boolean {
-		return exceedsReplayTextLimit(messages, this.#resumableLedger());
+	exceedsReplayTextLimit(messages: readonly Message[], model: Model): boolean {
+		return exceedsReplayTextLimit(messages, model, this.#resumableLedger());
 	}
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
@@ -340,7 +341,7 @@ export class AgyHost implements ProviderSessionState {
 				}
 			}
 			// Validate before abandoning a parked turn or replacing its live conversation.
-			let replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			let replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay, model);
 			let loadId: string | undefined;
 			if (plan.kind === "restore") {
 				try {
@@ -351,7 +352,7 @@ export class AgyHost implements ProviderSessionState {
 				} catch {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
 					plan = { kind: "fresh", replay: context.messages };
-					replay = replayPrompt(plan.replay);
+					replay = replayPrompt(plan.replay, model);
 				}
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
@@ -378,7 +379,7 @@ export class AgyHost implements ProviderSessionState {
 					this.#stopProcess();
 					this.#ledger = undefined;
 					plan = { kind: "fresh", replay: context.messages };
-					replay = replayPrompt(plan.replay);
+					replay = replayPrompt(plan.replay, model);
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 				}
 			}

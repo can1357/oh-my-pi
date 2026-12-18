@@ -8,7 +8,7 @@ import {
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
-import { assistantMessage, toolResultMessage } from "./helpers/uai2";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
 	return { role: "user", content, timestamp: 0 };
@@ -213,6 +213,8 @@ describe("antigravity-cli toolResultDelivery", () => {
 });
 
 describe("antigravity-cli replayPrompt", () => {
+	const model = testModel("antigravity-acp", "antigravity-cli", "agy-test");
+
 	it("excludes a retained live prefix once shake prunes a rewritten tool result", () => {
 		const prefix = turn();
 		prefix[0] = user("x".repeat(170_000));
@@ -228,12 +230,12 @@ describe("antigravity-cli replayPrompt", () => {
 		const next = user("Check the next file");
 		const messages = [...prefix, next];
 		messages[2] = toolResultMessage("agy_1", "image description");
-		expect(exceedsReplayTextLimit(messages, ledger)).toBe(true);
+		expect(exceedsReplayTextLimit(messages, model, ledger)).toBe(true);
 
 		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
 		expect(planTurn(messages, ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
-		expect(exceedsReplayTextLimit(messages)).toBe(true);
-		expect(exceedsReplayTextLimit(messages, ledger)).toBe(false);
+		expect(exceedsReplayTextLimit(messages, model)).toBe(true);
+		expect(exceedsReplayTextLimit(messages, model, ledger)).toBe(false);
 	});
 
 	it("charges the checkpoint prefix again when compaction changes it", () => {
@@ -245,12 +247,12 @@ describe("antigravity-cli replayPrompt", () => {
 			digest: transcriptDigest(prefix),
 			checkpoint: { steps: 1, generations: 1, executions: 0 },
 		};
-		expect(exceedsReplayTextLimit([...prefix, user("next")])).toBe(false);
-		expect(exceedsReplayTextLimit([user("changed"), ...prefix, user("next")])).toBe(true);
+		expect(exceedsReplayTextLimit([...prefix, user("next")], model)).toBe(false);
+		expect(exceedsReplayTextLimit([user("changed"), ...prefix, user("next")], model)).toBe(true);
 	});
 
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
-		const blocks = replayPrompt(turn().slice(0, 3));
+		const blocks = replayPrompt(turn().slice(0, 3), model);
 		const last = blocks.at(-1);
 
 		expect(blocks).toContainEqual({ type: "text", text: "check foo" });
@@ -259,7 +261,7 @@ describe("antigravity-cli replayPrompt", () => {
 	});
 
 	it("sends trailing input after the checkpoint without a resume instruction", () => {
-		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+		const blocks = replayPrompt([...turn(), user("commit and push the changes")], model);
 
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });

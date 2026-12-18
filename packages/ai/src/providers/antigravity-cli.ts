@@ -60,8 +60,12 @@ export function antigravityCliReplayExceedsLimit(
 	messages: readonly Message[],
 	sessions: ReadonlyMap<string, ProviderSessionState>,
 	sessionId: string,
+	model: Model,
 ): boolean {
-	return retainedHost(sessions, sessionId)?.exceedsReplayTextLimit(messages) ?? exceedsReplayTextLimit(messages);
+	return (
+		retainedHost(sessions, sessionId)?.exceedsReplayTextLimit(messages, model) ??
+		exceedsReplayTextLimit(messages, model)
+	);
 }
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */

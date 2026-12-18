@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `resolveReplayByteLimit()` reports the Antigravity CLI replay limit for built-in and custom providers ([#22615](https://github.com/can1357/oh-my-pi/pull/22615) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Breaking Changes

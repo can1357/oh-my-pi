@@ -146,7 +146,9 @@ it.each([
 			if (oversized === "request plus developer guidance and result") {
 				messages.push(
 					{ role: "developer", content: "é".repeat(25_000), timestamp: 0 },
-					assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: { path: "a" } }]),
+					assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: { path: "a" } }], {
+						stopReason: "stop",
+					}),
 					toolResultMessage("a", "x".repeat(100_000)),
 				);
 			} else if (oversized === "tool results plus steering") {
@@ -312,7 +314,7 @@ describe("AgyHost idle stop", () => {
 			// Without the parked step's tools, even a matching transcript needs a replay.
 			const moved = [request, parked.output, readResult(parked, "é".repeat(75_000))];
 			await expect(harness.step(moved, host)).rejects.toThrow(/conversation replay/);
-			expect(host.exceedsReplayTextLimit(moved)).toBe(true);
+			expect(host.exceedsReplayTextLimit(moved, harness.model)).toBe(true);
 			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
 			expect(harness.transports[0].closed).toBe(false);
 			const next = await harness.step([request, parked.output, readResult(parked, "done")], host, [READ_TOOL]);

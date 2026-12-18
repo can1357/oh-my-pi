@@ -1,4 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
+import { resolveReplayByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
@@ -10,6 +11,7 @@ import type {
 	DeveloperMessage,
 	ImageContent,
 	Message,
+	Model,
 	ToolResultMessage,
 	UserContentBlock,
 	UserMessage,
@@ -25,16 +27,13 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
-// agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
-const REPLAY_TEXT_LIMIT = 150_000;
-
 /** A local refusal, before ACP receives a prompt. Only older history can be compacted. */
 export class ReplayTextLimitError extends Error {
 	static readonly classification = "Antigravity CLI conversation replay";
 
-	constructor(bytes: number) {
+	constructor(bytes: number, limit: number) {
 		super(
-			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${limit}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
 		);
 	}
 
@@ -191,22 +190,25 @@ function holds(entry: LedgerEntry, message: Message): boolean {
  * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+export function replayPrompt(replay: readonly Message[], model: Model): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
 	const { bytes, inputBytes } = measureReplay(replay, blocks);
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		const error = new ReplayTextLimitError(bytes);
+	const limit = resolveReplayByteLimit(model);
+	if (limit !== undefined && bytes > limit) {
+		const error = new ReplayTextLimitError(bytes, limit);
 		// Compacting history cannot help if the new input alone exceeds agy's byte budget.
-		if (inputBytes > REPLAY_TEXT_LIMIT) throw error;
+		if (inputBytes > limit) throw error;
 		throw AIError.attach(error, AIError.create(AIError.Flag.PayloadRejected));
 	}
 	return blocks;
 }
 
 /** A live resume sends input directly. Only fresh and restored turns go through replayPrompt. */
-export function exceedsReplayTextLimit(messages: readonly Message[], ledger?: Ledger): boolean {
+export function exceedsReplayTextLimit(messages: readonly Message[], model: Model, ledger?: Ledger): boolean {
+	const limit = resolveReplayByteLimit(model);
+	if (limit === undefined) return false;
 	const plan = reusableTurn(messages, ledger);
-	return plan?.kind !== "resume" && measureReplay(plan?.replay ?? messages).bytes > REPLAY_TEXT_LIMIT;
+	return plan?.kind !== "resume" && measureReplay(plan?.replay ?? messages).bytes > limit;
 }
 
 function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { bytes: number; inputBytes: number } {
@@ -235,7 +237,12 @@ function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { b
 			const message = replay[index]!;
 			// A new tool round replaces the previous exchange, not the request that started it.
 			if (hasToolTail && message.role === "assistant") {
-				if (message.stopReason !== "toolUse") requestBytes = 0;
+				// A call can end with "stop". In-band encoding replaces the call with text but marks its result.
+				const toolRound =
+					message.stopReason === "toolUse" ||
+					isInbandToolResult(replay[index + 1]) ||
+					message.content.some(part => part.type === "toolCall");
+				if (!toolRound) requestBytes = 0;
 				inputBytes = checkpointBytes + requestBytes;
 			}
 			const start = bytes;

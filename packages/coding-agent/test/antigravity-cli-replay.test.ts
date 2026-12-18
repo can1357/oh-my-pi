@@ -105,10 +105,13 @@ function createReplaySession(
 }
 
 function logInspection(tail?: string): Message[] {
-	const request = tail === "oversized request and result" ? "x".repeat(60_000) : "Inspect both logs";
+	const stopMarked = tail === "stop-marked native call" || tail === "stop-marked GLM call";
+	const request = stopMarked || tail === "oversized request and result" ? "x".repeat(60_000) : "Inspect both logs";
 	const messages: Message[] = [userMessage(request)];
 	for (const id of ["old", "recent"]) {
-		messages.push(assistantMessage(model, [{ type: "toolCall", id, name: "read", arguments: { path: id } }]), {
+		const call = assistantMessage(model, [{ type: "toolCall", id, name: "read", arguments: { path: id } }]);
+		if (id === "recent" && (stopMarked || tail === "tool result")) call.stopReason = "stop";
+		messages.push(call, {
 			role: "toolResult",
 			toolCallId: id,
 			toolName: "read",
@@ -271,9 +274,9 @@ it.each(["restore", "over limit"])("sizes a shake retry with the SDK date/cwd re
 			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
 		} else {
 			const raw = await session.convertMessagesToLlm(session.agent.state.messages);
-			expect(exceedsReplayTextLimit(raw)).toBe(false);
+			expect(exceedsReplayTextLimit(raw, model)).toBe(false);
 			expect(
-				exceedsReplayTextLimit(transformProviderContext({ systemPrompt: ["Test"], messages: raw }).messages),
+				exceedsReplayTextLimit(transformProviderContext({ systemPrompt: ["Test"], messages: raw }).messages, model),
 			).toBe(true);
 			expect(steps).toHaveBeenCalledTimes(1);
 			expect(prompts).toHaveLength(0);
@@ -289,6 +292,8 @@ it.each([
 	"wrapped steering checkpoint",
 	"oversized tool result",
 	"oversized request and result",
+	"stop-marked native call",
+	"stop-marked GLM call",
 	"compaction disabled",
 ])("respects the Antigravity CLI replay budget: %s", async tail => {
 	const messages: Message[] = [];
@@ -307,10 +312,11 @@ it.each([
 	}
 	messages.push(...logInspection(tail));
 	if (tail === "follow-up") messages.push(assistantMessage(model, [{ type: "text", text: "Logs inspected" }]));
-	const { host, session, prompts, compactions, warnings } = createReplaySession(messages, {
-		"compaction.enabled": tail !== "compaction disabled",
-		"compaction.methodOrder": ["shake"],
-	});
+	const { host, session, prompts, compactions, warnings } = createReplaySession(
+		messages,
+		{ "compaction.enabled": tail !== "compaction disabled", "compaction.methodOrder": ["shake"] },
+		{ dialect: tail === "stop-marked GLM call" ? "glm" : undefined },
+	);
 	try {
 		if (tail === "follow-up") await session.prompt("Report the findings");
 		else await session.agent.continue();

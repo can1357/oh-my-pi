@@ -5781,7 +5781,12 @@ export class SessionMaintenance {
 		signal.throwIfAborted();
 		const wireMessages = await this.#host.agent.projectProviderMessages(messages, signal);
 		signal.throwIfAborted();
-		return antigravityCliReplayExceedsLimit(wireMessages, this.#host.providerSessionState, this.#host.sessionId());
+		return antigravityCliReplayExceedsLimit(
+			wireMessages,
+			this.#host.providerSessionState,
+			this.#host.sessionId(),
+			model,
+		);
 	}
 
 	/**
