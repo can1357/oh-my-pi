@@ -30,14 +30,33 @@ test("get_jobs lists the jobs /jobs shows, subagents' included, running first, a
 	try {
 		await rpc.start();
 		const askedAt = Date.now();
-		const jobs = await until(
-			() => rpc.getJobs(),
-			list => list.some(job => job.id === "lint" && job.status === "completed"),
+		const snapshot = await until(
+			() => rpc.getJobTree(),
+			result => result.jobs.some(job => job.id === "lint" && job.status === "completed"),
 			"the lint job to settle",
 		);
+		const jobs = snapshot.jobs;
 		const answeredAt = Date.now();
 
-		expect(jobs.map(job => job.id).sort()).toEqual(["Parser", "build", "deploy-preview", "lint", "parser-test"]);
+		expect(jobs.map(job => job.id).sort()).toEqual([
+			"Parser",
+			"Remote-1",
+			"Remote-2",
+			"build",
+			"deploy-preview",
+			"inline-test",
+			"lint",
+			"parser-test",
+			"remote-test",
+		]);
+		expect(snapshot.agents).toHaveLength(3);
+		expect(snapshot.agents).toEqual(
+			expect.arrayContaining([
+				{ id: "Parser", parentId: "Main" },
+				{ id: "Inline", parentId: "Main" },
+				{ id: "Remote", parentId: "Main" },
+			]),
+		);
 		const firstSettled = jobs.findIndex(job => job.status !== "running");
 		expect(firstSettled).toBe(jobs.filter(job => job.status === "running").length);
 		const rows = new Map(jobs.map(job => [job.id, job]));
@@ -75,7 +94,7 @@ test("get_jobs lists the jobs /jobs shows, subagents' included, running first, a
 		expect(lint?.elapsedMs).toBe((lint?.endTime ?? 0) - (lint?.startTime ?? 0));
 		expect(lint?.elapsedMs).toBeGreaterThanOrEqual(5_000);
 
-		expect((await rpc.getState()).asyncJobCount).toBe(4);
+		expect((await rpc.getState()).asyncJobCount).toBe(7);
 	} finally {
 		await rpc.stop();
 	}
@@ -88,8 +107,8 @@ test("a job that settles stops counting, and its elapsed time stops with it", as
 		await rpc.start();
 		await until(
 			() => rpc.getJobs(),
-			list => list.filter(job => job.status === "running").length === 4,
-			"the four running jobs",
+			list => list.filter(job => job.status === "running").length === 7,
+			"the seven running jobs",
 		);
 
 		await Bun.write(dir.join("release-build"), "");
@@ -104,7 +123,7 @@ test("a job that settles stops counting, and its elapsed time stops with it", as
 		expect(settled.findIndex(job => job.status !== "running")).toBe(
 			settled.filter(job => job.status === "running").length,
 		);
-		expect((await rpc.getState()).asyncJobCount).toBe(3);
+		expect((await rpc.getState()).asyncJobCount).toBe(6);
 
 		// Once the clock has moved a running job's elapsed time on from this snapshot, the settled job's is where it ended.
 		const parserWhenSettled = settled.find(job => job.id === "Parser")?.elapsedMs ?? Infinity;
@@ -125,6 +144,7 @@ test("a session without a job registry lists no jobs and counts none", async () 
 	try {
 		await rpc.start();
 		expect(await rpc.getJobs()).toEqual([]);
+		expect(await rpc.getJobTree()).toEqual({ jobs: [], agents: [] });
 		expect((await rpc.getState()).asyncJobCount).toBe(0);
 	} finally {
 		await rpc.stop();
