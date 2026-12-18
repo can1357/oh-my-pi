@@ -6,14 +6,19 @@ import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { ToolCommandTerm } from "../../tools/tool-command";
 import { defaultCard, defaultCardRows, tint } from "./default";
 import { legacyPartRows } from "./legacy";
-import { statusGlyph, statusIcon, statusLine } from "./frame";
+import { statusGlyph, statusIcon, statusLine, toolIcon } from "./frame";
 import { defineToolLook, isExpanded, toolLook, toolProps } from "./look";
+
+/** A nested command's glyph: its tool's icon, muted as eval's call rows draw it, or the error glyph when it failed. */
+function commandGlyph(cx: PaintContext, term: ToolCommandTerm): string {
+	return term.exitCode === 0 ? cx.theme.fg("muted", toolIcon(cx.theme, term.icon)) : statusIcon(cx, "error");
+}
 
 /** The `--help` row. */
 function helpRow(cx: PaintContext, term: ToolCommandTerm, width: number): string {
 	const theme = cx.theme;
 	const line = statusLine(theme, {
-		glyph: statusIcon(cx, term.exitCode === 0 ? "success" : "error"),
+		glyph: commandGlyph(cx, term),
 		title: term.commandLabel,
 		description: theme.fg("dim", "--help"),
 	});
@@ -30,14 +35,15 @@ export function toolCommandRows(node: UiNode, cx: PaintContext, width: number, e
 	// The wrapped tool's look at the nested card's width (getters keep reading the paint environment).
 	if (inner)
 		return [...inner.paint(node, Object.create(cx, { width: { value: Math.max(1, width), enumerable: true } })).rows];
-	// Inside the shell frame the card is bare: the frame already boxes it, so no tint or pad.
+	// Inside the shell frame the card is bare: the frame already boxes it, so no tint or pad; collapsed, one row.
 	return defaultCardRows(
 		cx.theme,
 		{
-			glyph: statusIcon(cx, term.exitCode === 0 ? "success" : "error"),
+			glyph: commandGlyph(cx, term),
 			title: term.commandLabel,
 			args: term.args,
 			expanded,
+			inline: true,
 			body: node.children().slice(1),
 		},
 		width,

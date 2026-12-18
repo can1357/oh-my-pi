@@ -13,7 +13,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { extensionTheme } from "../../src/ui/extensions/render-output";
 import { keyEvent } from "../helpers/input-harness";
 
-type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom" | "setWidget">;
+type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
 
 /**
  * A UI whose `custom()` builds the console view against a 100×30 host, hands
@@ -35,7 +35,7 @@ function headlessUi(onView?: (view: UiNode) => void): InteractiveUi {
 		if (view && typeof view === "object" && "kind" in view) onView?.(view);
 		return promise;
 	};
-	return { custom, setWidget() {} };
+	return { custom };
 }
 
 const ptyUnavailable = process.platform === "win32" || Bun.env.PI_NO_PTY === "1" || !fs.existsSync("/bin/bash");

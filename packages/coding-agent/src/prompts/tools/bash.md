@@ -12,7 +12,6 @@ Don't trunc output by habit, result will be summarized and saved as an artifact.
 {% if hasLaunch %}
 Long-lived services:
 - Use `name` for a supervised server, `ready` to await startup. No command `timeout`; pty defaults true.
-- A service starts in `cwd` (default: session cwd) with the shell's exports, functions and aliases; unexported variables, tool commands and `o2ctl` stay behind.
 - ready needs log regex or port (both if given); host defaults localhost, ready.timeout 30s.
 - `notify` (regex) sends each matching output line as a follow-up while the service runs.
 {% if canManageServices %}

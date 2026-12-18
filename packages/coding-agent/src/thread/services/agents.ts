@@ -141,6 +141,7 @@ export class MainSessionBridge {
 			messages: opened.messages,
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
+			agentRegistry: opened.agentRegistry,
 			retainHome: () => this.#peer.retain?.() ?? (() => {}),
 		});
 		holdRemoteSession(opened.key, session);
@@ -270,6 +271,10 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		patch: (bridge, key, patch) => bridge.session(key)?.applyPatch(patch),
 		messages: (bridge, key, delta) => bridge.session(key)?.applyMessages(delta),
 		event: (bridge, key, event, tokenRate) => bridge.session(key)?.applyEvent(event, tokenRate),
+		streamEvents: (bridge, key, events) => {
+			const session = bridge.session(key);
+			if (session) for (const [event, tokenRate] of events) session.applyEvent(event, tokenRate);
+		},
 		request: (bridge, key, state) => bridge.session(key)?.applyRequest(state),
 		runState: (bridge, key, state) => bridge.session(key)?.applyRunState(state),
 		view: (bridge, key, state, entries, tokenRate) => bridge.session(key)?.applyView(state, entries, tokenRate),
@@ -292,6 +297,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		applyAgentModelChange: (_bridge, session, change) => session.applyAgentModelChange(change),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
+		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
 	};
 }

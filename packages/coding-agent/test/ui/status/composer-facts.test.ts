@@ -178,7 +178,7 @@ test("the composer model chip keeps the user's model display options", () => {
 					.model()
 					.map(span => span.t)
 					.join("");
-			expect(label({ showProvider: true })).toBe("anthropic/Opus 4.8");
+			expect(label({ showProvider: true })).toBe("Anthropic/Opus 4.8");
 			expect(label({ showProvider: true, display: "id" })).toBe("anthropic/claude-opus-4-8");
 		} finally {
 			dispose();
@@ -190,17 +190,14 @@ test("the context meter marks a queued compaction at its target and hatches what
 	const env = corpusEnvironment("dark");
 	createRoot(dispose => {
 		try {
-			const base = corpusStatusFacts();
-			const pending = signal<ComposerPendingCompaction | undefined>({
-				method: "spotlight",
-				reason: "idle-timeout",
-				targetTokens: 50_000,
-			});
-			const { context } = composerFacts({
-				settings: () => ({ preset: "default" }),
-				facts: signal<StatusFacts>({ ...base, context: { tokens: 150_000, window: 200_000, percent: 75 } }),
-				pendingCompaction: pending,
-			});
+			const base: StatusFacts = {
+				...corpusStatusFacts(),
+				context: { tokens: 150_000, window: 200_000, percent: 75 },
+			};
+			const facts = signal<StatusFacts>(base);
+			const queue = (pendingCompaction?: ComposerPendingCompaction) => facts.set({ ...base, pendingCompaction });
+			queue({ method: "spotlight", reason: "idle-timeout", targetTokens: 50_000 });
+			const { context } = composerFacts({ settings: () => ({ preset: "default" }), facts });
 			if (!isUiNode(context)) throw new Error("Expected the context meter node");
 			const meter = () => (describeTree(context, env) as NativeNode).p;
 
@@ -220,20 +217,20 @@ test("the context meter marks a queued compaction at its target and hatches what
 			});
 
 			// No target (a summary): the mark ends the fill, nothing hatched.
-			pending.set({ method: "remote" });
+			queue({ method: "remote" });
 			expect(meter()?.marks).toMatchObject([
 				{ at: 0.75, title: "Server compaction on send · ⌫ at start or click to cancel" },
 			]);
 			expect(meter()?.parts).toBeUndefined();
 
 			// Already under its target: marked there, nothing to hatch.
-			pending.set({ method: "shake", reason: "model-switch", targetTokens: 200_000 });
+			queue({ method: "shake", reason: "model-switch", targetTokens: 200_000 });
 			expect(meter()?.marks).toMatchObject([
 				{ at: 1, title: "Shake to <200k tokens on send (model switch) · ⌫ at start or click to cancel" },
 			]);
 			expect(meter()?.parts).toBeUndefined();
 
-			pending.set(undefined);
+			queue(undefined);
 			expect(meter()?.marks).toBeUndefined();
 		} finally {
 			dispose();
