@@ -134,6 +134,14 @@ export interface ScopedModel {
 }
 
 function matchingGlobModels(pattern: string, availableModels: readonly Model<Api>[]): Model<Api>[] {
+	// Provider wildcard fast path: `provider/*` matches every model of a single provider
+	// without globbing; preserves exact matching for nested ids such as
+	// `openrouter/~typesafe/jev-latest`; a bare `*` keeps full-glob behavior.
+	const providerOnly = /^([a-z0-9][a-z0-9._-]*)\/\*$/i.exec(pattern);
+	if (providerOnly) {
+		const provider = providerOnly[1].toLowerCase();
+		return availableModels.filter(model => model.provider.toLowerCase() === provider);
+	}
 	const glob = new Bun.Glob(pattern.toLowerCase());
 	return availableModels.filter(model => {
 		const fullId = `${model.provider}/${model.id}`;
