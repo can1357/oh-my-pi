@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- Built-in `find` no longer panics on unrepresentable current-time values during age matching (`-mtime`/`-mmin`).
+- Built-in `find` no longer panics on unrepresentable current-time values during age matching (`-mtime`/`-mmin`) ([#23335](https://github.com/can1357/oh-my-pi/pull/23335) by [@justdoGIT](https://github.com/justdoGIT)).
 - An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
 
 ### Changed
