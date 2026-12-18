@@ -43,6 +43,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
@@ -447,7 +448,7 @@ import {
 	cfgToolsCommandInline,
 	cfgSessionToolGates,
 } from "./tools/settings";
-import { cfgToolsFormat } from "./session/context-settings";
+import { cfgToolsFormat, cfgToolsTextToolCalls } from "./session/context-settings";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
@@ -5053,7 +5054,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
-			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
+			const nativeTools =
+				!cfgToolsTextToolCalls.get(settings) ||
+				resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(settings);
 			if (includeWorkspaceTree && !options.workspaceTree) {
 				const treeRoot = path.resolve(promptCwd);
@@ -5785,14 +5788,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sanitizeToolText,
 			// A stray sloppy payload in plain text becomes a real edit tool call so
 			// the normal pipeline (validation, approval, rendering) executes it.
-			transformAssistantMessage: async (message, signal) => {
+			transformAssistantMessage: async (message, signal, request) => {
 				if (cfgEditRecoverInlineEdits.get(settings)) {
 					// The live tool is an ExtensionToolWrapper whose proxy forwards the
 					// EditTool `mode` getter; a bridge/custom edit tool without a sloppy
 					// mode (e.g. Cursor's replace-pinned pi_edit) never recovers.
 					const editTool = agent.state.tools.find(tool => tool.name === "edit") as { mode?: EditMode } | undefined;
-					if (editTool?.mode === "sloppy") {
-						const recovered = recoverInlineSloppyEdit(message);
+					// Only a model that writes its tool calls as text gets an edit
+					// recovered from its reply; elsewhere a payload in text is a quote or a slip.
+					if (
+						editTool?.mode === "sloppy" &&
+						writesToolCallsAsText(request.model, cfgToolsTextToolCalls.get(settings))
+					) {
+						const recovered = recoverInlineSloppyEdit(message, request);
 						if (recovered > 0) {
 							logger.info("recovered inline sloppy edit payload into edit tool call", { regions: recovered });
 						}
@@ -5826,6 +5834,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Per request against the model actually requested, so `tools.format`
 			// changes and model switches reach the next provider call.
 			dialectResolver: dialectModel => resolveDialect(cfgToolsFormat.get(settings), dialectModel),
+			textToolCalls: cfgToolsTextToolCalls.get(settings),
 			abortOnFabricatedToolResult: cfgToolsAbortOnFabricatedResult.get(settings),
 			speculativeToolExecution,
 			getToolChoice: () => session?.nextToolChoiceDirective(),
@@ -6300,6 +6309,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Agent-level tool-call switches: the loop snapshots them per prompt run, so a
 		// change applies from the next run without splitting one response's schema/strip.
 		// The prompt listener above republishes the intent-field guidance.
+		cfgToolsTextToolCalls.listen(session, enabled => {
+			agent.textToolCalls = enabled;
+		});
 		cfgToolCallSwitches.listen(session, ({ abortOnFabricatedResult }) => {
 			agent.intentTracing = intentTracingActive(settings);
 			agent.abortOnFabricatedToolResult = abortOnFabricatedResult;
@@ -7057,6 +7069,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					intentDescription: agent.intentDescription,
 					pruneToolDescriptions: agent.pruneToolDescriptions,
 					dialect: resolveDialect(cfgToolsFormat.get(settings), captureModel),
+					textToolCalls: agent.textToolCalls,
 					abortOnFabricatedToolResult: cfgToolsAbortOnFabricatedResult.get(settings),
 				});
 			},

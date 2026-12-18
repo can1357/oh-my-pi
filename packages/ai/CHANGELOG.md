@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block (reported by [@radkawar](https://github.com/radkawar)).
+- Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking (reported by [@radkawar](https://github.com/radkawar)).
+
+### Changed
+
+- A DeepSeek tool call whose markup is malformed is now shown as a failed tool call naming the tool, instead of being stripped from the reply and followed by a retry message. With `StreamOptions.textToolCalls` off, every tool call written as text is reported that way and none runs.
+- DeepSeek chat-template tokens are now removed from replies on every DeepSeek host, not only NVIDIA and DeepSeek's own API; tokens shown inside a code span are kept.
+- For models whose tool calls written as text are recovered (DeepSeek, Kimi K2, Qwen on Ollama), and with in-band (text) tool calling, tool-call and edit syntax found in files, pages and messages is now sent to the model in a spelling that cannot be run, so repeating it does nothing. The original bytes are restored in the arguments of the calls the model makes, so files it rewrites are unchanged.
+
+### Removed
+
+- Removed cleanup of DeepSeek tool-call markup leaked into a structured call's arguments or into reasoning.
+
 ## [19.8.1] - 2026-12-18
 
 ### Fixed

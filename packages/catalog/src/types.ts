@@ -659,8 +659,6 @@ export interface OpenAICompat {
 	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
-	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
-	stripDeepseekSpecialTokens?: boolean;
 	/**
 	 * Break DeepSeek chat-template special tokens (`<｜…｜>`, `｜DSML｜`) quoted in outgoing
 	 * message text, so the encoder neither rejects them (V4.1's image-placeholder
@@ -1130,7 +1128,6 @@ export interface ResolvedOpenAISharedCompat {
 	 */
 	splitToolCalls: boolean;
 	requiresAssistantContentForToolCalls: boolean;
-	stripDeepseekSpecialTokens: boolean;
 	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 	/** See {@link OpenAICompat.streamRevision}. */
 	streamRevision?: OpenAICompat["streamRevision"];
@@ -1214,7 +1211,6 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresToolResultName"
 			| "requiresAssistantAfterToolResult"
 			| "requiresAssistantContentForToolCalls"
-			| "stripDeepseekSpecialTokens"
 			| "stripThinkingHistory"
 			| "streamMarkupHealingPattern"
 			| "reasoningDeltasMayBeCumulative"
@@ -1564,10 +1560,12 @@ export interface OllamaCompat {
 	stripThinkingHistory?: boolean;
 	/** See {@link BedrockCompat.supportsSamplingParams}. */
 	supportsSamplingParams?: boolean;
+	/** See {@link OpenAICompat.streamMarkupHealingPattern}. Default: `thinking`. */
+	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 }
 
 export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
-	Pick<OllamaCompat, "supportsSamplingParams">;
+	Pick<OllamaCompat, "supportsSamplingParams" | "streamMarkupHealingPattern">;
 
 /** Gemini Interactions API compatibility resolved by the catalog. */
 export interface GoogleInteractionsCompat {

@@ -6,6 +6,15 @@
 
 - Added Tokenlane as a provider with API key sign-in and automatic discovery of chat models that support tools ([#23028](https://github.com/can1357/oh-my-pi/pull/23028) by [@jannikhst](https://github.com/jannikhst))
 
+### Removed
+
+- Removed the `stripDeepseekSpecialTokens` compat flag (`strip-deepseek-special-tokens` rule axis); the DeepSeek reply scanner now drops those tokens on every host.
+
+### Changed
+
+- Qwen tool calls written as text are recovered on any provider that speaks Ollama's own API, including ones you define yourself.
+- The Ollama adapter takes its text tool-call grammar from the catalog rules (DeepSeek, Kimi, Qwen) and accepts `compat.streamMarkupHealingPattern`.
+
 ## [19.8.1] - 2026-12-18
 
 ### Changed
