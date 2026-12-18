@@ -606,6 +606,14 @@ export type OpenAIResponseInclude =
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 export interface StreamOptions {
+	/**
+	 * Whether a tool call the model writes as text runs, for models the
+	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
+	 * the model meant cannot always be told from call syntax it repeats out of
+	 * a file, a page or an image. Off, such a call is reported as a failed
+	 * tool call and nothing runs.
+	 */
+	textToolCalls?: boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
@@ -2263,6 +2271,11 @@ export interface Context {
 	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
 	 */
 	inactiveTools?: Tool[];
+	/**
+	 * Set on the wire copy of a request once the markup its reply is parsed for has been defused
+	 * (`utils/tool-markup-defuse.ts`): no later layer defuses it again, and whoever set it restores the reply.
+	 */
+	markupDefused?: true;
 }
 
 export type AssistantMessageEvent =

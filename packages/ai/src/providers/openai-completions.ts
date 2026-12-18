@@ -6,9 +6,10 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
+import type { InbandScanEvent } from "../dialect/types";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import {
@@ -83,11 +84,8 @@ import {
 	sanitizeSchemaForGrammar,
 	toolWireSchema,
 } from "../utils/schema";
-import {
-	type HealedToolCall,
-	StreamMarkupHealing,
-	type StreamMarkupHealingEvent,
-} from "../utils/stream-markup-healing";
+import { generateHealedToolCallId, MarkupHealingScanner, replyCallGrammar } from "../utils/stream-markup-healing";
+import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
 import { reportProviderLatch } from "../utils/provider-latch";
 import { notifyProviderRetry } from "../utils/retry-wait";
@@ -540,7 +538,7 @@ function normalizeMistralToolId(id: string, isMistral: boolean): string {
 // performs server-side tool-call parsing on the upstream DeepSeek stream and
 // 502s with `code: "malformed_tool_call"` on more complex tool schemas (issue
 // #1488). The default route forwards `delta.content` (including DSML
-// envelope leaks) which `StreamMarkupHealing` heals into a structured call
+// envelope leaks) which `MarkupHealingScanner` heals into a structured call
 // client-side.
 function resolveOpenAICompletionsRoutingEffort(
 	model: Model<"openai-completions">,
@@ -880,97 +878,6 @@ function getOpenAICompletionsProviderSessionState(
 	return created;
 }
 
-// DeepSeek models leak chat-template special tokens (e.g. `<｜tool_calls_begin｜>`,
-// `<｜DSML｜tool_calls｜>`) into visible `content` deltas when hosted behind providers
-// (such as NVIDIA NIM) that don't strip them server-side. The structured `tool_calls`
-// payload is still emitted correctly — we only need to filter the leaked markers from
-// user-visible text. Tokens use either fullwidth pipes (｜, U+FF5C) or ASCII pipes.
-// Body is restricted to identifier-like chars (with the DeepSeek tokenizer's `▁`),
-// capped at a sane length to avoid swallowing legitimate angle-bracket text.
-const DEEPSEEK_SPECIAL_TOKEN_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/g;
-const DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX = /^\s*<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/;
-const DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>\s*$/;
-const DEEPSEEK_OPEN_DELIMS = ["<｜", "<|"] as const;
-
-function stripDeepseekSpecialTokens(text: string): string {
-	const stripped = text.replace(DEEPSEEK_SPECIAL_TOKEN_REGEX, "");
-	if (stripped === text) return text;
-
-	let normalized = stripped;
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX.test(text)) normalized = normalized.replace(/^\s+/u, "");
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX.test(text)) normalized = normalized.replace(/\s+$/u, "");
-	return normalized;
-}
-
-// Outbound counterpart: the DeepSeek encoder parses `<｜…｜>` in message text as special
-// tokens, and V4.1's rejects its image placeholder outright, so a tool result quoting the
-// chat template fails every later request. A zero-width space breaks each token without
-// changing the visible text. Covers the fullwidth-pipe `<｜…｜>` tokens and the bare
-// `｜DSML｜` tool-call token; ASCII spellings (`<|EOT|>`, `<think>`) are common in ordinary
-// text and stay untouched.
-const DEEPSEEK_RESERVED_TOKEN_START_REGEX = /<(?=｜[A-Za-z0-9_.｜▁]{1,64}｜>)/g;
-const DEEPSEEK_DSML_TOKEN = "｜DSML｜";
-const DEEPSEEK_DSML_TOKEN_NEUTRALIZED = "｜\u200bDSML｜";
-// Reasoning can replay under the configured field or a signature-derived one.
-const DEEPSEEK_REASONING_FIELDS: readonly OpenAICompletionsReasoningField[] = [
-	"reasoning_content",
-	"reasoning",
-	"reasoning_text",
-];
-
-function neutralizeDeepseekSpecialTokens(text: string): string {
-	if (!text.includes("｜")) return text;
-	return text
-		.replace(DEEPSEEK_RESERVED_TOKEN_START_REGEX, "<\u200b")
-		.replaceAll(DEEPSEEK_DSML_TOKEN, DEEPSEEK_DSML_TOKEN_NEUTRALIZED);
-}
-
-/** Neutralize DeepSeek special tokens in every text field of the wire messages, in place. */
-function neutralizeDeepseekSpecialTokensInParams(params: ChatCompletionMessageParam[]): void {
-	for (const param of params) {
-		if (typeof param.content === "string") {
-			param.content = neutralizeDeepseekSpecialTokens(param.content);
-		} else if (Array.isArray(param.content)) {
-			for (const part of param.content) {
-				if (part.type === "text") {
-					part.text = neutralizeDeepseekSpecialTokens(part.text);
-				} else if (part.type === "thinking") {
-					for (const inner of part.thinking) inner.text = neutralizeDeepseekSpecialTokens(inner.text);
-				}
-			}
-		}
-		if (param.role !== "assistant") continue;
-		const assistant: OpenAICompletionsAssistantMessageParam = param;
-		for (const field of DEEPSEEK_REASONING_FIELDS) {
-			const reasoning = assistant[field];
-			if (reasoning !== undefined) assistant[field] = neutralizeDeepseekSpecialTokens(reasoning);
-		}
-		for (const toolCall of assistant.tool_calls ?? []) {
-			if (toolCall.type === "function") {
-				toolCall.function.arguments = neutralizeDeepseekSpecialTokens(toolCall.function.arguments);
-			}
-		}
-	}
-}
-
-// Find a trailing partial `<｜...` (or `<|...`) that has not yet been closed by a
-// matching `｜>`/`|>`, so it can be held back until the next chunk arrives. A solo
-// trailing `<` is also held in case it is the start of a new token.
-function getTrailingPartialDeepseekToken(text: string): string {
-	let bestIdx = -1;
-	for (const delim of DEEPSEEK_OPEN_DELIMS) {
-		const idx = text.lastIndexOf(delim);
-		if (idx > bestIdx) bestIdx = idx;
-	}
-	if (bestIdx === -1) {
-		return text.endsWith("<") ? "<" : "";
-	}
-	const tail = text.slice(bestIdx);
-	if (tail.includes("｜>") || tail.includes("|>")) return "";
-	// Cap the held-back length so a stray `<｜` in normal prose can't grow unboundedly.
-	if (tail.length > 256) return "";
-	return tail;
-}
 const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 	"OpenAI completions stream timed out while waiting for the first event";
 // How long to keep draining the stream after a `finish_reason` chunk arrived.
@@ -1259,11 +1166,6 @@ const streamOpenAICompletionsOnce = (
 			}
 			stream.push({ type: "start", partial: output });
 
-			// Some OpenAI-compatible DeepSeek hosts (including NVIDIA NIM and DeepSeek's
-			// native API) leak chat-template tool-call markers in `delta.content` even
-			// though tool calls are also surfaced structurally. Strip the leaked markers
-			// so users don't see raw `<｜...｜>` tokens.
-			const stripDeepseekChatTemplateTokens = policy.stream.stripSpecialTokens === "deepseek";
 			type ToolCallStreamBlock = ToolCall &
 				StreamingPartialJsonCarrier & {
 					partialArgs?: string | Record<string, unknown>;
@@ -1461,78 +1363,63 @@ const streamOpenAICompletionsOnce = (
 				? ["reasoning_text", "reasoning_content", "reasoning"]
 				: ["reasoning_content", "reasoning", "reasoning_text"];
 
-			let deepseekStripBuffer = "";
-			const flushDeepseekStripBuffer = (final: boolean): void => {
-				if (deepseekStripBuffer.length === 0) return;
-				let flushable: string;
-				if (final) {
-					flushable = deepseekStripBuffer;
-					deepseekStripBuffer = "";
-				} else {
-					const trailing = getTrailingPartialDeepseekToken(deepseekStripBuffer);
-					flushable = deepseekStripBuffer.slice(0, deepseekStripBuffer.length - trailing.length);
-					deepseekStripBuffer = trailing;
-				}
-				const stripped = stripDeepseekSpecialTokens(flushable);
-				if (stripped && (stripped === flushable || stripped.trim().length > 0)) appendTextDelta(stripped);
-			};
 			const appendProcessedText = (processedText: string): void => {
-				if (processedText.length === 0) return;
-				if (stripDeepseekChatTemplateTokens) {
-					deepseekStripBuffer += processedText;
-					flushDeepseekStripBuffer(false);
-				} else {
-					appendTextDelta(processedText);
-				}
+				if (processedText.length > 0) appendTextDelta(processedText);
 			};
+			// The scanner for the model's call grammar runs wherever its replies can carry it, so
+			// template tokens never reach the reader; whether a call found in text runs is the host's.
 			const streamMarkupHealingPattern = policy.stream.markupHealingPattern;
-			const streamMarkupHealing = streamMarkupHealingPattern
-				? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
-				: undefined;
+			const callGrammar = replyCallGrammar(model, options?.textToolCalls);
+			const streamMarkupHealing =
+				streamMarkupHealingPattern || callGrammar
+					? new MarkupHealingScanner({
+							toolCallPattern: callGrammar?.pattern ?? streamMarkupHealingPattern,
+							reasoning: streamMarkupHealingPattern !== undefined,
+							callsRun: callGrammar?.runs,
+							context,
+						})
+					: undefined;
 			const explicitReasoningDeltasMayBeCumulative = policy.stream.reasoningDeltasMayBeCumulative;
 			// Retain the field marker even when `reasoning.text` supplied the readable block first.
 			let mirroredReasoningField: ReasoningField | undefined;
 			const receivedReasoningDetails: ReasoningDetail[] = [];
 			let healedToolCallEmitted = false;
-			const emitHealedToolCall = (call: HealedToolCall): void => {
+			const emitHealedToolCall = (name: string, args: Record<string, unknown>): void => {
 				thinkingStream.boundary();
 				finishCurrentBlock(currentBlock);
+				const partialArgs = JSON.stringify(args);
 				const block: ToolCall & { partialArgs: string } = {
 					type: "toolCall",
-					id: call.id,
-					name: call.name,
-					arguments: {},
-					partialArgs: call.arguments,
+					id: generateHealedToolCallId(),
+					name,
+					arguments: args,
+					partialArgs,
 				};
-				block.arguments = parseStreamingJson(call.arguments);
 				currentBlock = block;
 				pushContentBlock(block);
 				stream.push({ type: "toolcall_start", contentIndex: blockIndex(block), partial: output });
 				stream.push({
 					type: "toolcall_delta",
 					contentIndex: blockIndex(block),
-					delta: call.arguments,
+					delta: partialArgs,
 					partial: output,
 				});
 				finishCurrentBlock(block);
 				currentBlock = undefined;
 				healedToolCallEmitted = true;
 			};
-			const emitHealingEvent = (event: StreamMarkupHealingEvent): void => {
-				if (event.type === "text") {
-					appendProcessedText(event.text);
-				} else if (event.type === "thinking") {
-					thinkingStream.push("inline", event.thinking);
-				} else if (event.type === "thinkingEnd") {
-					thinkingStream.endInline();
-				} else {
-					emitHealedToolCall(event.call);
+			/**
+			 * Healed text joins the visible channel and healed reasoning the native
+			 * reasoning channels, which is why this provider hosts the scanner itself.
+			 * A chunk's structured `tool_calls` stand over calls healed from its text.
+			 */
+			const applyHealing = (events: readonly InbandScanEvent[], chunkHasToolCalls = false): void => {
+				for (const event of events) {
+					if (event.type === "text") appendProcessedText(event.text);
+					else if (event.type === "thinkingDelta") thinkingStream.push("inline", event.delta);
+					else if (event.type === "thinkingEnd") thinkingStream.endInline();
+					else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
 				}
-			};
-			const flushHealedToolCalls = (): void => {
-				if (!streamMarkupHealing) return;
-				const calls = streamMarkupHealing.drainCompleted();
-				for (const call of calls) emitHealedToolCall(call);
 			};
 
 			// Terminal-chunk bookkeeping for the post-finish grace window below.
@@ -1802,10 +1689,7 @@ const streamOpenAICompletionsOnce = (
 								if (streamMarkupHealing) {
 									const hasStructuredToolCalls =
 										Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length > 0;
-									const events = hasStructuredToolCalls
-										? streamMarkupHealing.feedEventsWithoutCalls(part.text)
-										: streamMarkupHealing.feedEvents(part.text);
-									for (const event of events) emitHealingEvent(event);
+									applyHealing(streamMarkupHealing.feed(part.text), hasStructuredToolCalls);
 								} else {
 									appendProcessedText(part.text);
 								}
@@ -1820,12 +1704,7 @@ const streamOpenAICompletionsOnce = (
 							Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length > 0;
 
 						if (streamMarkupHealing) {
-							const healingEvents = hasStructuredToolCalls
-								? streamMarkupHealing.feedEventsWithoutCalls(normalizedDeltaText)
-								: streamMarkupHealing.feedEvents(normalizedDeltaText);
-							for (const event of healingEvents) {
-								emitHealingEvent(event);
-							}
+							applyHealing(streamMarkupHealing.feed(normalizedDeltaText), hasStructuredToolCalls);
 						} else {
 							appendProcessedText(normalizedDeltaText);
 						}
@@ -2028,10 +1907,9 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			if (streamMarkupHealing) {
-				for (const event of streamMarkupHealing.flushEvents()) {
-					emitHealingEvent(event);
-				}
-				flushHealedToolCalls();
+				applyHealing(streamMarkupHealing.flush());
+				const madeCall = output.content.some(block => block.type === "toolCall");
+				for (const call of streamMarkupHealing.refused(madeCall)) emitHealedToolCall(call.name, call.arguments);
 				if (healedToolCallEmitted && output.stopReason === "stop") {
 					// Hosts that leak tool-call templates often still report
 					// `finish_reason: stop` for the surrounding turn. Promote
@@ -2039,10 +1917,6 @@ const streamOpenAICompletionsOnce = (
 					// `length`, `aborted`, etc. untouched.
 					output.stopReason = "toolUse";
 				}
-			}
-
-			if (stripDeepseekChatTemplateTokens) {
-				flushDeepseekStripBuffer(true);
 			}
 
 			// Detect premature stream closure before the normal block-finalization
@@ -2220,11 +2094,14 @@ function resolveOpenAICompletionsCompat(model: Model<"openai-completions">): Mod
  */
 export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (model, context, options) => {
 	const resolvedModel = resolveOpenAICompletionsCompat(model);
-	return withReplaySafeStreamRetry(resolvedModel, context, options, streamOpenAICompletionsOnce, {
-		retryEmptyCompletion: true,
-		retryProviderErrors: options?.maxHttpAttempts === undefined,
-		maxProviderErrorRetries: 1,
-	});
+	// Defused here, where the healing scanner is built: no caller gets one without the other.
+	return withDefusedToolMarkup(resolvedModel, context, wire =>
+		withReplaySafeStreamRetry(resolvedModel, wire, options, streamOpenAICompletionsOnce, {
+			retryEmptyCompletion: true,
+			retryProviderErrors: options?.maxHttpAttempts === undefined,
+			maxProviderErrorRetries: 1,
+		}),
+	);
 };
 
 function createRequestSetup(
@@ -3345,10 +3222,6 @@ export function convertMessages(
 					? "developer"
 					: "system"
 				: msg.role;
-	}
-
-	if (compat.neutralizeDeepseekSpecialTokens) {
-		neutralizeDeepseekSpecialTokensInParams(params);
 	}
 
 	return params;
