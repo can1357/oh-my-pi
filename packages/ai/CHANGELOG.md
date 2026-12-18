@@ -4,9 +4,7 @@
 
 ### Fixed
 
-- Stencil OAuth sessions now show quota windows and banked resets in the status line and mark the active account in `/usage` ([#23317](https://github.com/can1357/oh-my-pi/issues/23317)).
-- Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block.
-- Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking.
+- Stencil OAuth sessions now show quota windows and banked resets in the status line and mark the active account in `/usage` ([#23317](https://github.com/can1357/oh-my-pi/issues/23317), [#23322](https://github.com/can1357/oh-my-pi/pull/23322) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - Tool-call markup that a DeepSeek, Kimi, or Qwen model quotes from a file, web page, or message no longer runs as a tool call. Such markup reaches the model in a spelling that cannot run, so a copy of it stays visible text, as does DeepSeek markup inside a fenced code block (reported by [@radkawar](https://github.com/radkawar)).
 - Off a model's official endpoint, reasoning tags such as `<think>` in files, pages and messages are sent to the model in a spelling that is not a reasoning tag, so repeating them no longer hides the rest of the reply as thinking (reported by [@radkawar](https://github.com/radkawar)).
 
