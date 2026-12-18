@@ -42,6 +42,10 @@
 - Default model selection for the smol, slow, and judge roles now prefers Stencil-hosted models
 - Stencil now appears first in `/login`, without the “invite only” label.
 - New sessions reuse the previously downloaded model catalog when it hasn’t changed, avoiding another download.
+- New sessions reuse the models catalog an earlier session downloaded while it is unchanged, instead of downloading it again
+### Added
+
+- Added the `mittwald` provider (mittwald AI Hosting). Its chat models are discovered live from the endpoint, so new or retired models need no omp update ([#23262](https://github.com/can1357/oh-my-pi/pull/23262) by [@dfischer-mw](https://github.com/dfischer-mw)).
 
 ## [19.7.1] - 2026-12-17
 

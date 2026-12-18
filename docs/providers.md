@@ -179,6 +179,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `scaleway`                       | `SCW_SECRET_KEY`, then `SCW_API_KEY`                                                |
 | `otari`                          | `OTARI_API_KEY`                                                                     |
 | `verda`                          | `VERDA_INFERENCE_API_KEY`                                                           |
+| `mittwald`                       | `MITTWALD_API_KEY`                                                                  |
 | `aimlapi`                        | `AIMLAPI_API_KEY`                                                                   |
 | `gitlab-duo`, `gitlab-duo-agent` | `GITLAB_TOKEN`                                                                      |
 | `opencode-zen`, `opencode-go`    | `OPENCODE_API_KEY`                                                                  |
@@ -214,6 +215,8 @@ For `xai-oauth`, `XAI_API_KEY` is accepted for an explicit request but does not 
 `nace` serves Nace's Drex decision models (`nace/drex-max-v1.1`, `nace/drex-max-finance` and the text-only `nace/drex-v2.0`) as `judge` models; assign one to the `judge` role to use it. `/login nace` prompts for an API key from `https://console.nace.ai/dashboard/api-keys`; to use an environment variable, set `NACE_API_KEY`. The Drex Max models take up to 8 PNG, JPEG, or WebP images per request. Drex rejects any text that holds a base64 image, audio, video, or PDF data URL, so OMP replaces each one in the state, instructions, and criteria with a description such as `[image/png base64 data URL]`.
 
 `/login snowflake` prompts for your Snowflake account identifier or account URL, then signs in through the browser with Snowflake's built-in local-application OAuth integration and stores the account with the token. To use environment variables instead, set both `SNOWFLAKE_PAT` and `SNOWFLAKE_ACCOUNT`.
+
+`mittwald` is mittwald AI Hosting (OpenAI-compatible Chat Completions, hosted in Germany). Create a key in mStudio under your project's AI Hosting section (an mStudio API token is a different credential), then run `/login mittwald` or set `MITTWALD_API_KEY`. The model list is discovered live from `https://llm.aihosting.mittwald.de/v1/models`: only `mode: "chat"` rows are kept, the OCR-only `GLM-OCR` is dropped, and context and output limits come from `max_input_tokens` and `max_output_tokens` (output capped at 131072). Because that endpoint publishes no capability flags, known models carry reviewed capabilities and a new model defaults to reasoning and tool calling on with text input. Added or retired models appear without an omp update.
 
 `charm-hyper` is Charm's OpenAI-compatible inference gateway for coding agents. Issue or manage a key at `https://hyper.charm.land/`; the model list is discovered live from the provider's public `/v1/models` endpoint, and `HYPER_API_KEY` is accepted as a fallback alias for `CHARM_HYPER_API_KEY`.
 

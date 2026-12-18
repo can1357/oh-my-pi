@@ -5802,6 +5802,48 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/**
+ * mittwald AI Hosting: the live `/v1/models` roster is the whole catalog. Rows are kept only when
+ * `mode` is exactly `chat` (embedding, rerank, decisions and audio rows are not chat models) and
+ * the OCR-only id is dropped by the `exclude-models` rule. Limits come from `max_input_tokens` /
+ * `max_output_tokens`; the provider-wide output ceiling lives in `providers/mittwald.kdl`. The
+ * endpoint publishes no capability flags, so the KDL seed supplies them for known ids and unknown
+ * ids default to reasoning on, text input. The roster is per key and endpoint, so the cache is too.
+ */
+export function mittwaldModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("mittwald")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "mittwald",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("mittwald", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		dynamicModelsAuthoritative: true,
+		filterModel: (entry, model) => entry.mode === "chat" && !isExcludedModel("mittwald", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const contextWindow = toPositiveNumber(entry.max_input_tokens, reference?.contextWindow ?? null);
+			// Budget: the live value, else the reviewed seed; a known id never exceeds its seed budget.
+			const liveMaxTokens = toPositiveNumber(entry.max_output_tokens, null);
+			const budget =
+				liveMaxTokens !== null && reference?.maxTokens != null
+					? Math.min(liveMaxTokens, reference.maxTokens)
+					: (liveMaxTokens ?? reference?.maxTokens ?? null);
+			// A budget equal to the window leaves no room for input: keep at most half of it.
+			const maxTokens =
+				budget !== null && contextWindow !== null ? Math.min(budget, Math.floor(contextWindow / 2)) : budget;
+			const base = reference
+				? mapWithBundledReference(entry, defaults, reference)
+				: { ...defaults, reasoning: defaults.reasoning ?? true };
+			return { ...base, contextWindow, maxTokens };
+		},
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
