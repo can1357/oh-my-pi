@@ -8,6 +8,8 @@ import type {
 	CredentialRankingStrategy,
 	PlanGate,
 	UsageAmount,
+	UsageCreditFunding,
+	UsageCredits,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -122,6 +124,7 @@ interface ParsedUsage {
 	secondary?: ParsedUsageWindow;
 	additional: ParsedAdditionalUsage[];
 	spendCap?: ParsedSpendCap;
+	credits?: UsageCredits;
 	/**
 	 * True when the account can still serve requests on credits after its plan
 	 * windows report `limit_reached`. `/wham/usage` only describes the *plan*
@@ -259,21 +262,79 @@ function parseAdditionalRateLimit(payload: unknown): ParsedAdditionalUsage | nul
  * "allowance spent", not "request refused".
  */
 function hasPlanCreditOverage(
-	payload: Record<string, unknown>,
+	credits: Omit<UsageCredits, "funding">,
 	planLimitReached: boolean | undefined,
 	spendCap: ParsedSpendCap | undefined,
 ): boolean {
 	if (planLimitReached !== true) return false;
-	const credits = isRecord(payload.credits) ? payload.credits : undefined;
-	if (!credits) return false;
-	if (credits.unlimited !== true && credits.has_credits !== true) return false;
-	if (credits.overage_limit_reached === true) return false;
-	const spendControl = isRecord(payload.spend_control) ? payload.spend_control : undefined;
-	if (spendControl?.reached === true) return false;
+	if (credits.unlimited !== true && credits.hasCredits !== true) return false;
+	if (credits.overageLimitReached === true || credits.spendCapReached === true) return false;
 	// Without an explicit verdict, a spend cap whose counters show no headroom
 	// cannot fund overage either.
-	if (spendCap && spendCap.reached === undefined && (spendCap.usedFraction ?? 0) >= 1) return false;
-	return true;
+	return !(spendCap && spendCap.reached === undefined && (spendCap.usedFraction ?? 0) >= 1);
+}
+
+/**
+ * The plan verdict with credit overage applied: only allowance exhaustion is
+ * something credits pay for. Credit-billed seats have no included allowance,
+ * so every request they serve is paid in credits and their spend cap decides.
+ */
+function creditFunding(
+	credits: Omit<UsageCredits, "funding">,
+	rateLimit: Record<string, unknown> | undefined,
+	spendCap: ParsedSpendCap | undefined,
+	creditOverage: boolean,
+): UsageCreditFunding {
+	if (creditOverage) return "credits";
+	if (!rateLimit) {
+		if (credits.spendCapReached === true) return "blocked";
+		if (!spendCap) return "unknown";
+		if (spendCap.reached === false) return "credits";
+		return (spendCap.usedFraction ?? 0) >= 1 ? "blocked" : "unknown";
+	}
+	const allowed = toBoolean(rateLimit.allowed);
+	const planLimitReached = toBoolean(rateLimit.limit_reached);
+	if (allowed === true && planLimitReached !== true) return "included";
+	if (allowed === false || planLimitReached === true) return "blocked";
+	return "unknown";
+}
+
+/**
+ * The `credits` block with the verdicts that decide whether it pays:
+ * `includedUsageAllowed` is the plan's own `rate_limit.allowed`, read before
+ * {@link buildPlanMeterState} folds credit funding into the account verdict,
+ * and `funding` carries the same overage decision (`overage`) that verdict takes.
+ */
+function parseCredits(
+	payload: Record<string, unknown>,
+	rateLimit: Record<string, unknown> | undefined,
+	spendCap: ParsedSpendCap | undefined,
+): { credits: UsageCredits; overage: boolean } | undefined {
+	if (!isRecord(payload.credits)) return undefined;
+	const block = payload.credits;
+	const balance =
+		typeof block.balance === "string" && block.balance.trim()
+			? block.balance
+			: typeof block.balance === "number" && Number.isFinite(block.balance)
+				? String(block.balance)
+				: null;
+	const hasCredits = toBoolean(block.has_credits);
+	const unlimited = toBoolean(block.unlimited);
+	const overageLimitReached = toBoolean(block.overage_limit_reached);
+	const spendCapReached = isRecord(payload.spend_control) ? toBoolean(payload.spend_control.reached) : undefined;
+	const includedUsageAllowed = rateLimit ? toBoolean(rateLimit.allowed) : undefined;
+	const credits = {
+		balance,
+		unit: "credits" as const,
+		...(hasCredits !== undefined && { hasCredits }),
+		...(unlimited !== undefined && { unlimited }),
+		...(overageLimitReached !== undefined && { overageLimitReached }),
+		...(spendCapReached !== undefined && { spendCapReached }),
+		...(includedUsageAllowed !== undefined && { includedUsageAllowed }),
+	};
+	const planLimitReached = rateLimit ? toBoolean(rateLimit.limit_reached) : undefined;
+	const overage = hasPlanCreditOverage(credits, planLimitReached, spendCap);
+	return { credits: { ...credits, funding: creditFunding(credits, rateLimit, spendCap, overage) }, overage };
 }
 
 function parseSpendCap(payload: Record<string, unknown>): ParsedSpendCap | undefined {
@@ -319,7 +380,8 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 		.map(parseAdditionalRateLimit)
 		.filter((value): value is ParsedAdditionalUsage => value !== null);
 	const spendCap = parseSpendCap(payload);
-	if (!rateLimit && additional.length === 0 && !spendCap) return null;
+	const credits = parseCredits(payload, rateLimit, spendCap);
+	if (!rateLimit && additional.length === 0 && !spendCap && !credits) return null;
 	const planLimitReached = rateLimit ? toBoolean(rateLimit.limit_reached) : undefined;
 	// Credit-billed seats carry no plan windows: the spend cap is the plan
 	// meter, so its `reached` flag is the chat verdict. An omitted flag stays
@@ -333,7 +395,8 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 		secondary: rateLimit ? parseUsageWindow(rateLimit.secondary_window) : undefined,
 		additional,
 		...(spendCap ? { spendCap } : {}),
-		creditOverage: hasPlanCreditOverage(payload, planLimitReached, spendCap),
+		...(credits ? { credits: credits.credits } : {}),
+		creditOverage: credits?.overage === true,
 		raw: payload as CodexUsagePayload,
 	};
 	if (
@@ -342,7 +405,8 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 		parsed.allowed === undefined &&
 		parsed.limitReached === undefined &&
 		parsed.additional.length === 0 &&
-		!parsed.spendCap
+		!parsed.spendCap &&
+		!parsed.credits
 	) {
 		return null;
 	}
@@ -609,7 +673,8 @@ function buildPlanMeterState(
 export const openaiCodexUsageProvider: UsageProvider = {
 	id: "openai-codex",
 	// v1: credit-billed seats gained the spend-cap limit; retire their limitless reports.
-	cacheVersion: 1,
+	// v2: reports carry `credits`; retire reports cached without them.
+	cacheVersion: 2,
 	supports(params: UsageFetchParams): boolean {
 		return params.provider === "openai-codex" && params.credential.type === "oauth";
 	},
@@ -776,6 +841,7 @@ export const openaiCodexUsageProvider: UsageProvider = {
 			fetchedAt: nowMs,
 			limits,
 			...(resetCredits ? { resetCredits } : {}),
+			...(parsed?.credits ? { credits: parsed.credits } : {}),
 			metadata: {
 				planType,
 				...buildPlanMeterState(parsed?.allowed, parsed?.limitReached, creditOverage),

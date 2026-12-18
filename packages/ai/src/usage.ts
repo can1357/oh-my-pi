@@ -150,6 +150,40 @@ export interface UsageResetCredits {
 	credits?: UsageResetCreditDetail[];
 }
 
+/**
+ * Purchased usage credits an account can spend once its included allowance is
+ * gone. Provider credit units, not USD, and separate from saved resets
+ * ({@link UsageResetCredits}). Optional flags are absent when the provider did
+ * not report them; `false` is a reported value.
+ */
+export interface UsageCredits {
+	/** Provider's exact decimal balance; `null` when the provider sent none (unknown, not zero). */
+	balance: string | null;
+	unit: "credits";
+	/** The account holds credits it can spend. */
+	hasCredits?: boolean;
+	/** Credits never run out for this account. */
+	unlimited?: boolean;
+	/** The account's credit overage cap is reached; credits cannot fund more requests. */
+	overageLimitReached?: boolean;
+	/** The workspace spend control is reached; credits cannot fund more requests. */
+	spendCapReached?: boolean;
+	/** Provider verdict on included plan usage alone, before credits fund any overage. */
+	includedUsageAllowed?: boolean;
+	/** Where the account's next ordinary request is paid from, as the provider's own quota decision has it. */
+	funding: UsageCreditFunding;
+}
+
+/**
+ * Where an account's next ordinary request is paid from:
+ * - `included`: the plan allowance covers it
+ * - `credits`: the plan allowance is spent and purchased credits pay
+ * - `blocked`: the request is refused and credits cannot pay for it (none to spend, a cap,
+ *   or a refusal that is not allowance exhaustion)
+ * - `unknown`: the provider gave no verdict
+ */
+export type UsageCreditFunding = "included" | "credits" | "blocked" | "unknown";
+
 /** Aggregated usage report for a provider. */
 export interface UsageReport {
 	provider: Provider;
@@ -157,6 +191,8 @@ export interface UsageReport {
 	limits: UsageLimit[];
 	/** Saved rate-limit resets the account can redeem, when the provider reports them. */
 	resetCredits?: UsageResetCredits;
+	/** Purchased credit balance and spend state, when the provider reports them. */
+	credits?: UsageCredits;
 	/**
 	 * Provider-wide disclaimers shown once above per-account sections.
 	 * Use this for caveats that apply to every limit (e.g. "OMP-observed
@@ -317,6 +353,7 @@ export const usageUnitSchema = type(
 	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
 );
 export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
+export const usageCreditFundingSchema = type("'included' | 'credits' | 'blocked' | 'unknown'");
 
 export const usageWindowSchema = type({
 	id: "string",
@@ -386,11 +423,23 @@ export const usageResetCreditsSchema = type({
 	"credits?": usageResetCreditDetailSchema.array(),
 });
 
+export const usageCreditsSchema = type({
+	balance: "string | null",
+	unit: "'credits'",
+	"hasCredits?": "boolean",
+	"unlimited?": "boolean",
+	"overageLimitReached?": "boolean",
+	"spendCapReached?": "boolean",
+	"includedUsageAllowed?": "boolean",
+	funding: usageCreditFundingSchema,
+});
+
 export const usageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"credits?": usageCreditsSchema,
 	"notes?": "string[]",
 	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
