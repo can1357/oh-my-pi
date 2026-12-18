@@ -41,6 +41,10 @@ omp stats --summary
 omp stats --json
 ```
 
+`omp stats --predictions` reads the active profile's prediction history without starting the dashboard. It reports the share of turns with logged offers where you inserted at least one prediction, then the share of individual alternatives inserted. Inserting two different alternatives on one turn counts as one turn and two alternatives. The history records insertions, not which alternatives you saw or what you sent.
+
+With `--json`, `acceptedTurns / offeredTurns` gives `turnAcceptanceRate`. The per-alternative fields remain `accepted`, `offered`, and `acceptanceRate`. Both rates are `null` when there are no logged offers.
+
 The dashboard answers to its `--host` name, IP addresses, `localhost`, single-label names, and `.localhost`, `.local`, `.internal`, `.home.arpa`, `.lan`, `.home`, `.corp`, `.localdomain` and Tailscale `.ts.net` names. Any other host name (for example a reverse proxy's or tunnel's domain) is refused to block DNS rebinding unless listed in `OMP_STATS_ALLOWED_HOSTS`; a `*.` entry allows that domain's subdomains:
 
 ```bash

@@ -17,21 +17,27 @@ export default class Stats extends Command {
 		host: Flags.string({ description: "Host to bind", default: "127.0.0.1" }),
 		json: Flags.boolean({ char: "j", description: "Output stats as JSON", default: false }),
 		summary: Flags.boolean({ char: "s", description: "Print summary to console", default: false }),
-		predictions: Flags.boolean({ description: "Report acceptance across logged composer prediction alternatives" }),
+		predictions: Flags.boolean({ description: "Report composer prediction insertions by turn and alternative" }),
 	};
 
 	async run(): Promise<void> {
 		const { flags } = await this.parse(Stats);
 		if (flags.predictions) {
-			const { offered, accepted } = readPredictionCounts();
+			const { offeredTurns, acceptedTurns, offered, accepted } = readPredictionCounts();
+			const turnAcceptanceRate = offeredTurns === 0 ? null : acceptedTurns / offeredTurns;
 			const acceptanceRate = offered === 0 ? null : accepted / offered;
 			if (flags.json) {
-				console.log(JSON.stringify({ offered, accepted, acceptanceRate }));
-			} else if (acceptanceRate === null) {
+				console.log(
+					JSON.stringify({ offeredTurns, acceptedTurns, turnAcceptanceRate, offered, accepted, acceptanceRate }),
+				);
+			} else if (turnAcceptanceRate === null || acceptanceRate === null) {
 				console.log("No composer predictions recorded.");
 			} else {
 				console.log(
-					`Composer prediction acceptance: ${formatPercent(acceptanceRate)} (${accepted} of ${offered} offered alternatives)`,
+					`Composer prediction use: ${formatPercent(turnAcceptanceRate)} (${acceptedTurns} of ${offeredTurns} turns with logged offers)`,
+				);
+				console.log(
+					`Alternatives inserted: ${formatPercent(acceptanceRate)} (${accepted} of ${offered} offered alternatives)`,
 				);
 			}
 			return;
