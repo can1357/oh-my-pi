@@ -11,11 +11,11 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../../plan-mode/plan-files";
+import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../../plan-mode/plan-tools";
 import planModeApprovedPrompt from "../../prompts/system/plan-mode-approved.md" with { type: "text" };
 import rpcPlanNotApprovedPrompt from "../../prompts/system/rpc-plan-not-approved.md" with { type: "text" };
 import type { AgentSession } from "../../session/agent-session";
 import type { SessionManager } from "../../session/session-manager";
-import { isMCPToolName } from "../../tools/builtin-names";
 import type { PlanProposalHandler } from "../../tools/resolve";
 import { ToolError } from "../../tools/tool-errors";
 
@@ -65,11 +65,8 @@ export type RpcPlanSession = Pick<
 	>;
 };
 
-/** The non-MCP tool selection before plan mode, restored when it ends. */
-interface ToolPresentation {
-	enabled: string[];
-	mounted: string[];
-	registered: string[];
+/** The tool selection before plan mode, restored when it ends. */
+interface ToolPresentation extends PlanToolSnapshot {
 	/** The transcript plan mode belongs to: a failed restore after a switch moves plan mode to the new one explicitly. */
 	sessionId: string;
 }
@@ -134,34 +131,23 @@ export class RpcPlanController {
 		const previous = session.getPlanModeState();
 		if (previous?.enabled) return;
 
-		// Only the built-in `write` keeps plan mode's plan-file guard, so a shadowing extension `write` is left out.
-		const enabled = session.getEnabledToolNames();
-		const builtInWrite = session.hasBuiltInTool("write");
-		const planTools = [...new Set([...enabled.filter(name => name !== "write"), ...(builtInWrite ? ["write"] : [])])];
-		const presentation: ToolPresentation = {
-			enabled: enabled.filter(name => !isMCPToolName(name)),
-			mounted: session.getMountedToolCommandNames().filter(name => !isMCPToolName(name)),
-			registered: session.getAllToolNames(),
-			sessionId,
-		};
-
-		// Plan state lands before the tool set: it decides how `propose` is presented.
 		const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
-		session.setPlanModeState({
-			enabled: true,
-			planFilePath,
-			workflow: previous?.workflow ?? "parallel",
-			reentry: previous !== undefined,
-		});
 		// Saved before the switch: a reset during it queues its restore behind the switch on the tool registry.
+		const presentation: ToolPresentation = { ...snapshotPlanTools(session), sessionId };
 		this.#previousTools = presentation;
 		try {
-			await session.setActiveToolsByName(planTools);
+			await enterPlanTools(
+				session,
+				{
+					enabled: true,
+					planFilePath,
+					workflow: previous?.workflow ?? "parallel",
+					reentry: previous !== undefined,
+				},
+				presentation,
+			);
 		} catch (error) {
-			if (epoch === this.#epoch) {
-				session.setPlanModeState(previous);
-				this.#previousTools = undefined;
-			}
+			if (epoch === this.#epoch) this.#previousTools = undefined;
 			throw error;
 		}
 		// A reset or session switch during an await owns leaving plan mode; nothing may land in the new transcript.
@@ -210,16 +196,12 @@ export class RpcPlanController {
 
 		// This exit owns the snapshot from here on, so an entry after it saves its own and keeps it.
 		this.#previousTools = undefined;
-		const restoring = session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered, {
-			leavingPlanMode: true,
-		});
-		this.#restoring = restoring;
-		// Plan state, and with it the guard on a plan-granted `write`, stays until the plan tools are actually gone.
-		// A failed restore leaves them on, so plan mode stays with them and leaving can be retried.
+		// A failed restore keeps plan state and its tools, so leaving can be retried.
 		// Entries wait for the restore to settle, so none can have replaced the state meanwhile.
+		const restoring = leavePlanTools(session, previous);
+		this.#restoring = restoring;
 		try {
 			await restoring;
-			session.setPlanModeState(undefined);
 			return true;
 		} catch (error) {
 			const sessionId = session.sessionManager.getSessionId();
