@@ -349,8 +349,9 @@ fn is_test_summary(line: &str) -> bool {
 }
 
 fn is_failed_test_start(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("failed ") || lower.starts_with("[fail]") || lower.contains(" failed [")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("failed ") || lower.starts_with("[fail]") || lower.contains(" failed [")
+	})
 }
 
 fn is_test_section_boundary(line: &str) -> bool {
