@@ -4,18 +4,15 @@
 
 ### Added
 
-- RPC `get_state` reports `fastModeSupported`: whether turning Fast on for the active model changes its requests ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
-- Share your favourite omp Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `omp-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-omp tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
-### Changed
-
-- Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 - RPC `get_state` reports whether the advisor is on (`advisorEnabled`) and lists each advisor with its status and model (`advisors`), so clients can show an advisor that settings turn on by default; an entry with `model` has a live runtime attached ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95))
+- RPC `get_state` reports `fastModeSupported`: whether turning Fast on for the active model changes its requests ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 
 ### Changed
 
 - `@oh-my-pi/pi-coding-agent/tiny/text` and `@oh-my-pi/pi-coding-agent/tools/html-form/data` no longer reach the `pi-utils` root through their imports, so RPC hosts can bundle them for Node without `bun:sqlite` or `bun:ffi`. `tiny/text` still calls `Bun.stripANSI`, so a Node bundle must replace it (for example, define it as `stripVTControlCharacters` from `node:util`) or its first title check throws `ReferenceError: Bun is not defined` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
 - RPC side questions (`btw`) follow the `btw.inject` setting when the command leaves `inject` out ([#23067](https://github.com/can1357/oh-my-pi/pull/23067) by [@pasquale95](https://github.com/pasquale95))
+- `/fast` and `set_fast_mode` refuse to turn Fast on where it changes nothing: hosts that never receive it, such as Claude through OpenRouter, and models that always send it, which now report Fast active even with `/fast` off. An Anthropic-compatible host supports Fast when its resolved compat marks it first-party ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 
 ### Fixed
 
@@ -101,10 +98,6 @@
 - Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
-
-### Changed
-
-- `/fast` and `set_fast_mode` refuse to turn Fast on where it changes nothing: hosts that never receive it, such as Claude through OpenRouter, and models that always send it, which now report Fast active even with `/fast` off. An Anthropic-compatible host supports Fast when its resolved compat marks it first-party ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 
 ## [19.7.1] - 2026-12-17
 
