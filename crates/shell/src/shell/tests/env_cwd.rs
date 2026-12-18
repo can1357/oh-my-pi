@@ -141,6 +141,74 @@ fn inherited_temp_keys_fold_to_uppercase() {
 	assert_eq!(vars.get("Temp"), None);
 }
 
+/// Windows env names are case-insensitive: a host `Home` / `userprofile`
+/// must surface as `HOME` / `USERPROFILE` (the exact-byte names the shell
+/// and its children read), and differently-cased duplicates collapse to
+/// exactly one entry each. An explicit `HOME` is kept as-is (the last
+/// casing's value, as with any overwritten session var) and a
+/// `USERPROFILE`-only environment seeds exactly one `HOME`.
+#[cfg(windows)]
+#[test]
+fn inherited_home_and_userprofile_keys_fold_to_canonical() {
+	let mut vars = HashMap::new();
+	copy_env_into(
+		&mut vars,
+		[
+			("Home", "rel\\home"),
+			("HOME", "rel\\later-home"),
+			("userprofile", "rel\\profile"),
+			("USERPROFILE", "rel\\later-profile"),
+		]
+		.into_iter()
+		.map(|(key, value)| (key.into(), value.into())),
+	);
+	crate::windows::seed_home_from_userprofile(&mut vars);
+
+	let home_keys: Vec<&str> =
+		vars.keys().filter(|key| key.eq_ignore_ascii_case("HOME")).map(String::as_str).collect();
+	assert_eq!(home_keys, ["HOME"], "exactly one canonical HOME");
+	assert_eq!(vars.get("HOME").map(String::as_str), Some("rel\\later-home"));
+	let profile_keys: Vec<&str> = vars
+		.keys()
+		.filter(|key| key.eq_ignore_ascii_case("USERPROFILE"))
+		.map(String::as_str)
+		.collect();
+	assert_eq!(profile_keys, ["USERPROFILE"], "exactly one canonical USERPROFILE");
+	assert_eq!(vars.get("USERPROFILE").map(String::as_str), Some("rel\\later-profile"));
+
+	// The session overlay folds the same way, and a session `Home` wins
+	// over the host `USERPROFILE` it would otherwise be seeded from.
+	let mut vars = HashMap::new();
+	copy_env_into(
+		&mut vars,
+		[("userprofile", "rel\\profile")].into_iter().map(|(key, value)| (key.into(), value.into())),
+	);
+	apply_session_env(
+		&mut vars,
+		&HashMap::from([("Home".to_string(), "rel\\session-home".to_string())]),
+	);
+	crate::windows::seed_home_from_userprofile(&mut vars);
+
+	let home_keys: Vec<&str> =
+		vars.keys().filter(|key| key.eq_ignore_ascii_case("HOME")).map(String::as_str).collect();
+	assert_eq!(home_keys, ["HOME"], "exactly one canonical HOME from the session overlay");
+	assert_eq!(vars.get("HOME").map(String::as_str), Some("rel\\session-home"));
+
+	// `USERPROFILE`-only: exactly one `HOME` is seeded, for the session and
+	// therefore for every child.
+	let mut vars = HashMap::new();
+	copy_env_into(
+		&mut vars,
+		[("userprofile", "rel\\profile")].into_iter().map(|(key, value)| (key.into(), value.into())),
+	);
+	crate::windows::seed_home_from_userprofile(&mut vars);
+
+	let home_keys: Vec<&str> =
+		vars.keys().filter(|key| key.eq_ignore_ascii_case("HOME")).map(String::as_str).collect();
+	assert_eq!(home_keys, ["HOME"], "USERPROFILE seeds exactly one HOME");
+	assert_eq!(vars.get("HOME").map(String::as_str), Some("rel\\profile"));
+}
+
 /// A host cwd spelled with 8.3 short names matches the stored long form of
 /// the same directory, so no redundant directory change runs.
 #[cfg(windows)]

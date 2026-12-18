@@ -63,6 +63,25 @@ pub fn configure_windows_path<S: std::hash::BuildHasher>(vars: &mut HashMap<Stri
 	}
 }
 
+/// Seed `HOME` from `USERPROFILE` in `vars` when no `HOME` is present, so
+/// children receive it in their environment: the bash startup synthesis of
+/// `HOME` from the user database is not exported, so without this a child
+/// such as PowerShell sees no `HOME` at all. An explicit `HOME` is kept.
+/// `vars` keys are already canonical (`HOME` / `USERPROFILE` exactly, from
+/// the session merge), so a plain lookup decides.
+pub fn seed_home_from_userprofile<S: std::hash::BuildHasher>(
+	vars: &mut HashMap<String, String, S>,
+) {
+	let Some(userprofile) = vars
+		.get("USERPROFILE")
+		.filter(|value| !value.is_empty())
+		.cloned()
+	else {
+		return;
+	};
+	vars.entry("HOME".to_owned()).or_insert(userprofile);
+}
+
 /// Expand 8.3 short-name components (e.g. `ADMINI~1`) in `path` to their long
 /// form, leaving the path otherwise unchanged (symlinks and junctions kept).
 pub fn expand_to_long_path(path: &Path) -> PathBuf {

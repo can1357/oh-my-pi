@@ -943,6 +943,30 @@ pub(crate) const fn normalize_inherited_env_key(key: &str) -> &str {
 	key
 }
 
+/// Canonical spelling for a key entering the session environment on
+/// Windows, where env names are case-insensitive: `HOME` and
+/// `USERPROFILE` in addition to [`normalize_inherited_env_key`]. Only the
+/// session merge path (`copy_env_into` / `apply_session_env`) uses this;
+/// the process environment and the per-command env keep their narrower
+/// spellings, so exactly one `HOME` / `USERPROFILE` reaches the shell and
+/// its children.
+#[cfg(windows)]
+const fn canonical_session_env_key(key: &str) -> &str {
+	let key = normalize_inherited_env_key(key);
+	if key.eq_ignore_ascii_case("HOME") {
+		"HOME"
+	} else if key.eq_ignore_ascii_case("USERPROFILE") {
+		"USERPROFILE"
+	} else {
+		key
+	}
+}
+
+#[cfg(not(windows))]
+const fn canonical_session_env_key(key: &str) -> &str {
+	normalize_inherited_env_key(key)
+}
+
 /// Value exported for an inherited (already normalized) env key.
 ///
 /// A host `TEMP`/`TMP`/`TMPDIR` may carry an 8.3 profile alias
@@ -1044,7 +1068,7 @@ fn copy_env_into(
 		let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
 			continue;
 		};
-		let normalized_key = normalize_inherited_env_key(key);
+		let normalized_key = canonical_session_env_key(key);
 		if should_skip_env_var(normalized_key) || is_git_repo_location_var(normalized_key) {
 			continue;
 		}
@@ -1075,7 +1099,7 @@ fn copy_env_into(
 /// and temp-path expansion.
 fn apply_session_env(vars: &mut HashMap<String, String>, session_env: &HashMap<String, String>) {
 	for (key, value) in session_env {
-		let normalized_key = normalize_inherited_env_key(key);
+		let normalized_key = canonical_session_env_key(key);
 		if should_skip_env_var(normalized_key) || is_git_repo_location_var(normalized_key) {
 			continue;
 		}
@@ -1094,7 +1118,10 @@ fn session_vars(config: &ShellConfig) -> HashMap<String, String> {
 		apply_session_env(&mut vars, env);
 	}
 	#[cfg(windows)]
-	crate::windows::configure_windows_path(&mut vars);
+	{
+		crate::windows::seed_home_from_userprofile(&mut vars);
+		crate::windows::configure_windows_path(&mut vars);
+	}
 	vars
 }
 
