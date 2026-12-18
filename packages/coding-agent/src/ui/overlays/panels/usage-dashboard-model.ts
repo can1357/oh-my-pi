@@ -17,7 +17,9 @@ import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
+	type UsageCreditsSummary,
 	type UsageResetSummary,
 } from "../../../session/usage-display";
 import type { AiuTotals } from "../../../session/aiu-billing";
@@ -74,7 +76,14 @@ export interface ProviderCard {
 	/** Nothing used anywhere: collapses into the "untouched" line. */
 	readonly idle: boolean;
 	readonly resetCredits?: ResetCredits;
+	/** Purchased credits per account, for accounts where they pay or a cap stops them. */
+	readonly credits?: readonly AccountCredits[];
 	readonly daybreakAccounts?: readonly string[];
+}
+
+export interface AccountCredits {
+	readonly account: string;
+	readonly summary: UsageCreditsSummary;
 }
 
 /** Quota rows a card shows before "+N more". */
@@ -238,6 +247,10 @@ export function buildProviderCards(
 		const daybreak = providerReports.flatMap((report, index) =>
 			report.metadata?.daybreak === true ? [accountIdentity(report, index)] : [],
 		);
+		const credits = providerReports.flatMap((report, index) => {
+			const summary = summarizeUsageCredits(report);
+			return summary?.tone ? [{ account: accountIdentity(report, index), summary }] : [];
+		});
 		const card: ProviderCard = {
 			provider,
 			name: providerDisplayName(provider),
@@ -250,9 +263,11 @@ export function buildProviderCards(
 				provider !== "google-ai-ultra" &&
 				missing.length === 0 &&
 				!resetCredits &&
+				credits.length === 0 &&
 				daybreak.length === 0 &&
 				windows.every(window => window.fraction !== undefined && window.fraction < IDLE_FRACTION),
 			resetCredits,
+			...(credits.length > 0 ? { credits } : {}),
 			...(daybreak.length > 0 ? { daybreakAccounts: daybreak } : {}),
 		};
 		cards.push({

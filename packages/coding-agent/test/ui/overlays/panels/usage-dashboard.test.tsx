@@ -1,7 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, it } from "bun:test";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import {
+	buildProviderCards,
 	type DailyActivityPoint,
 	UsageDashboardModel,
 	type UsageDashboardOptions,
@@ -170,4 +172,35 @@ panelSuite({
 		if (!options) throw new Error(`unknown case ${caseName}`);
 		return mountDashboard(options);
 	},
+});
+
+// A spend cap is no stop while included usage still covers the account, so only the paying account lands on the card.
+it("lists on the card only the accounts credits pay for or a cap stops", () => {
+	const [card] = buildProviderCards(
+		[
+			report("openai-codex", "paying@test", [limit("openai-codex", "7d", "7 days", 1, "warning")], {
+				credits: {
+					balance: "20",
+					unit: "credits",
+					hasCredits: true,
+					includedUsageAllowed: false,
+					funding: "credits",
+				},
+			}),
+			report("openai-codex", "covered@test", [limit("openai-codex", "7d", "7 days", 0.4, "ok")], {
+				credits: {
+					balance: "50",
+					unit: "credits",
+					hasCredits: true,
+					spendCapReached: true,
+					includedUsageAllowed: true,
+					funding: "included",
+				},
+			}),
+		],
+		NOW,
+	);
+	expect(card?.credits?.map(entry => [entry.account, entry.summary.short])).toEqual([
+		["paying@test", "20 credits · paying"],
+	]);
 });

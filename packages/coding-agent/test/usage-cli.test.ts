@@ -793,6 +793,46 @@ describe("formatUsageBreakdown", () => {
 		}
 	});
 
+	// `credits` and `resetCredits` are different things a Codex account can hold at once.
+	it("shows purchased credits apart from saved resets, only where they pay or are stopped", () => {
+		const withCredits = (accountId: string, weeklyUsed: number, credits: UsageReport["credits"]): UsageReport => ({
+			...codexResetReport(accountId, weeklyUsed, [3 * DAY]),
+			metadata: { email: `${accountId}@example.test`, accountId, planType: "pro" },
+			credits,
+		});
+		const text = breakdown(
+			[
+				withCredits("paying", 1, {
+					balance: "62170.7214510000",
+					unit: "credits",
+					hasCredits: true,
+					includedUsageAllowed: false,
+					funding: "credits",
+				}),
+				withCredits("capped", 1, {
+					balance: "12",
+					unit: "credits",
+					hasCredits: true,
+					overageLimitReached: true,
+					includedUsageAllowed: false,
+					funding: "blocked",
+				}),
+				withCredits("none", 0.2, {
+					balance: "0",
+					unit: "credits",
+					hasCredits: false,
+					includedUsageAllowed: true,
+					funding: "included",
+				}),
+			],
+			[],
+			{ now: NOW },
+		);
+		expect(text).toMatch(/paying@example\.test.*· 62,170.72 credits · paying for requests · ✦ 1 saved reset/);
+		expect(text).toMatch(/capped@example\.test.*· 12 credits · overage cap reached · ✦ 1 saved reset/);
+		expect(text).toMatch(/none@example\.test.*· plan: pro · ✦ 1 saved reset/);
+	});
+
 	it("renders saved reset expiry state for future and expired credits", () => {
 		const banked = (provider: string, email: string, resetCredits: UsageReport["resetCredits"]): UsageReport => ({
 			...makeReport(provider, email),

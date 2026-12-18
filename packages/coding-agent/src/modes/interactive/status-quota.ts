@@ -8,7 +8,7 @@
  * and untiered groups outrank tiered ones.
  */
 import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
-import { summarizeUsageResetCredits } from "../../session/usage-display";
+import { summarizeUsageCredits, summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
 import type { StatusAccountIdentity, StatusLineHost } from "../view-model/status-line/host";
@@ -107,14 +107,15 @@ export function quotaFromReports(
 	const monthlyProvider = context.provider !== undefined && MONTHLY_SUBSCRIPTION_PROVIDERS[context.provider] === true;
 	const groups = new Map<string, ScopeGroup>();
 	const resetReports: UsageReport[] = [];
+	const creditReports: UsageReport[] = [];
 	const providerReports: UsageReport[] = [];
 	for (const report of reports) {
 		if (!isUsageReport(report)) continue;
 		if (context.provider && report.provider !== context.provider) continue;
 		providerReports.push(report);
-		if (report.resetCredits && (!context.identity || reportMatchesExactIdentity(report, context.identity))) {
-			resetReports.push(report);
-		}
+		const ownReport = !context.identity || reportMatchesExactIdentity(report, context.identity);
+		if (report.resetCredits && ownReport) resetReports.push(report);
+		if (report.credits && ownReport) creditReports.push(report);
 		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
@@ -199,7 +200,22 @@ export function quotaFromReports(
 		}
 	}
 	const limitedAccounts = limitedAccountsOf(providerReports, activeModelId, now);
-	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !limitedAccounts) return undefined;
+	// Only an account whose requests credits are paying for shows them: that is when each turn spends money.
+	// Credits fund the plan meter alone, so a model's own meter (Spark) never shows them, and without
+	// an active identity only a single-account pool knows whose credits they are.
+	const creditReport =
+		selected && selected.priority < 2
+			? undefined
+			: context.identity
+				? creditReports[0]
+				: providerReports.length === 1
+					? creditReports[0]
+					: undefined;
+	const creditSummary = creditReport && summarizeUsageCredits(creditReport);
+	const paidCredits = creditSummary?.funding === "credits" ? { balance: creditSummary.balance } : undefined;
+	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !paidCredits && !limitedAccounts) {
+		return undefined;
+	}
 	return {
 		...(selected?.tier ? { tier: selected.tier } : {}),
 		...(fiveHour ? { fiveHour } : {}),
@@ -207,6 +223,7 @@ export function quotaFromReports(
 		...(sevenDay ? { sevenDay } : {}),
 		...(monthly ? { monthly } : {}),
 		...(resetCredits ? { resetCredits } : {}),
+		...(paidCredits ? { paidCredits } : {}),
 		...(limitedAccounts ? { limitedAccounts } : {}),
 	};
 }

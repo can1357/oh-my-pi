@@ -90,6 +90,28 @@ function retryAfterReport(accountId: string, blockedForMs?: number) {
 	};
 }
 
+/** Two Codex accounts with credits: one past its weekly allowance and paying with them, one still on it. */
+const codexCreditReports = [
+	{
+		provider: "openai-codex",
+		metadata: { accountId: "paying" },
+		limits: [lim("7d", 1, { accountId: "paying" })],
+		credits: {
+			balance: "1234.50",
+			unit: "credits",
+			hasCredits: true,
+			includedUsageAllowed: false,
+			funding: "credits",
+		},
+	},
+	{
+		provider: "openai-codex",
+		metadata: { accountId: "included" },
+		limits: [lim("7d", 0.4, { accountId: "included" })],
+		credits: { balance: "88", unit: "credits", hasCredits: true, includedUsageAllowed: true, funding: "included" },
+	},
+];
+
 const spark = { tier: "spark", modelId: "GPT-5.3-Codex-Spark" };
 const codexSparkReports = [
 	{
@@ -417,6 +439,31 @@ describe("usage status-line segment", () => {
 			options: { modelId: "gemini-4-argon" },
 			has: [],
 			lacks: ["limited", "1/2"],
+		},
+		{
+			name: "shows the balance while purchased credits pay for the active account",
+			reports: codexCreditReports,
+			options: { provider: "openai-codex", activeIdentity: { accountId: "paying" } },
+			has: ["7d 100%", "1,234.5 credits"],
+		},
+		{
+			name: "keeps purchased credits off Spark, whose own meter credits do not fund",
+			reports: [
+				{
+					...codexCreditReports[0],
+					limits: [lim("7d", 1, { accountId: "paying" }), lim("7d", 0.3, { accountId: "paying", ...spark })],
+				},
+			],
+			options: { provider: "openai-codex", modelId: spark.modelId, activeIdentity: { accountId: "paying" } },
+			has: ["7d 30%"],
+			lacks: ["credits"],
+		},
+		{
+			name: "keeps purchased credits out while included usage still covers the active account",
+			reports: codexCreditReports,
+			options: { provider: "openai-codex", activeIdentity: { accountId: "included" } },
+			has: ["7d 40%"],
+			lacks: ["credits"],
 		},
 	])("$name", ({ reports, options, has, lacks = [] }) => {
 		const content = usageText(reports, options);

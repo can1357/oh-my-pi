@@ -74,6 +74,10 @@ function cardLines(
 	const pad = Math.max(0, width - 2 - visibleWidth(name) - visibleWidth(accounts));
 	const lines = [`${statusIcon(theme, cardStatus(card))} ${name}${" ".repeat(pad)}${accounts}`];
 	const indented = (color: string, text: string) => `  ${theme.fg(color, truncate(text, width - 2))}`;
+	for (const { account, summary } of card.credits ?? []) {
+		const owner = card.accounts > 1 ? ` · ${sanitizeDisplayLine(account)}` : "";
+		lines.push(indented(summary.tone ?? "muted", `${summary.short}${owner}`));
+	}
 	for (const account of card.daybreakAccounts ?? [])
 		lines.push(indented("success", `daybreak · ${account.replace(/[\r\n\t]+/g, " ")}`));
 	const resets = card.resetCredits;
