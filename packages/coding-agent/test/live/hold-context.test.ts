@@ -133,10 +133,11 @@ async function startCall(settings: Record<string, unknown> = {}, options?: { hos
 		agent({ type: "message_start", message } as AgentSessionEvent);
 		agent({ type: "message_end", message } as AgentSessionEvent);
 	};
-	const delegate = (id: string) =>
+	// By default distinct per request: the same text with no caller input in between is a repeat.
+	const delegate = (id: string, text = `check ${id}`) =>
 		live({
 			type: "delegation.created",
-			item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: "check it" }] },
+			item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text }] },
 		});
 	delegate("d1");
 	return {
@@ -503,6 +504,47 @@ test("an update after the abort is still sent while the aborted progress stays o
 	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
 		["session.context.append", expect.stringContaining("Background news.")],
 	]);
+	await call.controller.stop();
+});
+
+test("a repeated request answered while the first answer is still held retargets that answer, once", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	call.sent.length = 0;
+	call.finalTargets.length = 0;
+	call.assistantSays("Let me tell you");
+	call.update("Background news.");
+	call.delegate("d2", "Check the build");
+	call.answer("The build is green.");
+	// The same words, no caller input since: the voice's repeat, folded into the held answer.
+	call.delegate("d3", "Check the build");
+	await drain();
+	expect(call.sent).toEqual([]);
+	call.assistantDone("Let me tell you.");
+	vi.advanceTimersByTime(ASSISTANT_TURN_TAIL_MS);
+	await drain();
+	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
+		["session.context.append", expect.stringContaining("Background news.")],
+		["delegation.context.append", expect.stringContaining("The build is green.")],
+	]);
+	expect(call.finalTargets).toEqual(["d3"]);
+	await call.controller.stop();
+});
+
+test("aborting foreign work keeps the answered request replayable for its repeat", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	expect(call.finalTargets).toEqual(["d1"]);
+	// An independent run (another agent's task) is cancelled; no request of the voice is involved.
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	// The voice repeats d1's words with no caller input: answered again at once, no second agent job.
+	call.delegate("d2", "check d1");
+	await drain();
+	expect(call.finalTargets).toEqual(["d1", "d2"]);
 	await call.controller.stop();
 });
 
