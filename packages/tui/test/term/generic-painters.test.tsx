@@ -152,5 +152,12 @@ test("spinner frames follow the clock at the spinner interval; a 0 interval hold
 test("elapsed counts on from the age it first painted", () => {
 	expect(paint(<elapsed age={4200} />, 10, { now: 1000 })).toEqual(["4.2s"]);
 	expect(paint(<elapsed age={0} stopped={65_000} format="clock" />, 10)).toEqual(["1:05"]);
-	expect(formatDuration(3_725_000)).toBe("1h 2m");
+	expect(formatDuration(3_725_000)).toBe("1h 02m");
+});
+
+test("elapsed reads Tern's short format, the one fold rows and tool lines share", () => {
+	expect(paint(<elapsed age={0} stopped={950} />, 10)).toEqual(["0.9s"]);
+	expect(paint(<elapsed age={0} stopped={4_250} />, 10)).toEqual(["4.2s"]);
+	expect(paint(<elapsed age={0} stopped={65_000} />, 10)).toEqual(["1m 05s"]);
+	expect(paint(<elapsed age={-5_000} />, 10)).toEqual(["0.0s"]);
 });
