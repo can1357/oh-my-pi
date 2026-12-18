@@ -662,6 +662,35 @@ describe("selective commit flow", () => {
 		}
 	});
 
+	it("keeps HEAD's file modes without core.fileMode, as git does on Windows", async () => {
+		const repo = await emptyRepo();
+		await repo.git("config", "core.fileMode", "false");
+		await repo.seed({ "run.sh": "#!/bin/sh\necho one\n", "plain.txt": "plain\n" });
+		await repo.git("update-index", "--chmod=+x", "run.sh");
+		await repo.git("commit", "-qm", "make run.sh executable");
+
+		// The worktree's executable bits disagree with HEAD on every path; git ignores them all.
+		await repo.write("Main", undefined, "run.sh", "#!/bin/sh\necho two\n");
+		await fs.chmod(repo.at("run.sh"), 0o644);
+		await repo.write("Main", undefined, "plain.txt", "plain\nmore\n");
+		await fs.chmod(repo.at("plain.txt"), 0o755);
+		await repo.write("Main", undefined, "new.sh", "#!/bin/sh\n");
+		await fs.chmod(repo.at("new.sh"), 0o755);
+		await repo.journal.flush();
+
+		const draft = await repo.draft();
+		expect(draft.summary()).not.toMatch(/mode \d+ →/);
+		await repo.commit(draft, "fix: text-only edits");
+
+		const oracleIndex = { GIT_INDEX_FILE: repo.at(".git/oracle-index") };
+		await git(repo.root, ["read-tree", "HEAD~1"], oracleIndex);
+		await git(repo.root, ["add", "-A"], oracleIndex);
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(await git(repo.root, ["write-tree"], oracleIndex));
+		expect(await repo.git("ls-tree", "HEAD")).toMatch(
+			/^100644 .*\tnew\.sh\n100644 .*\tplain\.txt\n100755 .*\trun\.sh\n$/,
+		);
+	});
+
 	it("makes the first commit of a repository without commits", async () => {
 		const repo = await emptyRepo();
 		await repo.edit({ "first.txt": "first\n", "second.txt": "second\n" });
