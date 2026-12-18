@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut; then the run ends on that turn ([#23388](https://github.com/can1357/oh-my-pi/pull/23388) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
