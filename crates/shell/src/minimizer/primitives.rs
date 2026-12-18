@@ -38,6 +38,37 @@ pub const fn reduced(cap: usize, by: usize) -> usize {
 /// and `git diff`/`git show` patches were followed by a read of the raw output.
 pub const WHOLE_OUTPUT_BYTES: usize = 16 * 1024;
 
+/// Longest text [`with_ascii_lowercase`] lowers on the stack; longer text is
+/// lowered into a heap buffer.
+const STACK_LOWER_BYTES: usize = 256;
+
+/// Call `f` with the ASCII-lowercased `text`, lowered into a stack buffer when
+/// it fits, so per-line case-insensitive checks need no heap allocation.
+#[inline]
+pub fn with_ascii_lowercase<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
+	if text.len() > STACK_LOWER_BYTES {
+		return f(&text.to_ascii_lowercase());
+	}
+	let mut buf = [0u8; STACK_LOWER_BYTES];
+	let lower = &mut buf[..text.len()];
+	lower.copy_from_slice(text.as_bytes());
+	lower.make_ascii_lowercase();
+	// SAFETY: `lower` copies valid UTF-8 and changes only ASCII bytes, each into
+	// another ASCII byte, so it is still valid UTF-8.
+	f(unsafe { std::str::from_utf8_unchecked(lower) })
+}
+
+/// `text.to_ascii_lowercase().starts_with(prefix)` for an ASCII-lowercase
+/// `prefix`, without lowering `text`.
+#[inline]
+#[must_use]
+pub fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+	text
+		.as_bytes()
+		.get(..prefix.len())
+		.is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// Remove ANSI CSI escape sequences while preserving line endings verbatim.
 #[must_use]
 pub fn strip_ansi(input: &str) -> String {
