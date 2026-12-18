@@ -52,6 +52,7 @@ export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoa
 			filterBrowser: options?.filterBrowser,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			includeLightpanda: options?.includeLightpanda,
 			allowedServers: options?.allowedServers,
 		});
 	} catch (error) {

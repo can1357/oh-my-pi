@@ -48,7 +48,11 @@ describe("MCP scope filtering precedes connection-equivalence deduplication", ()
 	] as const)("%s", async (_name, enableProjectConfig, project, user, winner, level) => {
 		await writeMcpJson(path.join(dirs.project, ".omp"), project);
 		await writeMcpJson(dirs.agent, user);
-		const result = await loadAllMCPConfigs(dirs.project, { enableProjectConfig, filterExa: false });
+		const result = await loadAllMCPConfigs(dirs.project, {
+			enableProjectConfig,
+			filterExa: false,
+			includeLightpanda: false,
+		});
 		expect(Object.keys(result.configs)).toEqual([winner]);
 		expect(result.sources[winner]?.level).toBe(level);
 	});
@@ -59,7 +63,11 @@ describe("MCP scope filtering precedes connection-equivalence deduplication", ()
 			await writeMcpJson(path.join(dirs.project, ".omp"), { project: enabled });
 			await fs.mkdir(dirs.agent, { recursive: true });
 			await Bun.write(path.join(dirs.agent, "mcp.json"), content);
-			const result = await loadAllMCPConfigs(dirs.project, { enableProjectConfig: true, filterExa: false });
+			const result = await loadAllMCPConfigs(dirs.project, {
+				enableProjectConfig: true,
+				filterExa: false,
+				includeLightpanda: false,
+			});
 			expect(Object.keys(result.configs)).toEqual(["project"]);
 			expect(result.sources.project?.level).toBe("project");
 		},

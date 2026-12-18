@@ -152,7 +152,7 @@ When you do not name a browser, omp uses the first of these that applies:
 | 4 | A cmux browser surface | omp runs inside cmux |
 | 5 | omp's own browser | Always available |
 
-omp's own browser is a headless WebKit engine when it is installed, and managed Chromium otherwise. omp downloads one of them the first time it needs a browser. Its own browser has a separate profile, so it does not see your logins.
+For headless opens, omp's own browser is Lightpanda when `lightpanda` is on `PATH` (unless `PI_BROWSER_LIGHTPANDA=0`), else a headless WebKit engine when it is installed, and managed Chromium otherwise. omp downloads WebKit or Chromium the first time it needs one. Its own browser has a separate profile, so it does not see your logins.
 
 To pick one for a task, say so: "use my Chrome", "use your own browser", or "use Chromium". Subagents skip your Chrome, Tern, and cmux unless the task asks for them.
 

@@ -97,7 +97,7 @@ const browserSchema = type({
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
-		"browser to drive: 'relay' (the user's Chrome), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
+		"browser to drive: 'relay' (the user's Chrome), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'lightpanda' (Lightpanda on PATH), 'own' (omp's own browser: headless opens prefer Lightpanda on PATH, else WebKit if installed, else Chromium; visible opens use the WebKit viewer when available, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
 	),
 	"argv?": type("string[]").describe("extra cli args when app is an executable path"),
 	"target?": type("string").describe(
@@ -1169,6 +1169,8 @@ function describeBrowser(tab: TabSession): string {
 			return `connected ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 		case "relay":
 			return `relay ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
+		case "lightpanda":
+			return `lightpanda ${handle.kind.path} (pid ${handle.pid ?? "?"})`;
 	}
 }
 
@@ -1219,5 +1221,7 @@ function describeKind(kind: BrowserKind): string {
 			return `tern:pane ${kind.pane}`;
 		case "webkit":
 			return "omp's headless WebKit";
+		case "lightpanda":
+			return `lightpanda:${kind.path}`;
 	}
 }

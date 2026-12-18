@@ -15,7 +15,12 @@ describe("MCP discovery scope", () => {
 	}
 
 	async function load(activate?: string, allowedServers?: readonly string[]) {
-		const result = await loadAllMCPConfigs(dirs.project, { filterExa: false, activate, allowedServers });
+		const result = await loadAllMCPConfigs(dirs.project, {
+			filterExa: false,
+			includeLightpanda: false,
+			activate,
+			allowedServers,
+		});
 		return { connected: Object.keys(result.configs).sort(), result };
 	}
 

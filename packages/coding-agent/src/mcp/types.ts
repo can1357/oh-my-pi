@@ -131,6 +131,11 @@ export interface MCPStdioServerConfig extends MCPServerConfigBase {
 	envPolicy?: "literal";
 	/** Env keys whose values are final package data; auth resolution keeps them verbatim. */
 	envLiteralKeys?: string[];
+	/**
+	 * Inherit the parent process environment as the server's env base (default true). When false, only
+	 * the explicitly configured `env` is passed: an isolated spawn env.
+	 */
+	inheritEnv?: boolean;
 	cwd?: string;
 }
 
