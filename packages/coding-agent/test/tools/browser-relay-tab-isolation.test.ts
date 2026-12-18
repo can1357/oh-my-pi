@@ -99,6 +99,7 @@ const PAGES: Record<string, (url: URL) => string> = {
 	"/second": () => "<title>Second</title><button>Second</button>",
 	"/login": url =>
 		`<title>Login ${url.searchParams.get("who")}</title><form onsubmit="event.preventDefault(); document.title = 'Signed in'"><input id="pw" type="password"><button id="go">Log in</button></form>`,
+	"/receipt": () => '<title>Receipt page</title><a id="receipt" href="/receipt.pdf">Receipt</a>',
 	"/download": () =>
 		`<title>Download</title><a id="report" href="/report.csv">Report</a><a id="held" href="/held.csv">Held</a><a id="popup" href="/report.csv" target="_blank">Popup</a><a id="pdf" href="/statement.pdf">Statement</a>`,
 	// Another site (localhost, not 127.0.0.1), so Chrome runs the frame in its own process and session.
@@ -172,6 +173,14 @@ async function launchRelayFixture(
 			if (url.pathname === "/report.csv") return csv("report.csv", "a,b\n1,2\n");
 			if (url.pathname === "/statement.pdf") {
 				return new Response(PDF, { headers: { "Content-Type": "application/pdf" } });
+			}
+			if (url.pathname === "/receipt.pdf") {
+				return new Response(PDF, {
+					headers: {
+						"Content-Type": "application/pdf",
+						"Content-Disposition": 'attachment; filename="receipt.pdf"',
+					},
+				});
 			}
 			if (url.pathname === "/held.csv") {
 				const release = Promise.withResolvers<void>();
@@ -848,6 +857,52 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			expect(await Bun.file(placed.path).text()).toBe("a,b\n1,2\n");
 		});
 	}, 60_000);
+
+	it("leaves an existing PDF intact after canceling a borrowed tab's named wait", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const human = await fixture.browser.newPage();
+			await human.goto(`${fixture.origin}/receipt`);
+			const original = path.join(fixture.downloads, "statement.pdf");
+			const saved = PDF + "\n% previous statement\n";
+			await Bun.write(original, saved);
+			const { tab, name } = await open("canceled-wait", { target: "Receipt page" });
+			const pending = run(
+				name,
+				'return await tab.waitForDownload({ filename: "statement.pdf", timeout: 20000 });',
+				25000,
+			).then(shown, String);
+			// The site setting is applied after the bridge registers the requested filename.
+			const deadline = Date.now() + 10000;
+			while (
+				(await fixture.inExtension(
+					`chrome.contentSettings.automaticDownloads.get({ primaryUrl: ${JSON.stringify(fixture.origin + "/")} }).then(found=>found.setting)`,
+				)) !== "allow"
+			) {
+				if (Date.now() > deadline) throw new Error("Wait did not arm");
+				await Bun.sleep(25);
+			}
+			expect(
+				await fixture.inExtension(
+					`chrome.runtime.sendMessage({ op: "dismissDebugger", tabId: ${chromeTabId(tab.targetId)} })`,
+				),
+			).toEqual({});
+			expect(await pending).toContain("canceled_by_user");
+			expect(human.isClosed()).toBeFalse();
+			await human.click("#receipt");
+			const finishedBy = Date.now() + 10000;
+			while (
+				!(await fixture.inExtension(
+					`chrome.downloads.search({state:"complete"}).then(items=>items.some(item=>item.url===${JSON.stringify(fixture.origin + "/receipt.pdf")}))`,
+				))
+			) {
+				if (Date.now() > finishedBy) throw new Error("The later download did not finish");
+				await Bun.sleep(25);
+			}
+			expect(await Bun.file(original).text()).toBe(saved);
+			expect(await fs.readdir(fixture.downloads)).toContain("receipt.pdf");
+			expect(await Bun.file(path.join(fixture.downloads, "receipt.pdf")).text()).toBe(PDF);
+		});
+	}, 60000);
 
 	it("saves a PDF a link opens in the tab as the tab's download", async () => {
 		await withRelay(async ({ fixture, open }) => {

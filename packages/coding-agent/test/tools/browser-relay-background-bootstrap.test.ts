@@ -30,6 +30,7 @@ interface ProbeReport {
 	injected?: Array<{ tabId: number; files: string[] }>;
 	filenameHeld?: unknown[];
 	filenameSuggested?: unknown[];
+	independent?: boolean;
 }
 
 function runProbe(env: { downloads?: boolean; downloadEvents?: boolean; scenario?: string } = {}): ProbeReport {
@@ -76,6 +77,19 @@ it("survives a browser that never exposed chrome.downloads: still links the rela
 	// The tab and debugger listeners register after the downloads block that used to throw.
 	expect(sent.find(frame => frame.t === "tabCreated")).toMatchObject({ tab: { tabId: 5 } });
 	expect(sent.find(frame => frame.t === "cdpEvent")).toMatchObject({ tabId: 5, method: "Page.loadEventFired" });
+});
+
+it("keeps the viewer PDF through interruption and orders delayed Chrome snapshots before completion", () => {
+	const { sent, independent } = runProbe({ downloads: true, scenario: "resume" });
+	expect(independent).toBe(true);
+	expect(sent.filter(frame => frame.t === "download")).toMatchObject([
+		{ tabId: 5, download: { id: 8, state: "in_progress" } },
+		{ download: { id: 8, state: "interrupted", error: "NETWORK_FAILED" } },
+		{ download: { id: 8, state: "in_progress", resumeCount: 1 } },
+		{ download: { id: 8, state: "complete", resumeCount: 1, suggestedFilename: "original.pdf" } },
+		{ download: { id: 11, state: "complete" } },
+		{ download: { id: 12, state: "interrupted", resumeCount: 2 } },
+	]);
 });
 
 it("forwards a driven tab's download with the tab that reported it, and never holds Chrome's filename choice unasked", () => {

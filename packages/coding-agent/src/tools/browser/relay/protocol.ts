@@ -40,6 +40,11 @@ export interface RelayDownloadItem {
 	fileSize: number;
 	bytesReceived: number;
 	state: "in_progress" | "interrupted" | "complete";
+	/** For onChanged snapshots only: number of resumptions Chrome has reported for this ID.
+	 * Absent on creation and in older extensions. A retry can finish before the first snapshot returns. */
+	resumeCount?: number;
+	/** Chrome still allows the interrupted download to resume. */
+	canResume?: boolean;
 	/** Chrome's interrupt reason (`chrome.downloads.InterruptReason`), once interrupted. */
 	error?: string;
 	/** Chrome's danger verdict (`chrome.downloads.DangerType`); a dangerous download waits for the user. */

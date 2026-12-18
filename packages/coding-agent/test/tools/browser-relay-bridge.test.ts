@@ -2237,6 +2237,126 @@ describe("RelayBridge downloads", () => {
 			params: { targetId: pageId(tabId), armed: true, frames: [], ...params },
 		});
 
+	it.each(["observer", "connecting", "teardown", "late disarm"])(
+		"replays a PDF to the replacement worker on the first idle arm during %s",
+		async phase => {
+			const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
+			// Chrome detaches the worker for the PDF viewer. An observer still has
+			// a page session, but has no download listener for this tab.
+			await openPage(bridge, ext, 1);
+			const [departing, old] = await driveTab(bridge, ext, 1);
+			await arm(bridge, old, 1);
+			const closing = phase === "teardown" || phase === "late disarm";
+			if (closing) {
+				await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+				expect(departing.messages.some(m => m.method === "OMP.debuggerDetached")).toBe(true);
+			} else bridge.cdpClosed(old);
+			const starting = phase === "connecting" ? await driveTab(bridge, ext, 1) : undefined;
+			const pdf = item(11, {
+				url: "https://bank.example/statement.pdf",
+				finalUrl: "https://bank.example/statement.pdf",
+				mime: "application/pdf",
+				state: "complete",
+				filename: "/d/statement.pdf",
+			});
+			await fromExt(bridge, ext, { t: "download", download: pdf, tabId: 1 });
+			if (closing) {
+				// The old worker is still connected and may send its last idle arm.
+				if (phase === "late disarm") await arm(bridge, old, 1, { armed: false });
+				bridge.cdpClosed(old);
+			}
+			const [other, otherId] = await driveTab(bridge, ext, 2);
+			await arm(bridge, otherId, 2);
+			expect(events(other, "OMP.download")).toHaveLength(0);
+			const [worker, id] = starting ?? client(bridge, pageId(1));
+			// A connecting page may receive a live wire event before its manager listens.
+			const live = starting ? 1 : 0;
+			expect(events(worker, "OMP.download")).toHaveLength(live);
+			await arm(bridge, id, 1, { armed: false });
+			const delivered = events(worker, "OMP.download");
+			expect(delivered).toHaveLength(live + 1);
+			expect(delivered[live].params).toMatchObject({
+				targetId: pageId(1),
+				download: { id: 11, state: "complete", mime: "application/pdf" },
+			});
+			await arm(bridge, id, 1);
+			expect(events(worker, "OMP.download")).toHaveLength(live + 1);
+			expect(events(departing, "OMP.download")).toHaveLength(0);
+		},
+	);
+
+	it("does not replay a download already handled by an idle listener to a later worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [worker, id] = await driveTab(bridge, ext, 1);
+		await arm(bridge, id, 1, { armed: false });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(12, { state: "complete" }),
+			tabId: 1,
+		});
+		expect(events(worker, "OMP.download")).toHaveLength(1);
+		bridge.cdpClosed(id);
+		const [next, nextId] = client(bridge, pageId(1));
+		await arm(bridge, nextId, 1);
+		expect(events(next, "OMP.download")).toHaveLength(0);
+	});
+
+	it("never replays a completed file to a replacement worker after a metadata update", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await openPage(bridge, ext, 1);
+		const [worker, id] = await driveTab(bridge, ext, 1);
+		await arm(bridge, id, 1);
+		const saved = item(11, { state: "complete", filename: "/d/old.pdf" });
+		await fromExt(bridge, ext, { t: "download", download: saved, tabId: 1 });
+		expect(events(worker, "OMP.download")).toHaveLength(1);
+		bridge.cdpClosed(id);
+		await fromExt(bridge, ext, { t: "download", download: { ...saved, fileSize: 8 } });
+		const [next, nextId] = client(bridge, pageId(1));
+		await arm(bridge, nextId, 1, { wait: true, filename: "next.pdf" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		await fromExt(bridge, ext, { t: "download", download: item(12, { state: "complete" }), tabId: 1 });
+		expect(events(next, "OMP.download").map(event => event.params)).toMatchObject([{ download: { id: 12 } }]);
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[12, "next.pdf"]]);
+	});
+
+	it("hands off the latest state of each download in completion order after a resume", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await openPage(bridge, ext, 1);
+		const interrupted = item(10, { state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 2 });
+		await fromExt(bridge, ext, { t: "download", download: item(10), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: interrupted });
+		await fromExt(bridge, ext, { t: "download", download: item(11, { state: "complete" }), tabId: 1 });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(10, { state: "complete", filename: "/d/resumed.pdf" }),
+		});
+		await fromExt(bridge, ext, { t: "download", download: interrupted });
+		const [next, id] = client(bridge, pageId(1));
+		await arm(bridge, id, 1, { armed: false });
+		await arm(bridge, id, 1);
+		expect(events(next, "OMP.download").map(event => event.params)).toMatchObject([
+			{ download: { id: 11, state: "complete" } },
+			{ download: { id: 10, state: "complete", filename: "/d/resumed.pdf" } },
+		]);
+	});
+
+	it("does not use a new tab's filename for an update without a known owner", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, url: "https://bank.example/statements" })],
+			{},
+			{ downloadsProtocol: 2 },
+		);
+		const [worker, id] = await driveTab(bridge, ext, 1);
+		await arm(bridge, id, 1, { wait: true, filename: "fresh.pdf" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		await fromExt(bridge, ext, { t: "download", download: item(7, { resumeCount: 0, state: "complete" }) });
+		await fromExt(bridge, ext, { t: "download", download: item(8), tabId: 1 });
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[8, "fresh.pdf"]]);
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([{ download: { id: 8 } }]);
+	});
+
 	it("hands a page's reported download to its tab, and every change of it after", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
 		const [one] = await driveTab(bridge, ext, 1);
@@ -2301,6 +2421,76 @@ describe("RelayBridge downloads", () => {
 			reason: "it fits 2 tabs omp drives (this one included), so omp gave it to none",
 		});
 	});
+
+	it.each(["cancel", "disconnect", "late disarm"])(
+		"drops a pending filename on %s during the attribution grace period",
+		async reason => {
+			const { bridge, ext } = relay(
+				[tab({ tabId: 1, url: "https://bank.example/statements" })],
+				{},
+				{ downloadsProtocol: 2 },
+			);
+			const [, id] = await driveTab(bridge, ext, 1);
+			await arm(bridge, id, 1, { wait: true, filename: "statement.pdf" });
+			await ack(bridge, ext, "nameDownloads");
+			await ack(bridge, ext, "allowDownloads");
+			if (reason === "disconnect") bridge.cdpClosed(id);
+			else {
+				await fromExt(bridge, ext, {
+					t: "detached",
+					tabId: 1,
+					reason: reason === "cancel" ? "canceled_by_user" : "target_closed",
+				});
+				if (reason === "late disarm") await arm(bridge, id, 1, { armed: false });
+			}
+			await fromExt(bridge, ext, { t: "download", download: item(21) });
+			expect(ext.rpcs("nameDownload").map(rpc => rpc.filename)).not.toContain("statement.pdf");
+			expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true, false]);
+		},
+	);
+
+	it("keeps a second tab's filename when the first wait is canceled", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, url: "https://bank.example/statements" }), tab({ tabId: 2, url: "https://other.example/" })],
+			{},
+			{ downloadsProtocol: 2 },
+		);
+		const [, first] = await driveTab(bridge, ext, 1);
+		const [, second] = await driveTab(bridge, ext, 2);
+		await arm(bridge, first, 1, { wait: true, filename: "statement.pdf" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		await arm(bridge, second, 2, { wait: true, filename: "other.pdf" });
+		await ack(bridge, ext, "allowDownloads");
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+		await fromExt(bridge, ext, { t: "download", download: item(22), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(23), tabId: 2 });
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([
+			[22, undefined],
+			[23, "other.pdf"],
+		]);
+	});
+
+	it.each(["detached", "connected"])(
+		"keeps the replacement worker's filename when the previous %s socket closes",
+		async phase => {
+			const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+			const [, old] = await driveTab(bridge, ext, 1);
+			await arm(bridge, old, 1, { wait: true, filename: "old.pdf" });
+			await ack(bridge, ext, "nameDownloads");
+			await ack(bridge, ext, "allowDownloads");
+			if (phase === "detached") await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+			await ack(bridge, ext, "nameDownloads");
+			const [, next] = client(bridge, pageId(1));
+			await arm(bridge, next, 1, { wait: true, filename: "new.pdf" });
+			await ack(bridge, ext, "nameDownloads");
+			await ack(bridge, ext, "allowDownloads");
+			await arm(bridge, old, 1, { armed: false });
+			bridge.cdpClosed(old);
+			await fromExt(bridge, ext, { t: "download", download: item(24), tabId: 1 });
+			expect(ext.rpcs("nameDownload").map(rpc => rpc.filename)).toEqual(["new.pdf"]);
+		},
+	);
 
 	it("lets a waiting tab's site download freely and names the download its wait asked for", async () => {
 		const { bridge, ext } = relay(

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep PDF downloads when the browser reconnects to a tab and report files that Chrome finishes after a resume ([#23241](https://github.com/can1357/oh-my-pi/pull/23241) by [@nikimagic](https://github.com/nikimagic)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

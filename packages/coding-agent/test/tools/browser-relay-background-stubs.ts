@@ -27,7 +27,8 @@ export const probe = {
 	sent: [] as Array<Record<string, unknown>>,
 	searchCalls: [] as unknown[],
 	/** What `chrome.downloads.search` answers. */
-	searchResult: [] as unknown[],
+	searchResult: [] as unknown[] | Promise<unknown[]>,
+	createDownload: undefined as ((url: string) => number) | undefined,
 	/** `chrome.tabs.sendMessage` calls: tab and message. */
 	tabMessages: [] as Array<{ tabId: number; message: unknown }>,
 	/** `chrome.scripting.executeScript` calls that injected files. */
@@ -212,6 +213,8 @@ globals.chrome = {
 						probe.searchCalls.push(query);
 						return probe.searchResult;
 					},
+					download: async (options: { url: string }) => probe.createDownload?.(options.url),
+					onErased: event("downloadsOnErased"),
 					onCreated: event("downloadsOnCreated"),
 					onChanged: event("downloadsOnChanged"),
 					onDeterminingFilename: event("downloadsOnDeterminingFilename"),
