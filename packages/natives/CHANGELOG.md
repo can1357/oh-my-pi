@@ -10,6 +10,7 @@
 ### Fixed
 
 - Windows startup no longer creates an extra Tokio worker per logical processor before installing the bounded thread pool.
+- Windows startup no longer creates an extra Tokio worker per logical processor before installing the bounded thread pool ([#23310](https://github.com/can1357/oh-my-pi/pull/23310) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.8.1] - 2026-12-18
 
