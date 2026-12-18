@@ -3,7 +3,7 @@
  * the models, thinking levels and commands through the session's own methods; a view-link guest is never
  * granted it and its requests are refused.
  */
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -15,10 +15,11 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { cleanupCollab, emptySnapshot, startHost } from "../helpers/ucodingagen12";
 import { joinAsking } from "./helpers/capability-guest";
-import { installInMemoryRelay } from "./helpers/in-memory-relay";
-import { makeHostContext } from "./helpers/throttled-host";
+import { FakeWebSocket, installInMemoryRelay } from "./helpers/in-memory-relay";
+import { instrumentRelay, makeHostContext, waitFor } from "./helpers/throttled-host";
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await cleanupCollab();
 	await disposeTestSessions();
 });
@@ -127,6 +128,60 @@ it("lists the slash commands available on the host", async () => {
 	const rename = result.commands.find(command => command.name === "rename");
 	expect(rename).toMatchObject({ name: "rename", source: "builtin" });
 });
+
+it("lists the session's slash commands without replacing its explicit table", async () => {
+	installInMemoryRelay();
+	const explicit = [{ name: "host-only", description: "Kept by the host", content: "body", source: "test" }];
+	const { ctx, session } = controlHost([], { slashCommands: explicit });
+	const guest = await joinAsking(await startHost(ctx), true, ["control"]);
+	const result = resultOf(await guest.control({ kind: "list-commands" }));
+	if (result.kind !== "list-commands") throw new Error("wrong result kind");
+	expect(result.commands.find(command => command.name === "host-only")).toMatchObject({
+		name: "host-only",
+		description: "Kept by the host",
+		source: "file",
+	});
+	expect(session.slashCommands).toEqual(explicit);
+});
+
+it("drops a delayed control reply after the room is recreated and the peer id is reused", async () => {
+	const relay = installInMemoryRelay();
+	const probe = instrumentRelay(relay, { throttle: false });
+	const { ctx, session } = controlHost();
+	const host = await startHost(ctx);
+	const writer = await joinAsking(host, true, ["control"]);
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	spyOn(session.modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
+		reached.resolve();
+		await release.promise;
+	});
+	writer.socket.send({ t: "control", reqId: 7, op: { kind: "list-models" } });
+	await reached.promise;
+
+	// The uplink drops: the relay destroys the room and reissues peer ids from 1.
+	probe.hostSocket().close();
+	writer.socket.close();
+	await waitFor(() => probe.hostSocket().readyState === FakeWebSocket.OPEN, "host never reconnected", 8_000);
+
+	const beforeReplacement = probe.targets.length;
+	const replacement = await joinAsking(host, false, ["control"]);
+	expect(probe.targets.slice(beforeReplacement)).toContain(1);
+	expect(replacement.capabilities).toBeUndefined();
+	const computed = Promise.withResolvers<void>();
+	const readModels = session.getAvailableModels.bind(session);
+	spyOn(session, "getAvailableModels").mockImplementation(() => {
+		computed.resolve();
+		return readModels();
+	});
+	release.resolve();
+	await computed.promise;
+	await Promise.resolve();
+	// A later refusal from the host flushes its send queue, so a leaked reply would have arrived before it.
+	const refused = await replacement.control({ kind: "list-models" });
+	expect(refused).toMatchObject({ ok: false, error: "control is disabled on a read-only link" });
+	expect(replacement.frames.filter(frame => frame.t === "control-reply" && frame.reqId === 7)).toEqual([]);
+}, 30_000);
 
 it("refuses malformed and unknown ops, telling a client the host predates an unknown one", async () => {
 	installInMemoryRelay();

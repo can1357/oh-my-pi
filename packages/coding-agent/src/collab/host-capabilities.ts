@@ -95,7 +95,7 @@ const CONTROL_OPS: { [K in CollabControlOp["kind"]]: ControlHandler<K> } = {
 	},
 	"list-commands": async (_op, session) => ({
 		kind: "list-commands",
-		commands: await buildAvailableSlashCommands(session),
+		commands: await buildAvailableSlashCommands(session, { readOnly: true }),
 	}),
 };
 
@@ -114,9 +114,12 @@ export class CollabHostCapabilities {
 	control(frame: Extract<CollabFrame, { t: "control" }>, fromPeer: number): void {
 		const { reqId, op } = frame;
 		if (typeof reqId !== "number") return;
-		const reply = (result: { ok: true; result: CollabControlResult } | { ok: false; error: string }) =>
-			this.#host.send({ t: "control-reply", reqId, ...result }, fromPeer);
 		const peer = this.#host.peer(fromPeer);
+		const reply = (result: { ok: true; result: CollabControlResult } | { ok: false; error: string }) => {
+			// A delayed op must not reach a replacement guest after its peer left or a recreated room reused the id.
+			if (this.#host.peer(fromPeer) !== peer) return;
+			this.#host.send({ t: "control-reply", reqId, ...result }, fromPeer);
+		};
 		if (!peer?.canWrite) return reply({ ok: false, error: "control is disabled on a read-only link" });
 		if (!peer.capabilities.has("control"))
 			return reply({ ok: false, error: "control was not granted to this guest" });

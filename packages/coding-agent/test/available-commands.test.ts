@@ -18,7 +18,7 @@ async function build(session: Record<string, unknown>, fileCommands: FileCommand
 			isSpotlightCompactionAvailable: () => false,
 			...session,
 		} as never,
-		async () => fileCommands,
+		{ loadFileCommands: async () => fileCommands },
 	);
 	return { byName: Object.fromEntries(commands.map(command => [command.name, command])), loaded };
 }
