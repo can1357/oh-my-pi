@@ -801,6 +801,41 @@ describe("formatUsageBreakdown", () => {
 		}
 	});
 
+	it("suppresses an older-broker tombstone by stored accountId when JWT-only email keys differ", async () => {
+		const header = Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url");
+		const payload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/profile": { email: "jwt@example.test" } }),
+		).toString("base64url");
+		const access = `${header}.${payload}.sig`;
+		const authStorage = memoryAuthStorage();
+		try {
+			await authStorage.credentials.set("openai-codex", oauth(access, { accountId: "shared-account" }));
+			const active = collectStoredAccounts(authStorage);
+			expect(active[0]?.identityKey).toBe("email:jwt@example.test");
+			// Older brokers omit identityKey; without the JWT the tombstone rebuilds as account:shared-account.
+			const restored = tombstone(7, "oauth refresh failed: Refresh token expired", {
+				provider: "openai-codex",
+				accountId: "shared-account",
+			});
+			const sibling = tombstone(8, "oauth refresh failed: Refresh token expired", {
+				provider: "openai-codex",
+				accountId: "other-account",
+			});
+			// An explicit broker identityKey stays authoritative even if stored identifiers overlap.
+			const authoritativeMismatch = tombstone(9, "oauth refresh failed: Refresh token expired", {
+				provider: "openai-codex",
+				identityKey: "email:other@example.test",
+				accountId: "shared-account",
+			});
+			expect(actionableDisables([restored, sibling, authoritativeMismatch], active)).toEqual([
+				sibling,
+				authoritativeMismatch,
+			]);
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("renders a tombstone-only provider section even when no active credential remains", () => {
 		const disabled = [tombstone(50, "oauth refresh failed: token endpoint said no", { email: "last@example.test" })];
 		const text = breakdown([], [], { disabled });

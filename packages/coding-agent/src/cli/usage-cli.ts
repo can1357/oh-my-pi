@@ -679,7 +679,11 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 		if (account.provider !== summary.provider || account.type !== "oauth") return false;
 		const accountIdentityKey = storedUsageIdentityKey(account);
 		if (summaryIdentityKey !== null && accountIdentityKey !== null) {
-			return summaryIdentityKey === accountIdentityKey;
+			if (summaryIdentityKey === accountIdentityKey) return true;
+			// An older broker omits identityKey, so the summary's key is rebuilt from
+			// stored fields alone (without JWT claims). A mismatch against a live
+			// token-backed key is not authoritative: fall back to stored identifiers.
+			if (summary.identityKey != null) return false;
 		}
 
 		const accountEmail = account.email?.toLowerCase();
