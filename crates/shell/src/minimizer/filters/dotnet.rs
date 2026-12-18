@@ -268,14 +268,16 @@ fn compact_general(input: &str) -> String {
 }
 
 fn is_dotnet_boilerplate(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("determining projects to restore")
-		|| lower.starts_with("all projects are up-to-date for restore")
-		|| lower.starts_with("restored ") && !contains_diagnostic_signal(&lower)
-		|| lower.starts_with("build started")
-		|| lower.starts_with("test run for ")
-		|| lower.starts_with("starting test execution")
-		|| lower.starts_with("a total of ") && lower.contains("test files matched")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	starts_with(line, "determining projects to restore")
+		|| starts_with(line, "all projects are up-to-date for restore")
+		|| starts_with(line, "restored ")
+			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
+		|| starts_with(line, "build started")
+		|| starts_with(line, "test run for ")
+		|| starts_with(line, "starting test execution")
+		|| starts_with(line, "a total of ")
+			&& primitives::with_ascii_lowercase(line, |lower| lower.contains("test files matched"))
 }
 
 fn is_dotnet_format_noise(line: &str) -> bool {
