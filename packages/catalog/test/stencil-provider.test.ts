@@ -86,7 +86,13 @@ describe("Stencil Cloud model discovery", () => {
 	const roster = {
 		object: "list",
 		data: [
-			{ id: "anthropic/claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextWindow: 1_000_000, capabilities },
+			{
+				id: "anthropic/claude-sonnet-5-5",
+				name: "Claude Sonnet 5.5",
+				contextWindow: 1_000_000,
+				capabilities,
+				listPrice: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+			},
 			{
 				id: "openai/gpt-6.3-astra",
 				name: "GPT-6.3 Astra",
@@ -113,7 +119,7 @@ describe("Stencil Cloud model discovery", () => {
 		const byId = new Map(models.map(model => [model.id, model]));
 		const defaultModel = providerEntry("stencil")?.defaultModel;
 		expect(defaultModel && byId.get(defaultModel)).toMatchObject({
-			id: "google/gemini-4-neon",
+			id: "deepseek/deepseek-v4.1-flash",
 			api: "openai-completions",
 			baseUrl: `${origin}/v1`,
 		});
@@ -143,6 +149,34 @@ describe("Stencil Cloud model discovery", () => {
 		expect(revoked.models.find(model => model.id === id)?.serviceTiers).toEqual([]);
 	});
 
+	test("the compaction capability opens each vendor's native lane, and a roster without it closes it", async () => {
+		const ids = ["anthropic/claude-sonnet-5-5", "openai/gpt-6.3-astra", "google/gemini-4-neon"];
+		let capabilities = ["streaming", "compaction"];
+		const options = stencilModelManagerOptions({
+			baseUrl: "https://pass.example.test",
+			fetch: async () => Response.json({ data: ids.map(id => ({ id, capabilities })) }),
+		});
+		const resolve = (staticModels = options.staticModels) =>
+			resolveProviderModels({ ...options, staticModels, cacheDbPath: ":memory:" }, "online", new Map());
+		const compaction = (models: { id: string; remoteCompaction?: unknown }[]) =>
+			Object.fromEntries(models.filter(model => ids.includes(model.id)).map(m => [m.id, m.remoteCompaction]));
+
+		const listed = await resolve();
+		expect(compaction(listed.models)).toEqual({
+			"anthropic/claude-sonnet-5-5": { api: "anthropic-messages", enabled: true },
+			"openai/gpt-6.3-astra": { enabled: true, v2StreamingEnabled: true },
+			// Chat Completions has no native compaction wire.
+			"google/gemini-4-neon": { enabled: false },
+		});
+		capabilities = ["streaming"];
+		const dropped = await resolve(listed.models);
+		expect(compaction(dropped.models)).toEqual({
+			"anthropic/claude-sonnet-5-5": { enabled: false },
+			"openai/gpt-6.3-astra": { enabled: false },
+			"google/gemini-4-neon": { enabled: false },
+		});
+	});
+
 	test("routes each vendor to its native wire under the configured origin and keeps the judges", async () => {
 		setEnv({ STENCIL_CLOUD_URL: "https://cloud.example.test" });
 		const requests: { url: string; authorization: string | null }[] = [];
@@ -164,6 +198,7 @@ describe("Stencil Cloud model discovery", () => {
 		expect(byId.get("anthropic/claude-sonnet-5-5")).toMatchObject({
 			api: "anthropic-messages",
 			baseUrl: "https://cloud.example.test",
+			cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
 		});
 		expect(byId.get("openai/gpt-6.3-astra")).toMatchObject({
 			api: "openai-responses",

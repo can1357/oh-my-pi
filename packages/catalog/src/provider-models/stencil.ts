@@ -3,7 +3,7 @@ import { providerBaseUrl, seedModels } from "../compat/providers";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
 import type { ModelManagerOptions } from "../model-manager";
 import { getBundledModels } from "../models";
-import type { Api, Model, ModelSpec } from "../types";
+import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "../types";
 import { normalizeStencilCloudOrigin, STENCIL_PROVIDER, stencilModelBaseUrl } from "../wire/stencil-cloud";
 import { createReferenceResolver, toModelSpec } from "./bundled-references";
 import { resolveModelCacheProviderId } from "./cache-provider-id";
@@ -17,11 +17,41 @@ function bundledAtOrigin(model: Model, origin: string): ModelSpec {
 	return spec;
 }
 
+function isPriceLeg(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Cloud's `listPrice` ($/M) as a cost; `undefined` unless every leg is a non-negative number. */
+function listPriceCost(entry: OpenAICompatibleModelRecord): ModelSpec<Api>["cost"] | undefined {
+	const price = entry.listPrice;
+	if (typeof price !== "object" || price === null) return undefined;
+	if (!("input" in price && "output" in price && "cacheRead" in price && "cacheWrite" in price)) return undefined;
+	const { input, output, cacheRead, cacheWrite } = price;
+	return isPriceLeg(input) && isPriceLeg(output) && isPriceLeg(cacheRead) && isPriceLeg(cacheWrite)
+		? { input, output, cacheRead, cacheWrite }
+		: undefined;
+}
+
+/**
+ * Cloud's `compaction` capability as the row's provider-native compaction: a Messages row declares Cloud's
+ * endpoint for Anthropic's on-demand beta, a Responses row takes both OpenAI lanes (`compaction_trigger`
+ * streams and `/v1/responses/compact`). Any other row is explicitly off, so a roster that drops the
+ * capability revokes it: discovery merges keep the fields a fresh row omits.
+ */
+function remoteCompactionFor(api: Api, capabilities: readonly unknown[]): RemoteCompactionConfig {
+	if (capabilities.includes("compaction")) {
+		if (api === "anthropic-messages") return { api: "anthropic-messages", enabled: true };
+		if (api === "openai-responses") return { enabled: true, v2StreamingEnabled: true };
+	}
+	return { enabled: false };
+}
+
 /**
  * One `GET /v1/models` row on the wire `api-routes provider="stencil"` assigns it. Cloud reports the
- * name, context window and capabilities; the output budget and thinking ladder come from the
- * vendor's bundled row for the same bare id. Rows Cloud does not stream (Spotlight's ranker) or
- * marks unavailable are skipped.
+ * name, context window, capabilities (`compaction`: see {@link remoteCompactionFor}) and list price
+ * (`pricing-status "included"` strikes it through); the output budget and thinking ladder come from the
+ * vendor's bundled row for the same bare id.
+ * Rows Cloud does not stream (Spotlight's ranker) or marks unavailable are skipped.
  */
 export function mapStencilModel(
 	entry: OpenAICompatibleModelRecord,
@@ -37,7 +67,7 @@ export function mapStencilModel(
 		(typeof entry.contextWindow === "number" && entry.contextWindow > 0 ? entry.contextWindow : null) ??
 		reference?.contextWindow ??
 		null;
-	// A vendor's own output budget can exceed the window Cloud admits (DeepSeek's 384K against 128K).
+	// A vendor's own output budget can exceed the window Cloud admits.
 	const maxTokens =
 		reference?.maxTokens != null && contextWindow !== null
 			? Math.min(reference.maxTokens, contextWindow)
@@ -49,6 +79,7 @@ export function mapStencilModel(
 		...defaults,
 		name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : defaults.name,
 		api,
+		cost: listPriceCost(entry) ?? defaults.cost,
 		baseUrl: stencilModelBaseUrl(api, origin),
 		reasoning,
 		...(reasoning && reference?.thinking && { thinking: reference.thinking }),
@@ -61,6 +92,7 @@ export function mapStencilModel(
 		],
 		contextWindow,
 		maxTokens,
+		remoteCompaction: remoteCompactionFor(api, capabilities),
 	};
 }
 
