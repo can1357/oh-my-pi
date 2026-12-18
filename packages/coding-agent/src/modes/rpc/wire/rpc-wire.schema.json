@@ -2726,6 +2726,53 @@
 			],
 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
 		},
+		"AdvisorStatus": {
+			"enum": [
+				"running",
+				"paused",
+				"quota_exhausted",
+				"error",
+				"no_model"
+			],
+			"type": "string",
+			"description": "`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."
+		},
+		"AdvisorModel": {
+			"type": "object",
+			"properties": {
+				"provider": {
+					"type": "string"
+				},
+				"id": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"provider",
+				"id"
+			],
+			"description": "The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."
+		},
+		"AdvisorInfo": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"status": {
+					"$ref": "#/$defs/AdvisorStatus"
+				},
+				"model": {
+					"$ref": "#/$defs/AdvisorModel",
+					"description": "The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."
+				}
+			},
+			"required": [
+				"name",
+				"status"
+			],
+			"description": "One configured advisor: its name, runtime status, and resolved model."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -2821,6 +2868,19 @@
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState",
 					"description": "Usage-limit stage of the active model's account; absent outside wrap-up and low priority."
+				},
+				"advisorEnabled": {
+					"type": "boolean",
+					"description": "The advisor setting is on for this session, even when no advisor model resolved.",
+					"default": false
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AdvisorInfo"
+					},
+					"description": "Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+					"default": []
 				},
 				"tokensPerSecond": {
 					"anyOf": [
@@ -7743,7 +7803,7 @@
 				},
 				"inject": {
 					"type": "boolean",
-					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn."
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
 				}
 			},
 			"required": [

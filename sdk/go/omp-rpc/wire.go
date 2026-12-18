@@ -2589,6 +2589,77 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.
+type AdvisorStatus string
+
+const (
+	AdvisorStatusRunning        AdvisorStatus = "running"
+	AdvisorStatusPaused         AdvisorStatus = "paused"
+	AdvisorStatusQuotaExhausted AdvisorStatus = "quota_exhausted"
+	AdvisorStatusError          AdvisorStatus = "error"
+	AdvisorStatusNoModel        AdvisorStatus = "no_model"
+)
+
+func (v *AdvisorStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AdvisorStatus")
+	if err != nil {
+		return err
+	}
+	switch value := AdvisorStatus(s); value {
+	case AdvisorStatusRunning, AdvisorStatusPaused, AdvisorStatusQuotaExhausted, AdvisorStatusError, AdvisorStatusNoModel:
+		*v = value
+		return nil
+	}
+	return unknownValue("AdvisorStatus", s)
+}
+
+// The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.
+type AdvisorModel struct {
+	Provider string `json:"provider"`
+	ID       string `json:"id"`
+}
+
+func (v *AdvisorModel) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorModel", v.decodeFrom)
+}
+
+func (v *AdvisorModel) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorModel
+	d := fieldDecoder{raw: raw, owner: "AdvisorModel"}
+	d.required("provider", &out.Provider)
+	d.required("id", &out.ID)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// One configured advisor: its name, runtime status, and resolved model.
+type AdvisorInfo struct {
+	Name   string        `json:"name"`
+	Status AdvisorStatus `json:"status"`
+	// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
+	Model *AdvisorModel `json:"model,omitempty"`
+}
+
+func (v *AdvisorInfo) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorInfo", v.decodeFrom)
+}
+
+func (v *AdvisorInfo) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorInfo
+	d := fieldDecoder{raw: raw, owner: "AdvisorInfo"}
+	d.required("name", &out.Name)
+	d.required("status", &out.Status)
+	d.optional("model", &out.Model)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2620,10 +2691,14 @@ type SessionState struct {
 	// Where the active model's `/slow` lives; absent when unsupported.
 	SlowModeScope *SlowModeScope `json:"slowModeScope,omitempty"`
 	// Usage-limit stage of the active model's account; absent outside wrap-up and low priority.
-	UsageLimit         *UsageLimitState `json:"usageLimit,omitempty"`
-	TokensPerSecond    *float64         `json:"tokensPerSecond"`
-	MessageCount       int64            `json:"messageCount"`
-	QueuedMessageCount int64            `json:"queuedMessageCount"`
+	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
+	// The advisor setting is on for this session, even when no advisor model resolved.
+	AdvisorEnabled bool `json:"advisorEnabled"`
+	// Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.
+	Advisors           []AdvisorInfo `json:"advisors"`
+	TokensPerSecond    *float64      `json:"tokensPerSecond"`
+	MessageCount       int64         `json:"messageCount"`
+	QueuedMessageCount int64         `json:"queuedMessageCount"`
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
@@ -2667,6 +2742,8 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)
 	d.optional("usageLimit", &out.UsageLimit)
+	d.defaulted("advisorEnabled", &out.AdvisorEnabled, `false`)
+	d.defaulted("advisors", &out.Advisors, `[]`)
 	d.defaulted("tokensPerSecond", &out.TokensPerSecond, `null`)
 	d.defaulted("messageCount", &out.MessageCount, `0`)
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
@@ -9110,7 +9187,7 @@ func (c Commands) PredictWordFeedback(ctx context.Context, p PredictWordFeedback
 type BtwCommand struct {
 	Question string  `json:"question"`
 	RecordID *string `json:"recordId,omitempty"`
-	// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	Inject *bool `json:"inject,omitempty"`
 }
 

@@ -3210,6 +3210,51 @@ impl<'de> Deserialize<'de> for UsageLimitState {
 	}
 }
 
+/// `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdvisorStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "paused")]
+	Paused,
+	#[serde(rename = "quota_exhausted")]
+	QuotaExhausted,
+	#[serde(rename = "error")]
+	Error,
+	#[serde(rename = "no_model")]
+	NoModel,
+}
+
+impl AdvisorStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Paused => "paused",
+			Self::QuotaExhausted => "quota_exhausted",
+			Self::Error => "error",
+			Self::NoModel => "no_model",
+		}
+	}
+}
+
+/// The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorModel {
+	pub provider: String,
+	pub id: String,
+}
+
+/// One configured advisor: its name, runtime status, and resolved model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorInfo {
+	pub name: String,
+	pub status: AdvisorStatus,
+	/// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<AdvisorModel>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
@@ -3265,6 +3310,12 @@ pub struct SessionState {
 	/// Usage-limit stage of the active model's account; absent outside wrap-up and low priority.
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
+	/// The advisor setting is on for this session, even when no advisor model resolved.
+	#[serde(rename = "advisorEnabled", default = "default_session_state_advisor_enabled")]
+	pub advisor_enabled: bool,
+	/// Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.
+	#[serde(default = "default_session_state_advisors")]
+	pub advisors: Vec<AdvisorInfo>,
 	#[serde(rename = "tokensPerSecond", default = "default_session_state_tokens_per_second")]
 	pub tokens_per_second: Option<f64>,
 	#[serde(rename = "messageCount", default = "default_session_state_message_count")]
@@ -6101,7 +6152,7 @@ pub struct BtwParams {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
-	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub inject: Option<bool>,
 }
@@ -6543,6 +6594,14 @@ fn default_session_state_slow_mode_supported() -> bool {
 
 fn default_session_state_slow_mode_enabled() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_advisor_enabled() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_advisors() -> Vec<AdvisorInfo> {
+	serde_json::from_str("[]").expect("valid wire default")
 }
 
 fn default_session_state_tokens_per_second() -> Option<f64> {
@@ -7897,7 +7956,7 @@ pub struct BtwCommand {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
-	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub inject: Option<bool>,
 }

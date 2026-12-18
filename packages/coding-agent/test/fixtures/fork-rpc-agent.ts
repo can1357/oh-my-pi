@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
@@ -16,6 +17,7 @@ import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 // The root arrives as argv so storage can never land in an inherited cwd such as the repo checkout.
 const root = process.argv[2];
 if (!root || root.startsWith("-")) throw new Error("fork-rpc-agent: expected the temp root as the first argument");
+// Modes that settings turn on by default arrive as a comma-separated list in the second argument.
 const defaultOn = new Set((process.argv[3] ?? "").split(",").filter(Boolean));
 process.chdir(root);
 const cwd = process.cwd();
@@ -71,8 +73,7 @@ const agent = new Agent({
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
-// Modes named in the optional second argument start on, like settings that turn them on by default.
-// They are config values, not overrides, so the slash commands can turn them off again.
+// Config values, not overrides, so the slash commands can turn them off again.
 const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
 if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
@@ -84,6 +85,14 @@ const computerPrelude: EvalPreludeDefinition = {
 	python: "",
 	exports: [],
 };
+// `advisor-no-model` names a model the registry lacks, so the advisor stays on without a runtime.
+if (defaultOn.has("advisor") || defaultOn.has("advisor-no-model")) {
+	cfgAdvisorEnabled.set(settings, true);
+	settings.setModelRole(
+		"advisor",
+		defaultOn.has("advisor") ? "anthropic/claude-sonnet-4-5" : "anthropic/claude-missing",
+	);
+}
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),

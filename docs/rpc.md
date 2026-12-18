@@ -529,6 +529,8 @@ may also report `allowanceLeftPercent`, while wrap-up reports whether
 field is absent outside both stages. No event carries it, so re-read
 `get_state` while a run is active, after `agent_end`, and after slash commands.
 
+`advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
+
 ```json
 {
 	"model": { "provider": "...", "id": "..." },
@@ -556,6 +558,8 @@ field is absent outside both stages. No event carries it, so re-read
 		"resetsAtSec": 1770000000,
 		"allowanceLeftPercent": 62
 	},
+	"advisorEnabled": true,
+	"advisors": [{ "name": "advisor", "status": "running", "model": { "provider": "...", "id": "..." } }],
 	"autoCompactionEnabled": true,
 	"messageCount": 0,
 	"queuedMessageCount": 0,
@@ -1214,13 +1218,7 @@ transcript; they are checkpointed in the session's BTW history sidecar, which
 the TUI `/btw` history reads too. With `recordId`, the question is a follow-up
 in that topic and its earlier turns are replayed as context.
 
-With `inject: true`, the turn asks the model, like the TUI's `btw.inject`
-setting, to draft a steering prompt for the main session in one
-`<inject>…</inject>` block when the question calls for one. The flag applies
-to that `btw` call only; set it on each follow-up that should keep asking.
-When such a turn completes with a closed, non-blank block, its `btw_record`
-frame carries the block's text in `inject`, formatted exactly as the TUI sends
-it; send it to the main session with `prompt` or `steer`.
+An inject turn asks the model, like the TUI, to draft a steering prompt for the main session in one `<inject>…</inject>` block when the question calls for one. Omitting `inject` follows the user's `btw.inject` setting, read on each call; `true` or `false` overrides it for that `btw` call only, so a follow-up that omits it falls back to the setting again. When such a turn completes with a closed, non-blank block, its `btw_record` frame carries the block's text in `inject`, formatted exactly as the TUI sends it; send it to the main session with `prompt` or `steer`.
 
 ```json
 { "type": "btw_record", "record": { "id": "1596…", "answer": "Fix the build first.\n<inject>Pause the refactor and fix the failing build first.</inject>", "status": "complete", … }, "inject": "Pause the refactor and fix the failing build first." }
