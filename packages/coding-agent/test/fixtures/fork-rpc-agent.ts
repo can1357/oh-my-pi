@@ -4,6 +4,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
@@ -11,6 +12,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgSttEnabled } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 // Real RPC dispatch over a session persisted under the test's temp root; only model replies are scripted.
@@ -77,6 +79,8 @@ const agent = new Agent({
 const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
 if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
+if (defaultOn.has("stt")) cfgSttEnabled.set(settings, true);
+if (defaultOn.has("offline")) cfgOffline.set(settings, true);
 // Like a session with eval, the computer prelude loads while `computer.enabled` is on.
 const computerPrelude: EvalPreludeDefinition = {
 	name: "computer",

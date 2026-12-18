@@ -70,6 +70,24 @@ export interface STTControllerDependencies {
 	getSessionProvider?: () => string | undefined;
 }
 
+/**
+ * Picks the first `modelRoles.dictation` candidate, keeping only the session provider's models in offline mode.
+ * @param settings Settings holding the dictation role and offline mode.
+ * @param registry Registry that lists the candidate models.
+ * @param sessionProvider Provider of the active session model, if any.
+ * @returns The candidate dictation would start with, or `undefined` when none matches.
+ */
+export function resolveDictationCandidate(
+	settings: Settings,
+	registry: ModelBrowserRegistry,
+	sessionProvider: string | undefined,
+): RoleChainCandidate | undefined {
+	const pool = roleCandidatePool("dictation", settings, registry);
+	return resolveRoleChain("dictation", settings, pool).find(
+		candidate => !cfgOffline.get(settings) || candidate.model.provider === sessionProvider,
+	);
+}
+
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
 export class STTController {
 	#state: SttState = "idle";
@@ -180,10 +198,7 @@ export class STTController {
 
 	#resolveCandidate(): RoleChainCandidate | undefined {
 		if (!this.#registry) return undefined;
-		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
-		return resolveRoleChain("dictation", this.#settings, pool).find(
-			candidate => !cfgOffline.get(this.#settings) || candidate.model.provider === this.#getSessionProvider?.(),
-		);
+		return resolveDictationCandidate(this.#settings, this.#registry, this.#getSessionProvider?.());
 	}
 
 	#resolveModelKey(model = this.#resolveCandidate()?.model): SttModelKey {

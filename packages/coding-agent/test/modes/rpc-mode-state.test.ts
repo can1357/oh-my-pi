@@ -33,12 +33,38 @@ it("get_state reports modes that settings turn on by default, and follows the sl
 	}
 }, 30_000);
 
+it("get_state reports dictation as available while stt.enabled is on", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-stt-");
+	const client = clientFor(dir.path(), ["stt"]);
+	try {
+		await client.start();
+		expect(await client.getState()).toMatchObject({ dictationAvailable: true });
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
+it("get_state reports dictation as unavailable offline when no dictation model matches the session provider", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-stt-offline-");
+	const client = clientFor(dir.path(), ["stt", "offline"]);
+	try {
+		await client.start();
+		expect(await client.getState()).toMatchObject({ dictationAvailable: false });
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state reports every mode off when settings leave them off", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-off-");
 	const client = clientFor(dir.path());
 	try {
 		await client.start();
-		expect(await client.getState()).toMatchObject({ extendedContextEnabled: false, computerActive: false });
+		expect(await client.getState()).toMatchObject({
+			extendedContextEnabled: false,
+			computerActive: false,
+			dictationAvailable: false,
+		});
 	} finally {
 		await client.stop();
 	}

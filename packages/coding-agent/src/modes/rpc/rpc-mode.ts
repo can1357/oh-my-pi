@@ -68,6 +68,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { cfgExtendedContext } from "../../session/context-settings";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
@@ -83,6 +84,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
+import { resolveDictationCandidate } from "../../stt/stt-controller";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -2752,6 +2754,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					fastModeSupported: session.isFastModeSupported(),
 					extendedContextEnabled: cfgExtendedContext.get(session.settings),
 					computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
+					// Same gates `dictation_start` and the controller check before opening the microphone.
+					dictationAvailable:
+						cfgSttEnabled.get(session.settings) &&
+						(!cfgOffline.get(session.settings) ||
+							resolveDictationCandidate(session.settings, session.modelRegistry, session.model?.provider) !==
+								undefined),
 					slowModeSupported: session.isSlowModeSupported(),
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),

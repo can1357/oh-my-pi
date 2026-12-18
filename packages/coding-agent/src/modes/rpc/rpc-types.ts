@@ -226,6 +226,8 @@ export interface RpcSessionState {
 	extendedContextEnabled: boolean;
 	/** Computer use is loaded in this session (`/computer`). */
 	computerActive: boolean;
+	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
+	dictationAvailable: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
