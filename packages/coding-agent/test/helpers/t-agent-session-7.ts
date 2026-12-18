@@ -13,6 +13,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { compactionResult } from "./agent-session-8";
 import { createAssistantMessage, createInMemoryAuthStorage, sonnet } from "./agent-session-setup";
 
 export { sonnet };
@@ -144,13 +145,10 @@ export async function createParkedCompactionSession(
 			pi.on("session_before_compact", async event => {
 				parked.resolve();
 				await gate.promise;
-				const { firstKeptEntryId, tokensBefore } = event.preparation;
 				return {
 					compaction: {
-						summary: "compacted",
+						...compactionResult(event.preparation),
 						shortSummary: undefined,
-						firstKeptEntryId,
-						tokensBefore,
 						details: {},
 					},
 				};
