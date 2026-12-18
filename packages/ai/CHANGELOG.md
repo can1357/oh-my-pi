@@ -4,6 +4,7 @@
 
 ### Added
 
+- PrimaLabs API-key login (`primalabs`), with thinking levels and the thinking-off switch taken from each model's published effort list ([#23356](https://github.com/can1357/oh-my-pi/pull/23356) by [@thomas-primalabs](https://github.com/thomas-primalabs)).
 - `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
 
 ### Fixed

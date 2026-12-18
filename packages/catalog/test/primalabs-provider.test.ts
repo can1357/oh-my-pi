@@ -107,6 +107,7 @@ describe("PrimaLabs provider", () => {
 		expect(fresh?.input).toEqual(["text"]);
 		expect(fresh?.maxTokens).toBe(65536);
 		expect(fresh?.supportsTools).toBe(false);
+		expect(fresh?.compat?.reasoningDisableMode).toBe("lowest-effort");
 		const toggle = models.find(model => model.id === "primalabs-ai/New-Toggle");
 		expect(toggle?.thinking?.requiresEffort).toBe(false);
 		const plain = models.find(model => model.id === "primalabs-ai/New-Plain");
@@ -114,12 +115,34 @@ describe("PrimaLabs provider", () => {
 		expect(plain?.thinking).toBeUndefined();
 	});
 
-	test("a seeded model keeps its reviewed ladder and the output ceiling bounds a full-window budget", async () => {
-		const models = await discover([row("primalabs-ai/Kimi-K3.1-Pro")]);
+	test("a seeded model takes its row's effort list and the output ceiling bounds a full-window budget", async () => {
+		const models = await discover([
+			row("primalabs-ai/Kimi-K3.1-Pro", { reasoning_effort_accepted: { [CHAT]: ["none", "low", "high", "max"] } }),
+		]);
 		const kimi = models.find(model => model.id === "primalabs-ai/Kimi-K3.1-Pro");
 		expect(kimi?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		expect(kimi?.thinking?.defaultLevel).toBe(Effort.Max);
+		expect(kimi?.thinking?.requiresEffort).toBe(false);
 		expect(kimi?.contextWindow).toBe(1048576);
 		expect(kimi?.maxTokens).toBe(131072);
+		expect(kimi?.compat?.reasoningDisableMode).toBe("none-effort");
+	});
+
+	test("a seeded row that narrows its list drops the unlisted tiers and the `none` off-switch", async () => {
+		const models = await discover([
+			row("primalabs-ai/Kimi-K3.1-Pro", { reasoning_effort_accepted: { [CHAT]: ["low"] } }),
+		]);
+		const kimi = models.find(model => model.id === "primalabs-ai/Kimi-K3.1-Pro");
+		expect(kimi?.thinking?.efforts).toEqual([Effort.Low]);
+		expect(kimi?.thinking?.defaultLevel).toBe(Effort.Low);
+		expect(kimi?.thinking?.requiresEffort).toBe(true);
+		expect(kimi?.compat?.reasoningDisableMode).toBe("lowest-effort");
+	});
+
+	test("a seeded row without an effort list keeps its reviewed ladder", async () => {
+		const models = await discover([row("primalabs-ai/Kimi-K3.1-Pro", { reasoning_effort_accepted: undefined })]);
+		const kimi = models.find(model => model.id === "primalabs-ai/Kimi-K3.1-Pro");
+		expect(kimi?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
 		expect(kimi?.compat?.reasoningDisableMode).toBe("none-effort");
 	});
 

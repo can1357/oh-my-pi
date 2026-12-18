@@ -59,7 +59,8 @@ provider "primalabs" {
 		}
 	}
 
-	// Every model accepts `reasoning_effort: "none"` to turn reasoning off.
+	// Rows that list `none` among their accepted efforts turn reasoning off with it;
+	// discovery switches a row that omits `none` to its lowest listed effort.
 	reasoning-disable-mode "none-effort"
 	// Most rows report the whole context window as `max_output_tokens`; a full-window
 	// budget leaves no room for input.

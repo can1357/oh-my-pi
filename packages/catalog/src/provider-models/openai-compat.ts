@@ -5814,30 +5814,40 @@ const PRIMALABS_CHAT_ENDPOINT = "/v1/chat/completions";
 /**
  * PrimaLabs rows carry `context_length`, `max_output_tokens`, `input_modalities`,
  * `supports_reasoning`, `supports_function_calling`, and the `reasoning_effort` values each
- * endpoint accepts. Seeded ids keep their reviewed ladders from the rules; an id the seed does
- * not know takes the ladder its row publishes, so new models need no omp release.
+ * endpoint accepts. The Chat Completions list is the row's whole effort surface, seeded or not:
+ * it replaces the seed's reviewed ladder, and only a listed `none` makes thinking optional and
+ * backs thinking-off. A row that omits the list keeps the seed's ladder.
  */
 function mapPrimaLabsModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
 	reference: ModelSpec<"openai-completions"> | undefined,
 ): ModelSpec<"openai-completions"> {
-	const model = mapWithBundledReference(entry, defaults, reference);
+	let model = mapWithBundledReference(entry, defaults, reference);
 	const accepted = isRecord(entry.reasoning_effort_accepted)
 		? entry.reasoning_effort_accepted[PRIMALABS_CHAT_ENDPOINT]
 		: undefined;
 	const reasoning = typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : model.reasoning;
-	let thinking = model.thinking;
-	if (!reference && Array.isArray(accepted)) {
-		const efforts = reasoning ? parseWireEfforts(accepted) : [];
-		// Without a `none` value, thinking cannot be disabled.
-		thinking =
-			efforts.length > 0 ? { mode: "effort", efforts, requiresEffort: !accepted.includes("none") } : undefined;
+	if (!reasoning) {
+		model = withAdvertisedEfforts(model, { kind: "none" }, false) as ModelSpec<"openai-completions">;
+	} else if (Array.isArray(accepted)) {
+		const efforts = parseWireEfforts(accepted);
+		const acceptsNone = accepted.includes("none");
+		if (efforts.length > 0) {
+			model = withAdvertisedEfforts(
+				model,
+				{ kind: "ladder", efforts, acceptsNone, requiresEffort: !acceptsNone },
+				false,
+			) as ModelSpec<"openai-completions">;
+		}
+		if (!acceptsNone) {
+			// The provider rule's `none-effort` would send a value this row does not accept.
+			model = { ...model, compat: { ...model.compat, reasoningDisableMode: "lowest-effort" } };
+		}
 	}
 	return {
 		...model,
 		reasoning,
-		thinking,
 		maxTokens: toPositiveNumber(entry.max_output_tokens, model.maxTokens),
 		input: Array.isArray(entry.input_modalities) ? toInputCapabilities(entry.input_modalities) : model.input,
 		...(typeof entry.supports_function_calling === "boolean" && {
