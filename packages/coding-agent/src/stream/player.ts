@@ -7,11 +7,19 @@
  * stays inspectable after playback ends.
  */
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { InputDecoder } from "@oh-my-pi/pi-tui/driver/input/decoder";
+import { formatDuration } from "@oh-my-pi/pi-tui/term/painters/elapsed";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import type { StreamRow } from "@oh-my-pi/pi-wire";
 import { applyScreenFrame, type StreamScreen, type StreamScreenFrame } from "./protocol";
 import type { Recording } from "./recording";
 
+const SEEK_MS = new Map([
+	["left", -5_000],
+	["right", 5_000],
+	["shift+left", -15_000],
+	["shift+right", 15_000],
+]);
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 const OSC8_CLOSE = "\x1b]8;;\x1b\\";
@@ -29,17 +37,27 @@ export interface PlayOptions {
 	idleLimitMs?: number;
 }
 
-/**
- * Play a recording in the controlling terminal until it ends or the viewer
- * quits. Keys: space pauses/resumes, `q`/Esc/Ctrl-C quits.
- */
+/** Play a recording in the terminal, holding the final frame until the viewer quits or seeks back. */
 export async function playRecording(recording: Recording, options: PlayOptions): Promise<void> {
 	const out = process.stdout;
 	const painter = new ScreenPainter(recording.header, () => ({ width: out.columns || 80, height: out.rows || 24 }));
-	const control = new PlaybackControl();
+	const { events } = recording;
+	const idleLimit = options.idleLimitMs ?? Number.POSITIVE_INFINITY;
+	let duration = 0;
+	const times = events.map(({ at }, index) => {
+		duration += Math.min(Math.max(0, at - (events[index - 1]?.at ?? 0)), idleLimit);
+		return duration;
+	});
+	const control = new PlaybackControl(duration, options.speed);
+	const paint = (): void => {
+		const clock = `${formatDuration(control.position, "clock")} / ${formatDuration(duration, "clock")}`;
+		out.write(
+			painter.flush(`${clock}  ${control.paused ? "Paused" : "Playing"}  ←/→ seek  Space pause/resume  q quit`),
+		);
+	};
 	const onResize = (): void => {
 		painter.invalidate();
-		out.write(painter.flush());
+		paint();
 	};
 	out.write(painter.begin());
 	out.on("resize", onResize);
@@ -94,16 +112,15 @@ export async function playRecording(recording: Recording, options: PlayOptions):
 	if (cleaned) unregister();
 	else unregisterCleanup = unregister;
 	try {
-		const idleLimit = options.idleLimitMs ?? Number.POSITIVE_INFINITY;
-		const { events } = recording;
-		let previous = 0;
-		for (let index = 0; index < events.length;) {
-			const at = events[index]!.at;
-			const gap = Math.min(Math.max(0, at - previous), idleLimit) / options.speed;
-			previous = at;
-			if (!(await control.wait(gap))) return;
-			while (index < events.length && events[index]!.at === at) painter.apply(events[index++]!.frame);
-			out.write(painter.flush());
+		let index = 0;
+		while (!cleaned && !control.quit && events.length > 0) {
+			if (control.seeked) {
+				index = painter.restore(recording, times, control.position);
+			} else {
+				while (index < events.length && times[index]! <= control.position) painter.apply(events[index++]!.frame);
+			}
+			paint();
+			await control.wait(times[index] ?? duration);
 		}
 	} finally {
 		cleanup(false);
@@ -116,7 +133,7 @@ export async function playRecording(recording: Recording, options: PlayOptions):
  * batch and emitted as one synchronized update.
  */
 class ScreenPainter {
-	readonly #screen: StreamScreen;
+	#screen: StreamScreen;
 	readonly #size: () => { width: number; height: number };
 	/** Rows currently shown in the live region, top to bottom; `null` marks a row needing repaint. */
 	#painted: (StreamRow | null)[] = [];
@@ -154,12 +171,23 @@ class ScreenPainter {
 		applyScreenFrame(this.#screen, frame);
 	}
 
+	/** Replay deltas in memory, without sending skipped history or resets to the terminal. */
+	restore({ header, events }: Recording, times: readonly number[], position: number): number {
+		this.invalidate();
+		this.#screen = { cols: header.cols, rows: header.rows, history: [], viewport: [] };
+		let index = 0;
+		while (index < events.length && times[index]! <= position) applyScreenFrame(this.#screen, events[index++]!.frame);
+		return index;
+	}
+
 	/** Paint the live region and drain accumulated output. */
-	flush(): string {
+	flush(status?: string): string {
 		const { width, height } = this.#size();
 		const rows = this.#screen.viewport;
-		const count = Math.min(height, rows.length);
-		const view = rows.slice(rows.length - count);
+		const footer = status !== undefined && height > 1;
+		const view = rows.slice(Math.max(0, rows.length - height + Number(footer)));
+		if (footer) view.push(status);
+		const count = view.length;
 		const top = height - count + 1;
 		const previous = this.#painted;
 		// The region shrank: rows above its new top would otherwise read as scrollback.
@@ -209,13 +237,26 @@ class ScreenPainter {
 
 /** Raw-mode keyboard control and a pausable, interruptible clock. */
 class PlaybackControl {
-	#paused = false;
-	#quit = false;
+	position = 0;
+	paused = false;
+	quit = false;
+	seeked = false;
+	#last = 0;
 	#wake = Promise.withResolvers<void>();
 	readonly #raw: boolean;
 	#disposed = false;
+	readonly #decoder = new InputDecoder({
+		input: event => {
+			if (event.type === "key" && event.key.kind !== "release") this.#onKey(event.key.id);
+		},
+		reply: () => {},
+	});
 
-	constructor() {
+	constructor(
+		readonly duration: number,
+		readonly speed: number,
+	) {
+		this.paused = duration === 0;
 		const stdin = process.stdin;
 		this.#raw = stdin.isTTY === true;
 		if (this.#raw) stdin.setRawMode(true);
@@ -223,40 +264,50 @@ class PlaybackControl {
 		stdin.resume();
 	}
 
-	readonly #onData = (data: Buffer): void => {
-		const input = data.toString("utf8");
-		// A lone ESC quits; other ESC-prefixed input (arrow keys, …) is ignored.
-		if (input.startsWith("\x1b") && input !== "\x1b") return;
-		if (input === "\x1b" || input.includes("q") || input.includes("\x03")) this.#quit = true;
-		else if (input.includes(" ")) this.#paused = !this.#paused;
-		else return;
-		const wake = this.#wake;
-		this.#wake = Promise.withResolvers<void>();
-		wake.resolve();
-	};
+	readonly #onData = (data: Buffer): void => this.#decoder.process(data);
 
-	/** Let `ms` of unpaused time pass; false once the viewer quits. */
-	async wait(ms: number): Promise<boolean> {
-		let remaining = ms;
-		while (!this.#quit && (this.#paused || remaining > 0)) {
-			if (this.#paused) {
-				await this.#wake.promise;
-				continue;
+	#advance(): void {
+		const now = performance.now();
+		if (!this.paused) this.position = Math.min(this.duration, this.position + (now - this.#last) * this.speed);
+		if (this.position === this.duration) this.paused = true;
+		this.#last = now;
+	}
+
+	#onKey(key: string): void {
+		this.#advance();
+		if (key === "q" || key === "escape" || key === "ctrl+c") this.quit = true;
+		else if (key === "space") this.paused = !this.paused || this.position === this.duration;
+		else {
+			if (key === "home") this.position = 0;
+			else if (key === "end") this.position = this.duration;
+			else {
+				const delta = SEEK_MS.get(key);
+				if (delta === undefined) return;
+				this.position = Math.max(0, Math.min(this.duration, this.position + delta));
 			}
-			const started = performance.now();
-			const timer = Promise.withResolvers<void>();
-			const handle = setTimeout(timer.resolve, remaining);
-			await Promise.race([timer.promise, this.#wake.promise]);
-			clearTimeout(handle);
-			remaining -= performance.now() - started;
+			if (this.position === this.duration) this.paused = true;
+			this.seeked = true;
 		}
-		return !this.#quit;
+		this.#wake.resolve();
+	}
+
+	/** Wake for the next frame, clock tick, or key, even in the middle of a long pause. */
+	async wait(next: number): Promise<void> {
+		this.seeked = false;
+		this.#last = performance.now();
+		const delay = Math.min(next - this.position, 1_000 - (this.position % 1_000)) / this.speed;
+		const timer = this.paused ? undefined : setTimeout(this.#wake.resolve, delay);
+		await this.#wake.promise;
+		clearTimeout(timer);
+		this.#wake = Promise.withResolvers<void>();
+		this.#advance();
 	}
 
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
-		this.#quit = true;
+		this.quit = true;
+		this.#decoder.clear();
 		this.#wake.resolve();
 		const stdin = process.stdin;
 		stdin.off("data", this.#onData);

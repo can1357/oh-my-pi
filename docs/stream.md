@@ -91,7 +91,9 @@ omp play                      # newest recording
 omp play <file> -s 2 -i 1     # 2× speed, pauses capped at 1s
 ```
 
-Playback requires an interactive terminal and runs on the normal screen: the recorded viewport occupies the bottom of the terminal and recorded scrollback scrolls into your terminal's scrollback, so the output stays after playback ends. Space pauses/resumes; `q`, Esc, or Ctrl-C quits.
+Playback requires an interactive terminal and runs on the normal screen: the recorded viewport occupies the bottom of the terminal and recorded scrollback scrolls into your terminal's scrollback, so the output stays after playback ends. Space pauses or resumes. Left and Right seek 5 seconds, or 15 seconds with Shift. Home returns to the start. End jumps to the final frame. Playback pauses there so you can seek back. Press `q`, Esc, or Ctrl-C to quit.
+
+The clock and seek distances use the timeline after `--idle-limit` caps idle gaps. With `-i 5`, one Right press can cross an hour of idle time. `--speed` changes how fast that clock runs, not how far the keys jump.
 
 ### Clips
 
