@@ -1590,7 +1590,7 @@ export class Composer {
 
 	readonly #preview = computed(() => {
 		const first = this.#shownPrediction();
-		if (!first || this.#notice()) return;
+		if (!first || (!this.#text() && !nativeRendering() && this.#notice())) return;
 		const choices = this.#predictions()?.choices();
 		if (!choices) return;
 		const rank = this.#previewRank();

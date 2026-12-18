@@ -223,6 +223,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	ensureOnDisk(): Promise<void>;
 	/** Record an off-transcript model call under the entry `owner.parentId` (a worker-homed session records on its home thread). */
 	appendModelUsage(usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }): void;
+	/** Recheck live context after a message lands, including idle appends that emit no turn events. */
+	onMessagesChanged?(listener: () => void): () => void;
 	/** Journal alternatives for the turn at `leafId`, returning local history IDs in rank order. */
 	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined;
 	/** Journal that the user inserted the alternative identified by `offerId`. */

@@ -134,6 +134,25 @@ describe("previewing prediction alternatives", () => {
 		expect(accepted).toEqual([3, 2]);
 	});
 
+	test("a terminal notice only hides predictions while it occupies the empty field", () => {
+		const { composer, type } = make();
+		const choices = ["run tests", "run lint"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		composer.setNotice("Loading history");
+		expect(rows(composer).join("")).toContain("Loading history");
+		expect(composer.field.props()).not.toHaveProperty("ghost", expect.anything());
+		setNativeRenderingForTest(true);
+		try {
+			expect(composer.field.props()).toMatchObject({ ghost: "run tests" });
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+		type("run", cycle);
+		expect(rows(composer).join("")).toContain(" lint  2/2");
+		type("\t");
+		expect(composer.text()).toBe("run lint");
+	});
+
 	test("gives the suffix priority in narrow fields and resets the preview on a fresh offer", () => {
 		const { composer, type } = make();
 		const choices = signal(["one", "two"]);

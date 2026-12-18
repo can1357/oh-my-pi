@@ -6,6 +6,7 @@ import { paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
 import { widgetContext, widgetFor } from "../../src/term/widgets";
 import { plainRows } from "../../src/testing/cells";
+import { TAB_WIDTH } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
 import "../../src/term/painters";
 
@@ -104,6 +105,16 @@ describe("layout", () => {
 		// A swallowed blank stays on its row, a soft break starts the next, a line's end stays on its last row.
 		expect([0, 10, 11, 16, 17, 18, 20, 99].map(offset => rowOf(rows, offset))).toEqual([0, 0, 1, 1, 2, 3, 3, 3]);
 	});
+	test("measures and draws a key hint as one clean row", () => {
+		const f = field("editor", "r", 1, {
+			ghost: "un",
+			term: { caretEnd: "none", ghostHint: "A\tB\nC\x07\x1b[31mD" },
+		});
+		const row = `run  A${" ".repeat(TAB_WIDTH)}B CD`;
+		expect(f.rows(row.length)).toEqual([row]);
+		expect(f.rows(row.length - 1)[0]?.trimEnd()).toBe("run");
+	});
+
 	test("lays a field out again after an edit as a fresh layout would", () => {
 		const f = field("editor", "one two three\nfour five six\nseven", 8);
 		f.rows(9);

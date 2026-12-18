@@ -361,20 +361,50 @@ describe("ComposerPredictionController", () => {
 	});
 
 	it("drops a preview when the conversation advances without cancelling the prediction", async () => {
-		const { controller, editor, messages } = await offer({ alternatives: true }, "run tests\nrun lint");
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage(createAssistantMessage("Ready."));
+		const { controller, editor, messages } = await offer(
+			{ alternatives: true, sessionManager },
+			"run tests\nrun lint",
+		);
 		editor.setPredictions({
 			choices: () => controller.choices,
 			shown() {},
 			accepted: rank => controller.accepted(rank),
 		});
-		typeKeys(editor, "\x1b.");
-		messages.push(userMessage("another task", 2));
-		typeKeys(editor, "r", "\x1b[C");
+		typeKeys(editor, "r", "\x1b.");
+		const bar = editor.node.children().find(node => node.key() === "bar")!;
+		const counter = () =>
+			bar
+				.children()
+				.find(node => node.props().role === "omp.composer.cycle")
+				?.props();
+		expect(counter()).toMatchObject({ text: "2/2" });
+		expect(editor.field.props()).toMatchObject({ ghost: "un lint" });
+		for (const excludeFromContext of [true, false]) {
+			messages.push({
+				role: "custom",
+				customType: "update",
+				content: "new",
+				display: false,
+				excludeFromContext,
+				timestamp: 2,
+			});
+			sessionManager.appendCustomMessageEntry("update", "new", false, undefined, "agent", 2, excludeFromContext);
+			if (excludeFromContext) expect(counter()).toMatchObject({ text: "2/2" });
+		}
+		expect(counter()).toBeUndefined();
+		expect(editor.field.props()).not.toHaveProperty("ghost", expect.anything());
+		expect([editor.text(), editor.cursor()]).toEqual(["r", 1]);
+		typeKeys(editor, "\x1b[C");
 		expect(editor.text()).toBe("r");
 	});
 
 	it("keeps only the first choice if alternatives are disabled while waiting for a reply", async () => {
-		const { controller, editor, settings, reply } = harness({ alternatives: true });
+		using dir = TempDir.createSync("pi-prediction-toggle-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		manager.appendMessage(createAssistantMessage("Ready."));
+		const { controller, editor, settings, reply } = harness({ alternatives: true, sessionManager: manager });
 		editor.setPredictions({
 			choices: () => controller.choices,
 			shown() {},
@@ -388,6 +418,20 @@ describe("ComposerPredictionController", () => {
 		expect(bar.children().some(node => node.props().role === "omp.composer.cycle")).toBe(false);
 		typeKeys(editor, "\x1b.", "\t");
 		expect(editor.text()).toBe("run tests");
+		controller.cancel();
+		const file = manager.getSessionFile()!;
+		await manager.close();
+		const reopened = await SessionManager.open(file);
+		try {
+			for (const alternatives of [false, true]) {
+				const resumed = harness({ alternatives, sessionManager: reopened });
+				resumed.controller.restore();
+				expect(resumed.controller.choices).toEqual(["run tests"]);
+				resumed.controller.cancel();
+			}
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	it("keeps the prediction when a row kept out of context lands, but not when a context message does", async () => {

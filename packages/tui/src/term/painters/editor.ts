@@ -22,6 +22,7 @@ import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
 import { sgrPair } from "../../text/ansi";
 import { hyperlink } from "../../text/osc";
+import { singleLine, stripControl } from "../../text/sanitize";
 import { TAB_WIDTH, truncate, visibleWidth, widthEpoch } from "../../text/width";
 import { widgetState } from "../widgets";
 import { type Block, type Cell, definePainter, type PaintContext } from "../paint";
@@ -654,7 +655,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			}
 		}
 		if (hasCaret && caret >= row.textEnd && r === rows.length - 1) {
-			const hint = term?.ghostHint;
+			const hint = term?.ghostHint && singleLine(stripControl(term.ghostHint));
 			const showHint =
 				hint &&
 				!placeholder &&
