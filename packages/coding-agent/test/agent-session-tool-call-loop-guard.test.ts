@@ -2,7 +2,12 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession tool-call loop guard", () => {
@@ -104,6 +109,30 @@ describe("AgentSession tool-call loop guard", () => {
 			expect(outcome.redirects).toHaveLength(redirects);
 		},
 	);
+
+	it("counts repeated empty wait calls toward the loop guard despite the wait exemption", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		AgentRegistry.resetGlobalForTests();
+		try {
+			const waitSession = {
+				cwd: process.cwd(),
+				settings: Settings.isolated({ "launch.enabled": false }),
+				agentRegistry: AgentRegistry.global(),
+				asyncJobManager: manager,
+				getAgentId: () => "Main",
+			} as unknown as ToolSession;
+			const call: [string, Record<string, unknown>] = ["wait", {}];
+			const wait = new WaitTool(waitSession) as unknown as AgentTool;
+			const outcome = await run(wait, [call, call, call]);
+
+			expect(outcome.mock.calls).toHaveLength(4);
+			expect(outcome.redirects).toHaveLength(2);
+			expect(outcome.redirects[0]!.details).toMatchObject({ kind: "repeated_tool_call", toolName: "wait" });
+		} finally {
+			await manager.dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
 
 	it("redirects a streak of varied calls to tools that do not exist (issue #10876)", async () => {
 		const { mock, redirects } = await run(
