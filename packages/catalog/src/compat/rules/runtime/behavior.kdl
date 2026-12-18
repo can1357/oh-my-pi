@@ -631,7 +631,7 @@ behavior {
 		model "local/fluid-speech-pro"
 	}
 	// Pinned: TypeSafe's `jev-latest` alias moves only after a release ships (jev-1.14.0 shipped 2026-10-14; the alias moved 2026-10-22).
-	// Stencil and OpenRouter carry jev-1.16; TypeSafe and OpenCode Zen still top out at 1.14.
+	// Stencil, OpenRouter and TypeSafe carry jev-1.16 (TypeSafe's is opt-in); OpenCode Zen still tops out at 1.14.
 	role-defaults "judge" {
 		model "stencil/jev-1.16.0"
 		model "typesafe/jev-1.14.0"
