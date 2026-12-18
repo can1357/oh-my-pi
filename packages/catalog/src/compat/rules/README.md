@@ -252,7 +252,7 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `prompt-cache-lookback` is how many block positions back from a cache breakpoint the model's prompt cache looks for an earlier request's entry (Claude: 20, counting the breakpoint; a run of consecutive `tool_use` or `tool_result` blocks is one position). The coding agent reads it through `resolvePromptCacheLookback` and keeps warm-cache tool-result pruning inside the window; unassigned means no known bound.
 
-`prompt-cache-refresh` names how a provider's endpoint refreshes a prompt-cache entry without a real reply. `"prewarm"`: a `max_tokens: 0` request reads the prompt, writes or refreshes the cache at its breakpoints, and returns usage with empty content and no output billed (Anthropic; rejected with streaming, budget thinking, forced `tool_choice`, and structured outputs); only the provider's own endpoint qualifies, a custom `baseUrl` reusing the provider id does not. `"replay"`: re-send with a one-token output cap the wire enforces, read to its terminal usage (Bedrock Converse); any base URL qualifies. The coding agent's cache warmer reads it through `promptCacheRefresh`. Unassigned means no refresh: the entry expires.
+`prompt-cache-refresh` names how a provider's endpoint refreshes a prompt-cache entry without a real reply. `"prewarm"`: a `max_tokens: 0` request reads the prompt, writes or refreshes the cache at its breakpoints, and returns usage with empty content and no output billed (Anthropic; rejected with streaming, budget thinking, forced `tool_choice`, and structured outputs); only the provider's own endpoint qualifies, a custom `baseUrl` reusing the provider id does not. `"replay"`: re-send with the wire API's minimum output cap (16 tokens on Responses, one on Messages or Bedrock Converse), read to its terminal usage; any base URL qualifies. The coding agent's cache warmer reads it through `promptCacheRefresh`. Unassigned means no refresh: the entry expires.
 
 `remote-image-urls #false` marks a provider that rejects remote https image URLs and accepts only inline base64 data URLs. The coding agent's image broker reads it through `rejectsRemoteImageUrls` and never attaches mirror URLs for that provider. Unassigned means the API shape decides.
 
@@ -355,6 +355,7 @@ behavior {
         fallback "chat" substring="gpt-"
     }
     hosted-default provider="zai-search" model="glm-4.7"
+    spotlight-models "whiskers-latest" "whiskers-1.0.0"  // /v1/spotlight wire ids, default first
     api-routes provider="cloudflare-ai-gateway" {
         route "anthropic-messages" prefix="anthropic/" strip-prefix=#true
         route "openai-completions" prefix="openai/" strip-prefix=#true
@@ -490,6 +491,7 @@ provider "sakana" {
     base-url "https://api.sakana.ai/v1" {         // optional managed deployment URL (chat,
         env "SAKANA_BASE_URL"                     // discovery, usages, search); optional override env
     }
+    reported-cost "total"                       // usage.cost in USD; "credits" adds upstream BYOK spend
     dynamic-models-authoritative #true            // discovery replaces bundled rows
     allow-unauthenticated #true                   // runtime manager without a key
     skip-cross-provider-reference-fills #true     // generator never backfills from same-id rows elsewhere

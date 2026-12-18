@@ -4,7 +4,20 @@
 
 ### Added
 
-- Added `truncateUtf8Bytes` to keep the start or end of text within a byte limit without splitting a Unicode character ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism)).
+- Added `truncateUtf8Bytes` to keep the start or end of text within a byte limit without splitting a Unicode character ([#22689](https://github.com/can1357/oh-my-pi/pull/22689) by [@itskaism](https://github.com/itskaism))
+- `flattenLine`, which collapses every whitespace run to one space and trims, moved here from `@oh-my-pi/pi-tui/text/sanitize` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
+
+## [19.8.1] - 2026-12-18
+
+### Fixed
+
+- Fixed `readBoundedBody` hanging on a stalled body when its abort signal was already aborted ([#23297](https://github.com/can1357/oh-my-pi/pull/23297) by [@brixtonpham](https://github.com/brixtonpham))
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- `browsers.install()` now resumes an interrupted browser download instead of starting over.
 
 ## [19.7.0] - 2026-12-15
 

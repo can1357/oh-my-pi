@@ -294,7 +294,8 @@ describe("Antigravity CLI compaction replay", () => {
 			completeImpl: async (_, request) => {
 				const plan = planTurn(request.messages, undefined);
 				if (plan.kind !== "restore") throw new Error("Lost handoff checkpoint");
-				forkConversation(dir.path(), plan.conversationId, plan.checkpoint, plan.digest);
+				const { conversationId, checkpoint, digest } = plan;
+				forkConversation(dir.path(), conversationId, dir.path(), { checkpoint, digest });
 				expect(replay({ messages: plan.replay })).toContain("keep paths");
 				return textReply("## Goal\nUse checkpoint");
 			},
@@ -332,8 +333,10 @@ describe("Antigravity CLI compaction replay", () => {
 			completeImpl: async (_, request) => {
 				attempts++;
 				const plan = planTurn(request.messages, undefined);
-				if (plan.kind === "restore")
-					forkConversation(moved.path(), plan.conversationId, plan.checkpoint, plan.digest);
+				if (plan.kind === "restore") {
+					const { conversationId, checkpoint, digest } = plan;
+					forkConversation(moved.path(), conversationId, moved.path(), { checkpoint, digest });
+				}
 				return textReply("unexpected retry");
 			},
 		});
@@ -343,13 +346,14 @@ describe("Antigravity CLI compaction replay", () => {
 
 	test.each(["throw", "response"])("folds a handoff after a missing store forces full replay (%s)", async mode => {
 		await using saved = await TempDir.create();
-		const context = await savedHandoff(saved.path());
+		const geminiDir = path.join(saved.path(), "account");
+		const context = await savedHandoff(geminiDir);
 		const plan = planTurn(context.messages, undefined);
 		if (plan.kind !== "restore") throw new Error("Lost handoff checkpoint");
-		await deleteConversation(saved.path(), plan.conversationId);
+		await deleteConversation(geminiDir, plan.conversationId);
 
 		const sent: string[] = [];
-		const host = new AgyHost(saved.path(), {
+		const host = new AgyHost({
 			startTransport: async ({ onUpdate, signal }) => {
 				const exit = Promise.withResolvers<number>();
 				return {
@@ -385,7 +389,7 @@ describe("Antigravity CLI compaction replay", () => {
 					attempts++;
 					const writer = new StepWriter(model, new AssistantMessageEventStream());
 					try {
-						await host.step(model, request, {}, writer);
+						await host.step(model, request, { geminiDir }, writer);
 					} catch (error) {
 						if (mode === "throw") throw error;
 						writer.fail(await finalize(error, { api: model.api, provider: model.provider, model: model.id }));
