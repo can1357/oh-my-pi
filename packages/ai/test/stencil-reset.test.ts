@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { parseStencilResetCredits, stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 import { consumeStencilResetCredit, listStencilResetCredits } from "@oh-my-pi/pi-ai/usage/stencil-reset";
 import { isRecord } from "@oh-my-pi/pi-ai/utils";
@@ -261,7 +262,7 @@ async function storageFor(origin: string) {
 	});
 	cleanups.push(() => storage.close());
 	await storage.credentials.set("stencil", [
-		oauthCredential("pass", { access: "omp-access", email: "me@example.com" }),
+		oauthCredential("pass", { access: "omp-access", accountId: "member", email: "me@example.com" }),
 	]);
 	const account = storage.oauth.accounts("stencil")[0];
 	if (!account) throw new Error("Expected stored stencil credential");
@@ -305,6 +306,8 @@ describe("ResetCredits for the omp pass", () => {
 			nextCreditId: CREDIT.id,
 		});
 		expect(status.error).toBeUndefined();
+		expect(status.report && matchesUsageAccount(status.report, status)).toBe(true);
+		expect(status.report?.metadata?.workspaceId).toBe("wrk_1");
 		const outcome = await f.redeem();
 		expect(outcome).toMatchObject({
 			ok: true,

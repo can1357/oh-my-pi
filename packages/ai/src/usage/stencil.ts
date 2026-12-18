@@ -9,6 +9,7 @@ import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER } from "@oh-my-pi/pi-wire";
 import { ProviderHttpError } from "../error";
 import type {
+	UsageCredential,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -147,6 +148,7 @@ export function parseStencilUsageBody(
 	endpoint: string,
 	etag: string | null,
 	now: number,
+	member?: Pick<UsageCredential, "accountId" | "email">,
 ): UsageReport | null {
 	if (!isRecord(payload)) return null;
 	const limits: UsageLimit[] = [];
@@ -166,6 +168,9 @@ export function parseStencilUsageBody(
 	const plan = isRecord(payload.plan) ? payload.plan : {};
 	const pollAfterMs = typeof payload.pollAfter === "number" ? payload.pollAfter * 1000 : 0;
 	const resetCredits = parseStencilResetCredits(payload);
+	// A workspace can have several OAuth members. Only API keys use it as their account label.
+	const workspaceId = typeof payload.workspaceId === "string" ? payload.workspaceId : undefined;
+	const accountId = member ? member.accountId : workspaceId;
 	return {
 		provider: STENCIL_PROVIDER,
 		fetchedAt: now,
@@ -178,9 +183,9 @@ export function parseStencilUsageBody(
 			endpoint,
 			...(etag && { etag }),
 			pollAfterMs: pollAfterMs > 0 && Number.isFinite(pollAfterMs) ? pollAfterMs : DEFAULT_POLL_AFTER_MS,
-			...(typeof payload.workspaceId === "string" && {
-				accountId: payload.workspaceId,
-			}),
+			...(workspaceId && { workspaceId }),
+			...(accountId && { accountId }),
+			...(member?.email && { email: member.email }),
 			...(typeof plan.name === "string" && plan.status !== "none" && { subscriptionPlan: plan.name }),
 			...(typeof plan.status === "string" && { planStatus: plan.status }),
 		},
@@ -196,7 +201,11 @@ async function fetchStencilUsage(params: UsageFetchParams, ctx: UsageFetchContex
 
 	const endpoint = `${normalizeStencilCloudOrigin(params.baseUrl)}/v1/usage`;
 	const previous = ctx.previousReport;
-	const etag = typeof previous?.metadata?.etag === "string" ? previous.metadata.etag : undefined;
+	const member = credential.type === "oauth" ? credential : undefined;
+	// A 304 must not perpetuate a cached report that used the workspace as the OAuth member.
+	const metadata = previous?.metadata;
+	const sameMember = !member || (metadata?.accountId === member.accountId && metadata?.email === member.email);
+	const etag = sameMember && typeof metadata?.etag === "string" ? metadata.etag : undefined;
 	try {
 		const response = await ctx.fetch(endpoint, {
 			headers: {
@@ -216,7 +225,7 @@ async function fetchStencilUsage(params: UsageFetchParams, ctx: UsageFetchContex
 			});
 			return null;
 		}
-		return parseStencilUsageBody(await response.json(), endpoint, response.headers.get("etag"), Date.now());
+		return parseStencilUsageBody(await response.json(), endpoint, response.headers.get("etag"), Date.now(), member);
 	} catch (error) {
 		if (error instanceof ProviderHttpError) throw error;
 		ctx.logger?.warn("Stencil Cloud usage fetch error", {

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { StoredAuthCredential, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
+import { quotaFromReports } from "../src/modes/interactive/status-quota";
 import {
 	limitMatchesActiveAccount,
 	reportMatchesActiveAccount,
@@ -33,6 +35,40 @@ function matches(identity: Identity, metadata?: UsageReport["metadata"], scope?:
 const email = "shared@example.com";
 const team = "org-team";
 const accountId = "account-shared";
+
+test("Stencil shows quota and banked resets only for the signed-in member of a workspace", async () => {
+	const provider = "stencil";
+	const member = { accountId, email };
+	const report = await stencilUsageProvider.fetchUsage(
+		{ provider, credential: { type: "oauth", accessToken: "token", ...member } },
+		{
+			fetch: async () =>
+				Response.json({
+					workspaceId: "wrk_shared",
+					plan: { status: "active", name: "Max" },
+					windows: { rolling5h: { usedFraction: 0.25 }, weekly7d: { usedFraction: 0.5 } },
+					resets: { available: 1, redeemable: 1, credits: [{ id: "credit" }] },
+				}),
+		},
+	);
+	if (!report) throw new Error("Expected Stencil usage report");
+	const quota = (identity: typeof member) =>
+		quotaFromReports([report], { provider, identity }, { limitMatchesActiveAccount }, report.fetchedAt);
+	expect(reportMatchesActiveAccount(report, member)).toBe(true);
+	expect(quota(member)).toMatchObject({
+		tier: "Max",
+		fiveHour: { percent: 25 },
+		sevenDay: { percent: 50 },
+		resetCredits: { bankedCount: 1, redeemableCount: 1 },
+	});
+	for (const other of [
+		{ accountId: "wrk_shared", email },
+		{ accountId, email: "other@example.com" },
+	]) {
+		expect(reportMatchesActiveAccount(report, other)).toBe(false);
+		expect(quota(other)).toBeUndefined();
+	}
+});
 
 describe("limitMatchesActiveAccount", () => {
 	test("matches case-insensitive account ids in camel/snake metadata and scope", () => {
