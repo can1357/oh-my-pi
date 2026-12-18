@@ -2812,7 +2812,7 @@ export type SendMessageHandler = <T = unknown>(
 export type SendUserMessageHandler = (
 	content: string | (TextContent | ImageContent)[],
 	options?: SendUserMessageOptions,
-) => Promise<void> & { readonly admitted?: Promise<void> };
+) => Promise<void> & Partial<Pick<SentUserMessage, "admitted">>;
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
