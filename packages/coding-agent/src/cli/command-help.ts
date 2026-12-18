@@ -235,6 +235,10 @@ export const usageHelp = {
 	description: "Show provider usage limits for every authenticated account",
 } satisfies CommandMetadata;
 
+export const workloadHelp = {
+	description: "Run a YAML DAG of subagent steps that omp executes without a model driving the control flow",
+} satisfies CommandMetadata;
+
 export const wrappedHelp = {
 	description: "Replay your year in omp, Wrapped-style, with its soundtrack",
 } satisfies CommandMetadata;
