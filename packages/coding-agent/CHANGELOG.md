@@ -9,6 +9,16 @@
 ### Fixed
 
 - Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+### Added
+
+- `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
+
+### Fixed
+
+- `omp usage reset` and `/usage reset` take `<provider>/<credential id>:<credit id>` to spend exactly that saved reset, and refuse a target without one when the account holds resets that clear different limits (a full Claude reset next to a Fable-only one), or a named Claude grant that isn't the one Claude offers next ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
+- Automatic Claude restores no longer spend a reset that clears more than the block needs while the account banks one, offered later, that clears only that (a full reset ahead of a Fable-only one on a Fable-only block); the session shows the command to spend it instead, and a blocked account whose reset clears only what blocks it is restored first ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
+- The expiry banner's spend command for a Claude account names the expiring reset ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
+- The `/usage reset` picker shows each reset of an account whose resets clear different limits as its own row and spends only the one offered next ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.0] - 2026-12-17
 
