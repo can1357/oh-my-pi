@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
 ### Added
 
 - Per-call `model` accepts configured `@role[:level]` selectors and ordered candidate lists, and `task.perCallModelAllow` accepts roles and scoped globs ([#19921](https://github.com/can1357/oh-my-pi/pull/19921) by [@Xytronix](https://github.com/Xytronix)).
