@@ -331,7 +331,17 @@ describe("context snapshot tool schemas", () => {
 		};
 		check();
 		agent.setModel({ ...model, id: "other-reader" });
+		// An unavailable standby definition must not hide the active tool's injected intent field.
+		agent.setStandbyTools([
+			{
+				...tool("offline"),
+				get description(): string {
+					throw new Error("Standby description unavailable");
+				},
+			},
+		]);
 		check();
+		agent.setStandbyTools([]);
 		agent.intentTracing = false;
 		check();
 		search.description = "updated live";

@@ -1,4 +1,4 @@
-import { type AgentMessage, type Tokenizer, type WireTools, wireModelKey } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, Tokenizer, WireTools } from "@oh-my-pi/pi-agent-core";
 import type { CompactionSettings } from "@oh-my-pi/pi-agent-core/compaction";
 import { effectiveReserveTokens, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Tool as AiTool, Model } from "@oh-my-pi/pi-ai";
@@ -124,7 +124,7 @@ export interface NonMessageTokenSource {
 		};
 		readonly wireTools?: WireTools;
 		readonly intentTracing?: boolean;
-		liveWireTools?(): WireTools | undefined;
+		contextTools?(): ToolSchemaSource | undefined;
 		/**
 		 * Whether requests to `model` ship description-stripped tool specs because
 		 * the catalog rides in the system prompt (`Agent.prunesToolDescriptions`).
@@ -192,24 +192,6 @@ export function claimPromptSources(
 }
 
 type ToolSchemaSource = readonly ContextTool[];
-
-/**
- * The active definitions before provider transforms. Unlike `Agent.normalizedTools`, include
- * owned dialects: their definitions still occupy context in the in-band catalog.
- */
-export function normalizedContextTools(session: NonMessageTokenSource): ToolSchemaSource | undefined {
-	const { agent, model } = session;
-	if (!model) return undefined;
-	const wire = agent?.wireTools;
-	if (wire && wire.modelKey === wireModelKey(model)) return wire.tools;
-	try {
-		return agent?.liveWireTools?.()?.tools;
-	} catch {
-		// As in Agent.commitWireTools, a broken schema can prevent normalization.
-		// Fall back to per-tool fragments so the viewer can still show the error.
-		return undefined;
-	}
-}
 
 interface ToolSchemaTokenCache {
 	revision: number;
@@ -473,7 +455,7 @@ function nonMessageTokenCacheEntry(
 	) {
 		return entry;
 	}
-	const normalized = toolSchemasInContext ? normalizedContextTools(session) : undefined;
+	const normalized = toolSchemasInContext && model ? agent?.contextTools?.() : undefined;
 	entry = {
 		systemPromptRef,
 		promptSourcesRef: undefined,

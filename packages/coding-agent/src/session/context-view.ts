@@ -13,7 +13,6 @@ import {
 import {
 	type ContextBreakdown,
 	claimPromptSources,
-	normalizedContextTools,
 	type SystemPromptSource,
 	toolSchemaFragments,
 } from "./context-usage";
@@ -181,7 +180,7 @@ function appendSystemPromptEntries(session: AgentSession, state: SnapshotBuildSt
 
 function appendToolDefinitionEntries(session: AgentSession, state: SnapshotBuildState): void {
 	const toolSourcesByName = new Map(session.getAllToolInfos().map(info => [info.name, info.sourceInfo]));
-	const normalized = normalizedContextTools(session);
+	const normalized = session.agent.contextTools();
 	const pruneDescriptions = session.agent.prunesToolDescriptions(session.model);
 	for (const [index, tool] of (normalized ?? session.agent.state.tools).entries()) {
 		const categoryId = session.hasBuiltInTool(tool.name) ? "built-in-tools" : "custom-tools";
