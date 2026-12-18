@@ -27,13 +27,13 @@ import {
 	cfgSandboxScope,
 } from "@oh-my-pi/pi-coding-agent/sandbox/settings";
 import { buildSandboxPrompt } from "@oh-my-pi/pi-coding-agent/sandbox/prompt";
-import { sandboxHostPids, sandboxHostPoolSize } from "@oh-my-pi/pi-coding-agent/sandbox/shell-client";
+import { SandboxRunTrace, sandboxHostPids, sandboxHostPoolSize } from "@oh-my-pi/pi-coding-agent/sandbox/shell-client";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import * as natives from "@oh-my-pi/pi-natives";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
@@ -251,6 +251,42 @@ describe.skipIf(!supported || !CONTAINED_SOURCE_RUNS)("agent bash in the sandbox
 		const result = await bash('pwd; echo "$OMP_SANDBOX_STATE"; echo "$OMP_SANDBOX"', { keepShellCwd: true });
 		expect(result.output).toBe(`${path.join(workspace, "sub")}\nkept\n1\n`);
 		expect(sandboxHostPoolSize(sessionKey)).toBe(1);
+	});
+
+	describe("execution trace", () => {
+		it("returns a cancelled result for a run cancelled before the host's first trace push", async () => {
+			const controller = new AbortController();
+			const warn = vi.spyOn(logger, "warn");
+			const result = await bash("echo go; sleep 5", {
+				signal: controller.signal,
+				onTrace: () => {},
+				// Abort once the contained command printed: before the host's first trace poll.
+				onChunk: () => controller.abort(),
+			});
+			expect(result.cancelled).toBe(true);
+			// No final snapshot was due: the mirror never received one.
+			expect(warn).not.toHaveBeenCalledWith("Native shell returned an invalid execution trace", expect.anything());
+		});
+
+		it("forwards each trace revision once", async () => {
+			const seqs: number[] = [];
+			const result = await bash("echo go; sleep 1.5", { onTrace: trace => seqs.push(trace.seq) });
+			expect(result.exitCode).toBe(0);
+			expect(seqs.length).toBeGreaterThan(0);
+			expect(seqs).toEqual([...new Set(seqs)]);
+		});
+
+		it("skips a malformed trace snapshot from the host and still settles the run", async () => {
+			const update = SandboxRunTrace.prototype.update;
+			vi.spyOn(SandboxRunTrace.prototype, "update").mockImplementation(function (this: SandboxRunTrace) {
+				update.call(this, "{not json");
+			});
+			const traces: unknown[] = [];
+			const result = await bash("echo go; sleep 0.5", { onTrace: trace => traces.push(trace) });
+			expect(result.exitCode).toBe(0);
+			expect(result.output).toBe("go\n");
+			expect(traces).toEqual([]);
+		});
 	});
 
 	// Real time throughout: the deadline's clock is native and the command runs in a sandbox host,
