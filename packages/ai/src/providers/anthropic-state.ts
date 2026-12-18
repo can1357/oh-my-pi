@@ -3,6 +3,7 @@ import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoi
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { $env } from "@oh-my-pi/pi-utils";
 import type { Api, Model, ProviderSessionState } from "../types";
+import { isAnthropicMessagesModel } from "./transform-messages";
 import { isFoundryEnabled } from "../utils/foundry";
 
 /** Root key for Anthropic's per-session provider state. */
@@ -91,13 +92,15 @@ export function resetAnthropicAccountState(providerSessionState: Map<string, Pro
 	}
 }
 
-/** Inspect a first-party model's fast-mode fallback (direct provider or alias) without materializing state. */
+/** Inspect a model's fast-mode fallback without materializing state, keyed by the endpoint the encoder uses. */
 export function isAnthropicFastModeFallbackDisabled(
 	providerSessionState: Map<string, ProviderSessionState> | undefined,
 	model: Model<Api>,
 ): boolean {
-	if (!providerSessionState || model.api !== "anthropic-messages") return false;
-	const baseUrl = resolveDirectAnthropicBaseUrl(model);
+	if (!providerSessionState || !isAnthropicMessagesModel(model)) return false;
+	const baseUrl = model.compat.firstPartyProvider
+		? resolveDirectAnthropicBaseUrl(model)
+		: normalizeAnthropicBaseUrl(model.baseUrl);
 	const key = anthropicProviderSessionStateKey(baseUrl, model.id);
 	const state = providerSessionState.get(key);
 	return state !== undefined && "fastModeDisabled" in state && state.fastModeDisabled === true;

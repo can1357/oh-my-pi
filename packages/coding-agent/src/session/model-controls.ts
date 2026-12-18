@@ -968,10 +968,9 @@ export class ModelControls {
 	/**
 	 * Sets the active model family's tier to `priority`, or clears its fast tier
 	 * (`priority` or `ultrafast`) when disabling.
-	 * Returns `false` when the model has no service-tier family, or when it is an
-	 * OpenAI-family model that cannot take `priority` (a Codex model whose
-	 * discovered tier list omits it), so callers can report that fast mode is
-	 * unavailable instead of claiming success.
+	 * Returns `false` when the model has no service-tier family, or when enabling
+	 * would not change its requests ({@link isFastModeSupported}), so callers can
+	 * report that fast mode is unavailable instead of claiming success.
 	 */
 	setFastMode(enabled: boolean): boolean {
 		const model = this.#model;

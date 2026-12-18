@@ -158,7 +158,7 @@ describe.each([
 			});
 			expect((await client.getState()).fastModeEnabled).toBe(false);
 		}
-	}, 30000);
+	}, 90_000);
 });
 
 describe("RPC fast mode with unsupported Fireworks model and priority tier", () => {

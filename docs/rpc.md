@@ -509,6 +509,8 @@ is re-armed.
 
 `fastModeSupported` reports whether turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support while `fastModeActive` stays `true` until the endpoint rejects Fast. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Hosts that predate the field omit it, and support is then unknown.
 
+`extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for
@@ -549,6 +551,8 @@ field is absent outside both stages. No event carries it, so re-read
 	"tokensPerSecond": null,
 	"fastModeActive": false,
 	"fastModeSupported": true,
+	"extendedContextEnabled": false,
+	"computerActive": false,
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",
