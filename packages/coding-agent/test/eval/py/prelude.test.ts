@@ -104,6 +104,15 @@ describe("python prelude", () => {
 		});
 	});
 
+	it("raises when a delegated write reports a failed delivery", async () => {
+		const failed = "Failed: Lemmas is not running.";
+		const { output } = await withBridge(
+			["try:", '    write("agent://Lemmas", "resume")', "except RuntimeError as exc:", "    print(exc)"].join("\n"),
+			() => ({ text: failed, details: {}, hasError: true }),
+		);
+		expect(output).toBe(`write() to agent://Lemmas failed: ${failed}\n`);
+	});
+
 	it("appends line selectors to delegated URI paths", async () => {
 		const { output, requests } = await withBridge(`print(await read("mcp://server/resource", 10, 5))`, () => ({
 			text: "resource contents",

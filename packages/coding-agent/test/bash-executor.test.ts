@@ -17,6 +17,7 @@ import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
 import {
+	attachedShellVisualization,
 	defaultShellVizPreferences,
 	persistedShellTrace,
 	readShellPresentation,
@@ -191,6 +192,33 @@ describe("executeBash", () => {
 		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
 		expect(frames.at(-1)).toBe(result.trace);
 		expect(result.trace?.status).toBe(0);
+	});
+
+	it("keeps live replay frames exact and independent across coalesced output and journal eviction", async () => {
+		const releases = ["one", "two", "three"].map(name => path.join(tempDir, name));
+		const first = `printf first; ${awaitRelease(releases[0]!)}; printf second; ${awaitRelease(releases[1]!)}`;
+		const next = `printf third; ${awaitRelease(releases[2]!)}`;
+		const frames: { trace: ShellTrace; full: string | undefined }[] = [];
+		const result = await run(
+			`for i in $(seq 1 3400); do echo "$i"; done; /bin/sh -c ${shellQuote(first)}; /bin/sh -c ${shellQuote(next)}`,
+			{
+				minimize: false,
+				onTrace: trace => {
+					const tail = trace.history?.at(-1);
+					if (tail?.kind !== "Output" || tail.text !== ["first", "firstsecond", "third"][frames.length]) return;
+					// The shell is blocked on this release, so the full model is at the same revision.
+					const full = attachedShellVisualization(trace)?.snapshot();
+					fs.writeFileSync(releases[frames.length]!, "");
+					frames.push({ trace, full });
+				},
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.trace?.historyTruncated).toBe(true);
+		expect(frames).toHaveLength(3);
+		for (const { trace, full } of frames) {
+			expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
+		}
 	});
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
