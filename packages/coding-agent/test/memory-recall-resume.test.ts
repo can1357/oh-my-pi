@@ -55,7 +55,7 @@ afterEach(async () => {
 });
 
 function tempDir(): TempDir {
-	const dir = TempDir.createSync("@memory-recall-resume-");
+	const dir = TempDir.createSync("memory-recall-resume-");
 	dirs.push(dir);
 	return dir;
 }
@@ -98,7 +98,7 @@ function startProcess(
 		emitNotice: vi.fn(),
 		getHindsightSessionState: () => undefined,
 		subscribe: () => () => {},
-		refreshBaseSystemPrompt: async () => {},
+		proposeHeadRefresh: async () => {},
 	};
 	const state = new MnemopiSessionState({
 		sessionId: session.sessionId,

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	ledgerEntries,
+	planTurn,
+	replayPrompt,
+	toolResultDelivery,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
@@ -40,6 +45,46 @@ describe("antigravity-cli planTurn", () => {
 		const foreign = turn();
 		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after shaking assistant text and thinking while clamping a user image", () => {
+		const fence = "```ts\nconst oldSource = true;\n```";
+		const answer = assistantMessage(
+			[
+				{ type: "thinking", thinking: "old reasoning" },
+				{ type: "text", text: `Original answer\n${fence}\nKeep this` },
+			],
+			{ stopReason: "stop" },
+		);
+		const messages = [user([{ type: "text", text: `Analyze\n${fence}` }, img("A")]), answer];
+		const ledger = { entries: ledgerEntries(messages) };
+		const next = user("latest request");
+		const reduced = user([
+			{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+		]);
+		const shaken = assistantMessage([{ type: "text", text: "Original answer\n[shaken ~10 tokens]\nKeep this" }]);
+		expect(planTurn([reduced, shaken, next], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+	});
+
+	it("reseeds if a shake placeholder conceals an edit to non-eligible text", () => {
+		const messages = [user("Please keep this instruction"), ...turn().slice(1)];
+		const ledger = { entries: ledgerEntries(messages) };
+		messages[0] = user("[shaken ~20 tokens]");
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("reseeds when dropping thinking also changes a tool call", () => {
+		const call = { type: "toolCall" as const, id: "agy_1", name: "read", arguments: { path: "foo" } };
+		const messages = [user("check foo"), assistantMessage([{ type: "thinking", thinking: "old" }, call])];
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: call.id };
+		const result = toolResultMessage(call.id);
+		const edited = assistantMessage([{ ...call, arguments: { path: "bar" } }]);
+		expect(planTurn([messages[0], edited, result], ledger).kind).toBe("fresh");
 	});
 
 	it("resumes across multi-step, reminder-prefixed image-only, and stacked count+byte clamps", () => {
@@ -115,5 +160,70 @@ describe("antigravity-cli planTurn", () => {
 		const ledger = { entries: ledgerEntries(messages) };
 		messages[0] = user(replacement);
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+});
+
+describe("antigravity-cli toolResultDelivery", () => {
+	it("keeps small text inline over MCP and sends nothing ahead of it", () => {
+		expect(toolResultDelivery(toolResultMessage("agy_1", "x".repeat(8 * 1024)))).toEqual({
+			mcp: { content: [{ type: "text", text: "x".repeat(8 * 1024) }], isError: false },
+			prompt: [],
+		});
+	});
+
+	it("moves text over agy's MCP inline limit, measured in UTF-8 bytes, into a tool_result prompt block", () => {
+		// 3,000 CJK chars = 9,000 UTF-8 bytes: under the limit in UTF-16 units, over it in bytes.
+		const text = "表".repeat(3000);
+		const image = img("c21hbGw=");
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text }, image], isError: true }),
+		);
+
+		expect(delivery.mcp).toEqual({
+			content: [
+				{
+					type: "text",
+					text: '[Full output delivered in the matching <tool_result id="agy_1" name="read" error="true"> prompt block]',
+				},
+			],
+			isError: true,
+		});
+		expect(delivery.prompt).toEqual([
+			{ type: "text", text: '<tool_result id="agy_1" name="read" error="true">' },
+			{ type: "text", text },
+			image,
+			{ type: "text", text: "</tool_result>" },
+		]);
+	});
+
+	it("keeps small text inline but moves images into the prompt block", () => {
+		const image = img("c21hbGw=");
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "Read image" }, image] }),
+		);
+
+		expect(delivery.mcp.content).toEqual([
+			{ type: "text", text: "Read image" },
+			{ type: "text", text: '[Images delivered in the matching <tool_result id="agy_1" name="read"> prompt block]' },
+		]);
+		expect(delivery.prompt.slice(1)).toEqual([image, { type: "text", text: "</tool_result>" }]);
+	});
+});
+
+describe("antigravity-cli replayPrompt", () => {
+	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
+		const blocks = replayPrompt(turn().slice(0, 3));
+		const last = blocks.at(-1);
+
+		expect(blocks).toContainEqual({ type: "text", text: "check foo" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
+		expect(last?.type === "text" && last.text).toContain("latest user request in the checkpoint");
+	});
+
+	it("sends trailing input after the checkpoint without a resume instruction", () => {
+		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
 	});
 });

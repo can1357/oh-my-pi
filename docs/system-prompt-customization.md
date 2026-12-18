@@ -4,7 +4,7 @@ How the coding agent assembles its system prompt and what users can control with
 
 Primary implementation:
 
-- `packages/coding-agent/src/main.ts` (`applyResolvedSystemPromptInputs`)
+- `packages/coding-agent/src/main.ts` (CLI flags → `CreateAgentSessionOptions.promptFiles`)
 - `packages/coding-agent/src/sdk.ts` (`CreateAgentSessionOptions`, prompt construction)
 - `packages/coding-agent/src/system-prompt.ts` (`discoverSystemPromptOverride`, `buildSystemPrompt`, `BuildSystemPromptOptions`)
 - `packages/coding-agent/src/prompts/system/system-prompt.md` (default instruction template)
@@ -39,7 +39,11 @@ Without an explicit custom source, discovery is project-first, then user-level. 
 
 The native user path follows the active profile: with `omp --profile work`, `~/.omp/agent` becomes `~/.omp/profiles/work/agent`. `PI_CONFIG_DIR` changes the native config-directory name. Both capability discovery (`SYSTEM.md`, `SYSTEM_TEMPLATE.md`) and the shared config-base lookup (`APPEND_SYSTEM.md`, `TITLE_SYSTEM.md`, which searches only `<cwd>/.omp/` and the agent directory) resolve the native user base through `getAgentDir()`, so in the default profile `PI_CODING_AGENT_DIR` relocates all four; named profiles ignore it. An explicit CLI flag or programmatic API option still wins over every discovered file. See [Configuration usage](./config-usage.md) for the shared config-directory contract.
 
-`--system-prompt-template <path>` is a strict file path: a missing, unreadable, empty, or malformed template is an error, never a literal prompt. An empty discovered `SYSTEM_TEMPLATE.md` is skipped (the discovered literal, if any, already won discovery). Malformed templates discovered directly by `buildSystemPrompt()` warn and render the bundled prompt. CLI discovery forwards the loaded source as an explicit SDK template, so a malformed discovered template fails CLI startup. A same-scope literal always wins discovery, so a malformed template beside a literal is never rendered. Discovered templates are read once through capability discovery; later runtime rebuilds re-render that in-memory source.
+`--system-prompt-template <path>` is a strict file path: a missing, unreadable, empty, or malformed template is an error, never a literal prompt. An empty discovered `SYSTEM_TEMPLATE.md` is skipped (the discovered literal, if any, already won discovery). A malformed discovered template warns and renders the bundled prompt. A same-scope literal always wins discovery, so a malformed template beside a literal is never rendered.
+
+### Applying edits mid-session
+
+Prompt rebuilds read the files named by `--system-prompt`, `--system-prompt-template`, and `--append-system-prompt` (resolved to absolute paths at launch), `APPEND_SYSTEM.md`, `PERSONALITY.md`, and `systemPromptTemplates` files from disk; discovered `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, context files, rules, and skills come through a discovery cache. A rebuild can happen at any time (model switch, tool change), so an edit may land before you ask for it. A named file that becomes unreadable or empty mid-session keeps its last loaded text. Run `/reload` to apply edits now: it reloads plugins, task agents, custom commands and (in the interactive TUI) MCP servers, drops the discovery cache, re-renders the prompt, and, when the result differs from what the model last received, sends it with the next request (one prompt-cache break). When nothing changed it reports so and leaves the cache intact. `TITLE_SYSTEM.md` is read once at launch.
 
 ### Text or file resolution
 
@@ -115,7 +119,7 @@ The language uses a Jinja-style subset plus three extensions: loop separators, n
  
 Values inserted into a template are data, not a second template pass: template-looking text inside `toolCommandDocs`, context files, tool descriptions, or other values is not recursively rendered.
 
-Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI reads a template file once at launch. Programmatic raw source is already in memory. Later runtime prompt rebuilds re-render that in-memory source with current live data and settings, but do not re-read a changed file; restart OMP after editing the file.
+Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI re-reads template files on every prompt rebuild; run `/reload` after editing one. Programmatic raw source (`systemPromptTemplate`) is already in memory: rebuilds re-render it with current live data and settings.
 
 ## Plain-text and template contracts
 
@@ -248,7 +252,7 @@ The default template renders a personality block chosen by the `personality` set
 Follow ASD-STE100 Simplified Technical English for all responses.
 ```
 
-Only the agent directory is checked (`~/.omp/agent` by default; profile- and XDG-aware) — there is no project-level or other-config-base lookup. `personality: none` still omits the block entirely (subagents always run with `none`), and an empty or unreadable file falls back to the configured preset with a logged warning.
+Only the agent directory is checked (`~/.omp/agent` by default; profile- and XDG-aware) — there is no project-level or other-config-base lookup. `personality: none` still omits the block entirely (subagents always run with `none`), as does print mode (`-p`, `--mode json`), and an empty or unreadable file falls back to the configured preset with a logged warning.
 
 ### Customize automatic session titles
 

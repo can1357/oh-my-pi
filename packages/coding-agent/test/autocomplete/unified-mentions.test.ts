@@ -15,7 +15,7 @@ import {
 	ChatMentionSource,
 	FilesMentionSource,
 	MATCH_TIER,
-	McpMentionSource,
+	IntegrationsMentionSource,
 	SshMentionSource,
 	type MatchTier,
 	type MentionItem,
@@ -89,52 +89,92 @@ const ask = (text: string): MentionQuery => parseMentionQuery(text)!;
 const inserts = (r: { items: readonly MentionItem[] } | null | undefined) => r?.items.map(item => item.insertText);
 const signal = () => new AbortController().signal;
 
-it("lists cross-project peers before indexed and unindexed history, even when history matches better", async () => {
-	const temp = TempDir.createSync("@pi-session-mentions-");
+/**
+ * Runs `body` against a session bucket holding one header-only transcript per entry of
+ * `sessions`, with only the `indexed` ones in the title index.
+ */
+async function withSessionBucket(
+	sessions: readonly { id: string; title: string; indexed?: boolean }[],
+	body: (cwd: string) => Promise<void>,
+): Promise<void> {
+	const temp = TempDir.createSync("pi-session-mentions-");
 	const cwd = temp.path();
-	const indexed = "01900000-0000-7000-8000-000000000001";
-	const unindexed = "01900000-0000-7000-8000-000000000002";
+	const titles = new Map(sessions.filter(s => s.indexed).map((s): [string, string] => [s.id, s.title]));
 	const spies = [
 		spyOn(sessionPaths, "sessionDirForCwd").mockReturnValue(cwd),
-		spyOn(sessionIndex, "listSessionTitles").mockReturnValue(new Map([[indexed, "Indexed session"]])),
+		spyOn(sessionIndex, "listSessionTitles").mockReturnValue(titles),
 		spyOn(sessionIndex, "recordSessionTitles").mockImplementation(() => {}),
 	];
 	try {
-		for (const [id, title] of [
-			[indexed, "Indexed session"],
-			[unindexed, "Unindexed session"],
-		]) {
-			const timestamp = "2026-06-27T00:00:00.000Z";
+		const timestamp = "2026-06-27T00:00:00.000Z";
+		for (const { id, title } of sessions) {
 			await Bun.write(
 				path.join(cwd, `2026-06-27T00-00-00-000Z_${id}.jsonl`),
 				`${JSON.stringify({ type: "session", id, cwd, title, timestamp })}\n`,
 			);
 		}
-		const other: MeshPeer = {
-			pid: 4812,
-			project: "/work/other",
-			title: "Reindexed",
-			sessionFile: null,
-			status: "idle",
-			agents: [],
-		};
-		const source = new ChatMentionSource({
-			getCwd: () => cwd,
-			mesh: () => ({ project: cwd, peers: ({ allProjects } = {}) => (allProjects ? [other] : []) }),
-		});
-		await source.warm();
-		const query = ask("@chat:Indexed");
-		expect(inserts(source.querySync(query))).toEqual(["agent://4812", `session://${indexed}`]);
-		expect(inserts(await source.queryAsync(query, signal()))).toEqual([
-			"agent://4812",
-			`session://${indexed}`,
-			`session://${unindexed}`,
-		]);
-		expect(inserts(source.querySync(ask("@chat:Unindexed")))).toEqual([`session://${unindexed}`]);
+		await body(cwd);
 	} finally {
 		for (const spy of spies) spy.mockRestore();
 		await temp.remove();
 	}
+}
+
+it("lists cross-project peers before indexed and unindexed history, even when history matches better", async () => {
+	const indexed = "01900000-0000-7000-8000-000000000001";
+	const unindexed = "01900000-0000-7000-8000-000000000002";
+	await withSessionBucket(
+		[
+			{ id: indexed, title: "Indexed session", indexed: true },
+			{ id: unindexed, title: "Unindexed session" },
+		],
+		async cwd => {
+			const other: MeshPeer = {
+				pid: 4812,
+				project: "/work/other",
+				title: "Reindexed",
+				sessionFile: null,
+				status: "idle",
+				agents: [],
+			};
+			const source = new ChatMentionSource({
+				getCwd: () => cwd,
+				mesh: () => ({ project: cwd, peers: ({ allProjects } = {}) => (allProjects ? [other] : []) }),
+			});
+			await source.warm();
+			const query = ask("@chat:Indexed");
+			expect(inserts(source.querySync(query))).toEqual(["agent://4812", `session://${indexed}`]);
+			expect(inserts(await source.queryAsync(query, signal()))).toEqual([
+				"agent://4812",
+				`session://${indexed}`,
+				`session://${unindexed}`,
+			]);
+			expect(inserts(source.querySync(ask("@chat:Unindexed")))).toEqual([`session://${unindexed}`]);
+		},
+	);
+});
+
+it("lists a live peer's session once, as the peer, and as history again once the peer is not listed", async () => {
+	const id = "01900000-0000-7000-8000-000000000003";
+	await withSessionBucket([{ id, title: "PROF: Investigate slowness", indexed: true }], async cwd => {
+		const peer: MeshPeer = {
+			pid: 5150,
+			project: cwd,
+			title: "PROF: Investigate slowness",
+			sessionId: id,
+			sessionFile: null,
+			status: "running",
+			agents: [],
+		};
+		const source = new ChatMentionSource({ getCwd: () => cwd, mesh: () => ({ project: cwd, peers: () => [peer] }) });
+		await source.warm();
+		const query = ask("@PROF");
+		expect(inserts(source.querySync(query))).toEqual(["agent://5150"]);
+		expect(inserts(await source.queryAsync(query, signal()))).toEqual(["agent://5150"]);
+		// A plain `@` lists only running and idle peers: a parked one's session stays reachable as history.
+		peer.status = "parked";
+		expect(inserts(source.querySync(query))).toEqual([`session://${id}`]);
+	});
 });
 
 describe("parseMentionQuery", () => {
@@ -173,7 +213,7 @@ describe("parseMentionQuery", () => {
 		["@git:pr:opus", { syntaxLock: "vcs", subKind: "pr", query: "opus" }],
 		["@git:#12", { syntaxLock: "vcs", subKind: "github", query: "12" }],
 		["@#99", { syntaxLock: "vcs", subKind: "github", query: "99" }],
-		["@mcp:notes", { syntaxLock: "mcp", query: "notes" }],
+		["@int:notes", { syntaxLock: "integrations", query: "notes" }],
 		["@ssh:prod", { syntaxLock: "ssh", query: "prod" }],
 		["@s:", { syntaxLock: "secrets", query: "" }],
 		["see (@S:Demo", { prefix: "@S:Demo", syntaxLock: "secrets", query: "Demo" }],
@@ -203,7 +243,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 		{ id: "models", label: "Models" },
 		{ id: "chat", label: "Chat" },
 		{ id: "vcs", label: "Git" },
-		{ id: "mcp", label: "MCP" },
+		{ id: "integrations", label: "Integrations" },
 		{ id: "ssh", label: "SSH" },
 		{ id: "secrets", label: "Secrets" },
 	];
@@ -232,7 +272,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 			{ id: "models", label: "Models", icon: "cpu", count: 20 },
 			{ id: "chat", label: "Chat", icon: "message", count: 1 },
 			{ id: "git", label: "Git", icon: "git-branch" },
-			{ id: "mcp", label: "MCP", icon: "mcp" },
+			{ id: "integrations", label: "Integrations", icon: "link" },
 			{ id: "ssh", label: "SSH", icon: "host" },
 			{ id: "secrets", label: "Secrets", icon: "lock" },
 		]);
@@ -305,7 +345,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 });
 
 it("FilesMentionSource lists every entry of a directory a path names, past a search's depth", async () => {
-	const temp = TempDir.createSync("@pi-file-mentions-");
+	const temp = TempDir.createSync("pi-file-mentions-");
 	try {
 		const names = Array.from({ length: 40 }, (_, i) => `d${String(i).padStart(2, "0")}`);
 		for (const name of names) fs.mkdirSync(path.join(temp.path(), "crates", name), { recursive: true });
@@ -355,6 +395,11 @@ describe("PeerMentions", () => {
 		expect(inserts(locked)).toEqual(["agent://4812", "agent://7001", "agent://7100"]);
 		expect(locked.items[1]!.pickerItem.facts?.right).toBe("stencil · pid 7001");
 	});
+
+	it("finds live peers of every project by title once a query is typed", () => {
+		expect(inserts(source.querySync(ask("@ment")))).toEqual(["agent://7001"]);
+		expect(inserts(source.querySync(ask("@gone")))).toEqual([]);
+	});
 });
 
 describe("GithubMentionPart (the GitHub half of Git)", () => {
@@ -386,8 +431,8 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 	});
 });
 
-describe("McpMentionSource & SshMentionSource", () => {
-	it("lists concrete MCP resources (not templates) and loads unloaded catalogs in the async pass", async () => {
+describe("IntegrationsMentionSource & SshMentionSource", () => {
+	it("lists mentionable preludes, then concrete MCP resources (not templates), loading unloaded catalogs async", async () => {
 		const catalogs = new Map<string, { resources: { uri: string; name: string }[]; templates: never[] }>([
 			["notes", { resources: [{ uri: "test://notes/today", name: "Today" }], templates: [] }],
 		]);
@@ -403,16 +448,29 @@ describe("McpMentionSource & SshMentionSource", () => {
 				});
 			},
 		};
-		const source = new McpMentionSource({ manager: () => manager as never });
-		const sync = source.querySync(ask("@mcp:"));
-		expect(inserts(sync)).toEqual(["mcp://test://notes/today"]);
+		const source = new IntegrationsMentionSource({ manager: () => manager as never });
+		const sync = source.querySync(ask("@int:"));
+		expect(inserts(sync)).toEqual(["help://eval/computer", "help://eval/browser", "mcp://test://notes/today"]);
 		expect(sync.loading).toBe(true);
-		const final = await source.queryAsync(ask("@mcp:"), signal(), () => {});
+		const final = await source.queryAsync(ask("@int:"), signal(), () => {});
 		expect(ensured).toEqual(["ibkr"]);
-		expect(inserts(final)).toEqual(["mcp://test://notes/today", "mcp://ibkr://portfolio/positions"]);
+		expect(inserts(final)).toEqual([
+			"help://eval/computer",
+			"help://eval/browser",
+			"mcp://test://notes/today",
+			"mcp://ibkr://portfolio/positions",
+		]);
 		// Unlocked `@`: only strong label/uri matches surface, never fuzzy noise.
 		expect(source.querySync(ask("@pos")).items.map(i => i.label)).toEqual(["Positions"]);
 		expect(source.querySync(ask("@tsn")).items).toEqual([]);
+	});
+
+	it("offers computer use on a bare @computer even without MCP", () => {
+		const source = new IntegrationsMentionSource({ manager: () => undefined });
+		const result = source.querySync(ask("@computer"));
+		expect(inserts(result)).toEqual(["help://eval/computer"]);
+		expect(result.bestTier).toBe(MATCH_TIER.Exact);
+		expect(inserts(source.querySync(ask("@int:use")))).toEqual(["help://eval/computer", "help://eval/browser"]);
 	});
 
 	it("ranks configured SSH hosts and inserts ssh://<host>/", async () => {

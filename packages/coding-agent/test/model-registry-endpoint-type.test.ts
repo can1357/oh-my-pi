@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 const DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash";
 
 describe("provider endpoint type (models.yml `type`)", () => {
-	const fx = useRegistryFixture("@pi-test-endpoint-type-");
+	const fx = useRegistryFixture("pi-test-endpoint-type-");
 	const open = async (providers: Record<string, unknown>, fetch: FetchImpl = offlineFetch) =>
 		new ModelRegistry(fx.auth, await writeProviders(fx.dir.join("models.yml"), providers), {
 			fetch,
@@ -192,7 +193,7 @@ describe("provider endpoint type (models.yml `type`)", () => {
 });
 
 describe("provider endpoint type detection", () => {
-	const fx = useRegistryFixture("@pi-test-endpoint-detection-");
+	const fx = useRegistryFixture("pi-test-endpoint-detection-");
 	const HOST = "http://gpu.example.invalid:8000";
 	const vllmListing = {
 		object: "list",
@@ -307,5 +308,50 @@ describe("provider endpoint type detection", () => {
 			providerType: "ollama",
 			compat: { reasoningDisableMode: "none-effort" },
 		});
+	});
+});
+
+describe("text tool-call recovery for custom models (models.yml `compat.streamMarkupHealingPattern`)", () => {
+	const fx = useRegistryFixture("pi-test-text-tool-calls-");
+	const open = async (providers: Record<string, unknown>) =>
+		new ModelRegistry(fx.auth, await writeProviders(fx.dir.join("models.yml"), providers), {
+			fetch: offlineFetch,
+			cacheDbPath: fx.dir.join("models.db"),
+		});
+	const hosted = (extra: Record<string, unknown> = {}) => ({
+		baseUrl: "https://hosted.example.invalid/v1",
+		apiKey: "HOSTED_API_KEY",
+		api: "openai-completions",
+		models: [{ id: DEEPSEEK }],
+		...extra,
+	});
+
+	// A custom provider's model gets its class's text-call grammar; `compat` replaces it
+	// per model or for a whole provider, on either OpenAI wire.
+	test("a custom model takes its class's text-call grammar, and compat overrides it", async () => {
+		const registry = await open({
+			plain: hosted(),
+			"per-model": hosted({ models: [{ id: DEEPSEEK, compat: { streamMarkupHealingPattern: "dsml" } }] }),
+			"per-provider": hosted({ compat: { streamMarkupHealingPattern: "kimi" } }),
+			responses: hosted({ api: "openai-responses", compat: { streamMarkupHealingPattern: "dsml" } }),
+			engine: hosted({ type: "llama.cpp" }),
+		});
+		expect(registry.getError()).toBeUndefined();
+		const recovers = (provider: string) => {
+			const model = registry.find(provider, DEEPSEEK);
+			const compat = model?.compat;
+			if (!model || !compat || !("streamMarkupHealingPattern" in compat)) return undefined;
+			return [compat.streamMarkupHealingPattern, writesToolCallsAsText(model, true)];
+		};
+		expect(recovers("plain")).toEqual(["dsml", true]);
+		expect(recovers("per-model")).toEqual(["dsml", true]);
+		expect(recovers("per-provider")).toEqual(["kimi", true]);
+		expect(recovers("responses")).toEqual(["dsml", true]);
+		expect(recovers("engine")).toEqual(["dsml", true]);
+	});
+
+	test("an unknown pattern is rejected instead of silently disabling recovery", async () => {
+		const registry = await open({ typo: hosted({ compat: { streamMarkupHealingPattern: "deepseek" } }) });
+		expect(registry.getError()?.message).toContain("streamMarkupHealingPattern");
 	});
 });

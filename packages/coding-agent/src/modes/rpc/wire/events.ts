@@ -10,7 +10,7 @@ const MESSAGE_ID = doc("string", "Shared by the start, updates, and end of one m
 
 export const eventDefs = {
 	AutoCompactionReason: "'threshold' | 'overflow' | 'idle' | 'incomplete'",
-	AutoCompactionAction: "'context-full' | 'remote' | 'handoff' | 'shake' | 'snapcompact'",
+	AutoCompactionAction: "'context-full' | 'remote' | 'handoff' | 'shake' | 'spotlight' | 'smolscan' | 'snapcompact'",
 	CacheWarmingPhase: "'streaming' | 'idle'",
 	CacheWarmingMethod: "'prewarm' | 'replay'",
 	CacheWarmingOutcome: "'hit' | 'miss' | 'error' | 'aborted'",
@@ -160,6 +160,17 @@ export const eventDefs = {
 	ConfigWarningsChangedEvent: { type: "'config_warnings_changed'" },
 	AdvisorCostChangedEvent: { type: "'advisor_cost_changed'" },
 	AdvisorYieldedEvent: { type: "'advisor_yielded'" },
+	AdvisorCatchupStartEvent: doc(
+		{
+			type: "'advisor_catchup_start'",
+			advisors: doc("string[]", "Named advisors being waited on; the default advisor is not listed."),
+		},
+		"The primary loop is parked at a turn boundary until its advisors catch up on review.",
+	),
+	AdvisorCatchupEndEvent: doc(
+		{ type: "'advisor_catchup_end'" },
+		"The wait announced by the matching `advisor_catchup_start` ended.",
+	),
 	TtsrTriggeredEvent: doc(
 		{ type: "'ttsr_triggered'", rules: `${JSON_OBJECT}[]` },
 		"Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.",
@@ -229,6 +240,8 @@ export const eventDefs = {
 			"ConfigWarningsChangedEvent",
 			"AdvisorCostChangedEvent",
 			"AdvisorYieldedEvent",
+			"AdvisorCatchupStartEvent",
+			"AdvisorCatchupEndEvent",
 			"TtsrTriggeredEvent",
 			"TodoReminderEvent",
 			"TodoAutoClearEvent",

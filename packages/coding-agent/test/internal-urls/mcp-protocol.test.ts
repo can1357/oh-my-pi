@@ -129,6 +129,26 @@ describe("McpProtocolHandler", () => {
 		await expect(router.resolve("mcp://example://missing")).rejects.toThrow("example://items/{id}");
 	});
 
+	it("hides other servers' resources from an agent scoped by `mcp:`", async () => {
+		serveText("my-server", "test://doc", "hello world");
+		const outside = new ReadTool({ ...createToolSession(), mcpServers: ["other"] });
+		await expect(outside.execute("scoped-out", { path: "mcp://test://doc" })).rejects.toThrow(
+			/No MCP server has resource/,
+		);
+
+		const inside = new ReadTool({ ...createToolSession(), mcpServers: ["my-server"] });
+		expect(readText(await inside.execute("scoped-in", { path: "mcp://test://doc" }))).toContain("hello world");
+	});
+
+	it("answers an `mcp: none` agent without waiting on MCP startup", async () => {
+		serve({ "my-server": catalog() }, { waitForPendingConnections: () => new Promise<void>(() => {}) });
+		const none = new ReadTool({ ...createToolSession(), mcpServers: [] });
+
+		await expect(
+			withTimeout(none.execute("no-mcp", { path: "mcp://test://doc" }), 2_000, "waited on MCP startup"),
+		).rejects.toThrow("This agent has no MCP servers");
+	});
+
 	it("reads resource by exact URI match", async () => {
 		serveText("my-server", "test://doc", "hello world");
 		const router = InternalUrlRouter.instance();
@@ -515,6 +535,12 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 		expect((await withTimeout(reading, 2_000, "connected catalog was blocked by another server")).content).toBe(
 			mcpText,
 		);
+	});
+
+	it("does not fall back to MCP resources for an `mcp: none` agent", async () => {
+		MCPManager.setInstance(figmaManager());
+		const none = new ReadTool({ ...createToolSession(), mcpServers: [] });
+		await expect(none.execute("no-mcp-skill", { path: skillUri })).rejects.toThrow("Unknown skill: figma");
 	});
 
 	it("requires explicit MCP routing for skill URI templates", async () => {

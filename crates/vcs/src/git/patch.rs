@@ -10,9 +10,9 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
-	fs, io,
+	fs,
+	ops::Bound,
 	path::{Component, Path, PathBuf},
-	time::Duration,
 };
 
 use gix::{
@@ -27,7 +27,7 @@ use super::{
 	GitRepo,
 	filter::WorktreeFilter,
 	mutate::update_reference,
-	open::{load_index_at, load_index_or_head, status_with_index},
+	open::{load_index_at, load_index_or_head, lock_index, status_with_index, write_index_to_lock},
 };
 use crate::{
 	error::{Error, Result},
@@ -113,13 +113,14 @@ impl GitRepo {
 			return Ok(());
 		}
 		let patches = parse_patch(patch_text).map_err(ApplyFailure::into_error)?;
-		let repo = self.gix()?;
+		let repo = self.gix_objects()?;
 		if options.cached {
 			// Locked before the read: another git process writing the index in
 			// between would otherwise have its entries overwritten by this map.
 			let lock = lock_index(&repo, options.index_path.as_deref())?;
 			let mut state = index_map_at(&repo, options.index_path.as_deref())?;
 			apply_patches_to_map(&repo, &mut state, &patches, options)?;
+			reject_file_directory_conflicts(&state, &patches, options.reverse)?;
 			return write_index_map_at(&repo, &state, options.index_path.as_deref(), lock);
 		}
 		let mut filter = apply_filter(&repo, &patches, options.reverse)?;
@@ -136,14 +137,21 @@ impl GitRepo {
 		let Ok(patches) = parse_patch(patch_text) else {
 			return Ok(false);
 		};
-		let repo = self.gix()?.with_object_memory();
+		let repo = self.gix_objects()?.with_object_memory();
 		let mut state = if options.cached {
 			index_map_at(&repo, options.index_path.as_deref())?
 		} else {
 			let mut filter = apply_filter(&repo, &patches, options.reverse)?;
 			patch_worktree_map(self, &repo, &mut filter, &patches, options.reverse)?
 		};
-		match apply_patches_to_map(&repo, &mut state, &patches, options) {
+		let applied = apply_patches_to_map(&repo, &mut state, &patches, options).and_then(|()| {
+			if options.cached {
+				reject_file_directory_conflicts(&state, &patches, options.reverse)
+			} else {
+				Ok(())
+			}
+		});
+		match applied {
 			Ok(()) => Ok(true),
 			Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => Ok(false),
 			Err(err) => Err(err),
@@ -1258,6 +1266,44 @@ fn apply_patches_to_map(
 	Ok(())
 }
 
+/// Refuse an index in which a path the patches wrote is both a file and a
+/// directory, as `git apply --cached` does: a tree written from it would hold
+/// duplicate entries that `git fsck` and remotes reject (issue #23214). Runs
+/// once all patches are applied, so a deletion later in the patch set may
+/// clear the way for an earlier addition.
+fn reject_file_directory_conflicts(
+	state: &BTreeMap<String, FileEntry>,
+	patches: &[FilePatch],
+	reverse: bool,
+) -> Result<()> {
+	for patch in patches {
+		let Some(path) = patch_sides(patch, reverse).1 else {
+			continue;
+		};
+		if !state.contains_key(path) {
+			continue;
+		}
+		let conflict = path
+			.match_indices('/')
+			.map(|(at, _)| &path[..at])
+			.find(|dir| state.contains_key(*dir))
+			.or_else(|| {
+				let prefix = format!("{path}/");
+				state
+					.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+					.next()
+					.is_some_and(|(child, _)| child.starts_with(&prefix))
+					.then_some(path)
+			});
+		if let Some(conflict) = conflict {
+			return Err(Error::PatchFailed {
+				message: format!("'{conflict}' appears as both a file and as a directory"),
+			});
+		}
+	}
+	Ok(())
+}
+
 fn gitlink_id(patch: &FilePatch, kind: u8) -> Result<gix::ObjectId> {
 	let id = patch
 		.hunks
@@ -2001,22 +2047,6 @@ fn write_index_map(repo: &gix::Repository, map: &BTreeMap<String, FileEntry>) ->
 	write_index_map_at(repo, map, None, lock_index(repo, None)?)
 }
 
-/// How long an index write waits for another git process (a prompt's or an
-/// editor's `git status`) to release `index.lock` before it fails.
-const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
-
-/// Takes the lock of the index at `index_path` (the repository's without
-/// one), waiting up to [`INDEX_LOCK_WAIT`] for its holder.
-fn lock_index(repo: &gix::Repository, index_path: Option<&Path>) -> Result<gix::lock::File> {
-	gix::lock::File::acquire_to_update_resource(
-		index_path.map_or_else(|| repo.index_path(), Path::to_owned),
-		gix::lock::acquire::Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
-		None,
-		0,
-	)
-	.map_err(|err| Error::backend("git lock index", err))
-}
-
 /// Writes `map` as the index at `index_path` through `lock`, which the
 /// caller took before reading the entries the map came from.
 fn write_index_map_at(
@@ -2080,12 +2110,7 @@ fn prepare_index_map(
 		index_path.map_or_else(|| repo.index_path(), Path::to_owned),
 	);
 	index.remove_tree();
-	let mut out = io::BufWriter::with_capacity(64 * 1024, lock);
-	index
-		.write_to(&mut out, gix::index::write::Options::default())
-		.map_err(|err| Error::backend("git write index", err))?;
-	out.into_inner()
-		.map_err(|err| Error::backend("git write index", err.into_error()))
+	write_index_to_lock(&index, lock, gix::index::write::Options::default(), "git write index")
 }
 
 fn write_tree_map(
@@ -2397,7 +2422,7 @@ fn validate_repo_path(path: &str) -> std::result::Result<(), ApplyFailure> {
 }
 #[cfg(test)]
 mod tests {
-	use std::process::Command;
+	use std::{process::Command, time::Duration};
 
 	use tempfile::TempDir;
 
@@ -2530,6 +2555,117 @@ mod tests {
 				assert_eq!(git(root, &["show", ":new.txt"]), "original\n", "{label}");
 			}
 		}
+	}
+
+	#[test]
+	fn selective_commit_publishes_on_a_reftable_repository() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let root = temp.path();
+		let init = Command::new("git")
+			.args(["init", "-q", "-b", "main", "--ref-format=reftable"])
+			.current_dir(root)
+			.output()
+			.expect("run git init");
+		if !init.status.success() {
+			eprintln!("skipping reftable coverage: git does not support --ref-format");
+			return;
+		}
+		git(root, &["config", "user.name", "Patch Test"]);
+		git(root, &["config", "user.email", "patch@example.com"]);
+		git(root, &["config", "core.autocrlf", "false"]);
+		fs::write(root.join("a.txt"), "one\n").expect("write");
+		git(root, &["add", "a.txt"]);
+		git(root, &["commit", "-qm", "base"]);
+		fs::write(root.join("a.txt"), "one\ntwo\n").expect("edit");
+		let head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+		let repository = GitRepo::require(root).expect("discover reftable");
+		assert!(repository.is_reftable());
+
+		// What a draft reads and captures.
+		let blob = repository.write_blob(b"one\ntwo\n").expect("write blob");
+		assert_eq!(git(root, &["cat-file", "-p", &blob]), "one\ntwo\n");
+		let staged = crate::DiffOptions { cached: true, ..Default::default() };
+		assert!(
+			repository
+				.changed_files(&staged)
+				.expect("staged paths")
+				.is_empty()
+		);
+
+		// What publishing it does.
+		let index = root.join(".git").join("selection.index");
+		let selection =
+			"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+two\n";
+		let apply =
+			ApplyOptions { cached: true, index_path: Some(index.clone()), ..Default::default() };
+		repository
+			.read_tree_keeping_sparse(&head, &index)
+			.expect("seed private index");
+		assert!(
+			repository
+				.can_apply_patch(selection, &apply)
+				.expect("check selection")
+		);
+		repository
+			.apply_patch(selection, &apply)
+			.expect("apply selection");
+		let options = crate::CommitOptions {
+			index_path: Some(index),
+			expected_head: Some(head.clone()),
+			no_verify: true,
+			..Default::default()
+		};
+		let (sha, notes) = repository
+			.commit_reconciled("selective commit", &options, selection)
+			.expect("commit on reftable");
+		assert!(notes.is_empty(), "{notes:?}");
+		assert_eq!(git(root, &["rev-parse", "HEAD"]).trim(), sha);
+		assert_eq!(git(root, &["rev-parse", "HEAD^"]).trim(), head);
+		assert_eq!(git(root, &["show", "HEAD:a.txt"]), "one\ntwo\n");
+		assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
+
+		// The draft's HEAD is gone now: publishing it again must refuse.
+		let stale = repository.commit_reconciled("again", &options, selection);
+		assert!(matches!(stale, Err(Error::HeadMoved { .. })), "{stale:?}");
+
+		// Drafts capture worktree bytes in their git form: the clean conversion
+		// runs here too.
+		git(root, &["config", "core.autocrlf", "true"]);
+		let repository = GitRepo::require(root).expect("reopen with new config");
+		let cleaned = repository
+			.worktree_to_git(vec![("b.txt".to_owned(), b"crlf\r\n".to_vec())])
+			.expect("clean conversion");
+		assert_eq!(cleaned, vec![b"crlf\n".to_vec()]);
+	}
+
+	#[test]
+	fn first_commit_stages_and_publishes_on_an_unborn_reftable_repository() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let root = temp.path();
+		let init = Command::new("git")
+			.args(["init", "-q", "-b", "main", "--ref-format=reftable"])
+			.current_dir(root)
+			.output()
+			.expect("run git init");
+		if !init.status.success() {
+			eprintln!("skipping reftable coverage: git does not support --ref-format");
+			return;
+		}
+		git(root, &["config", "user.name", "Patch Test"]);
+		git(root, &["config", "user.email", "patch@example.com"]);
+		let repository = GitRepo::require(root).expect("discover reftable");
+
+		// No index file yet: staging starts from the unborn HEAD's empty tree.
+		let add = "diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ \
+		           -0,0 +1 @@\n+one\n";
+		repository
+			.apply_patch(add, &ApplyOptions { cached: true, ..Default::default() })
+			.expect("stage on unborn HEAD");
+		let sha = repository
+			.commit_create("first", &crate::CommitOptions { no_verify: true, ..Default::default() })
+			.expect("first commit");
+		assert_eq!(git(root, &["rev-parse", "HEAD"]).trim(), sha);
+		assert_eq!(git(root, &["show", "HEAD:a.txt"]), "one\n");
 	}
 
 	#[test]
@@ -3015,6 +3151,48 @@ mod tests {
 			.expect("write ours mixed tree");
 		let oracle_tree = git_with_index(temp.path(), &oracle_index, &["write-tree"]);
 		assert_eq!(ours_tree, oracle_tree.trim());
+	}
+
+	#[test]
+	fn patch_cached_refuses_a_path_that_is_both_file_and_directory() {
+		let temp = init(&[("a/X/f", b"hi\n")]);
+		let repository = repo(temp.path());
+		let cached = ApplyOptions { cached: true, ..Default::default() };
+		let link = "diff --git a/a/X b/a/X\nnew file mode 120000\n--- /dev/null\n+++ b/a/X\n@@ -0,0 \
+		            +1 @@\n+target\n\\ No newline at end of file\n";
+		let delete = "diff --git a/a/X/f b/a/X/f\ndeleted file mode 100644\n--- a/a/X/f\n+++ \
+		              /dev/null\n@@ -1 +0,0 @@\n-hi\n";
+
+		// The link alone would leave `a/X` beside `a/X/f`: git refuses that
+		// index.
+		assert!(
+			!repository
+				.can_apply_patch(link, &cached)
+				.expect("check link")
+		);
+		let err = repository
+			.apply_patch(link, &cached)
+			.expect_err("link over a tracked directory");
+		assert!(
+			err.to_string()
+				.contains("'a/X' appears as both a file and as a directory"),
+			"{err}"
+		);
+		assert_eq!(git(temp.path(), &["ls-files", "-s"]).lines().count(), 1);
+
+		// With the directory's file deleted later in the same patch set, it
+		// applies.
+		let both = format!("{link}{delete}");
+		repository
+			.apply_patch(&both, &cached)
+			.expect("link replacing the directory");
+		let staged = git(temp.path(), &["ls-files", "-s"]);
+		assert!(
+			staged.starts_with("120000 ")
+				&& staged.ends_with("\ta/X\n")
+				&& staged.lines().count() == 1,
+			"{staged}"
+		);
 	}
 
 	#[test]

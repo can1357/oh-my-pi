@@ -147,6 +147,13 @@ provider "opencode-go" {
 	models "space-bunny-free" {
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
 	}
+	// residue: the gateway's /models row and models.dev publish low/high/max for
+	// the free Savant SKU, so the generic ladder silently downgraded max to
+	// xhigh; high is the gateway's advertised default (issue #22272).
+	models "subq-savant-1.4-free" {
+		thinking-efforts "low" "high" "max"
+		thinking-default-level "high"
+	}
 	// residue: taxonomy ranks and exact globs do not isolate these models.
 	models "glm-5" "glm-5.1" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"

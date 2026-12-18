@@ -14,7 +14,7 @@ let dir: TempDir;
 let cwd: string;
 
 beforeEach(async () => {
-	dir = await TempDir.create("@omp-lsp-python-venv-");
+	dir = await TempDir.create("omp-lsp-python-venv-");
 	cwd = await fs.realpath(dir.path());
 	await Bun.write(
 		path.join(cwd, ".omp", "lsp.json"),

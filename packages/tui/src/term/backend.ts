@@ -33,7 +33,7 @@ import type {
 	TerminalDriver,
 } from "../driver/contract";
 import { dropCutImages, holdsImage } from "../driver/images/anchor";
-import { DEFAULT_CELL } from "../driver/images/fit";
+import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
@@ -277,9 +277,10 @@ interface Placed {
 }
 
 /**
- * The paint seam over a driver's image store: its rows, measured in the
- * terminal's reported cell size (a default until the terminal reports one),
- * and whether an image is still being prepared.
+ * The paint seam over a driver's image store: its rows, the layout cell (the
+ * reported cell reshaped to the displayed cell's aspect), the raster cell
+ * (the reported cell; a default until the terminal reports one), and whether
+ * an image is still being prepared.
  */
 export function driverImages(
 	images: Pick<TerminalImages, "rows" | "pending">,
@@ -287,7 +288,11 @@ export function driverImages(
 ): PaintImages {
 	return {
 		rows: (source, request) => images.rows(source, request),
-		cell: () => capabilities().cell ?? DEFAULT_CELL,
+		cell: () => {
+			const caps = capabilities();
+			return layoutCell(caps.cell ?? DEFAULT_CELL, caps.cellAspect);
+		},
+		rasterCell: () => capabilities().cell ?? DEFAULT_CELL,
 		pending: () => images.pending(),
 	};
 }
@@ -823,6 +828,11 @@ export class TermBackend {
 		this.#frame = setTimeout(() => this.renderNow(), wait);
 	}
 
+	/** Present the frame a change scheduled now instead of at its timer; nothing when none is pending. */
+	presentPending(): void {
+		if (this.#frameRequested) this.renderNow();
+	}
+
 	/** Paint and present a frame now. */
 	renderNow(): void {
 		if (!this.#running) return;
@@ -1123,7 +1133,7 @@ export class TermBackend {
 			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore =
 				fullscreenSession && this.#options.images
-					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.cell().w)
+					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
 					: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
@@ -1504,7 +1514,8 @@ export class TermBackend {
 		}
 		// Once the viewport reached the bottom of the screen it keeps its height there when its content
 		// shrinks: blank rows between the live main rows and the dock (no live rows: retirement and
-		// allocation never count them) hold the dock at the bottom.
+		// allocation never count them) hold the dock at the bottom. A surface that stops holding its dock
+		// (`holdDock`) lets it rise instead: the viewport keeps its top and the rows below it go blank.
 		/** Screen rows under the viewport and its dock: a sheet anchors to the screen, so it may draw there. */
 		let free = 0;
 		if (!flush) {
@@ -1523,7 +1534,8 @@ export class TermBackend {
 			const pinned = !resized && pin.bottom && (!replay || (dockRows > 0 && !this.#unpin));
 			const bottom = pinned || below + written + natural >= height;
 			// History written under a viewport at the bottom scrolls it: the rows it covered shrink by as much.
-			const hold = pinned ? Math.min(height, (replay ? height : pin.rows) - written) : 0;
+			const holding = this.#surface.holdDock?.() ?? true;
+			const hold = pinned && holding ? Math.min(height, (replay ? height : pin.rows) - written) : 0;
 			if (bottom && dockRows > 0) {
 				// Rows a dismissed panel vacated would stay blank until something grows into them:
 				// replaying history moves the dock up against the transcript instead.
@@ -1534,10 +1546,12 @@ export class TermBackend {
 				}
 				while (viewport.length + dockRows < hold) viewport.push("");
 			}
-			if (!bottom) free = Math.max(0, height - (below + written) - (viewport.length + dockRows));
-			// The rows from the viewport's top down: a shrunk viewport keeps its top (only a dock pads it down).
+			// The rows from the viewport's top down: a shrunk viewport keeps its top (only a held dock pads it down).
 			const held = !fresh && pin.bottom ? Math.min(height, pin.span - written) : 0;
 			const span = Math.max(viewport.length + dockRows, held);
+			free = bottom
+				? span - (viewport.length + dockRows)
+				: Math.max(0, height - (below + written) - (viewport.length + dockRows));
 			this.#nextPin = {
 				width,
 				height,
@@ -1710,7 +1724,7 @@ export class TermBackend {
 			if (this.#options.images) {
 				const from = Math.max(0, -top);
 				const to = Math.min(block.rows.length, content - top);
-				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.cell().h);
+				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.rasterCell().h);
 			}
 			if (block.cursor && this.#surface.focused()) {
 				const row = top + block.cursor.row;

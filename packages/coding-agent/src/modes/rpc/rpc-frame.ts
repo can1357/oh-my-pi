@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { escapeJsonLineBreakers, stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { RpcChunkFrame } from "./rpc-types";
@@ -263,7 +262,7 @@ function compactTerminalFrame(
 		const limit = Math.min(streamedMessages.length, frame.messages.length);
 		while (
 			streamed < limit &&
-			isDeepStrictEqual(streamedMessages[streamed], jsonSnapshot(frame.messages[streamed]))
+			Bun.deepEquals(streamedMessages[streamed], jsonSnapshot(frame.messages[streamed]), true)
 		) {
 			streamed++;
 		}

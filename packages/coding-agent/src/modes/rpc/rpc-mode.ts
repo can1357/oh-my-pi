@@ -21,6 +21,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
 	type ExtensionAskDialogQuestion,
 	type ExtensionAskDialogResult,
@@ -50,6 +51,7 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "../../tools/html-form/parse";
+import { sendOperatorMessage } from "../../registry/agent-chat";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
 	type WordCompletionEngine,
@@ -66,6 +68,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { cfgExtendedContext } from "../../session/context-settings";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
@@ -91,7 +94,7 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
+import { cfgBtwInject, cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
@@ -99,6 +102,7 @@ import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
+import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
@@ -111,7 +115,12 @@ import {
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
-import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
+import {
+	RpcSubagentRegistry,
+	readRpcSubagentTranscript,
+	resolveOwnedLiveSubagent,
+	resolveOwnedRunningSubagent,
+} from "./rpc-subagents";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -827,16 +836,20 @@ export async function handleRpcCancelSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 ): Promise<boolean> {
-	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
-	if (!owned) return false;
+	// A running agent without a local session (an extension runs it elsewhere) is stopped by the release alone:
+	// its `aborted` tombstone cancels the job that runs it.
+	const ref = resolveOwnedRunningSubagent(subagentRegistry, subagentId);
+	if (!ref) return false;
+	// Captured first: the release detaches it from the ref synchronously.
+	const session = ref.session;
 	// Start the release first: it publishes the `aborted` tombstone synchronously,
 	// so the executor cannot accept the run's result (flipping the ref to idle)
 	// while the abort below is still settling. Settle both together so a failed
 	// tombstone write is reported here instead of escaping as an unhandled
 	// rejection while the abort is pending.
 	const [released, aborted] = await Promise.allSettled([
-		AgentLifecycleManager.global().release(subagentId, owned.ref, { tombstone: true }),
-		owned.session.abort({ reason: USER_INTERRUPT_LABEL }),
+		AgentLifecycleManager.global().release(subagentId, ref, { tombstone: true }),
+		session?.abort({ reason: USER_INTERRUPT_LABEL }),
 	]);
 	if (released.status === "rejected") throw released.reason;
 	if (aborted.status === "rejected") throw aborted.reason;
@@ -854,9 +867,12 @@ export async function handleRpcCancelSubagent(
  * is recorded in the subagent's transcript, never attributed to the parent.
  *
  * Only running subagents this session lists in `get_subagents` are reachable
- * (see {@link resolveOwnedLiveSubagent}); one whose result the parent already
- * accepted is refused. A running ref always holds a live session, so
- * `ensureLive` never revives here; it only cancels an in-flight idle park.
+ * (see {@link resolveOwnedRunningSubagent}); one whose result the parent already
+ * accepted, or that is idle between turns, is refused. A running local ref holds
+ * a live session, so `ensureLive` never revives here; it only cancels an
+ * in-flight idle park. A running agent an extension runs elsewhere has no
+ * session: the message goes to its extension's `onMessage`, and its refusal is
+ * returned as the error.
  *
  * Resolves once the message is accepted: queued into a running turn, or the
  * subagent's new turn started (`agent_start`). A refusal before that —
@@ -870,6 +886,15 @@ export async function handleRpcSteerSubagent(
 	message: string,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
+	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
+	if (resolveOwnedRunningSubagent(subagentRegistry, subagentId)?.runsElsewhere) {
+		try {
+			await sendOperatorMessage(subagentId, message, { lifecycle: AgentLifecycleManager.global() });
+			return undefined;
+		} catch (err) {
+			return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
+		}
+	}
 	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (!owned) return notRunning;
 	let session: AgentSessionHandle;
@@ -1209,6 +1234,9 @@ export function requestRpcSelect(
 			selectionMarker: dialogOptions?.selectionMarker,
 			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
 			markableCount: dialogOptions?.markableCount,
+			...(dialogOptions?.approval ? { approval: true } : {}),
+			...(dialogOptions?.toolCallId !== undefined && { toolCallId: dialogOptions.toolCallId }),
+			...(dialogOptions?.parentToolCallId !== undefined && { parentToolCallId: dialogOptions.parentToolCallId }),
 			timeout: dialogOptions?.timeout,
 		},
 		response => parseValueDialogResponse(response, dialogOptions),
@@ -1788,6 +1816,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const sessionEvents = new RpcSessionEventForwarder(output);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
+	// Plan approvals are approval-flagged selects that name the plan file, so the host can open it.
+	const planController = new RpcPlanController(session, (request, signal) =>
+		requestRpcDialog(
+			pendingExtensionRequests,
+			output,
+			{ signal },
+			undefined,
+			{ method: "select", approval: true, ...request },
+			response => parseValueDialogResponse(response, undefined),
+		),
+	);
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
@@ -2298,6 +2337,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}
 							: undefined,
 						signal: builtinAbort.signal,
+						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
+						setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2677,6 +2718,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
 				const queuedMessages = session.getQueuedMessages();
+				const advisorOverview = session.getAdvisorStatusOverview();
 				const state: RpcSessionState = {
 					model: session.model,
 					thinkingLevel: session.thinkingLevel,
@@ -2704,12 +2746,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					},
 					todoPhases: session.getTodoPhases(),
 					fastModeEnabled: session.isFastModeEnabled(),
+					planModeEnabled: session.getPlanModeState()?.enabled === true,
 					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
 					fastModeActive: session.isFastModeActive(),
+					fastModeSupported: session.isFastModeSupported(),
+					extendedContextEnabled: cfgExtendedContext.get(session.settings),
+					computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
 					slowModeSupported: session.isSlowModeSupported(),
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),
 					usageLimit: session.getUsageLimitState(),
+					advisorEnabled: advisorOverview.configured,
+					// Stopping the runtime keeps the last statuses for the status line; a disabled advisor reports no roster.
+					advisors: advisorOverview.configured
+						? advisorOverview.advisors.map(({ name, status, model }) => ({ name, status, model }))
+						: [],
 					messageCount: session.messages.length,
 					systemPrompt: session.systemPrompt,
 					dumpTools: session.agent.state.tools.map(tool => ({
@@ -3276,7 +3327,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "btw": {
-				const record = await btw.ask(command.question, command.recordId, command.inject === true);
+				const record = await btw.ask(
+					command.question,
+					command.recordId,
+					typeof command.inject === "boolean" ? command.inject : cfgBtwInject.get(session.settings),
+				);
 				return success(id, "btw", { record });
 			}
 

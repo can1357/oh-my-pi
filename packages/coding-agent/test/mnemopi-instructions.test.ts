@@ -49,7 +49,7 @@ async function withHarness(
 		started: (n: number) => Promise<void>;
 	}) => Promise<void>,
 ): Promise<void> {
-	using dir = TempDir.createSync("@mnemopi-instructions-");
+	using dir = TempDir.createSync("mnemopi-instructions-");
 	const auth = createInMemoryAuthStorage();
 	auth.keys.setRuntime("muse-code", "test-key");
 	const systemPrompts: string[][] = [];
@@ -74,7 +74,6 @@ async function withHarness(
 		pending.shift()?.resolve();
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,
@@ -151,7 +150,7 @@ describe("Mnemopi memory instructions in the system prompt a real session sends"
 			await promptAndRetain(session, "Say ok.");
 			expect(getMnemopiSessionState(session)?.lastRetainedTurn).toBe(1);
 			// Rebuild the prompt with the Mnemopi state installed, as a recall or a settings edit does.
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			await promptAndRetain(session, "Say ok again.");
 			// The first request's prompt was built before the Mnemopi state existed, the second after it.
 			expect(harness.systemPrompts.map(retentionClaim)).toEqual(["enabled", "enabled"]);

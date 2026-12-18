@@ -7,7 +7,6 @@
  * Enter sends chat (`/title <text>` retitles the stream, `/quit` stops it),
  * ↑/↓ recall sent lines, Ctrl+C stops the stream.
  */
-import { stripVTControlCharacters } from "node:util";
 import { type Accessor, batch, type JSXNode, type KeyEvent, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { StreamChatMessage, TspSpan } from "@oh-my-pi/pi-wire";
 import { runStandalone } from "../ui/apps/fullscreen";
@@ -36,7 +35,7 @@ export interface StreamTuiInfo {
 }
 
 function safeInline(text: string): string {
-	return replaceTabs(stripVTControlCharacters(text)).replace(/[\x00-\x1f\x7f-\x9f]/g, "");
+	return replaceTabs(Bun.stripANSI(text)).replace(/[\x00-\x1f\x7f-\x9f]/g, "");
 }
 
 function formatLinkEvent(event: Extract<StreamConsoleEvent, { t: "link" }>): string {

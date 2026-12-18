@@ -159,7 +159,7 @@ beforeEach(() => {
 	expect(violations).toHaveLength(1);
 	violations = [];
 	monitoredExecutions = 0;
-	root = TempDir.createSync("@mnemopi-agent-loop-phase-");
+	root = TempDir.createSync("mnemopi-agent-loop-phase-");
 });
 
 afterEach(async () => {

@@ -24,6 +24,7 @@ import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SecretPasteAnswer, SecretPasteQuestion } from "../src/ui/overlays/panels/secret-paste-prompt";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -122,71 +123,105 @@ describe("InputController.handleImagePaste smart-paste fallback", () => {
 	});
 });
 
-describe("InputController protected paste", () => {
-	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
-		using dir = TempDir.createSync("@omp-input-secret-");
-		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
-		const settings = Settings.isolated({ "secrets.enabled": "auto" });
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected built-in model");
-		const authStorage = createInMemoryAuthStorage();
-		const secrets = new SessionSecrets(settings, dir.path(), () => dir.path(), dir.path());
-		const session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [] } }),
-			sessionManager: SessionManager.create(dir.path(), dir.path()),
-			settings,
-			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
-			secrets,
-		});
-		try {
-			const naming = gate();
-			const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
-			const showHookInput = vi.fn(async (_prompt: string, _placeholder: string) => {
-				await naming.hold();
-				return "";
-			});
-			const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookInput } });
-			const controller = new InputController(t.ctx);
-			controller.setupKeyHandlers();
-			controller.setupEditorSubmitHandler();
-
-			let draftBeforeEnter: readonly RichTextPart[] | undefined;
-			let displayedBeforeEnter: string | undefined;
-			const replay = t.fn.shell.input;
-			t.fn.shell.input = event => {
-				draftBeforeEnter = t.editor.richText();
-				displayedBeforeEnter = t.editor.text();
-				return replay(event);
-			};
-			t.paste(`Use ${credential} for this request.`);
-			expect(t.press("enter")).toBe("intercepted");
-			await naming.entered;
-			expect(t.editor.text()).not.toContain(credential);
-			expect(showHookInput.mock.calls[0]?.[0]).not.toContain(credential);
-			expect(onInputCallback).not.toHaveBeenCalled();
-
-			const submitted = nextCall(onInputCallback);
-			naming.release();
-			await submitted;
-			const [registered] = session.obfuscator?.getNamedSecrets() ?? [];
-			expect(registered).toMatchObject({ ephemeral: true, n: 1 });
-			const placeholder = registered && session.obfuscator?.placeholderForNamedSecret(registered.id);
-			expect(placeholder && session.obfuscator?.deobfuscate(placeholder)).toBe(credential);
-			expect(draftBeforeEnter).toEqual([
-				"Use ",
-				{ type: "secret", id: registered?.id, ephemeral: true, n: 1 },
-				" for this request.",
-			]);
-			const input = onInputCallback.mock.calls[0]?.[0];
-			expect(input?.richText).toEqual(draftBeforeEnter);
-			expect(t.fn.showStatus.mock.calls.at(-1)?.[0]).toContain("this session only");
-			expect(
-				JSON.stringify([displayedBeforeEnter, draftBeforeEnter, t.fn.showStatus.mock.calls, input]),
-			).not.toContain(credential);
-		} finally {
+/** A real session with paste protection on; `await using` disposes it. */
+function createProtectedSession(dir: TempDir) {
+	const settings = Settings.isolated({ "secrets.enabled": "auto" });
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected built-in model");
+	const authStorage = createInMemoryAuthStorage();
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [] } }),
+		sessionManager: SessionManager.create(dir.path(), dir.path()),
+		settings,
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		secrets: new SessionSecrets(settings, dir.path(), () => dir.path(), dir.path()),
+	});
+	return {
+		settings,
+		session,
+		async [Symbol.asyncDispose]() {
 			await session.dispose();
 			authStorage.close();
-		}
+		},
+	};
+}
+
+describe("InputController protected paste", () => {
+	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
+		using dir = TempDir.createSync("omp-input-secret-");
+		await using protectedSession = createProtectedSession(dir);
+		const { settings, session } = protectedSession;
+		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
+		const naming = gate();
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		// Enter on the blank name protects the value for this session.
+		const showSecretPastePrompt = vi.fn(async (_question: SecretPasteQuestion): Promise<SecretPasteAnswer> => {
+			await naming.hold();
+			return { kind: "protect" };
+		});
+		const t = createInputContext({ ctx: { settings, session, onInputCallback, showSecretPastePrompt } });
+		const controller = new InputController(t.ctx);
+		controller.setupKeyHandlers();
+		controller.setupEditorSubmitHandler();
+
+		let draftBeforeEnter: readonly RichTextPart[] | undefined;
+		let displayedBeforeEnter: string | undefined;
+		const replay = t.fn.shell.input;
+		t.fn.shell.input = event => {
+			draftBeforeEnter = t.editor.richText();
+			displayedBeforeEnter = t.editor.text();
+			return replay(event);
+		};
+		t.paste(`Use ${credential} for this request.`);
+		expect(t.press("enter")).toBe("intercepted");
+		await naming.entered;
+		expect(t.editor.text()).not.toContain(credential);
+		// It shows the credential's ends, never the whole value.
+		expect(showSecretPastePrompt.mock.calls[0]?.[0].secret).toMatchObject({ head: "sk_test_", tail: "1234" });
+		expect(JSON.stringify(showSecretPastePrompt.mock.calls[0]?.[0])).not.toContain(credential);
+		expect(onInputCallback).not.toHaveBeenCalled();
+
+		const submitted = nextCall(onInputCallback);
+		naming.release();
+		await submitted;
+		const [registered] = session.obfuscator?.getNamedSecrets() ?? [];
+		expect(registered).toMatchObject({ ephemeral: true, n: 1 });
+		const placeholder = registered && session.obfuscator?.placeholderForNamedSecret(registered.id);
+		expect(placeholder && session.obfuscator?.deobfuscate(placeholder)).toBe(credential);
+		expect(draftBeforeEnter).toEqual([
+			"Use ",
+			{ type: "secret", id: registered?.id, ephemeral: true, n: 1 },
+			" for this request.",
+		]);
+		const input = onInputCallback.mock.calls[0]?.[0];
+		expect(input?.richText).toEqual(draftBeforeEnter);
+		expect(t.fn.showStatus.mock.calls.at(-1)?.[0]).toContain("this session only");
+		expect(JSON.stringify([displayedBeforeEnter, draftBeforeEnter, t.fn.showStatus.mock.calls, input])).not.toContain(
+			credential,
+		);
+	});
+
+	it("pastes a value marked as not a secret verbatim, asking once per distinct value", async () => {
+		using dir = TempDir.createSync("omp-input-secret-");
+		await using protectedSession = createProtectedSession(dir);
+		const { settings, session } = protectedSession;
+		const pasted = "postgres://app:pmovmskb128-public@primary postgres://ro:pmovmskb128-public@replica";
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		const showSecretPastePrompt = vi.fn(async (_question: SecretPasteQuestion): Promise<SecretPasteAnswer> => ({
+			kind: "plain",
+		}));
+		const t = createInputContext({ ctx: { settings, session, onInputCallback, showSecretPastePrompt } });
+		const controller = new InputController(t.ctx);
+		controller.setupKeyHandlers();
+		controller.setupEditorSubmitHandler();
+
+		const submitted = nextCall(onInputCallback);
+		t.paste(pasted);
+		t.press("enter");
+		await submitted;
+		expect(showSecretPastePrompt).toHaveBeenCalledTimes(1);
+		expect(onInputCallback.mock.calls[0]?.[0].text).toBe(pasted);
+		expect(session.obfuscator?.getNamedSecrets() ?? []).toEqual([]);
 	});
 });
 

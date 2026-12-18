@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import * as os from "node:os";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
 import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
+import { kittyQueryFile } from "../../src/driver/images/kitty";
 import { FakeClock } from "./fake-clock";
 
 class FakeStdin extends EventEmitter {
@@ -38,7 +39,18 @@ function setup(options: Partial<ProcessInputOptions> = {}) {
 	const writes: string[] = [];
 	const input = new ProcessTerminalInput(
 		{ write: data => writes.push(data) },
-		{ stdin, stdout, events, clock, env: {}, platform: "darwin", conpty: false, tmux: () => null, ...options },
+		{
+			stdin,
+			stdout,
+			events,
+			clock,
+			env: {},
+			platform: "darwin",
+			conpty: false,
+			tmux: () => null,
+			windowsTerminalCell: async () => null,
+			...options,
+		},
 	);
 	const received: InputEvent[] = [];
 	const capabilities: TerminalCapabilities[] = [];
@@ -460,6 +472,24 @@ describe("ProcessTerminalInput probe replies", () => {
 		]);
 	});
 
+	it("keeps Tern's profile only when the hello batch's reply comes before its DA1", async () => {
+		// An editor's xterm.js terminal launched from a Tern shell inherits TERM_PROGRAM=tern and Tern's kitty markers.
+		const env = { TERM_PROGRAM: "tern", TERM: "xterm-256color", COLORTERM: "truecolor", KITTY_WINDOW_ID: "1" };
+		const hello = '\x1b_tsp;q;{"q":"hello","v":[1],"app":"omp"}\x1b\\';
+		const facts = (input: ProcessTerminalInput) => [
+			input.identity.id,
+			input.identity.notify,
+			input.capabilities.images,
+			input.tspExpected,
+		];
+		const inherited = await started({ env, hello });
+		expect(facts(inherited.input)).toEqual(["trueColor", "bell", null, false]);
+		const tern = begin({ env, hello });
+		tern.bytes('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
+		tern.settle();
+		expect(facts(tern.input)).toEqual(["tern", "osc99", "kitty", true]);
+	});
+
 	it("answers cursor queries 0-based, and null when the terminal stays silent", async () => {
 		const h = begin();
 		const position = h.input.queryCursor();
@@ -798,6 +828,9 @@ describe("ProcessTerminalInput terminal quirks", () => {
 			begin({ env, hello: HELLO, tmux }).out().includes(HELLO);
 		expect(sent({})).toBe(true);
 		expect(sent({ PI_TUI_NATIVE: "0" })).toBe(false);
+		expect(sent({ TERM_PROGRAM: "tern", TERN_TSP: "0" })).toBe(false);
+		expect(sent({ TERN_TSP: "0", PI_TUI_NATIVE: "1" })).toBe(false);
+		expect(sent({ TERN_TSP: "1" })).toBe(true);
 		expect(sent({ STY: "1.pts" })).toBe(false);
 		expect(sent({ ZELLIJ: "0", PI_TUI_NATIVE: "1" })).toBe(true);
 		expect(sent({ DEVENV_RELOAD_FILE: "/tmp/r" })).toBe(false);
@@ -945,5 +978,204 @@ describe("ProcessTerminalInput emoji presentation", () => {
 		await done;
 		h.settle();
 		expect(h.out()).not.toContain(PROBE);
+	});
+});
+
+describe("ProcessTerminalInput Windows Terminal cell aspect", () => {
+	const WT = { env: { WT_SESSION: "x" }, platform: "linux" } as const;
+
+	/** A settings reader whose reads the test settles one by one. */
+	interface SettingsReader {
+		readonly reads: PromiseWithResolvers<number | null>[];
+		read(): Promise<number | null>;
+		/** Resolves read `index` and lets its result land. */
+		land(index: number, aspect: number | null): Promise<void>;
+	}
+
+	function settingsReader(): SettingsReader {
+		const reads: PromiseWithResolvers<number | null>[] = [];
+		return {
+			reads,
+			read: () => {
+				const pending = Promise.withResolvers<number | null>();
+				reads.push(pending);
+				return pending.promise;
+			},
+			land: async (index, aspect) => {
+				reads[index]!.resolve(aspect);
+				await reads[index]!.promise;
+			},
+		};
+	}
+
+	/** Lets every queued microtask (a start that no longer waits included) run. */
+	async function drainMicrotasks(): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+	}
+
+	function resize(stdout: EventEmitter & { columns: number; rows: number }, columns: number, rows: number): void {
+		stdout.columns = columns;
+		stdout.rows = rows;
+		stdout.emit("resize");
+	}
+
+	/** Started with the startup sentinels answered and the settings read outlasting the probe timeout. */
+	async function startedBeforeRead(wt: SettingsReader) {
+		const h = setup({ ...WT, windowsTerminalCell: wt.read });
+		const done = h.input.start();
+		h.settle();
+		h.clock.advance(250);
+		await done;
+		return h;
+	}
+
+	it("holds start until the settings read lands, so the first frame uses the displayed cell", async () => {
+		const wt = settingsReader();
+		const h = setup({ ...WT, windowsTerminalCell: wt.read });
+		let ready = false;
+		const done = h.input.start().then(() => {
+			ready = true;
+		});
+		h.settle();
+		await drainMicrotasks();
+		expect(wt.reads).toHaveLength(1);
+		expect(ready).toBe(false);
+		await wt.land(0, 0.8);
+		await done;
+		expect(h.input.capabilities.cellAspect).toBe(0.8);
+		expect(h.capabilities.at(-1)?.cellAspect).toBe(0.8);
+	});
+
+	it("does not hold start past the probe timeout and publishes a slow read when it lands", async () => {
+		const wt = settingsReader();
+		const h = await startedBeforeRead(wt);
+		expect(h.input.capabilities.cellAspect).toBeNull();
+		await wt.land(0, 0.8);
+		expect(h.input.capabilities.cellAspect).toBe(0.8);
+	});
+
+	it("re-reads once resizes settle and drops a read overtaken by a newer one", async () => {
+		const wt = settingsReader();
+		const h = await startedBeforeRead(wt);
+		resize(h.stdout, 120, 40);
+		h.clock.advance(200);
+		resize(h.stdout, 130, 42);
+		h.clock.advance(249);
+		expect(wt.reads).toHaveLength(1);
+		h.clock.advance(1);
+		expect(wt.reads).toHaveLength(2);
+		await wt.land(1, 0.6);
+		expect(h.input.capabilities.cellAspect).toBe(0.6);
+		// The startup read lands last: the settings it saw are older.
+		await wt.land(0, 0.8);
+		expect(h.input.capabilities.cellAspect).toBe(0.6);
+	});
+
+	it.each([
+		["a plain terminal", {}],
+		["Windows Terminal over SSH", { WT_SESSION: "x", SSH_CONNECTION: "a 1 b 22" }],
+		["Windows Terminal inside tmux", { WT_SESSION: "x", TMUX: "/tmp/t,1,0" }],
+	] as const)("never reads settings in %s", async (_name, env) => {
+		const wt = settingsReader();
+		const h = await started({ env, platform: "linux", windowsTerminalCell: wt.read });
+		resize(h.stdout, 120, 40);
+		h.clock.advance(1000);
+		expect(wt.reads).toHaveLength(0);
+		expect(h.input.capabilities.cellAspect).toBeNull();
+	});
+
+	it("ignores a read that lands after stop and reads afresh on the next start", async () => {
+		const wt = settingsReader();
+		const h = await startedBeforeRead(wt);
+		h.input.stop();
+		await wt.land(0, 0.8);
+		expect(h.input.capabilities.cellAspect).toBeNull();
+		expect(h.capabilities.some(caps => caps.cellAspect !== null)).toBe(false);
+		const done = h.input.start();
+		h.settle();
+		expect(wt.reads).toHaveLength(2);
+		await wt.land(1, 0.8);
+		await done;
+		expect(h.input.capabilities.cellAspect).toBe(0.8);
+	});
+
+	it("releases a start still waiting on the settings read when stopped", async () => {
+		const wt = settingsReader();
+		const h = setup({ ...WT, windowsTerminalCell: wt.read });
+		let ready = false;
+		void h.input.start().then(() => {
+			ready = true;
+		});
+		h.settle();
+		await drainMicrotasks();
+		expect(ready).toBe(false);
+		h.input.stop();
+		await drainMicrotasks();
+		expect(ready).toBe(true);
+		await wt.land(0, 0.8);
+		expect(h.input.capabilities.cellAspect).toBeNull();
+	});
+
+	it("survives a settings reader that rejects, at startup and on resize", async () => {
+		let reads = 0;
+		const h = setup({
+			...WT,
+			windowsTerminalCell: () => {
+				reads++;
+				return Promise.reject(new Error("unreadable"));
+			},
+		});
+		let ready = false;
+		const done = h.input.start().then(() => {
+			ready = true;
+		});
+		h.settle();
+		await drainMicrotasks();
+		expect(ready).toBe(true);
+		await done;
+		expect(h.input.capabilities.cellAspect).toBeNull();
+		resize(h.stdout, 120, 40);
+		h.clock.advance(250);
+		await drainMicrotasks();
+		expect(reads).toBe(2);
+		expect(h.input.capabilities.cellAspect).toBeNull();
+	});
+});
+
+describe("ProcessTerminalInput kitty file query", () => {
+	const PROBE = "/tmp/probe.png";
+	const query = () => kittyQueryFile(PROBE, 1)!;
+
+	it.each([
+		["OK", true],
+		["ENOENT:no such file", false],
+	])("answers %s with file transfer %p", async (message, expected) => {
+		const h = await started({ env: KITTY });
+		const answer = h.input.queryKittyFile(PROBE);
+		expect(h.out()).toEndWith(`${query()}\x1b[c`);
+		h.feed(`\x1b_Gi=1;${message}\x1b\\`, DA1);
+		expect(await answer).toBe(expected);
+	});
+
+	it("is off as soon as DA1 arrives without an answer", async () => {
+		const h = await started({ env: KITTY });
+		const answer = h.input.queryKittyFile(PROBE);
+		// The clock never advances: only the DA1 sentinel can settle the query.
+		h.feed(DA1);
+		expect(await answer).toBe(false);
+	});
+
+	it.each([
+		["over SSH", { ...KITTY, SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 22" }],
+		["inside tmux", { ...KITTY, ...TMUX, PI_FORCE_IMAGE_PROTOCOL: "kitty" }],
+		["with PI_NO_KITTY_FILES=1", { ...KITTY, PI_NO_KITTY_FILES: "1" }],
+		["without kitty graphics", {}],
+	])("is not asked %s", async (_name, env) => {
+		const h = await started({ env });
+		const before = h.out().length;
+		expect(await h.input.queryKittyFile(PROBE)).toBe(false);
+		expect(h.out().slice(before)).toBe("");
 	});
 });

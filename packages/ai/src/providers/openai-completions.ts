@@ -6,9 +6,10 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
+import type { InbandScanEvent } from "../dialect/types";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import {
@@ -21,10 +22,12 @@ import {
 	reasoningDetailsWithoutThinkingText,
 	signatureReasoningField,
 } from "../utils/reasoning-source";
+import { StreamingReasoning } from "../utils/streaming-reasoning";
 import { getKimiCommonHeaders } from "../registry/oauth/kimi";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	AssistantMessage,
+	AudioContent,
 	Context,
 	Message,
 	MessageAttribution,
@@ -41,7 +44,12 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
-import { normalizeSystemPrompts, normalizeToolCallId, resolveCacheRetention } from "../utils";
+import {
+	normalizeSystemPrompts,
+	normalizeToolCallId,
+	resolveCacheAffinitySessionId,
+	resolveCacheRetention,
+} from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import {
 	clearStreamingPartialJson,
@@ -76,17 +84,17 @@ import {
 	sanitizeSchemaForGrammar,
 	toolWireSchema,
 } from "../utils/schema";
-import {
-	type HealedToolCall,
-	StreamMarkupHealing,
-	type StreamMarkupHealingEvent,
-} from "../utils/stream-markup-healing";
+import { generateHealedToolCallId, MarkupHealingScanner, replyCallGrammar } from "../utils/stream-markup-healing";
+import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
+import { reportProviderLatch } from "../utils/provider-latch";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	ChatCompletionAssistantMessageParam,
 	ChatCompletionChunk,
 	ChatCompletionContentPart,
 	ChatCompletionContentPartImage,
+	ChatCompletionContentPartInputAudio,
 	ChatCompletionContentPartText,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam,
@@ -110,6 +118,7 @@ import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import {
 	applyChatCompletionsReasoningParams,
 	applyChatCompletionsToolStream,
@@ -117,6 +126,7 @@ import {
 	applyOpenAIGatewayRouting,
 	applyOpenAIServiceTier,
 	applyProviderReportedCost,
+	applyReportedUsageCost,
 	applyWireModelIdTransform,
 	calculateOpenAIUsageAccounting,
 	clearOpenAIStrictToolsState,
@@ -144,16 +154,20 @@ import {
 	withOpenAIPromptCacheBreakpoint,
 	openAIRawSseObserver,
 	withStainlessTimeout,
+	wrapToolResultAsJson,
 } from "./openai-shared";
 import {
 	collectDeclaredToolNames,
 	completionsSendsOwnThinking,
 	isSameModelTurn,
+	toolReasoningPlaceholder,
 	transformMessages,
 } from "./transform-messages";
 import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
+	flattenFallbackMediaBlocks,
+	NON_AUDIO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
 import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
@@ -459,6 +473,7 @@ type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
 };
 
 type OpenAICompletionsUsageLike = {
+	cost?: unknown;
 	completion_tokens?: unknown;
 	prompt_tokens?: unknown;
 	cached_tokens?: unknown;
@@ -523,7 +538,7 @@ function normalizeMistralToolId(id: string, isMistral: boolean): string {
 // performs server-side tool-call parsing on the upstream DeepSeek stream and
 // 502s with `code: "malformed_tool_call"` on more complex tool schemas (issue
 // #1488). The default route forwards `delta.content` (including DSML
-// envelope leaks) which `StreamMarkupHealing` heals into a structured call
+// envelope leaks) which `MarkupHealingScanner` heals into a structured call
 // client-side.
 function resolveOpenAICompletionsRoutingEffort(
 	model: Model<"openai-completions">,
@@ -795,7 +810,7 @@ export function isOpenAICompletionsProgressChunk(chunk: unknown): boolean {
 
 export interface OpenAICompletionsOptions extends StreamOptions {
 	toolChoice?: ToolChoice;
-	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: `${Effort}`;
 	/** Force-disable reasoning where supported, or request the lowest effort on generic effort endpoints. */
 	disableReasoning?: boolean;
 	serviceTier?: ServiceTier;
@@ -863,97 +878,6 @@ function getOpenAICompletionsProviderSessionState(
 	return created;
 }
 
-// DeepSeek models leak chat-template special tokens (e.g. `<｜tool_calls_begin｜>`,
-// `<｜DSML｜tool_calls｜>`) into visible `content` deltas when hosted behind providers
-// (such as NVIDIA NIM) that don't strip them server-side. The structured `tool_calls`
-// payload is still emitted correctly — we only need to filter the leaked markers from
-// user-visible text. Tokens use either fullwidth pipes (｜, U+FF5C) or ASCII pipes.
-// Body is restricted to identifier-like chars (with the DeepSeek tokenizer's `▁`),
-// capped at a sane length to avoid swallowing legitimate angle-bracket text.
-const DEEPSEEK_SPECIAL_TOKEN_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/g;
-const DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX = /^\s*<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>/;
-const DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX = /<(?:｜|\|)[A-Za-z0-9_.｜|▁]{1,64}(?:｜|\|)>\s*$/;
-const DEEPSEEK_OPEN_DELIMS = ["<｜", "<|"] as const;
-
-function stripDeepseekSpecialTokens(text: string): string {
-	const stripped = text.replace(DEEPSEEK_SPECIAL_TOKEN_REGEX, "");
-	if (stripped === text) return text;
-
-	let normalized = stripped;
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_START_REGEX.test(text)) normalized = normalized.replace(/^\s+/u, "");
-	if (DEEPSEEK_SPECIAL_TOKEN_AT_END_REGEX.test(text)) normalized = normalized.replace(/\s+$/u, "");
-	return normalized;
-}
-
-// Outbound counterpart: the DeepSeek encoder parses `<｜…｜>` in message text as special
-// tokens, and V4.1's rejects its image placeholder outright, so a tool result quoting the
-// chat template fails every later request. A zero-width space breaks each token without
-// changing the visible text. Covers the fullwidth-pipe `<｜…｜>` tokens and the bare
-// `｜DSML｜` tool-call token; ASCII spellings (`<|EOT|>`, `<think>`) are common in ordinary
-// text and stay untouched.
-const DEEPSEEK_RESERVED_TOKEN_START_REGEX = /<(?=｜[A-Za-z0-9_.｜▁]{1,64}｜>)/g;
-const DEEPSEEK_DSML_TOKEN = "｜DSML｜";
-const DEEPSEEK_DSML_TOKEN_NEUTRALIZED = "｜\u200bDSML｜";
-// Reasoning can replay under the configured field or a signature-derived one.
-const DEEPSEEK_REASONING_FIELDS: readonly OpenAICompletionsReasoningField[] = [
-	"reasoning_content",
-	"reasoning",
-	"reasoning_text",
-];
-
-function neutralizeDeepseekSpecialTokens(text: string): string {
-	if (!text.includes("｜")) return text;
-	return text
-		.replace(DEEPSEEK_RESERVED_TOKEN_START_REGEX, "<\u200b")
-		.replaceAll(DEEPSEEK_DSML_TOKEN, DEEPSEEK_DSML_TOKEN_NEUTRALIZED);
-}
-
-/** Neutralize DeepSeek special tokens in every text field of the wire messages, in place. */
-function neutralizeDeepseekSpecialTokensInParams(params: ChatCompletionMessageParam[]): void {
-	for (const param of params) {
-		if (typeof param.content === "string") {
-			param.content = neutralizeDeepseekSpecialTokens(param.content);
-		} else if (Array.isArray(param.content)) {
-			for (const part of param.content) {
-				if (part.type === "text") {
-					part.text = neutralizeDeepseekSpecialTokens(part.text);
-				} else if (part.type === "thinking") {
-					for (const inner of part.thinking) inner.text = neutralizeDeepseekSpecialTokens(inner.text);
-				}
-			}
-		}
-		if (param.role !== "assistant") continue;
-		const assistant: OpenAICompletionsAssistantMessageParam = param;
-		for (const field of DEEPSEEK_REASONING_FIELDS) {
-			const reasoning = assistant[field];
-			if (reasoning !== undefined) assistant[field] = neutralizeDeepseekSpecialTokens(reasoning);
-		}
-		for (const toolCall of assistant.tool_calls ?? []) {
-			if (toolCall.type === "function") {
-				toolCall.function.arguments = neutralizeDeepseekSpecialTokens(toolCall.function.arguments);
-			}
-		}
-	}
-}
-
-// Find a trailing partial `<｜...` (or `<|...`) that has not yet been closed by a
-// matching `｜>`/`|>`, so it can be held back until the next chunk arrives. A solo
-// trailing `<` is also held in case it is the start of a new token.
-function getTrailingPartialDeepseekToken(text: string): string {
-	let bestIdx = -1;
-	for (const delim of DEEPSEEK_OPEN_DELIMS) {
-		const idx = text.lastIndexOf(delim);
-		if (idx > bestIdx) bestIdx = idx;
-	}
-	if (bestIdx === -1) {
-		return text.endsWith("<") ? "<" : "";
-	}
-	const tail = text.slice(bestIdx);
-	if (tail.includes("｜>") || tail.includes("|>")) return "";
-	// Cap the held-back length so a stray `<｜` in normal prose can't grow unboundedly.
-	if (tail.length > 256) return "";
-	return tail;
-}
 const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 	"OpenAI completions stream timed out while waiting for the first event";
 // How long to keep draining the stream after a `finish_reason` chunk arrived.
@@ -1066,7 +990,8 @@ const streamOpenAICompletionsOnce = (
 				// The family affinity key rides only an explicit prompt-cache
 				// identity; the sessionId-derived cache-id fallback never does.
 				options?.promptCacheKey ? promptCacheSessionId : undefined,
-				options?.parentSessionId,
+				resolveCacheAffinitySessionId(options),
+				options?.serviceTier,
 			);
 			const premiumRequestsTotal = copilotPremiumRequests;
 			let appliedStrictTools = false;
@@ -1109,6 +1034,7 @@ const streamOpenAICompletionsOnce = (
 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
 				const replacedParams = await options?.onPayload?.(params, model);
 				if (replacedParams !== undefined) params = replacedParams as typeof params;
+				if (model.provider === "stencil") stripStencilBodySpeed(params);
 				activeRequestParams = params;
 				rawRequestDump = {
 					provider: model.provider,
@@ -1137,6 +1063,7 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1210,7 +1137,9 @@ const streamOpenAICompletionsOnce = (
 					!disableStrictTools &&
 					isCompiledGrammarTooLargeStrictError(error, capturedErrorResponse)
 				) {
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
+					if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
+						reportProviderLatch(options, model, "strict-tools");
+					}
 					disableStrictTools = true;
 					openaiStream = await createCompletionsStream("none");
 				} else {
@@ -1225,7 +1154,9 @@ const streamOpenAICompletionsOnce = (
 					}
 					// Remember the rejection for the rest of the session so every
 					// subsequent request doesn't pay a strict-400 + retry round-trip.
-					disableStrictToolsForScope(providerSessionState, strictToolsScope);
+					if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
+						reportProviderLatch(options, model, "strict-tools");
+					}
 					disableStrictTools = true;
 					openaiStream = await createCompletionsStream("none");
 				}
@@ -1235,11 +1166,6 @@ const streamOpenAICompletionsOnce = (
 			}
 			stream.push({ type: "start", partial: output });
 
-			// Some OpenAI-compatible DeepSeek hosts (including NVIDIA NIM and DeepSeek's
-			// native API) leak chat-template tool-call markers in `delta.content` even
-			// though tool calls are also surfaced structurally. Strip the leaked markers
-			// so users don't see raw `<｜...｜>` tokens.
-			const stripDeepseekChatTemplateTokens = policy.stream.stripSpecialTokens === "deepseek";
 			type ToolCallStreamBlock = ToolCall &
 				StreamingPartialJsonCarrier & {
 					partialArgs?: string | Record<string, unknown>;
@@ -1368,18 +1294,14 @@ const streamOpenAICompletionsOnce = (
 				stream.push({ type: "thinking_start", contentIndex: blockIndex(block), partial: output });
 				return block;
 			};
-			const appendThinking = (thinking: string, signature?: string): void => {
-				const block =
-					currentBlock?.type === "thinking" &&
-					(signature === undefined || currentBlock.thinkingSignature === signature)
-						? currentBlock
-						: openThinkingBlock(signature);
-				if (signature !== undefined && !block.thinkingSignature) {
-					block.thinkingSignature = signature;
-				}
+			const thinkingStream = new StreamingReasoning((thinking, previous, source) => {
+				if (!firstTokenTime) firstTokenTime = performance.now();
+				const signature = source === "inline" || source === "details" ? undefined : source;
+				const block = previous && previous === currentBlock ? previous : openThinkingBlock(signature);
 				block.thinking += thinking;
 				stream.push({ type: "thinking_delta", contentIndex: blockIndex(block), delta: thinking, partial: output });
-			};
+				return block;
+			});
 			// LiteLLM `thinking_blocks` entries each carry a text fragment, a
 			// signature fragment, or a whole redacted block. A signature seals its
 			// block, so text arriving after one opens the next block; signature
@@ -1420,10 +1342,12 @@ const streamOpenAICompletionsOnce = (
 					});
 				}
 				if (signature) block.thinkingSignature = (block.thinkingSignature ?? "") + signature;
+				thinkingStream.observeSigned(block);
 			};
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
+				thinkingStream.boundary(text);
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
 			};
@@ -1434,100 +1358,68 @@ const streamOpenAICompletionsOnce = (
 			// `reasoning_content` snapshot. Without an external tracker the guard
 			// below misses and the snapshot gets re-emitted as a fresh thinking
 			// block after the answer has started.
-			const lastCumulativeReasoningBySignature = new Map<string, string>();
-			const appendThinkingDelta = (
-				thinking: string,
-				signature?: string,
-				source: "delta" | "cumulative" = "delta",
-			): void => {
-				if (!thinking) return;
-				let emittedThinking = thinking;
-				if (source === "cumulative") {
-					const key = signature ?? "";
-					const lastSnapshot = lastCumulativeReasoningBySignature.get(key) ?? "";
-					if (thinking.startsWith(lastSnapshot)) {
-						emittedThinking = thinking.slice(lastSnapshot.length);
-					}
-					lastCumulativeReasoningBySignature.set(key, thinking);
-					if (!emittedThinking) return;
-				}
-				if (!firstTokenTime) firstTokenTime = performance.now();
-				appendThinking(emittedThinking, signature);
-			};
+			const lastCumulativeReasoning: Partial<Record<ReasoningField, string>> = {};
+			const reasoningFields: readonly ReasoningField[] = reasoningOpaqueReplay
+				? ["reasoning_text", "reasoning_content", "reasoning"]
+				: ["reasoning_content", "reasoning", "reasoning_text"];
 
-			let deepseekStripBuffer = "";
-			const flushDeepseekStripBuffer = (final: boolean): void => {
-				if (deepseekStripBuffer.length === 0) return;
-				let flushable: string;
-				if (final) {
-					flushable = deepseekStripBuffer;
-					deepseekStripBuffer = "";
-				} else {
-					const trailing = getTrailingPartialDeepseekToken(deepseekStripBuffer);
-					flushable = deepseekStripBuffer.slice(0, deepseekStripBuffer.length - trailing.length);
-					deepseekStripBuffer = trailing;
-				}
-				const stripped = stripDeepseekSpecialTokens(flushable);
-				if (stripped && (stripped === flushable || stripped.trim().length > 0)) appendTextDelta(stripped);
-			};
 			const appendProcessedText = (processedText: string): void => {
-				if (processedText.length === 0) return;
-				if (stripDeepseekChatTemplateTokens) {
-					deepseekStripBuffer += processedText;
-					flushDeepseekStripBuffer(false);
-				} else {
-					appendTextDelta(processedText);
-				}
+				if (processedText.length > 0) appendTextDelta(processedText);
 			};
+			// The scanner for the model's call grammar runs wherever its replies can carry it, so
+			// template tokens never reach the reader; whether a call found in text runs is the host's.
 			const streamMarkupHealingPattern = policy.stream.markupHealingPattern;
-			const streamMarkupHealing = streamMarkupHealingPattern
-				? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
-				: undefined;
+			const callGrammar = replyCallGrammar(model, options?.textToolCalls);
+			const streamMarkupHealing =
+				streamMarkupHealingPattern || callGrammar
+					? new MarkupHealingScanner({
+							toolCallPattern: callGrammar?.pattern ?? streamMarkupHealingPattern,
+							reasoning: streamMarkupHealingPattern !== undefined,
+							callsRun: callGrammar?.runs,
+							context,
+						})
+					: undefined;
 			const explicitReasoningDeltasMayBeCumulative = policy.stream.reasoningDeltasMayBeCumulative;
-			let suppressHealedThinking = false;
-			// OpenRouter mirrors a plain reasoning field into `reasoning.text` entries;
-			// whichever streams first in the turn is its thinking, the other is skipped.
-			let reasoningSource: "field" | "details" | undefined;
-			// The plain field that streamed after `reasoning.text` won, kept as the replay marker.
+			// Retain the field marker even when `reasoning.text` supplied the readable block first.
 			let mirroredReasoningField: ReasoningField | undefined;
 			const receivedReasoningDetails: ReasoningDetail[] = [];
 			let healedToolCallEmitted = false;
-			const emitHealedToolCall = (call: HealedToolCall): void => {
+			const emitHealedToolCall = (name: string, args: Record<string, unknown>): void => {
+				thinkingStream.boundary();
 				finishCurrentBlock(currentBlock);
+				const partialArgs = JSON.stringify(args);
 				const block: ToolCall & { partialArgs: string } = {
 					type: "toolCall",
-					id: call.id,
-					name: call.name,
-					arguments: {},
-					partialArgs: call.arguments,
+					id: generateHealedToolCallId(),
+					name,
+					arguments: args,
+					partialArgs,
 				};
-				block.arguments = parseStreamingJson(call.arguments);
 				currentBlock = block;
 				pushContentBlock(block);
 				stream.push({ type: "toolcall_start", contentIndex: blockIndex(block), partial: output });
 				stream.push({
 					type: "toolcall_delta",
 					contentIndex: blockIndex(block),
-					delta: call.arguments,
+					delta: partialArgs,
 					partial: output,
 				});
 				finishCurrentBlock(block);
 				currentBlock = undefined;
 				healedToolCallEmitted = true;
 			};
-			const emitHealingEvent = (event: StreamMarkupHealingEvent, suppressThinking: boolean): void => {
-				if (event.type === "text") {
-					appendProcessedText(event.text);
-				} else if (event.type === "thinking") {
-					if (!suppressThinking) appendThinkingDelta(event.thinking);
-				} else {
-					emitHealedToolCall(event.call);
+			/**
+			 * Healed text joins the visible channel and healed reasoning the native
+			 * reasoning channels, which is why this provider hosts the scanner itself.
+			 * A chunk's structured `tool_calls` stand over calls healed from its text.
+			 */
+			const applyHealing = (events: readonly InbandScanEvent[], chunkHasToolCalls = false): void => {
+				for (const event of events) {
+					if (event.type === "text") appendProcessedText(event.text);
+					else if (event.type === "thinkingDelta") thinkingStream.push("inline", event.delta);
+					else if (event.type === "thinkingEnd") thinkingStream.endInline();
+					else if (event.type === "toolEnd" && !chunkHasToolCalls) emitHealedToolCall(event.name, event.arguments);
 				}
-			};
-			const flushHealedToolCalls = (): void => {
-				if (!streamMarkupHealing) return;
-				const calls = streamMarkupHealing.drainCompleted();
-				for (const call of calls) emitHealedToolCall(call);
 			};
 
 			// Terminal-chunk bookkeeping for the post-finish grace window below.
@@ -1558,7 +1450,7 @@ const streamOpenAICompletionsOnce = (
 				output.usage = parseChunkUsage(
 					rawUsage,
 					model,
-					premiumRequestsTotal,
+					output.usage.premiumRequests ?? premiumRequestsTotal,
 					output.timestamp,
 					parseFireworksCachedPromptTokens(responseHeaders),
 				);
@@ -1662,6 +1554,10 @@ const streamOpenAICompletionsOnce = (
 				if (chunk.usage) {
 					applyUsagePayload(chunk.usage);
 				}
+				if (model.provider === "stencil" && chunk.service_tier != null) {
+					output.serviceTier =
+						recordStencilServedTier(model, output.usage, chunk.service_tier) ?? output.serviceTier;
+				}
 
 				const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
 				if (!choice) {
@@ -1717,31 +1613,12 @@ const streamOpenAICompletionsOnce = (
 				}
 
 				if (choice.delta) {
-					// Some endpoints return reasoning in reasoning_content (llama.cpp),
-					// or reasoning (other openai compatible endpoints). Use the first
-					// non-empty reasoning field to avoid duplication when a chunk carries
-					// multiple aliases for the same reasoning text. When opaque replay is
-					// enabled, prefer `reasoning_text` so a mirrored alias does not erase
-					// the replay summary source marker.
-					const reasoningFields = reasoningOpaqueReplay
-						? ["reasoning_text", "reasoning_content", "reasoning"]
-						: ["reasoning_content", "reasoning", "reasoning_text"];
 					const deltaRecord = choice.delta as Record<string, unknown>;
 					if (reasoningOpaqueReplay) {
 						const opaque = deltaRecord.reasoning_opaque;
 						// Interleaved reasoning can send a new state at each tool call, with
 						// or without its text. Empty values never clear the latest state.
 						if (typeof opaque === "string" && opaque.length > 0) reasoningOpaque = opaque;
-					}
-					let foundReasoningField: string | undefined;
-					let foundReasoningDelta = "";
-					for (const field of reasoningFields) {
-						const reasoningDelta = deltaRecord[field];
-						if (typeof reasoningDelta === "string" && reasoningDelta.length > 0) {
-							foundReasoningField = field;
-							foundReasoningDelta = reasoningDelta;
-							break;
-						}
 					}
 					const rawReasoningDetails = (choice.delta as OpenAICompletionsDeltaWithReasoningDetails)
 						.reasoning_details;
@@ -1780,45 +1657,39 @@ const streamOpenAICompletionsOnce = (
 					);
 					if (liteLLMThinkingBlocks) {
 						for (const entry of liteLLMThinkingBlocks) appendLiteLLMThinkingBlock(entry);
-						suppressHealedThinking = true;
 					} else if (!hasTypedThinking) {
-						if (foundReasoningField && reasoningSource !== "details") {
-							reasoningSource = "field";
-							appendThinkingDelta(
-								foundReasoningDelta,
-								foundReasoningField,
-								explicitReasoningDeltasMayBeCumulative ? "cumulative" : "delta",
-							);
-							suppressHealedThinking = true;
-						} else if (reasoningSource !== "field") {
-							// Bifrost streams Gemini thinking only as `reasoning.text` entries. Once they
-							// won the turn, a plain field beside them is OpenRouter's mirror: kept as
-							// the replay marker, never rendered.
-							if (isReasoningField(foundReasoningField)) mirroredReasoningField ??= foundReasoningField;
-							if (reasoningDetailsText) {
-								reasoningSource = "details";
-								appendThinkingDelta(reasoningDetailsText);
-								suppressHealedThinking = true;
+						for (const field of reasoningFields) {
+							const raw = deltaRecord[field];
+							if (typeof raw !== "string" || !raw) continue;
+							let delta = raw;
+							if (explicitReasoningDeltasMayBeCumulative) {
+								const prior = lastCumulativeReasoning[field];
+								if (prior && raw.startsWith(prior)) delta = raw.slice(prior.length);
+								lastCumulativeReasoning[field] = raw;
 							}
+							if (!delta) continue;
+							mirroredReasoningField ??= field;
+							if (delta === reasoningDetailsText) {
+								if (thinkingStream.source === "details") continue;
+								reasoningDetailsText = "";
+							}
+							thinkingStream.push(field, delta);
 						}
+						if (reasoningDetailsText) thinkingStream.push("details", reasoningDetailsText);
 					}
 					if (mistralParts) {
 						for (const part of mistralParts) {
 							if (part?.type === "thinking" && Array.isArray(part.thinking)) {
 								for (const inner of part.thinking as Array<{ type?: unknown; text?: unknown } | null>) {
 									if (inner?.type === "text" && typeof inner.text === "string" && inner.text.length > 0) {
-										appendThinkingDelta(inner.text, MISTRAL_CONTENT_PARTS_SIGNATURE);
-										suppressHealedThinking = true;
+										thinkingStream.push(MISTRAL_CONTENT_PARTS_SIGNATURE, inner.text);
 									}
 								}
 							} else if (part?.type === "text" && typeof part.text === "string") {
 								if (streamMarkupHealing) {
 									const hasStructuredToolCalls =
 										Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length > 0;
-									const events = hasStructuredToolCalls
-										? streamMarkupHealing.feedEventsWithoutCalls(part.text)
-										: streamMarkupHealing.feedEvents(part.text);
-									for (const event of events) emitHealingEvent(event, suppressHealedThinking);
+									applyHealing(streamMarkupHealing.feed(part.text), hasStructuredToolCalls);
 								} else {
 									appendProcessedText(part.text);
 								}
@@ -1833,18 +1704,14 @@ const streamOpenAICompletionsOnce = (
 							Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length > 0;
 
 						if (streamMarkupHealing) {
-							const healingEvents = hasStructuredToolCalls
-								? streamMarkupHealing.feedEventsWithoutCalls(normalizedDeltaText)
-								: streamMarkupHealing.feedEvents(normalizedDeltaText);
-							for (const event of healingEvents) {
-								emitHealingEvent(event, suppressHealedThinking);
-							}
+							applyHealing(streamMarkupHealing.feed(normalizedDeltaText), hasStructuredToolCalls);
 						} else {
 							appendProcessedText(normalizedDeltaText);
 						}
 					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
+						thinkingStream.boundary();
 						const toolCalls = choice.delta.tool_calls;
 						// Pure tool-call responses never emit a text/thinking delta, so
 						// without this stamp TTFT stays undefined for every turn that
@@ -2040,10 +1907,9 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			if (streamMarkupHealing) {
-				for (const event of streamMarkupHealing.flushEvents()) {
-					emitHealingEvent(event, suppressHealedThinking);
-				}
-				flushHealedToolCalls();
+				applyHealing(streamMarkupHealing.flush());
+				const madeCall = output.content.some(block => block.type === "toolCall");
+				for (const call of streamMarkupHealing.refused(madeCall)) emitHealedToolCall(call.name, call.arguments);
 				if (healedToolCallEmitted && output.stopReason === "stop") {
 					// Hosts that leak tool-call templates often still report
 					// `finish_reason: stop` for the surrounding turn. Promote
@@ -2051,10 +1917,6 @@ const streamOpenAICompletionsOnce = (
 					// `length`, `aborted`, etc. untouched.
 					output.stopReason = "toolUse";
 				}
-			}
-
-			if (stripDeepseekChatTemplateTokens) {
-				flushDeepseekStripBuffer(true);
 			}
 
 			// Detect premature stream closure before the normal block-finalization
@@ -2086,11 +1948,17 @@ const streamOpenAICompletionsOnce = (
 				abortTracker.wasCallerAbort();
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
-				const holder = output.content.find(
-					(block): block is ThinkingContent =>
-						block.type === "thinking" &&
-						(block.thinkingSignature === undefined || isReasoningField(block.thinkingSignature)),
-				);
+				// Bind replay state to the actual reasoning field, not an earlier
+				// inline block that came through the markup healer.
+				let holder: ThinkingContent | undefined;
+				for (const block of output.content) {
+					if (block.type !== "thinking") continue;
+					if (isReasoningField(block.thinkingSignature)) {
+						holder = block;
+						break;
+					}
+					if (block.thinkingSignature === undefined) holder ??= block;
+				}
 				const stored: ReasoningDetailsSignature = { reasoningOpaque: persistReasoningOpaque };
 				if (receivedReasoningDetails.length > 0) stored.reasoningDetails = receivedReasoningDetails;
 				const holderField = holder?.thinkingSignature;
@@ -2226,11 +2094,14 @@ function resolveOpenAICompletionsCompat(model: Model<"openai-completions">): Mod
  */
 export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (model, context, options) => {
 	const resolvedModel = resolveOpenAICompletionsCompat(model);
-	return withReplaySafeStreamRetry(resolvedModel, context, options, streamOpenAICompletionsOnce, {
-		retryEmptyCompletion: true,
-		retryProviderErrors: options?.maxHttpAttempts === undefined,
-		maxProviderErrorRetries: 1,
-	});
+	// Defused here, where the healing scanner is built: no caller gets one without the other.
+	return withDefusedToolMarkup(resolvedModel, context, wire =>
+		withReplaySafeStreamRetry(resolvedModel, wire, options, streamOpenAICompletionsOnce, {
+			retryEmptyCompletion: true,
+			retryProviderErrors: options?.maxHttpAttempts === undefined,
+			maxProviderErrorRetries: 1,
+		}),
+	);
 };
 
 function createRequestSetup(
@@ -2242,18 +2113,20 @@ function createRequestSetup(
 	promptCacheSessionId?: string,
 	sessionId?: string,
 	promptCacheAffinityKey?: string,
-	parentSessionId?: string,
+	affinitySessionId?: string,
+	serviceTier?: ServiceTier,
 ): OpenAIRequestSetup & { baseUrl: string } {
 	const apiVersion = $env.AZURE_OPENAI_API_VERSION || "2024-10-21";
 	const deploymentName = parseAzureDeploymentNameMap($env.AZURE_OPENAI_DEPLOYMENT_NAME_MAP).get(model.id) ?? model.id;
 	const setup = resolveOpenAIRequestSetup(model, {
 		apiKey,
+		serviceTier,
 		extraHeaders,
 		initiatorOverride,
 		promptCacheSessionId,
 		sessionId,
 		promptCacheAffinityKey,
-		parentSessionId,
+		affinitySessionId,
 		messages: context.messages,
 		defaultBaseUrl: "https://api.openai.com/v1",
 		// Provider auth/header overlay: Kimi Code managed endpoints (`kimi-code-endpoint`
@@ -2686,7 +2559,11 @@ export function parseChunkUsage(
 		...(premiumRequests !== undefined ? { premiumRequests } : {}),
 	};
 	calculateCost(model, usage, timestamp);
-	applyProviderReportedCost(model, usage, rawUsage);
+	if (resolveCatalogPolicy(model).reportsCompletionsCost === true) {
+		applyReportedUsageCost(usage, usageLike.cost);
+	} else {
+		applyProviderReportedCost(model, usage, rawUsage);
+	}
 	return usage;
 }
 
@@ -2794,6 +2671,24 @@ function normalizeCompletionsToolCallId(
 		: id;
 }
 
+function convertCompletionsAudio(
+	audio: AudioContent,
+	supportsAudio: boolean,
+): ChatCompletionContentPartInputAudio | ChatCompletionContentPartText {
+	if (!supportsAudio) return { type: "text", text: NON_AUDIO_PLACEHOLDER };
+	switch (audio.mimeType.toLowerCase()) {
+		case "audio/wav":
+		case "audio/x-wav":
+		case "audio/wave":
+			return { type: "input_audio", input_audio: { data: audio.data, format: "wav" } };
+		case "audio/mpeg":
+		case "audio/mp3":
+			return { type: "input_audio", input_audio: { data: audio.data, format: "mp3" } };
+		default:
+			return { type: "text", text: "[audio omitted: Chat Completions requires WAV or MP3]" };
+	}
+}
+
 export function convertMessages(
 	model: Model<"openai-completions">,
 	context: Context,
@@ -2801,6 +2696,9 @@ export function convertMessages(
 	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
+	const reasoningPlaceholder = toolReasoningPlaceholder(compat);
+	const supportsImages = isOpenAICompletionsVisionSupported(model);
+	const supportsAudio = model.input.includes("audio");
 
 	const maxNormalizedToolCallIdLength = compat.requiresMistralToolIds
 		? 9
@@ -2904,10 +2802,9 @@ export function convertMessages(
 					content: text,
 				});
 			} else {
-				const supportsImages = isOpenAICompletionsVisionSupported(model);
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
-				for (const item of msg.content) {
+				for (const item of flattenFallbackMediaBlocks(msg.content, true)) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
@@ -2915,6 +2812,8 @@ export function convertMessages(
 							type: "text",
 							text,
 						} satisfies ChatCompletionContentPartText);
+					} else if (item.type === "audio") {
+						content.push(convertCompletionsAudio(item, supportsAudio));
 					} else if (supportsImages) {
 						if (isUnresolvedBlobRef(item.data) && !item.url) {
 							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
@@ -3084,14 +2983,6 @@ export function convertMessages(
 			//   2. For providers that require the field but returned no reasoning at all
 			//      (e.g. proxy-stripped reasoning_content), emit an empty string
 			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit "."
-			// DeepSeek V4 rejects synthetic "." placeholders — it validates the exact value —
-			// so the allowsSyntheticReasoningContentForToolCalls flag controls tier 3.
-			const canUseSyntheticReasoningContent =
-				compat.requiresReasoningContentForToolCalls &&
-				compat.allowsSyntheticReasoningContentForToolCalls &&
-				(compat.thinkingFormat === "openai" ||
-					compat.thinkingFormat === "openrouter" ||
-					compat.thinkingFormat === "zai");
 			// DeepSeek-compatible reasoning models require reasoning_content on all
 			// assistant turns. Providers that allow placeholders only need it on
 			// tool-call turns.
@@ -3141,9 +3032,9 @@ export function convertMessages(
 				hasReasoningField = true;
 			}
 			// Tier 3: For providers that accept synthetic placeholders (Kimi, OpenRouter).
-			if (toolCalls.length > 0 && canUseSyntheticReasoningContent && !hasReasoningField) {
+			if (toolCalls.length > 0 && reasoningPlaceholder && !hasReasoningField) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				assistantMsg[reasoningField] = ".";
+				assistantMsg[reasoningField] = reasoningPlaceholder;
 				hasReasoningField = true;
 			}
 			let toolCallIdRewritten = false;
@@ -3233,23 +3124,44 @@ export function convertMessages(
 			}
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
-			// Batch consecutive tool results and collect all images
-			const imageBlocks: Array<ChatCompletionContentPartImage | ChatCompletionContentPartText> = [];
+			// Tool messages only carry text. Hoist media after the contiguous batch.
+			const mediaBlocks: ChatCompletionContentPart[] = [];
+			let hasAudioAttachments = false;
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
-
-				// Extract text and image content
-				const textResult = toolMsg.content
-					.filter(c => c.type === "text")
-					.map(c => (c as TextContent).text)
-					.join("\n");
-				const supportsImages = isOpenAICompletionsVisionSupported(model);
-				const hasImages = toolMsg.content.some(c => c.type === "image");
+				const textBlocks: string[] = [];
+				let hasImages = false;
+				for (const block of toolMsg.content) {
+					if (block.type === "text") {
+						textBlocks.push(block.text);
+					} else if (block.type === "audio") {
+						const part = convertCompletionsAudio(block, supportsAudio);
+						if (part.type === "input_audio") {
+							hasAudioAttachments = true;
+							mediaBlocks.push(part);
+							textBlocks.push("(audio attached in following user message)");
+						} else {
+							textBlocks.push(part.text);
+						}
+					} else if (block.type === "image") {
+						hasImages = true;
+						if (!supportsImages) continue;
+						if (isUnresolvedBlobRef(block.data) && !block.url) {
+							mediaBlocks.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
+						} else {
+							mediaBlocks.push({
+								type: "image_url",
+								image_url: {
+									url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
+								},
+							});
+						}
+					}
+				}
+				const textResult = textBlocks.join("\n");
 				const omittedImages = hasImages && !supportsImages;
-
-				// Always send tool result with text (or placeholder if only images)
 				const hasText = textResult.length > 0;
 				const remappedToolCallId = consumeToolCallId(toolMsg.toolCallId);
 				const resolvedToolCallId =
@@ -3261,38 +3173,23 @@ export function convertMessages(
 						: hasImages
 							? "(see attached image)"
 							: "";
+				const rawToolContent = toolResultContent.toWellFormed();
 				const toolResultMsg: OpenAICompletionsToolMessageParam = {
 					role: "tool",
-					content: toolResultContent.toWellFormed(),
+					content: compat.wrapToolResultJson
+						? wrapToolResultAsJson(rawToolContent, toolMsg.isError)
+						: rawToolContent,
 					tool_call_id: normalizeMistralToolId(resolvedToolCallId, compat.requiresMistralToolIds),
 				};
 				if (compat.requiresToolResultName && toolMsg.toolName) {
 					toolResultMsg.name = toolMsg.toolName;
 				}
 				params.push(toolResultMsg);
-
-				if (hasImages && supportsImages) {
-					for (const block of toolMsg.content) {
-						if (block.type === "image") {
-							if (isUnresolvedBlobRef(block.data) && !block.url) {
-								imageBlocks.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
-							} else {
-								imageBlocks.push({
-									type: "image_url",
-									image_url: {
-										url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
-									},
-								});
-							}
-						}
-					}
-				}
 			}
 
 			i = j - 1;
 
-			// After all consecutive tool results, add a single user message with all images
-			if (imageBlocks.length > 0) {
+			if (mediaBlocks.length > 0) {
 				if (compat.requiresAssistantAfterToolResult) {
 					params.push({
 						role: "assistant",
@@ -3305,9 +3202,11 @@ export function convertMessages(
 					content: [
 						{
 							type: "text",
-							text: "Attached image(s) from tool result:",
+							text: hasAudioAttachments
+								? "Attached media from tool result:"
+								: "Attached image(s) from tool result:",
 						},
-						...imageBlocks,
+						...mediaBlocks,
 					],
 				});
 				lastRole = "user";
@@ -3323,10 +3222,6 @@ export function convertMessages(
 					? "developer"
 					: "system"
 				: msg.role;
-	}
-
-	if (compat.neutralizeDeepseekSpecialTokens) {
-		neutralizeDeepseekSpecialTokensInParams(params);
 	}
 
 	return params;

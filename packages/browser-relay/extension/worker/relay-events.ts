@@ -8,11 +8,9 @@ import type {
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import { DownloadPairing } from "../download-pairing";
 import { onForeignFramesHidden } from "../foreign-frames";
+import { attachmentEnded } from "./attachments";
 import { broadcastRelayEvent } from "./relay";
 import { snapshot } from "./tabs";
-
-/** Tabs whose debugger detach the relay asked for, so their `detached` event says so. */
-export const relayInitiatedDetachTabs = new Set<number>();
 
 /** Pairs the downloads driven tabs' pages report with Chrome's download items. */
 const downloads = new DownloadPairing();
@@ -206,7 +204,7 @@ export function installRelayEvents(): void {
 	chrome.debugger.onDetach.addListener((source, reason) => {
 		if (source.tabId === undefined) return;
 		const tabId = source.tabId;
-		const relayInitiated = relayInitiatedDetachTabs.delete(tabId);
+		const relayInitiated = attachmentEnded(tabId);
 		// The relay's own detach is reported at once: it answers its detach RPC only after this event.
 		if (relayInitiated) {
 			broadcastRelayEvent({ t: "detached", tabId, reason, relayInitiated });

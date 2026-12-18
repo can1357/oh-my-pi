@@ -61,7 +61,7 @@ describe("MCP incremental connectServers", () => {
 
 	beforeEach(() => {
 		for (const key of ENV) delete Bun.env[key];
-		tmp = TempDir.createSync("@omp-mcp-incremental-");
+		tmp = TempDir.createSync("omp-mcp-incremental-");
 		workDir = tmp.path();
 		manager = new MCPManager(workDir);
 	});

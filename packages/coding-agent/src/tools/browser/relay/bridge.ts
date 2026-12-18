@@ -21,7 +21,6 @@
  * - real child session ids (OOPIFs, workers) — created by Chrome under the
  *   shared root session and passed through verbatim
  */
-import { createHash } from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
@@ -44,9 +43,11 @@ import type {
 	RelayRpcRequest,
 	RelayToExtMessage,
 	TabSnapshot,
+	TabWideSwitch,
 } from "./protocol";
 import {
 	CANCELLED_RELEASE_POINT,
+	DEBUGGER_ALREADY_ATTACHED,
 	DISCARDED_TABS_PROTOCOL_VERSION,
 	DOWNLOADS_PROTOCOL_VERSION,
 	EXTENSION_RELOAD_PROTOCOL_VERSION,
@@ -54,7 +55,9 @@ import {
 	isHiddenFrame,
 	isOlderOmpVersion,
 	isOmpVersion,
+	isTabWideSwitch,
 	OVERLAY_PROTOCOL_VERSION,
+	TAB_WIDE_SWITCHES,
 } from "./protocol";
 
 /** Transport-agnostic websocket surface the bridge writes to. */
@@ -80,17 +83,6 @@ interface CdpCommand {
  * - `disabled`: explicitly ran `Runtime.disable`; silenced until it re-enables.
  */
 type RuntimeState = "default" | "enabled" | "disabled";
-
-/**
- * CDP `{ enabled }` switches Chrome keeps per debugger session. Every relay session of a tab shares one attachment,
- * which outlives them, so the bridge keeps a switch on while any session asks for it and turns it off once none does.
- */
-const TAB_WIDE_SWITCHES = ["Page.setInterceptFileChooserDialog", "Emulation.setFocusEmulationEnabled"] as const;
-type TabWideSwitch = (typeof TAB_WIDE_SWITCHES)[number];
-
-function isTabWideSwitch(method: string): method is TabWideSwitch {
-	return (TAB_WIDE_SWITCHES as readonly string[]).includes(method);
-}
 
 interface SessionRef {
 	kind: "tab" | "page";
@@ -226,7 +218,7 @@ interface ExtInstance {
  */
 function instanceCode(instanceId: string, browserSession: string): string {
 	const identity = browserSession ? `${instanceId}/${browserSession}` : instanceId;
-	return createHash("sha256").update(identity).digest("base64url").slice(0, 8);
+	return Bun.SHA256.hash(identity, "base64url").slice(0, 8);
 }
 
 function tabKeyOf(extCode: string, tabId: number): string {
@@ -466,6 +458,7 @@ function overlayInputOf(method: string, params: Record<string, unknown> | undefi
 	const y = params?.y;
 	if (!kind || typeof x !== "number" || typeof y !== "number") return null;
 	if (x === CANCELLED_RELEASE_POINT && y === CANCELLED_RELEASE_POINT) return null;
+	if (kind === "move" && typeof params?.buttons === "number") return { kind, x, y, buttons: params.buttons };
 	if (kind !== "press") return { kind, x, y };
 	const button = isOverlayButton(params?.button) ? params.button : "none";
 	const clickCount = typeof params?.clickCount === "number" ? params.clickCount : 1;
@@ -1608,6 +1601,13 @@ export class RelayBridge {
 			await this.#handleBrowserCommand(conn, msg, tab);
 			return true;
 		}
+		// Sent raw, Chrome activates the tab's window, which on macOS takes the front from the user's app.
+		// Selecting the tab in its window is all omp needs of it (a front tab, e.g. for a folder upload).
+		if (msg.method === "Page.bringToFront") {
+			await this.#rpc({ op: "activateTab", tabId: tab.tabId }, inst);
+			this.#reply(conn, msg, {});
+			return true;
+		}
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {
 			tab.frontAtInput = Date.now() < this.#keepingFrontUntil ? null : this.#readFrontAtInput(this.#readFrontApp);
 		}
@@ -2006,10 +2006,10 @@ export class RelayBridge {
 				if (conn.autoAttach && created && !(await this.#ensureAttached(created)) && created.refusal) {
 					const refusal = created.refusal;
 					await this.#closeTab(createdKey, created.tabId, inst).catch(() => undefined);
-					// Chrome's text for a tab another debugger client holds: for one it just created, a client that takes
-					// every new tab.
-					const reason = /Another debugger is already attached/i.test(refusal)
-						? `${refusal.replace(/\.+$/, "")}. Something in this Chrome attaches a debugger to every new tab: an extension using chrome.debugger, a second copy of the omp extension included. Turn it off at chrome://extensions, or, when the user's session is not needed, open the tab in omp's own browser with app: "own"`
+					// Chrome's text for a tab the omp extension already debugs: another omp session's relay attached it
+					// first, through an extension build that predates sharing the attachment between relay links.
+					const reason = DEBUGGER_ALREADY_ATTACHED.test(refusal)
+						? `${refusal.replace(/\.+$/, "")}. The omp extension already debugs this tab for another omp session (a side panel chat or scheduled run), and the build Chrome runs predates sharing a tab between sessions. Reload the omp extension at chrome://extensions once those sessions are idle, or, when the user's session is not needed, open the tab in omp's own browser with app: "own"`
 						: refusal;
 					this.#replyError(conn, msg, `Chrome refused to attach to the new tab: ${reason}`);
 					return;

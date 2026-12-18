@@ -74,7 +74,7 @@ function buildProbe(): MemoryProbe {
 	let mnemopiChild: AgentSession | undefined;
 	return {
 		hindsightChild: async (parent, fact, query) => {
-			await using outboxDir = await TempDir.create("@memory-bridge-outbox-");
+			await using outboxDir = await TempDir.create("memory-bridge-outbox-");
 			const settings = Settings.isolated({
 				"memory.backend": "hindsight",
 				"hindsight.apiUrl": "http://hindsight.invalid",

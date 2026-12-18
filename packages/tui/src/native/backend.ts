@@ -34,16 +34,15 @@ import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-p
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
-import type { UiNode } from "../node";
+import { isModalOverlay, type UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
-import { stringifyTspJson } from "./apc";
 import { nativeStylesheets } from "./stylesheets";
 import { type WidgetContext, widgetContext, widgetFor } from "../term/widgets";
 // The widgets register with their painters.
 import "../term/painters";
 import type { NativeClock, TspConnection } from "./connection";
-import { Reconciler } from "./reconcile";
+import { Reconciler, stringifyTspOp } from "./reconcile";
 
 /** How long the oldest unacknowledged frame may wait before the credits reset. */
 export const STALLED_ACK_MS = 5000;
@@ -69,6 +68,8 @@ export interface NativeBackendOptions {
 	/** Surface id. Default `s:<n>`, unique in the process. */
 	readonly id?: string;
 	readonly mode?: TspOpen["mode"];
+	/** A `screen` surface the terminal draws in place of the live inline one ({@link TspOpen.inline}). */
+	readonly inline?: boolean;
 	readonly title?: string;
 	readonly role?: string;
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
@@ -155,6 +156,8 @@ function toUiEvent(
 			return { type: "undo", key };
 		case "send":
 			return { type: "send", key, text: event.text };
+		case "hold":
+			return { type: "hold", key, held: event.key, on: event.on };
 		case "focus":
 			return { type: "focus", key };
 		default:
@@ -218,6 +221,11 @@ export class NativeBackend {
 	/** Describe again the settled block holding `node` (see {@link Host.redescribe}). */
 	redescribe(node: UiNode): void {
 		this.#reconciler?.redescribe(node);
+	}
+
+	/** `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#reconciler?.renew();
 	}
 
 	/** Open (or adopt) the surface on `connection` and send the first frame. */
@@ -323,6 +331,7 @@ export class NativeBackend {
 			...(this.#options.title === undefined ? {} : { title: this.#options.title }),
 			...(this.#options.role === undefined ? {} : { role: this.#options.role }),
 			...(adopt ? { adopt: true } : {}),
+			...(this.#options.inline ? { inline: true } : {}),
 		};
 		this.#openedAfter = this.#seq;
 		this.#opened = true;
@@ -423,7 +432,7 @@ export class NativeBackend {
 		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
 		let end = start;
 		for (; end < ops.length; end++) {
-			const json = pending.overflow?.json ?? stringifyTspJson(ops[end]!);
+			const json = pending.overflow?.json ?? stringifyTspOp(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
 			// A wire op is indivisible; send an oversized op by itself.
@@ -580,10 +589,16 @@ export class NativeBackend {
 			case "features":
 			case "visible":
 			case "checkout":
+			case "audio-endpoints":
+			case "live-levels":
+			case "live-ended":
 				return;
 		}
-		if (event.sf !== this.id) return;
-		const resolved = this.#reconciler!.resolve(event);
+		if (event.sf !== this.id || this.#options.active?.() === false) return;
+		const reconciler = this.#reconciler!;
+		// An outside action can rebuild a keyed row before its click arrives in the same read.
+		if (reconciler.awaitsRebind(event.id)) this.flush();
+		const resolved = reconciler.resolve(event);
 		if (!resolved) {
 			logger.debug("TSP: event for an unknown node", { ev: event.ev, id: event.id });
 			return;
@@ -605,7 +620,6 @@ export class NativeBackend {
 			)
 				return;
 		}
-		const reconciler = this.#reconciler!;
 		const ui = toUiEvent(event, keypathOf(path), item => reconciler.itemKey(event.id, item));
 		// Every node event is the user's doing (a click, a toggle, an edit of a controlled field): it
 		// shows once a frame echoes it. Held behind stalled credits, the clicked control stays on
@@ -624,11 +638,7 @@ export class NativeBackend {
 			if (!handled && ui.type === "focus") {
 				// A pointer focus request can arrive after a modal took the keys.
 				// Sheets without a modal barrier (e.g. docked prefs) still yield focus.
-				const modal = this.#focusPath().findLast(node => {
-					if (node.kind !== "overlay") return false;
-					const props = node.props();
-					return "modal" in props && props.modal === true && !props.hidden;
-				});
+				const modal = this.#focusPath().findLast(isModalOverlay);
 				if (!modal || path.includes(modal)) this.#surface.focus(path.at(-1)!);
 			}
 			if (!handled && ui.type === "action")

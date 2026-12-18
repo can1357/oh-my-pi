@@ -27,7 +27,7 @@ It covers runtime behavior as implemented today, including precedence, invalid-d
 Task agents normalize into `AgentDefinition` (`src/task/types.ts`):
 
 - required `name`, `description`, and `systemPrompt`
-- optional `tools`, `spawns`, prioritized `model` list, `thinkingLevel`, `output`, `blocking`, `structured`, `autoloadSkills`, `skills`, `readSummarize`, `memory`, `prewalk`, `advisor`
+- optional `tools`, `spawns`, `mcp`, prioritized `model` list, `thinkingLevel`, `output`, `blocking`, `structured`, `autoloadSkills`, `skills`, `readSummarize`, `memory`, `prewalk`, `advisor`
 - `source`: `"bundled" | "user" | "project"` (extension agents are tagged with their extension root's project/user level)
 - optional `filePath`
 
@@ -37,6 +37,7 @@ Parsing comes from frontmatter via `parseAgentFields()` (`src/discovery/helpers.
 - `main` and `sub` are reserved names (checked after trimming and lowercasing); definitions using them are invalid
 - `tools` accepts CSV or array; legacy tool aliases are normalized and mixed arrays retain their string entries. Omitted or YAML-null `tools` selects the default built-in toolset. Any other declaration with no tool names (including `tools: []`, empty CSV, or malformed scalar/array values) selects no built-ins. Structured children still receive the required `yield` tool; MCP, extension, and custom tools remain additive.
 - `spawns` accepts `*`, CSV, or array
+- `mcp` selects the MCP servers (names as configured in `mcp.json`) the subagent sees: omitted, `*` or `true` = every server its spawner sees; `none`, `false` or `[]` = none; otherwise a CSV or array of server names. Any other value, including YAML-null (an empty `mcp:`), grants no server. It is separate from `tools`, which never governs MCP tools. Out-of-scope servers are absent entirely: no tools, server instructions, `mcp://`/`skill://` resources, or Cursor resource frames. The scope only narrows down the spawn tree (a child sees the intersection of its own `mcp` and every ancestor's), persists in `session_init` for cold revival, and a scoped session never runs its own MCP discovery. Names matching no known server log a warning at spawn. Bundled agents declare no `mcp`, so they inherit every server unless restricted. The settings-only record `task.agentMcp` (agent name → the same values) replaces an agent's frontmatter `mcp:` without unpacking it, e.g. `task.agentMcp: { scout: none, reviewer: [github] }`; agents without an entry keep their frontmatter, and the spawner's scope still narrows the result.
 - backward-compat behavior: if `spawns` missing but `tools` includes `task`, `spawns` becomes `*`
 - `output` is passed through as opaque schema data
 - `memory: false` cuts the subagent off from the memory bank, so a reviewer does not recall the implementer's notes or save its verdict back into them — `runSubprocess` applies `memory.backend: off` and `autolearn.enabled: false` on the child's isolated settings: no `<memories>` recall or memory instructions, no memory tools, `learn`, or `manage_skill`, and no auto-learn capture. Revived subagents keep it. When absent, the child inherits the parent's memory settings.
@@ -102,6 +103,8 @@ Type `^` in the composer to choose a model from the same scope and ranking as th
 On submit, each first-mentioned model receives a branch-local pseudonym (`m1`, `m2`, …). The user message carries `<model agent="m1" name="Display Name"/>`; the task description lists its provider/model selector. `task`, eval `agent()`, and `workpool()` accept that pseudonym as their `agent`. These agents use the bundled general-purpose task template, not a specialist template, and are intended only for requests explicitly naming the tagged model.
 
 Tagging a model never rewrites the model-facing `task` description mid-session: the description lists the pseudonyms baked into the current base prompt, and later tags arrive as a hidden `session-agents` system notice on the next user turn. The notice rides the same channel as the eval-prelude and tool-roster deltas, so the provider cache prefix stays byte-stable. The next base-prompt rebuild absorbs the live set into the description.
+
+A tagged model is never swapped for another. When it is no longer available, or its provider has no usable credentials (an expired sign-in, for example), spawning its pseudonym fails with a message naming the model and the `/login` that restores it; the agent does not run on the session's model instead. A `task.agentModelOverrides` entry, a per-call `model` or a `before_subagent_spawn` reroute that replaces the selector lifts the pin.
 
 Pseudonyms survive `/resume`; rewinding before a model's first mention frees its number. Repeating a selector reuses its pseudonym. Unknown selectors remain literal, as do mentions in `!`/`$` local-execution drafts. Tokens require whitespace boundaries: autocomplete adds the trailing space. When two models share a display name in one draft, the second remains a literal selector to avoid ambiguous expansion.
 
@@ -346,7 +349,7 @@ Runtime output schema precedence is:
 2. agent frontmatter `output`
 3. parent session `outputSchema`
 
-The task item's optional `schemaMode` overrides the parent session mode; the default is `permissive`.
+The task item's optional `schemaMode` overrides the parent session mode, which it defaults to (`permissive` unless the session is strict).
 
 These schemas apply only to structured runs. With `task.structured` off (the default), task spawns get no output schema and no `yield` tool and return their final assistant message, except for agents whose definition sets `structured: true`; those resolve the agent `output`, then the parent session schema, because the task item's `outputSchema` is not exposed. Eval `agent()` and workpool spawns are always structured.
 

@@ -6,14 +6,12 @@ import type {
 	Context,
 	CursorExecHandlers,
 	Effort,
-	ImageContent,
 	Message,
 	Model,
 	ServiceTier,
 	SimpleStreamOptions,
 	Static,
 	streamSimple,
-	TextContent,
 	Tool,
 	ToolCallProviderMetadata,
 	ToolChoice,
@@ -21,13 +19,21 @@ import type {
 	ToolResultMessage,
 	ToolResultProviderMetadata,
 	TSchema,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+
+/** The request an assistant message answers, for a hook that turns something the model wrote into an action. */
+export interface AssistantMessageRequest {
+	/** The model that wrote the message. */
+	readonly model: Model;
+	/** The in-band dialect the request was rewritten into, if any. */
+	readonly dialect?: Dialect;
+}
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
-import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
+import type { WireTools } from "./wire-tools";
 import type { AgentTelemetryConfig } from "./telemetry";
 
 /** Stream function - can return sync or Promise for async config lookup */
@@ -101,6 +107,13 @@ export interface AgentTurnEndContext {
 	additionalMessages?: AgentMessage[];
 	/** True when the current tool-loop batch is continuing without yielding to post-turn steering. */
 	willContinue: boolean;
+	/**
+	 * True when the next request is the rest of this turn rather than a new one: the forced call of a
+	 * soft tool requirement, the continuation of a tool call cut at the output limit, the request after
+	 * a `pause_turn` reply (with or without tool calls that ran), or the nudge after a tool call leaked
+	 * as text. The agent loop always sends it; absent is equivalent to `false`.
+	 */
+	continuesTurn?: boolean;
 	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
 	unresolvedToolCallIds?: string[];
 }
@@ -356,17 +369,19 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 
 	/**
-	 * Optional transform applied to the final provider context after conversion,
-	 * normalization, and append-only context handling, but before telemetry capture
-	 * and provider send.
+	 * Optional transform applied to the final provider context after conversion
+	 * and normalization, but before telemetry capture and provider send.
 	 */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
 
-	/** A fork's owner-worded tool descriptions; see {@link InheritedToolDescriptions}. */
-	inheritedToolDescriptions?: InheritedToolDescriptions;
+	/**
+	 * The committed tool head for `model`, or undefined to normalize the live tools. A request
+	 * sends these specs, dialect and intent mode verbatim; see {@link WireTools}.
+	 */
+	getWireTools?: (model: Model) => WireTools | undefined;
 
 	/**
 	 * Resolves the API key or resolver for the current model before each LLM call.
@@ -541,6 +556,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	beforeModelCall?: AgentBeforeModelCall;
 
 	/**
+	 * Called once per provider request, immediately before the stream function is invoked: after
+	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
+	 * actually dispatched. `context` is the provider context the request is built from.
+	 */
+	onModelCallDispatch?: (context: Context) => void;
+
+	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
 	 * being requested. Authoritative when set: its return value (including
 	 * `undefined` = native tool calling) replaces the static {@link dialect}.
@@ -558,15 +580,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * owned dialect; native tool calling never fabricates results in text.
 	 */
 	abortOnFabricatedToolResult?: boolean;
-	/**
-	 * Append-only context mode — stabilizes system prompt + tool spec bytes
-	 * across turns so provider prefix caches hit at maximum rate.
-	 *
-	 * When set, the loop reads messages from the append-only log (stable
-	 * byte prefix) and caches system prompt + tools. Tools exclude per-turn
-	 * `i` intent fields.
-	 */
-	appendOnlyContext?: AppendOnlyContextManager;
 
 	/**
 	 * Inspect assistant streaming events before they are published to the outer agent event stream.
@@ -700,9 +713,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Used for inline macro expansion: rewriting `@[[runtime.name(args)]]` tokens
 	 * to host-computed values before anything downstream consumes the message.
 	 * Runs at most once per assistant message; must not throw (a throw would abort
-	 * the turn).
+	 * the turn). `request` is the request the message answers.
 	 */
-	transformAssistantMessage?: (message: AssistantMessage, signal?: AbortSignal) => Promise<void> | void;
+	transformAssistantMessage?: (
+		message: AssistantMessage,
+		signal: AbortSignal | undefined,
+		request: AssistantMessageRequest,
+	) => Promise<void> | void;
 
 	/**
 	 * Declares that {@link transformAssistantMessage} never rewrites or removes a
@@ -777,6 +794,15 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
+	/**
+	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
+	 * `detachTools`) just before the hard abort signal, so a tool that can move
+	 * its work into a background job knows the interrupt asked it to keep
+	 * running rather than stop. The two signals land in the same tick, so a
+	 * tool MUST read this to decide; it cannot rely on which one it observed
+	 * first.
+	 */
+	detachSignal?: AbortSignal;
 	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected
@@ -905,7 +931,7 @@ export interface BeforeToolCallResult {
  */
 export interface AfterToolCallResult {
 	/** If provided, replaces the tool result content array in full. */
-	content?: (TextContent | ImageContent)[];
+	content?: UserContentBlock[];
 	/** If provided, replaces the tool result details payload in full. */
 	details?: unknown;
 	/** If provided, replaces the provider-native result metadata in full. */
@@ -998,8 +1024,8 @@ export interface AgentState {
 }
 
 export interface AgentToolResult<T = any, _TInput = unknown> {
-	// Content blocks supporting text and images
-	content: (TextContent | ImageContent)[];
+	// Content blocks supporting text, images, audio, and video references
+	content: UserContentBlock[];
 	// Details to be displayed in a UI or logged
 	details?: T;
 	// Marks a non-throwing failure (e.g. an aggregator catching per-entry errors).
@@ -1239,6 +1265,9 @@ export interface AgentTool<
 	 * approving the call can record them. Omit it (or return `undefined`) and the call prompts by tier.
 	 */
 	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
+
+	/** Paths the call names (including move destinations), shown as locations on an approval card. */
+	approvalTargets?: (args: unknown) => readonly string[];
 
 	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.

@@ -20,7 +20,7 @@ import {
 	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
@@ -32,7 +32,7 @@ import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../tools/output-meta";
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
@@ -40,6 +40,13 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import {
+	hasShellJobTransport,
+	shellJobController,
+	type ShellJobLaunch,
+	type PublishedShellJob,
+	type ShellJobAdmission,
+} from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
@@ -80,6 +87,8 @@ export interface BashExecutorOptions {
 	 * with a positive `timeout`.
 	 */
 	deadline?: ShellDeadline;
+	/** Publish units left by an embedded-shell command before returning its root status. */
+	backgroundJobs?: ShellJobLaunch;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -125,8 +134,8 @@ export interface BashExecutorOptions {
 	streams?: PipeStreams;
 	/**
 	 * Receives the embedded shell's live trace of the command (omp-shell's
-	 * `RunTrace` snapshot) every {@link TRACE_POLL_MS} while it changed, and
-	 * once more after the run settles. The PTY path never calls it.
+	 * `RunTrace` snapshot) while it changed, at the cadence of {@link pollRunTrace},
+	 * and once more after the run settles. The PTY path never calls it.
 	 */
 	onTrace?: (trace: ShellTrace) => void;
 	/**
@@ -178,6 +187,7 @@ export interface BashPtyOptions {
 
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
+	backgroundJobs?: readonly PublishedShellJob[];
 	exitCode: number | undefined;
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
@@ -228,15 +238,74 @@ const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
 const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-/** Cadence of the `onTrace` poll while an embedded run is in flight. */
+/** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
+/** Ceiling of the `onTrace` cadence; a live card still presents the native run between snapshots. */
+const TRACE_POLL_MAX_MS = 1_000;
+/** Idle time after a forwarded snapshot per unit of the time it took: keeps a growing trace near a 10% duty cycle. */
+const TRACE_POLL_IDLE_RATIO = 9;
 /** Distinguishes embedded shell runs that share an enclosing tool call ID. */
 let touchStepSeq = 0;
 
+interface TraceFrame {
+	snapshot: ShellTrace;
+	/** Absolute journal index of history[0]; a single revision can produce multiple entries. */
+	historyStart: number;
+}
+
+function traceIndex(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Validate just the changed records, then assemble a complete frame without mutating earlier frames. */
+function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): TraceFrame | undefined {
+	const update: unknown = JSON.parse(trace.snapshotSince(previous?.snapshot.seq ?? 0));
+	if (!isRecord(update)) return;
+	const { snapshot, historyStart, historyKeep, unitIndices } = update;
+	if (!isRecord(snapshot) || !traceIndex(historyStart) || !traceIndex(historyKeep)) return;
+	if (unitIndices !== null) {
+		if (!previous || !Array.isArray(unitIndices)) return;
+		snapshot.script = previous.snapshot.script;
+	}
+	if (!isShellTrace(snapshot) || !snapshot.history) return;
+
+	if (unitIndices !== null && previous) {
+		if (unitIndices.length !== snapshot.units.length) return;
+		const units = snapshot.units.length ? previous.snapshot.units.slice() : previous.snapshot.units;
+		for (let i = 0; i < snapshot.units.length; i++) {
+			const index: unknown = unitIndices[i];
+			if (!traceIndex(index) || index > units.length) return;
+			units[index] = snapshot.units[i]!;
+		}
+		snapshot.units = units;
+	}
+
+	if (historyKeep) {
+		const history = previous?.snapshot.history;
+		if (!previous || !history) return;
+		const start = historyStart - previous.historyStart;
+		if (start < 0 || start + historyKeep > history.length) return;
+		// The native journal can evict from the front and coalesce more output
+		// into the last entry. Only the interval between those edits survives.
+		if (historyKeep === history.length) {
+			snapshot.history = snapshot.history.length ? history.concat(snapshot.history) : history;
+		} else {
+			const retained = history.slice(start, start + historyKeep);
+			retained.push(...snapshot.history);
+			snapshot.history = retained;
+		}
+	}
+	return { snapshot, historyStart };
+}
+
 /**
- * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
- * forwards each changed snapshot, bound to the run so a card presents the
- * run itself; `stop()` takes the final one.
+ * Polls `trace` while the run is in flight and forwards each changed snapshot,
+ * bound to the run so a card presents the run itself; `stop()` takes the final one.
+ *
+ * Only changed units and journal records cross napi, but consumers can still
+ * redact and publish the whole frame. Wait {@link TRACE_POLL_IDLE_RATIO} times
+ * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}.
+ * When the trace is unchanged, double the interval up to the same ceiling.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -244,28 +313,52 @@ let touchStepSeq = 0;
  */
 function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { stop: () => ShellTrace | undefined } {
 	let last = -1;
-	let latest: ShellTrace | undefined;
+	let latest: TraceFrame | undefined;
 	let warned = false;
-	const poll = () => {
-		const version = trace.version();
-		if (version === last) return;
+	const forward = (version: number, final = false): void => {
 		last = version;
-		const snapshot: unknown = JSON.parse(trace.snapshot());
-		if (!isShellTrace(snapshot)) {
+		let frame: TraceFrame | undefined;
+		if (final) {
+			const snapshot: unknown = JSON.parse(trace.snapshot());
+			if (isShellTrace(snapshot)) frame = { snapshot, historyStart: 0 };
+		} else {
+			frame = readTraceFrame(trace, latest);
+		}
+		if (!frame) {
 			if (!warned) logger.warn("Native shell returned an invalid execution trace", { version });
 			warned = true;
 			return;
 		}
-		latest = snapshot;
-		attachShellTrace(latest, trace);
-		onTrace(latest);
+		// Native events can land between the revision probe and serialization.
+		last = frame.snapshot.seq;
+		latest = frame;
+		attachShellTrace(frame.snapshot, trace);
+		onTrace(frame.snapshot);
 	};
-	const timer = setInterval(poll, TRACE_POLL_MS);
+	let delay = TRACE_POLL_MS;
+	let timer: NodeJS.Timeout;
+	const poll = (): void => {
+		let started: number | undefined;
+		try {
+			const version = trace.version();
+			if (version !== last) {
+				started = performance.now();
+				forward(version);
+			}
+		} finally {
+			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
+			delay = Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
+			timer = setTimeout(poll, delay);
+		}
+	};
+	timer = setTimeout(poll, delay);
 	return {
 		stop: () => {
-			clearInterval(timer);
-			poll();
-			return latest;
+			clearTimeout(timer);
+			const version = trace.version();
+			// A rejected live update must not suppress the authoritative final snapshot.
+			if (version !== latest?.snapshot.seq) forward(version, true);
+			return latest?.snapshot;
 		},
 	};
 }
@@ -405,6 +498,11 @@ export async function drainAbortedShells(agentSessionKey: string | undefined): P
 
 /** Keeps `shell` alive while it has live background jobs; whether it had any. */
 async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: string): Promise<boolean> {
+	// Observed jobs have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
+	// still needs the old retention path if one of those left an external behind.
+	const onlyObserved = () =>
+		hasShellJobTransport(shell) && !shell.heldProcesses().some(proc => proc.job === undefined);
+	if (onlyObserved()) return false;
 	let live: number;
 	try {
 		live = await shell.liveBackgroundJobCount();
@@ -417,7 +515,7 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 		void shell
 			.liveBackgroundJobCount()
 			.then(remaining => {
-				if (remaining > 0) return;
+				if (remaining > 0 && !onlyObserved()) return;
 				clearInterval(interval);
 				retainedShells.delete(shell);
 			})
@@ -866,7 +964,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
 		sanitizeOutput: options?.sanitizeOutput,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 		chunkThrottleMs: onChunk || onPreview ? (options?.chunkThrottleMs ?? 50) : 0,
@@ -971,10 +1069,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 	// A fork's run settled: carry what it set into the session's shell, and keep
 	// the fork alive while background jobs it started run (dropping it kills them).
+	const launch = options?.useUserShell ? undefined : options?.backgroundJobs;
+	const controller = launch && shellJobController(launch.manager);
+	let admission: ShellJobAdmission | undefined;
+	let published: PublishedShellJob[] | undefined;
 	const settleFork = async (): Promise<{ fork?: ShellForkOutcome }> => {
 		if (!sessionBusy) return {};
 		const carried = busyShell?.adopt(executionShell) ?? false;
-		const jobs = await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
+		const jobs = launch ? !!published?.length : await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
 		return { fork: { carried, jobs } };
 	};
 	const userSignal = options?.signal;
@@ -1079,11 +1181,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
+		if (controller && launch) {
+			admission = controller.admit(executionShell, launch);
+		}
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
 				cwd: commandCwd,
 				env: runEnv,
+				observeJobs: admission !== undefined,
+				jobLimit: admission?.jobLimit,
 				timeoutMs: nativeTimeoutMs,
 				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
@@ -1112,6 +1219,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
 			const cleanupPromise = abortShell();
+			if (controller && admission) {
+				const held = admission;
+				admission = undefined;
+				void runPromise
+					.then(
+						result => controller.discard(executionShell, result.jobs),
+						() => {},
+					)
+					.finally(() => held.release());
+			}
 			if (shellSession) {
 				unsettled = { run: runPromise, cleanup: cleanupPromise };
 			} else {
@@ -1142,6 +1259,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutTimer = undefined;
 		}
 
+		if (controller && launch && admission && winner.result.jobs.length > 0) {
+			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
+			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
+		}
 		// Handle timeout
 		if (winner.result.timedOut) {
 			const annotation = formatTimeoutNotice(options?.timeout || undefined);
@@ -1206,6 +1327,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
+			...(published && { backgroundJobs: published }),
 			workingDir: winner.result.workingDir,
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
@@ -1220,6 +1342,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		resetSession = true;
 		throw err;
 	} finally {
+		admission?.release();
 		settleTrace();
 		await sink.dispose();
 		touchRoute?.close();

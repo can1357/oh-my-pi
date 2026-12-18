@@ -68,8 +68,9 @@ function bashSession(tools: readonly Tool[], overrides: Partial<ToolSession> = {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionId: () => cwd,
+		backgroundLifecycle: "interactive",
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+		settings: Settings.isolated(),
 		toolCommands,
 		isToolActive: name => name === "bash",
 		...overrides,
@@ -90,8 +91,6 @@ function agentContext(): AgentToolContext {
 
 /** Auto-background threshold of the verdict-hold tests: long enough for the shell to reach `propose`. */
 const HOLD_THRESHOLD_MS = 500;
-/** Timeout of a test whose body disposes an IsolatedDaemon: bun's default 5 s, and what dispose() may take. */
-const DISPOSING_TEST_TIMEOUT_MS = 5_000 + IsolatedDaemon.DISPOSE_TIMEOUT_MS;
 
 /**
  * Resolve `verdict` once the proposal was asked and the auto-background threshold has passed. Real time:
@@ -103,8 +102,8 @@ async function answerPastThreshold(asked: Promise<void>, verdict: PromiseWithRes
 	verdict.resolve();
 }
 
-async function run(tool: BashTool, command: string, context?: AgentToolContext) {
-	const result = await tool.execute("bash-tool-commands", { command }, undefined, undefined, context);
+async function run(tool: BashTool, command: string, context?: AgentToolContext, timeout?: number) {
+	const result = await tool.execute("bash-tool-commands", { command, timeout }, undefined, undefined, context);
 	const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 	return { result, text };
 }
@@ -149,7 +148,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 				await daemon.dispose();
 			}
 		},
-		DISPOSING_TEST_TIMEOUT_MS,
+		IsolatedDaemon.DISPOSING_TEST_TIMEOUT_MS,
 	);
 
 	it(
@@ -183,7 +182,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 				await daemon.dispose();
 			}
 		},
-		DISPOSING_TEST_TIMEOUT_MS,
+		IsolatedDaemon.DISPOSING_TEST_TIMEOUT_MS,
 	);
 
 	it("records mounted commands and their parsed arguments in invocation order", async () => {
@@ -247,13 +246,40 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 
 	it("prints a tool's usage for --help without executing it", async () => {
 		const executed: unknown[] = [];
-		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --help");
+		const { result, text } = await run(
+			new BashTool(bashSession([flagTool("fake", executed)])),
+			"fake --flag v --help",
+		);
 
 		expect(text).toContain("--flag");
 		expect(executed).toEqual([]);
 		expect(result.details?.toolCommands).toEqual([
 			expect.objectContaining({ tool: "fake", mode: "help", exitCode: 0 }),
 		]);
+	});
+
+	it("resolves paths from the shell directory after cd unless a tool cwd was supplied", async () => {
+		const reader: Tool = {
+			name: "reader",
+			label: "Reader",
+			description: "Reads a file relative to its working directory.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", "x-omp-path": "cwd" }, path: { type: "string" } },
+				required: ["path"],
+			},
+			async execute(_id, args) {
+				const { cwd: base, path: file } = args as { cwd?: string; path: string };
+				return { content: [{ type: "text", text: await Bun.file(path.resolve(base ?? cwd, file)).text() }] };
+			},
+		};
+		await Bun.write(path.join(cwd, "input.txt"), "session directory\n");
+		await Bun.write(path.join(cwd, "subdir", "input.txt"), "shell directory\n");
+		const bash = new BashTool(bashSession([reader]));
+		const implicit = await run(bash, "cd subdir && reader --path input.txt");
+		expect(implicit.text).toContain("shell directory");
+		const explicit = await run(bash, `cd subdir && reader --cwd '${cwd}' --path input.txt`);
+		expect(explicit.text).toContain("session directory");
 	});
 
 	it("attaches a tool's image to the bash result and saves it to a linked file", async () => {
@@ -298,6 +324,36 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(executed).toEqual([{ flag: "v" }]);
 	});
 
+	it("keeps a background job's tool commands after its call returned, where they never prompt", async () => {
+		const prompts: (string | undefined)[] = [];
+		const tool: AgentTool<typeof flagSchema> = {
+			...flagTool("fake"),
+			async execute(_id, args, _signal, _update, context) {
+				prompts.push(context?.approvalUnavailable);
+				return { content: [{ type: "text", text: `fake:${args.flag}` }] };
+			},
+		};
+		const bash = new BashTool(bashSession([tool]));
+		const out = path.join(cwd, "job-out");
+		const go = path.join(cwd, "go");
+
+		const { text } = await run(
+			bash,
+			`fake --flag live; { while [ ! -e '${go}' ]; do sleep 0.01; done; fake --flag job > '${out}' 2>&1; echo "s=$?" >> '${out}'; } &`,
+			agentContext(),
+		);
+		expect(text).toContain("fake:live");
+		await fs.writeFile(go, "");
+		await waitFor(
+			async () => (await Bun.file(out).exists()) && (await Bun.file(out).text()).includes("s="),
+			"the background job's tool command",
+			5_000,
+		);
+
+		expect(await Bun.file(out).text()).toBe("fake:job\ns=0\n");
+		expect(prompts).toEqual([undefined, expect.stringContaining("background job")]);
+	});
+
 	it("refuses pty for a line naming a tool command before running anything", async () => {
 		const executed: unknown[] = [];
 		const tool = new BashTool(bashSession([flagTool("fake", executed)]));
@@ -309,6 +365,17 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 
 		expect(executed).toEqual([]);
 		expect(await Bun.file(marker).exists()).toBe(false);
+	});
+
+	it.each([
+		{ kind: "service", params: { name: "svc" } },
+		{ kind: "pty", params: { pty: true } },
+	])("refuses o2ctl in a $kind, whose shell has no o2ctl", async ({ params }) => {
+		const tool = new BashTool(bashSession([]));
+
+		await expect(
+			tool.execute("bash-tool-commands-o2ctl", { command: "sleep 0; o2ctl services list", ...params }),
+		).rejects.toThrow("runs only in the embedded shell");
 	});
 
 	it("keeps a tool-command line on the embedded engine when the client advertises a terminal", async () => {
@@ -329,7 +396,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		await Bun.write(shellPath, "");
 		const tool = new BashTool(
 			bashSession([flagTool("fake")], {
-				settings: Settings.isolated({ "bash.autoBackground.enabled": false, shellPath }),
+				settings: Settings.isolated({ shellPath }),
 				getClientBridge: () => bridge,
 			}),
 		);
@@ -350,7 +417,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		let proposals = 0;
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
+				settings: Settings.isolated(),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => {
 					proposals++;
@@ -361,7 +428,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			}),
 		);
 		try {
-			const pending = run(tool, "propose my-plan", agentContext());
+			const pending = run(tool, "propose my-plan", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
 			// The user answers well after the threshold; real time, since the native shell runs the line.
 			await answerPastThreshold(asked.promise, verdict);
 			const { result, text } = await pending;
@@ -379,7 +446,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const asked = Promise.withResolvers<void>();
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
+				settings: Settings.isolated(),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => {
 					asked.resolve();
@@ -389,7 +456,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			}),
 		);
 		try {
-			const pending = run(tool, "propose my-plan && echo decided", agentContext());
+			const pending = run(tool, "propose my-plan && echo decided", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
 			await answerPastThreshold(asked.promise, verdict);
 			const { result, text } = await pending;
 			expect(result.details?.async).toBeUndefined();
@@ -428,13 +495,13 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const manager = new AsyncJobManager({});
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				settings: Settings.isolated(),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => ({ content: [{ type: "text", text: `approved ${title}` }] }),
 			}),
 		);
 		try {
-			const { result } = await run(tool, "propose my-plan && sleep 1", agentContext());
+			const { result } = await run(tool, "propose my-plan && sleep 0.5", agentContext(), 1.2);
 			expect(result.details?.async?.state).toBe("running");
 			await manager.waitForAll();
 		} finally {
@@ -458,6 +525,13 @@ describe.skipIf(process.platform === "win32")("tool commands in eval sh()", () =
 		expect(executed).toEqual([{ flag: "v" }]);
 		expect(statuses).toContainEqual(expect.objectContaining({ op: "fake", mode: "execute", code: 0 }));
 	});
+
+	it("serves o2ctl like the bash tool does", async () => {
+		const result = await runEvalShell({ command: "o2ctl help" }, { session: bashSession([]) });
+
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("o2ctl services list");
+	});
 });
 
 describe("eval sh() bash interceptor (#20033)", () => {
@@ -466,7 +540,7 @@ describe("eval sh() bash interceptor (#20033)", () => {
 	});
 	function interceptedSession(enabled: boolean): ToolSession {
 		return bashSession([], {
-			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": enabled }),
+			settings: Settings.isolated({ "bashInterceptor.enabled": enabled }),
 			getToolContext: () => ({ toolNames: ["bash", "read"] }) as unknown as AgentToolContext,
 		});
 	}

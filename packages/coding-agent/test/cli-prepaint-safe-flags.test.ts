@@ -8,9 +8,10 @@ test.each([
 	[["-e", "empty.ts", "--no-session"], true],
 	[["--extension", "./ext/index.ts"], true],
 	[["--extension=empty.ts"], true],
+	[["--append-system-prompt", "You are running inside Tern.", "--no-session"], true],
 	[["-e", "empty.ts", "-p", "hello"], false],
 	[["--model", "gpt-5"], false],
-])("prepaint evaluates flags independently of extension paths (#20158): %j", (argv, safe) => {
+])("prepaint evaluates flags independently of value-flag values (#20158): %j", (argv, safe) => {
 	expect(scanPrepaintArgv(argv).safe).toBe(safe);
 });
 
@@ -33,7 +34,7 @@ test.each([
 	["settings via PI_CONFIG_FILES", "startup:\n  quiet: true\n", true, false],
 	["missing overlay", undefined, false, false],
 ])("honors overlay policy before painting: %s", async (_case, yaml, fromEnv, safe) => {
-	using dir = TempDir.createSync("@omp-prepaint-");
+	using dir = TempDir.createSync("omp-prepaint-");
 	const overlay = dir.join("overlay.yml");
 	if (yaml !== undefined) await Bun.write(overlay, yaml);
 	const previous = process.env.PI_CONFIG_FILES;

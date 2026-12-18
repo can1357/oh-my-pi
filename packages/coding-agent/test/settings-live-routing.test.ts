@@ -59,7 +59,7 @@ describe("live routing config files", () => {
 	beforeEach(() => {
 		state = beginSettingsTest();
 		delete process.env.PI_CONFIG_FILES;
-		tempDir = TempDir.createSync("@pi-live-routing-");
+		tempDir = TempDir.createSync("pi-live-routing-");
 	});
 
 	afterEach(async () => {

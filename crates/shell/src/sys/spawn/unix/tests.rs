@@ -51,7 +51,7 @@ impl Wake for Unpark {
 	}
 }
 
-fn wait(p: &mut Box<dyn ExtProc>) -> ExitStatus {
+pub(super) fn wait(p: &mut Box<dyn ExtProc>) -> ExitStatus {
 	let waker = Waker::from(Arc::new(Unpark(thread::current())));
 	let mut cx = Context::from_waker(&waker);
 	let deadline = Instant::now() + LONG;
@@ -83,7 +83,7 @@ fn sh(script: &str) -> Vec<BString> {
 }
 
 /// Spec with null stdio, cwd `/`, the process umask, nothing ignored.
-fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec) -> SpawnSpec<'a> {
+pub(super) fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec) -> SpawnSpec<'a> {
 	SpawnSpec {
 		path: argv[0].as_bstr(),
 		argv,
@@ -103,7 +103,7 @@ fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec) -> SpawnS
 	}
 }
 
-const NEW: PgroupSpec = PgroupSpec::New(JobId(1));
+pub(super) const NEW: PgroupSpec = PgroupSpec::New(JobId(1));
 
 fn spawner(sessions: Sessions, grace: Duration) -> NativeSpawner {
 	NativeSpawner::new(SpawnConfig { grace, sessions, ..SpawnConfig::default() })
@@ -133,7 +133,7 @@ fn live_group(pgid: i32) -> Vec<proc::ProcInfo> {
 /// An engine-side file without an OS handle: a byte source, a capture, or a
 /// sink whose reader is gone.
 #[derive(Clone, Default)]
-struct MemFile {
+pub(super) struct MemFile {
 	input:    Arc<Mutex<(Vec<u8>, usize)>>,
 	output:   Arc<Mutex<Vec<u8>>>,
 	broken:   bool,
@@ -146,12 +146,12 @@ struct MemFile {
 
 impl MemFile {
 	/// A read end like the engine's `<( )` pipe end.
-	fn reader(data: &[u8]) -> Self {
+	pub(super) fn reader(data: &[u8]) -> Self {
 		Self { no_write: true, ..Self::feed(data) }
 	}
 
 	/// A write end like the engine's `>( )` pipe end.
-	fn writer() -> Self {
+	pub(super) fn writer() -> Self {
 		Self { no_read: true, ..Self::default() }
 	}
 
@@ -163,11 +163,11 @@ impl MemFile {
 		Self { broken: true, ..Self::default() }
 	}
 
-	fn captured(&self) -> Vec<u8> {
+	pub(super) fn captured(&self) -> Vec<u8> {
 		self.output.lock().clone()
 	}
 
-	fn boxed(&self) -> StdioSpec {
+	pub(super) fn boxed(&self) -> StdioSpec {
 		StdioSpec::File(Box::new(self.clone()))
 	}
 }
@@ -410,6 +410,49 @@ fn redirections_left_to_the_process_do_not_hold_the_spawn() {
 	assert_eq!(said.trim(), p.pid().to_string(), "the program's own pid");
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 	std::fs::remove_file(&fifo).unwrap();
+}
+
+/// Once raising is enabled, every spawn path makes the program the
+/// out-of-memory killer's first pick; the host keeps its own score.
+#[cfg(target_os = "linux")]
+#[test]
+fn spawned_programs_are_the_oom_killers_first_pick() {
+	let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+	omp_builtins::oom::enable();
+	let out = temp_path("oom-score");
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	// Raised before the exec: the program reads its own.
+	let script = format!("read score < /proc/self/oom_score_adj; echo $score > {}", out.display());
+	let a = sh(&script);
+	let mut forked = spec(&a, &env, NEW);
+	forked.umask = if forked.umask == 0o077 { 0o027 } else { 0o077 };
+	let mut redirected = spec(&a, &env, NEW);
+	redirected.redirs = Some(ChildRedirs {
+		list:      vec![child_open(&[2], std::path::Path::new("/dev/null"), WRITE)],
+		exec_diag: BString::from("test: /bin/sh: "),
+	});
+	for (what, sp, measured) in [
+		("plain", spec(&a, &env, NEW), false),
+		("another umask", forked, false),
+		("fork with redirections", redirected, false),
+		("measured", spec(&a, &env, NEW), true),
+	] {
+		let mut p = if measured {
+			s.spawn_measured(sp)
+		} else {
+			s.spawn(sp)
+		}
+		.unwrap();
+		assert_eq!(wait(&mut p), ExitStatus::Exited(0), "{what}");
+		assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "1000", "{what}");
+	}
+	std::fs::remove_file(&out).unwrap();
+	assert_eq!(
+		std::fs::read_to_string("/proc/self/oom_score_adj").unwrap(),
+		own,
+		"the host's own score"
+	);
 }
 
 /// A redirection or exec the process fails reports as bash's child does:
@@ -717,7 +760,7 @@ fn dropped_detached_external_runs_on_and_is_no_leftover() {
 	let s = spawner(Sessions::Detach, Duration::from_millis(100));
 	let a = argv(&["/bin/sleep", "30"]);
 	let mut detached = spec(&a, &env, NEW);
-	detached.lineage = crate::bash::Lineage { label: 7, detached: true };
+	detached.lineage = crate::bash::Lineage { label: 7, detached: true, unit: None };
 	let p = s.spawn(detached).unwrap();
 	let pid = p.pid() as i32;
 	assert!(s.leftovers().unwrap().is_empty(), "a detached external is no leak");
@@ -742,7 +785,7 @@ fn output_written_after_the_extproc_is_dropped_still_arrives() {
 	let a = sh("/bin/sleep 0.3; echo late");
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
-	sp.lineage = crate::bash::Lineage { label: 0, detached: true };
+	sp.lineage = crate::bash::Lineage { label: 0, detached: true, unit: None };
 	drop(s.spawn(sp).unwrap());
 	let waker = Waker::from(Arc::new(Unpark(thread::current())));
 	let cx = Context::from_waker(&waker);
@@ -1495,6 +1538,7 @@ fn parked_spawner(grace: Duration) -> NativeSpawner {
 		sessions: Sessions::Inherit,
 		exits: crate::sys::Exits::Park,
 		umask: None,
+		warm_python: false,
 	})
 }
 

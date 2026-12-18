@@ -48,7 +48,7 @@ beforeEach(() => {
 	resetSettingsForTest();
 	// Close any leaked default Mnemopi instance so its SQLite handle doesn't lock temp DBs on Windows.
 	resetMemoryForTests();
-	tmp = TempDir.createSync("@memory-tools-");
+	tmp = TempDir.createSync("memory-tools-");
 	originalAgentDir = getAgentDir();
 	setAgentDir(tmp.join("agent"));
 });
@@ -298,7 +298,10 @@ describe("Hindsight memory tools", () => {
 	it("persists a multi-item call to the outbox without the API, then flushes it as one retainBatch", async () => {
 		const { spy } = spyRetainBatch();
 		const retainSpy = vi.spyOn(HindsightApi.prototype, "retain").mockResolvedValue({} as never);
-		const state = registerState({ retainTags: ["project:pi"] });
+		const state = registerState({
+			retainTags: ["project:pi"],
+			config: { conversationTags: ["source:chat", "harness:omp"] },
+		});
 
 		const result = await retain(hindsightSession(), [
 			{ content: "fact one" },

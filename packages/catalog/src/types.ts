@@ -58,10 +58,12 @@ export const RUNNER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"stencil-systemone",
 	"openai-images",
 	"openrouter-images",
 	"xai-tts",
 	"openai-speech",
+	"xiaomi-tts",
 	"openai-embeddings",
 	"openrouter-rerank",
 	"openrouter-video",
@@ -78,10 +80,12 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"workers-ai-systemone": "judge",
 	"liquid-systemone": "judge",
 	"nace-systemone": "judge",
+	"stencil-systemone": "judge",
 	"openai-images": "image",
 	"openrouter-images": "image",
 	"xai-tts": "tts",
 	"openai-speech": "tts",
+	"xiaomi-tts": "tts",
 	"openai-embeddings": "embedding",
 	"openrouter-rerank": "rerank",
 	"openrouter-video": "video",
@@ -108,6 +112,7 @@ export const IMAGE_GENERATION_APIS = [
 	"openai-responses",
 	"openai-codex-responses",
 	"factory-droid-agent",
+	"antigravity-acp",
 ] as const;
 export type ImageGenerationApi = (typeof IMAGE_GENERATION_APIS)[number];
 
@@ -150,7 +155,7 @@ export interface ThinkingConfig {
 	/** Provider-specific transport used to encode the selected effort. */
 	mode: ThinkingControlMode;
 	/**
-	 * Supported user-facing efforts, ordered least → most intensive. Never
+	 * Supported depths, least → most intensive, then any opt-in mode. Never
 	 * empty: a reasoning model without a controllable effort surface carries
 	 * `thinking: undefined` instead of an empty list.
 	 */
@@ -307,6 +312,12 @@ export interface Usage {
 	 * token, and on transcripts recorded before the frame was read.
 	 */
 	aiuMissing?: boolean;
+	/**
+	 * Set when the provider finished without reporting token counts: the counts, `totalTokens` and `cost` are
+	 * unknown, not zero. `contextTokens` and `credits` may still be reported. Absent on calls that failed before
+	 * producing or billing anything.
+	 */
+	tokensMissing?: boolean;
 	cost: {
 		input: number;
 		output: number;
@@ -618,6 +629,8 @@ export interface OpenAICompat {
 	strictResponsesPairing?: boolean;
 	/** Whether the Responses API accepts the `detail: "original"` image hint. Default: true for OpenAI, Azure OpenAI, and Codex; false for other hosts. Explicit overrides win. */
 	supportsImageDetailOriginal?: boolean;
+	/** Whether the Responses API accepts the native `video_read` tool and `input_video_reference` user inputs. Default: rule-detected (`true` for GPT-6.3 Astra on Responses APIs). */
+	supportsVideoRead?: boolean;
 	/**
 	 * Whether the Responses endpoint accepts `configuration_update` input items
 	 * that change `reasoning.effort` mid-conversation while the request-level
@@ -635,10 +648,15 @@ export interface OpenAICompat {
 	 * next request boundary.
 	 */
 	supportsSteering?: boolean;
+	/**
+	 * Whether system prompts go out as leading `developer` input items instead of
+	 * the top-level `instructions` field, which GPT-6.2 and later never
+	 * prompt-cache. Default: rule-detected (`true` for GPT-6.2+ on any host).
+	 * Set `false` for proxies that reject `developer` items.
+	 */
+	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
-	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
-	stripDeepseekSpecialTokens?: boolean;
 	/**
 	 * Break DeepSeek chat-template special tokens (`<｜…｜>`, `｜DSML｜`) quoted in outgoing
 	 * message text, so the encoder neither rejects them (V4.1's image-placeholder
@@ -667,6 +685,8 @@ export interface OpenAICompat {
 	nativeKimiK3Reasoning?: boolean;
 	/** GLM-5.2 accepts Z.ai's `reasoning_effort` dialect alongside binary thinking. */
 	zaiReasoningEffortDialect?: boolean;
+	/** Send `thinking.clear_thinking: false` so Z.ai keeps earlier assistant reasoning in context. */
+	zaiPreservedThinking?: boolean;
 	/** Clamp the requested max output tokens to the model's advertised ceiling. */
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
@@ -1093,13 +1113,19 @@ export interface ResolvedOpenAISharedCompat {
 	 */
 	foldUserAfterToolResult: boolean;
 	/**
+	 * Pre-wrap tool result text in a JSON object string (`{"output":…}` /
+	 * `{"error":…}`). Rule-owned: OpenRouter translates raw string tool outputs
+	 * into Gemini's `functionResponse.response` Struct with a loose parser that
+	 * extracts `{…}`, `}…{`, JSONL, and `k: "v"` fragments and drops surrounding text.
+	 */
+	wrapToolResultJson: boolean;
+	/**
 	 * Replay each call of a multi-call assistant turn as its own assistant
 	 * message followed by its result. Rule-owned: vLLM's Llama 3 chat templates
 	 * reject an assistant message with more than one tool call.
 	 */
 	splitToolCalls: boolean;
 	requiresAssistantContentForToolCalls: boolean;
-	stripDeepseekSpecialTokens: boolean;
 	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 	/** See {@link OpenAICompat.streamRevision}. */
 	streamRevision?: OpenAICompat["streamRevision"];
@@ -1183,7 +1209,6 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresToolResultName"
 			| "requiresAssistantAfterToolResult"
 			| "requiresAssistantContentForToolCalls"
-			| "stripDeepseekSpecialTokens"
 			| "stripThinkingHistory"
 			| "streamMarkupHealingPattern"
 			| "reasoningDeltasMayBeCumulative"
@@ -1211,8 +1236,10 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "thinkingKeep"
 			| "strictResponsesPairing"
 			| "supportsImageDetailOriginal"
+			| "supportsVideoRead"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
+			| "uncachedInstructions"
 			| "stripImageInput"
 			| "whenThinking"
 		>
@@ -1240,6 +1267,8 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsLongPromptCacheRetention: boolean;
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
+	/** Whether the Responses endpoint accepts the native `video_read` tool and `input_video_reference` user inputs. */
+	supportsVideoRead?: boolean;
 	supportsObfuscationOptOut: boolean;
 	/**
 	 * Whether `reasoning.context: "all_turns"` (full cross-turn reasoning
@@ -1261,10 +1290,18 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsSteering: boolean;
 	/**
 	 * Whether the model never prompt-caches the top-level `instructions` field,
-	 * so system prompts must ride as leading `developer` input items on every
-	 * host. Rule-owned: GPT-6.2 (openai/codex#62312).
+	 * so system prompts ride as leading `developer` input items on every host.
+	 * Rule-owned: GPT-6.2 and later (openai/codex#62312); a host that rejects
+	 * `developer` items opts out in its provider rules or `models.yml` compat.
 	 */
 	uncachedInstructions: boolean;
+	/**
+	 * Whether the model accepts developer-role `additional_tools` input items, which make tools
+	 * callable from their position in the conversation. Lets a request add tools mid-conversation
+	 * while top-level `tools` stays byte-stable. Rule-owned: GPT-5.4 and later; used on official
+	 * endpoints only.
+	 */
+	supportsAdditionalTools: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1460,6 +1497,13 @@ export interface GoogleCompat {
 	base64SkipThoughtSignature?: boolean;
 	/** Whether multimodal (non-text) functionResponse parts are accepted (Gemini 3+). */
 	multimodalFunctionResponse?: boolean;
+	/**
+	 * Accepts `toolConfig.functionCallingConfig.streamFunctionCallArguments` (Vertex,
+	 * Gemini 3+), so a call's arguments can stream as `partialArgs` instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
+	 */
+	streamFunctionCallArguments?: boolean;
 	/** Stream-watchdog first-event timeout in ms; 0 disables it. */
 	streamFirstEventTimeoutMs?: number;
 	/** Stream-watchdog idle-timeout floor in ms. */
@@ -1493,6 +1537,7 @@ export type ResolvedGoogleCompat = Required<
 		| "supportsSamplingParams"
 		| "samplingParameters"
 		| "base64SkipThoughtSignature"
+		| "streamFunctionCallArguments"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
 	>
@@ -1502,6 +1547,7 @@ export type ResolvedGoogleCompat = Required<
 	supportsSamplingParams?: boolean;
 	samplingParameters?: readonly SamplingParameterName[];
 	base64SkipThoughtSignature?: boolean;
+	streamFunctionCallArguments?: boolean;
 	maxImageDimension?: number;
 	maxImagePayloadBytes?: number;
 };
@@ -1512,10 +1558,25 @@ export interface OllamaCompat {
 	stripThinkingHistory?: boolean;
 	/** See {@link BedrockCompat.supportsSamplingParams}. */
 	supportsSamplingParams?: boolean;
+	/** See {@link OpenAICompat.streamMarkupHealingPattern}. Default: `thinking`. */
+	streamMarkupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 }
 
 export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
-	Pick<OllamaCompat, "supportsSamplingParams">;
+	Pick<OllamaCompat, "supportsSamplingParams" | "streamMarkupHealingPattern">;
+
+/** Gemini Interactions API compatibility resolved by the catalog. */
+export interface GoogleInteractionsCompat {
+	/**
+	 * Accepts `generation_config.stream_function_call_arguments` (v1beta, Gemini 3+),
+	 * so a call's arguments can stream as `arguments_delta` chunks instead of the
+	 * stream going silent until the whole call is generated. Sent only when the
+	 * caller opts in (`StreamOptions.streamFunctionCallArguments`).
+	 */
+	streamFunctionCallArguments?: boolean;
+}
+
+export type ResolvedGoogleInteractionsCompat = Required<GoogleInteractionsCompat>;
 
 /** Sparse, user-authored compat overrides for a given API (models.json / config vocabulary). */
 export type CompatConfigOf<TApi extends Api> = TApi extends
@@ -1524,6 +1585,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 	| "openai-responses"
 	| "azure-openai-responses"
 	| "openai-codex-responses"
+	| "openai-images"
 	? OpenAICompat
 	: TApi extends "anthropic-messages"
 		? AnthropicCompat
@@ -1533,28 +1595,35 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 				? DevinCompat
 				: TApi extends "google-generative-ai" | "google-vertex"
 					? GoogleCompat
-					: TApi extends "ollama-chat"
-						? OllamaCompat
-						: undefined;
+					: TApi extends "google-interactions"
+						? GoogleInteractionsCompat
+						: TApi extends "ollama-chat"
+							? OllamaCompat
+							: undefined;
 
 /** Resolved compat for a given API: complete record, materialized once by `buildModel`. */
 export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 	? ResolvedOpenRouterCompat
 	: TApi extends "openai-completions"
 		? ResolvedOpenAICompat
-		: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
-			? ResolvedOpenAIResponsesCompat
-			: TApi extends "anthropic-messages"
-				? ResolvedAnthropicCompat
-				: TApi extends "bedrock-converse-stream"
-					? ResolvedBedrockCompat
-					: TApi extends "devin-agent"
-						? ResolvedDevinCompat
-						: TApi extends "google-generative-ai" | "google-vertex"
-							? ResolvedGoogleCompat
-							: TApi extends "ollama-chat"
-								? ResolvedOllamaCompat
-								: undefined;
+		: // Image rows carry compat only when they configure `extraBody`.
+			TApi extends "openai-images"
+			? ResolvedOpenAICompat | undefined
+			: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
+				? ResolvedOpenAIResponsesCompat
+				: TApi extends "anthropic-messages"
+					? ResolvedAnthropicCompat
+					: TApi extends "bedrock-converse-stream"
+						? ResolvedBedrockCompat
+						: TApi extends "devin-agent"
+							? ResolvedDevinCompat
+							: TApi extends "google-generative-ai" | "google-vertex"
+								? ResolvedGoogleCompat
+								: TApi extends "google-interactions"
+									? ResolvedGoogleInteractionsCompat
+									: TApi extends "ollama-chat"
+										? ResolvedOllamaCompat
+										: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name
@@ -1792,7 +1861,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
@@ -1942,8 +2011,15 @@ export interface Model<TApi extends Api = Api> {
 	transport?: "pi-native";
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
-	/** Codex Responses Lite transport: send the lite marker and carry instructions/tools as input items (mirrors codex-rs `use_responses_lite`). */
+	/**
+	 * Codex discovery's `use_responses_lite` (codex-rs sends Responses Lite for these models).
+	 * Informational: omp's turns and compaction both use full Responses unless `PI_CODEX_RESPONSES_LITE` opts in.
+	 */
 	useResponsesLite?: boolean;
+	/** Explicit Codex `supported_reasoning_levels` evidence. Absent lists defer to the bundled policy. */
+	supportsPersistentThinking?: boolean;
+	/** Codex turn budget for a user-selected persistent turn, in seconds. */
+	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
 	/**
 	 * Service-tier ids the provider advertises for this model (Codex discovery
 	 * `service_tiers[].id`, or an OpenAI-compatible `/v1/models` row's

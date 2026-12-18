@@ -173,7 +173,7 @@ describe("AgentActivityIndex", () => {
 	});
 
 	it("normalizes transcript responses and paired tool calls without duplicating terminal rows", async () => {
-		using tempDir = TempDir.createSync("@activity-index-");
+		using tempDir = TempDir.createSync("activity-index-");
 		const sessionFile = await transcript(
 			tempDir,
 			answer("response-1", 1_000, "Reviewed the parser\nand found one issue."),
@@ -211,7 +211,7 @@ describe("AgentActivityIndex", () => {
 	});
 
 	it("tails appended JSONL incrementally and scopes rows by agent subtree", async () => {
-		using tempDir = TempDir.createSync("@activity-index-tail-");
+		using tempDir = TempDir.createSync("activity-index-tail-");
 		const parentFile = tempDir.join("parent.jsonl");
 		const childFile = tempDir.join("child.jsonl");
 		await Bun.write(parentFile, `${answer("p1", 1_000, "Parent result")}\n`);
@@ -249,7 +249,7 @@ describe("AgentActivityIndex", () => {
 	});
 
 	it("bounds retained rows and drops terminal tool mappings after eviction", async () => {
-		using tempDir = TempDir.createSync("@activity-index-bound-");
+		using tempDir = TempDir.createSync("activity-index-bound-");
 		const sessionFile = tempDir.join("worker.jsonl");
 		const lines: string[] = [];
 		for (let index = 0; index < 300; index++) {
@@ -500,7 +500,7 @@ describe("AgentActivityIndex", () => {
 	});
 
 	it("retains the newest rows when one sync ingests a large backlog", async () => {
-		using tempDir = TempDir.createSync("@activity-index-backlog-");
+		using tempDir = TempDir.createSync("activity-index-backlog-");
 		const sessionFile = tempDir.join("worker.jsonl");
 		const lines = Array.from({ length: 1_000 }, (_, index) =>
 			messageEntry(`r${index}`, 1_000 + index, { role: "assistant", content: `answer ${index}` }),
@@ -515,7 +515,7 @@ describe("AgentActivityIndex", () => {
 	});
 
 	it.each([false, true])("keeps the first appended answer after a user-only tail (remote=%s)", async remote => {
-		using tmp = TempDir.createSync("@omp-activity-tail-");
+		using tmp = TempDir.createSync("omp-activity-tail-");
 		const user = messageEntry("u1", 1_000, { role: "user", content: "Do the task" });
 		const initial = `${user}\n`;
 		const appended = `${answer("a1", 2_000, `${" \n".repeat(5_000)}Visible answer`)}\n`;

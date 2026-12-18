@@ -2,7 +2,6 @@ import { afterEach, describe, expect, onTestFinished, setSystemTime, spyOn, test
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import * as catalog from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -102,11 +101,11 @@ function freeCount(browser: ModelBrowserState): number {
 	return visibleCount(browser);
 }
 
-/** The compact preview of the selected model, as text. */
-function previewText(browser: ModelBrowserState): string {
+/** The selected model's preview as text. */
+function previewText(browser: ModelBrowserState, mode: "compact" | "full" = "compact"): string {
 	const item = browser.selected();
 	if (!item) return "";
-	return Bun.stripANSI(printRows(() => modelPreview(browser, item, "compact", undefined), 160).join("\n"));
+	return Bun.stripANSI(printRows(() => modelPreview(browser, item, mode, undefined), 160).join("\n"));
 }
 
 /** Headless ranking of `models` for `query`, as selectors. */
@@ -251,13 +250,11 @@ describe("ModelBrowser search ranking", () => {
 		expect(row).not.toContain(model.id);
 	});
 
-	test("searching a connected account name finds its model rather than the same ID on another provider", () => {
-		const name = "Example Cloud subscription";
-		spyOn(authRules, "providerConnectedName").mockImplementation(key => (key === "example-cloud" ? name : undefined));
-		const browser = makeBrowser([makeModel("example-key/example-v4"), makeModel("example-cloud/example-v4")]);
-		browser.setQuery(name);
+	test("searching a provider display name finds its model rather than the same ID on another provider", () => {
+		const browser = makeBrowser([makeModel("google/example-v4"), makeModel("google-ai-ultra/example-v4")]);
+		browser.setQuery("Google AI Ultra");
 		expect(browser.visible.flatMap(row => (isSeparator(row) ? [] : [row.selector]))).toEqual([
-			"example-cloud/example-v4",
+			"google-ai-ultra/example-v4",
 		]);
 	});
 
@@ -428,6 +425,9 @@ describe("ModelBrowser native model metadata", () => {
 		});
 		expect(detailLine([metered])).toContain("$1.25/10 per M");
 		expect(detailLine([makeModel("subscription/included", { pricingStatus: "included" })])).toContain(" · included");
+		// A plan's list price is shown struck through, never as the price paid.
+		const pass = makeModel("pass/included", { cost: LIST_PRICE, pricingStatus: "included" });
+		expect(detailLine([pass])).toContain("$̶1̶.̶2̶5̶/̶1̶0̶ per M (included)");
 		expect(detailLine([makeModel("fixture/unpriced", { pricingStatus: "unknown" })])).toContain(" · pricing unknown");
 
 		const browser = makeBrowser([makeModel("cursor/default", { pricingStatus: "variable" })]);
@@ -439,6 +439,22 @@ describe("ModelBrowser native model metadata", () => {
 		expect(renderLines(browser, 160).at(-1)).toContain("price varies");
 		// A router priced per request is not free, so the `free` filter skips it.
 		expect(freeCount(browser)).toBe(0);
+	});
+
+	test("shows unpriced Cursor snapshots as unknown and keeps them out of free search", () => {
+		const cursor = { api: "cursor-agent", baseUrl: "https://api2.cursor.sh" } satisfies Partial<ModelSpec>;
+		const unpriced = makeModel("cursor/gpt-6-astra", cursor);
+		delete unpriced.pricingStatus; // A cached row saved before the catalog declared this state.
+		const browser = makeBrowser([unpriced]);
+		expect(firstRow(browser, 160)).toContain("unknown");
+		expect(renderLines(browser, 160).at(-1)).toContain("pricing unknown");
+		const fullPreview = previewText(browser, "full");
+		expect(fullPreview).toContain("pricing unknown");
+		expect(fullPreview).not.toContain("per M");
+		expect(freeCount(browser)).toBe(0);
+
+		const metered = makeModel("cursor/deepseek-v41-flash-1017-high", cursor);
+		expect(firstRow(makeBrowser([metered]), 160)).toContain("$0.3/1.2");
 	});
 
 	test("shows the rate card in force, not the one current when the row was built", () => {
@@ -603,19 +619,19 @@ describe("Factory Droid credits", () => {
 		try {
 			at(startsAt - 1000);
 			const both = search([charged(), freed()]);
-			expect(both()).toContain("factory-droid/kilo");
-			expect(both()).not.toContain("factory-droid/mango");
+			expect(both()).toContain("Factory Droid/kilo");
+			expect(both()).not.toContain("Factory Droid/mango");
 			at(startsAt);
-			expect(both()).not.toContain("factory-droid/kilo");
+			expect(both()).not.toContain("Factory Droid/kilo");
 			at(endsAt);
-			expect(both()).toContain("factory-droid/mango");
+			expect(both()).toContain("Factory Droid/mango");
 
 			// The only dated card belongs to a row the query never showed.
 			at(endsAt - 1000);
 			const hidden = search([freed()]);
-			expect(hidden()).not.toContain("factory-droid/mango");
+			expect(hidden()).not.toContain("Factory Droid/mango");
 			at(endsAt);
-			expect(hidden()).toContain("factory-droid/mango");
+			expect(hidden()).toContain("Factory Droid/mango");
 		} finally {
 			setSystemTime();
 		}
@@ -669,8 +685,9 @@ describe("serviceTierFor", () => {
 			makeModel("openai-codex/gpt-6-astra", { api: "openai-codex-responses", reasoning: true, serviceTiers });
 
 		expect(tierFor(openai, firstParty)).toBe("ultrafast");
-		// Codex realizes it only when discovery advertises it, so the browser must not label a dropped tier.
-		expect(tierFor(openai, codex())).toBeUndefined();
+		// Codex sends Ultrafast only when discovery advertises it; the selection degrades to Fast otherwise.
+		expect(tierFor(openai, codex())).toBe("priority");
+		expect(tierFor(openai, codex(["priority"]))).toBe("priority");
 		expect(tierFor(openai, codex(["ultrafast"]))).toBe("ultrafast");
 		expect(tierFor(openai, anthropic)).toBeUndefined();
 		// Anthropic realizes priority through fast mode, so no served tier is ever recorded for it.

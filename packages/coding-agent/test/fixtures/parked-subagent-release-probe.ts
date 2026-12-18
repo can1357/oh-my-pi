@@ -107,7 +107,6 @@ async function runKeptAliveSubagent(workspace: TempDir): Promise<{ release(): vo
 			authStorage,
 			modelRegistry,
 			settings: quietWorkerSettings({
-				"async.enabled": false,
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
 				...(offline ? { "models.offline": true } : {}),
@@ -132,7 +131,7 @@ async function runKeptAliveSubagent(workspace: TempDir): Promise<{ release(): vo
 	};
 }
 
-const workspace = await TempDir.create("@omp-parked-release-");
+const workspace = await TempDir.create("omp-parked-release-");
 const home = workspace.join("home");
 // Keep project discovery under the isolated home, including on Windows.
 await fs.mkdir(path.join(home, "work"), { recursive: true });

@@ -47,7 +47,7 @@ import {
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 // The guest writes its replica under getConfigRootDir(): keep it out of the real ~/.omp.
-const homeDir = TempDir.createSync("@pi-collab-transcript-rewrite-home-");
+const homeDir = TempDir.createSync("pi-collab-transcript-rewrite-home-");
 const authStorage = createInMemoryAuthStorage();
 let modelRegistry: ModelRegistry;
 let model: Model;
@@ -75,7 +75,7 @@ afterAll(async () => {
 /** Start a host and join it from a real guest; returns the guest. */
 async function joinedGuest(): Promise<CollabGuestLink> {
 	const host = await startHost(hostContext({ sessionManager: SessionManager.inMemory() }));
-	const dir = TempDir.createSync("@pi-collab-transcript-rewrite-guest-");
+	const dir = TempDir.createSync("pi-collab-transcript-rewrite-guest-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 	const session = new AgentSession({ agent, sessionManager: manager, settings: Settings.isolated(), modelRegistry });
@@ -129,7 +129,7 @@ function appendToolTurn(manager: SessionManager, tag: string, output: string): v
 
 /** A subagent session with a tool turn and a long final answer: four viewer blocks. */
 function answeredSession(): { dir: TempDir; sessionFile: string; manager: SessionManager } {
-	const dir = TempDir.createSync("@pi-collab-transcript-rewrite-sub-");
+	const dir = TempDir.createSync("pi-collab-transcript-rewrite-sub-");
 	const manager = SessionManager.create(dir.path(), dir.join("sessions"));
 	appendToolTurn(manager, "first", "a".repeat(100));
 	manager.appendMessage(createAssistantMessage(`done ${"d".repeat(400)}`));
@@ -203,7 +203,7 @@ async function viewersAcross(
 
 describe("collab guest transcript viewer", () => {
 	it("shows every record after a prune rewrites the transcript under the viewer's cursor", async () => {
-		const dir = TempDir.createSync("@pi-collab-transcript-rewrite-sub-");
+		const dir = TempDir.createSync("pi-collab-transcript-rewrite-sub-");
 		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
 		defer(async () => {
 			await manager.close();
@@ -305,7 +305,7 @@ function answerRecord(id: string, timestamp: number, text: string): string {
 
 describe("collab guest activity index", () => {
 	it("drops the old rows when another file replaces a transcript that ends inside a record it read", async () => {
-		const dir = TempDir.createSync("@pi-collab-transcript-rewrite-sub-");
+		const dir = TempDir.createSync("pi-collab-transcript-rewrite-sub-");
 		defer(() => dir.remove().catch(() => {}));
 		const sessionFile = dir.join("session.jsonl");
 		// Long enough for the index to read a 256 KiB tail, and ending inside a record still being written.
@@ -347,7 +347,7 @@ describe("collab guest activity index", () => {
 
 /** A host serving `text` as a subagent's transcript, and a wire-speaking guest joined to it. */
 async function servedTranscript(text: string): Promise<{ guest: RawGuest; agentId: string; sessionFile: string }> {
-	const dir = TempDir.createSync("@pi-collab-transcript-served-");
+	const dir = TempDir.createSync("pi-collab-transcript-served-");
 	defer(() => dir.remove().catch(() => {}));
 	const sessionFile = dir.join("session.jsonl");
 	await Bun.write(sessionFile, text);

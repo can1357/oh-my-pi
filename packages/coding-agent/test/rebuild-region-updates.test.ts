@@ -61,7 +61,7 @@ describe("in-place transcript rebuild", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-rebuild-region-");
+		tempDir = TempDir.createSync("pi-rebuild-region-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);

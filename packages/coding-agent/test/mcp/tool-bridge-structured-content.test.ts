@@ -161,7 +161,7 @@ describe("MCP bridge structuredContent", () => {
 	});
 
 	it("keeps oversized structured data available to eval without duplicating it in the session JSONL", async () => {
-		await using session = await spillSession("@mcp-structured-spill-", {
+		await using session = await spillSession("mcp-structured-spill-", {
 			"tools.artifactSpillThreshold": 512,
 			"tools.artifactTailBytes": 1,
 			"tools.artifactTailLines": 10,
@@ -219,7 +219,7 @@ describe("MCP bridge structuredContent", () => {
 	});
 
 	it("persists unspilled MCP data and spilled non-MCP detail collisions", async () => {
-		await using session = await spillSession("@mcp-structured-boundaries-", {
+		await using session = await spillSession("mcp-structured-boundaries-", {
 			"tools.artifactSpillThreshold": 1,
 			"tools.artifactHeadBytes": 0,
 			"tools.artifactTailBytes": 1,
@@ -317,7 +317,7 @@ describe("MCP bridge binary media", () => {
 	const png = Buffer.from("fake png").toString("base64");
 
 	it("keeps an embedded image inline and saves other blobs and audio as files the agent can open", async () => {
-		using dir = TempDir.createSync("@mcp-media-");
+		using dir = TempDir.createSync("mcp-media-");
 		const ctx = { sessionManager: { getArtifactsDir: () => dir.path() } } as unknown as CustomToolContext;
 		const result = await toolFor({
 			content: [

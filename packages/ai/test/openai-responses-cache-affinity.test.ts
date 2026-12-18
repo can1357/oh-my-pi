@@ -329,6 +329,36 @@ describe("openai-responses cache affinity", () => {
 		expect(body.prompt_cache_key).toBe(cacheKey);
 	});
 
+	it("routes a fork with a long parent id under the main request's session header and cache key", async () => {
+		const parentSessionId = "a".repeat(80);
+		const main = await capture({ sessionId: parentSessionId });
+		const side = await capture({ sessionId: "side", parentSessionId, promptCacheKey: parentSessionId });
+		expect(side.body.prompt_cache_key).toBe(main.body.prompt_cache_key);
+		expect(side.headers.get("session-id")).toBe(main.headers.get("session-id"));
+		expect(side.headers.get("thread-id")).toBe("side");
+	});
+
+	it("routes a fork by its parent even when both requests use an explicit cache key", async () => {
+		const promptCacheKey = "shared-prefix";
+		const main = await capture({ sessionId: "main", promptCacheKey });
+		const side = await capture({ sessionId: "side", parentSessionId: "main", promptCacheKey }, { via: "simple" });
+		expect(side.body.prompt_cache_key).toBe(promptCacheKey);
+		expect(side.headers.get("session-id")).toBe(main.headers.get("session-id"));
+		expect(side.headers.get("thread-id")).toBe("side");
+		expect(side.headers.get("x-client-request-id")).toBe("side");
+	});
+
+	it("keeps a fork on its own route when caching is disabled", async () => {
+		const { headers, body } = await capture({
+			sessionId: "side",
+			parentSessionId: "main",
+			promptCacheKey: "main",
+			cacheRetention: "none",
+		});
+		expect(headers.get("session-id")).toBe("side");
+		expect(body).not.toHaveProperty("prompt_cache_key");
+	});
+
 	it("forwards textVerbosity through streamSimple to the text config", async () => {
 		const { body } = await capture({ textVerbosity: "low" }, { via: "simple" });
 
@@ -354,6 +384,12 @@ describe("openai-responses cache affinity", () => {
 			expect(body.reasoning).toBeUndefined();
 		}
 		expect(options).toEqual(snapshot);
+	});
+
+	it("routes OpenRouter side requests by the parent session_id", async () => {
+		const { body } = await capture({ sessionId: "main:side:1", parentSessionId: "main" }, { model: openRouterModel });
+
+		expect(body.session_id).toBe("main");
 	});
 
 	it("sets OpenRouter Responses session_id in the body instead of routing headers", async () => {

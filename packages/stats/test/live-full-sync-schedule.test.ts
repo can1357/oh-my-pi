@@ -5,7 +5,7 @@ import { StatsLive } from "@oh-my-pi/omp-stats/live";
 import type { LiveStatus } from "@oh-my-pi/omp-stats/shared-types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-live-schedule-");
+installStatsTestIsolation("pi-stats-live-schedule-");
 
 afterEach(() => {
 	vi.useRealTimers();

@@ -31,10 +31,11 @@ import {
 	resolveSearchResultPath,
 	searchPathTier,
 } from "../path-utils";
-import { searchApprovalCacheTargets } from "../search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "../search-approval-targets";
 import { cfgFindVerifyModel } from "../settings";
 import { toolResult } from "../tool-result";
-import { type CascadeResult, runCascade } from "./cascade";
+import { Semaphore } from "../../task/parallel";
+import { type CascadeResult, PARALLEL, runCascade } from "./cascade";
 import { rankedHeat } from "./passages";
 import { resolveSearchRoot } from "./tree";
 
@@ -50,6 +51,12 @@ export type FindToolInput = typeof findSchema.infer;
 
 /** Line ranges shown per hit in the model-facing text, strongest first. */
 const RANGES_SHOWN = 3;
+
+/** Judge request slots per session: concurrent `find` calls share them instead of each sending {@link PARALLEL}. */
+const kJudgeSlots = Symbol("find.judgeSlots");
+interface SessionWithJudgeSlots extends ToolSession {
+	[kJudgeSlots]?: Semaphore;
+}
 
 /**
  * Resolve `find.enabled` for a session: `auto` enables `find` only when the
@@ -83,6 +90,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const root = (args as { path?: string } | null | undefined)?.path;
 		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { query?: unknown; path?: unknown } | null | undefined;
+		const root = typeof a?.path === "string" ? [a.path] : [];
+		return searchApprovalDetails(this.session.cwd, root, { label: "Query", value: a?.query });
 	};
 	readonly loadMode = "essential";
 	readonly label = "Find";
@@ -152,9 +164,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				judge,
 				verifyJudge,
 				spotlight: experiment ? { client: experiment.client, thinking: experiment.thinking } : undefined,
+				slots: ((this.session as SessionWithJudgeSlots)[kJudgeSlots] ??= new Semaphore(PARALLEL)),
 				includeHidden: false,
 				signal,
 				deadline,
+				deadlineAt: started + timeoutMs,
 				threshold: cfgFindHitThreshold.get(this.session.settings),
 				onProgress: message => {
 					// Keep the phase the deadline interrupted; the cascade still reads files after it.
@@ -220,12 +234,19 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				`find is disabled for this session: judge ${disabled}. Nothing was judged for "${query}"${where}; use grep.`,
 			);
 		} else if (coverage === "unavailable") {
+			const failed =
+				stats.expired > 0
+					? `${stats.failed} judge requests failed and ${stats.expired} ran out of time`
+					: `all ${stats.requests} judge requests failed`;
 			out.push(
-				`find unavailable for "${query}"${where}: all ${stats.requests} judge requests failed, nothing was judged. This is not evidence of absence; use grep.`,
+				`find unavailable for "${query}"${where}: ${failed}, nothing was judged. This is not evidence of absence; use grep.`,
 			);
-		} else if (timeout?.passages === 0) {
+		} else if (timeout?.verified === 0) {
+			// Every request sent ran out of its wave's time: the judge is slow, so a narrower scope alone may not help.
+			const slow =
+				stats.requests > 0 && stats.expired === stats.requests ? " (the judge answered no request in time)" : "";
 			out.push(
-				`find timed out after ${formatDuration(timeoutMs)} at "${phase}", before any passage was verified. This is not evidence of absence; narrow \`path\`, or use grep.`,
+				`find timed out after ${formatDuration(timeoutMs)} at "${phase}", before any passage was verified${slow}. This is not evidence of absence; narrow \`path\`, or use grep.`,
 			);
 		} else if (stats.listed === 0) {
 			out.push(
@@ -241,7 +262,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		} else {
 			out.push(`${hits.length} hit(s) for "${query}"${where} (τ ${threshold.toFixed(2)}), strongest first`);
 		}
-		if (timeout && timeout.passages > 0) {
+		if (timeout && timeout.verified > 0) {
 			out.push(
 				`partial: timed out after ${formatDuration(timeoutMs)} with ${timeout.verified} of ${timeout.passages} passages verified; unverified files may still match. Narrow \`path\` for a complete search.`,
 			);
@@ -249,6 +270,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		if (coverage === "partial" && stats.failed > 0) {
 			out.push(
 				`partial: ${stats.failed} of ${stats.requests} judge requests failed; unjudged files may still match`,
+			);
+		}
+		if (coverage === "partial" && stats.expired > 0 && timeout?.verified !== 0) {
+			out.push(
+				`partial: ${stats.expired} of ${stats.requests} judge requests ran out of time; unjudged files may still match`,
 			);
 		}
 		if (hits.length > 0) out.push("");

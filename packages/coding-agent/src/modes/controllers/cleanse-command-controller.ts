@@ -119,11 +119,12 @@ export class CleanseCommandController {
 	async #pickTarget(checkers: readonly CleanseCheckerDescriptor[]): Promise<CleanseTargetChoice> {
 		const allOption = `Run all ${checkers.length} discovered checker${checkers.length === 1 ? "" : "s"}`;
 		const labels = checkers.map(checker => `${checker.label} — ${checker.command}`);
-		const choice = await this.ctx.showHookSelector("Select what to cleanse", [
-			allOption,
-			...labels,
-			CUSTOM_REQUEST_OPTION,
-		]);
+		const choice = await this.ctx.showHookSelector(
+			"Select what to cleanse",
+			[allOption, ...labels, CUSTOM_REQUEST_OPTION],
+			undefined,
+			{ kind: "user" },
+		);
 		if (choice === undefined) return { kind: "cancel" };
 		if (choice === allOption) return { kind: "all" };
 		if (choice === CUSTOM_REQUEST_OPTION) {
@@ -135,7 +136,9 @@ export class CleanseCommandController {
 	}
 
 	async #promptRequest(): Promise<string | null> {
-		const answer = await this.ctx.showHookInput("Describe what to detect and fix", 'e.g. "ts errors"');
+		const answer = await this.ctx.showHookInput("Describe what to detect and fix", 'e.g. "ts errors"', undefined, {
+			kind: "user",
+		});
 		const trimmed = answer?.trim();
 		return trimmed ? trimmed : null;
 	}

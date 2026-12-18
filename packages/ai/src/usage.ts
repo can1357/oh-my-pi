@@ -65,6 +65,12 @@ export interface UsageScope {
 	sharedGroup?: string;
 }
 
+/** A model's share of usage so far, not a limit or a fraction of the full allowance. */
+export interface UsageModelShare {
+	modelId: string;
+	usedPercentage: number;
+}
+
 /** Normalized limit entry for a single window or quota bucket. */
 export interface UsageLimit {
 	/** Stable identifier for this limit entry. */
@@ -75,6 +81,8 @@ export interface UsageLimit {
 	window?: UsageWindow;
 	amount: UsageAmount;
 	status?: UsageStatus;
+	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
+	modelUsages?: UsageModelShare[];
 	notes?: string[];
 }
 
@@ -339,6 +347,9 @@ export const usageScopeSchema = type({
 	"sharedGroup?": "string",
 });
 
+/** Validates the optional model breakdown on local and brokered quota reports. */
+export const usageModelSharesSchema = type({ modelId: "string", usedPercentage: "number" }).array();
+
 export const usageLimitSchema = type({
 	id: "string",
 	label: "string",
@@ -346,6 +357,7 @@ export const usageLimitSchema = type({
 	"window?": usageWindowSchema,
 	amount: usageAmountSchema,
 	"status?": usageStatusSchema,
+	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
 });
 
@@ -380,6 +392,7 @@ export const usageReportSchema = type({
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
 	"notes?": "string[]",
+	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
 	// `raw` is provider-specific and may be anything; the broker strips it before
 	// sending the report over the wire, so accept-but-ignore here.
@@ -447,6 +460,10 @@ export interface UsageProvider {
 	id: Provider;
 	/** Bump to retire cached reports of an older shape during last-good retention. */
 	cacheVersion?: number;
+	/** Minimum time between successful usage queries for the same account. */
+	minRefreshIntervalMs?: number;
+	/** Only probe on user actions or after turns, never on idle polls or during credential selection. */
+	onDemandOnly?: boolean;
 	fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null>;
 	/** Parse provider rate-limit response headers (lowercased keys) into a usage report, if supported. */
 	parseRateLimitHeaders?(

@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process } from "@oh-my-pi/pi-natives";
+import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
 	$which,
 	compareVersions,
@@ -11,9 +13,11 @@ import {
 	removeWithRetries,
 	toError,
 	untilAborted,
+	WhichCachePolicy,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
+import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import type { BunFile } from "bun";
 import type {
 	Browser,
@@ -387,7 +391,9 @@ async function loadBrowsers(): Promise<typeof BrowsersNs> {
  * (`com.google.chrome.for.testing`) that is never a user's default handler;
  * system Chrome is used on macOS only when Chrome for Testing cannot be
  * obtained. Other platforms keep the download-avoiding system Chrome
- * preference and fall back to Chrome for Testing. The managed browser is
+ * preference and fall back to Chrome for Testing, except where Chrome for
+ * Testing ships no build (linux/arm64): there a missing system Chromium is a
+ * tool error naming what to install. The managed browser is
  * cached under ~/.omp/puppeteer (getPuppeteerDir). Returns undefined when
  * platform detection fails (puppeteer default resolution takes over).
  * Exported so real-browser tests can probe launchability and skip on hosts
@@ -403,8 +409,25 @@ export async function ensureChromiumExecutable(): Promise<string | undefined> {
 	if (!preferManagedChromium) {
 		const sysChrome = await resolveSystemChromium();
 		if (sysChrome) return sysChrome;
+		if (!(await chromeForTestingShips())) {
+			throw new ToolError(
+				`No Chrome or Chromium is installed, and ${NO_CHROME_FOR_TESTING_BUILD}. ${CHROMIUM_INSTALL_HINT}`,
+			);
+		}
 	}
 
+	// Another session may delete the managed build this one resolved after taking up its replacement:
+	// resolve the replacement, once, so a path that stays missing cannot loop.
+	for (let attempt = 0; ; attempt++) {
+		const executablePath = await resolveManagedOrFallbackChromium(preferManagedChromium);
+		if (executablePath === undefined || attempt > 0 || (await Bun.file(executablePath).exists())) {
+			return executablePath;
+		}
+		chromiumExecutablePromise = undefined;
+	}
+}
+
+function resolveManagedOrFallbackChromium(preferManagedChromium: boolean): Promise<string | undefined> {
 	chromiumExecutablePromise ??= ensureManagedChromium().catch(async err => {
 		// Cache a successful fallback too: the open preflight and the actual
 		// launch both resolve the executable. Otherwise an unavailable download
@@ -427,8 +450,7 @@ export async function ensureChromiumExecutable(): Promise<string | undefined> {
 				"Set PUPPETEER_EXECUTABLE_PATH to use an existing Chrome/Chromium binary, or install one manually.",
 		);
 	});
-
-	return await chromiumExecutablePromise;
+	return chromiumExecutablePromise;
 }
 
 /**
@@ -452,76 +474,286 @@ export async function ensureSignInChromiumExecutable(): Promise<string | undefin
 	}
 }
 
-/**
- * Whether launching managed Chromium would first download Chrome for Testing,
- * as {@link ensureChromiumExecutable} decides: no `PUPPETEER_EXECUTABLE_PATH`,
- * no usable system Chrome where one is preferred (every platform but macOS),
- * and no Chrome for Testing under ~/.omp/puppeteer yet.
- */
-export async function chromiumNeedsDownload(): Promise<boolean> {
-	if (process.env.PUPPETEER_EXECUTABLE_PATH) return false;
-	if (process.platform !== "darwin" && (await resolveSystemChromium())) return false;
-	const managed = await managedChromiumLocation();
-	return managed !== undefined && !fs.existsSync(managed.executablePath);
+/** Why no Chromium can be downloaded on a host where Chrome for Testing ships none. */
+export const NO_CHROME_FOR_TESTING_BUILD = "Chrome for Testing ships no linux/arm64 build to download";
+
+/** What to do on a host with no launchable Chromium. */
+export const CHROMIUM_INSTALL_HINT =
+	"Install Chromium with the system package manager (e.g. `apt-get install chromium`), or set PUPPETEER_EXECUTABLE_PATH to an existing Chrome/Chromium binary.";
+
+/** Whether Chrome for Testing publishes a build for this host; it has none for linux/arm64. */
+async function chromeForTestingShips(): Promise<boolean> {
+	const browsers = await loadBrowsers();
+	return browsers.detectBrowserPlatform() !== browsers.BrowserPlatform.LINUX_ARM;
 }
 
-/** Where this host's Chrome for Testing build lives under ~/.omp/puppeteer; undefined when platform detection fails. */
-async function managedChromiumLocation() {
+/**
+ * Where the Chromium {@link ensureChromiumExecutable} launches comes from: `installed` when one is on disk
+ * (`PUPPETEER_EXECUTABLE_PATH`, a system Chrome where one is preferred, a cached Chrome for Testing, or
+ * puppeteer's own resolution when platform detection fails), `download` when Chrome for Testing must be
+ * downloaded first, `unavailable` when nothing is installed and Chrome for Testing ships no build here.
+ */
+export type ChromiumAvailability = "installed" | "download" | "unavailable";
+
+/** How {@link ensureChromiumExecutable} would obtain Chromium on this host, without downloading or launching it. */
+export async function chromiumAvailability(): Promise<ChromiumAvailability> {
+	if (process.env.PUPPETEER_EXECUTABLE_PATH) return "installed";
+	if (process.platform !== "darwin" && (await resolveSystemChromium())) return "installed";
+	if (!(await chromeForTestingShips())) return "unavailable";
+	const managed = await managedChromium();
+	return managed === undefined || managed.installed.length > 0 ? "installed" : "download";
+}
+
+/** Chrome for Testing's per-channel release feed; every listed version has downloads for all platforms. */
+const CHROME_FOR_TESTING_RELEASES_URL =
+	"https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json";
+// Stable ships security fixes roughly weekly; checking twice a day picks each one up within a day of release.
+const CHROME_RELEASE_CHECK_INTERVAL_MS = 12 * 60 * 60_000;
+const CHROME_RELEASE_CHECK_TIMEOUT_MS = 5_000;
+const CHROME_BUILD_ID = /^\d+\.\d+\.\d+\.\d+$/;
+// Download staging `install()` leaves behind when its process dies; a live download finishes well within this.
+const STALE_BROWSER_STAGING_MS = 60 * 60_000;
+// A partial download no session resumed within this long belongs to a release that has since moved on.
+const STALE_PARTIAL_DOWNLOAD_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Current Chrome for Testing Stable version, fetched at most every
+ * {@link CHROME_RELEASE_CHECK_INTERVAL_MS} and recorded under `cacheDir`;
+ * undefined when the feed cannot be read.
+ */
+async function currentStableChrome(cacheDir: string): Promise<string | undefined> {
+	const record = Bun.file(path.join(cacheDir, "chrome-stable.json"));
+	try {
+		const cached: unknown = await record.json();
+		if (
+			isRecord(cached) &&
+			typeof cached.version === "string" &&
+			CHROME_BUILD_ID.test(cached.version) &&
+			typeof cached.checkedAt === "number" &&
+			Date.now() - cached.checkedAt < CHROME_RELEASE_CHECK_INTERVAL_MS
+		) {
+			return cached.version;
+		}
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Ignoring unreadable Chrome release record", { error: toError(err).message });
+	}
+	try {
+		const response = await fetch(CHROME_FOR_TESTING_RELEASES_URL, {
+			signal: AbortSignal.timeout(CHROME_RELEASE_CHECK_TIMEOUT_MS),
+		});
+		if (!response.ok) throw new Error(`HTTP ${response.status}`);
+		const feed: unknown = await response.json();
+		const stable = isRecord(feed) && isRecord(feed.channels) ? feed.channels.Stable : undefined;
+		const version = isRecord(stable) ? stable.version : undefined;
+		// The version becomes a download URL and a cache path.
+		if (typeof version !== "string" || !CHROME_BUILD_ID.test(version)) {
+			throw new Error("feed lists no Stable version");
+		}
+		await Bun.write(record, JSON.stringify({ version, checkedAt: Date.now() }));
+		return version;
+	} catch (err) {
+		logger.warn("Could not check the current Chrome for Testing release", { error: toError(err).message });
+		return undefined;
+	}
+}
+
+/** This host's Chrome for Testing cache under ~/.omp/puppeteer. */
+interface ManagedChromium {
+	browsers: typeof BrowsersNs;
+	platform: BrowsersNs.BrowserPlatform;
+	cacheDir: string;
+	/** Build the bundled puppeteer-core pins: the oldest one omp updates to. */
+	pinned: string;
+	/** Builds on disk whose executable exists, newest first. */
+	installed: string[];
+}
+
+/** The managed Chrome for Testing cache, read from disk; undefined when platform detection fails. */
+async function managedChromium(): Promise<ManagedChromium | undefined> {
 	const browsers = await loadBrowsers();
 	const platform = browsers.detectBrowserPlatform();
 	if (!platform) return undefined;
 	const cacheDir = getPuppeteerDir();
 	const { PUPPETEER_REVISIONS } = await import("puppeteer-core/internal/revisions.js");
-	const buildId = PUPPETEER_REVISIONS.chrome;
-	const executablePath = browsers.computeExecutablePath({ buildId, cacheDir, platform });
-	return { browsers, platform, cacheDir, buildId, executablePath };
+	let entries: string[];
+	try {
+		entries = await fs.promises.readdir(path.join(cacheDir, "chrome"));
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
+		entries = [];
+	}
+	const prefix = `${platform}-`;
+	const candidates = entries
+		.filter(entry => entry.startsWith(prefix))
+		.map(entry => entry.slice(prefix.length))
+		.filter(buildId => CHROME_BUILD_ID.test(buildId));
+	const present = await Promise.all(
+		candidates.map(buildId => Bun.file(browsers.computeExecutablePath({ buildId, cacheDir, platform })).exists()),
+	);
+	const installed = candidates
+		.filter((_, index) => present[index])
+		.sort(compareVersions)
+		.reverse();
+	return { browsers, platform, cacheDir, pinned: PUPPETEER_REVISIONS.chrome, installed };
+}
+
+/** Builds to install, preferred first: the current Stable when it is newer than the pinned build, then the pin. */
+async function targetBuilds(managed: ManagedChromium): Promise<string[]> {
+	const stable = await currentStableChrome(managed.cacheDir);
+	return stable && compareVersions(stable, managed.pinned) > 0 ? [stable, managed.pinned] : [managed.pinned];
+}
+
+function managedExecutable({ browsers, cacheDir, platform }: ManagedChromium, buildId: string): string {
+	return browsers.computeExecutablePath({ buildId, cacheDir, platform });
+}
+
+/**
+ * Delete installed builds older than `current` that no process runs, and download staging a dead install left
+ * behind. A build still running (another omp session's browser) stays until a later launch finds it idle.
+ */
+async function pruneChromeBuilds(managed: ManagedChromium, current: string): Promise<void> {
+	for (const buildId of managed.installed) {
+		if (compareVersions(buildId, current) >= 0) continue;
+		// The OS reports a running executable by its resolved path; a symlink in the cache path would hide it.
+		let executable: string;
+		try {
+			executable = await fs.promises.realpath(managedExecutable(managed, buildId));
+		} catch {
+			continue;
+		}
+		if (Process.fromPath(executable).length > 0) continue;
+		const dir = path.join(managed.cacheDir, "chrome", `${managed.platform}-${buildId}`);
+		// Moving the build out first deletes it whole or not at all: Windows refuses to move a directory whose
+		// executable runs, where a recursive delete would strip the files a running browser loads later.
+		const doomed = path.join(managed.cacheDir, `.browser-outdated-${process.pid}-${crypto.randomUUID()}`);
+		try {
+			await fs.promises.rename(dir, doomed);
+		} catch (err) {
+			logger.debug("Outdated Chrome for Testing build still in use", { dir, error: toError(err).message });
+			continue;
+		}
+		try {
+			await fs.promises.rm(doomed, { recursive: true, force: true });
+		} catch (err) {
+			logger.debug("Could not remove an outdated Chrome for Testing build", { doomed, error: toError(err).message });
+		}
+	}
+	let entries: fs.Dirent[];
+	try {
+		entries = await fs.promises.readdir(managed.cacheDir, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.name.startsWith(".browser-")) continue;
+		const staging = path.join(managed.cacheDir, entry.name);
+		// A partial download waits for the next install to resume it, unless it has been abandoned.
+		const staleAfter = entry.name.startsWith(managed.browsers.PARTIAL_BROWSER_DOWNLOAD_PREFIX)
+			? STALE_PARTIAL_DOWNLOAD_MS
+			: STALE_BROWSER_STAGING_MS;
+		try {
+			const { mtimeMs } = await fs.promises.stat(staging);
+			if (Date.now() - mtimeMs < staleAfter) continue;
+			await fs.promises.rm(staging, { recursive: true, force: true });
+		} catch (err) {
+			logger.debug("Could not remove stale browser download staging", { staging, error: toError(err).message });
+		}
+	}
+}
+
+/**
+ * Download the current Stable build in the background when it is newer than `current`. The running session keeps
+ * `current`; the new build is launched once a later session resolves Chromium, or this one finds `current` deleted.
+ */
+async function updateManagedChromium(managed: ManagedChromium, current: string): Promise<void> {
+	const [buildId] = await targetBuilds(managed);
+	if (compareVersions(buildId, current) <= 0) return;
+	logger.debug("Downloading a Chromium update in the background", { current, buildId });
+	await managed.browsers.install({ buildId, cacheDir: managed.cacheDir, platform: managed.platform });
+	logger.debug("Chromium update ready for the next browser launch", { buildId });
 }
 
 let managedChromiumPromise: Promise<string | undefined> | undefined;
-/** Chrome for Testing under ~/.omp/puppeteer, downloaded on first use; undefined when platform detection fails. */
-function ensureManagedChromium(): Promise<string | undefined> {
-	managedChromiumPromise ??= (async () => {
-		const managed = await managedChromiumLocation();
-		if (!managed) {
-			logger.warn("Could not detect browser platform; relying on puppeteer default resolution");
-			return undefined;
-		}
-		const { browsers, platform, cacheDir, buildId, executablePath } = managed;
-		if (fs.existsSync(executablePath)) return executablePath;
-
-		logger.warn("Downloading Chromium for puppeteer (first browser use)", {
-			buildId,
-			platform,
-			cacheDir,
-		});
-		await withDownload("Chromium", tracker =>
-			browsers.install({
-				buildId,
-				cacheDir,
-				platform,
-				downloadProgressCallback: ({ downloadedBytes, totalBytes }) => {
-					if (totalBytes <= 0) {
-						tracker.update({ loaded: downloadedBytes });
-						return;
-					}
-					// The archive is unpacked after the last byte arrives.
-					tracker.update(
-						downloadedBytes >= totalBytes
-							? { loaded: downloadedBytes, total: totalBytes, detail: "extracting" }
-							: { loaded: downloadedBytes, total: totalBytes },
-					);
-				},
-			}),
-		);
-		return executablePath;
-	})().catch(err => {
+/**
+ * Chrome for Testing under ~/.omp/puppeteer; undefined when platform detection fails.
+ *
+ * A session launches the newest installed build and keeps it: a pinned build ages with the omp release and runs
+ * pages with publicly known renderer bugs, so newer Stable releases are downloaded in the background and taken up
+ * by the next session. Only the first install downloads before launch. Older builds are deleted once no process
+ * runs them.
+ */
+async function ensureManagedChromium(): Promise<string | undefined> {
+	const cached = managedChromiumPromise;
+	if (cached) {
+		const executablePath = await cached;
+		if (executablePath === undefined || (await Bun.file(executablePath).exists())) return executablePath;
+		// Another session deleted this build after taking up its replacement: take it up too.
+		if (managedChromiumPromise === cached) managedChromiumPromise = undefined;
+	}
+	managedChromiumPromise ??= resolveManagedChromium().catch(err => {
 		managedChromiumPromise = undefined;
 		throw err;
 	});
-	return managedChromiumPromise;
+	return await managedChromiumPromise;
 }
 
-let resolvedChromium: string | null | undefined; // undefined = unchecked; null = not found
+async function resolveManagedChromium(): Promise<string | undefined> {
+	const managed = await managedChromium();
+	if (!managed) {
+		logger.warn("Could not detect browser platform; relying on puppeteer default resolution");
+		return undefined;
+	}
+	const current = managed.installed[0];
+	if (current) {
+		// `bun test` shares the developer's real cache: never delete or download builds behind its back.
+		if (isBunTestRuntime()) return managedExecutable(managed, current);
+		await pruneChromeBuilds(managed, current);
+		updateManagedChromium(managed, current).catch(err => {
+			logger.warn("Chromium update failed; the installed build stays in use", {
+				current,
+				error: toError(err).message,
+			});
+		});
+		return managedExecutable(managed, current);
+	}
+
+	const { browsers, platform, cacheDir } = managed;
+	// Tests install the build the bundled puppeteer-core pins, without reading the release feed.
+	const builds = isBunTestRuntime() ? [managed.pinned] : await targetBuilds(managed);
+	for (const [index, buildId] of builds.entries()) {
+		logger.warn("Downloading Chromium for puppeteer (first browser use)", { buildId, platform, cacheDir });
+		try {
+			await withDownload("Chromium", tracker =>
+				browsers.install({
+					buildId,
+					cacheDir,
+					platform,
+					downloadProgressCallback: ({ downloadedBytes, totalBytes }) => {
+						if (totalBytes <= 0) {
+							tracker.update({ loaded: downloadedBytes });
+							return;
+						}
+						// The archive is unpacked after the last byte arrives.
+						tracker.update(
+							downloadedBytes >= totalBytes
+								? { loaded: downloadedBytes, total: totalBytes, detail: "extracting" }
+								: { loaded: downloadedBytes, total: totalBytes },
+						);
+					},
+				}),
+			);
+		} catch (err) {
+			if (index === builds.length - 1) throw err;
+			logger.warn("Chromium download failed; trying the pinned build", { buildId, error: toError(err).message });
+			continue;
+		}
+		return managedExecutable(managed, buildId);
+	}
+	throw new Error("No Chromium build to install");
+}
+
+// Only a found browser is cached: one installed after a miss (as the missing-browser error advises) is picked up.
+let resolvedChromium: string | undefined;
 
 function isExecutableFile(p: string): boolean {
 	try {
@@ -619,10 +851,7 @@ async function userAgentArgs(executablePath: string | undefined): Promise<string
 	if (!executablePath || isMicrosoftEdgeExecutable(executablePath)) return [];
 	const major = await chromiumMajorVersion(executablePath);
 	if (!major) return [];
-	const system = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : "Windows NT 10.0; Win64; x64";
-	return [
-		`--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
-	];
+	return [`--user-agent=${chromeUserAgent(process.platform === "darwin" ? "macos" : "windows", major)}`];
 }
 
 /** Flatpak application id published by the Ungoogled Chromium project. */
@@ -631,7 +860,7 @@ const UNGOOGLED_CHROMIUM_FLATPAK_ID = "io.github.ungoogled_software.ungoogled_ch
 function systemChromiumCandidates(
 	platform: NodeJS.Platform = process.platform,
 	home = os.homedir(),
-	which: (name: string) => string | null | undefined = $which,
+	which: (name: string) => string | null | undefined = name => $which(name, { cache: WhichCachePolicy.Fresh }),
 ): string[] {
 	const candidates: string[] = [];
 	switch (platform) {
@@ -705,7 +934,7 @@ function systemChromiumCandidates(
 }
 
 async function resolveSystemChromium(): Promise<string | undefined> {
-	if (resolvedChromium !== undefined) return resolvedChromium ?? undefined;
+	if (resolvedChromium !== undefined) return resolvedChromium;
 	const seen = new Set<string>();
 	for (const candidate of systemChromiumCandidates()) {
 		if (!candidate || seen.has(candidate)) continue;
@@ -716,7 +945,6 @@ async function resolveSystemChromium(): Promise<string | undefined> {
 			return candidate;
 		}
 	}
-	resolvedChromium = null;
 	return undefined;
 }
 
@@ -848,19 +1076,26 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 		const staleActivePort = pipe ? await readActivePort(activePortFile) : undefined;
 		if (userDataDir) await seedOwnedProfilePreferences(userDataDir);
 		const executablePath = await ensureChromiumExecutable();
-		if (!launchArgs.some(arg => arg.startsWith("--user-agent="))) {
-			launchArgs.push(...(await userAgentArgs(executablePath)));
+		const callerUserAgent = launchArgs.some(arg => arg.startsWith("--user-agent="));
+		const launch = async (executable: string | undefined) =>
+			puppeteer.launch({
+				headless: opts.headless,
+				defaultViewport: opts.headless ? initialViewport : null,
+				executablePath: executable,
+				args: callerUserAgent ? launchArgs : [...launchArgs, ...(await userAgentArgs(executable))],
+				ignoreDefaultArgs: [
+					...new Set([...stealthIgnoreDefaultArgs(executable), ...(opts.ignoreDefaultArgs ?? [])]),
+				],
+				protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
+			});
+		let browser: Browser;
+		try {
+			browser = await launch(executablePath);
+		} catch (error) {
+			// Another session deleted this managed build between resolving and spawning it: launch its replacement.
+			if (executablePath === undefined || (await Bun.file(executablePath).exists())) throw error;
+			browser = await launch(await ensureChromiumExecutable());
 		}
-		const browser = await puppeteer.launch({
-			headless: opts.headless,
-			defaultViewport: opts.headless ? initialViewport : null,
-			executablePath,
-			args: launchArgs,
-			ignoreDefaultArgs: [
-				...new Set([...stealthIgnoreDefaultArgs(executablePath), ...(opts.ignoreDefaultArgs ?? [])]),
-			],
-			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
-		});
 		try {
 			const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
 			return { browser, wsEndpoint, userDataDir };
@@ -1215,11 +1450,10 @@ function wrapSession(session: CDPSession): PuppeteerCdpClient {
 }
 
 async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserAgentOverride): Promise<void> {
-	try {
-		await client.send("Network.enable");
-	} catch {}
+	// This command redirects to Emulation in CDP; it does not require subscribing to Network events.
 	try {
 		await client.send("Network.setUserAgentOverride", override as unknown as Record<string, unknown>);
+		return;
 	} catch (error) {
 		logger.debug("Failed to apply Network user agent override", {
 			error: error instanceof Error ? error.message : String(error),

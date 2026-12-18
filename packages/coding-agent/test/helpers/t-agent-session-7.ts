@@ -21,7 +21,7 @@ const cleanups: Array<() => unknown> = [];
 
 /** Lazily created temp dir shared by every harness until {@link disposeTestSessions}. */
 export function harnessDir(): TempDir {
-	temp ??= TempDir.createSync("@pi-t-agent-session-7-");
+	temp ??= TempDir.createSync("pi-t-agent-session-7-");
 	return temp;
 }
 

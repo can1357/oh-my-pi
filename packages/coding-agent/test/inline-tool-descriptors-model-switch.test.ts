@@ -11,7 +11,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 describe("inline tool descriptors across model switches", () => {
 	const gemini = getBundledModel("google", "gemini-3-pro-preview");
 	const glm = getBundledModel("opencode-go", "glm-5.3-flash");
-	const kit = new LeanSessionKit("@pi-inline-descriptors-switch-", { keys: ["google", "opencode-go"] });
+	const kit = new LeanSessionKit("pi-inline-descriptors-switch-", { keys: ["google", "opencode-go"] });
 	afterAll(() => kit[Symbol.asyncDispose]());
 	const start = (settings: Settings, options: Partial<CreateAgentSessionOptions> = {}) =>
 		kit.start({ settings, model: gemini, toolNames: ["read"], ...options });

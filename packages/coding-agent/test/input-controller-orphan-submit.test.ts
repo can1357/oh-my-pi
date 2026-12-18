@@ -75,7 +75,7 @@ describe("InputController orphaned submit", () => {
 	});
 
 	it("starts a real idle session even when steer drain would be non-resumable", async () => {
-		const tempDir = TempDir.createSync("@pi-orphan-submit-");
+		const tempDir = TempDir.createSync("pi-orphan-submit-");
 		let session: AgentSession | undefined;
 		let authStorage: AuthStorage | undefined;
 		try {

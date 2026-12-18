@@ -1,51 +1,64 @@
-import { normalizeSecretId } from "./id";
-import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
+import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
+import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS } from "./patterns";
 
 export interface DetectedSecretSpan {
 	readonly start: number;
 	readonly end: number;
 	readonly value: string;
-	readonly kind: "pattern" | "url-password" | "env-assignment" | "high-entropy";
+	readonly kind: "pattern" | "url-password" | "high-entropy";
 	readonly label: string;
-	readonly suggestedName?: string;
+}
+
+/**
+ * The first and last characters of a detected secret `value` that may show while the user decides what it is
+ * (a quarter at the front, at most 8; an eighth at the back, at most 4), whitespace runs as one space; the body
+ * between them stays hidden.
+ */
+export function secretEnds(value: string): { head: string; tail: string } {
+	const chars = [...value.replace(/\s+/g, " ")];
+	const head = Math.min(8, Math.floor(chars.length / 4));
+	const tail = Math.min(4, Math.floor(chars.length / 8));
+	return { head: chars.slice(0, head).join(""), tail: chars.slice(chars.length - tail).join("") };
 }
 
 const PATTERNS = CREDENTIAL_PATTERNS.map(pattern => ({
 	name: pattern.name,
 	regex: new RegExp(pattern.source, `${pattern.flags ?? ""}g`),
-	suggestedName: normalizeSecretId(
-		pattern.name.replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2").replace(/([a-z0-9])([A-Z])/g, "$1-$2"),
-	),
 }));
 const URL_PASSWORD_RE = new RegExp(CONNECTION_URL_PASSWORD_RE.source.slice(1), "dgi");
-const ENV_ASSIGNMENT_RE =
-	/(?:^|[\s;,])(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`;#]{8,}))/dg;
 const PLACEHOLDER_RE = /^\$\$[\s\S]*\$\$$/;
-const ENV_REFERENCE_RE = /^\$(?:[a-z_]\w*|\{[a-z_]\w*\})$/i;
-const DUMMY_VALUE_RE = /^(?:change[-_ ]?me|your[-_ ](?:api[-_ ]?key|token|password)|replace[-_ ]?me|<[^>]*>|(.)\1*)$/iu;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
 /**
- * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
- * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
- * mixed-case or letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ * One `-`/`_`/`.`/`::`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word or a
+ * mixed-case word of 4+ letters (`getUserId`, `XMLHttpRequest`), each optionally ending in a number (`v2`, `Q4`,
+ * `ia32`, `sha256`, `pmovmskb128`); a number; or a tag like `1080p` or `580xx`. Short mixed-case groups and digits
+ * between letters (`Xk3`, `mRt`, `aZ2`, `k3j9`) stay suspicious: grouped recovery codes and generated keys use that
+ * shape.
  */
-const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,}|\d+|[a-zA-Z]\d{1,4}|\d{3,4}[a-zA-Z])$/;
+const NAME_SEGMENT_RE = /^(?:(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,})\d*|\d+|\d{3,4}(?:[a-z]{1,2}|[A-Z]{1,2}))$/;
 // A readable name has at least one part with lowercase words in it.
 const NAME_WORD_RE = /[a-z]{3}/;
-const NAME_SEPARATOR_RE = /[-_.]+/;
+const NAME_SEPARATOR_RE = /[-_.,()<>[\]{}&]+|::/;
 // A suffix can support a filename match, but does not make an opaque stem readable.
 const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
-const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
+const PRIORITY = { pattern: 0, "url-password": 1, "high-entropy": 2 } as const;
 // Generated credentials are printable ASCII; this also rejects whitespace and unspaced non-Latin prose.
 const TOKEN_CHARS_RE = /^[\x21-\x7e]+$/;
+/**
+ * Most characters per cl100k token a generated credential averages. BPE vocabularies are built from text and code, so
+ * identifiers and type expressions (`HashMap<String,Vec<u8>>`: 3.3) pack into long tokens, while generated keys fall
+ * apart into one- and two-character pieces (1.3–2.0, hex keys included). At 20–60 characters Shannon entropy cannot
+ * separate the two; this is Betterleaks' token-efficiency filter.
+ */
+const MAX_CHARS_PER_TOKEN = 2.5;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
 export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 	const spans: DetectedSecretSpan[] = [];
-	for (const { name, regex, suggestedName } of PATTERNS) {
+	for (const { name, regex } of PATTERNS) {
 		for (const match of text.matchAll(regex)) {
 			const value = match[0];
 			spans.push({
@@ -54,7 +67,6 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 				value,
 				kind: "pattern",
 				label: name,
-				suggestedName,
 			});
 		}
 	}
@@ -62,31 +74,7 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 		const value = match[1];
 		if (value.length < 8) continue;
 		const [start, end] = match.indices![1]!;
-		const scheme = match[0].slice(0, match[0].indexOf(":"));
-		spans.push({
-			start,
-			end,
-			value,
-			kind: "url-password",
-			label: "URL password",
-			suggestedName: normalizeSecretId(`${scheme}-password`),
-		});
-	}
-	for (const match of text.matchAll(ENV_ASSIGNMENT_RE)) {
-		const key = match[1];
-		if (!SECRET_ENV_PATTERNS.test(key)) continue;
-		const group = match[2] !== undefined ? 2 : match[3] !== undefined ? 3 : 4;
-		const value = match[group];
-		if (PLACEHOLDER_RE.test(value) || ENV_REFERENCE_RE.test(value) || DUMMY_VALUE_RE.test(value)) continue;
-		const [start, end] = match.indices![group]!;
-		spans.push({
-			start,
-			end,
-			value,
-			kind: "env-assignment",
-			label: "Environment assignment",
-			suggestedName: normalizeSecretId(key),
-		});
+		spans.push({ start, end, value, kind: "url-password", label: "URL password" });
 	}
 	if (spans.length > 1) return deduplicateSpans(spans);
 	if (spans.length === 0) {
@@ -136,6 +124,8 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		entropy -= probability * Math.log2(probability);
 	}
 	if (entropy < 3.6) return;
+	// Last, so only tokens that pass every cheaper check reach the tokenizer.
+	if (length / countTokens(value, Encoding.Cl100kBase) >= MAX_CHARS_PER_TOKEN) return;
 	const start = text.length - text.trimStart().length;
 	return { start, end: start + length, value, kind: "high-entropy", label: "High-entropy token" };
 }

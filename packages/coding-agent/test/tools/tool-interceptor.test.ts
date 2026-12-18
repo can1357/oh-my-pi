@@ -302,7 +302,6 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 			"tools.approvalMode": "always-ask",
 			"toolInterceptor.enabled": true,
 			"toolInterceptor.rules": DEFAULT_TOOL_INTERCEPTOR_RULES,
-			"eval.autoBackground.enabled": false,
 		});
 		const session = {
 			cwd: process.cwd(),

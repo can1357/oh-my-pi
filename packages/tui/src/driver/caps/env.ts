@@ -184,6 +184,7 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		background: null,
 		dark: darkFromColorFgBg(env) ?? true,
 		cell: null,
+		cellAspect: null,
 		multiplexer,
 		tsp: false,
 		emoji: emojiSupportFor(id, env),

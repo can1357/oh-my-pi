@@ -3,7 +3,8 @@ import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
-import { CacheWarmer, getPromptCacheTtlMs } from "../src/session/cache-warmer";
+import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
+import { CacheWarmer, promptCacheTtlMs } from "../src/session/cache-warmer";
 import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 const OPUS = "us.anthropic.claude-opus-4-8";
@@ -42,13 +43,14 @@ function bedrock(promptCache?: Model["promptCache"] | null, extra: Record<string
 	} as ProviderConfigInput;
 }
 
-/** Asserts the TTLs of the model's lifetime and what a CacheWarmer schedules from it, without ever streaming. */
+/**
+ * Asserts the lifetimes the model's entries get (declared, else five minutes) and what a CacheWarmer schedules
+ * from them, without ever streaming.
+ */
 function expectWarming(model: Model): void {
-	const ttlMs = model.promptCache?.short && model.promptCache.short * 1000;
-	expect(getPromptCacheTtlMs(model, SHORT)).toBe(ttlMs);
-	expect(getPromptCacheTtlMs(model, { cacheRetention: "long" })).toBe(
-		model.promptCache?.long && model.promptCache.long * 1000,
-	);
+	const ttlMs = (model.promptCache?.short ?? 300) * 1000;
+	expect(promptCacheTtlMs(model, "short")).toBe(ttlMs);
+	expect(promptCacheTtlMs(model, "long")).toBe((model.promptCache?.long ?? 300) * 1000);
 	const stream = vi.fn(() => {
 		throw new Error("unexpected paid cache refresh in schedule-only test");
 	});
@@ -56,8 +58,8 @@ function expectWarming(model: Model): void {
 	const startedAt = Date.now();
 	warmer.start({ model, context: { messages: [] }, options: SHORT }, () => undefined);
 	try {
-		if (ttlMs === undefined) {
-			expect(warmer.status.state).toBe("inactive");
+		if (promptCacheRefresh(model) === undefined) {
+			expect(warmer.status).toMatchObject({ state: "inactive", reason: "provider has no prompt-cache refresh" });
 			vi.advanceTimersByTime(270_000);
 		} else {
 			expect(warmer.status.state).toBe("scheduled");
@@ -71,7 +73,7 @@ function expectWarming(model: Model): void {
 }
 
 describe("ModelRegistry default custom models config", () => {
-	const fx = useRegistryFixture("@model-registry-default-config-");
+	const fx = useRegistryFixture("model-registry-default-config-");
 	beforeEach(() => {
 		setAgentDir(fx.dir.path());
 	});
@@ -94,6 +96,86 @@ describe("ModelRegistry default custom models config", () => {
 				file === winner ? `https://${file}.example.com/v1` : undefined,
 			);
 		}
+	});
+
+	test("cold Stencil rows follow the deployment without flattening native wire paths", async () => {
+		const previous = Bun.env.STENCIL_CLOUD_URL;
+		try {
+			Bun.env.STENCIL_CLOUD_URL = "http://localhost:9876/gateway/v1/";
+			for (const configured of [false, true]) {
+				const origin = configured ? "https://explicit.example" : "http://localhost:9876/gateway";
+				const path = await writeProviders(
+					fx.dir.join("models.yml"),
+					configured ? { stencil: { baseUrl: origin } } : {},
+				);
+				const registry = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+				for (const [id, suffix] of [
+					["deepseek/deepseek-v4.1-flash", "/v1"],
+					["openai/gpt-6.2-sol", "/v1"],
+					["anthropic/claude-opus-5-5", ""],
+					["jev-latest", ""],
+				] as const) {
+					expect(registry.find("stencil", id)?.baseUrl).toBe(origin + suffix);
+				}
+			}
+		} finally {
+			if (previous === undefined) delete Bun.env.STENCIL_CLOUD_URL;
+			else Bun.env.STENCIL_CLOUD_URL = previous;
+		}
+	});
+
+	test.each(["direct", "pi-native"] as const)("warm Stencil %s discovery isolates Max speeds", async transport => {
+		const provider = "stencil";
+		const id = "openai/gpt-6.2-sol";
+		const baseUrl = "https://pass.example.test";
+		const path = await writeProviders(fx.dir.join("models.yml"), {
+			stencil: transport === "direct" ? { baseUrl } : { baseUrl, transport },
+		});
+		const maxKey = "sk-omp-max-test";
+		fx.auth.keys.setRuntime(provider, maxKey);
+		const registry = new ModelRegistry(fx.auth, path, {
+			fetch: async (url, init) => {
+				expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${maxKey}`);
+				if (transport === "direct") {
+					expect(String(url)).toBe(`${baseUrl}/v1/models`);
+					return Response.json({ data: [{ id, capabilities: ["streaming", "fast", "ultrafast"] }] });
+				}
+				expect(String(url)).toBe(`${baseUrl}/v1/pi/models`);
+				return Response.json({
+					models: [
+						{
+							provider,
+							id,
+							name: "Sol",
+							api: "openai-responses",
+							input: ["text"],
+							reasoning: true,
+							contextWindow: 128_000,
+							maxTokens: 32_000,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							serviceTiers: ["priority", "ultrafast"],
+						},
+					],
+				});
+			},
+		});
+		await registry.refreshProvider(provider, "online");
+		expect(registry.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+
+		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+		const scope = new Set([provider]);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		fx.auth.keys.setRuntime(provider, "sk-omp-other-workspace");
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+		fx.auth.keys.setRuntime(provider, maxKey);
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		fx.auth.keys.removeRuntime(provider);
+		await warm.hydrateCredentialScopedModelCaches(scope);
+		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
 	});
 
 	test("retains STB decoder metadata on a renamed custom provider and loads Bedrock cache capabilities from an override", async () => {

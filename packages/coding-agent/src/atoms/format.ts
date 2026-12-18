@@ -10,6 +10,7 @@ import {
 	type TspTrayStatus,
 } from "@oh-my-pi/pi-wire";
 import { mentionStyle } from "../autocomplete/mentions/style";
+import { mentionedPrelude } from "../eval/mentionable-preludes";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { PLACEHOLDER_RE } from "../secrets/placeholder";
 import { splitCardTitle } from "../utils/title-card";
@@ -17,7 +18,7 @@ import { formatWireXmlTag, modelAgentRefNumber, type WireReferenceKind } from ".
 
 export type AtomSymbols = (key: string) => string;
 type FileLink = { readonly path: string; readonly line?: number };
-type Media = Extract<RichTextAtom, { type: "image" | "video" }>;
+type Media = Extract<RichTextAtom, { type: "image" | "video" | "audio" }>;
 type Model = Extract<RichTextAtom, { type: "model" }>;
 
 export interface AtomChip {
@@ -33,7 +34,7 @@ export interface AtomChip {
 const PALETTE = ["#ffb366", "#7dcfff", "#bd93f9", "#69dc9e", "#ff8dbc", "#f0df78"] as const;
 
 export function chipColor(kind: Media["type"] | "paste", n: number): string {
-	const offset = kind === "image" ? -1 : kind === "video" ? 1 : 2;
+	const offset = kind === "image" ? -1 : kind === "video" ? 1 : kind === "audio" ? 3 : 2;
 	return PALETTE[(((n + offset) % PALETTE.length) + PALETTE.length) % PALETTE.length]!;
 }
 
@@ -43,17 +44,19 @@ function themeSymbols(): AtomSymbols {
 }
 
 function mentionAppearance(atom: Extract<RichTextAtom, { type: "mention" }>): { glyph: string; color: string } {
+	// A card-form title (a peer's or a past session's) brings its own icon.
 	if (atom.url.startsWith("agent://")) {
-		return atom.agent
-			? { glyph: "mention.agent", color: "statusLineSubagents" }
-			: { glyph: "mention.peer", color: "customMessageLabel" };
+		if (atom.agent) return { glyph: "mention.agent", color: "statusLineSubagents" };
+		return { glyph: splitCardTitle(atom.label) ? "" : "mention.peer", color: "customMessageLabel" };
 	}
-	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const style = mentionStyle(atom.category);
+	const color = style?.color ?? "accent";
+	const prelude = mentionedPrelude(atom.url);
+	if (prelude) return { glyph: prelude.symbol, color };
+	if (atom.url.startsWith("session://") && splitCardTitle(atom.label)) return { glyph: "", color };
+	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const subkind = kind?.[1] ?? kind?.[2];
-	if (atom.url.startsWith("session://") && splitCardTitle(atom.label))
-		return { glyph: "", color: style?.color ?? "accent" };
-	return { glyph: subkind ? `mention.${subkind}` : (style?.symbol ?? ""), color: style?.color ?? "accent" };
+	return { glyph: subkind ? `mention.${subkind}` : (style?.symbol ?? ""), color };
 }
 
 /** Put the icon before the `#` label; a chip without a label is just its icon. */
@@ -80,6 +83,16 @@ export function formatAtomChip(atom: RichTextAtom, symbols: AtomSymbols = themeS
 				fg: chipColor(atom.type, number),
 				plainCopy: "",
 				blob: atom.blob,
+				link: atom.link ? { path: atom.link } : undefined,
+			};
+		}
+		case "audio": {
+			const number = atom.ref ?? atom.n;
+			return {
+				label: numberedChipLabel(symbols("chip.audio"), number),
+				style: "accent strong",
+				fg: chipColor("audio", number),
+				plainCopy: "",
 				link: atom.link ? { path: atom.link } : undefined,
 			};
 		}
@@ -126,6 +139,7 @@ function atomPlainCopy(atom: RichTextAtom): string {
 			return atom.ephemeral || !atom.id ? "" : `@s:${atom.id}`;
 		case "image":
 		case "video":
+		case "audio":
 			return "";
 		case "paste":
 			return richTextToPlainCopy(atom.content);
@@ -210,6 +224,7 @@ export function richTextToMarkdownView(
 	let text = "";
 	const marks: TspSpan[] = [];
 	const termChips: RichTextTermChip[] = [];
+	const expanded = new Set<string>();
 	const symbols = options.symbols ?? themeSymbols();
 	for (const part of flattenRichText(rich)) {
 		if (typeof part === "string" || part.type === "md") {
@@ -221,7 +236,13 @@ export function richTextToMarkdownView(
 		const from = text.length;
 		text += span.t;
 		const to = text.length;
-		marks.push({ ...span, from, to });
+		const mark: TspSpan = { ...span, from, to };
+		// A paste's first label carries its text (secrets masked); Tern shows it whole on a click.
+		if (part.type === "paste" && !expanded.has(span.t)) {
+			expanded.add(span.t);
+			mark.expansion = richTextToPlainCopy(part.content);
+		}
+		marks.push(mark);
 		termChips.push({
 			from,
 			to,
@@ -271,6 +292,13 @@ export function richTextToLlmText(rich: RichText, context: RichTextLlmContext = 
 				text += formatWireXmlTag("VID", { id: String(ref), size, path: sourcePath });
 				break;
 			}
+			case "audio": {
+				const ref = part.ref ?? part.n;
+				const duration = part.duration !== undefined ? `${Math.round(part.duration)}s` : undefined;
+				const sourcePath = resolveMediaPath ? resolveMediaPath(part) : part.link;
+				text += formatWireXmlTag("AUD", { id: String(ref), duration, path: sourcePath });
+				break;
+			}
 			case "paste": {
 				const content = richTextToLlmText(part.content, context);
 				text += part.wrapped ? formatWireXmlTag("ATT", { id: String(part.ref ?? part.n) }, content) : content;
@@ -301,7 +329,7 @@ export interface ProviderWireResolver {
 	resolveAtom(kind: Exclude<WireReferenceKind, "SEC">, n: number): RichTextAtom | undefined;
 }
 
-const WIRE_BODY_RE = /^(IMG|VID|ATT|MDL|SEC)([1-9][0-9]*)$/;
+const WIRE_BODY_RE = /^(IMG|VID|AUD|ATT|MDL|SEC)([1-9][0-9]*)$/;
 
 /** Mask keyed secret tokens and resolve session-bound `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references. */
 export function richTextFromProviderText(

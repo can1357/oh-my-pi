@@ -11,11 +11,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock, listProcessesWithEnvPrefix, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { filterChildShellEnv, isEnoent } from "@oh-my-pi/pi-utils";
+import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG, type DaemonClient } from "../../src/daemon/protocol";
-import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../../src/subprocess/worker-client";
+import { resolveWorkerSpawnCmd } from "../../src/subprocess/worker-client";
 import { writeFileAtomically } from "../../src/utils/atomic-file";
 
 const TEARDOWN_TIMEOUT_MS = 10_000;
@@ -59,9 +60,10 @@ export function isAlive(pid: number): boolean {
 
 /**
  * The daemon processes this process started, directly or through a process it started that still
- * runs. A daemon a client spawns is a child of the client's process on every platform: `Bun.spawn`
- * with `detached` only gives it a session of its own, and Windows records the process that called
- * CreateProcess as the parent of one that broke away from its jobs (`spawnBreakaway`).
+ * runs. On Windows a daemon a client spawns is a child of the client's process: Windows records the
+ * process that called CreateProcess as the parent of one that broke away from its jobs
+ * (`spawnBreakaway`). On Linux and macOS `spawnBreakaway` double-forks, so a client's daemons leave
+ * the tree and the walk finds only those {@link IsolatedDaemon.client} started.
  */
 function descendantDaemons(): Process[] {
 	const daemons: Process[] = [];
@@ -79,9 +81,9 @@ function descendantDaemons(): Process[] {
 /**
  * Record the daemons this process launched in the test's daemon dir, for
  * {@link IsolatedDaemon.dispose}. A process a test starts that can launch daemons (it runs a client
- * that spawns them) calls it right before it reports to the test: once it exits, or the test kills
- * it, its daemons are no longer its descendants, and where no process environment is readable
- * (Windows) nothing else finds them. Each call writes a file of its own and publishes it whole.
+ * that spawns them) calls it right before it reports to the test: on Windows, where no process
+ * environment is readable, its daemons are found only as its descendants, which they stop being once
+ * it exits or the test kills it. Each call writes a file of its own and publishes it whole.
  */
 export async function recordLaunchedDaemons(): Promise<void> {
 	const dir = process.env[DAEMON_DIR_ENV];
@@ -149,12 +151,12 @@ function openDaemon(pid: number, startedAt: number): Process | null {
  * second until one answers, so on a loaded machine a test can start daemons nobody tracked; one that
  * starts after `dir` is removed makes it again and takes its free lock. Three sources find them. On
  * Linux and macOS each has `dir` in its environment, which the process list reads whoever parents
- * the daemon; where no process environment is readable (Windows) that list is empty. On every
- * platform `known` holds, beside the processes the test tracked, the daemons this process started
- * while `dir` was set ({@link descendantDaemons}), among them each the client spawned, as the client
- * runs in this process, and those a launcher process the test started recorded in `dir`
- * ({@link recordedDaemons}), which the walk no longer reaches once that launcher exited. Each is
- * signalled and waited on through the one reference its source checked.
+ * the daemon; where no process environment is readable (Windows) that list is empty. `known` holds,
+ * beside the processes the test tracked, the daemons this process started while `dir` was set that
+ * are still in its tree ({@link descendantDaemons}), on Windows among them each the client spawned,
+ * as the client runs in this process, and those a launcher process the test started recorded in
+ * `dir` ({@link recordedDaemons}), which the walk no longer reaches once that launcher exited. Each
+ * is signalled and waited on through the one reference its source checked.
  */
 async function killDaemonsOf(dir: string, known: readonly Process[]): Promise<void> {
 	const processes = [...known];
@@ -191,6 +193,9 @@ export class IsolatedDaemon {
 	 */
 	static readonly DISPOSE_TIMEOUT_MS = TEARDOWN_TIMEOUT_MS + 5_000;
 
+	/** Timeout of a test whose body disposes an IsolatedDaemon: bun's default 5 s, and what dispose() may take. */
+	static readonly DISPOSING_TEST_TIMEOUT_MS = 5_000 + IsolatedDaemon.DISPOSE_TIMEOUT_MS;
+
 	private constructor(
 		dir: string,
 		previousDir: string | undefined,
@@ -214,6 +219,22 @@ export class IsolatedDaemon {
 		process.env[DAEMON_DIR_ENV] = dir;
 		delete process.env[DAEMON_TCP_ENV];
 		return new IsolatedDaemon(dir, previousDir, previousTcp, earlierDaemons);
+	}
+
+	/** An isolated running daemon for clients that can probe but must not auto-start it. */
+	static async running(): Promise<IsolatedDaemon> {
+		const harness = await IsolatedDaemon.create();
+		try {
+			await harness.client();
+			return harness;
+		} catch (error) {
+			await harness.dispose();
+			throw error;
+		}
+	}
+
+	[Symbol.asyncDispose](): Promise<void> {
+		return this.dispose();
 	}
 
 	/**
@@ -257,14 +278,16 @@ export class IsolatedDaemon {
 	}
 
 	/**
-	 * Start this dir's daemon as a client does, detached in a session of its own, and wait until it
-	 * answers. The returned connection keeps the daemon from idling out until it is closed.
+	 * Start this dir's daemon with the client's command, cwd and environment, detached in a session of
+	 * its own, and wait until it answers. Unlike the client's double fork it stays this process's
+	 * child, so the start fails at once if it exits first. The returned connection keeps the daemon
+	 * from idling out until it is closed.
 	 */
 	async #start(): Promise<DaemonClient> {
 		const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 		const daemon = Bun.spawn(spawn.cmd, {
 			cwd: spawn.cwd ?? this.dir,
-			env: workerEnvFromParent(),
+			env: filterChildShellEnv(Bun.env, getDotenvProjectDir()),
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "ignore",

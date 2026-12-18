@@ -402,6 +402,32 @@ export type ResolvedJsonReadResource = {
 	content: string;
 } & (ResolvedJsonReadPath | { url: string; selector: JsonSelector });
 
+async function isJsonQueryFile(filePath: string): Promise<boolean> {
+	const stat = await Bun.file(filePath).stat();
+	if (!stat.isFile()) return false;
+	// JSON names always admit; other names must open like JSON, so media keeps its vision-question route.
+	const jsonName = JSON_FILE_PATTERN.test(filePath);
+	return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
+		if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
+		return jsonName || opensLikeJson(header);
+	});
+}
+
+/** Whether text read from `name` (a path or URL) takes a JSON selector: a JSON name, or content opening like JSON. */
+export function isJsonQueryText(name: string, content: string): boolean {
+	return (
+		JSON_FILE_PATTERN.test(name) || opensLikeJson(Buffer.from(content.slice(0, IMAGE_METADATA_HEADER_BYTES), "utf-8"))
+	);
+}
+
+/** Admit a file already located by a URL, without interpreting its literal path as a selector. */
+export async function resolveLocatedJsonReadPath(
+	absolutePath: string,
+	selector: JsonSelector,
+): Promise<ResolvedJsonReadPath | null> {
+	return (await isJsonQueryFile(absolutePath)) ? { absolutePath, selector } : null;
+}
+
 /**
  * Resolves `file?q=…` to an existing non-image file, falling back to a unique
  * workspace suffix match; null when the path is not a JSON query or no file exists.
@@ -418,20 +444,8 @@ export async function resolveJsonReadPath(
 	if (!selector) return null;
 
 	const absolutePath = await resolveReadPath(target.jsonPath, session.cwd);
-	// A `.json`/`.jsonl`/`.ndjson` name always admits; any other name (a backup, an
-	// extensionless file) admits only when it opens like JSON, so `?q=` on a video,
-	// SVG, PDF or raster image keeps its vision-question route.
-	const resolved = async (filePath: string): Promise<boolean> => {
-		const stat = await Bun.file(filePath).stat();
-		if (!stat.isFile()) return false;
-		const jsonName = JSON_FILE_PATTERN.test(filePath);
-		return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
-			if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
-			return jsonName || opensLikeJson(header);
-		});
-	};
 	try {
-		return (await resolved(absolutePath)) ? { absolutePath, selector } : null;
+		return await resolveLocatedJsonReadPath(absolutePath, selector);
 	} catch (error) {
 		if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) return null;
 	}
@@ -439,7 +453,7 @@ export async function resolveJsonReadPath(
 	const suffixMatch = await findSuffixMatchCached(session, suffixCache, target.jsonPath, signal);
 	if (!suffixMatch) return null;
 	try {
-		if (!(await resolved(suffixMatch.absolutePath))) return null;
+		if (!(await isJsonQueryFile(suffixMatch.absolutePath))) return null;
 	} catch (error) {
 		if (isNotFoundError(error)) return null;
 		throw error;
@@ -470,7 +484,7 @@ export async function readJson(
 
 	let queryOutput: string;
 	if ("content" in resolvedJsonPath) {
-		await using scratch = await TempDir.create("@omp-read-json-");
+		await using scratch = await TempDir.create("omp-read-json-");
 		const inputPath = scratch.join("input.json");
 		await Bun.write(inputPath, resolvedJsonPath.content);
 		queryOutput = await executeJsonQuery(inputPath, resolvedJsonPath.selector, signal);

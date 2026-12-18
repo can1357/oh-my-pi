@@ -20,7 +20,7 @@ function textOutput(result: AgentToolResult<ReadToolDetails>): string {
 }
 
 function createSession(cwd: string): ToolSession {
-	const settings = Settings.isolated();
+	const settings = Settings.isolated({ "edit.mode": "hashline" });
 	// Structural summarization would answer whole-file reads from the summarizer
 	// instead of the range path under test.
 	cfgReadSummarizeEnabled.set(settings, false);
@@ -40,7 +40,7 @@ describe("read tool single-pass file access", () => {
 	let tmpDir: string;
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@read-single-pass-");
+		tmp = TempDir.createSync("read-single-pass-");
 		tmpDir = tmp.path();
 	});
 
