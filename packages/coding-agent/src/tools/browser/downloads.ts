@@ -7,6 +7,7 @@ import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
 import { devtoolsFrameId } from "./frames";
 import { browserConnection } from "./launch";
+import { blockedDownload, RelayDownloadProgress } from "./relay/download-attribution";
 import type { AutomaticDownloadsSetting, RelayDownloadItem } from "./relay/protocol";
 
 /** How a download ended: saved, stopped part way (Chrome's reason in `error`), or refused by Chrome or a policy. */
@@ -85,12 +86,6 @@ interface DownloadWaiter {
 /** Chromium names an `allowAndName` download after its GUID, a lowercase UUID. */
 const DOWNLOAD_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Chrome's interrupt reasons that mean it refused the file rather than failed to fetch it. */
-const BLOCKED_REASONS: Record<string, true> = {
-	FILE_BLOCKED: true,
-	FILE_VIRUS_INFECTED: true,
-	FILE_SECURITY_CHECK_FAILED: true,
-};
 /** Chrome's danger verdicts that let a download finish without the user. */
 const SAFE_DANGER: Record<string, true> = { safe: true, accepted: true, allowlistedByPolicy: true, "": true };
 /** How long after a PDF opens in the tab a download of it may still show up on its own before omp saves it itself. */
@@ -109,11 +104,16 @@ export class DownloadManager {
 	readonly #notice: (text: string) => boolean;
 	#directory?: string;
 	#arming?: Promise<void>;
+	/** The named wait sent to Chrome before it can join #waiters. Only its owner may withdraw it. */
+	#armingFor?: DownloadPlacement;
 	#session?: CDPSession;
 	#connection?: Connection;
 	readonly #pending = new Map<string, PendingDownload>();
 	/** Chrome's items the relay attributed to this tab, by id; `ended` once settled. */
-	readonly #relayItems = new Map<number, { item: RelayDownloadItem; ended: boolean; dangerNoticed: boolean }>();
+	readonly #relayItems = new Map<
+		number,
+		{ item: RelayDownloadItem; progress: RelayDownloadProgress; dangerNoticed: boolean }
+	>();
 	readonly #completed: BrowserDownload[] = [];
 	/** Ended downloads no wait has taken yet, and downloads whose saved file could not be found. */
 	readonly #unclaimed: Array<BrowserDownload | ToolError> = [];
@@ -212,10 +212,19 @@ export class DownloadManager {
 			...(options.dir === undefined ? {} : { dir: options.dir }),
 			...(options.filename === undefined ? {} : { filename: plainFilename(options.filename) }),
 		};
-		if (this.#unclaimed.length === 0) {
-			// A rejected `arming` nobody awaits would surface as an unhandled rejection.
+		const sharedArm = this.#relay && this.#arming !== undefined;
+		if (this.#relay && this.#unclaimed.length) {
+			// A download already in hand needs no filename, but the site may still need permission.
+			try {
+				await untilAborted(signal, this.#armRelayWait({}, false));
+			} finally {
+				this.#rearm();
+			}
+		} else if (!this.#unclaimed.length && (!this.#relay || !this.#waiters.length)) {
+			// The relay already armed the head waiter. Sending that name twice can overwrite
+			// the first file if Chrome has started it and a second download starts before it ends.
 			if (signal?.aborted) throw signal.reason;
-			// The tab that pointed Chromium last resets it to the browser's default folder when it closes, so re-point it.
+			if (this.#relay && !sharedArm) this.#armingFor = placement;
 			const arming = (this.#arming ??= (
 				this.#relay ? this.#armRelayWait(placement) : this.enable(this.#directory)
 			).finally(() => {
@@ -224,18 +233,17 @@ export class DownloadManager {
 			try {
 				await untilAborted(signal, arming);
 			} catch (error) {
-				// Abort with the caller's reason, as the waits below do.
+				if (this.#armingFor === placement) {
+					this.#armingFor = undefined;
+					// A refused, unnamed wait has no filename to withdraw.
+					if (placement.filename !== undefined || signal?.aborted) this.#rearm();
+				}
 				if (signal?.aborted) throw signal.reason;
 				throw error;
 			}
-		} else if (this.#relay) {
-			// A download that finished before the wait still makes this a wait: the site may then start several
-			// downloads without Chrome's prompt, as after any other. The one in hand is returned even if Chrome blocks more.
-			try {
-				await untilAborted(signal, this.#armRelayWait({}, false));
-			} finally {
-				// The download in hand ends the wait: the tab owns downloads again only while a wait or run says so.
-				this.#rearm();
+			if (this.#armingFor === placement) {
+				this.#armingFor = undefined;
+				if (signal?.aborted || this.#unclaimed.length) this.#rearm();
 			}
 		}
 		const ready = this.#unclaimed.shift();
@@ -246,7 +254,7 @@ export class DownloadManager {
 		const onAbort = () => {
 			const index = this.#waiters.indexOf(waiter);
 			if (index >= 0) this.#waiters.splice(index, 1);
-			this.#rearm();
+			if (index === 0) this.#rearm();
 			reject(signal?.reason);
 		};
 		const waiter: DownloadWaiter = {
@@ -257,6 +265,7 @@ export class DownloadManager {
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
 		this.#waiters.push(waiter);
+		if (sharedArm && this.#waiters.length === 1) this.#rearm();
 		return await promise;
 	}
 
@@ -277,8 +286,8 @@ export class DownloadManager {
 	 */
 	timeoutNote(since: number): string {
 		const seen = this.#notes.filter(note => note.at >= since).map(note => note.text);
-		for (const { item, ended } of this.#relayItems.values()) {
-			if (ended) continue;
+		for (const { item, progress } of this.#relayItems.values()) {
+			if (progress.ended) continue;
 			const total = item.totalBytes > 0 ? ` of ${item.totalBytes}` : "";
 			seen.push(`a download of ${item.finalUrl || item.url} is still running (${item.bytesReceived}${total} bytes)`);
 		}
@@ -300,7 +309,7 @@ export class DownloadManager {
 		if (active) {
 			for (const text of this.#heldNotices.splice(0)) if (!this.#notice(text)) this.#heldNotices.push(text);
 		}
-		this.#rearm();
+		if (!this.#armingFor && !this.#waiters.length) this.#rearm();
 	}
 
 	/** Detach event listeners and reject outstanding waits. */
@@ -410,11 +419,15 @@ export class DownloadManager {
 		if (!isRecord(event) || event.targetId !== this.#targetId) return;
 		const item = relayDownloadItem(event.download);
 		if (!item) return;
-		const known = this.#relayItems.get(item.id);
-		if (known?.ended) return;
-		const entry = { item, ended: item.state !== "in_progress", dangerNoticed: known?.dangerNoticed ?? false };
+		const entry = this.#relayItems.get(item.id) ?? {
+			item,
+			progress: new RelayDownloadProgress(),
+			dangerNoticed: false,
+		};
+		if (!entry.progress.accept(item)) return;
+		entry.item = item;
 		this.#relayItems.set(item.id, entry);
-		if (!entry.ended) {
+		if (!entry.progress.ended) {
 			if (!Object.hasOwn(SAFE_DANGER, item.danger) && !entry.dangerNoticed) {
 				entry.dangerNoticed = true;
 				const text = `Chrome holds the download of ${item.finalUrl || item.url} as dangerous (${item.danger}): it finishes only once the user keeps it in Chrome's download bubble.`;
@@ -430,11 +443,7 @@ export class DownloadManager {
 	async #endRelay(item: RelayDownloadItem): Promise<void> {
 		const filename = item.filename ? chromeBasename(item.filename) : "";
 		const state: DownloadState =
-			item.state === "complete"
-				? "complete"
-				: item.error && Object.hasOwn(BLOCKED_REASONS, item.error)
-					? "blocked"
-					: "interrupted";
+			item.state === "complete" ? "complete" : blockedDownload(item.error) ? "blocked" : "interrupted";
 		const download: BrowserDownload = {
 			path: state === "complete" ? item.filename : "",
 			suggestedFilename: item.suggestedFilename || filename,
@@ -536,6 +545,11 @@ export class DownloadManager {
 		const waiter = this.#waiters.shift();
 		if (!waiter) {
 			this.#unclaimed.push(result);
+			// The relay can deliver a replay or resumed file before answering allowDownloads.
+			if (this.#armingFor) {
+				this.#armingFor = undefined;
+				this.#rearm();
+			}
 			if (!(result instanceof ToolError))
 				this.#tell(describeEnded(result, this.#navigationDownloads.has(result.finalUrl)));
 			return;
@@ -547,6 +561,17 @@ export class DownloadManager {
 			return;
 		}
 		this.#place(result, waiter.placement).then(download => waiter.resolve({ ...download }), waiter.reject);
+	}
+
+	/** A later Chrome ID can already own the requested name while an earlier file resumes.
+	 * Until Chrome reports its path, even a currently empty destination can be reserved. */
+	#reservedPath(target: string): boolean {
+		for (const { item, progress } of this.#relayItems.values()) {
+			if (progress.ended && !(progress.interrupted && item.canResume && item.filename)) continue;
+			if (!item.filename || path.relative(item.filename, target) === "") return true;
+		}
+		// A finished file may already have moved away from its original Chrome path.
+		return this.#completed.some(file => file.path && path.relative(file.path, target) === "");
 	}
 
 	/**
@@ -564,6 +589,10 @@ export class DownloadManager {
 			this.#tell(
 				`Chrome saved ${download.filename} at ${download.path}, which is not on this machine, so omp could not move it to ${target}.`,
 			);
+			return download;
+		}
+		if (this.#relay && this.#reservedPath(target)) {
+			this.#tell(`Kept ${download.path} because another download may use ${target}.`);
 			return download;
 		}
 		try {
@@ -675,6 +704,10 @@ function relayDownloadItem(value: unknown): RelayDownloadItem | undefined {
 		fileSize,
 		bytesReceived,
 		state,
+		...(typeof value.canResume === "boolean" ? { canResume: value.canResume } : {}),
+		...(typeof value.resumeCount === "number" && Number.isSafeInteger(value.resumeCount) && value.resumeCount >= 0
+			? { resumeCount: value.resumeCount }
+			: {}),
 		...(typeof error === "string" ? { error } : {}),
 		danger: typeof danger === "string" ? danger : "",
 		startTime: typeof startTime === "string" ? startTime : "",

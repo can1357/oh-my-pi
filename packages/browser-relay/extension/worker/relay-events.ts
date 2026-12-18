@@ -35,6 +35,15 @@ const ownNames = new Map<string, string>();
 const relayRequests = new Map<string, number>();
 /** Chrome's items for the relay's `download` requests: forwarded like a page's. */
 const relayItems = new Set<number>();
+/** Deliver snapshots for one item in Chrome event order, even when search() answers out of order. */
+const pendingChanges = new Map<number, Promise<void>>();
+const resumes = new Map<number, number>();
+
+function forgetDownload(id: number): void {
+	resumes.delete(id);
+	relayItems.delete(id);
+	suggestedNames.delete(id);
+}
 /** The name Chrome suggested for each running download, before any rename, by id. */
 const suggestedNames = new Map<number, string>();
 
@@ -156,19 +165,39 @@ export function installRelayEvents(): void {
 	});
 	chrome.downloads?.onChanged.addListener(delta => {
 		if (!FORWARDED_CHANGES.some(key => key in delta)) return;
-		void chrome.downloads.search({ id: delta.id }).then(
-			([item]) => {
-				if (!item || !forwarded(item)) return;
-				broadcastRelayEvent({ t: "download", download: relayDownloadItem(item) });
-				if (item.state !== "in_progress") {
-					suggestedNames.delete(item.id);
-					relayItems.delete(item.id);
-				}
-			},
-			() => {
-				// The item was erased before Chrome answered.
-			},
-		);
+		const id = delta.id;
+		// Record the actual transition, even if a fast retry ends before search resolves.
+		if (delta.state?.previous === "interrupted" && delta.state.current === "in_progress") {
+			resumes.set(id, (resumes.get(id) ?? 0) + 1);
+		}
+		const resumeCount = resumes.get(id) ?? 0;
+		const snapshot = chrome.downloads.search({ id }).catch(() => []);
+		const previous = pendingChanges.get(id);
+		const send = async () => {
+			await previous;
+			const [item] = await snapshot;
+			if (!item || !pendingChanges.has(id)) return;
+			// A search started in a previous attempt can see the newest attempt's
+			// interruption. Only the newer request may publish that snapshot.
+			if ((resumes.get(id) ?? 0) > resumeCount) return;
+			if (forwarded(item)) {
+				const download = { ...relayDownloadItem(item), resumeCount, canResume: item.canResume };
+				broadcastRelayEvent({ t: "download", download });
+			}
+			// A viewer PDF was requested by the relay. Losing its ID here would
+			// make the resumed item look like the extension's own export.
+			if (item.state === "complete" || (item.state === "interrupted" && !item.canResume)) {
+				forgetDownload(id);
+			}
+		};
+		const pending = send().finally(() => {
+			if (pendingChanges.get(id) === pending) pendingChanges.delete(id);
+		});
+		pendingChanges.set(id, pending);
+	});
+	chrome.downloads?.onErased?.addListener(id => {
+		pendingChanges.delete(id);
+		forgetDownload(id);
 	});
 	// Registered once at start, as Chrome requires; a download nobody names gets Chrome's own name at once.
 	chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
@@ -206,7 +235,9 @@ export function installRelayEvents(): void {
 		const tabId = source.tabId;
 		const relayInitiated = attachmentEnded(tabId);
 		// The relay's own detach is reported at once: it answers its detach RPC only after this event.
-		if (relayInitiated) {
+		// A user cancellation must retire a pending download name before another
+		// download can start. It does not need the URL of a new navigation.
+		if (relayInitiated || reason === "canceled_by_user") {
 			broadcastRelayEvent({ t: "detached", tabId, reason, relayInitiated });
 			return;
 		}

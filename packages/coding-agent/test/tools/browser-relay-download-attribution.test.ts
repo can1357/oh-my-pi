@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import {
 	CLOSED_TAB_MEMORY_MS,
 	DOWNLOAD_ARM_GRACE_MS,
+	FINISHED_DOWNLOAD_MEMORY_MS,
 	DownloadAttributor,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/download-attribution";
 
@@ -88,6 +89,41 @@ it("links a download through a popup Chrome closed, until the closed tab is forg
 	expect(owners.created("a:item-2", download("https://statements.example/pdf"), undefined, drivesAll)).toMatchObject({
 		kind: "none",
 	});
+});
+
+it("keeps a resumed download with its original tab while new downloads age out completed items", () => {
+	let now = 0;
+	const owners = new DownloadAttributor(() => now);
+	const item = download("https://bank.example/");
+	owners.created("a:1", item, "a:tab", drivesAll);
+	owners.changed("a:1", { state: "interrupted", error: "NETWORK_FAILED", canResume: true });
+	now += FINISHED_DOWNLOAD_MEMORY_MS + 1;
+	owners.created("a:pause", item, "a:other", drivesAll);
+	expect(owners.owner("a:1")).toEqual({ kind: "tab", tabKey: "a:tab" });
+	owners.changed("a:1", { state: "in_progress", resumeCount: 1 });
+	now += FINISHED_DOWNLOAD_MEMORY_MS + 1;
+	owners.created("a:2", item, "a:other", drivesAll);
+	expect(owners.owner("a:1")).toEqual({ kind: "tab", tabKey: "a:tab" });
+	owners.changed("a:1", { state: "complete" });
+	now += FINISHED_DOWNLOAD_MEMORY_MS + 1;
+	owners.created("a:3", item, "a:other", drivesAll);
+	expect(owners.owner("a:1")).toBeUndefined();
+});
+
+it("never delivers a paused download to a replacement using a closed tab's key", () => {
+	let now = 0;
+	const owners = new DownloadAttributor(() => now);
+	const item = download("https://bank.example/");
+	owners.tabChanged("t", item.referrer, undefined);
+	owners.created("file", item, "t", drivesAll);
+	owners.changed("file", { state: "interrupted", canResume: true });
+	owners.tabClosed("t");
+	owners.tabChanged("t", item.referrer, undefined);
+	expect(owners.changed("file", { state: "in_progress", resumeCount: 1 })).toBe(false);
+	expect(owners.owner("file")).toMatchObject({ kind: "none" });
+	now += FINISHED_DOWNLOAD_MEMORY_MS + 1;
+	owners.created("next", item, "t", drivesAll);
+	expect(owners.owner("file")).toBeUndefined();
 });
 
 it("disarms a tab whose relay connection went away", () => {

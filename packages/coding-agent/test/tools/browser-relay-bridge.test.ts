@@ -2301,6 +2301,62 @@ describe("RelayBridge downloads", () => {
 		expect(events(next, "OMP.download")).toHaveLength(0);
 	});
 
+	it("never replays a completed file to a replacement worker after a metadata update", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await openPage(bridge, ext, 1);
+		const [worker, id] = await driveTab(bridge, ext, 1);
+		await arm(bridge, id, 1);
+		const saved = item(11, { state: "complete", filename: "/d/old.pdf" });
+		await fromExt(bridge, ext, { t: "download", download: saved, tabId: 1 });
+		expect(events(worker, "OMP.download")).toHaveLength(1);
+		bridge.cdpClosed(id);
+		await fromExt(bridge, ext, { t: "download", download: { ...saved, fileSize: 8 } });
+		const [next, nextId] = client(bridge, pageId(1));
+		await arm(bridge, nextId, 1, { wait: true, filename: "next.pdf" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		await fromExt(bridge, ext, { t: "download", download: item(12, { state: "complete" }), tabId: 1 });
+		expect(events(next, "OMP.download").map(event => event.params)).toMatchObject([{ download: { id: 12 } }]);
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[12, "next.pdf"]]);
+	});
+
+	it("hands off the latest state of each download in completion order after a resume", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await openPage(bridge, ext, 1);
+		const interrupted = item(10, { state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 2 });
+		await fromExt(bridge, ext, { t: "download", download: item(10), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: interrupted });
+		await fromExt(bridge, ext, { t: "download", download: item(11, { state: "complete" }), tabId: 1 });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(10, { state: "complete", filename: "/d/resumed.pdf" }),
+		});
+		await fromExt(bridge, ext, { t: "download", download: interrupted });
+		const [next, id] = client(bridge, pageId(1));
+		await arm(bridge, id, 1, { armed: false });
+		await arm(bridge, id, 1);
+		expect(events(next, "OMP.download").map(event => event.params)).toMatchObject([
+			{ download: { id: 11, state: "complete" } },
+			{ download: { id: 10, state: "complete", filename: "/d/resumed.pdf" } },
+		]);
+	});
+
+	it("does not use a new tab's filename for an update without a known owner", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, url: "https://bank.example/statements" })],
+			{},
+			{ downloadsProtocol: 2 },
+		);
+		const [worker, id] = await driveTab(bridge, ext, 1);
+		await arm(bridge, id, 1, { wait: true, filename: "fresh.pdf" });
+		await ack(bridge, ext, "nameDownloads");
+		await ack(bridge, ext, "allowDownloads");
+		await fromExt(bridge, ext, { t: "download", download: item(7, { resumeCount: 0, state: "complete" }) });
+		await fromExt(bridge, ext, { t: "download", download: item(8), tabId: 1 });
+		expect(ext.rpcs("nameDownload").map(rpc => [rpc.downloadId, rpc.filename])).toEqual([[8, "fresh.pdf"]]);
+		expect(events(worker, "OMP.download").map(event => event.params)).toMatchObject([{ download: { id: 8 } }]);
+	});
+
 	it("hands a page's reported download to its tab, and every change of it after", async () => {
 		const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
 		const [one] = await driveTab(bridge, ext, 1);

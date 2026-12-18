@@ -594,7 +594,10 @@ export class RelayBridge {
 	/** When the last connection driving each tab went away: its downloads stay its own a while (a worker swap). */
 	readonly #tabsLetGo = new Map<string, number>();
 	/** Downloads awaiting a worker with a listener for this tab. */
-	readonly #heldTabEvents = new Map<string, Array<{ method: string; params: Record<string, unknown>; at: number }>>();
+	readonly #heldTabEvents = new Map<
+		string,
+		Array<{ method: string; params: Record<string, unknown>; at: number; downloadId: number }>
+	>();
 	/** HTTP methods of root-session document requests, by request id, until their response. */
 	readonly #documentRequests = new Map<string, string>();
 	/**
@@ -3150,6 +3153,8 @@ export class RelayBridge {
 		const itemKey = tabKeyOf(inst.code, item.id);
 		let owner = this.#downloadOwners.owner(itemKey);
 		if (owner === undefined) {
+			// A change after the owner expired must not take another tab's pending name.
+			if (item.resumeCount !== undefined) return;
 			const reportedBy = reportedTabId === undefined ? undefined : tabKeyOf(inst.code, reportedTabId);
 			owner = this.#downloadOwners.created(itemKey, item, reportedBy, tabKey => this.#tabDriven(tabKey));
 			this.#log("download attributed", { item: itemKey, owner });
@@ -3162,8 +3167,8 @@ export class RelayBridge {
 				});
 			}
 		}
-		if (item.state !== "in_progress") this.#downloadOwners.finished(itemKey);
-		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, "OMP.download", { download: item });
+		if (!this.#downloadOwners.changed(itemKey, item)) return;
+		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, "OMP.download", { download: item }, item.id);
 	}
 
 	/** Answer Chrome's filename choice for new download `id`, held while its browser names downloads. */
@@ -3183,17 +3188,20 @@ export class RelayBridge {
 	 * Send a relay-private event about `tabKey` (named by its page `targetId`) on the root session of every connection
 	 * driving it: the tab's own sessions end while Chrome keeps it detached.
 	 */
-	#emitToTab(tabKey: string, method: string, params: Record<string, unknown>): void {
+	#emitToTab(tabKey: string, method: string, params: Record<string, unknown>, downloadId?: number): void {
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
 		const drivers = this.#tabDrivers(tabKey).filter(conn => conn.downloadListeners.get(tabKey) !== "detached");
 		for (const conn of drivers) this.#emit(conn, method, event);
 		// An observer may stay attached while the PDF viewer replaces the worker.
 		// A page session or a claim alone does not mean a worker heard the event.
-		if (method !== "OMP.download" || drivers.some(conn => conn.downloadListeners.get(tabKey) === "listening")) return;
-		// Between workers (Chrome detached the tab for its PDF viewer): the next one that arms the tab gets it.
+		if (downloadId === undefined || drivers.some(conn => conn.downloadListeners.get(tabKey) === "listening")) return;
+		// The next worker needs each download's latest snapshot, in the order of the last changes.
+		// Replaying an older interruption before a completed file would consume the first wait.
 		const now = Date.now();
-		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
-		held.push({ method, params: event, at: now });
+		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(
+			entry => entry.downloadId !== downloadId && now - entry.at < HELD_TAB_EVENT_MS,
+		);
+		held.push({ method, params: event, at: now, downloadId });
 		this.#heldTabEvents.set(tabKey, held.slice(-HELD_TAB_EVENTS));
 	}
 

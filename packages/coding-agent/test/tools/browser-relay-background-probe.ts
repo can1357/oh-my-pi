@@ -97,6 +97,72 @@ host().hostSays({ t: "linked" });
 await settle();
 
 switch (Bun.env.PROBE_SCENARIO) {
+	case "resume": {
+		const url = "https://example.com/viewer.pdf";
+		const item = {
+			id: 8,
+			url,
+			finalUrl: url,
+			byExtensionId: "a".repeat(32),
+			state: "in_progress",
+			referrer: "",
+			filename: "",
+			mime: "application/pdf",
+			totalBytes: 4,
+			fileSize: -1,
+			bytesReceived: 0,
+			danger: "safe",
+			startTime: "2026-12-03T10:00:00.000Z",
+		};
+		probe.createDownload = () => {
+			fire("downloadsOnCreated", item);
+			fire("downloadsOnDeterminingFilename", { ...item, filename: "/d/original.pdf" }, () => {});
+			return item.id;
+		};
+		relaySays({ t: "rpc", id: 10, op: "download", tabId: 5, url });
+		await settleUntil(() => probe.sent.some(x => x.t === "rpcResult" && x.id === 10), "the PDF request");
+		const stopped = { ...item, state: "interrupted", error: "NETWORK_FAILED", canResume: true };
+		probe.searchResult = [stopped];
+		fire("downloadsOnChanged", { id: 8, state: { previous: "in_progress", current: "interrupted" } });
+		await settle();
+		const slow = Promise.withResolvers<unknown[]>();
+		probe.searchResult = slow.promise;
+		fire("downloadsOnChanged", { id: 8, state: { previous: "interrupted", current: "in_progress" } });
+		await settle();
+		const done = { ...item, state: "complete", filename: "/d/final.pdf", bytesReceived: 4, fileSize: 4 };
+		probe.searchResult = [done];
+		fire("downloadsOnChanged", { id: 8, state: { previous: "in_progress", current: "complete" } });
+		await settle();
+		slow.resolve([item]);
+		await settle();
+		// Forget pending lookups on erase. A different ID can complete while this search is pending.
+		const erased = Promise.withResolvers<unknown[]>();
+		probe.searchResult = erased.promise;
+		fire("downloadsOnChanged", { id: 10, state: { current: "complete" } });
+		fire("downloadsOnErased", 10);
+		const pageFile = { ...done, byExtensionId: undefined };
+		probe.searchResult = [{ ...pageFile, id: 11 }];
+		fire("downloadsOnChanged", { id: 11, state: { current: "complete" } });
+		await settle();
+		report.independent = probe.sent.some(x => x.t === "download" && (x.download as { id: number }).id === 11);
+		erased.resolve([{ ...pageFile, id: 10 }]);
+		await settle();
+		// Both searches can see the same interruption of the most recent attempt.
+		const late = Promise.withResolvers<unknown[]>();
+		probe.searchResult = late.promise;
+		const restart = { id: 12, state: { previous: "interrupted", current: "in_progress" } };
+		fire("downloadsOnChanged", restart);
+		const latest = { ...stopped, id: 12, byExtensionId: undefined, bytesReceived: 3 };
+		probe.searchResult = [latest];
+		fire("downloadsOnChanged", restart);
+		late.resolve([latest]);
+		await settle();
+		// Chrome's own extension exports must still stay out of the tab's downloads.
+		probe.searchResult = [{ ...done, id: 9 }];
+		fire("downloadsOnChanged", { id: 9, state: { current: "complete" } });
+		await settle();
+		break;
+	}
 	case "panel": {
 		const port = new FakePort("omp-panel");
 		fire("runtimeOnConnect", port);

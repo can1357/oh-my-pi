@@ -447,6 +447,223 @@ describe("browser open options CDP helpers", () => {
 		expect(downloads.list()).toEqual([download]);
 	});
 
+	it.each([false, true])(
+		"returns a resumed file once, including a direct completion (progress: %s)",
+		async progress => {
+			const { downloads, emit, item } = fakeRelayDownloads();
+			await downloads.start();
+			const stopped = item({ state: "interrupted", bytesReceived: 3, error: "NETWORK_FAILED" });
+			const saved = item({ state: "complete", filename: "/d/file.pdf", mime: "application/pdf", fileSize: 8 });
+			emit(stopped);
+			emit(stopped);
+			if (progress) emit(item({ resumeCount: 1, bytesReceived: 3 }));
+			emit(saved);
+			emit(item({ bytesReceived: 5 }));
+			emit(stopped);
+			emit(saved);
+			emit(item({ id: 8, state: "complete", filename: "/d/next.pdf" }));
+			const first = await downloads.wait();
+			const second = await downloads.wait();
+			expect(second.path).toBe("/d/file.pdf");
+			const next = await downloads.wait();
+			expect(first).toMatchObject({ state: "interrupted", path: "", bytes: 3 });
+			expect(second).toMatchObject({
+				state: "complete",
+				path: "/d/file.pdf",
+				bytes: 8,
+				mimeType: "application/pdf",
+			});
+			expect(next.path).toBe("/d/next.pdf");
+			expect(downloads.list()).toEqual([first, second, next]);
+			await downloads.close();
+		},
+	);
+
+	it.each(["USER_CANCELED", "FILE_BLOCKED", "FILE_VIRUS_INFECTED", "FILE_SECURITY_CHECK_FAILED"])(
+		"does not let a late completion consume the next wait after %s",
+		async error => {
+			const { downloads, emit, item } = fakeRelayDownloads();
+			await downloads.start();
+			emit(item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 }));
+			emit(item({ state: "interrupted", error }));
+			emit(item({ resumeCount: 1 }));
+			emit(item({ state: "complete", filename: "/d/old.pdf" }));
+			emit(item({ id: 8, state: "complete", filename: "/d/next.pdf" }));
+			expect((await downloads.wait()).state).toBe("interrupted");
+			expect((await downloads.wait()).path).toBe("/d/next.pdf");
+			expect(downloads.list()).toHaveLength(2);
+			await downloads.close();
+		},
+	);
+
+	it("ignores replayed progress and repeated interruptions until Chrome really resumes", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		const progress = item({ bytesReceived: 2 });
+		const stopped = item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 });
+		emit(progress);
+		emit(stopped);
+		emit(progress);
+		expect(downloads.timeoutNote(0)).not.toContain("still running");
+		emit(stopped);
+		emit(item({ resumeCount: 1, bytesReceived: 3 }));
+		expect(downloads.timeoutNote(0)).toContain("still running");
+		const again = item({ state: "interrupted", error: "NETWORK_TIMEOUT", bytesReceived: 5, resumeCount: 1 });
+		emit(again);
+		emit(item({ resumeCount: 1, bytesReceived: 3 }));
+		emit(again);
+		emit(item({ resumeCount: 0, state: "complete", filename: "/d/late.pdf" }));
+		// A second attempt can itself be interrupted before Chrome's first progress snapshot.
+		emit(item({ resumeCount: 2, state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 6 }));
+		emit(item({ id: 8, state: "complete", filename: "/d/next.pdf" }));
+		expect((await downloads.wait()).bytes).toBe(3);
+		expect((await downloads.wait()).bytes).toBe(5);
+		expect((await downloads.wait()).bytes).toBe(6);
+		expect((await downloads.wait()).path).toBe("/d/next.pdf");
+		await downloads.close();
+	});
+
+	it.each(["abort", "finish"])("retires the requested name on %s while Chrome enables downloads", async outcome => {
+		const gate = Promise.withResolvers<void>();
+		const { downloads, emit, item, sent } = fakeRelayDownloads((_, params) => (params.wait ? gate.promise : {}));
+		await downloads.start();
+		const controller = new AbortController();
+		downloads.setRunActive(true);
+		const waiting = downloads.wait({ filename: "old.pdf", signal: controller.signal });
+		if (outcome === "abort") {
+			controller.abort();
+			expect(await rejectionOf(waiting)).toBe(controller.signal.reason);
+		} else {
+			emit(item({ state: "interrupted", error: "NETWORK_FAILED" }));
+			await Promise.resolve();
+			expect(downloads.list()[0]?.state).toBe("interrupted");
+		}
+		expect(sent.at(-1)).toMatchObject({ method: "OMP.armDownloads", params: { armed: true } });
+		expect(sent.at(-1)?.params).not.toHaveProperty("filename");
+		expect(sent.at(-1)?.params).not.toHaveProperty("wait");
+		gate.resolve();
+		if (outcome === "finish") expect((await waiting).state).toBe("interrupted");
+		await downloads.arming;
+		await downloads.close();
+	});
+
+	it.each(["first", "second"])("aborting the %s shared wait preserves the surviving name", async which => {
+		const gate = Promise.withResolvers<void>();
+		const { downloads, emit, item, sent } = fakeRelayDownloads((_, params) => (params.wait ? gate.promise : {}));
+		await downloads.start();
+		const a = new AbortController();
+		const b = new AbortController();
+		const first = downloads.wait({ signal: a.signal, filename: "a.pdf" });
+		const second = downloads.wait({ signal: b.signal, filename: "b.pdf" });
+		const losing = which === "first" ? a : b;
+		const rejected = rejectionOf(which === "first" ? first : second);
+		losing.abort();
+		expect(await rejected).toBe(losing.signal.reason);
+		if (which === "second") expect(sent.at(-1)?.params.filename).toBe("a.pdf");
+		gate.resolve();
+		await downloads.arming;
+		const filename = which === "first" ? "b.pdf" : "a.pdf";
+		const saved = path.join(await tempDir(), filename);
+		expect(sent.at(-1)?.params.filename).toBe(filename);
+		emit(item({ state: "complete", filename: saved }));
+		expect((await (which === "first" ? second : first)).path).toBe(saved);
+		await downloads.close();
+	});
+
+	it("does not offer an in-flight download's filename again to a concurrent wait", async () => {
+		const { downloads, sent, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		const dir = await tempDir();
+		const a = path.join(dir, "first.pdf");
+		const b = path.join(dir, "second.pdf");
+		await Bun.write(a, "first");
+		await Bun.write(b, "second");
+		const first = downloads.wait({ filename: "first.pdf" });
+		await downloads.arming;
+		emit(item({ filename: a }));
+		const second = downloads.wait({ filename: "second.pdf" });
+		await downloads.arming;
+		downloads.setRunActive(true);
+		const abort = new AbortController();
+		const canceled = rejectionOf(downloads.wait({ filename: "third.pdf", signal: abort.signal }));
+		abort.abort();
+		await canceled;
+		emit(item({ filename: a, state: "complete" }));
+		expect((await first).path).toBe(a);
+		emit(item({ id: 8, filename: b, state: "complete" }));
+		expect((await second).path).toBe(b);
+		expect(sent.flatMap(c => (c.params.filename ? [c.params.filename] : []))).toEqual(["first.pdf", "second.pdf"]);
+		expect(await Bun.file(a).text()).toBe("first");
+		expect(await Bun.file(b).text()).toBe("second");
+		await downloads.close();
+	});
+
+	it.each(["known", "pending"])(
+		"keeps both files when Chrome's second filename is %s during a resume",
+		async phase => {
+			const { downloads, emit, item } = fakeRelayDownloads();
+			await downloads.start();
+			const dir = await tempDir();
+			const old = path.join(dir, "old.pdf");
+			const fresh = path.join(dir, "fresh.pdf");
+			emit(item({ state: "interrupted", error: "NETWORK_FAILED" }));
+			expect((await downloads.wait()).state).toBe("interrupted");
+			const waiting = downloads.wait({ filename: "fresh.pdf" });
+			await downloads.arming;
+			emit(item({ id: 8, filename: phase === "known" ? fresh : "" }));
+			await Bun.write(old, "older transfer");
+			await Bun.write(fresh, "different transfer");
+			emit(item({ state: "complete", resumeCount: 1, filename: old }));
+			const first = await waiting;
+			emit(item({ id: 8, state: "complete", filename: fresh }));
+			const next = await downloads.wait();
+			expect(await Bun.file(fresh).text()).toBe("different transfer");
+			expect(await Bun.file(old).text()).toBe("older transfer");
+			expect([first.path, next.path]).toEqual([old, fresh]);
+			await downloads.close();
+		},
+	);
+
+	it("keeps a completed file at its own path when two named downloads finish in reverse order", async () => {
+		const { downloads, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		const dir = await tempDir();
+		const a = path.join(dir, "first.pdf");
+		const b = path.join(dir, "second.pdf");
+		const first = downloads.wait({ filename: "first.pdf" });
+		await downloads.arming;
+		emit(item({ filename: a }));
+		const second = downloads.wait({ filename: "second.pdf" });
+		emit(item({ id: 8, filename: b }));
+		await Bun.write(a, "first");
+		await Bun.write(b, "second");
+		emit(item({ id: 8, state: "complete", filename: b }));
+		expect((await first).path).toBe(b);
+		emit(item({ state: "complete", filename: a }));
+		expect((await second).path).toBe(a);
+		expect(await Bun.file(a).text()).toBe("first");
+		expect(await Bun.file(b).text()).toBe("second");
+		await downloads.close();
+	});
+
+	it("can reuse a relay path vacated by a previous move", async () => {
+		const { downloads, emit, item } = fakeRelayDownloads();
+		await downloads.start();
+		const dir = await tempDir();
+		const a = path.join(dir, "a.pdf");
+		const b = path.join(dir, "b.pdf");
+		const archive = path.join(dir, "archive.pdf");
+		await Bun.write(a, "first");
+		emit(item({ state: "complete", filename: a }));
+		expect((await downloads.wait({ filename: "archive.pdf" })).path).toBe(archive);
+		await Bun.write(b, "second");
+		emit(item({ id: 8, state: "complete", filename: b }));
+		expect((await downloads.wait({ filename: "a.pdf" })).path).toBe(a);
+		expect(await Bun.file(archive).text()).toBe("first");
+		expect(await Bun.file(a).text()).toBe("second");
+		await downloads.close();
+	});
+
 	it("reports a download Chrome refused as blocked", async () => {
 		const { downloads, item, emit } = fakeRelayDownloads();
 		await downloads.start();
@@ -470,6 +687,12 @@ describe("browser open options CDP helpers", () => {
 			["OMP.armDownloads", undefined],
 			["OMP.armDownloads", true],
 		]);
+		const named = await rejectionOf(downloads.wait({ filename: "blocked.pdf" }));
+		expect(named).toBeInstanceOf(ToolError);
+		expect(sent.some(c => c.params.wait && c.params.filename === "blocked.pdf")).toBe(true);
+		expect(sent.at(-1)).toMatchObject({ method: "OMP.armDownloads", params: { armed: false } });
+		expect(sent.at(-1)?.params).not.toHaveProperty("filename");
+		expect(sent.at(-1)?.params).not.toHaveProperty("wait");
 	});
 
 	it("tells the user once when a wait lets the site download without Chrome's prompt", async () => {

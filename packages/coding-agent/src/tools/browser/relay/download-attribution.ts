@@ -15,6 +15,50 @@ export const FINISHED_DOWNLOAD_MEMORY_MS = 10 * 60_000;
 /** Longest opener chain followed; Chrome's are short, and a cycle must end. */
 const MAX_OPENER_DEPTH = 16;
 
+type DownloadUpdate = Pick<RelayDownloadItem, "state" | "error" | "resumeCount" | "canResume">;
+
+export function blockedDownload(error?: string): boolean {
+	return error === "FILE_BLOCKED" || error === "FILE_VIRUS_INFECTED" || error === "FILE_SECURITY_CHECK_FAILED";
+}
+
+/** One Chrome ID can end more than once. Both the relay and a worker receiving live and replayed events
+ * need this guard: a replacement worker has no record of what its predecessor already delivered. */
+export class RelayDownloadProgress {
+	#end?: "interrupted" | "final";
+	#resumeCount = 0;
+
+	get interrupted(): boolean {
+		return this.#end === "interrupted";
+	}
+
+	get ended(): boolean {
+		return this.#end !== undefined;
+	}
+
+	accept(item: DownloadUpdate): boolean {
+		if (this.#end === "final") return false;
+		// Neither byte counts nor a repeated progress snapshot prove a new attempt.
+		// A delayed snapshot from a previous attempt must not consume another wait.
+		if (item.resumeCount !== undefined) {
+			if (item.resumeCount < this.#resumeCount) return false;
+			if (item.resumeCount > this.#resumeCount) {
+				this.#resumeCount = item.resumeCount;
+				this.#end = undefined;
+			}
+		}
+		if (item.state === "in_progress") return !this.#end;
+		if (item.state === "complete") {
+			// A short resume can finish before the extension reads its first progress snapshot.
+			this.#end = "final";
+			return true;
+		}
+		const first = !this.#end;
+		// Chrome can supply a stronger reason later. Latch it without settling a second wait.
+		this.#end = item.error === "USER_CANCELED" || blockedDownload(item.error) ? "final" : "interrupted";
+		return first;
+	}
+}
+
 /** Whose a download is: one tab's, several armed tabs' at once (so none's), or no omp tab's, and why. */
 export type DownloadOwner =
 	| { kind: "tab"; tabKey: string }
@@ -52,7 +96,10 @@ export class DownloadAttributor {
 	readonly #now: () => number;
 	readonly #tabs = new Map<string, TabView>();
 	readonly #armed = new Map<string, Arming>();
-	readonly #owners = new Map<string, { owner: DownloadOwner; urls: string[]; finishedAt?: number }>();
+	readonly #owners = new Map<
+		string,
+		{ owner: DownloadOwner; urls: string[]; progress: RelayDownloadProgress; finishedAt?: number }
+	>();
 
 	constructor(now: () => number = Date.now) {
 		this.#now = now;
@@ -68,6 +115,13 @@ export class DownloadAttributor {
 		const view = this.#tabs.get(tabKey);
 		if (view) view.closedAt = this.#now();
 		this.#armed.delete(tabKey);
+		// A late change for a closed tab cannot belong to a replacement using its key.
+		for (const entry of this.#owners.values()) {
+			if (entry.owner.kind === "tab" && entry.owner.tabKey === tabKey) {
+				entry.owner = { kind: "none", reason: "its tab closed" };
+				entry.finishedAt = this.#now();
+			}
+		}
 	}
 
 	/** `holder` arms or disarms `tabKey`; `frames` are the tab's frame URLs now. */
@@ -129,7 +183,7 @@ export class DownloadAttributor {
 	): DownloadOwner {
 		this.#forgetStale();
 		const owner = this.attribute(item, reportedBy, driven);
-		this.#owners.set(itemKey, { owner, urls: [item.url, item.finalUrl] });
+		this.#owners.set(itemKey, { owner, urls: [item.url, item.finalUrl], progress: new RelayDownloadProgress() });
 		return owner;
 	}
 
@@ -141,10 +195,24 @@ export class DownloadAttributor {
 		return false;
 	}
 
-	/** Item `itemKey` stopped running; its owner is kept a while for Chrome's late changes. */
-	finished(itemKey: string): void {
+	/** Filter late changes before delivery or buffering. A resumed item still belongs to the original tab. */
+	changed(itemKey: string, item: DownloadUpdate): boolean {
 		const entry = this.#owners.get(itemKey);
-		if (entry && entry.finishedAt === undefined) entry.finishedAt = this.#now();
+		if (!entry) return false;
+		if (entry.owner.kind !== "tab") {
+			entry.finishedAt ??= this.#now();
+			return false;
+		}
+		const deliver = entry.progress.accept(item);
+		// A resumable pause can outlive the retention window. Keep the original
+		// tab until the item finishes or the tab closes.
+		if (deliver) {
+			entry.finishedAt =
+				entry.progress.ended && !(entry.progress.interrupted && item.canResume) ? this.#now() : undefined;
+		} else if (entry.progress.ended && !entry.progress.interrupted) {
+			entry.finishedAt ??= this.#now();
+		}
+		return deliver;
 	}
 
 	/**
