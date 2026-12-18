@@ -198,7 +198,7 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 	itDenied("edit: a permission-denied write fallback cannot await its own restart", async () => {
 		const tempDir = makeTempDir();
 		const targetPath = path.join(tempDir, "restart.txt");
-		fs.writeFileSync(targetPath, "export const enabled = false;\n");
+		await Bun.write(targetPath, "export const enabled = false;\n");
 		lock(targetPath, 0o400);
 		const { handler } = brokerWrite(targetPath, 0o400);
 		let restartError = "";
@@ -235,7 +235,7 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 		await edit(targetPath, "PUT 1-1:", "+export const enabled = true;");
 		expect(restartCalls).toBe(0);
 		expect(restartError).toContain("ctx.restart() cannot be awaited");
-		expect(fs.readFileSync(targetPath, "utf8")).toBe("export const enabled = true;\n");
+		expect(await Bun.file(targetPath).text()).toBe("export const enabled = true;\n");
 	});
 
 	// `MV` writes the destination directly (no LSP writethrough), then unlinks the source.
