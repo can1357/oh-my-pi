@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Usage-aware fallback now respects OpenCode Go's monthly allowance on paid models.
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

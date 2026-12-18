@@ -98,6 +98,8 @@ behavior {
 		fallback "auto" substring="composer"
 	}
 
+	quota-tiers provider="opencode-go" { tier "free" "*-free"; }
+
 	// Codex Spark consumes an independent meter. The broad chat fallback follows
 	// Spark so the specific suffix wins for discovered ids.
 	quota-tiers provider="openai-codex" {
