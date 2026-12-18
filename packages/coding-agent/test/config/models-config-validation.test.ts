@@ -56,6 +56,17 @@ describe("ModelsConfigSchema compat overrides", () => {
 			expect.stringMatching(new RegExp(`^${where.replaceAll(".", "\\.")}\\.${key}: must be boolean`)),
 		]);
 	});
+
+	test("accepts valid midTurnEffortFormat values and rejects unknown ones", () => {
+		for (const midTurnEffortFormat of ["deepseek-system", "none"]) {
+			expect(
+				ModelsConfigSchema(compatConfig("openai-completions", "model", { midTurnEffortFormat })),
+			).not.toBeInstanceOf(OmpErrors);
+		}
+		expect(schemaErrors(compatConfig("openai-completions", "model", { midTurnEffortFormat: "bogus" }))).toEqual([
+			expect.stringMatching(/^providers\.p\.models\.0\.compat\.midTurnEffortFormat:/),
+		]);
+	});
 });
 
 describe("ModelsConfigSchema model fields", () => {

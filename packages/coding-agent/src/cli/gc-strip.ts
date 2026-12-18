@@ -45,7 +45,7 @@ import { type FileSessionStorage, sessionStagingPath } from "../session/session-
 const GZIP_SUFFIX = ".gz";
 /** Keys only replay data uses: a line without one has nothing to strip. */
 const REPLAY_KEY_RE =
-	/"(?:providerPayload|requestControls|inputTransformations|thinkingSignature|itemId|redactedThinking|thoughtSignature|partialArgs|streamIndex|providerFile)"/;
+	/"(?:providerPayload|requestControls|completionsEffortControls|inputTransformations|thinkingSignature|itemId|redactedThinking|thoughtSignature|partialArgs|streamIndex|providerFile)"/;
 const NEWLINE = new Uint8Array([0x0a]);
 const WRITE_CHUNK_BYTES = 1 << 20;
 const FILE_PERMISSION_MASK = 0o7777n;
@@ -135,7 +135,7 @@ function stripRecord(record: unknown): boolean {
 	let changed = false;
 	if (message.role === "assistant") {
 		if (isContentCache(message.providerPayload)) changed = drop(message, ["providerPayload"]);
-		changed = drop(message, ["requestControls", "inputTransformations"]) || changed;
+		changed = drop(message, ["requestControls", "completionsEffortControls", "inputTransformations"]) || changed;
 	}
 	if (!Array.isArray(message.content)) return changed;
 	// Redacted thinking is nothing but the encrypted reasoning.

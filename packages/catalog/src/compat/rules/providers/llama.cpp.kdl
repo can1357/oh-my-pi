@@ -42,4 +42,14 @@ provider "llama.cpp" {
 			thinking-efforts "low" "high" "xhigh"
 		}
 	}
+
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				// DeepSeek-V4.1 templates place `Reasoning Effort: N` at token 0 and accept
+				// mid-conversation `role: "system"` blocks; pinning index 0 keeps KV caches warm.
+				mid-turn-effort-format "deepseek-system"
+			}
+		}
+	}
 }

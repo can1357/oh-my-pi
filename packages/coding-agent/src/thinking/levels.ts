@@ -128,13 +128,21 @@ export function shouldDisableReasoning(level: ThinkingLevel | undefined): boolea
 
 /**
  * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
- * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
+ * Anthropic per-message `output_config`, OpenAI `configuration_update` items (standard reasoning mode only),
+ * or Chat Completions mid-turn effort directives (`midTurnEffortFormat`).
  * Only these models honor a request's `minimizeEffort`.
  */
 export function takesPerMessageEffort(model: Model): boolean {
 	const { compat } = model;
 	if (compat === undefined) return false;
 	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
+	if (
+		"midTurnEffortFormat" in compat &&
+		compat.midTurnEffortFormat !== undefined &&
+		compat.midTurnEffortFormat !== "none"
+	) {
+		return true;
+	}
 	return (
 		"supportsConfigurationUpdate" in compat &&
 		compat.supportsConfigurationUpdate === true &&

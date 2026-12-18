@@ -29,6 +29,7 @@ import {
 	type SyntheticUserCarrier,
 } from "../utils/block-symbols";
 import { dropReasoningDetailsEnvelopes } from "../utils/reasoning-source";
+import { completionsSystemControlOf } from "./openai-completions-effort-controls";
 
 const enum ToolCallStatus {
 	/** A tool result has already been emitted for this tool call; later duplicates must be skipped. */
@@ -1899,7 +1900,7 @@ function foldUserMessagesIntoToolResults(messages: Message[]): Message[] {
 			previous?.role !== "toolResult" ||
 			(msg.role !== "user" && msg.role !== "developer") ||
 			msg.providerPayload ||
-			(msg.role === "developer" && msg.additionalTools)
+			(msg.role === "developer" && (msg.additionalTools || completionsSystemControlOf(msg) !== undefined))
 		) {
 			folded.push(msg);
 			continue;
