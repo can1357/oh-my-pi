@@ -16,7 +16,9 @@ beforeAll(async () => {
 afterAll(() => temp[Symbol.dispose]());
 
 it("renders a tool card on a bare page without the export shell", () => {
-	const { document, window } = parseHTML("<!doctype html><html><head></head><body></body></html>");
+	const { document, window } = parseHTML(
+		'<!doctype html><html><head><style id="host-theme"></style></head><body></body></html>',
+	);
 	const elements = new Map<string, typeof HTMLElement>();
 	const work: Array<() => void> = [];
 	const enqueue = (callback: () => void) => work.push(callback);
@@ -47,7 +49,9 @@ it("renders a tool card on a bare page without the export shell", () => {
 
 	// Loading the script injects the styles and registers only the element.
 	runInContext(source, context);
-	expect(document.head.querySelector("style[data-omp-tool-views]")?.textContent).not.toBe("");
+	const style = document.head.querySelector("style[data-omp-tool-views]");
+	expect(style?.textContent).toContain(".tv-card");
+	expect(style?.nextElementSibling?.id).toBe("host-theme");
 	expect(document.body.children.length).toBe(0);
 
 	// The lightweight DOM doesn't auto-upgrade custom elements.
