@@ -250,7 +250,7 @@
 
 - Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
 
-- A `/tan` clone's spills now live in the parent session's local folder, so `local://<N>.log` in the clone returns the clone's own output instead of the parent's unrelated file or an error ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- A `/tan` clone's spills now live in the parent session's local folder, so `local://<N>.log` in the clone returns the clone's own output instead of the parent's unrelated file or an error ([#23362](https://github.com/can1357/oh-my-pi/pull/23362) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.6.1] - 2026-12-14
 
