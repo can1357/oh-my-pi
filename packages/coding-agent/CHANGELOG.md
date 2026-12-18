@@ -12,6 +12,7 @@
 ### Fixed
 
 - Spotlight no longer sends dummy rankings to check access or warm up. omp shares the access check result across sessions and processes.
+- When Stencil Cloud answers Spotlight with a 402 (no omp pass, no credit, or a plan past due), omp stops asking for a few hours and shows Cloud's reason once. It used to send every ranking again and get the same refusal.
 - An edit payload the model only quotes from a file, web page, or message is no longer applied as an edit. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that write tool calls as text, and follows `tools.textToolCalls` (reported by [@radkawar](https://github.com/radkawar)).
 
 ### Changed

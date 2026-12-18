@@ -63,7 +63,7 @@ export type SpotlightSessionAccess = "granted" | "unknown" | "unavailable";
 /**
  * What is known, without hitting the network, of whether Spotlight serves this session:
  * - `unavailable`: {@link spotlightAllowed} forbids it, no Stencil credential exists (`STENCIL_API_KEY`,
- *   `authStorage`, or Tern), or Cloud refused the account (403 `waitlisted`/`forbidden`).
+ *   `authStorage`, or Tern), or Cloud refused the account (403 `waitlisted`/`forbidden`, or a 402).
  * - `granted`: permitted, and the account's verdict ({@link spotlightAccess}, shared through agent.db) grants it.
  * - `unknown`: permitted and credentialed, but no verdict for the account stands.
  */

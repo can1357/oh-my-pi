@@ -12,7 +12,7 @@ import type { SpotlightThinking } from "./types";
 const ACCESS_TIMEOUT_MS = 5_000;
 /** Retry inconclusive access checks at most once per minute across sessions and processes. */
 const ACCESS_RETRY_MS = 60_000;
-/** How long a `waitlisted`/`forbidden` answer stands before the same account asks again. */
+/** How long a refusal of the account (403 `waitlisted`/`forbidden`, or a 402) stands before it asks again. */
 export const DENIED_BACKOFF_MS = 6 * 60 * 60_000;
 /** How long a 200 stands for a credential without an expiry (an API key); a login token's stands until it expires. */
 const GRANTED_TTL_MS = 6 * 60 * 60_000;
@@ -141,7 +141,7 @@ export type SpotlightAccess = "granted" | "denied" | "unknown";
 
 /**
  * What is known of `token`'s Stencil account's Spotlight access at `url`, without asking: `granted` after a 200 (until
- * the login token expires, else {@link GRANTED_TTL_MS}), `denied` after a 403 `waitlisted`/`forbidden`
+ * the login token expires, else {@link GRANTED_TTL_MS}), `denied` after a 403 `waitlisted`/`forbidden` or a 402
  * ({@link DENIED_BACKOFF_MS}), else `unknown`. With `storage` (agent.db) the verdict is the one every omp process
  * shares; without, this process's own.
  */
@@ -262,7 +262,7 @@ export class SpotlightClient {
 	 */
 	onCredentialMissing?: () => void;
 	/**
-	 * Called with Cloud's message when the account has no Spotlight access (403 `waitlisted`/`forbidden`), once per
+	 * Called with Cloud's message when Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402), once per
 	 * process and account across every client: the first client with this set that meets the denial reports it.
 	 */
 	onAccessDenied?: (message: string) => void;
@@ -285,9 +285,9 @@ export class SpotlightClient {
 	 *
 	 * @throws {SpotlightError} without a Stencil credential (status 0, code `no_credential`), on a transport failure
 	 * or timeout (status 0), for any non-200 answer (its status and Cloud's error code), and for a reply that does not
-	 * score every item of every question (status 200, code `bad_reply`). After a 403 `waitlisted`/`forbidden` (for
-	 * {@link DENIED_BACKOFF_MS}, per account, in every process sharing `storage`) or a 429/503 (for its `Retry-After`),
-	 * it rethrows that answer without sending anything.
+	 * score every item of every question (status 200, code `bad_reply`). After a 403 `waitlisted`/`forbidden` or a 402
+	 * (for {@link DENIED_BACKOFF_MS}, per account, in every process sharing `storage`) or a 429/503 (for its
+	 * `Retry-After`), it rethrows that answer without sending anything.
 	 */
 	async rank(request: SpotlightRequest, signal?: AbortSignal, timeoutMs = this.#timeoutMs): Promise<SpotlightReply> {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
@@ -327,15 +327,17 @@ export class SpotlightClient {
 		this.onAccessDenied(message);
 	}
 
-	/** Holds a refusal that asking again would not change: no access (hours, per account), or 429/503 (Retry-After). */
+	/** Holds a refusal that asking again would not change: of the account (hours), or 429/503 (Retry-After). */
 	#pauseAfter(token: string, response: Response, message: string, code: string | null): void {
 		const status = response.status;
 		const pause = { message: `spotlight HTTP ${status}: ${message}`, status, code };
-		// Cloud's 403 codes for an account (or a key's workspace) without Stencil Cloud access.
-		if (status === 403 && (code === "waitlisted" || code === "forbidden")) {
+		// Cloud refused the account itself, which asking again does not change for hours: 403 `waitlisted`/`forbidden`
+		// (no Stencil Cloud access, or a workspace nothing can pay Spotlight from), or any 402 (no usable plan, no
+		// credit, or a plan past due).
+		if (status === 402 || (status === 403 && (code === "waitlisted" || code === "forbidden"))) {
 			const key = accountKey(this.url, token);
 			recordVerdict(key, { access: "denied", ...pause, until: Date.now() + DENIED_BACKOFF_MS }, this.#storage);
-			logger.warn("spotlight: account has no Stencil Cloud access; not asking again for hours", { code });
+			logger.warn("spotlight: Stencil Cloud refused the account; not asking again for hours", { status, code });
 			this.#reportDenied(key, message);
 			return;
 		}
@@ -486,7 +488,7 @@ export class SpotlightClient {
 				this.#grant(token, key);
 				return;
 			}
-			if (response.status === 403) {
+			if (response.status === 402 || response.status === 403) {
 				const { code, message } = refusalOf(response, await response.text());
 				this.#pauseAfter(token, response, message, code);
 			} else {
