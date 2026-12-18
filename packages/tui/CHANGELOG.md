@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed omp staying narrow after closing Herdr’s Files panel on Windows ([#22858](https://github.com/can1357/oh-my-pi/issues/22858)).
 ## [19.7.1] - 2026-12-17
 
 ### Added

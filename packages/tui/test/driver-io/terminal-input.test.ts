@@ -654,6 +654,53 @@ describe("ProcessTerminalInput terminal quirks", () => {
 			expect(h.input.capabilities.cell).toEqual({ w: 10, h: 20 });
 		});
 
+		it.each([
+			["the in-band report alone", false],
+			["a console resize and an in-band report", true],
+		])("keeps the Files width on Windows after %s until the console widens", async (_, nativeResize) => {
+			let deliver: ((text: string) => void) | undefined;
+			let resize: ((columns: number, rows: number) => void) | undefined;
+			const h = setup({
+				...WIN32,
+				env: HERDR,
+				consoleMode: {
+					enable: () => 7,
+					restore: () => {},
+					read: (onText, onResize) => {
+						deliver = onText;
+						resize = onResize;
+						return () => {};
+					},
+				},
+			});
+			h.stdout.columns = 144;
+			h.stdout.rows = 44;
+			const done = h.input.start();
+			deliver!(`${DA1}${DA1}${DA1}\x1b[?2048;2$y`);
+			await done;
+
+			// The native reader gets console resize records; the stdout dimensions need not change.
+			if (nativeResize) resize!(102, 44);
+			deliver!("\x1b[48;44;102;880;1020t");
+			h.clock.advance(600);
+			expect(h.resizes).toEqual([[102, 44]]);
+
+			resize!(102, 44);
+			// A late peek report must settle to the console width, not stdout's 144.
+			deliver!("\x1b[48;44;80;880;800t");
+			h.clock.advance(600);
+
+			resize!(144, 44);
+			h.clock.advance(600);
+			expect(h.resizes).toEqual([
+				[102, 44],
+				[80, 44],
+				[102, 44],
+				[144, 44],
+			]);
+			await h.input.stop();
+		});
+
 		// A grid-owning multiplexer in a Herdr pane owns its own pty; its reports stay authoritative.
 		it.each([
 			["a height-only peek", HERDR, "\x1b[48;15;100;300;1000t", [30, 100]],

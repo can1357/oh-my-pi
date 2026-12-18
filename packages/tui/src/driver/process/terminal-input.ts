@@ -209,7 +209,7 @@ const EMOJI_WIDTH_SAMPLE = "\u2714\uFE0F";
 const EMOJI_PROBE_REPORTS = 2;
 /**
  * How long, in a Herdr desktop terminal, an applied DEC 2048 report that
- * disagrees with the pty size waits for the SIGWINCH that makes them agree.
+ * disagrees with the pty size waits for the OS resize that makes them agree.
  */
 const HERDR_INBAND_SETTLE_MS = 500;
 /**
@@ -293,6 +293,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	#savedConsoleMode: number | null = null;
 	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
 	#stopConsoleReader: (() => void) | null = null;
+	#consoleSize: { columns: number; rows: number } | undefined;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -449,7 +450,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stopConsoleReader =
 				this.#consoleMode.read?.(
 					this.#onData,
-					(columns, rows) => this.#resize({ columns, rows }),
+					(columns, rows) => {
+						this.#consoleSize = { columns, rows };
+						this.#resize(this.#consoleSize);
+					},
 					() => this.#disconnected("stdin failed"),
 				) ?? null;
 		}
@@ -592,6 +596,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#decoder.clear();
 			this.#stopConsoleReader?.();
 			this.#stopConsoleReader = null;
+			this.#consoleSize = undefined;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -844,8 +849,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#resize(this.#osSize());
 	};
 
-	/** The pty size, keeping the current dimension where stdout reports none. */
+	/** The most recent OS geometry, or the current dimensions where none are available. */
 	#ptySize(): { columns: number; rows: number } {
+		// With the native reader, stdout can retain its startup size. Wait for a
+		// console resize instead of using that cache to undo an in-band report.
+		if (this.#stopConsoleReader) return this.#consoleSize ?? this.#size;
 		const columns = this.#stdout.columns;
 		const rows = this.#stdout.rows;
 		return {
