@@ -1383,7 +1383,15 @@ describe("AgentSession retry delay cap", () => {
 			const { session } = await run({
 				pool: providerSessionId,
 				simple: true,
-				agent: { getApiKey: target => modelRegistry.getApiKey(target, providerSessionId) },
+				// Leave attribution and blocking to turn recovery, not request-level retry.
+				agent: {
+					getApiKey:
+						target =>
+						({ error }) =>
+							error === undefined
+								? authStorage.keys.getWithCredential(target.provider, providerSessionId, { modelId: target.id })
+								: undefined,
+				},
 				settings: { "retry.maxRetries": maxRetries, "retry.modelFallback": false },
 				replies: ({ options }) => {
 					keys.push(keyOf(options));

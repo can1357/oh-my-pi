@@ -618,6 +618,47 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		expect((await auth.limits.rotate(provider, sessionId, { error, apiKey: healthyKey })).switched).toBe(false);
 	});
 
+	test("an unattributed failover denial leaves the pinned account eligible after its quota resets", async () => {
+		const provider = "anthropic";
+		const modelId = "claude-sonnet-4-5";
+		const sessionId = "org-denial-after-quota";
+		const now = Date.now();
+		const retryAfterMs = 6 * 60 * 60_000;
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+		await seed(["quota-access", "denied-access"], provider, access => ({
+			orgId: `${access}-org`,
+			expires: now + 2 * retryAfterMs,
+		}));
+		const quota = oauthRow("quota-access", provider);
+		const denied = oauthRow("denied-access", provider);
+		auth.sessions.pin(provider, sessionId, quota.id);
+		expect(await auth.keys.get(provider, sessionId, { modelId })).toBe("quota-access");
+		expect(
+			await auth.limits.markReached(provider, sessionId, {
+				credentialId: quota.id,
+				modelId,
+				modelScoped: true,
+				retryAfterMs,
+				providerTimed: true,
+			}),
+		).toMatchObject({ switched: true, blockedUntilMs: now + retryAfterMs });
+
+		await auth.limits.rotate(provider, sessionId, {
+			error: ORG_DENIAL_BODY,
+			modelId,
+			credentialId: denied.id,
+		});
+		await auth.limits.rotate(provider, sessionId, { error: ORG_DENIAL_BODY, modelId });
+
+		const deniedIds = auth.blocks
+			.list([quota.id, denied.id])
+			.filter(block => block.blockScope === "oauth-org-policy")
+			.map(block => block.credentialId);
+		expect(deniedIds).toEqual([denied.id]);
+		clock.mockReturnValue(now + retryAfterMs + 1);
+		expect(await auth.keys.get(provider, sessionId, { modelId })).toBe("quota-access");
+	});
+
 	test("a new restricted session does not reuse a login rejected by its organization", async () => {
 		const provider = "anthropic";
 		const now = Date.now();

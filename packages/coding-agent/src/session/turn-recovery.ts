@@ -3478,6 +3478,7 @@ export class TurnRecovery {
 					this.#host.sessionId(),
 					{
 						error: message.errorClassificationMessage ?? errorMessage,
+						credentialId: message.credentialId,
 						modelId: currentModel.id,
 						baseUrl: currentModel.baseUrl,
 						signal: rotateAbortController.signal,

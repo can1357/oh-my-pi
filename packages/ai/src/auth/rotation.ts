@@ -573,7 +573,8 @@ export class RateLimits implements LimitsApi {
 	 * - exact model-entitlement denial (Codex ChatGPT account, Cursor plan,
 	 *   Anthropic model-not-found 404, agy `Unknown model ID`, or Gemini per-user quota model refusal) → temporarily
 	 *   block only that requested model, then rotate. A denial naming another model or provider changes nothing.
-	 * - exact OAuth organization denial → persist a longer account-wide block.
+	 * - exact OAuth organization denial → persist a longer account-wide block
+	 *   only for an explicitly identified credential.
 	 * - other account-scoped policy denial → temporarily block that account
 	 *   without marking its credential suspect, then rotate through siblings.
 	 * - otherwise (hard 401 / auth failure) → mark the credential suspect (or
@@ -625,21 +626,19 @@ export class RateLimits implements LimitsApi {
 		if (accountPolicy) {
 			const modelPolicyScope = modelPolicy ? modelAccountPolicyBlockScope(options?.modelId) : undefined;
 			if (modelPolicy && modelPolicyScope === undefined) return { switched: false };
+			const orgDenial = !modelPolicy && AIError.isAnthropicOAuthOrganizationDenial(provider, error);
 			const routing = this.#credentialBlockRouting(
 				provider,
 				sessionCredential?.type ?? "oauth",
 				options?.modelId,
 				modelPolicyScope,
 			);
-			if (!sessionCredential) {
-				// A request-layer recovery may have already recorded the refusal and dropped the pin.
+			if (!sessionCredential || (orgDenial && !sessionCredential.explicit)) {
+				// Request-layer rotation may already have blocked the failed login while the pin names another.
 				return this.#exhaustedOrgPolicyRotation(provider, sessionId, routing.siblingBlockScopes);
 			}
 			// Account-wide denials must not inherit a quota scope that healthy usage can heal.
-			const orgPolicy =
-				!modelPolicy &&
-				sessionCredential.type === "oauth" &&
-				AIError.isAnthropicOAuthOrganizationDenial(provider, error);
+			const orgPolicy = orgDenial && sessionCredential.type === "oauth";
 			routing.blockScope =
 				modelPolicyScope ?? (orgPolicy ? OAUTH_ORG_POLICY_BLOCK_SCOPE : ACCOUNT_POLICY_BLOCK_SCOPE);
 			this.#releaseAffinity(provider, sessionId, sessionCredential);
