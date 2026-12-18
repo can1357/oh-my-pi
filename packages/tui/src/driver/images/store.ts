@@ -60,6 +60,7 @@ import {
 	kittyVirtualPlace,
 } from "./kitty";
 import { type SixelEncoder, sixelBackground } from "./sixel";
+import { thumbnailPng, type ThumbnailSize } from "./thumbnail";
 
 /** Images drawn at once unless configured otherwise. */
 export const DEFAULT_IMAGE_BUDGET = 8;
@@ -89,6 +90,8 @@ export interface ImageRequest extends ImageBounds {
 	 * one-row fallback, and the image is neither held nor transmitted.
 	 */
 	readonly cells?: boolean;
+	/** A bordered thumbnail. Kitty still requires placeholders. Raster protocols cache the fitted PNG or SIXEL. */
+	readonly thumbnail?: ThumbnailSize;
 }
 
 /** What the rows show. */
@@ -135,8 +138,8 @@ export type PngConverter = (bytes: Uint8Array) => Promise<string>;
 
 const bunPng: PngConverter = bytes => new Bun.Image(bytes).png().toBase64();
 
-/** A SIXEL encode: undefined while running, null when it failed. */
-type SixelResult = Signal<string | null | undefined>;
+/** An encoded raster: undefined while running, null when it failed. */
+type RasterResult = Signal<string | null | undefined>;
 
 /** A file holding an image's PNG, and that PNG's size in bytes. */
 interface KittyFile {
@@ -167,14 +170,14 @@ interface Entry {
 	png: Signal<string | null | undefined> | undefined;
 	/** Kitty: the file holding the PNG (undefined while it is found or written, null when there is none). */
 	file: Signal<KittyFile | null | undefined> | undefined;
-	/** SIXEL encodes by `WxH@background`, oldest first. */
-	readonly sixel: Map<string, SixelResult>;
+	/** SIXEL images and iTerm2 thumbnails by geometry and background, oldest first. */
+	readonly rasters: Map<string, RasterResult>;
 }
 
 /** Placement ids one slot spans (one per image row in direct mode). */
 const SLOT_SPAN = 4096;
-/** SIXEL encodes kept per image (sizes × backgrounds). */
-const MAX_SIXEL_ENCODES = 4;
+/** Raster encodes kept per image (sizes × backgrounds). */
+const MAX_RASTER_ENCODES = 4;
 /** Ids handed out by one store before wrapping (keeps ids clear of the 24-bit limit). */
 const ID_RANGE = 0x10_0000;
 
@@ -242,17 +245,27 @@ export class TerminalImages {
 		if (protocol === null) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
 		const raster = caps.cell ?? DEFAULT_CELL;
 		const cell = layoutCell(raster, caps.cellAspect);
-		let box = fitImage(source.widthPx, source.heightPx, request, cell, raster);
+		const thumbnail = protocol === "kitty" ? undefined : request.thumbnail;
+		let box = thumbnail
+			? {
+					columns: thumbnail.columns,
+					rows: thumbnail.rows,
+					widthPx: thumbnail.columns * raster.w,
+					heightPx: thumbnail.rows * raster.h,
+				}
+			: fitImage(source.widthPx, source.heightPx, request, cell, raster);
 		if (protocol === "sixel" || protocol === "iterm") {
 			// Taller than the screen, its first row would be above the top when its last row draws it.
 			const screenRows = this.#screenRows();
 			if (box.rows > screenRows) {
+				if (thumbnail) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
 				box = fitImage(source.widthPx, source.heightPx, { ...request, maxRows: screenRows }, cell, raster);
 			}
 		}
 		const placeholders = protocol === "kitty" && this.#placeholders() && kittyPlaceholdersFit(box.columns, box.rows);
-		// Placements and SIXEL/iTerm2 sequences address the screen: nothing else can share their rows.
-		if (request.cells && !placeholders) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
+		if (!placeholders && (request.cells || (protocol === "kitty" && request.thumbnail))) {
+			return { rows: [label], columns: visibleWidth(label), state: "fallback" };
+		}
 		const entry = this.#acquire(source);
 		const fallback = (): ImageRows => ({
 			rows: [label, ...Array.from({ length: box.rows - 1 }, () => RESERVED_ROW)],
@@ -287,16 +300,16 @@ export class TerminalImages {
 				return { rows, columns: box.columns, state: "image" };
 			}
 			case "iterm":
-				return {
-					rows: anchoredRows(itermImage(source.data, box.columns, box.rows, caps.multiplexer), box.rows),
-					columns: box.columns,
-					state: "image",
-				};
 			case "sixel": {
-				const sequence = this.#sixel(entry, box, sixelBackground(caps))();
-				if (sequence === undefined) return { rows: reservedRows(box.rows), columns: box.columns, state: "pending" };
-				if (sequence === null) return fallback();
-				return { rows: anchoredRows(sequence, box.rows), columns: box.columns, state: "image" };
+				const background = protocol === "sixel" ? sixelBackground(caps) : undefined;
+				const data =
+					protocol === "iterm" && !thumbnail
+						? source.data
+						: this.#raster(entry, box, background, thumbnail ? box.columns * cell.w : undefined)();
+				if (data === undefined) return { rows: reservedRows(box.rows), columns: box.columns, state: "pending" };
+				if (data === null) return fallback();
+				const sequence = protocol === "iterm" ? itermImage(data, box.columns, box.rows, caps.multiplexer) : data;
+				return { rows: anchoredRows(sequence, box.rows, thumbnail?.columns), columns: box.columns, state: "image" };
 			}
 		}
 	}
@@ -469,13 +482,13 @@ export class TerminalImages {
 				virtual: { main: new Set(), alternate: new Set() },
 				png: undefined,
 				file: undefined,
-				sixel: new Map(),
+				rasters: new Map(),
 			};
 			this.#entries.set(source.key, entry);
 		} else if (entry.source.data !== source.data) {
 			// Same key, new pixels: drop what the terminal and the encoder hold for the old ones.
 			if (entry.held.size > 0) this.#free(entry, this.#capabilities().multiplexer);
-			entry.sixel.clear();
+			entry.rasters.clear();
 			entry.png = undefined;
 			entry.file = undefined;
 		}
@@ -509,21 +522,33 @@ export class TerminalImages {
 		return slot;
 	}
 
-	#sixel(entry: Entry, box: ImageBox, background: number): SixelResult {
-		const key = `${box.widthPx}x${box.heightPx}@${background}`;
-		const known = entry.sixel.get(key);
+	#raster(
+		entry: Entry,
+		box: ImageBox,
+		background: number | undefined,
+		displayWidth: number | undefined,
+	): RasterResult {
+		const key = `${box.widthPx}x${box.heightPx}@${background ?? "iterm"}:${displayWidth ?? "full"}`;
+		const known = entry.rasters.get(key);
 		if (known) return known;
-		const result: SixelResult = signal<string | null | undefined>(undefined);
-		entry.sixel.set(key, result);
-		if (entry.sixel.size > MAX_SIXEL_ENCODES) {
-			const oldest = entry.sixel.keys().next().value;
-			if (oldest !== undefined) entry.sixel.delete(oldest);
+		const result: RasterResult = signal<string | null | undefined>(undefined);
+		entry.rasters.set(key, result);
+		if (entry.rasters.size > MAX_RASTER_ENCODES) {
+			const oldest = entry.rasters.keys().next().value;
+			if (oldest !== undefined) entry.rasters.delete(oldest);
 		}
-		const bytes = Buffer.from(entry.source.data, "base64");
-		const encoding = this.#encodeSixel(bytes, box.widthPx, box.heightPx, background).then(
+		const { widthPx, heightPx } = box;
+		const blob = entry.source.blob ? getBlob(entry.source.blob) : undefined;
+		const bytes = blob?.bytes ?? Buffer.from(entry.source.data, "base64");
+		const encode = async () => {
+			const raster =
+				displayWidth === undefined ? bytes : await thumbnailPng(bytes, widthPx, heightPx, displayWidth, background);
+			return background === undefined ? raster.toBase64() : this.#encodeSixel(raster, widthPx, heightPx, background);
+		};
+		const encoding = encode().then(
 			sequence => result.set(sequence),
 			(error: unknown) => {
-				logger.warn("pi-tui: SIXEL encode failed", { key: entry.key, error: String(error) });
+				logger.warn("pi-tui: raster encode failed", { key: entry.key, error: String(error) });
 				result.set(null);
 			},
 		);

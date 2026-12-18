@@ -1,9 +1,10 @@
-/** Graphics which are not text cells need explicit clipping/damage in an alternate-screen viewport. */
+/** Clipping and damage for graphics that draw across text rows. */
 import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
 import { stripEscapes } from "../../text/ansi";
 import { padTo, visibleWidth } from "../../text/width";
 import { wrapTmuxPassthrough } from "../mux/tmux";
 import { column } from "../output/ansi";
+import { anchoredRise, hasThumbnail, THUMBNAIL } from "./anchor";
 import { kittyDeletePlacement } from "./kitty";
 import { type SixelBands, sixelBands, sliceSixel } from "./sixel-window";
 
@@ -94,6 +95,10 @@ export function clipViewportImages(
 	}
 }
 
+function imageMultiplexer(row: string) {
+	return row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
+}
+
 /** Assign an alternate-screen position to a direct Kitty band and encode how to remove just that placement. */
 export function alternatePlacement(row: string, y: number): { row: string; deletion: string } | undefined {
 	if (!row.includes("\x1b_Ga=p,")) return undefined;
@@ -105,7 +110,7 @@ export function alternatePlacement(row: string, y: number): { row: string; delet
 	const id = Number(match[1]);
 	const placement = 0x100_0000 + y;
 	const at = match.index + match[0].length - match[2]!.length - 1;
-	const multiplexer = row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
+	const multiplexer = imageMultiplexer(row);
 	return {
 		row: row.slice(0, at) + placement + row.slice(at + match[2]!.length),
 		deletion: kittyDeletePlacement(id, placement, multiplexer),
@@ -115,17 +120,16 @@ export function alternatePlacement(row: string, y: number): { row: string; delet
 /** Dirty cells which row-string equality misses: an iTerm/SIXEL anchor draws into the rows above it. */
 export function rasterDamage(previous: readonly string[], next: readonly string[]): Uint8Array | undefined {
 	let damage: Uint8Array | undefined;
-	for (let y = 0; y < next.length; y++) {
+	for (let y = 0; y < previous.length; y++) {
 		const old = previous[y];
 		if (!old || old === next[y]) continue;
-		const match = ANCHOR.exec(old);
-		if (match) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - Number(match[1])), y + 1);
+		const rise = anchoredRise(old);
+		if (rise) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - rise), y + 1);
 	}
 	for (let y = 0; y < next.length; y++) {
 		if (previous[y] !== next[y]) continue; // Already repainting this anchor.
-		const match = ANCHOR.exec(next[y]!);
-		if (!match) continue;
-		for (let r = Math.max(0, y - Number(match[1])); r < y; r++) {
+		const rise = anchoredRise(next[y]!);
+		for (let r = Math.max(0, y - rise); r < y; r++) {
 			if (previous[r] === next[r] && !damage?.[r]) continue;
 			(damage ??= new Uint8Array(next.length))[y] = 1;
 			break;
@@ -181,9 +185,25 @@ export function maskOverlayImages(
 	left: number,
 	width: number,
 	cellWidth: number,
+	inline = false,
 ): (() => void) | undefined {
 	let kept: { row: number; bytes: string }[] | undefined;
 	for (let y = top; y < rows.length; ++y) {
+		const row = rows[y]!;
+		if (hasThumbnail(row)) {
+			// Strip every payload before slicing text. A second sheet must reuse the first sheet's
+			// saved column, since restored drawings now follow all the text on this row.
+			let end = 0;
+			let from = 0;
+			rows[y] = row.replace(THUMBNAIL, (bytes, cha: string, rise: string, columns: string, at: number) => {
+				end = cha ? Number(cha) - 1 : end + visibleWidth(row.slice(from, at));
+				from = at + bytes.length;
+				if (y - Number(rise ?? 0) < top + height && left < end && left + width > end - Number(columns)) return "";
+				(kept ??= []).push({ row: y, bytes: cha ? bytes : column(end) + bytes });
+				return "";
+			});
+			continue;
+		}
 		const image = drawing(rows[y]!);
 		if (!image || y - image.above >= top + height) continue;
 		const cells = /(?:,c=|;width=)(\d+)/.exec(image.bytes);
@@ -192,11 +212,21 @@ export function maskOverlayImages(
 		const covered = left < image.x + w && image.x < left + width;
 		if (!covered && y >= top + height) continue;
 		rows[y] = image.without;
-		if (!covered) (kept ??= []).push({ row: y, bytes: column(image.x) + image.bytes });
+		if (!covered) {
+			(kept ??= []).push({ row: y, bytes: column(image.x) + image.bytes });
+		} else if (inline) {
+			// The alternate screen retires placements in the writer. On the main screen,
+			// overwriting text leaves direct Kitty bands visible until explicitly removed.
+			const band = DIRECT_KITTY.exec(image.bytes);
+			if (band) {
+				const bytes = kittyDeletePlacement(Number(band[1]), Number(band[2]), imageMultiplexer(image.bytes));
+				(kept ??= []).push({ row: y, bytes });
+			}
+		}
 	}
-	if (kept)
-		return () => {
-			for (const image of kept) rows[image.row] += image.bytes;
-		};
-	return undefined;
+	if (!kept) return undefined;
+	const drawings = kept;
+	return () => {
+		for (const image of drawings) rows[image.row] += image.bytes;
+	};
 }

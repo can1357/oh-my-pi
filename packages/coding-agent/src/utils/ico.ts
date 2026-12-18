@@ -2,7 +2,7 @@
  * Windows icon (`.ico`) decoding: `Bun.Image` reads no ICO, so the largest
  * entry is taken out as PNG, an embedded PNG as is, a bitmap entry decoded.
  */
-import { encodeRawPng, PNG_SIGNATURE } from "./png-encode";
+import { encodeRawPng, PNG_SIGNATURE } from "@oh-my-pi/pi-utils/png-encode";
 
 /** The largest picture of ICO `bytes` as PNG; `undefined` when `bytes` is no ICO or its entry is unreadable. */
 export function icoLargestImage(bytes: Uint8Array): Uint8Array | undefined {

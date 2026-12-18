@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { renderPdfPageScreenshot } from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
+import { readRgba } from "@oh-my-pi/pi-utils/image-pixels";
 import { toolSession } from "../helpers/ucodingagen7";
 
 /** Side of each page's black square as a fraction of the page, distinct per page. */
