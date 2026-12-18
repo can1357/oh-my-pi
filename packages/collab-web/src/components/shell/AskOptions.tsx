@@ -16,6 +16,7 @@ export function AskOptions(props: {
 			{request.options.map((option, index) => {
 				const label = typeof option === "string" ? option : option.label;
 				const marked = index < markable;
+				const isCheckbox = marked && request.selectionMarker === "checkbox";
 				const checked =
 					marked &&
 					(request.selectionMarker === "radio"
@@ -26,9 +27,10 @@ export function AskOptions(props: {
 						key={`${request.reqId}-${index}-${label}`}
 						type="button"
 						className={`sh-ask-option${checked ? " sh-ask-option-checked" : ""}`}
+						aria-pressed={isCheckbox ? checked : undefined}
 						onClick={() => props.onPick(label)}
 					>
-						<span className="sh-ask-option-marker">
+						<span className="sh-ask-option-marker" aria-hidden="true">
 							{marked && (request.selectionMarker === "checkbox" ? (checked ? "☑" : "☐") : checked ? "◉" : "○")}
 						</span>
 						<span className="sh-ask-option-copy">

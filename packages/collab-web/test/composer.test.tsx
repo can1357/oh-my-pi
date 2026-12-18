@@ -29,7 +29,7 @@ it("offers host choices and their descriptions to mobile guests", () => {
 
 /** Each option row's marker, in order ("" for a row without one). */
 function markers(html: string): string[] {
-	return [...html.matchAll(/<span class="sh-ask-option-marker">([^<]*)<\/span>/g)].map(match => match[1]!);
+	return [...html.matchAll(/<span class="sh-ask-option-marker"[^>]*>([^<]*)<\/span>/g)].map(match => match[1]!);
 }
 
 it("fills the radio row the host preselected, as the terminal does", () => {
