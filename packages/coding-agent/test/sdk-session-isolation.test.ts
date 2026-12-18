@@ -15,6 +15,7 @@ import * as secrets from "@oh-my-pi/pi-coding-agent/secrets";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { getSessionsDir, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getConfigRootDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -273,7 +274,15 @@ describe("createAgentSession session storage isolation", () => {
 			expect(await aSession.newSession()).toBe(true);
 			const currentAWorker = await adopt(a, aSession, "sdk-close-a", "sdk-close-a-current-worker");
 
+			const suspend = vi.spyOn(VibeSessionRegistry.global(), "suspendScope");
+			const releaseRoots = vi.spyOn(lifecycle, "releaseRootSessions");
 			await aSession.dispose();
+
+			expect(suspend).toHaveBeenCalledWith(
+				{ ownerId: "sdk-close-a", parentSessionId: aSession.sessionManager.getSessionId(), parentSessionFile: null },
+				aSession.asyncJobManager,
+			);
+			expect(suspend.mock.invocationCallOrder[0]).toBeLessThan(releaseRoots.mock.invocationCallOrder[0]);
 
 			expect(aWorker.isDisposed).toBe(true);
 			expect(currentAWorker.isDisposed).toBe(true);

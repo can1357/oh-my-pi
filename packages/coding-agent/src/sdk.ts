@@ -6843,10 +6843,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						const lifecycle = AgentLifecycleManager.global();
-						if (lifecycle instanceof AgentLifecycleManager) {
-							await lifecycle.releaseRootSessions(ownedRootSessionIds);
-						}
+						await AgentLifecycleManager.global().releaseRootSessions(ownedRootSessionIds);
 					}
 					await originalDispose(disposeOptions);
 				} finally {

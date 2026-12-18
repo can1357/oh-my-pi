@@ -204,6 +204,8 @@ export interface AgentLifecycleApi {
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
 	/** Tear down every adopted agent. */
 	dispose(deadlineAt?: number): Promise<void>;
+	/** Release only the adopted agents owned by these roots, leaving other sessions' agents live. */
+	releaseRootSessions(rootSessionIds: ReadonlySet<string>): Promise<void>;
 }
 
 export class AgentLifecycleManager implements AgentLifecycleApi {
