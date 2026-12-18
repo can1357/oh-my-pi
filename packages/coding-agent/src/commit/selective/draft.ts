@@ -934,6 +934,33 @@ export class Draft {
 		return /[*?[{]/.test(target) && !this.#files.some(file => file.path === target);
 	}
 
+	/**
+	 * Shortest path or glob that matches every one of `paths` and no other changed path, for a take() hint;
+	 * undefined when `paths` is empty or holds glob syntax.
+	 */
+	#coveringGlob(paths: readonly string[]): string | undefined {
+		if (paths.length === 1) return paths[0];
+		if (paths.length === 0 || paths.some(file => /[*?[\]{},\\]/.test(file))) return undefined;
+		const dirs = paths.map(file => file.slice(0, file.lastIndexOf("/") + 1));
+		let common = dirs[0];
+		for (const dir of dirs) {
+			while (!dir.startsWith(common)) common = common.slice(0, common.lastIndexOf("/", common.length - 2) + 1);
+		}
+		const groups = [...new Set(dirs)].map(dir => `${dir}*`);
+		const candidates = [
+			`${common}${dirs.every(dir => dir === common) ? "*" : "**"}`,
+			...(groups.length > 1 ? [`{${groups.join(",")}}`] : []),
+			`{${paths.join(",")}}`,
+		];
+		const wanted = new Set(paths);
+		const others = this.#files.filter(file => !wanted.has(file.path));
+		const fits = (candidate: string) => {
+			const glob = new Bun.Glob(candidate);
+			return paths.every(file => glob.match(file)) && !others.some(file => glob.match(file.path));
+		};
+		return candidates.filter(fits).sort((a, b) => a.length - b.length)[0];
+	}
+
 	/** Resolve an exact path, glob, or unique path suffix. Only ambiguous suffixes throw. */
 	#resolve(target: string): FileChange[] {
 		const exact = this.#files.find(file => file.path === target);
@@ -970,6 +997,7 @@ export class Draft {
 		const leftOut: PathList = { count: 0, rows: [] };
 		let mixedLeftOut = 0;
 		const unrecorded: PathList = { count: 0, rows: [] };
+		const unrecordedPaths: string[] = [];
 		const addPath = (list: PathList, file: FileChange, details?: string) => {
 			list.count++;
 			if (list.rows.length >= UNSELECTED_LIST_LIMIT) return;
@@ -988,6 +1016,7 @@ export class Draft {
 				if (counted.leftOut.mixed) mixedLeftOut++;
 			} else if (!counted.selected && counted.review.length === 0 && counted.outOfScopeAgents.size === 0) {
 				addPath(unrecorded, file);
+				unrecordedPaths.push(file.path);
 			}
 		}
 		lines.push(selected.length > 0 ? "Selected:" : "Selected: nothing", ...selected);
@@ -1022,6 +1051,13 @@ export class Draft {
 			unrecorded,
 			`Unrecorded: ${unrecorded.count} path(s) changed by other programs or by hand; take(path) the ones your commands produced, or show(path) then take(path, units) for part of a file.`,
 		);
+		// With nothing selected, name the one call that commits them, so the agent stays in this namespace.
+		const take = selected.length === 0 ? this.#coveringGlob(unrecordedPaths) : undefined;
+		if (take !== undefined) {
+			lines.push(
+				`  → await d.take(${JSON.stringify(take)}) takes all ${unrecorded.count} whole, when your commands wrote them.`,
+			);
+		}
 		const tail: string[] = [];
 		if (this.staged.length > 0) tail.push(`Staged by others: ${this.staged.length} path(s), left staged.`);
 		if (this.skipped.length > 0) tail.push(`Skipped: ${this.skipped.join(", ")} (submodule or nested repository).`);

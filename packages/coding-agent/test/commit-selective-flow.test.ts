@@ -844,6 +844,31 @@ describe("selective commit flow", () => {
 		expect(await repo.git("status", "--porcelain")).toBe(" M user.ts\n");
 	});
 
+	it("names the take() call that commits unrecorded paths when nothing is selected", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "src/clamp.ts": "export const clamp = 1;\n", "src/other.ts": "export const other = 1;\n" });
+		// `git mv` and `sed` write outside the journal.
+		await repo.git("mv", "src/clamp.ts", "src/bound.ts");
+		await Bun.write(repo.at("src/bound.ts"), "export const bound = 1;\n");
+
+		const draft = await repo.draft();
+		const failure = repo.commit(draft, "refactor: rename clamp to bound");
+		await expect(failure).rejects.toThrow("Selected: nothing");
+		await expect(failure).rejects.toThrow('  → await d.take("src/*") takes all 2 whole');
+
+		draft.take({ path: "src/*" });
+		await repo.commit(draft, "refactor: rename clamp to bound");
+		expect((await repo.git("ls-tree", "-r", "--name-only", "HEAD")).split("\n").filter(Boolean)).toEqual([
+			"src/bound.ts",
+			"src/other.ts",
+		]);
+
+		// Another agent's edit in the same directory stays out of the glob.
+		await repo.git("mv", "src/bound.ts", "src/limit.ts");
+		await repo.edit({ "src/other.ts": "export const other = 2;\n" }, "Other");
+		expect((await repo.draft()).summary()).toContain('  → await d.take("{src/bound.ts,src/limit.ts}")');
+	});
+
 	it("holds a formatter's rewrite of the agent's lines for review and commits it once taken", async () => {
 		const repo = await emptyRepo();
 		const head = "fn a() {}\n\nfn keep() {}\n\nfn user() {}\n";
