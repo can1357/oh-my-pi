@@ -44,6 +44,9 @@ describe("omp stats --predictions", () => {
 
 	it("reports zero rates rather than missing data when no offer was inserted", async () => {
 		recordPredictionOffers("/sessions/first.jsonl", "first", "turn-a", ["Run tests", "Show the diff"]);
+		const [turns, alternatives] = (await stats()).split("\n");
+		expect(turns).toContain("0.0% (0 of 1 turns");
+		expect(alternatives).toContain("0.0% (0 of 2 offered alternatives)");
 		expect(JSON.parse(await stats("--json"))).toEqual({
 			offeredTurns: 1,
 			acceptedTurns: 0,
