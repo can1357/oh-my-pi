@@ -282,3 +282,27 @@ export function setContextHistoryIndex(message: ContextHistoryIndexCarrier, inde
 export function clearContextHistoryIndex(message: ContextHistoryIndexCarrier): void {
 	delete message[kContextHistoryIndex];
 }
+
+/**
+ * Carries a synthetic mid-conversation `role: "system"` directive on a
+ * transient `DeveloperMessage` inside `openai-completions` conversion.
+ * Module-private symbol prevents persisted/untrusted JSONL records from
+ * forging system directives.
+ */
+const kCompletionsSystemControl = Symbol("provider.completions.systemControl");
+
+/** Carrier shape for transient `openai-completions` mid-turn system directives. */
+export type CompletionsSystemControlCarrier = object & { [kCompletionsSystemControl]?: string };
+
+/** Reads the synthetic mid-turn `role: "system"` control text attached to a developer message. */
+export function completionsSystemControlOf(
+	message: { role: string } & CompletionsSystemControlCarrier,
+): string | undefined {
+	if (message.role !== "developer") return undefined;
+	return message[kCompletionsSystemControl];
+}
+
+/** Attaches a synthetic mid-turn `role: "system"` control string to a transient developer message. */
+export function setCompletionsSystemControl(message: CompletionsSystemControlCarrier, content: string): void {
+	message[kCompletionsSystemControl] = content;
+}

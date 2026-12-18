@@ -1,87 +1,90 @@
 import type { OpenAIMidTurnEffortFormat } from "@oh-my-pi/pi-catalog/types";
-import type {
-	AssistantMessage,
-	Context,
-	DeveloperMessage,
-	Message,
-	Model,
-	OpenAICompletionsEffortControls,
-} from "../types";
-
-const COMPLETIONS_SYSTEM_CONTROL = Symbol("completionsSystemControl");
-
-type CompletionsSystemControlCarrier = DeveloperMessage & { [COMPLETIONS_SYSTEM_CONTROL]?: string };
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { Context, DeveloperMessage, Message, Model, OpenAICompletionsEffortControls } from "../types";
+import { setCompletionsSystemControl } from "../utils/block-symbols";
+import { shouldDropTruncatedThinkingOnlyAssistant } from "./transform-messages";
 
 /**
  * DeepSeek-V4.1 `dsv41_chat_template.jinja` / `sushi` effort-word-to-budget scale (1–100).
  * Matches `sushi/src/dsv41/dsv41_chat.zig` (`low=50, medium=62, high=75, xhigh=87, max=100`).
+ * Stored in a `Map` so prototype keys (`"constructor"`, `"__proto__"`) never resolve.
  */
-const DEEPSEEK_V41_EFFORT_BUDGETS: Readonly<Record<string, number>> = {
-	minimal: 25,
-	low: 50,
-	medium: 62,
-	high: 75,
-	xhigh: 87,
-	max: 100,
-};
+const DEEPSEEK_V41_EFFORT_BUDGETS = new Map<string, number>([
+	["minimal", 25],
+	["low", 50],
+	["medium", 62],
+	["high", 75],
+	["xhigh", 87],
+	["max", 100],
+]);
 
-/** Returns the synthetic mid-conversation system control text attached to `message`, if any. */
-export function completionsSystemControlOf(message: Message): string | undefined {
-	if (message.role !== "developer") return undefined;
-	return (message as CompletionsSystemControlCarrier)[COMPLETIONS_SYSTEM_CONTROL];
-}
+/** Canonical 1–100 integer effort strings (no leading zeros, no whitespace). */
+const CANONICAL_NUMERIC_EFFORT_RE = /^(?:[1-9]\d?|100)$/;
 
-/** Records the pinned top-level and tail effort on the response so later requests replay byte-identically. */
-export function recordCompletionsEffortControls(
-	output: AssistantMessage,
-	controls: OpenAICompletionsEffortControls | undefined,
-): void {
-	if (controls) output.completionsEffortControls = controls;
-	else delete output.completionsEffortControls;
-}
-
-/** Resolves a DeepSeek-V4.1 effort label or numeric string (`"1"`–`"100"`) to its integer 1–100 budget. */
-export function resolveDeepseekV41EffortBudget(effort: string | undefined): number | undefined {
-	if (effort === undefined) return undefined;
-	const normalized = effort.trim().toLowerCase();
-	const mapped = DEEPSEEK_V41_EFFORT_BUDGETS[normalized];
+/** Resolves a canonical DeepSeek-V4.1 effort label or `"1"`–`"100"` integer string to its 1–100 budget. */
+function resolveDeepseekV41EffortBudget(effort: unknown): number | undefined {
+	if (typeof effort !== "string") return undefined;
+	const mapped = DEEPSEEK_V41_EFFORT_BUDGETS.get(effort);
 	if (mapped !== undefined) return mapped;
-	if (/^\d+$/.test(normalized)) {
-		const numeric = Number(normalized);
-		if (numeric >= 1 && numeric <= 100) return numeric;
+	if (CANONICAL_NUMERIC_EFFORT_RE.test(effort)) {
+		return Number(effort);
 	}
 	return undefined;
 }
 
-/** Exact DeepSeek-V4.1 `dsv41_chat_template.jinja` reasoning-effort directive text. */
-export function formatDeepseekSystemEffortMessage(budget: number): string {
-	return `Reasoning Effort: ${budget} (range 1-100, the higher the value, the more thorough the reasoning)`;
+/** Validates a persisted `completionsEffortControls` record defensively so tampered transcripts fail closed. */
+function readLiveEffortControls(
+	message: Message | undefined,
+	index: number,
+	model: Pick<Model<"openai-completions">, "api" | "provider" | "id">,
+): OpenAICompletionsEffortControls | undefined {
+	if (message?.role !== "assistant") return undefined;
+	if (message.api !== model.api || message.provider !== model.provider || message.model !== model.id) return undefined;
+	if (message.stopReason === "error" || message.stopReason === "aborted") return undefined;
+	if (shouldDropTruncatedThinkingOnlyAssistant(message)) return undefined;
+	const controls: unknown = message.completionsEffortControls;
+	if (!isRecord(controls) || controls.messageIndex !== index) return undefined;
+	const effort = controls.effort;
+	if (!isRecord(effort) || typeof effort.topLevel !== "string" || typeof effort.tail !== "string") return undefined;
+	if (
+		resolveDeepseekV41EffortBudget(effort.topLevel) === undefined ||
+		resolveDeepseekV41EffortBudget(effort.tail) === undefined
+	) {
+		return undefined;
+	}
+	return { messageIndex: index, effort: { topLevel: effort.topLevel, tail: effort.tail } };
 }
 
 /**
  * Slot for a mid-turn effort control of the request answered at `end`: before its
  * user message, or at `end` inside a tool loop after the latest tool result.
- * Mirrors `anthropicEffortInsertIndex`.
+ * When `foldUserAfterToolResult` is enabled, a steering `user` directly following
+ * a `toolResult` folds into that `toolResult`, so placing the directive at `end`
+ * avoids splitting them apart.
  */
-function effortInsertIndex(messages: readonly Message[], end: number): number {
+function effortInsertIndex(messages: readonly Message[], end: number, foldUserAfterToolResult: boolean): number {
 	for (let i = end - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message?.role === "assistant") return end;
-		if (message?.role === "user") return i;
+		if (message?.role === "user") {
+			if (foldUserAfterToolResult && messages[i - 1]?.role === "toolResult") return end;
+			return i;
+		}
 	}
 	return end;
 }
 
-export interface PlanCompletionsEffortControlsInput {
+interface PlanCompletionsEffortControlsInput {
 	model: Pick<Model<"openai-completions">, "api" | "provider" | "id">;
 	context: Context;
 	format: OpenAIMidTurnEffortFormat | undefined;
 	enabled: boolean;
 	requestedWireEffort: string | undefined;
 	minimizedWireEffort?: string;
+	foldUserAfterToolResult?: boolean;
 }
 
-export interface PlanCompletionsEffortControlsResult {
+interface PlanCompletionsEffortControlsResult {
 	context: Context;
 	/** Pinned top-level wire effort to send instead of `requestedWireEffort`, when active. */
 	topLevel: string | undefined;
@@ -101,6 +104,7 @@ export function planCompletionsEffortControls({
 	enabled,
 	requestedWireEffort,
 	minimizedWireEffort,
+	foldUserAfterToolResult = false,
 }: PlanCompletionsEffortControlsInput): PlanCompletionsEffortControlsResult {
 	if (format !== "deepseek-system" || !enabled || requestedWireEffort === undefined) {
 		return { context, topLevel: undefined, record: undefined };
@@ -113,35 +117,16 @@ export function planCompletionsEffortControls({
 	const messages = context.messages;
 	const records: { index: number; controls: OpenAICompletionsEffortControls }[] = [];
 	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index];
-		if (
-			message?.role === "assistant" &&
-			message.completionsEffortControls?.messageIndex === index &&
-			message.api === model.api &&
-			message.provider === model.provider &&
-			message.model === model.id
-		) {
-			records.push({ index, controls: message.completionsEffortControls });
-		}
+		const controls = readLiveEffortControls(messages[index], index, model);
+		if (controls) records.push({ index, controls });
 	}
 
 	const latest = records.at(-1);
-	if (!latest) {
-		// First turn (or post-compaction / model-switch re-baseline): set the
-		// top-level baseline to the requested effort without minimizing it.
-		return {
-			context,
-			topLevel: requestedWireEffort,
-			record: {
-				messageIndex: messages.length,
-				effort: { topLevel: requestedWireEffort, tail: requestedWireEffort },
-			},
-		};
-	}
-
-	const topLevel = latest.controls.effort.topLevel;
+	const topLevel = latest?.controls.effort.topLevel;
 	const topLevelBudget = resolveDeepseekV41EffortBudget(topLevel);
-	if (topLevelBudget === undefined) {
+	if (!latest || topLevel === undefined || topLevelBudget === undefined) {
+		// First turn (or post-compaction / model-switch / malformed-record re-baseline):
+		// set the top-level baseline to the requested effort without minimizing it.
 		return {
 			context,
 			topLevel: requestedWireEffort,
@@ -159,21 +144,25 @@ export function planCompletionsEffortControls({
 		const recordedEffort = record.controls.effort.tail;
 		const recordedBudget = resolveDeepseekV41EffortBudget(recordedEffort);
 		if (recordedBudget !== undefined && recordedBudget !== tailBudget) {
-			const slot = effortInsertIndex(messages, record.index);
-			if (slot > 0) inserts.set(slot, recordedBudget);
-			tail = recordedEffort;
-			tailBudget = recordedBudget;
+			const slot = effortInsertIndex(messages, record.index, foldUserAfterToolResult);
+			if (slot > 0) {
+				inserts.set(slot, recordedBudget);
+				tail = recordedEffort;
+				tailBudget = recordedBudget;
+			}
 		}
 	}
 
-	const minimizedBudget =
-		minimizedWireEffort !== undefined ? resolveDeepseekV41EffortBudget(minimizedWireEffort) : undefined;
-	const targetEffort = minimizedBudget !== undefined ? minimizedWireEffort! : requestedWireEffort;
+	const minimizedBudget = resolveDeepseekV41EffortBudget(minimizedWireEffort);
+	const targetEffort =
+		minimizedBudget !== undefined && minimizedWireEffort !== undefined ? minimizedWireEffort : requestedWireEffort;
 	const targetBudget = minimizedBudget ?? requestedBudget;
 	if (targetBudget !== tailBudget) {
-		const slot = effortInsertIndex(messages, messages.length);
-		if (slot > 0) inserts.set(slot, targetBudget);
-		tail = targetEffort;
+		const slot = effortInsertIndex(messages, messages.length, foldUserAfterToolResult);
+		if (slot > 0) {
+			inserts.set(slot, targetBudget);
+			tail = targetEffort;
+		}
 	}
 
 	const record: OpenAICompletionsEffortControls = {
@@ -188,13 +177,16 @@ export function planCompletionsEffortControls({
 	const pushControl = (index: number): void => {
 		const budget = inserts.get(index);
 		if (budget === undefined) return;
-		const marker: CompletionsSystemControlCarrier = {
+		const marker: DeveloperMessage = {
 			role: "developer",
 			content: "",
 			attribution: "agent",
 			timestamp: messages[index - 1]?.timestamp ?? 0,
-			[COMPLETIONS_SYSTEM_CONTROL]: formatDeepseekSystemEffortMessage(budget),
 		};
+		setCompletionsSystemControl(
+			marker,
+			`Reasoning Effort: ${budget} (range 1-100, the higher the value, the more thorough the reasoning)`,
+		);
 		spliced.push(marker);
 	};
 	for (let index = 0; index < messages.length; index++) {

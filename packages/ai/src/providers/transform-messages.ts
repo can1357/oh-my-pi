@@ -21,6 +21,7 @@ import type {
 	UserMessage,
 } from "../types";
 import {
+	completionsSystemControlOf,
 	type DemotedThinkingCarrier,
 	isDemotedThinking,
 	kCarriedReasoning,
@@ -29,7 +30,6 @@ import {
 	type SyntheticUserCarrier,
 } from "../utils/block-symbols";
 import { dropReasoningDetailsEnvelopes } from "../utils/reasoning-source";
-import { completionsSystemControlOf } from "./openai-completions-effort-controls";
 
 const enum ToolCallStatus {
 	/** A tool result has already been emitted for this tool call; later duplicates must be skipped. */
