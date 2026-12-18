@@ -512,10 +512,8 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 }
 
 /**
- * True for entries that begin a conversational turn (a user request, a
- * bash-execution card, a branch summary, or a custom user-role message).
- * Compaction cut alignment, turn discovery, and the collapsed display
- * transcript's orphan-head trim all share this boundary definition.
+ * Default turn boundary for compaction and the collapsed display transcript.
+ * Hosts can refine it for their own custom messages without changing valid cut points.
  */
 export function isTurnStartEntry(entry: SessionEntry): boolean {
 	if (entry.type === "branch_summary" || (entry.type === "custom_message" && !entry.excludeFromContext)) {
@@ -533,9 +531,14 @@ export function isTurnStartEntry(entry: SessionEntry): boolean {
  * Returns -1 if no turn start found before the index.
  * BashExecutionMessage is treated like a user message for turn boundaries.
  */
-export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
+export function findTurnStartIndex(
+	entries: SessionEntry[],
+	entryIndex: number,
+	startIndex: number,
+	startsTurn = isTurnStartEntry,
+): number {
 	for (let i = entryIndex; i >= startIndex; i--) {
-		if (isTurnStartEntry(entries[i])) {
+		if (startsTurn(entries[i])) {
 			return i;
 		}
 	}
@@ -574,6 +577,7 @@ export function findCutPoint(
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	startsTurn = isTurnStartEntry,
 ): CutPointResult {
 	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
 
@@ -608,8 +612,8 @@ export function findCutPoint(
 		cutPointIndex--;
 	}
 
-	const isTurnStart = isTurnStartEntry(entries[cutIndex]);
-	const turnStartIndex = isTurnStart ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
+	const isTurnStart = startsTurn(entries[cutIndex]);
+	const turnStartIndex = isTurnStart ? -1 : findTurnStartIndex(entries, cutIndex - 1, startIndex, startsTurn);
 
 	// Scan backwards from cutIndex to include any non-message entries (settings changes, etc.)
 	while (cutIndex > startIndex) {
@@ -1041,6 +1045,9 @@ export async function generateSummary(
 			}
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
+		}
+		if (!carriedSummary.trim() && (currentMessages.length > 0 || previousSummary)) {
+			throw new Error("Summarization failed: empty summary");
 		}
 		start = end;
 	} while (start < llmMessages.length);
@@ -1569,9 +1576,10 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	startsTurn = isTurnStartEntry,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, startsTurn),
 	);
 }
 
@@ -1580,6 +1588,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	startsTurn: typeof isTurnStartEntry,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1687,7 +1696,14 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const cutPoint = findCutPoint(
+		compactionEntries,
+		tokenizer,
+		0,
+		compactionEntries.length,
+		keepRecentTokens,
+		startsTurn,
+	);
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -2682,5 +2698,7 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	const summary = joinTextContent(response.content);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }

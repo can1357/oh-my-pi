@@ -69,6 +69,7 @@ import {
 	truncateHead,
 	truncateTail,
 } from "../tools/streaming-output";
+import { isCompactionTurnStart } from "../session/compaction/prepare";
 import type { SessionEntry } from "../session/session-entries";
 import type { Tool, ToolSession } from "../tools";
 import { BashTool } from "../tools/bash";
@@ -1600,7 +1601,14 @@ export function findCutPoint(
 	// The coding-agent `SessionEntry` union is a superset of the compaction
 	// module's (the package split makes them nominally distinct); findCutPoint
 	// only walks message entries, so the extra variants are inert.
-	return computeCutPoint(entries as CompactionSessionEntry[], legacyTokenizer, startIndex, endIndex, keepRecentTokens);
+	return computeCutPoint(
+		entries as CompactionSessionEntry[],
+		legacyTokenizer,
+		startIndex,
+		endIndex,
+		keepRecentTokens,
+		isCompactionTurnStart,
+	);
 }
 
 /**

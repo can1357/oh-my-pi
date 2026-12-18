@@ -36,7 +36,6 @@ import {
 	ManualCompactionNoOpError,
 	NativeCompactionError,
 	planProgressiveShake,
-	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
 	remoteCompactionPolicyModel,
@@ -128,6 +127,7 @@ import {
 	type SpotlightRanker,
 } from "./compaction";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
+import { prepareCompaction } from "./compaction/prepare";
 import { setCompactionPresentation } from "./compaction/presentation";
 import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {

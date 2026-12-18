@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#22869](https://github.com/can1357/oh-my-pi/pull/22869) by [@iFwu](https://github.com/iFwu)).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
