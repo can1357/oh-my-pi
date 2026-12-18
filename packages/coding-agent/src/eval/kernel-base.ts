@@ -738,10 +738,9 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	#waitForExitWithTimeout(timeoutMs: number): Promise<number | null> {
 		if (!this.#exitedPromise) return Promise.resolve(0);
 		const exitedPromise = this.#exitedPromise;
-		const timeout = new Promise<null>(resolve => {
-			const timer = setTimeout(() => resolve(null), Math.max(0, timeoutMs));
-			timer.unref?.();
-		});
+		const { promise: timeout, resolve } = Promise.withResolvers<null>();
+		const timer = setTimeout(() => resolve(null), Math.max(0, timeoutMs));
+		timer.unref?.();
 		return Promise.race([exitedPromise.then(code => code as number | null), timeout]);
 	}
 }

@@ -260,14 +260,10 @@ export class RpcConnection {
 	async #drainInbound(): Promise<void> {
 		if (this.#inbound.size === 0) return;
 		const drained = Promise.allSettled(this.#inbound).then(() => {});
-		let timer: Timer | undefined;
-		const timedOut = await Promise.race([
-			drained.then(() => false),
-			new Promise<boolean>(resolve => {
-				timer = setTimeout(() => resolve(true), INBOUND_DRAIN_TIMEOUT_MS);
-			}),
-		]);
-		if (timer !== undefined) clearTimeout(timer);
+		const { promise: expired, resolve } = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => resolve(true), INBOUND_DRAIN_TIMEOUT_MS);
+		const timedOut = await Promise.race([drained.then(() => false), expired]);
+		clearTimeout(timer);
 		if (!timedOut) return;
 		const error = RequestError.internalError(undefined, "Inbound request drain timed out").toErrorResponse();
 		await Promise.allSettled([...this.#openInboundIds].map(id => this.#respond(id, { error })));
