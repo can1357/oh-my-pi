@@ -85,8 +85,10 @@ export interface UserMessageMetrics {
  * CRUD, `garbage` files) or plain opinion (`useless`, `awful`, `meh`,
  * `hate`). Pure frustration interjections (`ugh`, `argh`, `grr`) are
  * scored as anguish instead.
+ *
+ * Plain lowercase words, matched case-insensitively on word boundaries.
  */
-const PROFANITY: readonly string[] = [
+export const PROFANITY: readonly string[] = [
 	// f-word family
 	"fuck",
 	"fucks",

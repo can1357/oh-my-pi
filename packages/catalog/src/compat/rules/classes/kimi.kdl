@@ -106,8 +106,13 @@ class "kimi" {
 		}
 	}
 	// K2 chat templates can leak native section/tool-call tokens on hosted and
-	// local OpenAI-compatible transports.
+	// local OpenAI-compatible transports (see the DSML rule in deepseek.kdl).
 	models "*kimi*k2*" {
+		stream-markup-healing-pattern "kimi"
+	}
+	// Ollama's own API serves that template for every Kimi model. The priority
+	// breaks the tie with the rule above.
+	on-api "ollama-chat" priority=10 {
 		stream-markup-healing-pattern "kimi"
 	}
 	on "kimi-code" "kimi-code-global" "moonshot" {

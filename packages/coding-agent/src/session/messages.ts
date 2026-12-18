@@ -20,6 +20,7 @@ import {
 	isUserTurnInitiator,
 	TODO_USER_EDIT_DATA_MESSAGE_TYPE,
 	type SkillPromptDetails,
+	BTW_INJECT_MESSAGE_TYPE,
 } from "./transcript/messages";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -62,6 +63,7 @@ export {
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
 	TODO_USER_EDIT_DATA_MESSAGE_TYPE,
+	BTW_INJECT_MESSAGE_TYPE,
 } from "./transcript/messages";
 import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
@@ -757,14 +759,16 @@ export function stripInternalDetailsFields<T>(details: T | undefined): T | undef
 type SteeringUserMessage =
 	| (UserMessage & { steering: true })
 	| (CustomMessage & {
-			customType: typeof COLLAB_PROMPT_MESSAGE_TYPE;
+			customType: typeof COLLAB_PROMPT_MESSAGE_TYPE | typeof BTW_INJECT_MESSAGE_TYPE;
 			attribution: "user";
 	  });
 
 function isSteeringUserMessage(message: AgentMessage | undefined): message is SteeringUserMessage {
 	if (message?.role === "user") return message.steering === true;
 	return (
-		message?.role === "custom" && message.customType === COLLAB_PROMPT_MESSAGE_TYPE && message.attribution === "user"
+		message?.role === "custom" &&
+		(message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
+		message.attribution === "user"
 	);
 }
 

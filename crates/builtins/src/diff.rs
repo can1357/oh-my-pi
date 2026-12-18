@@ -109,9 +109,13 @@ pub(crate) struct Diff {
 	)]
 	_color: Option<String>,
 
-	/// Files or directories to compare.
-	#[arg(required = true, num_args = 2, value_hint = clap::ValueHint::AnyPath)]
-	files: Vec<OsString>,
+	/// First file or directory to compare.
+	#[arg(value_name = "FILE1", value_hint = clap::ValueHint::AnyPath)]
+	file1: OsString,
+
+	/// Second file or directory to compare.
+	#[arg(value_name = "FILE2", value_hint = clap::ValueHint::AnyPath)]
+	file2: OsString,
 }
 
 /// Selected output style. Real diff emits normal format unless a unified or
@@ -221,7 +225,7 @@ impl Utility for Diff {
 			excludes: &excludes,
 			time_zone: &time_zone,
 		};
-		match diff_main(&self.files, opts, host) {
+		match diff_main(&self.file1, &self.file2, opts, host) {
 			Ok(code) => code,
 			Err(message) => {
 				host.error(message, 2);
@@ -245,8 +249,8 @@ fn rewrite_obsolete_count(arg: &OsStr) -> Option<OsString> {
 	Some(OsString::from(format!("-{upper}{digits}")))
 }
 
-fn diff_main(files: &[OsString], opts: Options<'_>, host: &mut Host) -> Result<i32, String> {
-	let (mut name_a, mut name_b) = (PathBuf::from(&files[0]), PathBuf::from(&files[1]));
+fn diff_main(file_a: &OsStr, file_b: &OsStr, opts: Options<'_>, host: &mut Host) -> Result<i32, String> {
+	let (mut name_a, mut name_b) = (PathBuf::from(file_a), PathBuf::from(file_b));
 	let mut op_a = classify(&name_a, opts.new_file, host)?;
 	let mut op_b = classify(&name_b, opts.new_file, host)?;
 
@@ -1152,6 +1156,27 @@ mod tests {
 			assert_eq!((code, stderr.as_str()), (1, ""), "args: {args:?}");
 			assert!(stdout.starts_with("--- before\n+++ after\n@@ "), "got: {stdout}");
 		}
+	}
+
+	fn assert_labeled_diff_against_stdin(args: &[&str]) {
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("one.txt"), "a\nb\n").unwrap();
+		let (code, stdout, stderr) = run_in(dir.path(), "a\nc\n", args);
+		assert_eq!(
+			(code, stdout.as_str(), stderr.as_str()),
+			(1, "--- left\n+++ right\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n", ""),
+			"args: {args:?}"
+		);
+	}
+
+	#[test]
+	fn interleaved_separate_label_keeps_stdin() {
+		assert_labeled_diff_against_stdin(&["-u", "--label", "left", "one.txt", "--label", "right", "-"]);
+	}
+
+	#[test]
+	fn interleaved_equals_label_accepts_trailing_unified_flag() {
+		assert_labeled_diff_against_stdin(&["--label=left", "one.txt", "--label=right", "-", "-u"]);
 	}
 
 	// Defends: GNU rejects a third label instead of silently dropping it.

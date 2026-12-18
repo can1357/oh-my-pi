@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
 
 from robomp.db import Database
@@ -182,6 +184,26 @@ def test_ingest_webhook_issue_and_pr_payloads(db: Database) -> None:
 # ---- reconcile sync ----
 
 
+def test_upsert_issue_index_ignores_stale_snapshot(db: Database) -> None:
+    """A page snapshot ingested after a newer webhook commit must not clobber it."""
+    db.upsert_issue_index(_entry(1, title="old title", state="open", updated_at="2026-06-01T00:00:00Z"))
+    # Webhook delivers a newer update first.
+    db.upsert_issue_index(_entry(1, title="renamed title", state="closed", updated_at="2026-06-02T00:00:00Z"))
+    # Reconcile worker then replays its older page snapshot.
+    db.upsert_issue_index(_entry(1, title="old title", state="open", updated_at="2026-06-01T00:00:00Z"))
+    rows = db.search_issue_index("octo/widget", keywords=("title",))
+    assert len(rows) == 1
+    assert rows[0].title == "renamed title"
+    assert rows[0].state == "closed"
+
+
+def test_upsert_issue_index_still_refreshes_on_equal_timestamp(db: Database) -> None:
+    db.upsert_issue_index(_entry(1, title="before", updated_at="2026-06-01T00:00:00Z"))
+    db.upsert_issue_index(_entry(1, title="after", updated_at="2026-06-01T00:00:00Z"))
+    rows = db.search_issue_index("octo/widget", keywords=("after",))
+    assert [e.title for e in rows] == ["after"]
+
+
 class _FakeBackend:
     """Pages of index entries keyed by page number; records `since` per call."""
 
@@ -199,6 +221,82 @@ class _FakeBackend:
 class _SyncSettings:
     issue_index_sync_seconds = 900.0
     repo_allowlist = frozenset({"octo/widget"})
+
+
+class _WebhookRaceBackend(_FakeBackend):
+    """Fake GitHub backend that simulates a webhook committing a newer row
+    for an issue later in the batch *after* the page has been fetched."""
+
+    def __init__(self, pages: dict[int, list[IssueIndexEntry]], webhook_entry: IssueIndexEntry) -> None:
+        super().__init__(pages)
+        self._webhook_entry = webhook_entry
+
+    async def list_issue_index_entries(
+        self, repo: str, *, since: str | None = None, page: int = 1, per_page: int = 100
+    ) -> list[IssueIndexEntry]:
+        batch = await super().list_issue_index_entries(repo, since=since, page=page, per_page=per_page)
+        if batch:
+            # The webhook lands between fetch and ingest.
+            self._db_ref.upsert_issue_index(self._webhook_entry)
+        return batch
+
+
+async def test_sync_repo_does_not_clobber_newer_webhook_row(db: Database) -> None:
+    webhook_row = _entry(1, title="webhook: fixed crash", state="closed", updated_at="2026-06-05T00:00:00Z")
+    backend = _WebhookRaceBackend({1: [_entry(1, updated_at="2026-06-01T00:00:00Z")]}, webhook_row)
+    backend._db_ref = db  # type: ignore[attr-defined]
+    sync = IssueIndexSync(settings=_SyncSettings(), db=db, github=backend)  # type: ignore[arg-type]
+
+    ingested = await sync.sync_repo("octo/widget")
+    assert ingested == 1
+    rows = db.search_issue_index("octo/widget", keywords=("crash",))
+    assert len(rows) == 1
+    assert rows[0].title == "webhook: fixed crash"
+    assert rows[0].state == "closed"
+
+
+async def test_sync_repo_keeps_loop_responsive_while_db_lock_held(db: Database) -> None:
+    """A worker holding `Database._lock` must not stall the event loop.
+
+    While a foreign thread holds the lock, `sync_repo()` blocks inside its
+    worker thread on the same lock; unrelated coroutines must still run, and
+    the sync must complete once the lock is released.
+    """
+    held = threading.Event()
+    release = threading.Event()
+
+    def _hog() -> None:
+        with db._lock:
+            held.set()
+            release.wait(timeout=10)
+
+    hog_thread = threading.Thread(target=_hog, daemon=True)
+    hog_thread.start()
+    assert held.wait(timeout=10)
+
+    backend = _FakeBackend({1: [_entry(1)]})
+    sync = IssueIndexSync(settings=_SyncSettings(), db=db, github=backend)  # type: ignore[arg-type]
+    sync_task = asyncio.create_task(sync.sync_repo("octo/widget"))
+
+    unrelated_ran_while_blocked = False
+    for _ in range(500):
+        if sync_task.done():
+            break
+        # Each pass proves the loop can schedule independent work even though
+        # `sync_repo` is wedged on the lock held by the hog thread.
+        await asyncio.create_task(asyncio.sleep(0))
+        unrelated_ran_while_blocked = True
+        if release.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert unrelated_ran_while_blocked
+    assert not sync_task.done()  # still blocked on the lock
+
+    release.set()
+    hog_thread.join(timeout=10)
+    ingested = await asyncio.wait_for(sync_task, timeout=10)
+    assert ingested == 1  # blocked operation completed after release
+    assert db.issue_index_watermark("octo/widget") is not None
 
 
 async def test_sync_repo_backfills_pages_and_sets_watermark(db: Database, tmp_path: Path) -> None:
