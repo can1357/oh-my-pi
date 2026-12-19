@@ -159,8 +159,13 @@ function parseOptionalField(section: string, label: string): string | null | und
 	const match = section.match(regex);
 	if (!match) return undefined;
 	const value = match[1].trim();
-	// The public MCP prints `N/A` for absent authors and dates.
-	return value.length > 0 && value !== "N/A" ? value : null;
+	return value.length > 0 ? value : null;
+}
+
+/** Author and date lines: the public MCP prints `N/A` when the value is absent. */
+function parseMetadataField(header: string, label: string): string | null | undefined {
+	const value = parseOptionalField(header, label);
+	return value === "N/A" ? null : value;
 }
 
 /** Body of a result: `Highlights:` in the current public MCP format, `Text:` in the older one. */
@@ -190,7 +195,7 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 
 	const sections = textBlocks
 		.join("\n\n")
-		.split(/\n{2,}(?=Title:\s*[^\n]*(?:\n(?:URL|Author|Published Date|Published|Highlights|Text):))/)
+		.split(/\n{2,}(?=Title:\s*[^\n]*\nURL:)/)
 		.map(section => section.trim())
 		.filter(section => section.startsWith("Title:"));
 
@@ -201,8 +206,8 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 		const header = bodyStart === -1 ? section : section.slice(0, bodyStart);
 		const title = parseOptionalField(header, "Title");
 		const url = parseOptionalField(header, "URL");
-		const author = parseOptionalField(header, "Author");
-		const publishedDate = parseOptionalField(header, "Published Date") ?? parseOptionalField(header, "Published");
+		const author = parseMetadataField(header, "Author");
+		const publishedDate = parseMetadataField(header, "Published Date") ?? parseMetadataField(header, "Published");
 		const text = parseTextField(section);
 
 		if (!title && !url && !text) continue;
