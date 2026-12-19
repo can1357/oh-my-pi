@@ -2,7 +2,7 @@ import type { Api, Model, ModelSpec, RemoteCompactionConfig, ThinkingConfig } fr
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isVertexExpressOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { isRosterManagedModel, providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -148,14 +148,14 @@ export function providersWithAuthoritativeProjectCatalog(models: readonly Model<
 	return providers;
 }
 
-/** Removes a registry layer's provider models, optionally limited to one catalog kind. */
+/** Remove a provider layer entirely or just the rows its authoritative roster replaces. */
 export function dropProviderModels(
 	models: readonly Model<Api>[],
 	providers: ReadonlySet<string>,
-	options?: { kind?: ModelKind },
+	scope: "all" | "roster" = "all",
 ): Model<Api>[] {
 	return models.filter(
-		model => !providers.has(model.provider) || (options?.kind !== undefined && modelKind(model) !== options.kind),
+		model => !providers.has(model.provider) || (scope === "roster" && !isRosterManagedModel(model)),
 	);
 }
 

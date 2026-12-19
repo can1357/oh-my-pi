@@ -113,6 +113,63 @@ describe("python prelude", () => {
 		expect(output).toBe(`write() to agent://Lemmas failed: ${failed}\n`);
 	});
 
+	it("stores a schema parse failure per handle in wait() and raises it only when asked", async () => {
+		let completions = 0;
+		const { output } = await withBridge(
+			[
+				'first = completion("bad", schema={"type": "object"})',
+				'second = completion("good", schema={"type": "object"})',
+				"try:",
+				"    results = wait([first, second], raise_errors=False)",
+				"    print('returned', type(results[0]).__name__, str(results[0]), results[1])",
+				"except Exception as error:",
+				"    print('escaped', type(error).__name__)",
+				"try:",
+				"    wait([first, second])",
+				"except Exception as error:",
+				"    print('raised', type(error).__name__, str(error))",
+			].join("\n"),
+			request => {
+				if (request.name === "__completion__") return { id: `completion-${++completions}` };
+				if (request.name !== "__wait__") throw new Error(`unexpected bridge call: ${request.name}`);
+				const items = request.args.items as Array<{ id: string }>;
+				return {
+					items: items.map(item =>
+						item.id === "completion-1"
+							? { status: "completed", text: "plain text" }
+							: { status: "completed", data: { ok: true } },
+					),
+				};
+			},
+		);
+		// The parse failure belongs to the first slot; it must not abort the sibling's result.
+		expect(output).toBe(
+			[
+				"returned JSONDecodeError Expecting value: line 1 column 1 (char 0) {'ok': True}",
+				"raised JSONDecodeError Expecting value: line 1 column 1 (char 0)",
+				"",
+			].join("\n"),
+		);
+	});
+
+	it("still raises a running handle's TimeoutError from wait() when raise_errors=False", async () => {
+		const { output } = await withBridge(
+			[
+				'slow = completion("slow", schema={"type": "object"})',
+				"try:",
+				"    wait([slow], raise_errors=False)",
+				"except TimeoutError as error:",
+				"    print(type(error).__name__, str(error))",
+			].join("\n"),
+			request => {
+				if (request.name === "__completion__") return { id: "completion-1" };
+				if (request.name === "__wait__") return { items: [{ status: "running" }] };
+				throw new Error(`unexpected bridge call: ${request.name}`);
+			},
+		);
+		expect(output).toBe("TimeoutError completion handle completion-1 is still running\n");
+	});
+
 	it("appends line selectors to delegated URI paths", async () => {
 		const { output, requests } = await withBridge(`print(await read("mcp://server/resource", 10, 5))`, () => ({
 			text: "resource contents",

@@ -9,6 +9,7 @@ import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER } from "@oh-my-pi/pi-wire";
 import { ProviderHttpError } from "../error";
 import type {
+	UsageCredential,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -178,13 +179,29 @@ export function parseStencilUsageBody(
 			endpoint,
 			...(etag && { etag }),
 			pollAfterMs: pollAfterMs > 0 && Number.isFinite(pollAfterMs) ? pollAfterMs : DEFAULT_POLL_AFTER_MS,
-			...(typeof payload.workspaceId === "string" && {
-				accountId: payload.workspaceId,
-			}),
+			...(typeof payload.workspaceId === "string" && { workspaceId: payload.workspaceId }),
 			...(typeof plan.name === "string" && plan.status !== "none" && { subscriptionPlan: plan.name }),
 			...(typeof plan.status === "string" && { planStatus: plan.status }),
 		},
 		raw: payload,
+	};
+}
+
+/**
+ * Attribute a polled report to the login that fetched it. Active-account matching compares the
+ * credential's OIDC `sub` and email; the Cloud workspace stands in only for logins without a `sub`
+ * (API keys).
+ */
+function withCredentialIdentity(report: UsageReport, credential: UsageCredential): UsageReport {
+	const workspaceId = report.metadata?.workspaceId;
+	const accountId = credential.accountId ?? (typeof workspaceId === "string" ? workspaceId : undefined);
+	return {
+		...report,
+		metadata: {
+			...report.metadata,
+			...(accountId && { accountId }),
+			...(credential.email && { email: credential.email }),
+		},
 	};
 }
 
@@ -207,7 +224,9 @@ async function fetchStencilUsage(params: UsageFetchParams, ctx: UsageFetchContex
 			},
 			signal: params.signal,
 		});
-		if (response.status === 304 && previous && etag) return { ...previous, fetchedAt: Date.now() };
+		if (response.status === 304 && previous && etag) {
+			return withCredentialIdentity({ ...previous, fetchedAt: Date.now() }, credential);
+		}
 		if (!response.ok) {
 			throwOnUsageAuthFailure(response, "Stencil Cloud");
 			if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
@@ -216,7 +235,8 @@ async function fetchStencilUsage(params: UsageFetchParams, ctx: UsageFetchContex
 			});
 			return null;
 		}
-		return parseStencilUsageBody(await response.json(), endpoint, response.headers.get("etag"), Date.now());
+		const report = parseStencilUsageBody(await response.json(), endpoint, response.headers.get("etag"), Date.now());
+		return report && withCredentialIdentity(report, credential);
 	} catch (error) {
 		if (error instanceof ProviderHttpError) throw error;
 		ctx.logger?.warn("Stencil Cloud usage fetch error", {

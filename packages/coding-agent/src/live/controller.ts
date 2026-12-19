@@ -32,8 +32,16 @@ import { OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
-import { liveAudioProcessing, liveHostDeviceChoice } from "./settings";
-import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import { STENCIL_LIVE_MODEL } from "./public-protocol";
+import { cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
+import {
+	type LiveEndpoint,
+	type LiveProvider,
+	LiveTransport,
+	liveProviderOf,
+	resolveLiveEndpoint,
+	resolveLiveProvider,
+} from "./transport";
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 
@@ -180,8 +188,10 @@ export class LiveSessionController {
 	readonly #sdpOffer: string | undefined;
 
 	#transport: LiveTransport | undefined;
-	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
+	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #provider}. */
 	#endpoint: LiveEndpoint | undefined;
+	/** The service running the call without a custom endpoint (`live.provider`), resolved at start. */
+	#provider: LiveProvider | undefined;
 	readonly #transportAbort = new AbortController();
 	/**
 	 * Aborts a remote viewer's pending `live-offer` when the call stops. (The native peer's own
@@ -307,6 +317,7 @@ export class LiveSessionController {
 
 		try {
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			if (!this.#endpoint) this.#provider = await this.#resolveProvider();
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
@@ -329,15 +340,15 @@ export class LiveSessionController {
 			this.#voiceInUse = this.#transport?.voice ?? "default";
 			logger.info("Live call started", {
 				voice: this.#voiceInUse,
-				endpoint: this.#endpoint?.baseUrl ?? "codex",
-				model: LIVE_MODEL,
+				endpoint: this.#endpoint?.baseUrl ?? this.#provider,
+				model: this.#model(),
 			});
 			this.#callRecorded = true;
 			this.#persist(LIVE_CALL_ENTRY_TYPE, {
 				event: "start",
 				callId: this.#callRecordId,
 				voice: this.#voiceInUse,
-				model: LIVE_MODEL,
+				model: this.#model(),
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
@@ -468,6 +479,7 @@ export class LiveSessionController {
 		const transport = new LiveTransport({
 			authStorage: this.#session.modelRegistry.authStorage,
 			endpoint: this.#endpoint,
+			provider: this.#provider,
 			sessionId: this.#session.sessionId,
 			instructions: this.#instructions,
 			voice: this.#voice,
@@ -503,7 +515,7 @@ export class LiveSessionController {
 		this.#assertProviderAllowed();
 		if (remoteCall) {
 			const answer = transport.sdpAnswer;
-			if (answer === undefined) throw new Error("Codex returned no SDP answer for the remote viewer");
+			if (answer === undefined) throw new Error("The live server returned no SDP answer for the remote viewer");
 			await this.#remoteAudio.answer(remoteCall, answer);
 			if (this.#muted) await this.#remoteAudio.mute(remoteCall, true);
 		} else if (this.#muted) {
@@ -532,7 +544,7 @@ export class LiveSessionController {
 			const report = transport.usage;
 			if (report) {
 				try {
-					const provider = this.#endpoint ? "custom" : "codex";
+					const provider = this.#endpoint ? "custom" : this.#provider;
 					const estimate = provider === "codex" ? estimateCodexLiveVoiceCost(report.usage.seconds) : undefined;
 					this.#persist(LIVE_CALL_ENTRY_TYPE, {
 						event: "usage",
@@ -563,7 +575,7 @@ export class LiveSessionController {
 			callId: this.#callRecordId,
 			mediaIndex: this.#mediaIndex,
 			voice: this.#voiceInUse,
-			model: LIVE_MODEL,
+			model: this.#model(),
 			route: description,
 			reason,
 			...(route.kind === "remote"
@@ -611,20 +623,14 @@ export class LiveSessionController {
 		this.#stopped = true;
 		this.#connectAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
-		if (
-			this.#phase === "connecting" ||
-			this.#switchingRoute ||
-			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
-		) {
+		if (this.#phase === "connecting" || this.#switchingRoute || !this.#providerAllowed()) {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		await this.#sendChain;
-		const sendClose =
-			!this.#transportAbort.signal.aborted &&
-			(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex");
+		const sendClose = !this.#transportAbort.signal.aborted && this.#providerAllowed();
 		let cleanupError = await this.#closeMedia(sendClose);
 		this.#transportAbort.abort();
 
@@ -636,7 +642,7 @@ export class LiveSessionController {
 					event: "end",
 					callId: this.#callRecordId,
 					voice: this.#voiceInUse,
-					model: LIVE_MODEL,
+					model: this.#model(),
 					...(error ? { error: error.message } : {}),
 				});
 			} catch (cause) {
@@ -886,11 +892,34 @@ export class LiveSessionController {
 		this.#persist(LIVE_TRANSCRIPT_ENTRY_TYPE, delegationId ? { role, text, delegationId } : { role, text });
 	}
 
+	/**
+	 * `live.provider` resolved. Offline mode reaches only the session's provider, so there `auto` is the session
+	 * provider's own live service (Codex otherwise, which {@link #assertProviderAllowed} then refuses).
+	 */
+	async #resolveProvider(): Promise<LiveProvider> {
+		const choice = cfgLiveProvider.get(this.#session.settings);
+		if (choice === "auto" && cfgOffline.get(this.#session.settings)) {
+			return liveProviderOf(this.#session.model?.provider) ?? "codex";
+		}
+		return await resolveLiveProvider(choice, this.#session.modelRegistry.authStorage);
+	}
+
+	/** The model the call runs: Stencil Cloud names OpenAI's; Codex and custom endpoints are recorded as Codex's. */
+	#model(): string {
+		return this.#provider === "stencil" ? STENCIL_LIVE_MODEL : LIVE_MODEL;
+	}
+
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
+	#providerAllowed(): boolean {
+		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return true;
+		return this.#provider !== undefined && liveProviderOf(this.#session.model?.provider) === this.#provider;
+	}
+
 	#assertProviderAllowed(): void {
-		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return;
-		if (this.#session.model?.provider !== "openai-codex") {
-			throw new Error("Live audio requires the openai-codex session provider or live.endpoint in offline mode.");
+		if (!this.#providerAllowed()) {
+			throw new Error(
+				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud.",
+			);
 		}
 	}
 

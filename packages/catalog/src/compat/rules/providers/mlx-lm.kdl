@@ -7,6 +7,8 @@ provider "mlx-lm" {
 		// with mlx-lm's owner-less cards is it this engine.
 		detect server="BaseHTTP/" entry-keys="id object created"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// Thinking controls exist only as `chat_template_kwargs`, merged into

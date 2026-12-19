@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import type { Message, ToolCall } from "../types";
 import { matchClose, splitTopLevel, topLevelIndexOf } from "./bracket-scan";
 import { mintToolCallId, scanToOpener } from "./coercion";
@@ -487,6 +488,8 @@ function geminiTurn(role: "model" | "user", body: string): string {
 const definition: DialectDefinition = {
 	dialect: "gemini",
 	prompt: dialectPrompt,
+	resultOpeners: [OUTPUT_OPEN],
+	markup: literalOpeners([...OPEN_TAGS_THINK, OUTPUT_OPEN]),
 	createScanner: options => new GeminiInbandScanner(options),
 	renderToolCall,
 	renderAssistantToolCalls,

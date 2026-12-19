@@ -194,6 +194,7 @@ export function streamGitLabDuo(
 								context,
 								{
 									apiKey: directAccess.token,
+									textToolCalls: options.textToolCalls,
 									temperature: options.temperature,
 									topP: options.topP,
 									topK: options.topK,
@@ -233,6 +234,7 @@ export function streamGitLabDuo(
 								context,
 								{
 									apiKey: directAccess.token,
+									textToolCalls: options.textToolCalls,
 									temperature: options.temperature,
 									topP: options.topP,
 									topK: options.topK,

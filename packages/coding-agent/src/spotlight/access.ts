@@ -3,16 +3,18 @@
  * session's access without the network. Shaping, `find`, compaction, and `omp spot` all go through these.
  */
 import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { peekStencilAuth, type StencilCredential } from "../stencil/credential";
 import { SpotlightClient, spotlightAccess } from "./client";
-import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
+import { cfgSpotlightExperimentEnabled, cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
 /**
- * Whether policy permits Spotlight requests to `url`: `models.noSpotlight` / `models.offline` forbid them, except to
- * the default endpoint for a session whose model Stencil itself serves (`sessionProvider` is `stencil`).
+ * Whether settings permit Spotlight requests to `url`. Nothing calls Spotlight unless `spotlight.experiment.enabled`;
+ * `models.noSpotlight` / `models.offline` forbid it too, except to the default endpoint for a session whose model
+ * Stencil itself serves (`sessionProvider` is `stencil`).
  */
 export function spotlightAllowed(
 	settings: Settings,
@@ -20,8 +22,9 @@ export function spotlightAllowed(
 	url = cfgSpotlightUrl.get(settings),
 ): boolean {
 	return (
-		(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-		(url === stencilCloudUrl("/v1/spotlight") && sessionProvider === "stencil")
+		cfgSpotlightExperimentEnabled.get(settings) &&
+		((!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
+			(url === stencilCloudUrl("/v1/spotlight") && sessionProvider === "stencil"))
 	);
 }
 
@@ -43,6 +46,7 @@ export interface CreateSpotlightClientOptions {
  */
 export function createSpotlightClient(settings: Settings, options: CreateSpotlightClientOptions = {}): SpotlightClient {
 	const url = cfgSpotlightUrl.get(settings);
+	const storage = settings.getStorage();
 	return new SpotlightClient({
 		url,
 		model: cfgSpotlightModel.get(settings),
@@ -50,7 +54,8 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		credential: options.credential,
 		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
 		sessionId: options.sessionId,
-		storage: settings.getStorage(),
+		storage,
+		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),
 	});
 }
 
@@ -60,7 +65,7 @@ export type SpotlightSessionAccess = "granted" | "unknown" | "unavailable";
 /**
  * What is known, without hitting the network, of whether Spotlight serves this session:
  * - `unavailable`: {@link spotlightAllowed} forbids it, no Stencil credential exists (`STENCIL_API_KEY`,
- *   `authStorage`, or Tern), or Cloud refused the account (403 `waitlisted`/`forbidden`).
+ *   `authStorage`, or Tern), or Cloud refused the account (403 `waitlisted`/`forbidden`, or a 402).
  * - `granted`: permitted, and the account's verdict ({@link spotlightAccess}, shared through agent.db) grants it.
  * - `unknown`: permitted and credentialed, but no verdict for the account stands.
  */

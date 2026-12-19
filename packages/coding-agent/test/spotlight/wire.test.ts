@@ -57,8 +57,7 @@ afterEach(async () => {
 });
 
 /**
- * A Spotlight endpoint stand-in: `score` rates each item, or `hang` never answers (the request runs into its
- * timeout). Warm-up requests are refused at once so none outlives a test.
+ * A ranking endpoint stand-in: `score` rates each item, or `hang` lets the request run into its timeout.
  */
 function fakeSpotlight(options: {
 	score?: (item: string) => number;
@@ -72,7 +71,6 @@ function fakeSpotlight(options: {
 			questions: Record<string, unknown>;
 			source: string;
 		};
-		if (body.items.length === 1 && body.items[0] === "ok") throw new Error("warm-up refused");
 		options.onSource?.(body.source);
 		if (options.hang) {
 			const aborted = Promise.withResolvers<never>();
@@ -335,7 +333,7 @@ describe("spotlight shaping hooks", () => {
 		expect(entry.error).toBeUndefined();
 	});
 
-	it("reports a lost Stencil credential once per loss, not on warm-up, and again after a re-sign-in", async () => {
+	it("reports a lost Stencil credential once per loss, not on access checks, and again after a re-sign-in", async () => {
 		const credential = new StencilCredential();
 		const tokens: (string | null)[] = [null, null, null, "test-token", null];
 		vi.spyOn(credential, "resolve").mockImplementation(async () => tokens.shift() ?? null);
@@ -349,8 +347,9 @@ describe("spotlight shaping hooks", () => {
 		client.onCredentialMissing = () => missing++;
 		const score = () => scoreOnce(client);
 
-		// The warm-up finds no credential too, but leaves it to the first ranking: one report below, not two.
-		client.warm();
+		// A background check leaves it to the first ranking to report a missing credential.
+		await client.probeAccess();
+		expect(missing).toBe(0);
 		const unsigned = await score();
 		expect(unsigned.scores).toBeNull();
 		expect(unsigned.usage.failureCauses).toEqual({ no_credential: 1 });
@@ -366,7 +365,11 @@ describe("spotlight shaping hooks", () => {
 describe("Spotlight request transport", () => {
 	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
 		const url = "http://spotlight.test/v1/spotlight";
-		const settings = Settings.isolated({ "spotlight.url": url, ...(model && { "spotlight.model": model }) });
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"spotlight.url": url,
+			...(model && { "spotlight.model": model }),
+		});
 		const credential = new StencilCredential();
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -453,126 +456,180 @@ describe("Spotlight request transport", () => {
 	});
 });
 
+/** Cloud's refusals of an account that omp must not meet again on every ranking. */
+const ACCOUNT_REFUSALS = [
+	{ status: 403, error: "waitlisted", message: "This Stencil account does not have Stencil Cloud access yet." },
+	{ status: 402, error: "plan_required", message: "An active omp pass plan is required to use this endpoint." },
+];
+
 describe("spotlight access denial", () => {
-	it("stops asking for a waitlisted account, says so once, and asks again for another account", async () => {
-		const credential = new StencilCredential();
-		let token = "waitlisted-account";
-		const resolve = vi.spyOn(credential, "resolve").mockImplementation(async () => token);
-		const sent: (string | null)[] = [];
-		const denying = (async (_url: string | URL | Request, init?: RequestInit) => {
-			const headers = new Headers(init?.headers);
-			sent.push(headers.get("user-agent"));
-			if (headers.get("authorization") === "Bearer waitlisted-account") {
-				return Response.json(
-					{ error: "waitlisted", message: "This Stencil account does not have Stencil Cloud access yet." },
-					{ status: 403 },
-				);
+	it.each(ACCOUNT_REFUSALS)(
+		"stops asking after a $status $error, says so once, and asks again for another account",
+		async refusal => {
+			const credential = new StencilCredential();
+			let token = "refused-account";
+			vi.spyOn(credential, "resolve").mockImplementation(async () => token);
+			const sent: (string | null)[] = [];
+			const denying = (async (_url: string | URL | Request, init?: RequestInit) => {
+				const headers = new Headers(init?.headers);
+				sent.push(headers.get("user-agent"));
+				if (headers.get("authorization") === "Bearer refused-account") {
+					return Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status });
+				}
+				return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
+			}) as typeof fetch;
+			const client = new SpotlightClient({
+				url: `http://refused-${refusal.status}.test/v1/spotlight`,
+				timeoutMs: 2_000,
+				credential,
+				fetch: denying,
+			});
+			const denied: string[] = [];
+			client.onAccessDenied = reason => denied.push(reason);
+			const score = () => scoreOnce(client);
+
+			for (let call = 0; call < 3; call++) {
+				const result = await score();
+				expect(result.scores).toBeNull();
+				expect(result.usage.failureCauses).toEqual({ [refusal.error]: 1 });
 			}
-			return Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } });
-		}) as typeof fetch;
-		const client = new SpotlightClient({
-			url: "http://waitlisted.test/v1/spotlight",
-			timeoutMs: 2_000,
-			credential,
-			fetch: denying,
-		});
-		const denied: string[] = [];
-		client.onAccessDenied = reason => denied.push(reason);
-		const score = () => scoreOnce(client);
+			await client.probeAccess();
+			expect(sent).toHaveLength(1);
+			expect(sent[0]).toStartWith("omp/");
+			expect(denied).toEqual([refusal.message]);
 
-		for (let call = 0; call < 3; call++) {
-			const result = await score();
-			expect(result.scores).toBeNull();
-			expect(result.usage.failureCauses).toEqual({ waitlisted: 1 });
-		}
-		// The warm-up stays quiet too: it would send right after its credential lookup settles.
-		client.warm();
-		await resolve.mock.results.at(-1)?.value;
-		expect(sent).toHaveLength(1);
-		expect(sent[0]).toStartWith("omp/");
-		expect(denied).toEqual(["This Stencil account does not have Stencil Cloud access yet."]);
-
-		token = "admitted-account";
-		expect((await score()).scores).toEqual([0.5]);
-		expect(sent).toHaveLength(2);
-	});
+			token = "admitted-account";
+			expect((await score()).scores).toEqual([0.5]);
+			expect(sent).toHaveLength(2);
+		},
+	);
 });
 
 describe("spotlight access verdicts in agent.db", () => {
 	/** agent.db's cache table as another omp process sees it: rows expire at their `expiresAtSec`. */
 	const agentDb = () => {
 		const rows = new Map<string, { value: string; expiresAtSec: number }>();
-		const storage = {
-			getCache: (key: string) => {
-				const row = rows.get(key);
-				return row && row.expiresAtSec * 1000 > Date.now() ? row.value : null;
-			},
-			setCache: (key: string, value: string, expiresAtSec: number) => rows.set(key, { value, expiresAtSec }),
-		} as unknown as AgentStorageApi;
-		return { rows, storage };
+		const open = () =>
+			({
+				getCache: (key: string) => {
+					const row = rows.get(key);
+					return row && row.expiresAtSec * 1000 > Date.now() ? row.value : null;
+				},
+				setCache: (key: string, value: string, expiresAtSec: number) => rows.set(key, { value, expiresAtSec }),
+			}) as unknown as AgentStorageApi;
+		return { rows, storage: open(), open };
 	};
 	const jwt = (claims: Record<string, unknown>) =>
 		`e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
-	const client = (url: string, token: string, storage: AgentStorageApi | undefined, fetchImpl: typeof fetch) =>
-		new SpotlightClient({
-			url,
-			timeoutMs: 2_000,
-			credential: { resolve: async () => token, close() {} } as never,
-			fetch: fetchImpl,
-			storage,
-		});
+	const client = (
+		url: string,
+		token: string,
+		storage: AgentStorageApi,
+		fetchImpl: typeof fetch,
+		probeLockPath?: string,
+	) => {
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue(token);
+		return new SpotlightClient({ url, timeoutMs: 2_000, credential, fetch: fetchImpl, storage, probeLockPath });
+	};
 
 	it("grants a login token's account until the token expires, and a probe asks only while unknown", async () => {
 		const url = "http://granted-db.test/v1/spotlight";
 		const exp = Math.floor(Date.now() / 1000) + 3_600;
 		const token = jwt({ sub: "account-1", exp });
-		const { rows, storage } = agentDb();
-		const answer = vi.fn(async () =>
-			Response.json({ answers: { q: { scores: [0.5] } }, usage: { input_tokens: 1 } }),
-		);
+		const { rows, storage, open } = agentDb();
+		const answer = vi.fn((input: unknown, init?: RequestInit) => {
+			expect(input).toBe(url);
+			expect(init?.method).toBe("GET");
+			expect(init?.body).toBeUndefined();
+			expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${token}`);
+			return new Response(null, { status: 204 });
+		});
 		expect(spotlightAccess(url, token, storage)).toBe("unknown");
 
-		await client(url, token, storage, answer as unknown as typeof fetch).probeAccess();
+		await client(url, token, storage, asGlobalFetch(answer)).probeAccess();
 		expect(answer).toHaveBeenCalledTimes(1);
 		expect([...rows.values()].map(row => row.expiresAtSec)).toEqual([exp]);
-		// A refreshed token of the same account, in another process: the verdict stands, nothing is sent.
+		// A refreshed token and a separately opened handle reuse the stored verdict.
 		const refreshed = jwt({ sub: "account-1", exp: exp + 60 });
-		expect(spotlightAccess(url, refreshed, storage)).toBe("granted");
-		await client(url, refreshed, storage, answer as unknown as typeof fetch).probeAccess();
+		const reopened = open();
+		expect(spotlightAccess(url, refreshed, reopened)).toBe("granted");
+		await client(url, refreshed, reopened, asGlobalFetch(answer)).probeAccess();
 		expect(answer).toHaveBeenCalledTimes(1);
 		// This process holds no verdict of its own: without agent.db the account is still unknown.
 		expect(spotlightAccess(url, refreshed)).toBe("unknown");
 	});
 
-	it("keeps a denial another process met from being sent again, without storing the API key", async () => {
-		const url = "http://denied-db.test/v1/spotlight";
-		const apiKey = "sk-stencil-denied-db";
-		const { rows, storage } = agentDb();
-		const deny = vi.fn(async () =>
-			Response.json({ error: "waitlisted", message: "No Spotlight access yet." }, { status: 403 }),
-		);
-		await expect(
-			client(url, apiKey, storage, deny as unknown as typeof fetch).rank({
-				state: {},
-				source: "test",
-				items: ["line"],
-				questions: { q: "probe" },
-			}),
-		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
-		expect([...rows.keys()].join(" ")).not.toContain(apiKey);
-
-		const unsent = vi.fn(deny);
-		await expect(
-			client(url, apiKey, storage, unsent as unknown as typeof fetch).rank({
-				state: {},
-				source: "test",
-				items: ["line"],
-				questions: { q: "probe" },
-			}),
-		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
-		expect(unsent).not.toHaveBeenCalled();
-		expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+	it("coalesces concurrent cold checks across clients with separate cache handles", async () => {
+		const url = "http://concurrent-db.test/v1/spotlight";
+		const token = "shared-key";
+		const { storage, open } = agentDb();
+		const other = open();
+		const lockPath = path.join(await tmpDir(), "spotlight-access");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const answer = vi.fn(async () => {
+			started.resolve();
+			await release.promise;
+			return new Response(null, { status: 204 });
+		});
+		const fetch = asGlobalFetch(answer);
+		const first = client(url, token, storage, fetch, lockPath).probeAccess();
+		await started.promise;
+		const sameHandle = client(url, token, storage, fetch, lockPath).probeAccess();
+		const separateHandle = client(url, token, other, fetch, lockPath).probeAccess();
+		await Promise.resolve();
+		release.resolve();
+		await Promise.all([first, sameHandle, separateHandle]);
+		expect(answer).toHaveBeenCalledTimes(1);
+		expect(spotlightAccess(url, token, other)).toBe("granted");
 	});
+
+	it("caches a ranking-only endpoint's inconclusive response without granting or blocking real ranks", async () => {
+		const url = "http://legacy-db.test/v1/spotlight";
+		const token = "legacy-key";
+		const { storage, open } = agentDb();
+		const response = vi.fn((_url: unknown, init?: RequestInit) =>
+			init?.method === "GET"
+				? new Response("OK")
+				: Response.json({ answers: { line: { scores: [0.5] } }, usage: { input_tokens: 1 } }),
+		);
+		const fetch = asGlobalFetch(response);
+		await client(url, token, storage, fetch).probeAccess();
+		const second = open();
+		expect(spotlightAccess(url, token, second)).toBe("unknown");
+		await client(url, token, second, fetch).probeAccess();
+		expect(response).toHaveBeenCalledTimes(1);
+		expect((await scoreOnce(client(url, token, second, fetch))).scores).toEqual([0.5]);
+		expect(response).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(ACCOUNT_REFUSALS)(
+		"keeps a $status $error another process met from being sent again, without storing the API key",
+		async refusal => {
+			const url = `http://denied-db-${refusal.status}.test/v1/spotlight`;
+			const apiKey = "sk-stencil-denied-db";
+			const { rows, storage } = agentDb();
+			const deny = vi.fn(async () =>
+				Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status }),
+			);
+			await client(url, apiKey, storage, asGlobalFetch(deny)).probeAccess();
+			expect(deny).toHaveBeenCalledTimes(1);
+			expect([...rows.keys()].join(" ")).not.toContain(apiKey);
+
+			const unsent = vi.fn(deny);
+			await expect(
+				client(url, apiKey, storage, asGlobalFetch(unsent)).rank({
+					state: {},
+					source: "test",
+					items: ["line"],
+					questions: { q: "probe" },
+				}),
+			).rejects.toMatchObject({ status: refusal.status, code: refusal.error });
+			expect(unsent).not.toHaveBeenCalled();
+			expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+		},
+	);
 });
 
 describe("spotlight refusals from in front of Cloud", () => {

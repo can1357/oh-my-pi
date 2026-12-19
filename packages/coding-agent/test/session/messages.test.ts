@@ -11,6 +11,7 @@ import {
 	convertMessagesForContextView,
 	convertToLlm,
 	dedupeEphemeralReply,
+	BTW_INJECT_MESSAGE_TYPE,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	operatorTitleText,
 	replaceLlmImagesWithText,
@@ -173,6 +174,23 @@ describe("convertMessagesForContextView", () => {
 		expect(convertToLlm(wrapSteeringForModel(wrapped))).toEqual(production);
 		expect(convertMessagesForContextView(wrapped).map(entry => entry.message)).toEqual(production);
 		expect(messages).toEqual([steering()]);
+	});
+
+	it("delivers a /btw request to the model as the user's steer, in the interjection envelope", () => {
+		const request: AgentMessage = {
+			role: "custom",
+			customType: BTW_INJECT_MESSAGE_TYPE,
+			content: "Also add the new arrivals.",
+			display: true,
+			attribution: "user",
+			timestamp: 1,
+		};
+		const [llm] = convertToLlm(wrapSteeringForModel([request]));
+		expect(llm?.role).toBe("user");
+		const content = llm?.content;
+		if (typeof content !== "string") throw new Error("Expected string steering content");
+		expect(content).toContain("Also add the new arrivals.");
+		expect(content.match(/<system-notice>/g)).toHaveLength(1);
 	});
 
 	it("maps source indices across omitted messages and image-bearing splits", () => {

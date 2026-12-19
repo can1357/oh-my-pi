@@ -268,6 +268,13 @@ describe("mcp oauth flow", () => {
 		expect(new URLSearchParams(tokenBody).get("code")).toBe("manual-code");
 	});
 
+	it("refuses an authorization URL the browser would hand to another app", async () => {
+		const flow = new MCPOAuthFlow({ ...PROVIDER, clientId: "c", authorizationUrl: "ms-settings:privacy" }, {});
+		await expect(flow.generateAuthUrl("state", "http://127.0.0.1:53172/callback")).rejects.toThrow(
+			"OAuth authorization URL must use http or https, not ms-settings:",
+		);
+	});
+
 	it("rejects https loopback redirectUri values without a separate callback port", () => {
 		expect(
 			() => new MCPOAuthFlow({ ...PROVIDER, redirectUri: "https://localhost:3000/slack/oauth_redirect" }, {}),

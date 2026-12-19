@@ -427,6 +427,26 @@ test("terminal: a table wider than the dialog wraps every cell in its column ins
 	]);
 });
 
+test("terminal: a <pre> line wider than the dialog wraps in full instead of ending in …", () => {
+	const draft =
+		"Thanks for the report. The migration rewrites every row of the ledger table and locks writes for about forty minutes, so we will run it during the weekend window instead of tonight.";
+	const painted = rows(
+		`<form><pre>${draft}\n  indented short line</pre>${choice("radio", "a", "x", "OK", true)}</form>`,
+		60,
+	).map(row => stripEscapes(row).replace(/^│|│$/g, "").trimEnd());
+	expect(painted.join("\n")).not.toContain("…");
+	const pre = painted.slice(painted.findIndex(row => row.includes("Thanks")));
+	const end = pre.findIndex(row => row.includes("indented short line"));
+	expect(
+		pre
+			.slice(0, end)
+			.map(row => row.trim())
+			.join(" "),
+	).toBe(draft);
+	// A line that fits keeps its own leading spaces under the block's indent.
+	expect(pre[end]).toBe("     indented short line");
+});
+
 test.each([
 	["a paragraph", `<p><mark>${WORDS}</mark></p>`],
 	["an option row", choice("radio", "r", "fix", `<mark>${WORDS}</mark>`, true)],

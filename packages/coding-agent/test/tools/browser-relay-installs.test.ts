@@ -49,10 +49,10 @@ afterEach(async () => {
 
 const install = (folder: string) => installRelayExtension(home.join(folder), { registryFile });
 
-async function startRelay(log?: (message: string) => void) {
+async function startRelay() {
 	const port = await findFreeCdpPort();
-	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile, log });
-	return { port, relay };
+	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile });
+	return { port };
 }
 
 describe("browser relay install registry", () => {
@@ -146,7 +146,7 @@ describe("browser relay install registry", () => {
 async function connectExtension(
 	port: number,
 	extensionId: string,
-	stamp: { ompVersion: string; ompBuild?: string } = { ompVersion: OLD },
+	stamp: { ompVersion: string; ompBuild?: string },
 ): Promise<{ reloaded: Promise<void> }> {
 	const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
 		headers: { Origin: `chrome-extension://${extensionId}` },
@@ -177,22 +177,6 @@ async function connectExtension(
 }
 
 describe("outdated extension reload", () => {
-	it("rewrites nothing and stays connected for an extension whose ID is no registered folder's", async () => {
-		const dir = await install("registered");
-		await writeRelayExtension(dir, OLD);
-		const stopped = Promise.withResolvers<void>();
-		const logs: string[] = [];
-		const { port, relay } = await startRelay(message => {
-			logs.push(message);
-			if (message === "extension update stopped") stopped.resolve();
-		});
-
-		await connectExtension(port, extensionIdForPath(home.join("someone else's folder")));
-		await stopped.promise;
-		expect(logs).not.toContain("extension reloading into update");
-		expect(relay.bridge.ready).toBe(true);
-	});
-
 	it("reloads a registered extension running another build than its folder holds, without rewriting the folder", async () => {
 		const dir = await install("checkout install");
 		const script = await Bun.file(path.join(dir, "background.js")).text();

@@ -77,6 +77,17 @@ const openAiModel = makeModel({
 	contextWindow: 400_000,
 });
 
+/** A Stencil Cloud Claude row as discovery maps it when Cloud lists the `compaction` capability. */
+const makeStencilModel = (spec: Partial<ModelSpec<ai.Api>> = {}) =>
+	makeModel({
+		id: "anthropic/claude-opus-5-5",
+		name: "Claude Opus 5.5",
+		provider: "stencil",
+		baseUrl: "https://cloud.stencil.so",
+		remoteCompaction: { api: "anthropic-messages", enabled: true },
+		...spec,
+	});
+
 /** An extension's custom api that serves Claude over Anthropic Messages behind a gateway. */
 const makeGatewayModel = (
 	remoteCompaction: ModelSpec<ai.Api>["remoteCompaction"] = { api: "anthropic-messages", enabled: true },
@@ -198,6 +209,10 @@ describe("shouldUseAnthropicNativeCompaction", () => {
 			makeBedrockModel({ id: "anthropic.claude-sonnet-4-6", remoteCompaction: { enabled: true } }),
 			false,
 		],
+		["a Stencil Cloud row listing compaction", makeStencilModel(), true],
+		["a Stencil Cloud row without it", makeStencilModel({ remoteCompaction: { enabled: false } }), false],
+		// The capability declares Cloud's endpoint; the model line must still support the beta.
+		["a Stencil Cloud Sonnet 4.5 row", makeStencilModel({ id: "anthropic/claude-sonnet-4-5" }), false],
 		["a custom api declaring Anthropic compaction", makeGatewayModel(), true],
 		[
 			"a custom api declaring another compaction api",

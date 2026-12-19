@@ -174,6 +174,13 @@ const migrationCases: MigrationCase[] = [
 		{ "computer.takeover": "fallback" },
 		{ computer: { enabled: true } },
 	],
+	[
+		{ providers: { stencilDeltaTunnel: false } },
+		{ "providers.deltaTunnel": false },
+		{ providers: { deltaTunnel: false } },
+	],
+	['"providers.stencilDeltaTunnel": false\n', { "providers.deltaTunnel": false }],
+	[{ providers: { stencilDeltaTunnel: false, deltaTunnel: true } }, { "providers.deltaTunnel": true }],
 	[{ providers: { tinyModel: "lfm2-350m" } }, tinyRole, { ...tinyRole, providers: undefined }],
 	[
 		'"providers.tinyModel": lfm2-350m\n',

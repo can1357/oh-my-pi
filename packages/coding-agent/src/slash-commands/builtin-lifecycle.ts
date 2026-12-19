@@ -21,7 +21,7 @@ import {
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
-import { localHandoff } from "../session/compaction/local-handoff";
+import { saveLocalHandoff } from "../session/compaction/local-handoff";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
@@ -55,23 +55,25 @@ function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs 
 		: parseCompactArgs(command.args);
 }
 
-async function saveLocalHandoff(
+async function localHandoffNotice(
 	branch: readonly SessionEntry[],
 	cwd: string,
 	manager: SessionManager,
 ): Promise<string> {
-	const brief = localHandoff(branch, cwd);
-	if (!brief) return "No recorded task to hand off.";
-	const id = await manager.saveArtifact(brief);
-	const file = id && (await manager.getArtifactPath(id));
-	if (!file) throw new Error("Could not save the local handoff; the session has not been changed.");
+	const file = await saveLocalHandoff(branch, cwd, manager);
+	if (!file) return "No recorded task to hand off.";
 	return `Local handoff: ${file}\nReview it, then use /new in the same workspace and attach that file. No model was called; the original session is unchanged.`;
+}
+
+/** `/compact`'s ACP input hint naming `modes`; `available-commands.ts` narrows it to the modes a session can run. */
+export function compactInputHint(modes: readonly { name: string }[]): string {
+	return `[${modes.map(mode => mode.name).join("|")}] [focus]`;
 }
 
 async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	if (command.name === "handoff" && command.args.trim() === "--local") {
 		await runtime.output(
-			await saveLocalHandoff(runtime.sessionManager.getBranchView(), runtime.cwd, runtime.sessionManager),
+			await localHandoffNotice(runtime.sessionManager.getBranchView(), runtime.cwd, runtime.sessionManager),
 		);
 		return commandConsumed();
 	}
@@ -149,7 +151,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	}
 	if (command.name === "handoff" && command.args.trim() === "--local") {
 		const viewed = ctx.viewSession.sessionManager;
-		ctx.showStatus(await saveLocalHandoff(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
+		ctx.showStatus(await localHandoffNotice(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
 		return;
 	}
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
@@ -606,7 +608,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			description: mode.description,
 			usage: mode.rejectsFocus ? undefined : "[focus]",
 		})),
-		acpInputHint: `[${COMPACT_MODES.map(mode => mode.name).join("|")}] [focus]`,
+		acpInputHint: compactInputHint(COMPACT_MODES),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const usage = runtime.ctx.session.getContextUsage();

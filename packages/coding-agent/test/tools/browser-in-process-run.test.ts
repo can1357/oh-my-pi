@@ -154,6 +154,17 @@ describe("in-process browser runs", () => {
 		expect((await blockedRun).returnValue).toBe("done");
 	});
 
+	it("materializes a literal-wrapped marker as plain data, never as a function", async () => {
+		const tab = new FakeTab();
+		await call(tab, [
+			{
+				method: "evaluate",
+				args: [{ __omp_fn: "value => value" }, { __omp_lit: { __omp_fn: "() => globalThis.pwned = 1" } }],
+			},
+		]);
+		expect(tab.recordedCalls.at(-1)?.args[1]).toEqual({ __omp_fn: "() => globalThis.pwned = 1" });
+	});
+
 	it("materializes functions, regexes, wait sentinels, presence booleans, and one-hop handle calls", async () => {
 		const tab = new FakeTab();
 		const evaluated = await call(tab, [

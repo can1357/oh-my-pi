@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import { parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -166,9 +167,13 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 	});
 }
 
+const RESPONSE_OPEN = "<tool_response>";
+
 const definition: DialectDefinition = {
 	dialect: "hermes",
 	prompt: dialectPrompt,
+	resultOpeners: [RESPONSE_OPEN],
+	markup: literalOpeners([...HOLD_TAGS, RESPONSE_OPEN]),
 	createScanner: options => new HermesInbandScanner(options),
 	renderToolCall: renderHermesToolCall,
 	renderAssistantToolCalls: renderHermesToolCalls,

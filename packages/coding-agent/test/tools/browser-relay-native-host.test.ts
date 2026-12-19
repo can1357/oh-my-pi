@@ -17,6 +17,7 @@ import { RELAY_RESTART_PATH } from "@oh-my-pi/pi-coding-agent/tools/browser/rela
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import type { FromNativeHost, ToNativeHost } from "../../../browser-relay/extension/messages";
 import { discoverRelayEndpoints } from "../../src/tools/browser/relay/discovery";
+import { extensionIdForPath } from "../../src/tools/browser/relay/extension-files";
 import * as wslNetworking from "../../src/tools/browser/relay/wsl-networking";
 
 /**
@@ -308,6 +309,24 @@ async function discoveryFixture(mode?: "mirrored" | "nat" | "wsl1" | "unknown") 
 	return (record: string) => path.join(dir, "endpoints", record);
 }
 
+/** Register `count` omp installs in a throwaway registry, the only extensions a relay admits; returns their ids. */
+async function registeredExtensionIds(count: number): Promise<string[]> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-installs-"));
+	const registryFile = path.join(dir, "installs.json");
+	const installs = Array.from({ length: count }, (_, i) => ({
+		dir: path.join(dir, `extension-${i}`),
+		ompVersion: null,
+		writtenAt: 1,
+	}));
+	await Bun.write(registryFile, JSON.stringify({ installs }));
+	const registry = spyOn(dirs, "getBrowserRelayInstallRegistryFile").mockReturnValue(registryFile);
+	cleanups.push(async () => {
+		registry.mockRestore();
+		await fs.rm(dir, { recursive: true, force: true });
+	});
+	return installs.map(row => extensionIdForPath(row.dir));
+}
+
 test("local discovery ignores malformed records and returns live endpoints newest first", async () => {
 	const record = await discoveryFixture();
 	expect(await discoverRelayEndpoints()).toEqual([]);
@@ -357,13 +376,15 @@ test("terminal relay publishes its assigned port and retires it when Chrome disc
 
 describe("native host relay link", () => {
 	it("serves the relay for the first browser, forwards the next one's, and hands over when the first leaves", async () => {
+		// The follower reaches the leader's relay over its `/ext` socket, which admits only registered installs.
+		const [firstId, secondId] = await registeredExtensionIds(2);
 		const port = await findFreeCdpPort();
 		const cdpUrl = relayURL(port);
-		const first = await linkedHost(port, "first");
+		const first = await linkedHost(port, "first", firstId);
 		expect(await waitForRelayExtension(cdpUrl)).toBe("ready");
 		const leader = await relayInstance(port);
 
-		const second = await linkedHost(port, "second", "b".repeat(32));
+		const second = await linkedHost(port, "second", secondId);
 		// The follower's calls reach the leader's bridge and its answers come back over the follower's port.
 		second.send({ t: "relay", line: JSON.stringify({ t: "call", id: 7, call: { op: "collabHosts" } }) });
 		await second.waitFor(

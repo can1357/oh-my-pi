@@ -1729,7 +1729,7 @@ describe("AgentSession retry delay cap", () => {
 						)
 					: { content: ["recovered after partial socket close"] },
 		});
-		session.setTextOutputCommitted(false);
+		session.setTextOutput("buffered");
 		await turn(session, "Trigger partial socket close");
 
 		expect(requested).toHaveLength(2);

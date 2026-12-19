@@ -366,10 +366,32 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 	}
 }
 
+/**
+ * macOS attaches `com.apple.quarantine` to every file a quarantine-enabled
+ * process writes, including `omp` when Chrome spawns it as the extension's
+ * native messaging host, and Gatekeeper then judges the addon at `dlopen()`
+ * (issue #22863). The bytes come from this signed executable, not a download,
+ * so the attribute is dropped before the file is published. Best-effort: the
+ * addon's own Developer ID signature still covers a failure.
+ */
+function clearQuarantine(filePath) {
+	if (process.platform !== "darwin") return;
+	try {
+		Bun.spawnSync(["/usr/bin/xattr", "-d", "com.apple.quarantine", filePath], {
+			stdout: "ignore",
+			stderr: "ignore",
+			timeout: 5_000,
+		});
+	} catch {
+		// Best-effort: the addon's own Developer ID signature covers a failure.
+	}
+}
+
 function writeEmbeddedAddonFile(targetPath, content) {
 	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
 	try {
 		fs.writeFileSync(tempPath, content, { mode: 0o755 });
+		clearQuarantine(tempPath);
 		fs.renameSync(tempPath, targetPath);
 	} catch (err) {
 		try {

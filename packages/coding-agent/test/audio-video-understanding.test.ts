@@ -20,6 +20,7 @@ import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { findMediaBinary, runFfmpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { executeVideoRead, probeVideoReadMetadata } from "@oh-my-pi/pi-coding-agent/utils/video-read";
+import { resultText, toolSession } from "./helpers/Ucodingagen5";
 
 const hasFfmpeg = Boolean(findMediaBinary("ffmpeg") && findMediaBinary("ffprobe"));
 const describeMedia = hasFfmpeg ? describe : describe.skip;
@@ -268,6 +269,32 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		await Bun.write(emptyPath, new Uint8Array(0));
 		await expect(prepareAudioContent(emptyPath)).rejects.toBeInstanceOf(AudioError);
 	});
+
+	for (const [kind, name, before, after, codec] of [
+		["audio", "mix.wav", "sine=frequency=440:duration=2", "sine=frequency=880:duration=2", "pcm_s16le"],
+		["video", "mix.avi", "color=red:s=64x64:r=4:d=2", "color=blue:s=64x64:r=4:d=2", "rawvideo"],
+	] as const) {
+		test(`read resets the repetition warning when ${kind} changes without changing metadata`, async () => {
+			const file = path.join(tmpDir, name);
+			const tool = new ReadTool(toolSession(tmpDir, { getActiveModel: () => astraModel }));
+			const render = (input: string) => runFfmpeg(["-y", "-f", "lavfi", "-i", input, "-c", codec, file]);
+			const read = (id: string) => tool.execute(id, { path: file });
+
+			await render(before);
+			const first = await read("first");
+			await read("second");
+			await render(after);
+			const changed = await read("changed");
+			expect(changed.details?.fileSize).toBe(first.details?.fileSize);
+			expect(changed.content.find(block => block.type === kind)).not.toEqual(
+				first.content.find(block => block.type === kind),
+			);
+			expect(resultText(await read("again"))).not.toContain("identical output");
+			const repeated = resultText(await read("third"));
+			expect(repeated).toContain("identical output 3 times");
+			expect(repeated).not.toContain("path:A-B");
+		});
+	}
 
 	test("ReadTool returns AudioContent / VideoContent on gpt-6.3-astra and degrades cleanly on earlier models", async () => {
 		const mediaSession = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sess-read" };

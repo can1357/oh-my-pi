@@ -3,7 +3,28 @@ import { extractFileOpsFromMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import { computeFileLists, createFileOps } from "@oh-my-pi/snapcompact";
 import { operatorTitleText } from "../messages";
 import type { SessionEntry } from "../session-entries";
+import type { SessionManager } from "../session-manager";
 import { contentToText } from "../session-history-format";
+
+/**
+ * Saves the local handoff of a branch as a session artifact without calling a model.
+ * @param entries Branch entries to summarize.
+ * @param cwd Working directory the brief resolves paths against.
+ * @param manager Session manager that stores the artifact.
+ * @returns The saved brief's path, or undefined when the branch has no recorded task.
+ */
+export async function saveLocalHandoff(
+	entries: readonly SessionEntry[],
+	cwd: string,
+	manager: SessionManager,
+): Promise<string | undefined> {
+	const brief = localHandoff(entries, cwd);
+	if (!brief) return undefined;
+	const id = await manager.saveArtifact(brief);
+	const file = id && (await manager.getArtifactPath(id));
+	if (!file) throw new Error("Could not save the local handoff; the session has not been changed.");
+	return file;
+}
 
 /** Reviewable local handoff for a fresh session. Reports observed outcomes, not inferred filesystem state. */
 export function localHandoff(entries: readonly SessionEntry[], cwd: string): string | undefined {

@@ -320,7 +320,7 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 	let terminal: Error | undefined;
 	const controller = new LiveSessionController({
 		session: {
-			modelRegistry: { authStorage: {} },
+			modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
 			model: { provider: "openai-codex" },
 			settings: Settings.isolated({}),
 			sessionId: "s1",

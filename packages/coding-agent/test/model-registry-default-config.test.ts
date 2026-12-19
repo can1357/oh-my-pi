@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { pickDefaultAvailableModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { CacheWarmer, promptCacheTtlMs } from "../src/session/cache-warmer";
-import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
+import { offlineFetch, providerIds, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 const OPUS = "us.anthropic.claude-opus-4-8";
 const SHORT: SimpleStreamOptions = { cacheRetention: "short" };
@@ -122,6 +123,52 @@ describe("ModelRegistry default custom models config", () => {
 			if (previous === undefined) delete Bun.env.STENCIL_CLOUD_URL;
 			else Bun.env.STENCIL_CLOUD_URL = previous;
 		}
+	});
+
+	test("a Stencil login without a pass can select Glimmer without inheriting pass chat models or judges", async () => {
+		const provider = "stencil";
+		const id = "meta/muse-glimmer-1.5";
+		const access = "stencil-account";
+		await fx.auth.credentials.set(provider, {
+			type: "oauth",
+			access,
+			refresh: "refresh-test",
+			expires: Date.now() + 3_600_000,
+			accountId: "free-account",
+		});
+		const path = fx.dir.join("models.yml");
+		const registry = new ModelRegistry(fx.auth, path, {
+			fetch: async (_url, init) => {
+				if (new Headers(init?.headers).get("authorization") !== `Bearer ${access}`) {
+					return new Response("Unauthorized", { status: 401 });
+				}
+				return Response.json({
+					data: [
+						{
+							id,
+							poolTier: "free",
+							contextWindow: 1_048_576,
+							capabilities: ["streaming", "tools", "vision", "reasoning"],
+						},
+					],
+				});
+			},
+		});
+		await registry.refreshProvider(provider, "online");
+		expect(providerIds(registry, provider)).toEqual([id]);
+		const selected = pickDefaultAvailableModel(registry.getAvailableForProviders(new Set([provider])))!;
+		expect(selected).toMatchObject({
+			id,
+			api: "openai-completions",
+			pricingStatus: "free",
+			input: ["text", "image"],
+			supportsTools: true,
+			thinking: { efforts: ["low", "medium", "high", "xhigh"], defaultLevel: "xhigh" },
+		});
+		expect(await registry.getApiKey(selected)).toBe(access);
+		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
+		await warm.hydrateCredentialScopedModelCaches(new Set([provider]));
+		expect(providerIds(warm, provider)).toEqual([id]);
 	});
 
 	test.each(["direct", "pi-native"] as const)("warm Stencil %s discovery isolates Max speeds", async transport => {

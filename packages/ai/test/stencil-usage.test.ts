@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { UsageFetchContext, UsageFetchParams } from "@oh-my-pi/pi-ai/usage";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
+import type { UsageFetchContext, UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { parseStencilRateLimitHeaders, stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 
 const BASE = "https://cloud.example.test";
@@ -52,6 +53,41 @@ describe("Stencil Cloud usage", () => {
 		const second = await stencilUsageProvider.fetchUsage(params(), { ...ctx, previousReport: first ?? undefined });
 		expect(sent[1].headers.get("if-none-match")).toBe('"v1"');
 		expect(second?.limits).toEqual(first?.limits ?? []);
+	});
+
+	it("attributes the report to the OAuth login's sub and email, not the workspace", async () => {
+		const credential = {
+			type: "oauth" as const,
+			accessToken: "omp-token",
+			accountId: "a3fb62",
+			email: "dev@example.com",
+		};
+		const login = { provider: "stencil", accountId: credential.accountId, email: credential.email };
+		let status = 200;
+		const ctx: UsageFetchContext = {
+			fetch: async () =>
+				status === 304
+					? new Response(null, { status: 304 })
+					: Response.json(USAGE_BODY, { headers: { etag: '"v1"' } }),
+		};
+
+		const report = await stencilUsageProvider.fetchUsage({ ...params(), credential }, ctx);
+		if (!report) throw new Error("expected a usage report");
+		expect(report.metadata).toMatchObject({ accountId: "a3fb62", email: "dev@example.com", workspaceId: "wrk_test" });
+		expect(matchesUsageAccount(report, login)).toBe(true);
+
+		// Reports cached before the fix keyed the workspace as the account; revalidation re-attributes them.
+		status = 304;
+		const legacy: UsageReport = {
+			...report,
+			metadata: { ...report.metadata, accountId: "wrk_test", email: undefined },
+		};
+		const revalidated = await stencilUsageProvider.fetchUsage(
+			{ ...params(), credential },
+			{ ...ctx, previousReport: legacy },
+		);
+		if (!revalidated) throw new Error("expected the cached report on 304");
+		expect(matchesUsageAccount(revalidated, login)).toBe(true);
 	});
 
 	it("parses the passive Stencil-Limit headers of an inference response", () => {

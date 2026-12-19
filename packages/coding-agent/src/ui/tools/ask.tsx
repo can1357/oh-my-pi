@@ -8,9 +8,8 @@
  *
  * Terminal look: `ask` (`src/ui/styles/tools/ask.ts`), fed by {@link AskTerm}.
  */
-import { formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import {
 	cardQuestion,

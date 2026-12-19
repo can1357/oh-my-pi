@@ -31,11 +31,10 @@
  * with {@link LeakedMarkupOptions.toolCallPattern} the visible text also runs
  * through that model family's tool-call grammar (Kimi, DeepSeek DSML, Qwen XML),
  * so a call the model wrote as text becomes a structured call live, for
- * providers without such a healer of their own.
+ * providers that do not host {@link MarkupHealingScanner} themselves.
  */
 
-import { ThinkingInbandScanner } from "../dialect/thinking";
-import type { InbandScanEvent, InbandScanner } from "../dialect/types";
+import type { InbandScanEvent } from "../dialect/types";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
 import type {
 	AnthropicServerToolContent,
@@ -53,17 +52,10 @@ import {
 	syncToolCallSymbols,
 } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
-import {
-	createToolCallHealingScanner,
-	generateHealedToolCallId,
-	type StreamMarkupHealingPattern,
-} from "./stream-markup-healing";
+import { generateHealedToolCallId, type MarkupHealingOptions, MarkupHealingScanner } from "./stream-markup-healing";
 
-/** Extra grammars {@link wrapLeakedThinkingStream} heals out of the visible text. */
-export interface LeakedMarkupOptions {
-	/** Tool-call grammar whose calls written as text become structured calls; `thinking` adds none. */
-	readonly toolCallPattern?: StreamMarkupHealingPattern;
-}
+/** What {@link wrapLeakedThinkingStream} heals out of the visible text besides reasoning. */
+export type LeakedMarkupOptions = Pick<MarkupHealingOptions, "toolCallPattern" | "context" | "callsRun">;
 
 /** A natural `stop` becomes `toolUse` once a healed call joins the turn; any other finish stands. */
 function healedStopReason<T extends StopReason>(reason: T, healedToolCall: boolean): T | "toolUse" {
@@ -208,9 +200,7 @@ type AnchoredContent = { block: ProjectedContent; sourceIndex: number; order: nu
  */
 class LeakedThinkingProjector {
 	readonly #out: AssistantMessageEventStream;
-	readonly #healer = new ThinkingInbandScanner({ impliedOpen: true });
-	/** Tool-call grammar run ahead of {@link #healer}; its text is then healed for reasoning. */
-	readonly #toolScanner: InbandScanner | undefined;
+	readonly #scanner: MarkupHealingScanner;
 	#healedToolCall = false;
 	#partial: AssistantMessage;
 	#text: OpenBlock;
@@ -231,10 +221,12 @@ class LeakedThinkingProjector {
 	#thinkingBlocks = new Map<number, number>();
 	/** Native thinking blocks whose projected `thinking_end` awaits the source end event. */
 	#pendingThinkingEnds = new Set<number>();
+	/** The source block healed text last came from: where a refused call is anchored. */
+	#healedSource = 0;
 
 	constructor(out: AssistantMessageEventStream, seed: AssistantMessage, options: LeakedMarkupOptions) {
 		this.#out = out;
-		this.#toolScanner = options.toolCallPattern && createToolCallHealingScanner(options.toolCallPattern);
+		this.#scanner = new MarkupHealingScanner({ ...options, impliedOpen: true });
 		this.#partial = { ...seed, content: [] };
 		this.#out.push({ type: "start", partial: this.#partial });
 	}
@@ -262,7 +254,8 @@ class LeakedThinkingProjector {
 		this.#activeTextSourceIndex = srcIndex;
 		this.#fedTextLengths.set(srcIndex, (this.#fedTextLengths.get(srcIndex) ?? 0) + delta.length);
 		if (startsSource || signature !== undefined) this.#lastTextSignature = signature;
-		this.#apply(this.#feed(delta), this.#lastTextSignature, srcIndex);
+		this.#healedSource = srcIndex;
+		this.#apply(this.#scanner.feed(delta), this.#lastTextSignature, srcIndex);
 	}
 
 	/** Forward a native thinking delta, preserving its source block identity, signature and summary state. */
@@ -435,6 +428,10 @@ class LeakedThinkingProjector {
 			if (block?.type === "text") this.#syncFinalText(srcIndex, block.text, block.textSignature);
 		}
 		this.#closeTextSource();
+		const madeCall = this.#partial.content.some(block => block.type === "toolCall");
+		for (const call of this.#scanner.refused(madeCall)) {
+			this.#emitHealedToolCall(call.name, call.arguments, this.#healedSource);
+		}
 		return this.#mergeServerToolHistory(message);
 	}
 
@@ -445,20 +442,6 @@ class LeakedThinkingProjector {
 			else if (event.type === "impliedThinkingEnd") this.#closeImpliedThinking(srcIndex);
 			else if (event.type === "toolEnd") this.#emitHealedToolCall(event.name, event.arguments, srcIndex);
 		}
-	}
-
-	#feed(text: string): InbandScanEvent[] {
-		return this.#toolScanner ? this.#healThinking(this.#toolScanner.feed(text)) : this.#healer.feed(text);
-	}
-
-	/** Pipe the tool scanner's text through the reasoning healer; its other events pass through in order. */
-	#healThinking(events: readonly InbandScanEvent[]): InbandScanEvent[] {
-		const out: InbandScanEvent[] = [];
-		for (const event of events) {
-			if (event.type === "text") out.push(...this.#healer.feed(event.text));
-			else out.push(event);
-		}
-		return out;
 	}
 
 	/** A call healed out of the visible text, emitted complete in stream order. */
@@ -544,9 +527,7 @@ class LeakedThinkingProjector {
 	#closeTextSource(): void {
 		const srcIndex = this.#activeTextSourceIndex;
 		if (srcIndex !== undefined) {
-			const events = this.#toolScanner ? this.#healThinking(this.#toolScanner.flush()) : [];
-			events.push(...this.#healer.flush());
-			this.#apply(events, this.#lastTextSignature, srcIndex);
+			this.#apply(this.#scanner.flush(), this.#lastTextSignature, srcIndex);
 		}
 		this.#activeTextSourceIndex = undefined;
 		this.#closeText();

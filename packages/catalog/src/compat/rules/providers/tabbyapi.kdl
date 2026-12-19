@@ -10,6 +10,8 @@ provider "tabbyapi" {
 		// Unauthenticated; Sonar serves the same path under its own name.
 		detect get="/.well-known/serviceinfo" json-key="software.name" json-equals="TabbyAPI"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// `chat_template_kwargs` is an alias of `template_vars`, passed to the

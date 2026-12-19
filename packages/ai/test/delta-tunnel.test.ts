@@ -709,6 +709,8 @@ function startScripted(
 		refuse?: (req: Request, upgrade: number) => Response | undefined;
 		hello?: Partial<TunnelHello>;
 		onOpen?: (ws: ScriptSocket) => void;
+		/** Serves the tunnel under this path prefix, as a proxy in front that strips it before the server. */
+		mount?: string;
 	} = {},
 ): Scripted {
 	const hello: TunnelHello = {
@@ -738,7 +740,7 @@ function startScripted(
 			},
 		},
 		fetch: (req, bunServer) => {
-			if (new URL(req.url).pathname === "/v1/tunnel") {
+			if (new URL(req.url).pathname === `${options.mount ?? ""}/v1/tunnel`) {
 				scripted.upgrades++;
 				if (options.upgradeStatus !== undefined) return new Response("{}", { status: options.upgradeStatus });
 				const refusal = options.refuse?.(req, scripted.upgrades);
@@ -1021,6 +1023,18 @@ describe("delta tunnel client", () => {
 		expect(await (await fetchImpl(`${elsewhere.url}/v1/messages`, init)).text()).toBe("http");
 		expect(server.upgrades).toBe(1);
 		expect(elsewhere.upgrades).toBe(0);
+	});
+
+	it("names a route without the mount prefix of a tunnel behind a path-routing proxy", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), { mount: "/gw" });
+		const sessions = new DeltaTunnelSessions();
+		cleanups.push(() => sessions.close());
+		const fetchImpl = tunnelFetch(fetch, { url: `${server.url}/gw/v1/tunnel`, sessionId: "mounted" }, sessions);
+		const init = { method: "POST", body: "{}" };
+		expect(await (await fetchImpl(`${server.url}/gw/v1/pi/stream`, init)).text()).toBe("tunnel");
+		// Outside the mount is another service on the same origin.
+		expect(await (await fetchImpl(`${server.url}/v1/pi/stream`, init)).text()).toBe("http");
+		expect(server.requests.map(request => request.header.path)).toEqual(["/v1/pi/stream"]);
 	});
 
 	it("keeps credentials on the upgrade and sends only allowlisted headers with a turn", async () => {
