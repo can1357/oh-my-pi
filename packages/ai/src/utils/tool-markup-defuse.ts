@@ -85,6 +85,12 @@ interface RequestDefusers {
 	/** For the system prompt, where omp documents the edit format itself: the markup alone. */
 	readonly instructions: Defuser;
 	/**
+	 * Whether the model's own earlier text is defused. When the host runs text calls, defusing
+	 * the model's own leaked markup teaches it the inert spelling: it writes
+	 * `<｜\u200BDSML｜…` from then on and the reply is text. Untrusted messages stay defused.
+	 */
+	readonly assistantText: boolean;
+	/**
 	 * For an edit payload tool's ({@link Tool.editPayload}) calls: the markup alone. A header the model
 	 * copied stays defused for the payload's parser, and the edit's own headers are shown as written.
 	 */
@@ -139,6 +145,7 @@ function defusersFor(
 		const instructions = compile(markup, moved);
 		defusers = {
 			thinking: encoder,
+			assistantText: !callsAreText,
 			content: compile(callsAreText || editPayload ? [...markup, EDIT_PAYLOAD] : markup, moved),
 			instructions,
 			editCalls: instructions,
@@ -151,6 +158,7 @@ function defusersFor(
 
 /** `message` with its text and call arguments defused; itself when nothing changed. */
 function defuseMessage(message: Message, defusers: RequestDefusers, editTools: ReadonlySet<string>): Message {
+	const skipAssistantText = message.role === "assistant" && !defusers.assistantText;
 	const map =
 		message.role === "toolResult" && editTools.has(message.toolName)
 			? defusers.editResults.defuse
@@ -163,6 +171,7 @@ function defuseMessage(message: Message, defusers: RequestDefusers, editTools: R
 		let changed = false;
 		const content = message.content.map(block => {
 			if (block.type === "text") {
+				if (skipAssistantText) return block;
 				const text = map(block.text);
 				if (text === block.text) return block;
 				changed = true;
@@ -176,6 +185,7 @@ function defuseMessage(message: Message, defusers: RequestDefusers, editTools: R
 				return { ...block, arguments: args };
 			}
 			if (block.type === "thinking" && defusers.thinking) {
+				if (skipAssistantText) return block;
 				const thinking = map(block.thinking);
 				if (thinking === block.thinking) return block;
 				changed = true;
