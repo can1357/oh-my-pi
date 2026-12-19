@@ -1,0 +1,44 @@
+import { expect, test } from "bun:test";
+import { AuthStorage, createAssistantMessageEventStream, Effort } from "@oh-my-pi/pi-ai";
+import { ModelRegistry } from "../src/config/model-registry";
+import { isReplayable, resolvePromptCacheTier } from "../src/session/cache-warmer";
+
+/** An extension transport (custom api) that sends Anthropic Messages requests for its model. */
+async function relayedClaude() {
+	const storage = await AuthStorage.create(":memory:");
+	const registry = new ModelRegistry(storage);
+	registry.registerProvider("acme-relay", {
+		baseUrl: "http://127.0.0.1:9/v1",
+		apiKey: "sk-acme",
+		api: "acme-relay-api",
+		streamSimple: () => createAssistantMessageEventStream(),
+		models: [
+			{
+				id: "claude-relayed",
+				name: "Claude (relayed)",
+				wireApi: "anthropic-messages",
+				reasoning: true,
+				thinking: { mode: "budget", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+				input: ["text"],
+				cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+				contextWindow: 200_000,
+				maxTokens: 8192,
+			},
+		],
+	});
+	const model = registry.getAll().find(candidate => candidate.provider === "acme-relay")!;
+	return { storage, model };
+}
+
+test("prompt-cache warming treats a custom-api model as the wire its requests take", async () => {
+	const { storage, model } = await relayedClaude();
+	try {
+		expect(model.wireApi).toBe("anthropic-messages");
+		// Anthropic Messages writes a 1h entry only where the model's compat says so; this one does not.
+		expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("short");
+		// Budget reasoning derives its wire budget from max_tokens, so a capped replay would change the cache key.
+		expect(isReplayable(model, { reasoning: Effort.High })).toBe(false);
+	} finally {
+		storage.close();
+	}
+});

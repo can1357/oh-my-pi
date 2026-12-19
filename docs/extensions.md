@@ -165,6 +165,8 @@ It throws while extensions are loading, so call it from a handler (a command, `s
 
 Provider `models` entries and rows returned by `fetchDynamicModels` accept the same `api`/`kind` pairs as `models.yml` (see [Models](./models.md)): a runner API such as `openai-images` implies its kind, so the model reaches the `image` role and `generate_image` instead of registering as chat. A static `models` entry whose `kind` its api cannot serve fails `registerProvider`; such a `fetchDynamicModels` row is dropped with a logged warning.
 
+A model whose own `api` is a custom one served through `streamSimple` or `stream`, but whose requests take a built-in shape (an Anthropic Messages, Responses, chat-completions or Gemini relay), can name that shape in `wireApi`. Token counting, image byte budgets and prompt-cache warming then treat it like that wire (thinking replay, string tool arguments, one-hour cache markers, capped replays), while requests still go through the model's own `api`. Turns the transport records should carry the wire api so replay checks match them.
+
 ```ts
 pi.registerProvider("my-gateway", {
 	baseUrl: "https://gateway.example.com/v1",

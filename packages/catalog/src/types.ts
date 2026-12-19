@@ -1925,6 +1925,13 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * The built-in api whose request shape this model's requests take when its own `api` is a custom one (an
+	 * extension transport that sends Anthropic Messages, Responses, chat completions or Gemini requests). Host
+	 * code that estimates or replays requests (token counting, image byte budgets, prompt-cache warming) reads
+	 * it in place of `api`; dispatch still uses `api`.
+	 */
+	wireApi?: Api;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */
