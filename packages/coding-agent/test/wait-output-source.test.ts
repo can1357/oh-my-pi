@@ -191,6 +191,49 @@ describe("absolute job output", () => {
 		result.session.release();
 	});
 
+	it("keeps redirected file URIs in alsoNew when binary stdout is the only other output", async () => {
+		const journal = new LineJournal();
+		journal.push("binary\0data\n");
+		const file: PipeStreamInfo = {
+			id: 2,
+			kind: "file",
+			producer: "build",
+			consumer: "/tmp/full.log",
+			lines: 3,
+			partial: false,
+			firstKeptLine: 1,
+			total: 20,
+			binary: false,
+			open: true,
+			modified: 100,
+		};
+		const native: PipeStreams = {
+			list: () => [file],
+			scan: async () => [file],
+			read: () => null,
+			async readLines(id, { from, max }) {
+				return {
+					id,
+					from,
+					lines: ["redirected secret", "second", "third"].slice(from - 1, from - 1 + max),
+					clipped: [],
+					total: 3,
+					firstKeptLine: 1,
+					partial: false,
+					binary: false,
+					open: true,
+				};
+			},
+		};
+		const job = row(runJobOutputs(journal, native));
+		const result = await collectElapsedTails(new TailCursorStore(), "reader", [job], 100);
+		expect(result.picks).toEqual([]);
+		expect(result.jobs[0]?.block).toBeUndefined();
+		expect(result.jobs[0]?.quietText).toBe("binary output omitted; read proc://run/streams/0");
+		expect(result.jobs[0]?.alsoNew).toBe("also new: proc://run/streams/2 (+3 lines)");
+		result.session.release();
+	});
+
 	it("leaves unshown jobs behind the global line cap for the next elapsed call", async () => {
 		const journal = new LineJournal();
 		journal.push("line\n".repeat(11));

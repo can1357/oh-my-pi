@@ -138,6 +138,7 @@ export async function collectElapsedTails(
 			signal?.throwIfAborted();
 			const source = primaryOutputSource(sources, after);
 			const others: string[] = [];
+			const nonBinaryOthers: string[] = [];
 			let modified: number | undefined;
 			let hadOutput = false;
 			let partial = false;
@@ -148,8 +149,11 @@ export async function collectElapsedTails(
 				}
 				partial ||= item.partial && !item.binary;
 				if (item.binary) others.push(`${escapeXmlText(item.uri)} (binary output omitted)`);
-				else if (item !== source && item.lines > after(item.id))
-					others.push(`${escapeXmlText(item.uri)} (+${item.lines - after(item.id)} lines)`);
+				else if (item !== source && item.lines > after(item.id)) {
+					const entry = `${escapeXmlText(item.uri)} (+${item.lines - after(item.id)} lines)`;
+					others.push(entry);
+					nonBinaryOthers.push(entry);
+				}
 			}
 			const row = {
 				jobId,
@@ -167,7 +171,13 @@ export async function collectElapsedTails(
 						: hadOutput
 							? `no new complete lines${age}`
 							: "no output since launch";
-				rows.push({ ...row, quietText, alsoNew: partial || !binary.length ? row.alsoNew : undefined });
+				const alsoNew =
+					partial || !binary.length
+						? row.alsoNew
+						: nonBinaryOthers.length
+							? `also new: ${nonBinaryOthers.join(", ")}`
+							: undefined;
+				rows.push({ ...row, quietText, alsoNew });
 				continue;
 			}
 			const consumed = after(source.id);

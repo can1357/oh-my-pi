@@ -61,6 +61,10 @@ async function redirectedJob(command: string) {
 		waitForFileLines,
 		notice,
 		cleanup: async () => {
+			if (row.status === "running") {
+				manager.cancel(row.id);
+				await row.promise.catch(() => {});
+			}
 			await manager.dispose();
 			shell.onJobEvent(null);
 			await dir.remove();
