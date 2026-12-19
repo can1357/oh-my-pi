@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { jsx } from "@oh-my-pi/pi-tui";
-import { getMCPConfigPath, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getMCPConfigPath, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import { useModeHarness } from "./helpers/ucodingagen28";
 
 const ROWS = 32;
@@ -123,7 +123,7 @@ describe("text-mode command reports on a real terminal core", () => {
 			expect(screen).not.toContain("inactive");
 		} finally {
 			setProjectDir(originalProjectDir);
-			if (originalAgentDir) setAgentDir(originalAgentDir);
+			setAgentDir(originalAgentDir ?? path.join(getConfigRootDir(), "agent"));
 		}
 	});
 
