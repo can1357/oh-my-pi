@@ -16,6 +16,7 @@ import {
 	type OAuthAccountSummary,
 	type ResetCreditRedeemOutcome,
 	isWithinUsageReserve,
+	MANUAL_DISABLED_CAUSE,
 	resolveCredentialIdentityKey,
 	resolveUsedFraction,
 	type UsageHistoryEntry,
@@ -230,6 +231,8 @@ function collectIdentityStrings(
 	for (const summary of disabled) {
 		add(summary.email);
 		add(summary.accountId);
+		add(summary.projectId);
+		add(summary.enterpriseUrl);
 		add(summary.orgId);
 		add(summary.orgName);
 	}
@@ -638,6 +641,7 @@ export function actionableDisables(
 
 function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
 	if (summary.type !== "oauth") return false;
+	if (summary.cause === MANUAL_DISABLED_CAUSE) return true;
 	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
 
 	// Do not display tombstone if there is an active account for the same provider
@@ -681,15 +685,6 @@ function shortDisableCause(cause: string): string {
 	const stripped = cause.replace(/^oauth refresh failed:\s*/i, "");
 	const clause = stripped.split(/[;\n]/, 1)[0] ?? stripped;
 	return clause.length > 80 ? `${clause.slice(0, 77)}…` : clause;
-}
-
-/** Label for a disabled tombstone, masking each identity part under `--redact`. */
-function disabledIdentityLabel(summary: DisabledCredentialSummary, redaction?: Map<string, string>): string {
-	const base = summary.email ?? summary.accountId ?? "OAuth account";
-	const masked = redaction?.get(base) ?? base;
-	const org = summary.orgName ?? summary.orgId;
-	if (!org || org === base) return masked;
-	return `${masked} · ${redaction?.get(org) ?? org}`;
 }
 
 function accountOAuthIdentity(account: UsageAccountIdentity): OAuthAccountIdentity {
@@ -1013,10 +1008,12 @@ export function formatUsageBreakdown(
 		}
 
 		for (const summary of disabledByProvider.get(provider) ?? []) {
-			const label = disabledIdentityLabel(summary, redaction);
+			const label = accountIdentityLabel(summary, redaction);
 			const ago = summary.disabledAtMs !== undefined ? ` ${formatDuration(nowMs - summary.disabledAtMs)} ago` : "";
 			lines.push(
-				`  ${chalk.red(`✗ ${label} — disabled${ago}: ${sanitizeText(shortDisableCause(summary.cause))}`)} ${chalk.dim("(re-login to restore)")}`,
+				summary.cause === MANUAL_DISABLED_CAUSE
+					? `  ${chalk.yellow(`✗ ${label} — disabled (manual)${ago}`)} ${chalk.dim(`(omp auth enable ${provider} to restore)`)}`
+					: `  ${chalk.red(`✗ ${label} — disabled${ago}: ${sanitizeText(shortDisableCause(summary.cause))}`)} ${chalk.dim("(re-login to restore)")}`,
 			);
 		}
 
@@ -1892,16 +1889,9 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				const stats = computeProviderWindowStats(filteredReports.filter(peer => peer.provider === report.provider));
 				if (stats.length > 0) capacity[report.provider] = stats;
 			}
-			let disabledForJson = disabled;
-			if (redaction) {
-				disabledForJson = disabledForJson.map(summary => ({
-					...summary,
-					email: maskIdentity(redaction, summary.email),
-					accountId: maskIdentity(redaction, summary.accountId),
-					orgId: maskIdentity(redaction, summary.orgId),
-					orgName: maskIdentity(redaction, summary.orgName),
-				}));
-			}
+			const disabledForJson = redaction
+				? disabled.map(summary => redactUsageAccountForJson(summary, redaction))
+				: disabled;
 			const payload = {
 				generatedAt: nowMs,
 				reports: trimmed,
@@ -1919,7 +1909,15 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			return;
 		}
 
-		if (filteredReports.length === 0 && accounts.length === 0 && orgPolicyRejectedAccounts.length === 0) {
+		// A pool where every login is parked with `omp auth disable` still has
+		// rows to show: each one carries its `omp auth enable` hint.
+		const hasManualDisables = disabled.some(summary => summary.cause === MANUAL_DISABLED_CAUSE);
+		if (
+			filteredReports.length === 0 &&
+			accounts.length === 0 &&
+			orgPolicyRejectedAccounts.length === 0 &&
+			!hasManualDisables
+		) {
 			// An explicit --provider keeps every stored account of that provider, so
 			// reaching here with one means none is stored for it. Without one,
 			// credentials may exist only for providers without a usage endpoint.

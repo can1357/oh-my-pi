@@ -113,6 +113,14 @@ export interface StoredCredentialBlock {
 }
 
 /**
+ * `disabled_cause` of a row the user turned off by hand (`omp auth disable`).
+ * Only rows with this cause can be turned back on without a new login.
+ */
+export const MANUAL_DISABLED_CAUSE = "manual";
+/** Explicit logout also forgets manually disabled logins. */
+export const LOGOUT_CAUSE = "deleted by user";
+
+/**
  * Identity slice of a disabled (soft-deleted) credential tombstone — cause and
  * account identity only, never token material. Surfaced so auto-disabled
  * accounts (e.g. an expired Anthropic OAuth grant) stay visible in `omp usage`
@@ -125,6 +133,8 @@ export interface DisabledCredentialSummary {
 	type: AuthCredential["type"];
 	email?: string;
 	accountId?: string;
+	projectId?: string;
+	enterpriseUrl?: string;
 	/** Organization/workspace the credential was scoped to (Anthropic/ChatGPT multi-subscription). */
 	orgId?: string;
 	orgName?: string;
@@ -1014,7 +1024,7 @@ export interface CredentialsApi {
 	/**
 	 * Remove credential for a provider.
 	 */
-	remove(provider: string): Promise<void>;
+	remove(provider: string, reason?: "authentication failed"): Promise<void>;
 	/**
 	 * Remove one stored credential for a provider.
 	 */
@@ -1205,6 +1215,8 @@ export interface OAuthRefreshByIdOptions {
 
 /** How {@link OAuthApi.signOut} removes a login. */
 export interface OAuthSignOutOptions {
+	/** Refuse an active row when a broker client requested a parked login. */
+	parkedOnly?: boolean;
 	signal?: AbortSignal;
 }
 

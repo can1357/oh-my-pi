@@ -14,6 +14,7 @@ import { type Type, type } from "@oh-my-pi/omptype";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
+import { LOGOUT_CAUSE } from "../auth/types";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
@@ -1010,6 +1011,15 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (!parsed.ok) return parsed.response;
 					const cause =
 						parsed.data.cause && parsed.data.cause.length > 0 ? parsed.data.cause : "disabled via auth-broker";
+					const provider = parsed.data.disconnectParkedProvider;
+					if (provider !== undefined) {
+						if (!provider || cause !== LOGOUT_CAUSE) return json(400, { error: "Invalid parked logout" });
+						const result = await opts.storage.oauth.signOut(provider, id, {
+							parkedOnly: true,
+							signal: req.signal,
+						});
+						return json(200, { ok: result.removed, signOutError: result.signOutError });
+					}
 					const ok = await opts.storage.credentials.disable(id, cause);
 					if (!ok) {
 						logger.info("auth-broker disable miss", { id, peer, cause });

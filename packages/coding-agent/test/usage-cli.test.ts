@@ -1,9 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
 	AuthStorage,
 	type DisabledCredentialSummary,
+	SqliteAuthCredentialStore,
 	type UsageLimit,
 	type UsageReport,
 	type UsageResetCredit,
@@ -709,6 +711,31 @@ describe("formatUsageBreakdown", () => {
 		// User-driven replacement and api_key tombstones are lifecycle noise, not lost capacity.
 		expect(text).not.toContain("rotated@example.test");
 		expect(text).not.toContain("Fireworks");
+	});
+
+	it("tells parked project-only and host-only logins apart, and masks them under --redact", () => {
+		const now = Date.now();
+		const disabled = [
+			tombstone(31, "manual", { projectId: "project-alpha" }),
+			tombstone(32, "manual", { enterpriseUrl: "https://host-beta.example.test" }),
+		];
+		const text = breakdown(reports, accounts, { now, disabled: actionableDisables(disabled, accounts) });
+		expect(text).toContain("✗ project-alpha — disabled (manual)");
+		expect(text).toContain("✗ https://host-beta.example.test — disabled (manual)");
+		expect(text).not.toContain("✗ OAuth account");
+		const redaction = buildRedactionMap(["project-alpha", "https://host-beta.example.test"]);
+		const masked = breakdown(reports, accounts, { now, redaction, disabled: actionableDisables(disabled, accounts) });
+		expect(masked).not.toContain("project-alpha");
+		expect(masked).not.toContain("host-beta");
+		for (const mask of redaction.values()) expect(masked).toContain(`✗ ${mask} — disabled (manual)`);
+	});
+
+	it("labels a manually disabled account as manual, restorable without a new login", () => {
+		const now = Date.now();
+		const disabled = [tombstone(30, "manual", { email: "parked@example.test", disabledAtMs: now - 2 * HOUR })];
+		const text = breakdown(reports, accounts, { now, disabled: actionableDisables(disabled, accounts) });
+		expect(text).toContain("✗ parked@example.test — disabled (manual) 2h ago (omp auth enable anthropic to restore)");
+		expect(text).not.toContain("re-login to restore");
 	});
 
 	it("suppresses a tombstone once an active login has its identity, or for identity-less MCP OAuth, its server", () => {
@@ -1767,5 +1794,48 @@ describe("omp usage saved-reset expiry banner", () => {
 		const text = lines.join("\n");
 		expect(text).toContain("▲ 2 saved resets expire within 24h");
 		expect(text).not.toMatch(/dev@example\.com|ws-pro|ws-team/);
+	});
+});
+
+describe("omp usage with only manually disabled accounts", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		process.exitCode = 0;
+	});
+
+	it("masks the project and enterprise host of a parked login in JSON", async () => {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const authStorage = new AuthStorage(store);
+		const identity = { projectId: "private-project", enterpriseUrl: "https://private.example.test" };
+		const [row] = await store.upsertAuthCredential("anthropic", oauth("access-parked", identity));
+		expect(store.disableAuthCredentialManually(row!.id)).toBe("disabled");
+		useUsageEnv(authStorage);
+		const out = captureOutput();
+		await runUsageCommand({ noExtensions: true, json: true, redact: true });
+		expect(JSON.parse(out.stdout).disabledCredentials[0]).toMatchObject({
+			projectId: expect.any(String),
+			enterpriseUrl: expect.any(String),
+		});
+		for (const value of Object.values(identity)) expect(out.stdout).not.toContain(value);
+	});
+
+	it("shows the parked login and its enable hint instead of 'No credentials found'", async () => {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const authStorage = new AuthStorage(store);
+		const [row] = await store.upsertAuthCredential(
+			"anthropic",
+			oauth("access-parked", { email: "parked@example.test" }),
+		);
+		expect(store.disableAuthCredentialManually(row!.id)).toBe("disabled");
+		useUsageEnv(authStorage);
+		const out = captureOutput();
+
+		await runUsageCommand({ noExtensions: true });
+
+		const text = stripVTControlCharacters(out.stdout);
+		expect(text).toContain("parked@example.test — disabled (manual)");
+		expect(text).toContain("omp auth enable anthropic to restore");
+		expect(out.stderr).not.toContain("No credentials found");
+		expect(process.exitCode).not.toBe(1);
 	});
 });

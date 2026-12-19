@@ -165,10 +165,32 @@ export function collectUnreportedAccounts(
 	});
 }
 
+/** Identity fields shared by account labels and selectors. */
+export type AccountIdentity = Pick<
+	UsageAccountIdentity,
+	"email" | "accountId" | "projectId" | "enterpriseUrl" | "orgName" | "orgId"
+>;
+
+/** All selectable account identifiers, including project-only and host-only logins. */
+export function accountIdentifiers(account: AccountIdentity): string[] {
+	return [
+		account.email,
+		account.accountId,
+		account.projectId,
+		account.enterpriseUrl,
+		account.orgId,
+		account.orgName,
+	].filter((value): value is string => !!value?.trim());
+}
+
 /** Compose the account label from parts, masking each part individually so `--redact` cannot be bypassed by the composite string. */
-export function accountIdentityLabel(account: UsageAccountIdentity, redaction?: Map<string, string>): string {
+export function accountIdentityLabel(
+	account: AccountIdentity & { type?: UsageAccountIdentity["type"] },
+	redaction?: Map<string, string>,
+	fallback = "OAuth account",
+): string {
 	if (account.type === "api_key") return "API key";
-	const base = account.email ?? account.accountId ?? account.projectId ?? account.enterpriseUrl ?? "OAuth account";
+	const base = account.email ?? account.accountId ?? account.projectId ?? account.enterpriseUrl ?? fallback;
 	const masked = redaction?.get(base) ?? base;
 	// orgId fallback: the uuid is the actual scoped identity; a token response
 	// can carry it without a display name, and two same-email rows must still

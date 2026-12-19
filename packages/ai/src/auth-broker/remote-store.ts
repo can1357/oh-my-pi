@@ -17,6 +17,8 @@ import {
 	type DisabledCredentialSummary,
 	type OAuthCredential,
 	type OAuthRefreshReason,
+	LOGOUT_CAUSE,
+	MANUAL_DISABLED_CAUSE,
 	REMOTE_REFRESH_SENTINEL,
 	type RemoteOAuthCredential,
 	type StoredAuthCredential,
@@ -951,6 +953,24 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	async signOutParkedLogin(
+		provider: string,
+		id: number,
+		_revoke: (credential: OAuthCredential) => Promise<string | undefined>,
+		signal?: AbortSignal,
+	) {
+		const result = await this.#client.disableCredential(id, LOGOUT_CAUSE, signal, provider);
+		return { removed: result.ok, signOutError: result.signOutError };
+	}
+
+	/** Confirm the parked id belongs to this provider before requesting logout. */
+	async removeParkedLogin(provider: string, id: number): Promise<boolean> {
+		const rows = await this.listDisabledCredentials(provider);
+		if (!rows.some(row => row.id === id && row.cause === MANUAL_DISABLED_CAUSE)) return false;
+		await this.#client.disableCredential(id, LOGOUT_CAUSE);
+		return true;
+	}
+
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		this.#noteActivity();
 		const found = this.#snapshot.credentials.some(entry => entry.id === id);
@@ -1062,12 +1082,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * Logout: disable every active credential for the provider on the broker,
+	 * Disable active credentials and, only on logout, manually parked logins,
 	 * then drop them from the local snapshot. Refresh fetches the authoritative
 	 * post-state in the background.
 	 */
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
-		const existing = this.listAuthCredentials(provider);
+		const existing: { id: number }[] = this.listAuthCredentials(provider).map(({ id }) => ({ id }));
+		if (disabledCause === LOGOUT_CAUSE) {
+			const disabled = await this.listDisabledCredentials(provider);
+			existing.push(...disabled.filter(row => row.provider === provider && row.cause === MANUAL_DISABLED_CAUSE));
+		}
 		for (const entry of existing) {
 			try {
 				await this.#client.disableCredential(entry.id, disabledCause);

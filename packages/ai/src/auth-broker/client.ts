@@ -380,8 +380,13 @@ export class AuthBrokerClient {
 		});
 	}
 
-	async disableCredential(id: number, cause: string, signal?: AbortSignal): Promise<CredentialDisableResponse> {
-		const body: CredentialDisableRequest = { cause };
+	async disableCredential(
+		id: number,
+		cause: string,
+		signal?: AbortSignal,
+		disconnectParkedProvider?: string,
+	): Promise<CredentialDisableResponse> {
+		const body: CredentialDisableRequest = { cause, disconnectParkedProvider };
 		return this.#request<CredentialDisableResponse>("POST", `/v1/credential/${id}/disable`, {
 			body,
 			schema: "credentialDisableResponseSchema",

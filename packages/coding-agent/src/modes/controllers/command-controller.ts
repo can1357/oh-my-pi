@@ -122,7 +122,7 @@ import {
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
-import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
+import { listManualUsageDisables, requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
@@ -1026,6 +1026,8 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+		// Fetched beside the reports: a slow auth broker must not delay the dashboard.
+		const manualDisablesPending = listManualUsageDisables(this.ctx.session.modelRegistry?.authStorage);
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as {
@@ -1033,7 +1035,8 @@ export class CommandController {
 			};
 			if (!provider.fetchUsageReports) {
 				const sessionAiu = this.ctx.session.getSessionStats().aiu;
-				if (sessionAiu) this.ctx.showUsageDashboard([], sessionAiu);
+				const manualDisables = await manualDisablesPending;
+				if (sessionAiu || manualDisables.length > 0) this.ctx.showUsageDashboard([], sessionAiu, manualDisables);
 				else this.ctx.showWarning("Usage reporting is not configured for this session.");
 				return;
 			}
@@ -1048,7 +1051,11 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu);
+		this.ctx.showUsageDashboard(
+			usageReports ?? [],
+			this.ctx.session.getSessionStats().aiu,
+			await manualDisablesPending,
+		);
 	}
 
 	async handleChangelogCommand(args = ""): Promise<void> {

@@ -1,4 +1,5 @@
 import type { OAuthAccountSummary } from "../../session/auth-storage";
+import { accountIdentifiers } from "./usage-accounts";
 import { formatActiveAccountLabel } from "./active-oauth-account";
 
 import type { SessionPinAccount } from "../../modes/view-model/overlays/session-account-selector";
@@ -27,15 +28,8 @@ export function matchSessionPinAccounts(accounts: readonly SessionPinAccount[], 
 	}
 
 	return accounts.filter(account =>
-		[
-			account.label,
-			account.email,
-			account.accountId,
-			account.projectId,
-			account.enterpriseUrl,
-			account.orgId,
-			account.orgName,
-			`OAuth credential #${account.credentialId}`,
-		].some(value => value?.trim().toLowerCase() === wanted),
+		[account.label, ...accountIdentifiers(account), `OAuth credential #${account.credentialId}`].some(
+			value => value?.trim().toLowerCase() === wanted,
+		),
 	);
 }

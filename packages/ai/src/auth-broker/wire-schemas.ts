@@ -37,6 +37,7 @@ import type {
 	CredentialBlockSnapshot,
 	CredentialBlocksDeleteResponse,
 	CredentialDisableIfMatchesRequest,
+	CredentialDisableRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
@@ -381,12 +382,14 @@ export const credentialRefreshResponseSchema: FluentType<CredentialRefreshRespon
 
 // ─── Disable ─────────────────────────────────────────────────────────────────
 
-export const credentialDisableRequestSchema: FluentType<{ cause?: string }> = type({
+export const credentialDisableRequestSchema: FluentType<Partial<CredentialDisableRequest>> = type({
+	"disconnectParkedProvider?": "string",
 	"+": "reject",
 	"cause?": "string",
 });
 
 export const credentialDisableResponseSchema: FluentType<CredentialDisableResponse> = type({
+	"signOutError?": "string",
 	ok: "boolean",
 });
 
@@ -403,6 +406,8 @@ export const disabledCredentialSummarySchema: FluentType<DisabledCredentialSumma
 	type: "'oauth' | 'api_key'",
 	"email?": "string",
 	"accountId?": "string",
+	"projectId?": "string",
+	"enterpriseUrl?": "string",
 	"orgId?": "string",
 	"orgName?": "string",
 	cause: "string",

@@ -83,11 +83,14 @@ export interface CredentialRefreshResponse {
 
 /** POST /v1/credential/:id/disable request body. */
 export interface CredentialDisableRequest {
+	/** Disconnect only a manually disabled login of this provider, including provider revocation. */
+	disconnectParkedProvider?: string;
 	cause: string;
 }
 
 /** POST /v1/credential/:id/disable response body. */
 export interface CredentialDisableResponse {
+	signOutError?: string;
 	ok: boolean;
 }
 
