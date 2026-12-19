@@ -18,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
+import { NativeBackend, RESYNC_INTERVAL_MS, STALLED_ACK_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
@@ -1143,7 +1143,7 @@ describe("native pacing and transport", () => {
 
 	it("echoes a key typed while a split redraw is in flight once the split is out", async () => {
 		const replace = signal(false);
-		const block = "界".repeat(3 * 1024 * 1024);
+		const block = "界".repeat(72 * 1024);
 		const big = ["a", "b", "c"].map(key => <text key={key}>{block}</text>);
 		const { h } = await stalled(() => (replace() ? big : []));
 		const sent = h.frames();
@@ -1158,6 +1158,81 @@ describe("native pacing and transport", () => {
 		h.settle();
 		expect(h.frames()).toBe(sent + 3);
 		expect(h.doc().shape("dock")).toEqual([{ k: "editor", p: { text: "h" } }]);
+	});
+
+	it("holds an ordinary update behind stalled output even when the outstanding ack times out", async () => {
+		const text = signal("before");
+		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1, autoAck: false });
+		h.tern.ackAll();
+		h.run(() => text.set("unacknowledged"));
+		const sent = h.frames();
+		h.run(() => text.set("held"));
+		expect(h.frames()).toBe(sent);
+		const resumes: (() => void)[] = [];
+		h.connection.driver.deferOutput = resume => {
+			resumes.push(resume);
+			return true;
+		};
+		h.clock.advance(STALLED_ACK_MS);
+		h.run(() => text.set("latest"));
+		expect(h.frames()).toBe(sent);
+		expect(resumes).toHaveLength(1);
+		delete h.connection.driver.deferOutput;
+		resumes[0]!();
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().tree("main/0").p).toEqual({ text: "latest" });
+	});
+
+	it("keeps the outstanding credit across an unscoped error until an ack or timeout", async () => {
+		const text = signal("before");
+		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1, autoAck: false });
+		h.tern.ackAll();
+		h.run(() => text.set("in flight"));
+		const sent = h.frames();
+		const lost = { ev: "error", msg: "chunked f message dropped: timed out" } as const;
+		h.fire(lost);
+		h.run(() => text.set("latest"));
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.fire(lost);
+		expect(h.frames()).toBe(sent);
+		h.tern.ackAll();
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().tree("main/0").p).toEqual({ text: "latest" });
+		h.fire(lost);
+		h.clock.advance(STALLED_ACK_MS - 1);
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		h.clock.advance(1);
+		h.settle();
+		expect(h.frames()).toBe(sent + 2);
+	});
+
+	it("coalesces lost chunks and new transcript updates behind a slow output queue", async () => {
+		const text = signal("before");
+		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1 });
+		const sent = h.frames();
+		const resumes: (() => void)[] = [];
+		h.connection.driver.deferOutput = resume => {
+			resumes.push(resume);
+			return true;
+		};
+		const lost = { ev: "error", msg: "chunked f message dropped: timed out" } as const;
+		h.fire(lost);
+		h.run(() => text.set("during"));
+		h.clock.advance(6000);
+		h.fire(lost);
+		h.run(() => text.set("latest"));
+		expect(h.frames()).toBe(sent);
+		expect(resumes).toHaveLength(1);
+		delete h.connection.driver.deferOutput;
+		resumes[0]!();
+		h.settle();
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		expect(h.doc().shape("main")).toEqual([{ k: "text", p: { text: "latest" } }]);
 	});
 
 	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
@@ -1222,9 +1297,61 @@ describe("native pacing and transport", () => {
 		expect(new Set(h.tern.errors.splice(0))).toEqual(new Set(["frame for unopened surface s:t"]));
 	});
 
+	it("paces a single oversized nested transcript and its replay without dropping children", async () => {
+		const block = "界".repeat(72 * 1024);
+		const labels = ["a", "b", "c"];
+		const h = await mount(
+			() => ({
+				main: (
+					<card key="outer" ref={settle}>
+						<col>
+							{labels.map(key => (
+								<text key={key}>{key + block}</text>
+							))}
+						</col>
+					</card>
+				),
+			}),
+			{ credits: 1, autoAck: false },
+		);
+		const sent = h.frames();
+		const lost = { ev: "error", msg: "chunked f message dropped: timed out" } as const;
+		h.fire(lost);
+		expect(h.frames()).toBe(sent);
+		h.tern.ackAll();
+		h.settle();
+		expect(h.frames()).toBe(sent + 1);
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.fire(lost);
+		expect(h.frames()).toBe(sent + 1);
+		h.tern.ackAll();
+		h.settle();
+		h.tern.ackAll();
+		h.settle();
+		const children = h.doc().tree("main/outer").c?.[0]?.c;
+		expect(children?.map(child => child.p && "text" in child.p && child.p.text)).toEqual(
+			labels.map(key => key + block),
+		);
+		expect(h.doc().settled.has("main/outer")).toBe(true);
+		for (const m of h.tern.received)
+			if (m.verb === "f") expect(Buffer.byteLength(m.body)).toBeLessThanOrEqual(512 * 1024);
+	});
+
+	it("preserves primary text across oversized adds, appends, replacements and middle splices", async () => {
+		const block = '𠮷\\\n"界'.repeat(64001);
+		const text = signal(`start${block}end`);
+		const h = await mount(() => ({ main: <md key="body">{text}</md> }));
+		for (const value of [text(), `${text()}${block}`, `other${block}tail`, `other${block}middle${block}tail`]) {
+			h.run(() => text.set(value));
+			expect(h.doc().tree("main/body").p).toEqual({ text: value });
+		}
+		for (const m of h.tern.received)
+			if (m.verb === "f") expect(Buffer.byteLength(m.body)).toBeLessThanOrEqual(512 * 1024);
+	});
+
 	it("redraws a large replacement transcript in UTF-8-bounded frames", async () => {
 		const replace = signal(false);
-		const block = "界".repeat(3 * 1024 * 1024);
+		const block = "界".repeat(72 * 1024);
 		const old = (
 			<card key="old" ref={settle}>
 				<text>Old chat</text>
@@ -1249,7 +1376,7 @@ describe("native pacing and transport", () => {
 		h.tern.ackAll();
 		h.run(() => replace.set(true));
 		expect(frameSizes()).toHaveLength(1);
-		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
+		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(512 * 1024);
 
 		// Retention can remove both a queued insertion anchor and a row about to be deleted.
 		const doc = h.doc();
@@ -1263,8 +1390,71 @@ describe("native pacing and transport", () => {
 		h.tern.ackAll();
 		h.settle();
 		expect(frameSizes()).toHaveLength(2);
-		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(24 * 1024 * 1024);
+		expect(Math.max(...frameSizes())).toBeLessThanOrEqual(512 * 1024);
 		expect(doc.tree("main").c?.map(node => node.id)).toEqual(["main/a", "main/b", "main/c"]);
+	});
+
+	it("keeps editing disabled on a split editable document until every text chunk arrives", async () => {
+		const source = signal("A".repeat(1_100_000));
+		const h = await mount(() => ({ main: <doc key="plan" edit text={source} /> }), {
+			credits: 1,
+			autoAck: false,
+		});
+		const planProps = () => h.doc().tree("main/plan").p as { edit?: boolean; text?: string };
+		// Initial mount splits across multiple frames; every intermediate frame keeps edit disabled.
+		expect(planProps().edit).toBe(false);
+		expect(planProps().text?.length ?? 0).toBeLessThan(1_100_000);
+		while ((planProps().text?.length ?? 0) < 1_100_000) {
+			expect(planProps().edit).toBe(false);
+			h.tern.ackAll();
+			h.settle();
+		}
+		expect(planProps()).toMatchObject({ edit: true, text: "A".repeat(1_100_000) });
+
+		// Replacing an already-editable document with an oversized body also disables editing mid-split.
+		const replacement = "B".repeat(1_100_000);
+		h.tern.ackAll();
+		h.run(() => source.set(replacement));
+		expect(planProps().edit).toBe(false);
+		expect(planProps().text?.length ?? 0).toBeLessThan(replacement.length);
+		while ((planProps().text?.length ?? 0) < replacement.length) {
+			expect(planProps().edit).toBe(false);
+			h.tern.ackAll();
+			h.settle();
+		}
+		expect(planProps()).toMatchObject({ edit: true, text: replacement });
+	});
+
+	it("keeps editing disabled when an oversized editable document settles in the same batch", async () => {
+		let block!: UiNode;
+		const source = signal("initial");
+		const h = await mount(
+			() => ({
+				main: (
+					<card key="block" ref={n => (block = n)}>
+						<doc key="plan" edit text={source} />
+					</card>
+				),
+			}),
+			{ credits: 1, autoAck: false },
+		);
+		const planProps = () => (h.doc().tree("main/block/plan").p ?? {}) as { edit?: boolean; text?: string };
+		h.tern.ackAll();
+		h.settle();
+		expect(planProps()).toMatchObject({ edit: true, text: "initial" });
+
+		const replacement = "C".repeat(1_100_000);
+		h.run(() => {
+			source.set(replacement);
+			settle(block);
+		});
+		expect(planProps().text?.length ?? 0).toBeLessThan(replacement.length);
+		while ((planProps().text?.length ?? 0) < replacement.length) {
+			expect(planProps().edit).toBe(false);
+			h.tern.ackAll();
+			h.settle();
+		}
+		expect(planProps()).toMatchObject({ edit: true, text: replacement });
 	});
 
 	it("chunks frames over the negotiated APC limit", async () => {

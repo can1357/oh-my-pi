@@ -159,6 +159,8 @@ interface Rec {
 	structural: readonly (Rec | Hoist)[];
 	/** Wire props last sent (null once settled). */
 	props: Props | null;
+	/** Whether the node currently holds `edit: true` on the wire (kept across settle). */
+	editable: boolean;
 	rawProps: unknown;
 	rawChildren: readonly UiNode[] | null;
 	revealN: number | undefined;
@@ -577,6 +579,12 @@ export class Reconciler {
 		return path.reverse();
 	}
 
+	/** Whether wire id `id` is currently reconciled with `edit: true`. */
+	isEditable(id: string): boolean {
+		const rec = this.#byId.get(id);
+		return Boolean(rec && !rec.released && rec.editable);
+	}
+
 	/**
 	 * The key of the child of node `id` that wire id `item` names (a `list`
 	 * selection), or `item` itself when it names no child (picker item ids).
@@ -634,6 +642,7 @@ export class Reconciler {
 			hoists: NO_HOISTS,
 			structural: NO_RECORDS,
 			props: null,
+			editable: false,
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
@@ -782,6 +791,7 @@ export class Reconciler {
 			const next = this.#wireProps(rec, node);
 			const prev = rec.props ?? {};
 			rec.props = next;
+			rec.editable = next.edit === true;
 			let changed: Record<string, unknown> | undefined;
 			const textual = TEXT_KINDS.has(rec.kind);
 			for (const name in next) {
@@ -1184,6 +1194,7 @@ export class Reconciler {
 			hoists: NO_HOISTS,
 			structural: NO_RECORDS,
 			props: null,
+			editable: false,
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
@@ -1288,6 +1299,7 @@ export class Reconciler {
 		rec.rawProps = rec.canvas ? rec.canvas() : node.props();
 		const props = this.#wireProps(rec, node);
 		rec.props = props;
+		rec.editable = props.edit === true;
 		collectBlobs(props, this.#blobs);
 		const reveal = node.reveal();
 		if (typeof reveal === "string") this.#late.push(["reveal", rec.id, reveal]);

@@ -252,22 +252,32 @@ export function createTerminalDriver(
 	};
 	// A reader that stopped consuming for good never throws: only the backlog tells.
 	const watchdog = new StallWatchdog();
+	// Backpressure deferral keeps queued bytes far below `watchdog.armBytes`: watch for zero
+	// forward progress while output is deferred so a non-draining PTY still triggers disconnect.
+	const deferredWatchdog = new StallWatchdog(0, 0, watchdog.stallMs);
+	let deferredWaiters = 0;
 	let stallPoll: ReturnType<typeof setInterval> | undefined;
 	const stopStallPoll = (): void => {
 		clearInterval(stallPoll);
 		stallPoll = undefined;
 		watchdog.reset();
+		deferredWatchdog.reset();
 	};
 	const sampleStall = (pending: number): void => {
 		if (dead) return;
-		if (watchdog.sample(pending, performance.now())) {
+		const now = performance.now();
+		if (watchdog.sample(pending, now) || (deferredWaiters > 0 && deferredWatchdog.sample(pending, now))) {
 			disconnected("output stalled");
 			return;
 		}
-		if (watchdog.armed && !stallPoll) {
+		if (deferredWaiters === 0 && deferredWatchdog.armed) {
+			deferredWatchdog.reset();
+		}
+		const armed = watchdog.armed || deferredWatchdog.armed;
+		if (armed && !stallPoll) {
 			stallPoll = setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS);
 			stallPoll.unref?.();
-		} else if (!watchdog.armed && stallPoll) {
+		} else if (!armed && stallPoll) {
 			stopStallPoll();
 		}
 	};
@@ -275,24 +285,34 @@ export function createTerminalDriver(
 	let deferred = false;
 	let restoredNow = false;
 	let pendingNativeClose = "";
-	const backlogged = (): boolean => {
+	const deferOutput = (resume: () => void): boolean => {
 		if (!stream) return false;
 		const pending = stream.pending();
 		sampleStall(pending);
 		// ConPTY can resize while an async write is in flight. Don't queue more frames against
 		// the submitted grid; redraw at the current geometry once the outstanding bytes drain.
 		if (pending === 0 || (!hostOwnsGrid() && pending <= BACKLOG_DEFER_BYTES)) return false;
-		if (!deferred) {
-			deferred = true;
-			let waiting = false;
-			stream.onDrain(() => {
-				deferred = false;
-				if (waiting) emitResize();
-			});
-			waiting = true;
-		}
 		// A stream without fd backpressure can report itself drained synchronously.
-		return deferred;
+		let waiting = false;
+		let drained = false;
+		deferredWaiters++;
+		stream.onDrain(() => {
+			if (drained) return;
+			drained = true;
+			if (deferredWaiters > 0) deferredWaiters--;
+			if (deferredWaiters === 0) {
+				deferredWatchdog.reset();
+				if (!watchdog.armed && stallPoll) stopStallPoll();
+			}
+			if (waiting) resume();
+		});
+		waiting = true;
+		if (!drained) sampleStall(pending);
+		return !drained;
+	};
+	const repaintAfterDrain = (): void => {
+		deferred = false;
+		emitResize();
 	};
 
 	const emitResize = (): void => {
@@ -394,6 +414,42 @@ export function createTerminalDriver(
 			}
 		}
 	};
+	// Bound the output wait independently of the input fence: a slow but moving queue
+	// may take longer to deliver the query than the terminal has to answer it.
+	const flushForHandoff = async (): Promise<void> => {
+		let flushed = false;
+		const pending = sink.flush().then(() => {
+			flushed = true;
+			pendingNativeClose = "";
+			writer.clearPendingRestore();
+		});
+		if (stream) {
+			let lastPending = stream.pending();
+			let lastProgressAt = performance.now();
+			while (!flushed && !restoredNow) {
+				await waitBounded(200, pending);
+				if (flushed || restoredNow) break;
+				const currentPending = stream.pending();
+				if (currentPending < lastPending) {
+					lastPending = currentPending;
+					lastProgressAt = performance.now();
+				} else if (performance.now() - lastProgressAt >= 3000) {
+					break;
+				}
+			}
+		} else {
+			await waitBounded(1000, pending);
+		}
+		if (flushed || restoredNow || !stream) return;
+		// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
+		const nativeClose = pendingNativeClose;
+		const outcome = stream.dropQueued ? stream.dropQueued() : stream.syncWrites?.("drop");
+		if (outcome === "dropped" || outcome === "in-flight") {
+			reemitPostStopRestore(outcome === "in-flight", nativeClose);
+		}
+		// A kept tail still drains asynchronously; give it the same bounded wait.
+		if (outcome !== undefined && stream.dropQueued) await waitBounded(250, sink.flush());
+	};
 	const handBack = async (emergency: boolean): Promise<void> => {
 		handingBack = true;
 		try {
@@ -401,54 +457,14 @@ export function createTerminalDriver(
 		} finally {
 			try {
 				if (terminal.drainInput) {
-					let flushed = false;
-					let flushPromise: Promise<void> | undefined;
-					const flush = (): Promise<void> => {
-						const pending = sink.flush();
-						flushPromise = pending;
-						void pending.then(
-							() => {
-								flushed = true;
-								pendingNativeClose = "";
-								writer.clearPendingRestore();
-							},
-							() => {},
-						);
-						return pending;
-					};
+					let flushing: Promise<void> | undefined;
 					try {
-						await terminal.drainInput(flush);
-						if (!flushed && !restoredNow) {
-							if (stream?.pending) {
-								let lastPending = stream.pending();
-								let lastProgressAt = performance.now();
-								while (!flushed && !restoredNow) {
-									await waitBounded(200, flushPromise);
-									if (flushed || restoredNow) break;
-									const currentPending = stream.pending();
-									if (currentPending < lastPending) {
-										lastPending = currentPending;
-										lastProgressAt = performance.now();
-									} else if (performance.now() - lastProgressAt >= 3000) {
-										break;
-									}
-								}
-							} else if (flushPromise) {
-								await waitBounded(1000, flushPromise);
-							}
-							if (!flushed && !restoredNow) {
-								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
-								const nativeClose = pendingNativeClose;
-								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
-								if (outcome === "dropped" || outcome === "in-flight") {
-									reemitPostStopRestore(outcome === "in-flight", nativeClose);
-								}
-								// A kept tail still drains asynchronously; give it the same bounded wait.
-								if (outcome !== undefined && stream?.dropQueued) {
-									await waitBounded(250, sink.flush());
-								}
-							}
-						}
+						await terminal.drainInput(() => {
+							flushing = flushForHandoff();
+							return flushing;
+						});
+						// An interrupted drain can finish before the output wait.
+						if (!restoredNow) await flushing;
 					} finally {
 						release();
 					}
@@ -572,8 +588,10 @@ export function createTerminalDriver(
 				}
 			}
 		},
+		deferOutput,
 		present: (frame: FramePlan) => {
-			if (!backlogged()) return writer.present(frame);
+			if (!deferred) deferred = deferOutput(repaintAfterDrain);
+			if (!deferred) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;

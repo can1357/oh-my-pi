@@ -13,6 +13,8 @@
  * {@link RESYNC_INTERVAL_MS}.
  *
  * Frames: large reconciliations go out as ordered, byte-bounded batches.
+ * Subtree adds and primary text can be split; an indivisible non-text prop
+ * (for example a canvas) larger than the budget still travels on its own.
  * Each batch spends a credit and gets its own sequence number. Changes made
  * while blocked coalesce behind the unsent ops. If the oldest frame stays
  * unanswered for {@link STALLED_ACK_MS}, the credits reset (one warning per stall).
@@ -30,7 +32,15 @@
  * terminal and reports `edit` events), then to `options.onKey`.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-pi/pi-wire";
+import {
+	TSP_TEXT_KINDS,
+	type TspEvent,
+	type TspFrame,
+	type TspNode,
+	type TspOp,
+	type TspOpen,
+	type TspStylesheet,
+} from "@oh-my-pi/pi-wire";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
@@ -51,8 +61,9 @@ export const INPUT_OVERDRAFT = 2;
 /** How long an unacknowledged frame counts against a frame echoing user input. */
 export const INPUT_STALLED_ACK_MS = 250;
 
-// APC chunking is separate: Tern still applies and draws each reassembled frame as one unit.
-const MAX_FRAME_BYTES = 24 * 1024 * 1024;
+// Tern times out incomplete APC chunk sequences. Keep each reassembly short on a slow
+// PTY; the ack between batches also lets Tern report retention before the next batch.
+const MAX_FRAME_BYTES = 512 * 1024;
 /** The least time between two resends of the whole surface after lost messages ({@link NativeBackend}'s resync). */
 export const RESYNC_INTERVAL_MS = 1000;
 
@@ -60,6 +71,75 @@ interface PendingOps {
 	readonly ops: TspOp[];
 	start: number;
 	overflow: { readonly json: string; readonly bytes: number } | undefined;
+	/** Editable node ids whose `edit` flag is paused until their split text finishes. */
+	pausedEdit?: Set<string>;
+}
+
+/**
+ * An op that won't fit even in an empty frame. Expand only that op, in place,
+ * so eviction, ack pacing and late settle/focus ops keep their usual ordering.
+ * Editable text nodes have `edit` disabled until every piece arrives so an
+ * in-place edit cannot emit a truncated full-source `change` event.
+ * The writer measures each piece again, including JSON escapes and its envelope.
+ */
+function splitFrameOp(pending: PendingOps, at: number, isEditable: (id: string) => boolean): boolean {
+	const { ops } = pending;
+	const op = ops[at]!;
+	if (op[0] === "add") {
+		const [, , parent, before, node] = op;
+		const children = node.c;
+		if (children?.length) {
+			// Add the shell first, then append children in document order. Do not
+			// spread an unbounded child list onto the JavaScript call stack.
+			ops.length += children.length;
+			ops.copyWithin(at + 1 + children.length, at + 1, ops.length - children.length);
+			ops[at] = ["add", node.id, parent, before, { ...node, c: undefined }];
+			for (const child of children) ops[++at] = ["add", child.id, node.id, null, child];
+			return true;
+		}
+		const props = node.p;
+		if (
+			props &&
+			"text" in props &&
+			typeof props.text === "string" &&
+			props.text &&
+			TSP_TEXT_KINDS.some(k => k === node.k)
+		) {
+			const shell: TspNode = { ...node };
+			const editable = "edit" in props && props.edit === true;
+			shell.p = editable ? { ...props, text: "", edit: false } : { ...props, text: "" };
+			ops[at] = ["add", node.id, parent, before, shell];
+			if (editable) {
+				(pending.pausedEdit ??= new Set()).add(node.id);
+				ops.splice(at + 1, 0, ["text", node.id, "append", props.text], ["set", node.id, { edit: true }]);
+			} else {
+				ops.splice(at + 1, 0, ["text", node.id, "append", props.text]);
+			}
+			return true;
+		}
+		return false;
+	}
+	if (op[0] !== "text" && op[0] !== "splice") return false;
+	const id = op[1];
+	const text = op[0] === "text" ? op[3] : op[4];
+	let cut = Math.floor(text.length / 2);
+	if (cut === 0) return false;
+	if (text.codePointAt(cut - 1)! > 0xffff) cut++;
+	if (cut === text.length) return false;
+	const first = text.slice(0, cut);
+	const rest = text.slice(cut);
+	const headOp: TspOp = op[0] === "text" ? ["text", id, op[2], first] : ["splice", id, op[2], op[3], first];
+	// Delete only once; insert subsequent pieces before the retained suffix.
+	const tailOp: TspOp = op[0] === "text" ? ["text", id, "append", rest] : ["splice", id, op[2] + cut, 0, rest];
+	if (!pending.pausedEdit?.has(id) && isEditable(id)) {
+		(pending.pausedEdit ??= new Set()).add(id);
+		ops[at] = ["set", id, { edit: false }];
+		ops.splice(at + 1, 0, headOp, tailOp, ["set", id, { edit: true }]);
+	} else {
+		ops[at] = headOp;
+		ops.splice(at + 1, 0, tailOp);
+	}
+	return true;
 }
 
 /** Options of a {@link NativeBackend}. */
@@ -187,6 +267,8 @@ export class NativeBackend {
 	/** When the surface was last described again after a lost message. */
 	#resyncAt = Number.NEGATIVE_INFINITY;
 	#cancelResync: (() => void) | undefined;
+	#resyncPending = false;
+	#waitingForDrain = false;
 	#stallResets = 0;
 	/** Unsent changes echo user input (the next frame may overdraw the credits). */
 	#inputPending = false;
@@ -322,6 +404,8 @@ export class NativeBackend {
 		this.#stallResets = 0;
 		this.#cancelResync?.();
 		this.#cancelResync = undefined;
+		this.#resyncPending = false;
+		this.#waitingForDrain = false;
 	}
 
 	#open(adopt: boolean): void {
@@ -356,7 +440,8 @@ export class NativeBackend {
 	 * {@link RESYNC_INTERVAL_MS}; losses in between wait for the next one.
 	 */
 	#resync(): void {
-		if (!this.#running || !this.#opened || this.#surfaceState !== "open" || this.#cancelResync) return;
+		if (!this.#running || !this.#opened || this.#surfaceState !== "open" || this.#resyncPending || this.#cancelResync)
+			return;
 		const clock = this.#clock!;
 		const wait = this.#resyncAt + RESYNC_INTERVAL_MS - clock.now();
 		if (wait > 0) {
@@ -366,10 +451,9 @@ export class NativeBackend {
 			}, wait);
 			return;
 		}
-		this.#resyncAt = clock.now();
-		logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
-		this.#pending = undefined;
-		this.#reconciler!.resync();
+		// A dropped chunk sequence can produce several errors. Coalesce them until
+		// the output queue can actually take the replacement, not just until the next tick.
+		this.#resyncPending = true;
 		this.requestFrame();
 	}
 
@@ -389,13 +473,20 @@ export class NativeBackend {
 		const reconciler = this.#reconciler!;
 		const active = this.#options.active?.() !== false;
 		if (!active && !force) return false;
-		if (!this.#pending && (!active || !reconciler.dirty)) {
+		if (!this.#resyncPending && !this.#pending && (!active || !reconciler.dirty)) {
 			// Input that changed nothing has no echo to send.
 			this.#inputPending = false;
 			return false;
 		}
-		if (!force && !this.#hasCredit()) return false;
+		if (!force && !this.#canSend()) return false;
 		const connection = this.#connection!;
+		if (this.#resyncPending) {
+			this.#resyncPending = false;
+			this.#resyncAt = this.#clock!.now();
+			logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
+			this.#pending = undefined;
+			reconciler.resync();
+		}
 		const openedAfter = this.#openedAfter;
 		let sent = false;
 		let reconciled = false;
@@ -414,8 +505,9 @@ export class NativeBackend {
 		} while (
 			this.#opened &&
 			this.#openedAfter === openedAfter &&
+			!this.#resyncPending &&
 			(this.#pending || (force && active && !reconciled && reconciler.dirty)) &&
-			(force || this.#hasCredit())
+			(force || this.#canSend())
 		);
 		if (!this.#pending) {
 			// A split can finish with input routed during it still unsent: its echo goes next.
@@ -429,20 +521,23 @@ export class NativeBackend {
 		const { ops, start } = pending;
 		const s = ++this.#seq;
 		let body = `${this.#framePrefix}${s},"ops":[`;
-		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
+		const overhead = Buffer.byteLength(body) + 2; // Closing `]}`.
+		let bytes = overhead;
 		let end = start;
-		for (; end < ops.length; end++) {
+		while (end < ops.length) {
 			const json = pending.overflow?.json ?? stringifyTspOp(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
-			// A wire op is indivisible; send an oversized op by itself.
+			pending.overflow = undefined;
+			if (overhead + size > MAX_FRAME_BYTES && splitFrameOp(pending, end, id => this.#reconciler!.isEditable(id)))
+				continue;
 			if (separator && bytes + 1 + size > MAX_FRAME_BYTES) {
 				pending.overflow = { json, bytes: size };
 				break;
 			}
-			pending.overflow = undefined;
 			body += separator + json;
 			bytes += separator.length + size;
+			end++;
 		}
 		pending.start = end;
 		if (end === ops.length) this.#pending = undefined;
@@ -490,7 +585,20 @@ export class NativeBackend {
 		else pending.overflow = undefined;
 	}
 
-	#hasCredit(): boolean {
+	readonly #resumeOutput = (): void => {
+		this.#waitingForDrain = false;
+		this.requestFrame();
+	};
+
+	#canSend(): boolean {
+		// An expired ack or an input overdraft cannot make space in the local output queue.
+		if (this.#cancelResync || this.#waitingForDrain) return false;
+		if (this.#connection!.driver.deferOutput?.(this.#resumeOutput)) {
+			this.#waitingForDrain = true;
+			return false;
+		}
+		// An unscoped error may belong to a different surface or verb. Only
+		// an ack or the usual stall timeout can release our outstanding credits.
 		// Let retention events from one batch reach us before continuing a split reconciliation.
 		const credits = this.#pending ? 1 : this.#connection!.credits;
 		if (this.#unacked.length < credits) return true;
@@ -511,7 +619,7 @@ export class NativeBackend {
 		}
 		let wait = STALLED_ACK_MS - waited;
 		// A split reconciliation still waits for its retention events, input or not.
-		if (this.#inputPending && !this.#pending) {
+		if (this.#inputPending && !this.#pending && !this.#resyncPending) {
 			// An echo counts only the frames younger than INPUT_STALLED_ACK_MS against
 			// `credits + INPUT_OVERDRAFT`. `#unacked` is in send order: the frame that
 			// many from the newest decides.
