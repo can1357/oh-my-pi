@@ -195,7 +195,12 @@ describe("snapcompact archive read by another model", () => {
 
 	it("offers archive recovery beside the next request and on missing paths, only while both tools are active", async () => {
 		const manager = SessionManager.inMemory();
-		manager.appendMessage(gptReply([{ type: "toolCall", name: "read", id: "old", arguments: { path: "lost.txt" } }]));
+		manager.appendMessage(
+			gptReply([
+				{ type: "toolCall", name: "read", id: "old", arguments: { path: "./lost.txt:40-80" } },
+				{ type: "toolCall", name: "grep", id: "list", arguments: { path: "one.txt;two.txt", pattern: "run" } },
+			]),
+		);
 		await seedArchive(manager);
 		let grepEnabled = false;
 		const tools = toolSession(harness.harnessDir().path(), {
@@ -221,7 +226,7 @@ describe("snapcompact archive read by another model", () => {
 		expect(JSON.stringify(sent.at(-2))).toContain(url);
 		expect(String(await rejectionOf(read.execute("again", { path: "lost.txt" })))).toContain(url);
 		const grep = new GrepTool(tools);
-		const miss = grep.execute("missing", { path: "lost.txt", pattern: "run" });
+		const miss = grep.execute("missing", { path: "two.txt", pattern: "run" });
 		expect(String(await rejectionOf(miss))).toContain(url);
 		expect(String(await rejectionOf(read.execute("typo", { path: "lost.tx" })))).not.toContain(url);
 		const unrelated = grep.execute("unrelated", { path: "lost.tx;other.txt", pattern: "run" });
