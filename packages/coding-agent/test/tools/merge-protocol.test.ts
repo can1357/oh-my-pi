@@ -150,6 +150,22 @@ describe("merge://", () => {
 		}
 	});
 
+	it("names the operation actually in progress in the inventory", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "s.txt": "one\ntwo\nthree\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic", { "s.txt": "one\ntopic\nthree\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", { "s.txt": "one\nmain\nthree\n" });
+		await runGit(root, "checkout", "-q", "topic");
+		await runGit(root, "rebase", "main").catch(() => "");
+		const { read } = await toolsFor(root);
+		const text = await read("merge://");
+		expect(text).toContain("Rebase in progress");
+		expect(text).not.toContain("Merge in progress");
+		expect(text).toContain("git rebase --abort");
+	});
+
 	it("details one path with stages, side changes, and its block class", async () => {
 		const { read } = await conflictedRepo();
 		const text = await read("merge://imports.kt");

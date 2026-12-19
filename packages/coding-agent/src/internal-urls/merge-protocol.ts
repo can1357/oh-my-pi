@@ -238,13 +238,15 @@ async function inventoryText(
 		}
 		return lines.join("\n");
 	}
-	lines.push(
-		`Merge in progress: ours = ${state.ours ?? "?"}, theirs = ${state.theirs ?? "?"}` +
-			(state.applied !== undefined && state.total !== undefined
-				? `, commit ${state.applied} of ${state.total}`
-				: "") +
-			".",
-	);
+	const progress =
+		state.applied !== undefined && state.total !== undefined ? `, commit ${state.applied} of ${state.total}` : "";
+	if (state.operation && state.operation !== "unmerged-index") {
+		lines.push(
+			`${operation.charAt(0).toUpperCase()}${operation.slice(1)} in progress: ours = ${state.ours ?? "?"}, theirs = ${state.theirs ?? "?"}${progress}.`,
+		);
+	} else {
+		lines.push(`Unresolved paths (index conflict, no operation in progress)${progress}.`);
+	}
 	if (state.entries.length > 0) {
 		const summary = summaryParts(kindCounts(state.entries)).join(", ");
 		lines.push(`Unresolved: ${state.entries.length} path(s)${summary ? ` — ${summary}` : ""}`);
@@ -381,7 +383,7 @@ async function previewText(repo: VcsGitRepo, rev: string, signal: AbortSignal | 
 async function rerereMap(repo: VcsGitRepo): Promise<Map<string, string>> {
 	const map = new Map<string, string>();
 	try {
-		const text = await fs.readFile(path.join(repo.info().gitDir, "MERGE_RR"), "utf8");
+		const text = await Bun.file(path.join(repo.info().gitDir, "MERGE_RR")).text();
 		for (const record of text.split("\0")) {
 			const tab = record.indexOf("\t");
 			if (tab > 0) map.set(record.slice(tab + 1), record.slice(0, tab));
@@ -392,10 +394,47 @@ async function rerereMap(repo: VcsGitRepo): Promise<Map<string, string>> {
 	return map;
 }
 
+/**
+ * Normalized preimages per rr-cache directory, keyed by entry id. A preimage's
+ * content is immutable for its id, so entries are read once; the directory
+ * listing is refreshed on each call so newly recorded resolutions are seen.
+ */
+const rererePreimageIndex = new Map<string, Map<string, string>>();
+
+async function rererePreimages(cache: string): Promise<Map<string, string>> {
+	let names: string[];
+	try {
+		names = await fs.readdir(cache);
+	} catch {
+		return new Map();
+	}
+	let index = rererePreimageIndex.get(cache);
+	if (!index) {
+		index = new Map();
+		rererePreimageIndex.set(cache, index);
+	}
+	for (const name of [...index.keys()]) {
+		if (!names.includes(name)) index.delete(name);
+	}
+	await Promise.all(
+		names.map(async name => {
+			if (index.has(name)) return;
+			const preimage = await Bun.file(path.join(cache, name, "preimage"))
+				.text()
+				.catch(() => null);
+			if (preimage !== null) index.set(name, normalizePreimage(preimage));
+		}),
+	);
+	return index;
+}
+
 /** The recorded resolution of one path, or null. */
 async function rerereRecorded(repo: VcsGitRepo, pathName: string): Promise<{ resolution: string } | null> {
 	const cache = path.join(repo.info().gitDir, "rr-cache");
-	const readPostimage = async (id: string) => fs.readFile(path.join(cache, id, "postimage"), "utf8").catch(() => null);
+	const readPostimage = async (id: string) =>
+		Bun.file(path.join(cache, id, "postimage"))
+			.text()
+			.catch(() => null);
 	const mapped = (await rerereMap(repo)).get(pathName);
 	if (mapped) {
 		const resolution = await readPostimage(mapped);
@@ -405,19 +444,12 @@ async function rerereRecorded(repo: VcsGitRepo, pathName: string): Promise<{ res
 	// match the worktree's conflict text against the recorded preimages instead.
 	let current: string;
 	try {
-		current = normalizePreimage(await fs.readFile(path.join(repo.info().repoRoot, pathName), "utf8"));
+		current = normalizePreimage(await Bun.file(path.join(repo.info().repoRoot, pathName)).text());
 	} catch {
 		return null;
 	}
-	let names: string[];
-	try {
-		names = await fs.readdir(cache);
-	} catch {
-		return null;
-	}
-	for (const name of names) {
-		const preimage = await fs.readFile(path.join(cache, name, "preimage"), "utf8").catch(() => null);
-		if (preimage === null || normalizePreimage(preimage) !== current) continue;
+	for (const [name, preimage] of await rererePreimages(cache)) {
+		if (preimage !== current) continue;
 		const resolution = await readPostimage(name);
 		if (resolution !== null) return { resolution };
 	}
@@ -488,12 +520,7 @@ async function messageResource(
  * file, so the following `worktree` resolve stages it. Throws when nothing was
  * recorded, or when the recorded resolution still holds conflict markers.
  */
-async function resolveWithRerere(
-	repo: VcsGitRepo,
-	absolutePath: string,
-	pathName: string,
-	signal: AbortSignal | undefined,
-): Promise<void> {
+async function resolveWithRerere(repo: VcsGitRepo, absolutePath: string, pathName: string): Promise<void> {
 	const recorded = await rerereRecorded(repo, pathName);
 	if (!recorded) {
 		throw new ToolError(
@@ -505,8 +532,7 @@ async function resolveWithRerere(
 			`the recorded resolution of ${pathName} still holds conflict markers (git recorded a conflict, not a resolution) — resolve its blocks with conflict://<N>`,
 		);
 	}
-	void signal;
-	await fs.writeFile(absolutePath, recorded.resolution);
+	await Bun.write(absolutePath, recorded.resolution);
 }
 
 /** `merge://preview/rebase/<onto>`: replay each commit a rebase would replay. */
@@ -682,7 +708,7 @@ export class MergeProtocolHandler implements ProtocolHandler {
 					if (directive.choice === "rerere") {
 						const absolutePath = path.join(root, directive.path);
 						try {
-							await resolveWithRerere(repo, absolutePath, directive.path, signal);
+							await resolveWithRerere(repo, absolutePath, directive.path);
 							requests.push({ path: directive.path, choice: "worktree" });
 						} catch (error) {
 							failures.push({

@@ -294,7 +294,7 @@ export async function stageResolvedFiles(
  * stops knowing as paths resolve. */
 async function recordedConflictCount(repo: VcsGitRepo): Promise<number | undefined> {
 	try {
-		const lines = (await fs.readFile(path.join(repo.info().gitDir, "MERGE_MSG"), "utf8")).split("\n");
+		const lines = (await Bun.file(path.join(repo.info().gitDir, "MERGE_MSG")).text()).split("\n");
 		const at = lines.findIndex(line => line.trim() === "# Conflicts:");
 		if (at === -1) return undefined;
 		let count = 0;
