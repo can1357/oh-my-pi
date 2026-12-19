@@ -10,6 +10,22 @@
 - Explicit CLI model selection now discovers a requested live-only provider when its cache is empty.
 
 ## [18.20.2] - 2026-11-14
+## [19.8.4] - 2026-12-19
+
+### Changed
+
+- Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
+
+### Fixed
+
+- `edit` no longer adds stray blank lines when blank rows end a replacement, such as a blank row left before the next `@@:open` or `@@:find` header.
+- In Tern, images the agent read no longer turn blurry when zoomed in the lightbox: the read gallery, its hover preview and the lightbox now show the file itself, an SVG as a drawing, instead of the model's downscaled copy.
+- `bash` and `eval` no longer fail with `undefined is not an object (evaluating 'to.file')` when a call deletes more files of identical content than it recreates, e.g. a `mv` loop that also drops duplicates.
+
+### Removed
+
+- Removed omp Wrapped: the `/wrapped` command, `omp wrapped`, and the once-a-year startup offer to replay your year.
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
