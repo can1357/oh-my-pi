@@ -84,6 +84,8 @@ The tool returns a single text content block plus structured `details`.
 - If related questions exist, a `## Related` bullet list follows.
 - If search queries exist, a `Search queries: <n>` section follows, capped to the first 3 queries and 120 chars each.
 
+Full excerpts: when any source snippet is longer than the 240-char cap, `WebSearchTool.execute()` saves the full snippets of those sources once per search as a session spill (`packages/coding-agent/src/web/search/excerpts.ts`) and appends a `Full text of the shortened excerpts, readable without fetching the pages:` block with one `[n] local://<id>.log:<from>-<to>:raw` line per shortened source, `n` being the source's number above. A `read` of that path returns the excerpt the provider sent, within the read tool's output budget; no page is fetched. Session secrets are redacted before the save, so a redacted excerpt reads back with the redaction. Nothing is saved, and the text stays as formatted, when no snippet was shortened, on error results, when the save fails or the session is released, when the session's `localProtocolOptions` resolve `local://` to a root other than its spill store (an SDK host pinning its own root), and in `omp q`, which has no session. `webSearchCustomTool` returns `executeSearch()`'s result as is, since its context carries no secret-redaction boundary.
+
 Failure output is not thrown at the tool boundary when providers are unavailable or provider attempts fail. Instead the tool returns:
 
 - `content[0].text = "Error: ..."`
@@ -97,7 +99,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 
 ## Flow
 
-1. `WebSearchTool.execute()` in `packages/coding-agent/src/web/search/index.ts` delegates directly to `executeSearch()`.
+1. `WebSearchTool.execute()` in `packages/coding-agent/src/web/search/index.ts` delegates to `executeSearch()`, then passes its result through `linkFullExcerpts()` (see _Full excerpts_ under Outputs).
 2. `executeSearch()` builds the candidate pool with `roleCandidatePool("web", …)`: available models the `web` role accepts, i.e. `web/*` search-engine catalog models (kind `search`) and chat models that declare a `webSearch` grounding. It then orders candidates:
    - if the CLI selector is set (`omp q --model <selector>`, passed to `executeSearch()` apart from the tool arguments), that selector resolves to at most one candidate, marked explicit;
    - otherwise `resolveRoleChain("web", …)` (`packages/coding-agent/src/config/model-resolver.ts`) yields the `web` role chain described under [Provider selection](#modes--variants). With `providers.webSearchProviderChoice` on, a `provider` other than `auto` keeps only that family's entries; a family absent from the chain is refused before any query.

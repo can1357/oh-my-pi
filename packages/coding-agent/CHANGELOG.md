@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `web_search` results whose source excerpts were cut at 240 characters end with a `local://` read path per shortened source, which returns the provider's full excerpt without fetching the page ([#23426](https://github.com/can1357/oh-my-pi/pull/23426) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
