@@ -252,28 +252,25 @@ export function createTerminalDriver(
 	};
 	// A reader that stopped consuming for good never throws: only the backlog tells.
 	const watchdog = new StallWatchdog();
-	// Backpressure deferral keeps queued bytes far below `watchdog.armBytes`: watch for zero
-	// forward progress while output is deferred so a non-draining PTY still triggers disconnect.
-	const deferredWatchdog = new StallWatchdog(0, 0, watchdog.stallMs);
-	let deferredWaiters = 0;
+	// Backpressure keeps the queue far below `watchdog.armBytes`: while Tern frames wait on a
+	// drain, zero forward progress still declares the terminal stalled.
+	const nativeWatchdog = new StallWatchdog(0, 0, watchdog.stallMs);
+	let nativeWaiters = 0;
 	let stallPoll: ReturnType<typeof setInterval> | undefined;
 	const stopStallPoll = (): void => {
 		clearInterval(stallPoll);
 		stallPoll = undefined;
 		watchdog.reset();
-		deferredWatchdog.reset();
+		nativeWatchdog.reset();
 	};
 	const sampleStall = (pending: number): void => {
 		if (dead) return;
 		const now = performance.now();
-		if (watchdog.sample(pending, now) || (deferredWaiters > 0 && deferredWatchdog.sample(pending, now))) {
+		if (watchdog.sample(pending, now) || (nativeWaiters > 0 && nativeWatchdog.sample(pending, now))) {
 			disconnected("output stalled");
 			return;
 		}
-		if (deferredWaiters === 0 && deferredWatchdog.armed) {
-			deferredWatchdog.reset();
-		}
-		const armed = watchdog.armed || deferredWatchdog.armed;
+		const armed = watchdog.armed || nativeWatchdog.armed;
 		if (armed && !stallPoll) {
 			stallPoll = setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS);
 			stallPoll.unref?.();
@@ -285,7 +282,8 @@ export function createTerminalDriver(
 	let deferred = false;
 	let restoredNow = false;
 	let pendingNativeClose = "";
-	const deferOutput = (resume: () => void): boolean => {
+	/** Native (Tern) waiters arm the zero-progress stall watchdog; frame presents do not. */
+	const deferOutput = (resume: () => void, native: boolean): boolean => {
 		if (!stream) return false;
 		const pending = stream.pending();
 		sampleStall(pending);
@@ -295,19 +293,17 @@ export function createTerminalDriver(
 		// A stream without fd backpressure can report itself drained synchronously.
 		let waiting = false;
 		let drained = false;
-		deferredWaiters++;
+		if (native) nativeWaiters++;
 		stream.onDrain(() => {
-			if (drained) return;
 			drained = true;
-			if (deferredWaiters > 0) deferredWaiters--;
-			if (deferredWaiters === 0) {
-				deferredWatchdog.reset();
+			if (native && --nativeWaiters === 0) {
+				nativeWatchdog.reset();
 				if (!watchdog.armed && stallPoll) stopStallPoll();
 			}
 			if (waiting) resume();
 		});
 		waiting = true;
-		if (!drained) sampleStall(pending);
+		if (native && !drained) sampleStall(pending);
 		return !drained;
 	};
 	const repaintAfterDrain = (): void => {
@@ -588,9 +584,9 @@ export function createTerminalDriver(
 				}
 			}
 		},
-		deferOutput,
+		deferOutput: resume => deferOutput(resume, true),
 		present: (frame: FramePlan) => {
-			if (!deferred) deferred = deferOutput(repaintAfterDrain);
+			if (!deferred) deferred = deferOutput(repaintAfterDrain, false);
 			if (!deferred) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
