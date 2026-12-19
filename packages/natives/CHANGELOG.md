@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
-- On macOS, the prompt editor accepts spellings from your selected regional English dictionary, such as `optimised` in Australian English, while still accepting `optimized`.
+- Fixed the macOS prompt editor flagging spellings from the selected regional English dictionary, such as `optimised` with Australian English ([#23535](https://github.com/can1357/oh-my-pi/pull/23535) by [@JoshRodd](https://github.com/JoshRodd)).
 
 ## [19.8.3] - 2026-12-19
 

@@ -12,7 +12,7 @@
 //! `LaunchServices`, which attributes it to the host terminal and adds a
 //! duplicate Dock tile per session (issue #12491).
 
-use std::sync::LazyLock;
+use std::{cell::LazyCell, sync::LazyLock};
 
 use anyhow::Context;
 use objc2::rc::Retained;
@@ -202,7 +202,7 @@ fn misspellings(
 		)
 	};
 	// Resolve the line's Latin language once, only if a relevant typo exists.
-	let regional = std::cell::LazyCell::new(move || {
+	let regional = LazyCell::new(move || {
 		regional.filter(|_| line.as_deref().is_some_and(RegionalDictionary::applies_to))
 	});
 	results.into_iter().filter_map(move |result| {
