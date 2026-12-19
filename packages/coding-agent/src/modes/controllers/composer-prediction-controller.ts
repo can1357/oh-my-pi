@@ -372,11 +372,23 @@ export class ComposerPredictionController {
 	/**
 	 * Offer settled alternatives as the composer prediction when it is still wanted; returns how it settled.
 	 * A settled reply replaces the prediction that stood until it: a decline retires that one too, while a
-	 * request that never settles (a timeout, an error) leaves it shown.
+	 * request that never settles (a timeout, an error) leaves it shown. A reply that repeats the standing
+	 * alternatives changes nothing on screen, so that prediction stays as it is, shown and resolved once;
+	 * any other set is a new prediction, and the one it replaces resolves as a run start resolved it before.
 	 */
 	#offer(source: PredictionSource, abort: AbortController, choices: string[] | undefined): PredictionOutcome {
 		if (this.#abort !== abort) return "cancelled";
 		if (!this.#isCurrent(source)) return "stale";
+		const standing = this.#prediction.peek();
+		if (
+			choices &&
+			standing &&
+			standing.choices.length === choices.length &&
+			standing.choices.every((choice, rank) => choice === choices[rank]) &&
+			this.#isCurrent(standing.source)
+		) {
+			return "offered";
+		}
 		// Counted as shown by the composer's first frame that paints it (`shown()`), not here.
 		this.#retire(choices && { choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
 		return choices ? "offered" : "skipped";

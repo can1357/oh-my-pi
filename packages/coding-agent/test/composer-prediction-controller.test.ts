@@ -842,6 +842,37 @@ describe("ComposerPredictionController metrics", () => {
 		await metrics.shutdown();
 	});
 
+	it("counts a held prediction once when the next reply repeats it, and again when the reply changes it", async () => {
+		const metrics = sink();
+		const { meterProvider } = metrics;
+		const shown = () => metrics.counts("omp.composer.prediction.shown", "omp.composer.prediction.model");
+		const resolved = () => metrics.counts("omp.composer.prediction.resolved", "omp.composer.prediction.result");
+
+		const held = await offer({ alternatives: true, meterProvider }, "now run the tests\nopen a PR");
+		held.paint();
+		held.messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		held.controller.request();
+		const repaints = held.renders();
+		await held.reply(1, "now run the tests\nopen a PR");
+		held.paint();
+
+		// The same lines stay on screen: nothing repaints, nothing was ignored, nothing is shown a second time.
+		expect(held.controller.choices).toEqual(["now run the tests", "open a PR"]);
+		expect(held.renders()).toBe(repaints);
+		expect(await shown()).toEqual({ "anthropic/claude-sonnet-4-5": 1 });
+		expect(await resolved()).toEqual({});
+
+		held.messages.push(jobResult(3), createAssistantMessage("The build finished."));
+		held.controller.request();
+		await held.reply(2, "open a PR\nship it");
+		held.paint();
+
+		expect(held.controller.choices).toEqual(["open a PR", "ship it"]);
+		expect(await shown()).toEqual({ "anthropic/claude-sonnet-4-5": 2 });
+		expect(await resolved()).toEqual({ ignored: 1 });
+		await metrics.shutdown();
+	});
+
 	it("resolves each shown prediction once, accepted or ignored", async () => {
 		const metrics = sink();
 		const { meterProvider } = metrics;

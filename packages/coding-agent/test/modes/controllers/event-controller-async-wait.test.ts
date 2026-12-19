@@ -242,20 +242,42 @@ describe("EventController — ending the wait on a real session", () => {
 
 describe("EventController — prediction held through a run the user did not start", () => {
 	it("retires it when the user queues a message or stops the run, not when the run starts", async () => {
-		const { controller, emit, end } = makeAwaitingContext([]);
+		const { ctx, controller, emit, end } = makeAwaitingContext([]);
 		vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
-		const retire = vi.spyOn(controller.composerPrediction, "cancel");
 		controller.subscribeToAgent();
+		const prediction = controller.composerPrediction;
+		/** Put a prediction in the composer the way a finished turn does: request it, then let the side turn reply. */
+		const predict = async (replyText: string) => {
+			const message = assistantMessage();
+			let reply: Promise<unknown> = Promise.resolve({ replyText, assistantMessage: message, messages: [message] });
+			Object.assign(ctx.viewSession, {
+				model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+				messages: [{ role: "user", content: "fix the bug", timestamp: 1 }, assistantMessage()],
+				ephemeralMaxTokensPreservesRequest: () => true,
+				// One reply per call of `predict`: a request the controller makes on its own stays pending.
+				runEphemeralTurn: () => {
+					const settled = reply;
+					reply = new Promise(() => {});
+					return settled;
+				},
+			});
+			prediction.request();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
 
+		await predict("run the tests");
 		await emit(AGENT_START);
 		await emit({ type: "queue_update", steering: [], followUp: [], liveSteered: 0 });
-		expect(retire).not.toHaveBeenCalled();
+		expect(prediction.choices).toEqual(["run the tests"]);
 
 		await emit({ type: "queue_update", steering: ["wait"], followUp: [], liveSteered: 0 });
-		expect(retire).toHaveBeenCalledTimes(1);
+		expect(prediction.choices).toBeUndefined();
 
+		await predict("run the tests");
+		expect(prediction.choices).toEqual(["run the tests"]);
 		end();
 		await emit(agentEnd([assistantMessage([], { stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL })]));
-		expect(retire).toHaveBeenCalledTimes(2);
+		expect(prediction.choices).toBeUndefined();
 	});
 });
