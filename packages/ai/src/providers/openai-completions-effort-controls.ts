@@ -22,7 +22,8 @@ const DEEPSEEK_V41_EFFORT_BUDGETS = new Map<string, number>([
 
 /** Canonical 1–100 integer effort strings (no leading zeros, no whitespace). */
 const CANONICAL_NUMERIC_EFFORT_RE = /^(?:[1-9]\d?|100)$/;
-const EFFORT_DIRECTIVE_RE = /^Reasoning Effort: \d+ \(range 1-100, the higher the value, the more thorough the reasoning\)$/;
+const EFFORT_DIRECTIVE_RE =
+	/^Reasoning Effort: \d+ \(range 1-100, the higher the value, the more thorough the reasoning\)$/;
 
 function formatEffortDirective(budget: number): string {
 	return `Reasoning Effort: ${budget} (range 1-100, the higher the value, the more thorough the reasoning)`;

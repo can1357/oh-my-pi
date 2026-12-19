@@ -878,7 +878,14 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 			{ reasoning: Effort.Max },
 		);
 		expect(returnToA.fetch.bodies[0]!.reasoning_effort).toBe("max");
-		expect(wireShape(returnToA.fetch.bodies[0]!)).toEqual(["system", "user", "assistant", "user", "assistant", "user"]);
+		expect(wireShape(returnToA.fetch.bodies[0]!)).toEqual([
+			"system",
+			"user",
+			"assistant",
+			"user",
+			"assistant",
+			"user",
+		]);
 		expect(returnToA.result.completionsEffortControls).toEqual({
 			messageIndex: 5,
 			effort: { topLevel: "max", tail: "max" },
@@ -950,7 +957,9 @@ describe("openai-completions mid-turn reasoning effort (deepseek-system)", () =>
 					const body = payload as { messages: Array<{ role?: string; content?: string }> };
 					return {
 						...body,
-						messages: body.messages.filter(m => !(m.role === "system" && String(m.content).startsWith("Reasoning Effort:"))),
+						messages: body.messages.filter(
+							m => !(m.role === "system" && String(m.content).startsWith("Reasoning Effort:")),
+						),
 					};
 				},
 			},

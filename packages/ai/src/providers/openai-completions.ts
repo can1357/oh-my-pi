@@ -2381,6 +2381,7 @@ function buildParams(
 	reasoningOpaqueReplay: boolean;
 	encryptedReasoningTrace: boolean;
 	completionsEffortControls: OpenAICompletionsEffortControls | undefined;
+	completionsEffortDirectives: string[];
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
