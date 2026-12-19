@@ -41,6 +41,7 @@ import {
 	bucketKey,
 	buildCalendar,
 	CARD_MAX_WINDOWS,
+	creditAccountLabel,
 	type Calendar,
 	COMPACT_COUNT,
 	cardStatus,
@@ -379,7 +380,7 @@ function Provider(props: { readonly model: UsageDashboardModel; readonly card: P
 					{ s: summary.tone ?? "muted", t: summary.short },
 					{ s: "muted", t: owner },
 				]}
-				truncate="end"
+				wrap="word"
 				title={`Purchased credits · ${summary.text}${owner}`}
 			/>,
 		);
@@ -684,7 +685,7 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 		const credits = summarizeUsageCredits(report);
 		if (!credits) continue;
 		facts.push({
-			k: [{ s: "muted", t: `Credits · ${accountLabel(report, report.limits[0]?.scope.projectId, index)}` }],
+			k: [{ s: "muted", t: `Credits · ${sanitizeDisplayLine(creditAccountLabel(report, reports, index))}` }],
 			v: [{ s: credits.tone ?? "muted", t: credits.text }],
 		});
 	}

@@ -154,10 +154,10 @@ export interface UsageResetCredits {
  * Purchased usage credits an account can spend once its included allowance is
  * gone. Provider credit units, not USD, and separate from saved resets
  * ({@link UsageResetCredits}). Optional flags are absent when the provider did
- * not report them; `false` is a reported value.
+ * not decide them; `false` is a decided value.
  */
 export interface UsageCredits {
-	/** Provider's exact decimal balance; `null` when the provider sent none (unknown, not zero). */
+	/** Provider's exact decimal balance; `null` when the provider sent none or a non-decimal value (unknown, not zero). */
 	balance: string | null;
 	unit: "credits";
 	/** The account holds credits it can spend. */
@@ -166,7 +166,10 @@ export interface UsageCredits {
 	unlimited?: boolean;
 	/** The account's credit overage cap is reached; credits cannot fund more requests. */
 	overageLimitReached?: boolean;
-	/** The workspace spend control is reached; credits cannot fund more requests. */
+	/**
+	 * The workspace spend control is reached; credits cannot fund more requests. The provider's
+	 * flag wins in both directions; when it omits one, counters with no headroom still set `true`.
+	 */
 	spendCapReached?: boolean;
 	/** Provider verdict on included plan usage alone, before credits fund any overage. */
 	includedUsageAllowed?: boolean;

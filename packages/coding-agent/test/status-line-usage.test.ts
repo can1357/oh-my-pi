@@ -447,15 +447,17 @@ describe("usage status-line segment", () => {
 			has: ["7d 100%", "1,234.5 credits"],
 		},
 		{
+			name: "bounds a positive balance that rounds to zero",
+			reports: [{ ...codexCreditReports[0], credits: { ...codexCreditReports[0]!.credits, balance: "0.004" } }],
+			options: { provider: "openai-codex", activeIdentity: { accountId: "paying" } },
+			has: ["<0.01 credits"],
+		},
+		{
+			// Spark bills its own meter whether or not the report carries a Spark window.
 			name: "keeps purchased credits off Spark, whose own meter credits do not fund",
-			reports: [
-				{
-					...codexCreditReports[0],
-					limits: [lim("7d", 1, { accountId: "paying" }), lim("7d", 0.3, { accountId: "paying", ...spark })],
-				},
-			],
+			reports: [codexCreditReports[0]],
 			options: { provider: "openai-codex", modelId: spark.modelId, activeIdentity: { accountId: "paying" } },
-			has: ["7d 30%"],
+			has: [],
 			lacks: ["credits"],
 		},
 		{

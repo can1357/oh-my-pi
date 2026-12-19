@@ -164,7 +164,7 @@ export function summarizeUsageResetCredits(
 
 /** Purchased credits as every usage display words them. */
 export interface UsageCreditsSummary {
-	/** `1,234.5 credits`, `unlimited credits`, `credits available`, `no credits` or `credit balance unknown`. */
+	/** `1,234.5 credits`, `<0.01 credits`, `unlimited credits`, `credits available`, `no credits` or `credit balance unknown`. */
 	balance: string;
 	funding: UsageCreditFunding;
 	/** Line text: the balance plus what it means for the next request. */
@@ -177,9 +177,9 @@ export interface UsageCreditsSummary {
 
 const CREDIT_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 
-function formatCreditBalance(balance: string): string {
-	const value = Number(balance);
-	return `${balance.trim() && Number.isFinite(value) ? CREDIT_FORMAT.format(value) : sanitizeDisplayLine(balance)} credits`;
+function formatCreditBalance(value: number): string {
+	// Rounded to two places, a positive balance below 0.01 would read as none.
+	return `${value > 0 && value < 0.01 ? "<0.01" : CREDIT_FORMAT.format(value)} credits`;
 }
 
 /**
@@ -192,15 +192,13 @@ export function summarizeUsageCredits(report: Pick<UsageReport, "credits">): Usa
 	const funding = credits.funding;
 	const balanceValue = credits.balance === null ? undefined : Number(credits.balance);
 	const holds =
-		credits.unlimited === true ||
-		credits.hasCredits === true ||
-		(balanceValue !== undefined && Number.isFinite(balanceValue) && balanceValue > 0);
+		credits.unlimited === true || credits.hasCredits === true || (balanceValue !== undefined && balanceValue > 0);
 	if (!holds && funding !== "credits" && funding !== "blocked") return undefined;
 	const balance =
 		credits.unlimited === true
 			? "unlimited credits"
-			: credits.balance !== null
-				? formatCreditBalance(credits.balance)
+			: balanceValue !== undefined
+				? formatCreditBalance(balanceValue)
 				: credits.hasCredits === true
 					? "credits available"
 					: credits.hasCredits === false

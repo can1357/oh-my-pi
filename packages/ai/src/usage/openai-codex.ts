@@ -261,18 +261,28 @@ function parseAdditionalRateLimit(payload: unknown): ParsedAdditionalUsage | nul
  * not plan exhaustion is left alone for the same reason: credits answer
  * "allowance spent", not "request refused".
  */
-function hasPlanCreditOverage(
-	credits: Omit<UsageCredits, "funding">,
-	planLimitReached: boolean | undefined,
-	spendCap: ParsedSpendCap | undefined,
-): boolean {
+function hasPlanCreditOverage(credits: Omit<UsageCredits, "funding">, planLimitReached: boolean | undefined): boolean {
 	if (planLimitReached !== true) return false;
 	if (credits.unlimited !== true && credits.hasCredits !== true) return false;
-	if (credits.overageLimitReached === true || credits.spendCapReached === true) return false;
-	// Without an explicit verdict, a spend cap whose counters show no headroom
-	// cannot fund overage either.
-	return !(spendCap && spendCap.reached === undefined && (spendCap.usedFraction ?? 0) >= 1);
+	return credits.overageLimitReached !== true && credits.spendCapReached !== true;
 }
+
+/**
+ * The spend control's effective verdict: the backend's `reached` flag, which
+ * wins in both directions, else exhaustion its counters prove when the flag is
+ * omitted. Counters with headroom decide nothing (`undefined`).
+ */
+function spendCapReached(
+	spendControl: Record<string, unknown> | undefined,
+	spendCap: ParsedSpendCap | undefined,
+): boolean | undefined {
+	const reported = spendControl ? toBoolean(spendControl.reached) : undefined;
+	if (reported !== undefined) return reported;
+	return spendCap && (spendCap.usedFraction ?? 0) >= 1 ? true : undefined;
+}
+
+/** A plain decimal numeral; the balance string keeps the provider's digits. */
+const DECIMAL_BALANCE = /^-?\d+(?:\.\d+)?$/;
 
 /**
  * The plan verdict with credit overage applied: only allowance exhaustion is
@@ -288,9 +298,8 @@ function creditFunding(
 	if (creditOverage) return "credits";
 	if (!rateLimit) {
 		if (credits.spendCapReached === true) return "blocked";
-		if (!spendCap) return "unknown";
-		if (spendCap.reached === false) return "credits";
-		return (spendCap.usedFraction ?? 0) >= 1 ? "blocked" : "unknown";
+		// Like the account verdict, an allow counts only beside the cap's counters.
+		return spendCap && credits.spendCapReached === false ? "credits" : "unknown";
 	}
 	const allowed = toBoolean(rateLimit.allowed);
 	const planLimitReached = toBoolean(rateLimit.limit_reached);
@@ -301,9 +310,9 @@ function creditFunding(
 
 /**
  * The `credits` block with the verdicts that decide whether it pays:
- * `includedUsageAllowed` is the plan's own `rate_limit.allowed`, read before
- * {@link buildPlanMeterState} folds credit funding into the account verdict,
- * and `funding` carries the same overage decision (`overage`) that verdict takes.
+ * Read the included verdict before {@link buildPlanMeterState} folds in overage.
+ * Even without `allowed`, a reached plan limit distinguishes a spent subscription
+ * from a credit-billed seat with no included allowance.
  */
 function parseCredits(
 	payload: Record<string, unknown>,
@@ -312,28 +321,24 @@ function parseCredits(
 ): { credits: UsageCredits; overage: boolean } | undefined {
 	if (!isRecord(payload.credits)) return undefined;
 	const block = payload.credits;
-	const balance =
-		typeof block.balance === "string" && block.balance.trim()
-			? block.balance
-			: typeof block.balance === "number" && Number.isFinite(block.balance)
-				? String(block.balance)
-				: null;
+	const rawBalance = typeof block.balance === "number" ? String(block.balance) : block.balance;
+	const balance = typeof rawBalance === "string" && DECIMAL_BALANCE.test(rawBalance) ? rawBalance : null;
 	const hasCredits = toBoolean(block.has_credits);
 	const unlimited = toBoolean(block.unlimited);
 	const overageLimitReached = toBoolean(block.overage_limit_reached);
-	const spendCapReached = isRecord(payload.spend_control) ? toBoolean(payload.spend_control.reached) : undefined;
-	const includedUsageAllowed = rateLimit ? toBoolean(rateLimit.allowed) : undefined;
+	const capReached = spendCapReached(isRecord(payload.spend_control) ? payload.spend_control : undefined, spendCap);
+	const planLimitReached = rateLimit ? toBoolean(rateLimit.limit_reached) : undefined;
+	const includedUsageAllowed = toBoolean(rateLimit?.allowed) ?? (planLimitReached === true ? false : undefined);
 	const credits = {
 		balance,
 		unit: "credits" as const,
 		...(hasCredits !== undefined && { hasCredits }),
 		...(unlimited !== undefined && { unlimited }),
 		...(overageLimitReached !== undefined && { overageLimitReached }),
-		...(spendCapReached !== undefined && { spendCapReached }),
+		...(capReached !== undefined && { spendCapReached: capReached }),
 		...(includedUsageAllowed !== undefined && { includedUsageAllowed }),
 	};
-	const planLimitReached = rateLimit ? toBoolean(rateLimit.limit_reached) : undefined;
-	const overage = hasPlanCreditOverage(credits, planLimitReached, spendCap);
+	const overage = hasPlanCreditOverage(credits, planLimitReached);
 	return { credits: { ...credits, funding: creditFunding(credits, rateLimit, spendCap, overage) }, overage };
 }
 
