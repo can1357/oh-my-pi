@@ -2344,6 +2344,7 @@ export class SessionAdvisors {
 		const errorStatus =
 			assistantFailure?.errorStatus ?? extractHttpStatusFromError(error) ?? AIError.status({ message });
 		const usageLimit = AIError.is(errorId, AIError.Flag.UsageLimit) || isUsageLimitOutcome(errorStatus, message);
+		const retriesExhausted = AIError.is(errorId, AIError.Flag.RetriesExhausted);
 		const providerRetryHintMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
 		// Usage/quota failures keep their provider timing: shortening a structurally
 		// classified quota hint would shorten the persisted credential block.
@@ -2380,9 +2381,14 @@ export class SessionAdvisors {
 		// A provider-timed transient rejection (Codex `turn_rate_limit_exceeded`
 		// "Codex is at capacity" with Retry-After) clears on its own: wait out the
 		// stated window like the primary retry loop instead of burning the
-		// runtime's three 1s retries and dropping the batch.
-		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
-		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
+		// runtime's three 1s retries and dropping the batch. A transport that
+		// already spent its retry budget or answered `x-should-retry: false` is
+		// terminal for this model: never wait to replay it, but still walk the
+		// configured fallback chain.
+		const timedRateLimit =
+			!usageLimit && !retriesExhausted && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
+		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit && !retriesExhausted)
+			return false;
 
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
 

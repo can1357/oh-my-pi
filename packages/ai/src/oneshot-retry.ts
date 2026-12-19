@@ -229,13 +229,16 @@ export async function retryTransientCompletion(
 			extractedTextHintMs === undefined && suffixHintMs === undefined
 				? undefined
 				: Math.max(extractedTextHintMs ?? 0, suffixHintMs ?? 0);
-		const hintMs = capTransient429RetryHint(
-			errorStatus,
-			errorMessage,
+		const rawHintMs =
 			headerHintMs === undefined && textHintMs === undefined
 				? undefined
-				: Math.max(headerHintMs ?? 0, textHintMs ?? 0),
-		);
+				: Math.max(headerHintMs ?? 0, textHintMs ?? 0);
+		// Usage/quota failures keep their provider timing: shortening a structurally
+		// classified quota hint (e.g. OpenAI `code: insufficient_quota` with generic
+		// wording) would replay an exhausted account instead of surfacing it.
+		const hintMs = AIError.is(errorId, AIError.Flag.UsageLimit)
+			? rawHintMs
+			: capTransient429RetryHint(errorStatus, errorMessage, rawHintMs);
 		// An over-cap hint means "come back much later"; parking a oneshot that
 		// long is worse than surfacing the failure to the caller.
 		if (hintMs !== undefined && hintMs > maxDelayMs) {

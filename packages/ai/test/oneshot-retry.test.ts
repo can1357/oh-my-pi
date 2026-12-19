@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
+import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 
 import { assistant } from "./helpers/tai7";
 
@@ -228,6 +229,53 @@ describe("retryTransientCompletion", () => {
 			expect(calls).toBe(1);
 			expect(waits).toEqual([]);
 			expect(await outcome).toBe(failure);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("surfaces a structured insufficient_quota 429 immediately despite a generic message and long hint", async () => {
+		vi.useFakeTimers();
+		try {
+			const captured = await captureOpenAIHttpError(
+				Response.json(
+					{
+						error: {
+							message: "Rate limit reached for this model",
+							code: "insufficient_quota",
+							type: "insufficient_quota",
+						},
+					},
+					{ status: 429, headers: { "retry-after-ms": "18000000" } },
+				),
+			);
+			expect(AIError.is(AIError.classify(captured), AIError.Flag.UsageLimit)).toBe(true);
+
+			let calls = 0;
+			const waits: number[] = [];
+			let settled = false;
+			let settledError: unknown;
+			const outcome = retryTransientCompletion(
+				() => {
+					calls += 1;
+					return Promise.reject(captured);
+				},
+				{ onRetry: info => waits.push(info.delayMs) },
+			);
+			outcome.then(
+				() => {
+					settled = true;
+				},
+				(error: unknown) => {
+					settled = true;
+					settledError = error;
+				},
+			);
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			expect(calls).toBe(1);
+			expect(waits).toEqual([]);
+			expect(settled).toBe(true);
+			expect(settledError).toBe(captured);
 		} finally {
 			vi.useRealTimers();
 		}

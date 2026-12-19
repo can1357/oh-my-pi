@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import { type AssistantMessage, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, AuthStorage, type FetchImpl, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -24,6 +24,7 @@ import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-c
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as advisorModule from "../src/advisor";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mockFetch } from "./helpers/fetch-mock";
 
 const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
 const originalEnv = ENV_KEYS.map(key => process.env[key]);
@@ -901,24 +902,192 @@ describe("AgentSession advisor toggle", () => {
 		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
 	});
 
-	it("preserves a structured usage-limit hint instead of capping it as transient", async () => {
-		const { live, advisorAgent, yielded } = quotaSession([{ content: ["primary complete"] }], {
-			"retry.enabled": false,
+	function anthropicTextResponse(text: string): Response {
+		const events: Array<Record<string, unknown>> = [
+			{
+				type: "message_start",
+				message: {
+					id: "msg_advisor",
+					type: "message",
+					role: "assistant",
+					model: model.id,
+					content: [],
+					stop_reason: null,
+					stop_sequence: null,
+					usage: { input_tokens: 10, output_tokens: 0 },
+				},
+			},
+			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+			{ type: "content_block_stop", index: 0 },
+			{
+				type: "message_delta",
+				delta: { stop_reason: "end_turn", stop_sequence: null },
+				usage: { output_tokens: 5 },
+			},
+			{ type: "message_stop" },
+		];
+		const body = events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+		return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+	}
+
+	function anthropicErrorResponse(
+		status: number,
+		error: { type: string; message: string },
+		headers: Record<string, string> = {},
+	): Response {
+		return new Response(JSON.stringify({ type: "error", error }), {
+			status,
+			headers: { "content-type": "application/json", ...headers },
 		});
-		const structuredQuotaError = () =>
-			new AIError.ProviderHttpError("Generic provider failure retry-after-ms=18000000", 429, {
-				code: "insufficient_quota",
+	}
+
+	/**
+	 * Advisor over the real Anthropic stream with an isolated stored credential,
+	 * so credential limits record the block and the primary stays scripted.
+	 */
+	async function realProviderAdvisorSession(overrides: Record<string, unknown> = {}, advisorStreamFn?: StreamFn) {
+		const auth = createInMemoryAuthStorage();
+		await auth.credentials.upsert(model.provider, { type: "api_key", key: "advisor-quota-key", source: "login" });
+		const primary = createMockModel({ handler: { content: ["primary complete"] } });
+		const settings = Settings.isolated({ "compaction.enabled": false, ...overrides });
+		settings.setModelRole("advisor", advisorRole);
+		const modelRegistry = new ModelRegistry(auth);
+		const live = newSession({
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			streamFn: primary.stream,
+			advisorStreamFn,
+		});
+		expect(live.setAdvisorEnabled(true)).toBe(true);
+		const advisorAgent = live.getAdvisorAgent()!;
+		return { auth, live, primary, advisorAgent, advisorModel: advisorAgent.state.model };
+	}
+
+	function providerAdvisorStreamFn(fetchImpl: FetchImpl): StreamFn {
+		return (requestModel, context, streamOptions) =>
+			streamSimple(requestModel, context, { ...streamOptions, fetch: fetchImpl });
+	}
+
+	it("preserves a structured usage-limit hint instead of capping it as transient", async () => {
+		let calls = 0;
+		const providerFetch = mockFetch(() => {
+			calls++;
+			return anthropicErrorResponse(
+				429,
+				{ type: "insufficient_quota", message: "Generic provider failure" },
+				{ "retry-after-ms": "18000000" },
+			);
+		});
+		const { auth, live, advisorModel } = await realProviderAdvisorSession(
+			{ "retry.enabled": false },
+			providerAdvisorStreamFn(providerFetch),
+		);
+		const yielded = nextAdvisorYield(live);
+		try {
+			const startedAt = Date.now();
+			await live.prompt("Trigger advisor");
+			await live.waitForIdle();
+			await yielded;
+			const finishedAt = Date.now();
+
+			expect(calls).toBe(1);
+			const blocks = auth.limits.credentialBlocks(advisorModel.provider, undefined, advisorModel.id);
+			expect(blocks).toHaveLength(1);
+			expect(blocks[0]?.providerTimed).toBe(true);
+			const blockedUntilMs = blocks[0]?.blockedUntilMs;
+			expect(blockedUntilMs).toBeDefined();
+			expect(blockedUntilMs!).toBeGreaterThanOrEqual(startedAt + 18_000_000);
+			expect(blockedUntilMs!).toBeLessThanOrEqual(finishedAt + 18_000_000);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
+				status: "quota_exhausted",
+				backlog: 1,
 			});
-		vi.spyOn(advisorAgent, "prompt").mockRejectedValueOnce(structuredQuotaError()).mockResolvedValue(undefined);
-		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		} finally {
+			await live.dispose();
+			auth.close();
+		}
+	});
 
-		await live.prompt("Trigger advisor");
-		await live.waitForIdle();
-		await yielded;
+	it("does not replay a finalized 429 whose gateway vetoed retries", async () => {
+		let calls = 0;
+		const providerFetch = mockFetch(() =>
+			calls++ === 0
+				? anthropicTextResponse("reviewed")
+				: anthropicErrorResponse(
+						429,
+						{ type: "rate_limit_error", message: "Rate limit exceeded, too many requests" },
+						{ "x-should-retry": "false", "retry-after-ms": "18000000" },
+					),
+		);
+		const { auth, live, advisorAgent, advisorModel } = await realProviderAdvisorSession(
+			{},
+			providerAdvisorStreamFn(providerFetch),
+		);
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		try {
+			let yielded = nextAdvisorYield(live);
+			await live.prompt("First turn");
+			await live.waitForIdle();
+			await yielded;
 
-		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
-		const options = markUsageLimitReached.mock.calls[0]?.[2];
-		expect(options).toMatchObject({ retryAfterMs: 18_000_000, providerTimed: true });
+			yielded = nextAdvisorYield(live);
+			await live.prompt("Second turn");
+			await live.waitForIdle();
+			await yielded;
+
+			expect(calls).toBe(2);
+			expect(waitSpy).not.toHaveBeenCalled();
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "error", backlog: 0 });
+			expect(advisorAgent.state.model.id).toBe(advisorModel.id);
+		} finally {
+			await live.dispose();
+			auth.close();
+		}
+	});
+
+	it("allows configured model fallback for a finalized 429 whose gateway vetoed retries", async () => {
+		const fallbackModel = getBundledModel("anthropic", "claude-opus-4-5")!;
+		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+		let calls = 0;
+		const providerFetch = mockFetch(() =>
+			++calls === 1
+				? anthropicErrorResponse(
+						429,
+						{ type: "rate_limit_error", message: "Rate limit exceeded, too many requests" },
+						{ "x-should-retry": "false", "retry-after-ms": "18000000" },
+					)
+				: anthropicTextResponse("reviewed on fallback"),
+		);
+		const { auth, live, advisorAgent, advisorModel } = await realProviderAdvisorSession(
+			{ "retry.fallbackChains": { advisor: [fallbackSelector] } },
+			providerAdvisorStreamFn(providerFetch),
+		);
+		const applied: Array<{ to: string; role: string }> = [];
+		live.subscribe(event => {
+			if (event.type === "retry_fallback_applied") applied.push({ to: event.to, role: event.role });
+		});
+		const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const yielded = nextAdvisorYield(live);
+		try {
+			await live.prompt("Trigger advisor");
+			await live.waitForIdle();
+			await yielded;
+
+			expect(calls).toBe(2);
+			expect(waitSpy).not.toHaveBeenCalled();
+			expect(applied).toEqual([{ to: fallbackSelector, role: "advisor" }]);
+			expect(advisorAgent.state.model.id).toBe(fallbackModel.id);
+			expect(advisorAgent.state.model.id).not.toBe(advisorModel.id);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({
+				status: "running",
+				backlog: 0,
+			});
+		} finally {
+			await live.dispose();
+			auth.close();
+		}
 	});
 
 	it.each([
