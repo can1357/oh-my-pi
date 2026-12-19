@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { mockFetch } from "../helpers/fetch-mock";
+import { rejectionOf } from "../helpers/rejection";
 
 function createSession(testDir: string, request: Parameters<typeof mockFetch>[0]): ToolSession {
 	const sessionFile = path.join(testDir, "session.jsonl");
@@ -122,6 +123,18 @@ describe("search tools with external URL paths", () => {
 				paths: ["https://example.com/snippet.ts"],
 			}),
 		).rejects.toThrow("Cannot rewrite external URL");
+	});
+
+	it("ast_grep distinguishes a failed URL from an empty source file", async () => {
+		const { tool } = await toolWith("ast_grep", "https://example.com/empty.ts", "");
+		const missing = "https://example.com/missing.ts?token=private-marker:raw";
+		const error = await rejectionOf(tool.execute("missing", { pat: "needle", path: missing }));
+		expect(error).toBeInstanceOf(Error);
+		expect(String(error)).toContain("missing.ts:raw");
+		expect(String(error)).toContain("HTTP 404");
+		expect(String(error)).not.toContain("private-marker");
+		const empty = await tool.execute("empty", { pat: "needle", path: "https://example.com/empty.ts" });
+		expect(resultText(empty)).toContain("No matches found");
 	});
 
 	it("ast_grep materializes URL content with the source extension", async () => {
