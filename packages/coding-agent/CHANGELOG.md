@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `omp://` guidance points at the upstream source for the running version instead of leaving agents to read the compiled binary ([#23365](https://github.com/can1357/oh-my-pi/issues/23365), [#23469](https://github.com/can1357/oh-my-pi/pull/23469) by [@azharpratama](https://github.com/azharpratama)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
