@@ -788,8 +788,10 @@ export interface CompiledProvider {
 	allowUnauthenticated?: boolean;
 	/** OpenAI-compatible usage.cost is the full USD charge, or excludes upstream BYOK spend. */
 	reportedCost?: "total" | "credits";
-	/** Successful runtime discovery replaces bundled provider models instead of merging. */
+	/** Successful runtime discovery replaces bundled chat models instead of merging. */
 	dynamicModelsAuthoritative?: boolean;
+	/** The roster also covers non-chat runners, so unlisted runners are unavailable. */
+	dynamicRunnersAuthoritative?: boolean;
 	/** Generator backfills never copy reasoning/input/limits from same-id rows on other hosts. */
 	skipCrossProviderReferenceFills?: boolean;
 	/** Runtime discovery keeps a bundled row's display name instead of the live one. */

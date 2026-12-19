@@ -19990,7 +19990,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its window or pass speeds changed, fold
+	 * active selector post-discovery and, when its window, price class or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -20022,7 +20022,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: speedsChanged
 				? { ...current, serviceTiers: [] }
 				: undefined;
-		if (!refreshed || (!speedsChanged && refreshed.contextWindow === current.contextWindow)) return;
+		if (!refreshed) return;
+		if (
+			!speedsChanged &&
+			refreshed.contextWindow === current.contextWindow &&
+			refreshed.pricingStatus === current.pricingStatus
+		) {
+			return;
+		}
 		this.agent.setModel(refreshed);
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;
