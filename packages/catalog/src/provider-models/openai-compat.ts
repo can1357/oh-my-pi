@@ -33,6 +33,8 @@ import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
 import {
+	INPUT_MODALITIES,
+	type InputModality,
 	KIND_API_KINDS,
 	MODEL_KINDS,
 	SAMPLING_PARAMETER_NAMES,
@@ -48,6 +50,7 @@ import {
 	runnerApiKind,
 } from "../types";
 import { discoveryFetch, isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
+import { ollamaInputModalitiesFromCapabilities } from "./ollama";
 import { ALIBABA_TOKEN_PLAN_BASE_URL, parseAlibabaTokenPlanCredential } from "../wire/alibaba-token-plan";
 import { parseOtariCredential } from "../wire/otari";
 import { normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
@@ -134,8 +137,13 @@ function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+function toInputCapabilities(value: unknown): InputModality[] {
+	if (!Array.isArray(value)) return ["text"];
+	const present = new Set(
+		value.filter((entry): entry is string => typeof entry === "string").map(s => s.toLowerCase()),
+	);
+	const input = INPUT_MODALITIES.filter(modality => present.has(modality));
+	return input.length > 0 ? input : ["text"];
 }
 
 /**
@@ -594,7 +602,7 @@ interface OllamaResolvedMetadata {
 	maxTokens: number;
 	capabilities?: string[];
 	reasoning?: boolean;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 }
 
 /** Native `/api/show` context and capability metadata; `undefined` when the endpoint is unavailable. */
@@ -627,7 +635,7 @@ async function fetchOllamaShowMetadata(
 			maxTokens: contextWindow ? OLLAMA_DEFAULT_MAX_TOKENS : undefined,
 			capabilities,
 			reasoning: capabilities?.includes("thinking"),
-			input: capabilities && (capabilities.includes("vision") ? ["text", "image"] : ["text"]),
+			input: ollamaInputModalitiesFromCapabilities(payload.capabilities),
 		};
 	} catch {
 		return undefined;
@@ -1282,8 +1290,8 @@ export function deepinfraModelManagerOptions(config?: ProviderConfig): ModelMana
 	return {
 		providerId: "deepinfra",
 		dynamicModelsAuthoritative: true,
-		// `vision`/`vlm` tags are the whole truth for modality on this host.
-		dynamicInputAuthoritative: true,
+		// `vision`/`vlm` tags only report image support; preserve bundled audio/video modalities.
+		dynamicInputAuthoritative: ["image"],
 		fetchDynamicModels: () => fetchDeepinfraModels(baseUrl, references, apiKey, config?.fetch),
 	};
 }
@@ -1335,7 +1343,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image" | "audio")[] =
+	const input: InputModality[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -1384,8 +1392,8 @@ export function coralbricksModelManagerOptions(
 		skipPublishedEffortLadders: true,
 		dynamicModelsAuthoritative: true,
 		dynamicReasoningAuthoritative: true,
-		// `supports_image_input` is the whole truth for modality (unsupported content answers 400).
-		dynamicInputAuthoritative: true,
+		// `supports_image_input` only reports image support (unsupported images answer 400).
+		dynamicInputAuthoritative: ["image"],
 		// The live `pricing` block is the tariff; an explicit `0` must not revert to the bundle.
 		dynamicCostAuthoritative: true,
 		mapModel: mapCoralbricksModel,
@@ -2436,11 +2444,15 @@ export function fetchOpenRouterChatModels(
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
+			const modalitySummary =
+				typeof architecture?.modality === "string" ? architecture.modality.split("->")[0] : undefined;
+			// No modality metadata is no claim: keep the bundled reference's input (text-only without one),
+			// since the manager's audio/video authority would otherwise strip what the bundle declares.
+			const input: InputModality[] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
-				: String(architecture?.modality ?? "").includes("image")
-					? ["text", "image"]
-					: ["text"];
+				: modalitySummary
+					? toInputCapabilities(modalitySummary.split("+"))
+					: baseModel.input;
 			return {
 				...baseModel,
 				reasoning: params.includes("reasoning"),
@@ -2516,6 +2528,9 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 		cacheProviderId: resolveModelCacheProviderId("openrouter", { apiKey, baseUrl }),
 		// A keyed `/models` lists only guardrail-allowed models; bundled rows must not widen it.
 		dynamicModelsAuthoritative: true,
+		// Only the chat roster reports audio/video, so a live row may drop them. Image stays
+		// additive: decision listings fill in text-only input although bundled judges accept images.
+		dynamicInputAuthoritative: ["audio", "video"],
 		fetchDynamicModels: async () => {
 			const [chatModels, ...listings] = await Promise.all([
 				fetchOpenRouterChatModels({ baseUrl, apiKey, fetch: config?.fetch }),
@@ -2869,7 +2884,7 @@ export function kimiCodeModelManagerOptions(
 
 /** Native LM Studio metadata keyed by model id from `/api/v0/models` and `/api/v1/models`. */
 export interface LmStudioNativeModelMetadata {
-	input: ("text" | "image")[];
+	input: InputModality[];
 	contextWindow?: number;
 	/** A decision model: answers on `/v1/decisions` and rejects chat completions. */
 	decision?: true;
@@ -2881,7 +2896,7 @@ function getLmStudioModelType(entry: Record<string, unknown>): string {
 	return typeof entry.type === "string" ? entry.type.toLowerCase() : "";
 }
 
-function getLmStudioNativeInput(entry: Record<string, unknown>): ("text" | "image")[] {
+function getLmStudioNativeInput(entry: Record<string, unknown>): InputModality[] {
 	const modelType = getLmStudioModelType(entry);
 	// A decision model that reads images reports it via `has_vision_adapter`, not its type.
 	if (modelType === "decision") {
@@ -2890,8 +2905,11 @@ function getLmStudioNativeInput(entry: Record<string, unknown>): ("text" | "imag
 	const capabilities = Array.isArray(entry.capabilities)
 		? entry.capabilities.flatMap(item => (typeof item === "string" ? [item.toLowerCase()] : []))
 		: [];
-	const supportsImage = modelType === "vlm" || capabilities.includes("vision") || capabilities.includes("image");
-	return supportsImage ? ["text", "image"] : ["text"];
+	const input: InputModality[] = ["text"];
+	if (modelType === "vlm" || capabilities.includes("vision") || capabilities.includes("image")) input.push("image");
+	if (capabilities.includes("audio")) input.push("audio");
+	if (capabilities.includes("video")) input.push("video");
+	return input;
 }
 
 /** Decision models from the v1 listing (v0 predates them), keyed by model key and loaded instance ids. */
@@ -3147,6 +3165,9 @@ export function basetenModelManagerOptions(config?: ProviderConfig): ModelManage
 		defaultBaseUrl: "https://inference.baseten.co/v1",
 		config,
 		dynamicModelsAuthoritative: true,
+		// A reported `input_modalities` list is the deployment's whole truth; without one the
+		// mapper already falls back to the bundled reference, so authority never loses data.
+		dynamicInputAuthoritative: true,
 		requireApiKey: true,
 		dropCachedModelIdsOnStaticMismatch: BASETEN_CACHE_MIGRATION_MODEL_IDS,
 		mapModel: (entry, defaults, reference) => {
@@ -3160,13 +3181,13 @@ export function basetenModelManagerOptions(config?: ProviderConfig): ModelManage
 				isGlmReasoningIdentity("baseten", defaults.id, "5.2") ||
 				defaults.id === "openai/gpt-oss-120b" ||
 				isDeepseekV4Generation("baseten", defaults.id);
-			const vision = modalities.includes("image") || (reference?.input.includes("image") ?? false);
+			const input = modalities.length > 0 ? toInputCapabilities(modalities) : (reference?.input ?? ["text"]);
 			return {
 				...mapWithBundledReference(entry, defaults, reference),
 				reasoning:
 					isSupportedBasetenReasoningModel &&
 					(features.includes("reasoning") || features.includes("reasoning_effort")),
-				input: vision ? ["text", "image"] : ["text"],
+				input,
 				cost: {
 					input: toPositiveNumber(pricing.prompt, 0) * 1_000_000,
 					output: toPositiveNumber(pricing.completion, 0) * 1_000_000,
@@ -3591,7 +3612,8 @@ export function refuselessModelManagerOptions(
 		requireApiKey: true,
 		dynamicModelsAuthoritative: true,
 		dynamicReasoningAuthoritative: true,
-		dynamicInputAuthoritative: true,
+		// `entry.vision` only reports image support; preserve bundled audio/video modalities.
+		dynamicInputAuthoritative: ["image"],
 		cacheProviderId: resolveModelCacheProviderId("refuseless", {
 			apiKey: config?.apiKey,
 			baseUrl: config?.baseUrl,
@@ -4816,7 +4838,9 @@ function mapCopilotModel(
 			? ["text", "image"]
 			: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
 				? ["text"]
-				: (reference?.input ?? defaults.input);
+				: (reference?.input ?? defaults.input).includes("image")
+					? ["text", "image"]
+					: ["text"];
 	const adaptiveThinking = toBoolean(supports.adaptive_thinking);
 	const maxThinkingBudget = toNumber(supports.max_thinking_budget);
 	const discoveredEfforts = parseWireEfforts(supports.reasoning_effort);
@@ -4952,7 +4976,7 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 		providerId: "github-copilot",
 		cacheProviderId: resolveModelCacheProviderId("github-copilot", { apiKey: rawApiKey, baseUrl }),
 		dynamicModelsAuthoritative: providerEntry("github-copilot")?.dynamicModelsAuthoritative === true,
-		// Discovery pre-applies the image fallback for omitted `supports.vision`.
+		// Copilot's proxy carries text and vision only (`supports.vision`), never native audio/video.
 		dynamicInputAuthoritative: true,
 		dropCachedModelIdsOnStaticMismatch: COPILOT_CACHE_INVALIDATED_MODEL_IDS,
 		// Wire identity constants, not credentials: lets the cache restore headers for unbundled ids.
