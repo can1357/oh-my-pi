@@ -1115,8 +1115,9 @@ fn run_pty_sync(
 	};
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before openpty: {err}")))?;
-	let spawn_failed =
-		|err: std::io::Error| Error::from_reason(format!("Failed to spawn PTY command: {err}"));
+	let spawn_failed = |err: std::io::Error| {
+		Error::from_reason(format!("Failed to spawn PTY command {program:?}: {err}"))
+	};
 
 	#[cfg(unix)]
 	let (master, mut child) = {
