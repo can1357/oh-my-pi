@@ -326,7 +326,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			pattern: RUNTIME,
 			parent: RUNTIME_FALLBACK,
 			values: { disabledProviders: ["runtime-provider"] },
-			message: `Model "${RUNTIME}" not found`,
+			// The notice names the disabled provider, as the launch does for the same selector.
+			message: `Provider "runtime-provider" is disabled. Remove "runtime-provider" from disabledProviders to use "${RUNTIME}".`,
 		},
 		{
 			name: "uses the configured default fallback before an arbitrary authenticated model",

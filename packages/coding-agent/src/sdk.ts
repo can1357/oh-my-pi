@@ -3829,6 +3829,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+			/** The refusal of a selector every model of which is on a disabled provider, as `resolveCliModel` words it. */
+			let disabledRefusal: string | undefined;
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
@@ -3839,6 +3841,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						settings,
 						preferences: matchPreferences,
 					});
+					// Every model the selector names is on a disabled provider. main.ts refuses such a selector at launch,
+					// but one reaches this point unrefused when its provider registers after the launch (an extension), or
+					// when no launch resolved it (a task spawn's or an SDK caller's `modelPattern`, models.yml providers
+					// included). `resolveCliModel` has already tried every enabled match, so the selector names nothing more
+					// to try: read as a plain pattern, a role's bare name would substring-match another provider's id
+					// (`review` in a `…-preview-…` id). The role's chain does not serve it either, as at launch. The notice
+					// below names the provider; a subagent still runs on its parent's model (`modelPatternParentFallback`).
+					if (resolved.disabledProvider !== undefined) {
+						disabledRefusal ??= resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
+						return [];
+					}
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
 						const primaryPatterns: Array<{
 							pattern: string;
@@ -4082,7 +4095,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// hint `resolveCliModel` gives before the selector was deferred here.
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
-				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				// A selector whose models are all on disabled providers names the provider, as main.ts does at launch.
+				modelFallbackMessage = disabledRefusal ?? `Model ${requested} not found${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
 				const parentFallback = options.modelPatternParentFallback
@@ -4093,7 +4107,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
 					void prewarmModelConnection(parentFallback.model);
-					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
+					// The disabled-provider refusal ends its sentence; the not-found message does not.
+					modelFallbackMessage = `${modelFallbackMessage.replace(/\.$/, "")}. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
 				}
 			}
 		}
