@@ -1799,6 +1799,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * dropped by the ACP host).
 	 */
 	#clientPromptInFlightCount = 0;
+	/**
+	 * Raised when a client prompt's own run claims the agent; cleared when the
+	 * client bracket drains. A run streaming while this is set counts as
+	 * client-owned (retries and continuations inside the bracket stay steerable).
+	 */
+	#clientRunClaimed = false;
 	/** Dialogs open and waiting for the user's answer; while any is, the computer turn is ended. */
 	#userWaitCount = 0;
 	/** Whether the open dialogs ended a prompt's computer turn, which goes on once they settle. */
@@ -2679,6 +2685,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
+		this.#clientRunClaimed = false;
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
@@ -10073,7 +10080,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether Spotlight compaction may run for this session (policy allows
+	 * Whether Spotlight compaction may run for this session (`spotlight.experiment.enabled`, policy allows
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
 	 */
 	isSpotlightCompactionAvailable(): boolean {
@@ -11249,6 +11256,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// refuse (keeping their content) instead of admitting after
 				// settle, mirroring #resetInFlight's wake.
 				if (this.#clientPromptInFlightCount === 0) {
+					this.#clientRunClaimed = false;
 					this.#wakeDispatchLiveWaiters();
 				}
 			}
@@ -11663,6 +11671,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				followUpBatch: followUps,
+				clientOwned: true,
 				images: normalizedImages,
 				prependMessages:
 					preludeMessages.length > 0 || keywordNotices.length > 0 || attachmentSourceNotices.length > 0
@@ -12183,6 +12192,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
+			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
+			clientOwned?: boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -12495,11 +12506,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when THIS
-					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run) — wake steers parked on
-					// the dispatch so they admit into the run they targeted.
-					this.#wakeDispatchLiveWaiters();
+					// first await: this callback fires exactly when this run
+					// goes live (never on a busy-retry that waits behind an
+					// autonomous run). A client prompt's claim wakes steers
+					// parked on the dispatch so they admit into the run they
+					// targeted.
+					if (options?.clientOwned) {
+						this.#clientRunClaimed = true;
+						this.#wakeDispatchLiveWaiters();
+					}
 					options?.followUpBatch?.release();
 				});
 				await run;
@@ -12924,7 +12939,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// until the owning prompt goes live, then admit: the steer injects
 		// at the first batch boundary of the run it was meant for, and the
 		// ACP bridge answers `injected`.
-		if (!this.agent.state.isStreaming) {
+		if (!this.#clientRunIsLive()) {
 			for (;;) {
 				await this.#waitForPromptDispatchLive();
 				// The owning prompt settled without going live (setup
@@ -12932,7 +12947,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// keep the caller's content instead of injecting into a
 				// dead run.
 				if (this.#abortInProgress || this.#clientPromptInFlightCount === 0) return false;
-				if (this.agent.state.isStreaming) break;
+				if (this.#clientRunIsLive()) break;
 				// The client prompt is still dispatching behind an
 				// autonomous run (e.g. an IRC wake its busy-retry is
 				// waiting out) that has since ended: keep parking — only
@@ -13089,10 +13104,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// not-admitted so the caller (the ACP bridge) keeps its content for the
 		// host; the enqueue below is synchronous, so nothing interleaves
 		// between this check and the message landing on the queue.
-		if (
-			options?.requireActiveRun &&
-			(this.#abortInProgress || !this.isStreaming || this.#clientPromptInFlightCount === 0)
-		) {
+		if (options?.requireActiveRun && (this.#abortInProgress || !this.#clientRunIsLive())) {
 			return false;
 		}
 		if (mode === "aside") {
@@ -13292,6 +13304,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// settled between the caller's reads and this registration.
 		if (this.#clientPromptInFlightCount === 0) wake();
 		else await gate.promise;
+	}
+
+	/** A client prompt's run claimed the agent and is still streaming. */
+	#clientRunIsLive(): boolean {
+		return this.#clientRunClaimed && this.agent.state.isStreaming;
 	}
 
 	/** Resolve every parked dispatch-live waiter (streaming rose, or drained). */
@@ -17946,7 +17963,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const hasThinkingEntry = this.sessionManager.getBranch().some(entry => entry.type === "thinking_level_change");
+			const hasThinkingEntry = sessionContext.hasSavedThinkingEntry;
 			const hasServiceTierEntry = this.sessionManager
 				.getBranch()
 				.some(entry => entry.type === "service_tier_change");
@@ -17957,8 +17974,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// resumes in auto mode (reclassifying the next turn) instead of freezing at
 			// the last resolved level. Entries written before the `configured` field
 			// existed fall back to the concrete level (legacy pin-on-resume behavior).
-			// With no thinking entry, fall back to the global default so fresh sessions
-			// still classify their first turn.
+			// With no saved thinking entry (retry-fallback hops don't count), fall back
+			// to the global default so fresh sessions still classify their first turn.
 			const restoredConfigured = sessionContext.configuredThinkingLevel;
 			const restoredThinkingLevel: ConfiguredThinkingLevel | undefined =
 				hasThinkingEntry || (defaultThinkingLevel === AUTO_THINKING && sessionContext.thinkingLevel !== "off")
