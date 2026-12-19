@@ -3,9 +3,11 @@ import { resolveReplayByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -26,12 +28,8 @@ type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" 
 
 const TEXT_BLOCK_FRAMING_BYTES = 2;
 
-function replayTextBytes(blocks: readonly ContentBlock[]): number {
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + TEXT_BLOCK_FRAMING_BYTES;
-	}
-	return bytes;
+function replayTextBytes(block: ContentBlock): number {
+	return block.type === "text" ? Buffer.byteLength(block.text, "utf8") + TEXT_BLOCK_FRAMING_BYTES : 0;
 }
 
 /** Reserve one text block for the summary and the original framing of any following context notes. */
@@ -42,16 +40,27 @@ export function summaryReplayByteBudget(model: Model, notes?: readonly Message[]
 	if (notes) {
 		for (const note of notes) {
 			if (!isInputMessage(note)) throw new Error("Expected a user or developer note after handoff instructions");
-			budget -= replayTextBytes(inputBlocks(note));
+			for (const block of inputBlocks(note)) budget -= replayTextBytes(block);
 		}
 	}
 	return budget;
 }
 
-export class ReplayLimitError extends Error {
+export class ReplayTextLimitError extends Error {
+	static readonly classification = "Antigravity CLI conversation replay";
+
 	constructor(bytes: number, limit: number) {
 		super(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${limit}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${limit}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		);
+	}
+
+	static isRejection(message: AssistantMessage): boolean {
+		return (
+			message.api === "antigravity-acp" &&
+			message.errorStatus === undefined &&
+			message.errorClassificationMessage === ReplayTextLimitError.classification &&
+			AIError.isContextOverflow(message)
 		);
 	}
 }
@@ -237,8 +246,11 @@ export function replayPrompt(replay: readonly Message[], model: Model): ContentB
 	}
 	const limit = resolveReplayByteLimit(model);
 	if (limit !== undefined) {
-		const bytes = replayTextBytes(blocks);
-		if (bytes > limit) throw new ReplayLimitError(bytes, limit);
+		let bytes = 0;
+		for (const block of blocks) bytes += replayTextBytes(block);
+		if (bytes > limit) {
+			throw AIError.attach(new ReplayTextLimitError(bytes, limit), AIError.create(AIError.Flag.ContextOverflow));
+		}
 	}
 	return blocks;
 }

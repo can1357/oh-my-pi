@@ -33,6 +33,7 @@
  * entry lives at least until the renewal lapses and the warmer holds its own
  * refreshes off.
  */
+import { wireModelKey } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -156,11 +157,6 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
 			compat !== undefined && "supportsLongCacheRetention" in compat && compat.supportsLongCacheRetention === true
 		);
 	}
-	// Factory Droid resolves long retention per upstream at request time, so
-	// warming starts on the 5m tier and adopts 1h once a response reports it.
-	// A model declaring only a 1h lifetime (a long-only `promptCache` override)
-	// starts on 1h instead, and stops if a response reports a 5m write.
-	if (model.api === "factory-droid-agent") return model.promptCache?.short === undefined;
 	if (model.api === "bedrock-converse-stream") {
 		return (
 			compat !== undefined &&
@@ -511,6 +507,11 @@ export class CacheWarmer {
 	#run?: ActiveRun;
 	/** Entry the provider confirmed by reading or writing the prompt cache. */
 	#entry?: TrackedCacheEntry;
+	/**
+	 * The latest confirmed entry of every model this transcript sent, by {@link wireModelKey}: after
+	 * A → B → A, A's own entry still says whether A's prefix is cached, which B's newer one cannot.
+	 */
+	readonly #entries = new Map<string, TrackedCacheEntry>();
 	/** Entry the in-flight request will write, published only once its response confirms it. */
 	#pendingEntry?: TrackedCacheEntry;
 	#inactive: CacheWarmingStatus;
@@ -617,6 +618,12 @@ export class CacheWarmer {
 		return entry && this.#confirmed(entry, entry.change());
 	}
 
+	/** The newest entry a request to the model with {@link wireModelKey} `modelKey` confirmed, latest or not. */
+	confirmedEntryFor(modelKey: string): ConfirmedPromptCacheEntry | undefined {
+		const entry = this.#entries.get(modelKey);
+		return entry && this.#confirmed(entry, entry.change());
+	}
+
 	#confirmed(entry: TrackedCacheEntry, change: PromptCacheChange | undefined): ConfirmedPromptCacheEntry {
 		const heldUntil = keptAliveUntil(entry);
 		return {
@@ -717,7 +724,7 @@ export class CacheWarmer {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
 				pending.requestId = message.requestId;
-				this.#entry = pending;
+				this.#publish(pending);
 			} else if (
 				message.stopReason !== "error" &&
 				message.stopReason !== "aborted" &&
@@ -765,6 +772,7 @@ export class CacheWarmer {
 
 	cancel(): void {
 		this.#entry = undefined;
+		this.#entries.clear();
 		this.#pendingEntry = undefined;
 		this.#stop("inactive");
 	}
@@ -797,8 +805,13 @@ export class CacheWarmer {
 	#touch(run: ActiveRun, sentAt: number, usage: Usage): void {
 		run.entry.touchedAt = sentAt;
 		run.entry.promptTokens = promptTokensOf(usage);
-		this.#entry = run.entry;
+		this.#publish(run.entry);
 		if (this.#pendingEntry === run.entry) this.#pendingEntry = undefined;
+	}
+
+	#publish(entry: TrackedCacheEntry): void {
+		this.#entry = entry;
+		this.#entries.set(wireModelKey(entry.model), entry);
 	}
 
 	#clearRun(): void {

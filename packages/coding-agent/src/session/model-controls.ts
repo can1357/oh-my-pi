@@ -149,7 +149,8 @@ export interface ModelControlsHost {
 	reconcileHead(): Promise<void>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
 	clearActiveRetryFallback(): void;
-	clearInheritedProviderPromptCacheKey(): void;
+	/** Called before a thinking change lands; the next model call decides whether the inherited prompt-cache key still fits. */
+	notePromptShapeChanging(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
@@ -619,12 +620,10 @@ export class ModelControls {
 			);
 			const wasAuto = this.#autoThinking;
 			const previousLevel = this.#thinkingLevel;
+			if (!wasAuto) this.#host.notePromptShapeChanging();
 			this.#autoThinking = true;
 			this.#autoResolvedLevel = undefined;
 			this.#thinkingLevel = provisional;
-			if (!wasAuto) {
-				this.#host.clearInheritedProviderPromptCacheKey();
-			}
 			this.#applyThinkingLevelToAgent(provisional);
 			if (persist) {
 				cfgDefaultThinkingLevel.set(this.#host.settings, AUTO_THINKING);
@@ -638,6 +637,7 @@ export class ModelControls {
 		}
 
 		const wasAuto = this.#autoThinking;
+		if (wasAuto) this.#host.notePromptShapeChanging();
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
 		const model = this.#model;
@@ -649,12 +649,12 @@ export class ModelControls {
 		// auto resolved to medium, then the user pins medium): otherwise the latest
 		// session entry keeps `configured: "auto"` and resume re-enables auto.
 		const isChanging = wasAuto || effectiveLevel !== this.#thinkingLevel;
+		if (isChanging) this.#host.notePromptShapeChanging();
 
 		this.#thinkingLevel = effectiveLevel;
 		this.#applyThinkingLevelToAgent(effectiveLevel);
 
 		if (isChanging) {
-			this.#host.clearInheritedProviderPromptCacheKey();
 			this.#host.sessionManager.appendThinkingLevelChange(effectiveLevel, effectiveLevel);
 			if (persist && effectiveLevel !== undefined && effectiveLevel !== ThinkingLevel.Off) {
 				cfgDefaultThinkingLevel.set(this.#host.settings, effectiveLevel);

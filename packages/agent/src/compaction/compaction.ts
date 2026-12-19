@@ -30,7 +30,7 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
 	planTurn,
-	ReplayLimitError,
+	ReplayTextLimitError,
 	replayPrompt,
 	summaryReplayByteBudget,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
@@ -52,6 +52,7 @@ import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking"
 import { isRecord, logger, prompt, truncateUtf8Bytes, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { countContextOverrun } from "../output-budget";
+import { isExcludedFromContext } from "../message-context";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -477,11 +478,11 @@ export function resolveThresholdTokens(contextWindow: number, settings: Compacti
 // ============================================================================
 
 /**
- * Find valid cut points: indices of user, assistant, custom, or bashExecution messages.
+ * Find valid cut points: indices of context-visible user, assistant, custom, or execution messages.
  * Never cut at tool results (they must follow their tool call).
  * When we cut at an assistant message with tool calls, its tool results follow it
  * and will be kept.
- * BashExecutionMessage is treated like a user message (user-initiated context).
+ * BashExecutionMessage and PythonExecutionMessage are treated like user messages (user-initiated context).
  */
 function findValidCutPoints(entries: SessionEntry[], startIndex: number, endIndex: number): number[] {
 	const cutPoints: number[] = [];
@@ -489,9 +490,11 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 		const entry = entries[i];
 		switch (entry.type) {
 			case "message": {
+				if (isExcludedFromContext(entry.message)) break;
 				const role = entry.message.role as string;
 				switch (role) {
 					case "bashExecution":
+					case "pythonExecution":
 					case "hookMessage":
 					case "branchSummary":
 					case "compactionSummary":
@@ -522,8 +525,8 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 }
 
 /**
- * True for entries that begin a conversational turn (a user request, a
- * bash-execution card, a branch summary, or a custom user-role message).
+ * True for entries that begin a conversational turn (a user request, a shell or
+ * Python execution card, a branch summary, or a custom user-role message).
  * Compaction cut alignment, turn discovery, and the collapsed display
  * transcript's orphan-head trim all share this boundary definition.
  */
@@ -532,16 +535,17 @@ export function isTurnStartEntry(entry: SessionEntry): boolean {
 		return true;
 	}
 	if (entry.type === "message") {
+		if (isExcludedFromContext(entry.message)) return false;
 		const role = entry.message.role as string;
-		return role === "user" || role === "bashExecution";
+		return role === "user" || role === "bashExecution" || role === "pythonExecution";
 	}
 	return false;
 }
 
 /**
- * Find the user message (or bashExecution) that starts the turn containing the given entry index.
+ * Find the user message (or shell/Python execution) that starts the turn containing the given entry index.
  * Returns -1 if no turn start found before the index.
- * BashExecutionMessage is treated like a user message for turn boundaries.
+ * Execution messages are treated like user messages for turn boundaries.
  */
 export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
 	for (let i = entryIndex; i >= startIndex; i--) {
@@ -700,9 +704,9 @@ function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort |
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+	const error =
+		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -989,15 +993,17 @@ function summaryFrame(
 		bytes = byteBudget - Buffer.byteLength(CONVERSATION_OPEN + before + after);
 		if (summary) {
 			const room = bytes - MIN_HISTORY_BYTES;
+			const carry = room >= TRUNCATION_BYTES ? clampReplayText(summary, room) : summary;
+			const carryBytes = Buffer.byteLength(carry);
 			// A marker alone carries no information. Drop the wrapper and its update instructions too.
-			if (room <= TRUNCATION_BYTES && Buffer.byteLength(summary) > room) {
+			if (carryBytes > room || (carry === TRUNCATION_MARKER && carry !== summary)) {
 				summary = undefined;
 				before = CONVERSATION_CLOSE;
 				after = instructions(false);
 				bytes = byteBudget - Buffer.byteLength(CONVERSATION_OPEN + before + after);
 			} else {
-				summary = clampReplayText(summary, room);
-				bytes -= Buffer.byteLength(summary);
+				summary = carry;
+				bytes -= carryBytes;
 			}
 		}
 		if (bytes < MIN_HISTORY_BYTES) {
@@ -1022,15 +1028,21 @@ export async function generateSummary(
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
+	const byteBudget = options?.remoteEndpoint ? undefined : summaryReplayByteBudget(model);
+	const override =
+		options?.promptOverride && byteBudget !== undefined ? windowInstructions(options.promptOverride) : undefined;
 	return summarizeWindows(
 		llmMessages,
 		model,
 		maxTokens,
 		signal,
 		previousSummary,
-		options?.remoteEndpoint ? undefined : summaryReplayByteBudget(model),
+		byteBudget,
 		updating => {
-			let base = options?.promptOverride || (updating ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
+			let base =
+				override?.(updating) ||
+				options?.promptOverride ||
+				(updating ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
 			if (customInstructions) base += `\n\nAdditional focus: ${customInstructions}`;
 			return formatAdditionalContext(options?.extraContext) + base;
 		},
@@ -1057,32 +1069,39 @@ async function summarizeWindows(
 	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
 	let inputBudget = catalogBudget;
 	let messageTokens: number[] | undefined;
-	// A UTF-8 byte is also a conservative token upper bound. On ACP this avoids
-	// tokenizing each message just to fit a much smaller transport window.
-	function checkBudget(text: string, budget: number) {
-		if (!bounded) return tokenizer.checkTokenBudget(text, budget);
-		const tokens = Buffer.byteLength(text);
-		return { fits: tokens <= budget, tokens, exact: false };
-	}
-	function nextWindow(budgetTokens: number) {
+	let messageBytes: number[] | undefined;
+	function nextWindow(budgetTokens: number, budgetBytes: number) {
+		function checkBudget(text: string) {
+			if (bounded) {
+				const bytes = Buffer.byteLength(text);
+				if (bytes > budgetBytes || bytes <= budgetTokens) {
+					return { fits: bytes <= budgetBytes, tokens: bytes, exact: false };
+				}
+			}
+			return tokenizer.checkTokenBudget(text, budgetTokens);
+		}
 		// Most histories fit without a per-message sizing pass.
 		if (start === 0 && inputBudget === catalogBudget) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
-			const budget = checkBudget(text, budgetTokens);
+			const budget = checkBudget(text);
 			if (budget.fits || llmMessages.length <= 1)
 				return { text, budget, messages: llmMessages, end: llmMessages.length };
 		}
-		messageTokens ??= [];
+		// A byte is an upper bound on tokens. Count both only when the token window is tighter.
+		const tokenSizes = budgetTokens < budgetBytes ? (messageTokens ??= []) : undefined;
+		const byteSizes = bounded ? (messageBytes ??= []) : undefined;
 		let tokens = 0;
+		let bytes = 0;
 		let end = start;
 		while (end < llmMessages.length) {
-			let count = messageTokens[end];
-			if (count === undefined) {
+			if ((tokenSizes && tokenSizes[end] === undefined) || (byteSizes && byteSizes[end] === undefined)) {
 				const text = serializeConversationForSummary([llmMessages[end]], dialect, dropThinking);
-				count = messageTokens[end] = bounded ? Buffer.byteLength(text) : tokenizer.countTokens(text, "strict");
+				if (byteSizes) byteSizes[end] = Buffer.byteLength(text);
+				if (tokenSizes) tokenSizes[end] = tokenizer.countTokens(text, "strict");
 			}
-			if (end > start && tokens + count > budgetTokens) break;
-			tokens += count;
+			if (byteSizes) bytes += byteSizes[end]!;
+			if (tokenSizes) tokens += tokenSizes[end]!;
+			if (end > start && (bytes > budgetBytes || tokens > budgetTokens)) break;
 			end++;
 		}
 		// Separators can make the packed conversation larger than the sum of
@@ -1090,7 +1109,7 @@ async function summarizeWindows(
 		for (;;) {
 			const messages = llmMessages.slice(start, end);
 			const text = serializeConversationForSummary(messages, dialect, dropThinking);
-			const budget = checkBudget(text, budgetTokens);
+			const budget = checkBudget(text);
 			if (budget.fits || end <= start + 1) return { text, budget, messages, end };
 			end--;
 		}
@@ -1103,13 +1122,18 @@ async function summarizeWindows(
 		const frame = summaryFrame(instructions, carriedSummary, byteBudget);
 		const carriedTokens = frame.summary ? tokenizer.countTokens(frame.summary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
-		const windowBudget = Math.min(frame.bytes, budgetTokens);
-		const { text, budget, messages, end } = nextWindow(windowBudget);
-		const conversation = budget.fits
-			? text
-			: bounded
-				? clampReplayText(text, windowBudget)
-				: clampConversationToBudget(text, budgetTokens, budget.tokens);
+		const { text, budget, messages, end } = nextWindow(budgetTokens, frame.bytes);
+		let conversation = text;
+		if (!budget.fits) {
+			if (bounded) {
+				conversation = clampReplayText(text, frame.bytes);
+				if (budgetTokens < frame.bytes && !tokenizer.checkTokenBudget(conversation, budgetTokens).fits) {
+					conversation = clampReplayText(text, budgetTokens);
+				}
+			} else {
+				conversation = clampConversationToBudget(text, budgetTokens, budget.tokens);
+			}
+		}
 		try {
 			carriedSummary = await complete(CONVERSATION_OPEN + conversation + frame.suffix, messages);
 		} catch (error) {
@@ -1123,16 +1147,17 @@ async function summarizeWindows(
 			// cap must not spend a call per level of an imaginary ladder. The cheap
 			// fit path never counted this window, so pay for the exact size here —
 			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact
-				? budget.tokens
-				: tokenizer.countTokens(bounded ? conversation : text, "strict");
-			const sent = Math.min(budgetTokens, sentTokens);
+			const id = AIError.classify(error);
 			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
+				!AIError.is(id, AIError.Flag.ContextOverflow) ||
+				(bounded && (AIError.status(error) === 413 || AIError.is(id, AIError.Flag.PayloadRejected)))
 			) {
 				throw error;
 			}
+			const sentTokens =
+				budget.exact && conversation === text ? budget.tokens : tokenizer.countTokens(conversation, "strict");
+			const sent = Math.min(budgetTokens, sentTokens);
+			if (sent <= minSummaryInputTokens(model)) throw error;
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}
@@ -1226,17 +1251,16 @@ async function summarizeConversationWindow(
 		"compaction_summary",
 	);
 
-	// Providers report cancellation as a resolved message with partial output.
-	// It is no summary, and the next window would start on the same aborted signal.
+	return summaryText(response, "Summarization failed", signal);
+}
+
+function summaryText(response: AssistantMessage, failure: string, signal: AbortSignal | undefined): string {
+	// A cancelled request can resolve with partial text. Never carry it into the next window.
 	if (response.stopReason === "aborted") {
 		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
 	}
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Summarization failed"));
-	}
+	if (response.stopReason === "error") throw createSummarizationError(failure, response);
+	if (response.stopReason === "length") throw new Error(incompleteOutputError(failure));
 
 	return joinTextContent(response.content);
 }
@@ -1311,20 +1335,6 @@ function windowInstructions(instructions: string) {
 
 const HANDOFF_FAILURE = "Handoff generation failed";
 
-// The stream returns a formatted message, not the original exception. Verify the exact rejection
-// against the full transcript only after a failed restore, never on a successful checkpoint hit.
-function matchesFullReplayRejection(error: unknown, context: Context, model: Model): boolean {
-	if (!(error instanceof Error) || !error.message.startsWith(HANDOFF_FAILURE) || AIError.status(error) !== undefined) {
-		return false;
-	}
-	try {
-		replayPrompt(context.messages, model);
-	} catch (rejection) {
-		return rejection instanceof ReplayLimitError && error.message === `${HANDOFF_FAILURE}: ${rejection.message}`;
-	}
-	return false;
-}
-
 /**
  * Run the handoff oneshot against a fully-built provider {@link Context}.
  *
@@ -1343,21 +1353,22 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
-	if (resolveReplayByteLimit(model) === undefined) return completeHandoff(context, model, options);
+	const signal = options.streamOptions.signal;
+	if (resolveReplayByteLimit(model) === undefined) {
+		return summaryText(await requestHandoff(context, model, options), HANDOFF_FAILURE, signal);
+	}
 
 	// A matching checkpoint may still fail to fork or load. In that case the
 	// host encodes the entire transcript, not just the tail measured here.
 	const plan = planTurn(context.messages, undefined);
 	try {
 		replayPrompt(plan.kind === "restore" ? plan.replay : context.messages, model);
-		return await completeHandoff(context, model, options);
-	} catch (error) {
-		if (
-			!(error instanceof ReplayLimitError) &&
-			!(plan.kind === "restore" && matchesFullReplayRejection(error, context, model))
-		) {
-			throw error;
+		const response = await requestHandoff(context, model, options);
+		if (plan.kind !== "restore" || response.stopReason !== "error" || !ReplayTextLimitError.isRejection(response)) {
+			return summaryText(response, HANDOFF_FAILURE, signal);
 		}
+	} catch (error) {
+		if (!(error instanceof ReplayTextLimitError)) throw error;
 	}
 
 	// Direct callers append the prompt last. Session hooks can add notes after the marked prompt.
@@ -1372,18 +1383,23 @@ export async function generateHandoffFromContext(
 		context.messages.slice(0, index),
 		model,
 		MAX_SUMMARY_TOKENS,
-		options.streamOptions.signal,
+		signal,
 		undefined,
 		summaryReplayByteBudget(model, notes),
 		windowInstructions(instructions),
-		(text, messages) => {
+		async (text, messages) => {
 			const content = [{ type: "text" as const, text }, ...messageImageBlocks(messages), ...images];
-			return completeHandoff({ ...context, messages: [{ ...handoff, content }, ...notes] }, model, options);
+			const request = { ...context, messages: [{ ...handoff, content }, ...notes] };
+			return summaryText(await requestHandoff(request, model, options), HANDOFF_FAILURE, signal);
 		},
 	);
 }
 
-async function completeHandoff(context: Context, model: Model, options: HandoffFromContextOptions): Promise<string> {
+async function requestHandoff(
+	context: Context,
+	model: Model,
+	options: HandoffFromContextOptions,
+): Promise<AssistantMessage> {
 	const overrun = countContextOverrun(context, model, new Tokenizer(model));
 	if (overrun !== undefined) {
 		throw new Error(
@@ -1416,14 +1432,7 @@ async function completeHandoff(context: Context, model: Model, options: HandoffF
 		);
 	}
 
-	if (response.stopReason === "error") {
-		throw createSummarizationError(HANDOFF_FAILURE, response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError(HANDOFF_FAILURE));
-	}
-
-	return joinTextContent(response.content);
+	return response;
 }
 
 export async function generateHandoff(
@@ -2843,12 +2852,5 @@ async function completeTurnPrefix(
 		"compaction_turn_prefix",
 	);
 
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
-	}
-
-	return joinTextContent(response.content);
+	return summaryText(response, "Turn prefix summarization failed", signal);
 }

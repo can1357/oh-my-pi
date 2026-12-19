@@ -28,7 +28,8 @@ import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { prompt, TempDir } from "@oh-my-pi/pi-utils";
+import compactionWindowUpdatePrompt from "../src/compaction/prompts/compaction-window-update.md" with { type: "text" };
 import { makePreparation, textReply, userMessage } from "./helpers/tagent2";
 
 const model = getBundledModel("antigravity-cli", "claude-opus-5-5");
@@ -98,6 +99,7 @@ describe("Antigravity CLI compaction replay", () => {
 			expect(prompts[0]).toContain("first:");
 			expect(prompts[1]).toContain("second:");
 			expect(prompts[1]).toContain("decisions");
+			expect(prompts[1]).toMatch(/merge .*<previous-summary>/i);
 			for (const prompt of prompts) expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(budget);
 			const handoff = await generateHandoffFromContext(
 				{
@@ -157,6 +159,24 @@ describe("Antigravity CLI compaction replay", () => {
 		expect(result).toBe(carry);
 	});
 
+	test("does not clip a message that fits both the token and replay budgets", async () => {
+		const text = `${" work".repeat(8_000)} end of message`;
+		const result = await generateSummary(
+			[userMessage(text)],
+			{ ...model, contextWindow: 40_000 },
+			16_384,
+			"key",
+			undefined,
+			undefined,
+			undefined,
+			{
+				completeImpl: async (_, context) =>
+					textReply(replay(context).includes("end of message") ? "complete" : "missing tail"),
+			},
+		);
+		expect(result).toBe("complete");
+	});
+
 	test("clips an oversized Unicode paste at a code point without losing the next message", async () => {
 		const prompts: string[] = [];
 		await generateSummary(
@@ -202,38 +222,39 @@ describe("Antigravity CLI compaction replay", () => {
 		expect(result).toBe("combined");
 	});
 
-	test.each([
-		[1041, false],
-		[1042, true],
-	] as const)("fits fresh input when window two leaves %i bytes before carry", async (available, retainsCarry) => {
-		const wrappers = "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
-		const instructions = "x".repeat(byteBudget - Buffer.byteLength(wrappers) - available);
-		const prompts: string[] = [];
-		await generateSummary(
-			[userMessage("a".repeat(1200)), userMessage("second window")],
-			model,
-			16_384,
-			"key",
-			undefined,
-			undefined,
-			undefined,
-			{
-				promptOverride: instructions,
-				completeImpl: async (_, context) => {
-					prompts.push(replay(context));
-					return textReply("notes".repeat(100));
+	test.each(Array.from({ length: 19 }, (_, i) => 1024 + i))(
+		"fits fresh input when window two leaves %i bytes before carry",
+		async available => {
+			const wrappers = "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
+			const update = prompt.render(compactionWindowUpdatePrompt, { instructions: "x" });
+			const instructions = "x".repeat(byteBudget - Buffer.byteLength(wrappers + update) + 1 - available);
+			const prompts: string[] = [];
+			await generateSummary(
+				[userMessage("a".repeat(1800)), userMessage("second window")],
+				model,
+				16_384,
+				"key",
+				undefined,
+				undefined,
+				undefined,
+				{
+					promptOverride: instructions,
+					completeImpl: async (_, context) => {
+						prompts.push(replay(context));
+						return textReply("notes".repeat(100));
+					},
 				},
-			},
-		);
-		expect(prompts[1]).toContain("second window");
-		if (retainsCarry) {
-			expect(prompts[1]).toMatch(/<previous-summary>\s*n\s+.*truncated/);
-		} else {
-			expect(prompts[1]).not.toContain("<previous-summary>");
-		}
-		expect(prompts[1]).toContain(instructions);
-		expect(Buffer.byteLength(prompts[1]!)).toBeLessThanOrEqual(byteBudget);
-	});
+			);
+			expect(prompts[1]).toContain("second window");
+			if (available === 1042) {
+				expect(prompts[1]).toMatch(/<previous-summary>\s*n\s+.*truncated/);
+			} else {
+				expect(prompts[1]).not.toContain("<previous-summary>");
+			}
+			expect(prompts[1]).toContain(instructions);
+			expect(Buffer.byteLength(prompts[1]!)).toBeLessThanOrEqual(byteBudget);
+		},
+	);
 
 	test("rejects irreducible instructions before sending a partial request", async () => {
 		let attempts = 0;
@@ -286,6 +307,20 @@ describe("Antigravity CLI compaction replay", () => {
 		expect(result.shortSummary).toContain("display notes");
 	});
 
+	test("does not accept partial output from a cancelled split prefix", async () => {
+		const preparation = makePreparation({
+			isSplitTurn: true,
+			messagesToSummarize: [],
+			turnPrefixMessages: [userMessage("first"), userMessage("second")],
+		});
+		await expect(
+			compact(preparation, model, "key", undefined, undefined, {
+				completeImpl: async (_, _context, options) =>
+					options.disableReasoning ? textReply("display") : textReply("partial", "aborted"),
+			}),
+		).rejects.toThrow(/aborted/i);
+	});
+
 	test("keeps a restorable handoff intact when only the full transcript exceeds the limit", async () => {
 		await using dir = await TempDir.create();
 		const context = await savedHandoff(dir.path());
@@ -303,26 +338,53 @@ describe("Antigravity CLI compaction replay", () => {
 		expect(result).toContain("Use checkpoint");
 	});
 
-	test("preserves an upstream 413 even when it echoes the local replay diagnostic", async () => {
-		await using saved = await TempDir.create();
-		const context = await savedHandoff(saved.path());
-		let attempts = 0;
-		const result = generateHandoffFromContext(context, model, {
+	test("folds an oversized checkpoint suffix before dispatch", async () => {
+		await using dir = await TempDir.create();
+		const context = await savedHandoff(dir.path());
+		context.messages.splice(-1, 0, { role: "user", content: "suffix:" + "界".repeat(50_000), timestamp: 2 });
+		const sent: string[] = [];
+		await generateHandoffFromContext(context, model, {
 			streamOptions: { apiKey: "key" },
 			completeImpl: async (_, request) => {
-				attempts++;
-				try {
-					replayPrompt(request.messages, model);
-				} catch (error) {
-					const failure = await finalize(error);
-					return { ...textReply("", "error"), errorMessage: failure.message, errorStatus: 413 };
-				}
-				return textReply("unexpected retry");
+				sent.push(replay(request));
+				return textReply("folded progress");
 			},
 		});
-		await expect(result).rejects.toMatchObject({ status: 413 });
-		expect(attempts).toBe(1);
+		expect(sent.at(-1)).toContain("suffix:");
+		expect(sent.at(-1)).toContain("keep paths");
+		expect(sent.at(-1)).toContain("folded progress");
 	});
+
+	test.each([413, undefined])(
+		"preserves an upstream failure that echoes the local replay diagnostic (status %s)",
+		async status => {
+			await using saved = await TempDir.create();
+			const context = await savedHandoff(saved.path());
+			let attempts = 0;
+			const result = generateHandoffFromContext(context, model, {
+				streamOptions: { apiKey: "key" },
+				completeImpl: async (_, request) => {
+					attempts++;
+					try {
+						replayPrompt(request.messages, model);
+					} catch (error) {
+						const failure = await finalize(error);
+						return {
+							...textReply("", "error"),
+							api: model.api,
+							errorId: failure.id,
+							errorMessage: failure.message,
+							errorStatus: status,
+						};
+					}
+					return textReply("unexpected retry");
+				},
+			});
+			if (status === undefined) await expect(result).rejects.toThrow(/replay/);
+			else await expect(result).rejects.toMatchObject({ status });
+			expect(attempts).toBe(1);
+		},
+	);
 
 	test("does not retry a checkpoint failure without a replay-size rejection", async () => {
 		await using saved = await TempDir.create();
@@ -481,6 +543,31 @@ describe("Antigravity CLI compaction replay", () => {
 			expect(windows[1]).toContain("earlier decisions");
 		},
 	);
+
+	test("rejects notes that leave no room for the handoff before dispatch", async () => {
+		const handoff = { role: "user" as const, content: renderHandoffPrompt("keep file paths"), timestamp: 2 };
+		markSideRequestStart(handoff);
+		let attempts = 0;
+		const result = generateHandoffFromContext(
+			{
+				messages: [
+					{ role: "user", content: "history", timestamp: 1 },
+					handoff,
+					{ role: "developer", content: "x".repeat(byteBudget), timestamp: 3 },
+				],
+			},
+			model,
+			{
+				streamOptions: { apiKey: "key" },
+				completeImpl: async () => {
+					attempts++;
+					return textReply("unreachable");
+				},
+			},
+		);
+		await expect(result).rejects.toThrow(/instructions/);
+		expect(attempts).toBe(0);
+	});
 
 	test("folds an oversized handoff without dropping its trailing request", async () => {
 		const context: Context = {

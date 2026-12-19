@@ -1700,13 +1700,33 @@ export const cfgPasteLargeMenuThreshold = register({
 		group: "Input",
 		label: "Large Paste Menu",
 		description:
-			"When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a chip).",
+			"When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a chip); pastes over paste.autoFileThreshold lines skip the menu and save to a local:// file.",
 		options: [
 			{ value: "0", label: "Off" },
 			{ value: "100", label: "100 lines" },
 			{ value: "250", label: "250 lines" },
 			{ value: "500", label: "500 lines" },
 			{ value: "1000", label: "1000 lines" },
+		],
+	},
+});
+
+export const cfgPasteAutoFileThreshold = register({
+	id: "paste.autoFileThreshold",
+	type: "number",
+	default: 2000,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Auto-file Large Pastes",
+		description:
+			"Pastes over this many lines skip the large-paste menu and save straight to a local:// file. 0 disables auto-saving.",
+		options: [
+			{ value: "0", label: "Never" },
+			{ value: "500", label: "500 lines" },
+			{ value: "1000", label: "1000 lines" },
+			{ value: "2000", label: "2000 lines" },
+			{ value: "5000", label: "5000 lines" },
 		],
 	},
 });
