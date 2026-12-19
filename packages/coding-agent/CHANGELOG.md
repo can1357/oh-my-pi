@@ -4,7 +4,7 @@
 
 ### Added
 
-- Use `/seppuku` (🗡️) to have the agent apologize for a serious mistake, record a concrete vow in `~/.seppuku`, and compose a jisei. Adapted from [seppuku](https://github.com/deeflect/seppuku) by Dmitry (Dee) Kargaev.
+- Use `/seppuku` (🗡️) to have the agent apologize for a serious mistake, record a concrete vow in `~/.seppuku`, and compose a jisei. Adapted from [seppuku](https://github.com/deeflect/seppuku) by Dmitry (Dee) Kargaev ([#23463](https://github.com/can1357/oh-my-pi/pull/23463) by [@dpdanpittman](https://github.com/dpdanpittman)).
 
 ## [19.6.1] - 2026-12-14
 
