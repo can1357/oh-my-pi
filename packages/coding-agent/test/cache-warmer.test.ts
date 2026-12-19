@@ -464,6 +464,12 @@ describe("cache warmer lifecycle", () => {
 			[model, { ...makeMessage(usage), model: "another-model" }],
 			[model, makeMessage(makeUsage({ cacheRead: PROMPT_TOKENS }, 0.01))],
 			[model, makeMessage({ ...usage, credits: { committedCost: 1 } })],
+			[model, makeMessage({ ...usage, tokensMissing: true })],
+			[model, makeMessage({ ...usage, aiuMissing: true })],
+			[model, makeMessage({ ...usage, aiu: { nano: 1 } })],
+			[model, makeMessage({ ...usage, premiumRequests: 1 })],
+			[model, makeMessage({ ...usage, credits: { cost: 1 } })],
+			[model, makeMessage({ ...usage, credits: { acuCost: 1 } })],
 			[makeModel({ cost: FREE.cost }), makeMessage(usage)],
 		] as const) {
 			const h = harness();
@@ -767,6 +773,21 @@ describe("cache warmer lifecycle", () => {
 		expect(h.warmer.cacheEntry?.touchedAt).toBe(sentAt);
 		// The request's own payload hook still runs.
 		expect(payloads).toEqual([{}]);
+	});
+
+	test("free-token decisions expose expectedReuseTokens to extensions", async () => {
+		let observed: number | undefined;
+		const h = harness({
+			decide: event => {
+				observed = event.expectedReuseTokens;
+				return Promise.resolve("warm");
+			},
+		});
+		start(h, {}, makeModel(FREE));
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheRead: 4_096 })));
+		await advance(SHORT_DELAY_MS);
+		expect(observed).toBe(4_096);
+		expect(h.replays).toHaveLength(1);
 	});
 
 	test("extensions can stop a refresh and force one past the threshold", async () => {
