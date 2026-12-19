@@ -26,6 +26,10 @@
 - Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
 - Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
 
+### Fixed
+
+- Remote Compaction V2 now counts retained text with the model's tokenizer so Chinese and other token-dense messages no longer exceed the retention budget ([#22941](https://github.com/can1357/oh-my-pi/pull/22941) by [@xiyihan0](https://github.com/xiyihan0)).
+
 ## [19.6.1] - 2026-12-14
 
 ### Fixed
