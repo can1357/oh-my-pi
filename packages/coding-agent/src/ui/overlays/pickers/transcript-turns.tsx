@@ -23,7 +23,7 @@ import { AssistantMessageBlock } from "../../transcript/messages/assistant-messa
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
-import { jobFrameResult, type JobResultData } from "../../../session/transcript/tool-execution";
+import { jobFrameResult, type JobResultLookup } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
 /** What ^O expands. */
@@ -35,7 +35,7 @@ interface Expandable {
 function TurnBlocks(props: {
 	readonly messages: readonly AgentMessage[];
 	/** The last frames of jobs that settled after their calls returned, by call id: they supersede those results. */
-	readonly jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	readonly jobResults: JobResultLookup | undefined;
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
@@ -103,10 +103,10 @@ export class TurnViews {
 	readonly #views = new Map<string, Accessor<readonly UiNode[]>>();
 	readonly #expanded = signal(false);
 	readonly #expandables: Expandable[] = [];
-	readonly #jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	readonly #jobResults: JobResultLookup | undefined;
 
-	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's entries). */
-	constructor(jobResults?: ReadonlyMap<string, JobResultData>) {
+	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` or `lazyJobResults`). */
+	constructor(jobResults?: JobResultLookup) {
 		this.#jobResults = jobResults;
 	}
 
