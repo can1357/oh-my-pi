@@ -99,6 +99,7 @@
 ### Removed
 
 - Removed the Factory Droid provider (`factory-droid`), its `/login factory-droid` sign-in, and its credit-rate badges from the model picker ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
+- Collab state frames and RPC `get_state` report the session's saved model presets (`modelPresets.names`, sorted, project-layer presets included) and the active preset (`modelPresets.active`, `null` when none), and collab guests receive a fresh state frame when a preset switch, clear, save, delete, role edit or config change alters them ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.2] - 2026-12-18
 

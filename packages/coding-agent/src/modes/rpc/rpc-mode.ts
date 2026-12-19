@@ -20,6 +20,7 @@ import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { findActiveModelPreset, getModelPresetNames } from "../../config/model-presets";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
@@ -2777,6 +2778,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					modelPresets: {
+						names: getModelPresetNames(session.settings),
+						active: findActiveModelPreset(session.settings) ?? null,
+					},
 					goal: session.getGoalModeState() ?? null,
 				};
 				return success(id, "get_state", state);

@@ -261,6 +261,7 @@ export type State = Assert<
 		advisorModel: Outbound<NonNullable<RpcSessionState["advisors"][number]["model"]>, Wire.AdvisorModel>;
 		advisorStatuses: Same<AdvisorRuntimeStatus, Wire.AdvisorStatus>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;
+		modelPresets: Outbound<RpcSessionState["modelPresets"], Wire.ModelPresetsState>;
 		todoPhase: Outbound<TodoPhase, Wire.TodoPhase>;
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;
 		todoPhaseInbound: Inbound<Wire.TodoPhase, TodoPhase>;

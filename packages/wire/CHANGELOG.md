@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ModelPresetsState` and an optional `SessionState.modelPresets` carrying the session's saved model presets and active one ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Breaking Changes

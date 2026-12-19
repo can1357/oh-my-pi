@@ -2660,6 +2660,28 @@ func (v *AdvisorInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.
+type ModelPresetsState struct {
+	Names  []string `json:"names"`
+	Active *string  `json:"active"`
+}
+
+func (v *ModelPresetsState) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ModelPresetsState", v.decodeFrom)
+}
+
+func (v *ModelPresetsState) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ModelPresetsState
+	d := fieldDecoder{raw: raw, owner: "ModelPresetsState"}
+	d.required("names", &out.Names)
+	d.nullable("active", &out.Active)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2715,6 +2737,8 @@ type SessionState struct {
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
+	// Saved model presets and the active one; `active` is `null` when none.
+	ModelPresets ModelPresetsState `json:"modelPresets"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
 }
@@ -2764,6 +2788,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("systemPrompt", &out.SystemPrompt, `[]`)
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
+	d.defaulted("modelPresets", &out.ModelPresets, `{"names":[],"active":null}`)
 	d.defaulted("goal", &out.Goal, `null`)
 	if d.err != nil {
 		return d.err

@@ -2773,6 +2773,32 @@
 			],
 			"description": "One configured advisor: its name, runtime status, and resolved model."
 		},
+		"ModelPresetsState": {
+			"type": "object",
+			"properties": {
+				"names": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"active": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"names",
+				"active"
+			],
+			"description": "Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -2958,6 +2984,14 @@
 				},
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"
+				},
+				"modelPresets": {
+					"$ref": "#/$defs/ModelPresetsState",
+					"description": "Saved model presets and the active one; `active` is `null` when none.",
+					"default": {
+						"names": [],
+						"active": null
+					}
 				},
 				"goal": {
 					"anyOf": [
