@@ -1417,6 +1417,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (`clearQueue({ forInterrupt: true })`). The abort that follows takes them out of the
 	 *  queues and records them in the transcript without starting a turn. */
 	#interruptWithdrawnMessages = new WeakSet<AgentMessage>();
+	/** Queued user messages, with their companions, from input that is not explicit (an extension's `sendUserMessage`,
+	 *  an inside or synthetic prompt): after a refused run they are withheld as agent input, whatever their attribution. */
+	readonly #automaticQueuedMessages = new WeakSet<AgentMessage>();
 	/** A turn ended on its own since the last run-stopping user interrupt, so background
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
@@ -6683,11 +6686,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return afterRefusal !== "queued" || !this.agent.hasDeliverableQueuedMessages();
 	}
 
-	/** Leave queued agent and extension input (all but user prompts and their companions) to a later explicit request. */
+	/** Leave automatic queued input (all but explicit user prompts and their companions) to a later explicit request. */
 	#withholdAutomaticQueuedInput(): void {
 		this.agent.withholdQueuedMessages(
 			[...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(
-				message => !isUserAuthoredQueuedMessage(message) && !isHiddenUserCompanion(message),
+				message =>
+					this.#automaticQueuedMessages.has(message) ||
+					(!isUserAuthoredQueuedMessage(message) && !isHiddenUserCompanion(message)),
 			),
 		);
 	}
@@ -12492,6 +12497,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText,
 			richText,
 		);
+		if (options?.explicitRequest === false) {
+			for (const message of queued) this.#automaticQueuedMessages.add(message);
+		}
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
 		// joinActiveTurn admission must never start an autonomous turn: the

@@ -1545,6 +1545,83 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(mentions(contexts[0]?.messages, EXTENSION_PROMPT)).toBe(true);
 	});
 
+	/**
+	 * A request that starts streaming and is refused once `queued` settles: input queued meanwhile lands after the
+	 * request's own boundary poll, so the refusal never touched it.
+	 */
+	const refusedOnceQueued =
+		(queued: Promise<unknown>): Turn =>
+		(stream, _signal, _context, options) => {
+			stream.push({ type: "start", partial: msg("") });
+			void queued.then(() => {
+				options?.onDispatchRefusal?.(REFUSAL);
+				stream.fail(REFUSAL);
+			});
+		};
+
+	const STREAMED_SEND = "User text an extension sent while the run streamed";
+
+	// Failure mode: an extension sends user text while the run streams (from a listener, or a timer it set) and the run
+	// is then refused; the text, queued with the default "user" attribution, goes out afterwards as queued user input in a
+	// model call of its own. It must stay withheld until the next explicit request, which carries it once.
+	it.each([
+		{ via: "a listener", deliverAs: "followUp" },
+		{ via: "a listener", deliverAs: "steer" },
+		{ via: "a timer", deliverAs: "followUp" },
+		{ via: "a timer", deliverAs: "steer" },
+	] as const)(
+		"withholds user text $via sends as a $deliverAs while the refused run streams",
+		async ({ via, deliverAs }) => {
+			const contexts: Context[] = [];
+			const queued = Promise.withResolvers<void>();
+			const { s, calls, settle } = await startWithExtension(
+				[refusedOnceQueued(queued.promise), recorded(contexts, finish())],
+				pi => {
+					let sent = false;
+					pi.on("message_start", event => {
+						if (sent || event.message.role !== "assistant") return;
+						sent = true;
+						const send = () => void pi.sendUserMessage(STREAMED_SEND, { deliverAs }).finally(queued.resolve);
+						if (via === "a timer") setTimeout(send, 0);
+						else send();
+					});
+				},
+			);
+
+			await run(s, "First request");
+			await settle();
+			expect(calls.count).toBe(1);
+			expect(s.agent.hasQueuedMessages()).toBe(true);
+			expect(s.agent.hasDeliverableQueuedMessages()).toBe(false);
+
+			await run(s, "Next request");
+			expect(lastRequestCarries(contexts, [STREAMED_SEND]).counts).toEqual([1]);
+		},
+	);
+
+	const TYPED_FOLLOW_UP = "Follow-up the person typed while the run streamed";
+
+	// Failure mode: withholding what an extension queued while the refused run streamed also withholds a follow-up the
+	// person typed meanwhile; that is explicit input and still runs, as a fresh run.
+	it("delivers a follow-up the person types while the refused run streams as a fresh run", async () => {
+		const contexts: Context[] = [];
+		const queued = Promise.withResolvers<void>();
+		const { agent, calls } = scriptedAgent([refusedOnceQueued(queued.promise), recorded(contexts, finish())]);
+		const s = start({ agent });
+		let typed = false;
+		s.subscribe(event => {
+			if (typed || event.type !== "message_start" || event.message.role !== "assistant") return;
+			typed = true;
+			void s.followUp(TYPED_FOLLOW_UP).finally(queued.resolve);
+		});
+
+		await run(s, "First request");
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, TYPED_FOLLOW_UP)).toBe(true);
+	});
+
 	const GOAL_CONTINUATION = "Continue toward the goal.";
 
 	// Failure mode: a goal continuation (the RPC and interactive goal modes send it as an inside custom prompt) starts a
