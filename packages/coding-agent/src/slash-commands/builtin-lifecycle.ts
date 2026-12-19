@@ -36,7 +36,7 @@ import {
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import { resolveToCwd } from "../tools/path-utils";
-import { commandConsumed, usage } from "./helpers/parse";
+import { commandConsumed, parseTerminalPlacement, usage } from "./helpers/parse";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
@@ -562,8 +562,21 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "new",
 		icon: "plus",
-		description: "Start a new session",
-		handleTui: clearThen(ctx => ctx.handleNewCommand()),
+		description: "Start a new session, or open one in a multiplexer pane or window",
+		subcommands: subcommands({
+			pane: "Open a new session in a new terminal pane",
+			window: "Open a new session in a new multiplexer window",
+			tab: "Alias for window",
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		handleTui: clearThen(async (ctx, command) => {
+			const args = command.args.trim();
+			if (!args) return ctx.handleNewCommand();
+			const placement = parseTerminalPlacement(args);
+			if (placement) await ctx.handleNewTerminalCommand(placement);
+			else ctx.showWarning("Usage: /new [pane|window|tab]");
+		}),
 	},
 	{
 		name: "fresh",
