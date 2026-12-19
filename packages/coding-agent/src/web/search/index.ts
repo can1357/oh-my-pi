@@ -35,7 +35,7 @@ import {
 	type SearchProvider,
 	type SearchProviderFailure,
 } from "./provider";
-import { linkFullExcerpts } from "./excerpts";
+import { linkFullExcerpts, sessionSpillSaver } from "./excerpts";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
@@ -43,6 +43,7 @@ import {
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
 	getSearchProviderLabel,
 	SearchProviderError,
+	SNIPPET_CHARS,
 	type SearchFailureDetail,
 	type SearchResponse,
 	type SearchResultDetails,
@@ -137,7 +138,7 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 		const agePart = age ? ` (${age})` : "";
 		parts.push(`[${i + 1}] ${src.title}${agePart}\n    ${src.url}`);
 		if (src.snippet) {
-			parts.push(`    ${truncate(src.snippet, 240)}`);
+			parts.push(`    ${truncate(src.snippet, SNIPPET_CHARS)}`);
 		}
 	}
 
@@ -745,7 +746,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		});
 		return linkFullExcerpts(
 			result,
-			async text => this.#session.sessionManager?.saveArtifact?.(text),
+			sessionSpillSaver(this.#session),
 			context?.toolSecrets?.sanitizeText ?? this.#session.obfuscate,
 		);
 	}
