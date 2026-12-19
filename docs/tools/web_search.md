@@ -322,7 +322,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 ## Limits & Caps
 
 - Default chain length: 11 selectors (the `web` role defaults in `packages/catalog/src/compat/rules/runtime/behavior.kdl`).
-- `formatForLLM()` truncates source snippets and citation text to 240 chars (`packages/coding-agent/src/web/search/index.ts`); in a Spotlight experiment session, a longer source snippet shows its two most relevant passages instead, within 480 chars (`docs/settings.md`, *Search snippets*).
+- `formatForLLM()` truncates source snippets and citation text to 240 chars (`packages/coding-agent/src/web/search/index.ts`); in a Spotlight experiment session, a longer source snippet shows its most relevant passages instead, up to two within 480 chars while the result stays under ~3,900 chars (`docs/settings.md`, *Search snippets*).
 - `formatForLLM()` emits at most 3 search queries, each truncated to 120 chars (`packages/coding-agent/src/web/search/index.ts`).
 - Brave result count: default `10`, max `20` (`DEFAULT_NUM_RESULTS`, `MAX_NUM_RESULTS` in `packages/coding-agent/src/web/search/providers/brave.ts`).
 - DeepSeek result count: default `10`, max `50`; query length max `128` characters (`packages/coding-agent/src/web/search/providers/deepseek.ts`).
