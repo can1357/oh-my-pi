@@ -687,7 +687,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1502,8 +1502,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	// Retry state
 	readonly #recovery: TurnRecovery;
-	#textOutputCommitted = true;
-	#textOutputDiscardable = false;
+	#textOutput: TextOutputSink = "committed";
 	#stopTimeTodoRemindersEnabled = true;
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
@@ -3032,8 +3031,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			configWarnings: this.configWarnings,
 			model: () => this.model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
-			textOutputCommitted: () => this.#textOutputCommitted,
-			textOutputDiscardable: () => this.#textOutputDiscardable,
+			textOutput: () => this.#textOutput,
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
@@ -3526,8 +3524,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
-		// same buffering contract print mode declares via setTextOutputCommitted.
-		this.#textOutputCommitted = this.#agentKind === "main";
+		// same buffering contract print mode declares via setTextOutput.
+		this.#textOutput = this.#agentKind === "main" ? "committed" : "buffered";
 		this.#scoutAllowedBySpawnPolicy = config.scoutAllowedBySpawnPolicy ?? true;
 		this.#ircAwaitingAssignment = config.awaitingAssignment === true;
 		this.#providerSessionId = config.providerSessionId;
@@ -6742,8 +6740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
 				// The stream died after text rendered: keep the partial turn and
 				// continue from where it stopped. Replay would duplicate committed text
-				// and a trailing assistant prefill is rejected. Discardable text
-				// (`--mode json`) could be replayed, but continuing keeps what streamed.
+				// and a trailing assistant prefill is rejected.
 				maintenanceRoute("committed-text-stream-stall-continued");
 				endLoop({ continuing: true });
 				return;
@@ -9543,13 +9540,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendSessionInit(cached.init);
 	}
 
-	/**
-	 * Marks streamed text as committed or buffered for turn-recovery replay decisions. `discardable` marks committed
-	 * text whose consumer drops a failed attempt (`--mode json`), so it does not block a replay.
-	 */
-	setTextOutputCommitted(committed: boolean, { discardable = false }: { discardable?: boolean } = {}): void {
-		this.#textOutputCommitted = committed;
-		this.#textOutputDiscardable = committed && discardable;
+	/** Declares where streamed text goes, for turn-recovery replay decisions. */
+	setTextOutput(sink: TextOutputSink): void {
+		this.#textOutput = sink;
 	}
 
 	/** Current retry attempt (0 if not retrying) */

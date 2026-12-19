@@ -11,6 +11,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
+	type TextOutputSink,
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -118,8 +119,7 @@ let modelRegistry: ModelRegistry;
 
 interface HostOptions {
 	fallbackChains?: Record<string, string[]>;
-	textOutputCommitted?: boolean;
-	textOutputDiscardable?: boolean;
+	textOutput?: TextOutputSink;
 	messages?: AgentMessage[];
 	lastModelChangeRole?: string;
 	modelRoles?: Record<string, string>;
@@ -153,8 +153,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		configWarnings: [],
 		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
-		textOutputCommitted: () => options.textOutputCommitted !== false,
-		textOutputDiscardable: () => options.textOutputDiscardable === true,
+		textOutput: () => options.textOutput ?? "committed",
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
@@ -300,24 +299,15 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(rec().isRetryableError(msg(content, extra))).toBe(expected);
 	});
 
-	it.each<[string, Block[], boolean, boolean]>([
-		["committed text", [TEXT], true, false],
-		["thinking only", [THINK], true, true],
-		["tool call", [call()], true, false],
-		["uncommitted buffered text", [TEXT], false, true],
-		["uncommitted text beside a tool call", [TEXT, call()], false, false],
-	])("retry and hard fallback with a chain: %s → %p", (_label, content, committed, expected) => {
-		const recovery = rec({ fallbackChains: CHAIN, textOutputCommitted: committed });
-		const message = msg(content);
-		expect(recovery.isRetryableError(message)).toBe(expected);
-		expect(recovery.isHardErrorFallbackEligible(message)).toBe(expected);
-	});
-
-	it.each<[string, Block[], boolean]>([
-		["discardable committed text", [TEXT], true],
-		["discardable text beside a tool call", [TEXT, call()], false],
-	])("retry and hard fallback with a chain: %s → %p", (_label, content, expected) => {
-		const recovery = rec({ fallbackChains: CHAIN, textOutputDiscardable: true });
+	it.each<[string, Block[], TextOutputSink, boolean]>([
+		["committed text", [TEXT], "committed", false],
+		["thinking only", [THINK], "committed", true],
+		["tool call", [call()], "committed", false],
+		["buffered text", [TEXT], "buffered", true],
+		["buffered text beside a tool call", [TEXT, call()], "buffered", false],
+		["discardable text", [TEXT], "discardable", true],
+	])("retry and hard fallback with a chain: %s → %p", (_label, content, textOutput, expected) => {
+		const recovery = rec({ fallbackChains: CHAIN, textOutput });
 		const message = msg(content);
 		expect(recovery.isRetryableError(message)).toBe(expected);
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(expected);
@@ -834,14 +824,14 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
-		const cases: Array<[AssistantMessage, boolean]> = [
-			[stalledTextTurn(), false],
-			[stalledTextTurn([{ type: "text", text: "Reading it now" }, call()]), true],
-			[stalledTextTurn([THINK]), true],
-			[stalledTextTurn(undefined, "500 Internal Server Error"), true],
+		const cases: Array<[AssistantMessage, TextOutputSink]> = [
+			[stalledTextTurn(), "buffered"],
+			[stalledTextTurn([{ type: "text", text: "Reading it now" }, call()]), "committed"],
+			[stalledTextTurn([THINK]), "committed"],
+			[stalledTextTurn(undefined, "500 Internal Server Error"), "committed"],
 		];
-		for (const [message, textOutputCommitted] of cases) {
-			const { recovery, messages, continues } = continuationHost(message, { textOutputCommitted });
+		for (const [message, textOutput] of cases) {
+			const { recovery, messages, continues } = continuationHost(message, { textOutput });
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
 			expect(messages).toHaveLength(1);
 			expect(continues).toEqual([]);
