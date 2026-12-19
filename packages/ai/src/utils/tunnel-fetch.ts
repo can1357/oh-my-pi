@@ -104,27 +104,41 @@ export function tunnelFetch(
 		if (!suffix || !body || !sessionId) return base(input, init);
 
 		const socketHeaders: Record<string, string> = {};
+		const turnHeaders: Record<string, string> = {};
 		if (suffix === "/pi/stream") {
+			const connectionNominated = new Set<string>();
+			const connection = headers.get("connection");
+			if (connection) {
+				for (const token of connection.split(",")) {
+					const trimmed = token.trim().toLowerCase();
+					if (trimmed) connectionNominated.add(trimmed);
+				}
+			}
 			headers.forEach((value, name) => {
 				if (
 					Object.hasOwn(TUNNEL_TURN_HEADER_NAMES, name) ||
 					Object.hasOwn(RESERVED_UPGRADE_HEADERS, name) ||
+					connectionNominated.has(name) ||
 					name.startsWith("sec-websocket-")
 				) {
 					return;
 				}
 				socketHeaders[name] = value;
 			});
+			for (const name of TUNNEL_TURN_HEADERS) {
+				if (connectionNominated.has(name)) continue;
+				const value = headers.get(name);
+				if (value !== null) turnHeaders[name] = value;
+			}
 		} else {
 			for (const name of SOCKET_HEADERS) {
 				const value = headers.get(name);
 				if (value !== null) socketHeaders[name] = value;
 			}
-		}
-		const turnHeaders: Record<string, string> = {};
-		for (const name of TUNNEL_TURN_HEADERS) {
-			const value = headers.get(name);
-			if (value !== null) turnHeaders[name] = value;
+			for (const name of TUNNEL_TURN_HEADERS) {
+				const value = headers.get(name);
+				if (value !== null) turnHeaders[name] = value;
+			}
 		}
 		const scope: DeltaTunnelScope = {
 			url: socketUrl,

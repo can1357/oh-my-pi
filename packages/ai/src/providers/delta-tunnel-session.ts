@@ -576,9 +576,7 @@ export class DeltaTunnelSessions {
 	 */
 	async fetch(scope: DeltaTunnelScope, request: DeltaTunnelRequest): Promise<DeltaTunnelResponse | undefined> {
 		const origin = new URL(scope.url).origin;
-		const key = scope.lane
-			? `${scope.url}\u0000${scope.sessionId}\u0000${scope.lane}`
-			: `${scope.url}\u0000${scope.sessionId}`;
+		const key = JSON.stringify([scope.url, scope.sessionId, scope.lane ?? null]);
 		let entry = this.#sessions.get(key);
 		if (!entry) {
 			entry = {

@@ -718,6 +718,7 @@ function startScripted(
 		refuse?: (req: Request, upgrade: number) => Response | undefined;
 		hello?: Partial<TunnelHello>;
 		onOpen?: (ws: ScriptSocket) => void;
+		onClose?: (ws: ScriptSocket, code: number) => void;
 		/** Serves the tunnel under this path prefix, as a proxy in front that strips it before the server. */
 		mount?: string;
 	} = {},
@@ -739,6 +740,9 @@ function startScripted(
 			open: ws => {
 				if (options.onOpen) return options.onOpen(ws);
 				ws.send(encodeTunnelFrame({ type: "hello", lane: 0, seq: 0, hello }));
+			},
+			close: (ws, code) => {
+				options.onClose?.(ws, code);
 			},
 			message: (ws, message) => {
 				if (typeof message === "string") return;
@@ -1078,7 +1082,8 @@ describe("delta tunnel client", () => {
 	});
 
 	it("keeps custom headers off direct provider upgrades while forwarding them on pi-native upgrades", async () => {
-		const endpoint = startEndpoint();
+		const requests: TunnelRequestHeader[] = [];
+		const endpoint = startEndpoint(undefined, requests);
 		const client = tunneled();
 		await (
 			await client.fetch(`${endpoint.url}/v1/messages`, {
@@ -1104,9 +1109,11 @@ describe("delta tunnel client", () => {
 					authorization: "Bearer gateway-key",
 					"x-tenant": "engineering",
 					"x-account": "primary",
+					"x-hop": "drop-me",
+					"anthropic-beta": "nominated-hop",
 					"content-type": "application/json",
 					accept: "text/event-stream",
-					connection: "close",
+					connection: "close, X-Hop, Anthropic-Beta",
 					"content-length": "999",
 					"sec-websocket-protocol": "evil",
 					"sec-websocket-extensions": "permessage-deflate",
@@ -1118,10 +1125,15 @@ describe("delta tunnel client", () => {
 		expect(upgrade.get("authorization")).toBe("Bearer gateway-key");
 		expect(upgrade.get("x-tenant")).toBe("engineering");
 		expect(upgrade.get("x-account")).toBe("primary");
+		expect(upgrade.has("x-hop")).toBe(false);
+		expect(upgrade.has("anthropic-beta")).toBe(false);
 		expect(upgrade.has("content-type")).toBe(false);
 		expect(upgrade.has("accept")).toBe(false);
 		expect(upgrade.has("content-length")).toBe(false);
 		expect(upgrade.get("sec-websocket-protocol")).toBe(TUNNEL_SUBPROTOCOL);
+		expect(requests[1].h["anthropic-beta"]).toBeUndefined();
+		expect(requests[1].h["x-hop"]).toBeUndefined();
+		expect(requests[1].h["content-type"]).toBe("application/json");
 	});
 });
 
@@ -1240,8 +1252,15 @@ describe("pi-native provider delta tunnel", () => {
 		expect(requests.map(request => request.base)).toEqual([0, 0, 1, 1]);
 	});
 
-	it("releases all provider lanes for a session via releaseSession", async () => {
-		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
+	it("releases and closes all provider lanes for a session without colliding with unlaned session ids", async () => {
+		const closed: ScriptSocket[] = [];
+		const bothClosed = Promise.withResolvers<void>();
+		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), {
+			onClose: ws => {
+				closed.push(ws);
+				if (closed.length === 2) bothClosed.resolve();
+			},
+		});
 		const sessions = new DeltaTunnelSessions();
 		cleanups.push(() => sessions.close());
 		const fetchA = tunnelFetch(
@@ -1254,18 +1273,29 @@ describe("pi-native provider delta tunnel", () => {
 			{ url: `${server.url}/v1/tunnel`, sessionId: "s-lanes", lane: "provider-b" },
 			sessions,
 		);
+		const fetchUnlaned = tunnelFetch(
+			fetch,
+			{ url: `${server.url}/v1/tunnel`, sessionId: "s-lanes\u0000provider-a" },
+			sessions,
+		);
 		const initA = { method: "POST", headers: { "x-account": "a" }, body: "{}" };
 		const initB = { method: "POST", headers: { "x-account": "b" }, body: "{}" };
 
 		await (await fetchA(`${server.url}/v1/pi/stream`, initA)).text();
 		await (await fetchB(`${server.url}/v1/pi/stream`, initB)).text();
-		expect(server.upgrades).toBe(2);
+		await (await fetchUnlaned(`${server.url}/v1/pi/stream`, initA)).text();
+		expect(server.upgrades).toBe(3);
 
 		sessions.releaseSession("s-lanes");
+		await bothClosed.promise;
+		expect(closed).toHaveLength(2);
 
+		// The unlaned session whose id contains `\0` stays pooled and open, while both released lanes reconnect.
+		await (await fetchUnlaned(`${server.url}/v1/pi/stream`, initA)).text();
+		expect(server.upgrades).toBe(3);
 		await (await fetchA(`${server.url}/v1/pi/stream`, initA)).text();
 		await (await fetchB(`${server.url}/v1/pi/stream`, initB)).text();
-		expect(server.upgrades).toBe(4);
+		expect(server.upgrades).toBe(5);
 	});
 });
 

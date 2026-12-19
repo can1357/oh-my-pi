@@ -383,16 +383,22 @@ Behavior:
   (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
   the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
   refreshed token opens a new socket.
-- One socket per session id, one request at a time. A request made while the
-  session's previous response is still ending waits for it, for up to 3 seconds. A
-  request without a session id, one whose session is still streaming after that
-  wait, and a body over the server's limit go over HTTP as before.
-- Credentials, a pi-native client's `x-omp-*` usage attribution, and any custom
-  `headers` configured on a `transport: pi-native` provider travel on the
-  upgrade only (excluding hop-by-hop and WebSocket handshake headers); a change
-  replaces the socket and its anchor. Of the request headers, `content-type`,
-  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
-  `idempotency-key` are sent with each turn; others are dropped.
+- One socket per session id, one request at a time — except that multiple
+  `transport: pi-native` providers sharing one gateway URL each keep their own
+  socket and anchor per provider so switching providers within a session does
+  not tear down the other's anchor. A request made while the socket's previous
+  response is still ending waits for it, for up to 3 seconds. A request without
+  a session id, one whose socket is still streaming after that wait, and a body
+  over the server's limit go over HTTP as before.
+- Credentials and a pi-native client's `x-omp-*` usage attribution travel on
+  the upgrade only; for `transport: pi-native`, any additional custom `headers`
+  configured on the provider also travel on the upgrade only (excluding
+  hop-by-hop headers, including fields named by `Connection`, and WebSocket
+  handshake headers). Any change to those upgrade headers replaces the socket
+  and its anchor. Per turn, only `content-type`, `accept`, `anthropic-version`,
+  `anthropic-beta`, `x-session-id` and `idempotency-key` are sent (except any
+  named by `Connection` on `pi-native`); other request headers are not sent on
+  turns (and on non-`pi-native` routes are dropped altogether).
 - If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
   origin on HTTP for 5 minutes, and two failed connections keep the session there.
 - Both ends hold the previous request body and the end of its response in memory
