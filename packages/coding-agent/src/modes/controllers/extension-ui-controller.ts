@@ -33,6 +33,9 @@ import type {
 	ExtensionError,
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
+	ExtensionSidebar,
+	ExtensionSidebarFactory,
+	ExtensionSidebarOptions,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISearchSource,
@@ -281,6 +284,8 @@ export class ExtensionUiController {
 			setStatus: (key, text) => this.setHookStatus(key, text),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
+			setSidebar: (key, factory, options) => this.#setSidebar(key, factory, options),
+			focusAgent: id => (id === undefined ? this.ctx.unfocusSession() : this.ctx.focusAgentSession(id)),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
 			custom: (factory, options) => this.showHookCustom(factory, options),
@@ -298,7 +303,8 @@ export class ExtensionUiController {
 				),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
 			composer: {
-				addKeyHandler: handler => this.ctx.composer.addKeyHandler(key => handler(key)),
+				addKeyHandler: (handler, options) => this.ctx.composer.addKeyHandler(key => handler(key), options),
+				addPasteHandler: (handler, options) => this.ctx.composer.addPasteHandler(paste => handler(paste), options),
 				addDecorator: decorator => this.ctx.composer.addDecorator(decorator),
 				setSubmitTransform: transform => this.ctx.composer.setSubmitTransform(transform),
 				setShape: (id, paddingX) => {
@@ -547,6 +553,69 @@ export class ExtensionUiController {
 			placement,
 			owner,
 		);
+	}
+
+	#setSidebar(key: string, factory: ExtensionSidebarFactory | undefined, options?: ExtensionSidebarOptions): void {
+		const slot = this.ctx.shell.sidebar;
+		const previous = slot.peek();
+		if (!factory && previous?.key !== key) return;
+		const width = options?.width ?? 32;
+		if (!Number.isSafeInteger(width) || width < 1) throw new RangeError("Sidebar width must be a positive integer");
+		slot.set(undefined);
+		previous?.dispose();
+		if (!factory) return;
+
+		const revision = signal(0);
+		const host = this.#uiHost(revision);
+		let view: ExtensionSidebar;
+		try {
+			view = factory(host, extensionTheme(currentTheme()));
+		} catch (error) {
+			this.#reportRenderError(`sidebar "${key}"`, error);
+			return;
+		}
+		const report = (error: unknown) => this.#reportRenderError(`sidebar "${key}"`, error);
+		// Detach a broken view outside the paint pass. Never remove a replacement.
+		const fail = (error: unknown): void => {
+			queueMicrotask(() => {
+				if (slot.peek() !== panel) return;
+				this.#setSidebar(key, undefined);
+				report(error);
+			});
+		};
+		const guard = <T>(handler: ((value: T) => void) | undefined) =>
+			handler &&
+			((value: T) => {
+				if (slot.peek() !== panel) return;
+				try {
+					handler.call(view, value);
+				} catch (error) {
+					fail(error);
+				}
+			});
+		const panel = {
+			key,
+			width,
+			dispose: () => {
+				try {
+					view.dispose?.();
+				} catch (error) {
+					report(error);
+				}
+			},
+			render: (columns: number, rows: number) => {
+				revision();
+				try {
+					return view.render(columns, rows);
+				} catch (error) {
+					fail(error);
+					return [];
+				}
+			},
+			onMouse: guard(view.onMouse),
+			onResize: guard(view.onResize),
+		};
+		slot.set(panel);
 	}
 
 	/** What extension UI factories receive: `requestRender` bumps `revision`, which rows views read. */
@@ -1832,6 +1901,8 @@ export class ExtensionUiController {
 	}
 
 	clearHookWidgets(): void {
+		const panel = this.ctx.shell.sidebar.peek();
+		if (panel) this.#setSidebar(panel.key, undefined);
 		this.ctx.hud.widgets.clear();
 	}
 
@@ -1841,10 +1912,13 @@ export class ExtensionUiController {
 		for (const entry of outgoingListeners) {
 			entry.active = false;
 		}
+		const outgoingSidebar = this.ctx.shell.sidebar.peek();
+		this.ctx.shell.sidebar.set(undefined);
 		const outgoingWidgets = this.ctx.hud.widgets.snapshot();
 		this.ctx.hud.widgets.clear();
 		return {
 			commit: () => {
+				outgoingSidebar?.dispose();
 				for (const entry of outgoingListeners) {
 					if (this.#extensionTerminalInputEntries.delete(entry)) {
 						entry.unsubscribe();
@@ -1864,6 +1938,8 @@ export class ExtensionUiController {
 						entry.active = true;
 					}
 				}
+				this.ctx.shell.sidebar.peek()?.dispose();
+				this.ctx.shell.sidebar.set(outgoingSidebar);
 				this.ctx.hud.widgets.restore(outgoingWidgets);
 			},
 		};

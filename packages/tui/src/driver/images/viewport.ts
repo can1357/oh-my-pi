@@ -13,6 +13,17 @@ const ST = "\x1b\\";
 const DIRECT_KITTY = /\x1b_Ga=p,q=2,C=1,i=(\d+),p=(\d+),/;
 const DRAW = /\x1b(?:_Ga=[pT],|\]1337;File=|P(?:[\d;]*q|tmux;|\x1b(?:_G|\]1337;)))/;
 
+// Gutter and overlay composition put a drawing after the text with an absolute column move.
+// Keep those coordinates local through hit testing and masking, then translate the final draw once.
+const DRAW_COLUMN = new RegExp(String.raw`\x1b\[(\d+)G(?=(?:${ANCHOR.source})?${DRAW.source})`);
+
+export function offsetImageColumn(row: string, origin: number): string {
+	if (!row.includes("G\x1b")) return row;
+	const move = DRAW_COLUMN.exec(row);
+	if (!move) return row;
+	return row.slice(0, move.index) + column(origin + Number(move[1]) - 1) + row.slice(move.index + move[0].length);
+}
+
 interface Anchored {
 	readonly row: number;
 	readonly first: number;

@@ -589,7 +589,9 @@ export class Composer {
 	readonly #slots = signal<ComposerSlots>({});
 	readonly #imeSafeCursor: Signal<boolean>;
 
+	readonly #keyCaptures: ComposerKeyHandler[] = [];
 	readonly #keyHandlers: ComposerKeyHandler[] = [];
+	readonly #pasteCaptures: ComposerPasteHandler[] = [];
 	readonly #pasteHandlers: ComposerPasteHandler[] = [];
 	readonly #editListeners: ComposerEditListener[] = [];
 	/** The open popup lists replacements for a range of the draft. */
@@ -1806,6 +1808,7 @@ export class Composer {
 	 */
 	#onPaste(paste: PasteEvent): boolean {
 		this.#jump = undefined;
+		for (const handler of this.#pasteCaptures) if (handler(paste, this)) return true;
 		for (const handler of this.#pasteHandlers) if (handler(paste, this)) return true;
 		const text = paste.text.replace(/\r\n?/g, "\n");
 		if (!collapsesPaste(text)) return false;
@@ -2590,6 +2593,7 @@ export class Composer {
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
+		for (const handler of this.#keyCaptures) if (handler(key, this)) return true;
 		this.#holdTyped = undefined;
 		const hold = this.#spaceHold.peek();
 		if (hold) {
@@ -2991,20 +2995,22 @@ export class Composer {
 	// ─── Extension hooks ────────────────────────────────────────────────────
 
 	/** Consult `handler` for every key before the composer's bindings; returns its removal. */
-	addKeyHandler(handler: ComposerKeyHandler): () => void {
-		this.#keyHandlers.push(handler);
+	addKeyHandler(handler: ComposerKeyHandler, options?: { capture?: boolean }): () => void {
+		const handlers = options?.capture ? this.#keyCaptures : this.#keyHandlers;
+		handlers.push(handler);
 		return () => {
-			const at = this.#keyHandlers.indexOf(handler);
-			if (at !== -1) this.#keyHandlers.splice(at, 1);
+			const at = handlers.indexOf(handler);
+			if (at !== -1) handlers.splice(at, 1);
 		};
 	}
 
 	/** Consult `handler` for every paste into the field before the composer types or collapses it; returns its removal. */
-	addPasteHandler(handler: ComposerPasteHandler): () => void {
-		this.#pasteHandlers.push(handler);
+	addPasteHandler(handler: ComposerPasteHandler, options?: { capture?: boolean }): () => void {
+		const handlers = options?.capture ? this.#pasteCaptures : this.#pasteHandlers;
+		handlers.push(handler);
 		return () => {
-			const at = this.#pasteHandlers.indexOf(handler);
-			if (at !== -1) this.#pasteHandlers.splice(at, 1);
+			const at = handlers.indexOf(handler);
+			if (at !== -1) handlers.splice(at, 1);
 		};
 	}
 

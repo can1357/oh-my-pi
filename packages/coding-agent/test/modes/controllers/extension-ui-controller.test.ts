@@ -19,6 +19,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { SessionUiTeardown } from "../../../src/session/agent-session";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -326,6 +327,93 @@ describe("ExtensionUiController image paste into prompts", () => {
 	});
 });
 
+describe("extension sidebar", () => {
+	it("routes only current clicks and retires each view exactly once", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const clicks: number[] = [];
+		const retired: string[] = [];
+		ui.setSidebar!(
+			"first",
+			() => ({
+				render: (width, height) => [`${width}x${height}`],
+				onMouse: ({ row }) => clicks.push(row),
+				dispose: () => retired.push("first"),
+			}),
+			{ width: 24 },
+		);
+		const first = h.ctx.shell.sidebar()!;
+		expect(first.render(first.width, 9)).toEqual(["24x9"]);
+		first.onMouse?.({ kind: "click", row: 3, col: 0 });
+		ui.setSidebar!("second", () => ({ render: () => ["next"], dispose: () => retired.push("second") }));
+		ui.setSidebar!("first", undefined);
+		first.onMouse?.({ kind: "click", row: 4, col: 0 });
+		expect(clicks).toEqual([3]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next"]);
+		h.controller.clearHookWidgets();
+		expect(h.ctx.shell.sidebar()).toBeUndefined();
+		expect(retired).toEqual(["first", "second"]);
+	});
+
+	it("accepts resize requests only from the current view and leaves fixed sidebars clickable", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const mount = (width: number) =>
+			ui.setSidebar!("agents", () => ({ render: () => [], onResize: mount }), { width });
+		mount(24);
+		const first = h.ctx.shell.sidebar()!;
+		first.onResize?.(36);
+		expect(h.ctx.shell.sidebar()?.width).toBe(36);
+		first.onResize?.(42);
+		expect(h.ctx.shell.sidebar()?.width).toBe(36);
+		ui.setSidebar!("agents", () => ({ render: () => [] }));
+		expect(h.ctx.shell.sidebar()?.onResize).toBeUndefined();
+	});
+
+	it("restores the old view on a cancelled switch and retires it on commit", async () => {
+		const h = makeHarness();
+		let stage!: () => SessionUiTeardown;
+		h.ctx.session.onBeforeSessionSwitchHooks = fn => {
+			stage = fn;
+			return () => {};
+		};
+		const ui = await h.init();
+		const retired: string[] = [];
+		const show = (id: string) =>
+			ui.setSidebar!("agents", () => ({
+				render: () => [id],
+				dispose: () => retired.push(id),
+			}));
+		show("original");
+		const first = stage();
+		expect(h.ctx.shell.sidebar()).toBeUndefined();
+		show("cancelled");
+		first.rollback();
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["original"]);
+		const second = stage();
+		show("next");
+		second.commit();
+		expect(retired).toEqual(["cancelled", "original"]);
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next"]);
+	});
+
+	it("a failed paint cannot remove a newer sidebar or change the draft", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setEditorText("unfinished");
+		ui.setSidebar!("test", () => ({
+			render() {
+				throw new Error("broken");
+			},
+		}));
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual([]);
+		ui.setSidebar!("test", () => ({ render: () => ["replacement"] }));
+		await flushMicrotasks();
+		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["replacement"]);
+		expect(ui.getEditorText()).toBe("unfinished");
+	});
+});
+
 describe("ExtensionUiController editor UI", () => {
 	it("hands the terminal to the external editor from an editor dialog and takes its text back", async () => {
 		const h = makeHarness();
@@ -386,6 +474,63 @@ describe("ExtensionUiController editor UI", () => {
 		remove();
 		h.term.type("x");
 		expect(seen).toEqual(["x", "y"]);
+	});
+
+	it("lets a focused sidebar take navigation and paste before app shortcuts, then release them", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setEditorText("draft");
+		const appKeys: string[] = [];
+		h.composer.addKeyHandler(key => {
+			appKeys.push(key.id);
+			return true;
+		});
+		const appPastes: string[] = [];
+		h.composer.addPasteHandler(paste => {
+			appPastes.push(paste.text);
+			return true;
+		});
+		const releaseKey = ui.composer!.addKeyHandler(key => key.id === "left", { capture: true });
+		const releasePaste = ui.composer!.addPasteHandler(() => true, { capture: true });
+		h.press("left");
+		h.press("right");
+		h.term.paste("held");
+		expect(appKeys).toEqual(["right"]);
+		expect(appPastes).toEqual([]);
+		expect(ui.getEditorText()).toBe("draft");
+		releaseKey();
+		releasePaste();
+		h.press("left");
+		h.term.paste("released");
+		expect(appKeys).toEqual(["right", "left"]);
+		expect(appPastes).toEqual(["released"]);
+	});
+
+	it("gives the first capturing extension both keys and pastes until it releases them", async () => {
+		const h = makeHarness();
+		const { composer } = await h.init();
+		const seen: string[] = [];
+		function register(name: string) {
+			const consume = () => {
+				seen.push(name);
+				return true;
+			};
+			const offKey = composer!.addKeyHandler(consume, { capture: true });
+			const offPaste = composer!.addPasteHandler(consume, { capture: true });
+			return () => {
+				offKey();
+				offPaste();
+			};
+		}
+		const release = register("first");
+		const finish = register("second");
+		h.press("left");
+		h.term.paste("one");
+		release();
+		h.press("left");
+		h.term.paste("two");
+		finish();
+		expect(seen).toEqual(["first", "first", "second", "second"]);
 	});
 
 	it("reports the composer's Vim mode, pending command and Visual selection to extensions (#20861)", async () => {
