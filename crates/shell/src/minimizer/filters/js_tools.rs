@@ -332,19 +332,20 @@ fn filter_prisma(input: &str, exit_code: i32) -> String {
 }
 
 fn is_prisma_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	line
-		.chars()
-		.any(|ch| matches!(ch, '█' | '▀' | '▄' | '┌' | '└' | '│' | '┐' | '┘'))
-		|| lower.starts_with("prisma schema loaded from")
-		|| lower.starts_with("datasource ")
-		|| lower.starts_with("generator ")
-		|| lower.starts_with("start by importing")
-		|| lower.starts_with("import { prismaclient")
-		|| lower.starts_with("tips:")
-		|| lower.starts_with("run prisma")
-		|| lower.starts_with("running generate")
-		|| lower.contains("learn more about prisma")
+	primitives::with_ascii_lowercase(line, |lower| {
+		line
+			.chars()
+			.any(|ch| matches!(ch, '█' | '▀' | '▄' | '┌' | '└' | '│' | '┐' | '┘'))
+			|| lower.starts_with("prisma schema loaded from")
+			|| lower.starts_with("datasource ")
+			|| lower.starts_with("generator ")
+			|| lower.starts_with("start by importing")
+			|| lower.starts_with("import { prismaclient")
+			|| lower.starts_with("tips:")
+			|| lower.starts_with("run prisma")
+			|| lower.starts_with("running generate")
+			|| lower.contains("learn more about prisma")
+	})
 }
 
 fn should_keep_prisma_line(line: &str, exit_code: i32) -> bool {
