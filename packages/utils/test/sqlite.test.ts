@@ -1,11 +1,13 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	isSqliteCorruptionError,
 	openSqliteDatabase,
 	openSqliteDatabaseSync,
+	openSqliteReader,
 	readSalvageableRows,
 	SALVAGE_MAX_IMAGE_BYTES,
 } from "../src/sqlite";
@@ -500,5 +502,91 @@ describe("readSalvageableRows", () => {
 		expect(ids).toEqual(expect.arrayContaining(range(17, 24)));
 		expect(ids.filter(id => id <= 4 || (id >= 13 && id <= 16))).toEqual([]);
 		expect(new Set(ids).size).toBe(ids.length);
+	});
+});
+
+/** Seeds a WAL database whose second row lives only in the WAL; returns the standalone db+wal bytes (no `-shm`). */
+function standaloneWalSnapshot(dbPath: string): { base: Buffer<ArrayBuffer>; wal: Buffer<ArrayBuffer> } {
+	using db = new Database(dbPath);
+	db.run("PRAGMA journal_mode=WAL");
+	db.run("CREATE TABLE t (x INTEGER)");
+	db.run("INSERT INTO t VALUES (1)");
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.run("INSERT INTO t VALUES (2)");
+	return { base: fs.readFileSync(dbPath), wal: fs.readFileSync(`${dbPath}-wal`) };
+}
+
+describe("openSqliteReader preserveSidecars", () => {
+	test("valid WAL without -shm stays byte-identical and both rows are visible", async () => {
+		await using dir = await TempDir.create("omp-sqlite-preserve-wal-");
+		const { base, wal } = standaloneWalSnapshot(dir.join("seed.db"));
+		const dbPath = dir.join("snap.db");
+		await fs.promises.writeFile(dbPath, base);
+		await fs.promises.writeFile(`${dbPath}-wal`, wal);
+		const before = fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("omp-sqlite-preserved-"));
+		const db = openSqliteReader(dbPath, { preserveSidecars: true });
+		try {
+			expect(db.query<{ x: number }, []>("SELECT x FROM t ORDER BY x").all()).toEqual([{ x: 1 }, { x: 2 }]);
+		} finally {
+			db.close();
+		}
+		db.close();
+		expect(await fs.promises.readFile(dbPath)).toEqual(base);
+		expect(await fs.promises.readFile(`${dbPath}-wal`)).toEqual(wal);
+		expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
+		expect(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("omp-sqlite-preserved-"))).toEqual(before);
+	});
+
+	test("corrupted WAL errors and leaves both files byte-identical", async () => {
+		await using dir = await TempDir.create("omp-sqlite-preserve-corrupt-");
+		const { base, wal } = standaloneWalSnapshot(dir.join("seed.db"));
+		const altered = Buffer.from(wal.map(byte => byte ^ 0x55));
+		const dbPath = dir.join("snap.db");
+		await fs.promises.writeFile(dbPath, base);
+		await fs.promises.writeFile(`${dbPath}-wal`, altered);
+		expect(() => openSqliteReader(dbPath, { preserveSidecars: true })).toThrow(/WAL/);
+		expect(await fs.promises.readFile(dbPath)).toEqual(base);
+		expect(await fs.promises.readFile(`${dbPath}-wal`)).toEqual(altered);
+		expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
+	});
+
+	test("WAL with -shm opens read-only in place without copying", async () => {
+		await using dir = await TempDir.create("omp-sqlite-preserve-live-");
+		const dbPath = dir.join("live.db");
+		using writer = new Database(dbPath);
+		writer.run("PRAGMA journal_mode=WAL");
+		writer.run("CREATE TABLE t (x INTEGER)");
+		writer.run("INSERT INTO t VALUES (1)");
+		writer.run("INSERT INTO t VALUES (2)");
+		expect(fs.existsSync(`${dbPath}-wal`)).toBe(true);
+		expect(fs.existsSync(`${dbPath}-shm`)).toBe(true);
+		const base = fs.readFileSync(dbPath);
+		const wal = fs.readFileSync(`${dbPath}-wal`);
+
+		const before = fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("omp-sqlite-preserved-"));
+		const db = openSqliteReader(dbPath, { preserveSidecars: true });
+		try {
+			expect(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("omp-sqlite-preserved-"))).toEqual(before);
+			expect(db.query<{ x: number }, []>("SELECT x FROM t ORDER BY x").all()).toEqual([{ x: 1 }, { x: 2 }]);
+		} finally {
+			db.close();
+		}
+		expect(fs.readFileSync(dbPath)).toEqual(base);
+		expect(fs.readFileSync(`${dbPath}-wal`)).toEqual(wal);
+		// -shm is volatile WAL index state and changes on any open; db and -wal must not.
+	});
+
+	test("default without preserveSidecars still opens a standalone WAL snapshot via the sidecar fallback", async () => {
+		await using dir = await TempDir.create("omp-sqlite-default-wal-");
+		const { base, wal } = standaloneWalSnapshot(dir.join("seed.db"));
+		const dbPath = dir.join("snap.db");
+		await fs.promises.writeFile(dbPath, base);
+		await fs.promises.writeFile(`${dbPath}-wal`, wal);
+		const db = openSqliteReader(dbPath);
+		try {
+			expect(db.query<{ x: number }, []>("SELECT x FROM t ORDER BY x").all()).toEqual([{ x: 1 }, { x: 2 }]);
+		} finally {
+			db.close();
+		}
 	});
 });
