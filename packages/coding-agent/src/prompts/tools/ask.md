@@ -29,6 +29,7 @@ Several viable choices: pick conservative/standard, proceed, state choice.
   - Card = its question as text (first <p> or heading) + OPTIONAL picture and context.
   - Answers: `true`/`false` per card name; skipped cards omitted; notes listed apart, each under its card's verdict.
   - `<booldeck yes="Fix" no="Ignore">` relabels both sides.
+  - `yes-icon` and `no-icon` set short plain-text symbols on `<booldeck>` (defaults `✓` and `✕`).
   - A form with <booldeck> holds only cards: no other controls.
 - Example, a choice with context and a number:
 ```html

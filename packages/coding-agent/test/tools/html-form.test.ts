@@ -37,6 +37,23 @@ it("parses booldeck cards with side labels, questions, and verdicts, leaving the
 	expect(formAnswers(form, { badge: false }).map(answer => answer.answer)).toEqual(["", "Ignore"]);
 });
 
+it("bounds deck icons by both display cells and UTF-16 length after trimming", () => {
+	const combined = `a${"\u0301".repeat(31)}`;
+	const form = parseHtmlForm(`<form>
+		<booldeck yes-icon="你好" no-icon="你好a"><card name="wide"></card></booldeck>
+		<booldeck yes-icon=" ${combined} " no-icon="${combined}\u0301"><card name="combined"></card></booldeck>
+	</form>`);
+	expect(form.cards.map(card => [card.yesIcon, card.noIcon])).toEqual([
+		["你好", undefined],
+		[combined, undefined],
+	]);
+});
+
+it("ignores blank braille and Hangul fillers even when they occupy a display cell", () => {
+	const form = parseHtmlForm('<booldeck yes-icon="&#x2800;" no-icon="&#x115f;"><card name="blank"></card></booldeck>');
+	expect(form.cards.map(card => [card.yesIcon, card.noIcon])).toEqual([[undefined, undefined]]);
+});
+
 it("gives a <mark> inside <strong> its own style", () => {
 	const html = `<form><p>a <strong>b <mark>c</mark></strong> d</p></form>`;
 	expect(parseHtmlForm(html).sections[0]!.blocks[0]).toMatchObject({

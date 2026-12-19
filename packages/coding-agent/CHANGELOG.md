@@ -375,6 +375,7 @@
 
 ### Changed
 
+- Tern's `<booldeck>` Yes and No buttons and the terminal's previous verdict show `✓` and `✕` by default and accept custom symbols through `yes-icon` and `no-icon`. Cards in nested decks use the nearest deck's labels in tooltips, stamps, and submitted answer text unless the card overrides them. ([#22471](https://github.com/can1357/oh-my-pi/pull/22471) by [@ATRI-KWAII](https://github.com/ATRI-KWAII))
 - `display.usage.items` replaces `display.showTokenUsage` and `display.showTurnTime`; your existing values carry over. Usage Items is hidden in settings while Usage Lines is off.
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
