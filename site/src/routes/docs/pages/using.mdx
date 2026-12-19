@@ -42,6 +42,8 @@ Check the status line first whenever omp behaves unexpectedly—for example, if 
 
 By default (`tui.screen: inline`), settled output scrolls into your terminal's normal scrollback. Switch `tui.screen` to `fullscreen` to pin the composer to the bottom and scroll inside omp with `PageUp`/`PageDown`, `Alt+PageUp`/`Alt+PageDown` (previous/next prompt), `Alt+/` (search), and `Ctrl+Home`/`Ctrl+End`. If you run inside [Tern](/docs/tern), Tern provides its own native scrollback, cards, and panes.
 
+**Live tool cards in inline mode.** While a tool is still running, its card is a live block: it has not settled yet, so it never moves into scrollback. If the card is taller than your terminal, inline mode keeps only its tail on screen and clips the top rows until the tool finishes; the full block then reappears and scrolls into scrollback normally. This is intended behavior — switch to `tui.screen: fullscreen` if you prefer the whole card to stay visible while a tool runs.
+
 ## Compose, attach, and submit
 
 | You want to… | Do this |
