@@ -76,6 +76,7 @@ function makeSession(settings: Settings): ToolSession {
 		getSessionSpawns: () => null,
 		getHindsightSessionState: () => registeredState,
 		getMnemopiSessionState: () => registeredMnemopiState,
+		getCogneeSessionState: () => undefined,
 	} as unknown as ToolSession;
 }
 
@@ -268,6 +269,8 @@ const sessionTranscriptRows = (state: MnemopiSessionState) => {
 describe("memory tool factories", () => {
 	it.each([
 		[{ "memory.backend": "hindsight", "hindsight.apiUrl": "http://localhost:8888" }, [true, true, true, false]],
+		[{ "memory.backend": "cognee", "cognee.apiUrl": "http://localhost:8000" }, [true, true, true, false]],
+		[{ "memory.backend": "cognee", "cognee.apiUrl": "" }, [false, false, false, false]],
 		[{ "memory.backend": "mnemopi" }, [true, true, true, true]],
 		[{ "memory.backend": "local", "memories.enabled": false }, [false, false, false, false]],
 		[{ "memory.backend": "off", "memories.enabled": false }, [false, false, false, false]],
@@ -285,6 +288,11 @@ describe("memory tool factories", () => {
 		const mnemopi = mnemopiSession();
 		const calls = [
 			() => retain(hindsightSession(), [{ content: "x" }]),
+			() =>
+				retain(
+					makeSession(Settings.isolated({ "memory.backend": "cognee", "cognee.apiUrl": "http://localhost:8000" })),
+					[{ content: "x" }],
+				),
 			() => retain(mnemopi, [{ content: "x" }]),
 			() => recallText(mnemopi, "anything"),
 			() => reflectText(mnemopi, "anything"),
@@ -483,6 +491,9 @@ describe("Mnemopi retain and learn", () => {
 		expect(text).toContain("Found 3 relevant memories");
 		expect(text).toMatch(/\(id: [^)]+\)/);
 		for (const fact of ["fact one", "fact two", "fact three"]) expect(text).toContain(fact);
+		const recallScopedSpy = vi.spyOn(registeredMnemopiState!, "recallResultsScoped");
+		await reflectText(session, "  which facts?  ", "  deploy notes  ");
+		expect(recallScopedSpy).toHaveBeenCalledWith("which facts?\n\nAdditional context:\ndeploy notes");
 		const state = registeredMnemopiState!.session;
 		expect(await mnemopiBackend.stats?.("/tmp/agent", "/tmp", state)).toMatch(
 			/# Mnemopi Memory Stats[\s\S]*test-bank/,

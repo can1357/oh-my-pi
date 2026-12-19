@@ -11,6 +11,7 @@ import {
 } from "../session/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgCogneeApiKey, cfgCogneeApiUrl, cfgCogneeDataset, cfgCogneeScoping } from "../cognee/settings";
 import { cfgComposerPredictions, cfgDisplayUsageEnabled, cfgTuiVimMode, usageItems } from "../modes/settings";
 import { showsUsage } from "../modes/view-model/overlays/usage-row";
 import { cfgAdvisorEnabled } from "../advisor/settings";
@@ -39,6 +40,33 @@ const CONDITIONS: Record<string, () => boolean> = {
 	requestUsageShown: whenSettings(s => showsUsage(usageItems(s), "request")),
 	hindsightActive: whenSettings(s => cfgMemoryBackend.get(s) === "hindsight"),
 	mnemopiActive: whenSettings(s => cfgMemoryBackend.get(s) === "mnemopi"),
+	cogneeActive: whenSettings(
+		s => cfgMemoryBackend.get(s) === "cognee" && cfgMemoryBackend.get(s.grantAuthority()) === "cognee",
+	),
+	cogneeApiUrlActive: whenSettings(
+		s =>
+			cfgMemoryBackend.get(s) === "cognee" &&
+			cfgMemoryBackend.get(s.grantAuthority()) === "cognee" &&
+			cfgCogneeApiUrl.provenance(s) !== "project",
+	),
+	cogneeApiKeyActive: whenSettings(
+		s =>
+			cfgMemoryBackend.get(s) === "cognee" &&
+			cfgMemoryBackend.get(s.grantAuthority()) === "cognee" &&
+			cfgCogneeApiKey.provenance(s) !== "project",
+	),
+	cogneeDatasetActive: whenSettings(
+		s =>
+			cfgMemoryBackend.get(s) === "cognee" &&
+			cfgMemoryBackend.get(s.grantAuthority()) === "cognee" &&
+			cfgCogneeDataset.provenance(s) !== "project",
+	),
+	cogneeScopingActive: whenSettings(
+		s =>
+			cfgMemoryBackend.get(s) === "cognee" &&
+			cfgMemoryBackend.get(s.grantAuthority()) === "cognee" &&
+			cfgCogneeScoping.provenance(s) !== "project",
+	),
 	autolearnActive: whenSettings(s => cfgAutolearnEnabled.get(s) === true),
 	autoThinkingActive: whenSettings(s => cfgDefaultThinkingLevel.get(s) === "auto"),
 	usageAwareFallbackEnabled: whenSettings(s => cfgRetryUsageAwareFallback.get(s) === true),

@@ -72,7 +72,7 @@ export function countUserTurns(entries: readonly SessionEntry[], start = 0): num
 	return count;
 }
 
-function extractUserText(msg: { content: unknown }): string {
+export function extractUserText(msg: { content: unknown }): string {
 	const content = msg.content;
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -88,7 +88,7 @@ function extractUserText(msg: { content: unknown }): string {
 	return parts.join("\n");
 }
 
-function extractAssistantText(msg: AssistantMessage): string {
+export function extractAssistantText(msg: AssistantMessage): string {
 	const parts: string[] = [];
 	for (const block of msg.content) {
 		if (block.type === "text" && block.text) parts.push(block.text);

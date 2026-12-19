@@ -1,15 +1,19 @@
 /** Backend plumbing shared by the long-term memory tools (retain, recall, reflect, memory_edit). */
 import { logger, toError } from "@oh-my-pi/pi-utils";
+import { isCogneeConfigured, isCogneeOperatorEnabled, loadCogneeConfig } from "../cognee/config";
+import type { CogneeSessionState } from "../cognee/state";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import type { HindsightSessionState } from "../hindsight/state";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { MnemopiBankTarget, MnemopiSessionState } from "../mnemopi/state";
 import type { ToolSession } from "./registry";
 
-/** Whether the session's memory backend serves retain/recall/reflect: Mnemopi, or a configured Hindsight. */
+/** Whether the session's memory backend serves retain/recall/reflect: Mnemopi, or a configured Hindsight/Cognee. */
 export function hasRecallBackend(session: ToolSession): boolean {
 	const backend = cfgMemoryBackend.get(session.settings);
 	if (backend === "mnemopi") return true;
+	if (backend === "cognee")
+		return isCogneeOperatorEnabled(session.settings) && isCogneeConfigured(loadCogneeConfig(session.settings));
 	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
 }
 
@@ -24,6 +28,13 @@ export function requireMnemopi(session: ToolSession): MnemopiSessionState {
 export function requireHindsight(session: ToolSession): HindsightSessionState {
 	const state = session.getHindsightSessionState?.();
 	if (!state) throw new Error("Hindsight backend is not initialised for this session.");
+	return state;
+}
+
+/** The session's Cognee state, or the error a tool reports when it is missing. */
+export function requireCognee(session: ToolSession): CogneeSessionState {
+	const state = session.getCogneeSessionState?.();
+	if (!state) throw new Error("Cognee backend is not initialised for this session.");
 	return state;
 }
 
