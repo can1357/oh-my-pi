@@ -18,6 +18,7 @@ import type { AssistantRetryRecovery, ToolResultMessage, UserContentBlock } from
 import type { Rule } from "../capability/rule";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
+import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { CacheWarmingAction, CacheWarmingRentMethod } from "../session/cache-warmer";
 import type { TodoItem } from "../tools/details/todo";
@@ -282,7 +283,7 @@ export interface TurnEndEvent {
 }
 
 // ============================================================================
-// Auto-compaction / Auto-retry Events
+// Compaction / Auto-retry Events
 // ============================================================================
 
 /** Fired when auto-compaction starts */
@@ -303,6 +304,12 @@ export interface AutoCompactionEndEvent {
 	/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */
 	skipped?: boolean;
 }
+
+/** Fired once per manual compaction, including when it tries multiple methods. */
+export type ManualCompactionStartEvent = Extract<AgentSessionEvent, { type: "manual_compaction_start" }>;
+
+/** Reports the final outcome of a started manual compaction. */
+export type ManualCompactionEndEvent = Extract<AgentSessionEvent, { type: "manual_compaction_end" }>;
 
 /** Fired when auto-retry starts */
 export interface AutoRetryStartEvent {

@@ -131,6 +131,8 @@ import type {
 	CacheWarmingDecisionEventResult,
 	ContextEvent,
 	GoalUpdatedEvent,
+	ManualCompactionEndEvent,
+	ManualCompactionStartEvent,
 	RetryFallbackAppliedEvent,
 	RetryFallbackSucceededEvent,
 	SessionBeforeBranchEvent,
@@ -1605,6 +1607,8 @@ export type {
 	AutoCompactionStartEvent,
 	AutoRetryEndEvent,
 	AutoRetryStartEvent,
+	ManualCompactionEndEvent,
+	ManualCompactionStartEvent,
 	RetryFallbackAppliedEvent,
 	RetryFallbackSucceededEvent,
 	TodoReminderEvent,
@@ -2000,6 +2004,8 @@ export type ExtensionEvent =
 	| ToolExecutionEndEvent
 	| AutoCompactionStartEvent
 	| AutoCompactionEndEvent
+	| ManualCompactionStartEvent
+	| ManualCompactionEndEvent
 	| AutoRetryStartEvent
 	| AutoRetryEndEvent
 	| RetryFallbackAppliedEvent
@@ -2288,6 +2294,8 @@ export interface ExtensionAPI {
 	on(event: "tool_execution_end", handler: ExtensionHandler<ToolExecutionEndEvent>): void;
 	on(event: "auto_compaction_start", handler: ExtensionHandler<AutoCompactionStartEvent>): void;
 	on(event: "auto_compaction_end", handler: ExtensionHandler<AutoCompactionEndEvent>): void;
+	on(event: "manual_compaction_start", handler: ExtensionHandler<ManualCompactionStartEvent>): void;
+	on(event: "manual_compaction_end", handler: ExtensionHandler<ManualCompactionEndEvent>): void;
 	on(event: "auto_retry_start", handler: ExtensionHandler<AutoRetryStartEvent>): void;
 	on(event: "auto_retry_end", handler: ExtensionHandler<AutoRetryEndEvent>): void;
 	on(event: "retry_fallback_applied", handler: ExtensionHandler<RetryFallbackAppliedEvent>): void;

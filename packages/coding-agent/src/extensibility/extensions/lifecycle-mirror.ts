@@ -23,8 +23,9 @@
  * `willContinue` (and `awaitingAsyncWork` when only outside work resumes the
  * run), the session's `agent_end` (the run's end) to a plain `agent_end`.
  */
-import { logger } from "@oh-my-pi/pi-utils";
+import { asRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import type { ExtensionRunner } from "./runner";
 import type {
@@ -33,6 +34,8 @@ import type {
 	AutoCompactionStartEvent,
 	AutoRetryEndEvent,
 	AutoRetryStartEvent,
+	ManualCompactionEndEvent,
+	ManualCompactionStartEvent,
 	MessageEndEvent,
 	MessageStartEvent,
 	MessageUpdateEvent,
@@ -64,7 +67,11 @@ function cloneNotificationField(value: unknown): unknown {
 		const json = JSON.stringify(value);
 		if (json !== undefined) return JSON.parse(json) as unknown;
 	} catch {}
-	return String(value);
+	try {
+		return String(value);
+	} catch {
+		return undefined;
+	}
 }
 
 /** Build a detached, notification-only snapshot of an `AgentMessage`. */
@@ -76,6 +83,14 @@ function cloneMessageNotification(message: AgentMessage): AgentMessage {
 		snapshot[key] = cloneNotificationField(Reflect.get(message, key));
 	}
 	return snapshot as unknown as AgentMessage;
+}
+
+/** Keep the committed summary even if an extension supplied uncopyable metadata. */
+function cloneCompactionResult(result: CompactionResult): CompactionResult {
+	const snapshot = { ...result };
+	if (result.details !== undefined) snapshot.details = cloneNotificationField(result.details);
+	if (result.preserveData) snapshot.preserveData = asRecord(cloneNotificationField(result.preserveData)) ?? undefined;
+	return snapshot;
 }
 
 /** Extension events `extensionEventFromSessionEvent` maps onto. */
@@ -92,6 +107,8 @@ export type MappedExtensionEvent =
 	| ToolExecutionEndEvent
 	| AutoCompactionStartEvent
 	| AutoCompactionEndEvent
+	| ManualCompactionStartEvent
+	| ManualCompactionEndEvent
 	| AutoRetryStartEvent
 	| AutoRetryEndEvent
 	| RetryFallbackAppliedEvent
@@ -193,6 +210,10 @@ export function extensionEventFromSessionEvent(
 				errorMessage: event.errorMessage,
 				skipped: event.skipped,
 			};
+		case "manual_compaction_start":
+			return { ...event };
+		case "manual_compaction_end":
+			return event.result ? { ...event, result: cloneCompactionResult(event.result) } : { ...event };
 		case "auto_retry_start":
 			return {
 				type: "auto_retry_start",

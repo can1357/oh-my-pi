@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can track manual compactions and handoffs with `manual_compaction_start` and `manual_compaction_end`, including failures, cancellations and skips ([#22668](https://github.com/can1357/oh-my-pi/pull/22668) by [@wufei-png](https://github.com/wufei-png)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
