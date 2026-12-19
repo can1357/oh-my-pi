@@ -19,6 +19,8 @@ export interface ExtensionDiscoveryOptions {
 	extensionRoots?: () => EffectiveExtensionRoots;
 	/** Include ambient hooks (default true). */
 	includeAmbientHooks?: boolean;
+	/** Warn and skip a configured extension path that cannot be read instead of failing discovery. */
+	skipUnreadablePaths?: boolean;
 }
 
 /**
@@ -40,6 +42,7 @@ export async function discoverSessionExtensionPaths(
 	return discoverExtensionPaths(configuredPaths, cwd, disabledExtensionIds, {
 		ambient: !explicitOnly,
 		includeAmbientHooks: options.includeAmbientHooks,
+		skipUnreadablePaths: options.skipUnreadablePaths,
 	});
 }
 
