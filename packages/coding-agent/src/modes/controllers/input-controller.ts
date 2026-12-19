@@ -4266,7 +4266,7 @@ export class InputController {
 		);
 	}
 
-	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */
+	/** `app.tools.toggleVisibility`: tool activity detailed → concise → grouped → hidden → detailed. */
 	cycleToolActivity(): void {
 		const next =
 			TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(this.ctx.toolActivity) + 1) % TOOL_ACTIVITY_MODES.length]!;

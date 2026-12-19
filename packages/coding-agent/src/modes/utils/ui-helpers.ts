@@ -112,6 +112,7 @@ export type ReplayTarget = Pick<
 	| "presentFileChanges"
 	| "presentReadGroup"
 	| "presentExecRun"
+	| "presentUsage"
 > & {
 	readonly shell: Pick<Shell, "transcript" | "native">;
 	/** Takes over the live state a mid-turn rebuild leaves; a replica has none. */

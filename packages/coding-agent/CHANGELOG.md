@@ -333,6 +333,14 @@
 - Consecutive waits interrupted by background job output now appear in one card with all reported lines and the total wait time.
 - Long sessions fork faster through `/fork`, `--fork`, and Tern. Resuming long sessions in the terminal is also faster, especially on Windows.
 - The pull and merge request picker in `/review` and `/annotate code-review` now searches all open requests as you type, lets you load more results, and opens request numbers or pasted links directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
+- `/modelpreset` opens on the preset in use and filters as you type ([#22210](https://github.com/can1357/oh-my-pi/issues/22210))
+- `/annotate` on a local file pastes `path:line — note` lines instead of the whole file ([#22158](https://github.com/can1357/oh-my-pi/issues/22158))
+- `/session` counts calls whose provider reported no token counts ([#22200](https://github.com/can1357/oh-my-pi/issues/22200))
+- The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)` ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
+- Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
+- After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
+- `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
+- `display.toolActivity: grouped` folds back-to-back tool calls into one row (`Ran 4 commands (+2 · bun check · bun test)`, or `5 tool calls (Read ×2 · Grep · Bash ×2)`) that names the running call and counts failures; Ctrl+O opens every call ([#21438](https://github.com/can1357/oh-my-pi/pull/21438) by [@STRML](https://github.com/STRML), based on [#16726](https://github.com/can1357/oh-my-pi/pull/16726) by [@Quentin-M](https://github.com/Quentin-M))
 
 ### Fixed
 

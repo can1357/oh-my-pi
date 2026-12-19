@@ -15,7 +15,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import type { TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
+import type { TspCardStatus, TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { HubRecentLine } from "../pickers/agent-hub";
 
 /** Terminal-only facts on a `tool` node's `term` prop (the tool block's plus the view's). */
@@ -31,6 +31,8 @@ export interface ToolTerm {
 	 * the concise row ({@link activityLine}, `display.toolActivity: concise`).
 	 */
 	readonly compact?: "label" | "bare" | "concise";
+	/** Status a labelled row's glyph draws in place of the muted bullet (a run's summary). */
+	readonly compactStatus?: TspCardStatus;
 	/** The concise row: the call in the Agent Hub's recent-activity format. */
 	readonly activityLine?: HubRecentLine;
 	/** The compact row's summary: bold label, muted detail. */
