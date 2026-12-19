@@ -47,6 +47,7 @@ import {
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import { isUsageUnbilled } from "@oh-my-pi/pi-catalog/types";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
@@ -102,7 +103,7 @@ export type PromptCacheTier = "short" | "long";
 const MAX_IDLE_WARMING_AGE_MS = 30 * 60_000;
 /** A refresh or bridge compaction is sent only when it is expected to save at least this many dollars. */
 const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
-/** Explicitly free models get one refresh per real reply, never a chain of zero-cost replays. */
+/** Minimum expected reusable tokens for a confirmed free prefix to earn its single refresh. */
 const MINIMUM_EXPECTED_REUSE_TOKENS = 4_096;
 /**
  * Chance that a real request arrives before the cache entry expires while the
@@ -731,21 +732,13 @@ export class CacheWarmer {
 			if (message.stopReason !== "error" && (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)) {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
-				const { usage } = message;
 				if (
 					message.stopReason !== "aborted" &&
 					message.model === pending.model.id &&
-					usage.cost.total === 0 &&
 					getModelPricingStatus(pending.model) === "free" &&
-					!usage.tokensMissing &&
-					!usage.aiuMissing &&
-					!usage.aiu?.nano &&
-					!usage.premiumRequests &&
-					!usage.credits?.cost &&
-					!usage.credits?.committedCost &&
-					!usage.credits?.acuCost
+					isUsageUnbilled(message.usage)
 				) {
-					pending.freeCacheTokens = usage.cacheRead + usage.cacheWrite;
+					pending.freeCacheTokens = message.usage.cacheRead + message.usage.cacheWrite;
 				}
 				pending.requestId = message.requestId;
 				this.#publish(pending);
@@ -906,6 +899,9 @@ export class CacheWarmer {
 					...(decision.compactCost !== undefined ? { compactCost: decision.compactCost } : {}),
 					spentCost: decision.spentCost,
 					continuationProbability: decision.continuationProbability,
+					...(decision.expectedReuseTokens !== undefined
+						? { expectedReuseTokens: decision.expectedReuseTokens }
+						: {}),
 					action: decision.action,
 				}).then(override => ({ override })),
 				timedOut,
@@ -1228,7 +1224,7 @@ export class CacheWarmer {
 	}
 
 	/**
-	 * The warmer's action on priced `decision`. Idle: refresh while the expected savings clear the floor.
+	 * The warmer's action on a free-token or priced `decision`. Idle: refresh while the expected savings clear the floor.
 	 * Streaming (ski rental): refresh while the spend so far plus this refresh stays within the cheapest
 	 * buy-out, then compact when that saves at least the floor over letting the entry expire, else stop. A
 	 * compaction found too late to read the entry before it expires waits one more refresh.
