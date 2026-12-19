@@ -28,11 +28,90 @@ describe("AuthStorage api-key login upsert", () => {
 	// Most tests neutralize the env leg so ambient shell / ~/.env keys cannot
 	// hide the stored credential behavior under test. Login-persisted API keys
 	// have their own precedence coverage below.
-	const fixture = authFixture({ disk: true });
+	const fixture = authFixture();
 	// Prevent ambient environment keys from hiding stored-credential behavior.
 	let getEnvApiKeySpy: Mock<typeof envApiKey.getEnvApiKey>;
 	beforeEach(() => {
 		getEnvApiKeySpy = vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	it("replaces Token Plan Cookies by API-token identity without collapsing different tokens", async () => {
+		const firstToken = "sk-sp-first";
+		const secondToken = "sk-sp-second";
+
+		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
+			type: "api_key",
+			key: serializeAlibabaTokenPlanCredential(firstToken, "session=old"),
+			source: "login",
+		});
+		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
+			type: "api_key",
+			key: serializeAlibabaTokenPlanCredential(firstToken, "session=fresh"),
+			source: "login",
+		});
+		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
+			type: "api_key",
+			key: serializeAlibabaTokenPlanCredential(secondToken, "session=second"),
+			source: "login",
+		});
+
+		expect(fixture.store.listAuthCredentials("alibaba-token-plan").map(entry => entry.credential)).toEqual([
+			{
+				type: "api_key",
+				key: serializeAlibabaTokenPlanCredential(firstToken, "session=fresh"),
+				source: "login",
+			},
+			{
+				type: "api_key",
+				key: serializeAlibabaTokenPlanCredential(secondToken, "session=second"),
+				source: "login",
+			},
+		]);
+
+		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
+			type: "api_key",
+			key: firstToken,
+			source: "login",
+		});
+		expect(fixture.store.listAuthCredentials("alibaba-token-plan").map(entry => entry.credential)).toEqual([
+			{ type: "api_key", key: firstToken, source: "login" },
+			{
+				type: "api_key",
+				key: serializeAlibabaTokenPlanCredential(secondToken, "session=second"),
+				source: "login",
+			},
+		]);
+	});
+
+	it("offers Gemini API-key login and stores the pasted key for google", async () => {
+		expect(getOAuthProviders().find(provider => provider.id === "google")?.available).toBe(true);
+		await fixture.auth.oauth.login("google", { onAuth: () => {}, onPrompt: async () => "  AIza-gemini-key  " });
+
+		expect(fixture.store.listAuthCredentials("google").map(entry => entry.credential)).toEqual([
+			{ type: "api_key", key: "AIza-gemini-key", source: "login" },
+		]);
+		expect(await fixture.auth.keys.get("google", "session-gemini")).toBe("AIza-gemini-key");
+	});
+
+	it("uses a fresh OpenCode Go login over an existing env fallback", async () => {
+		getEnvApiKeySpy.mockImplementation(provider => (provider === "opencode-go" ? "old-opencode-key" : undefined));
+
+		await fixture.auth.oauth.login("opencode-go", {
+			onAuth: () => {},
+			onPrompt: async () => "new-opencode-key",
+		});
+
+		expect(await fixture.auth.keys.get("opencode-go", "session-opencode-go-login")).toBe("new-opencode-key");
+		expect(await fixture.auth.keys.peek("opencode-go")).toBe("new-opencode-key");
+	});
+});
+
+describe("AuthStorage api-key login rows read through a second connection", () => {
+	// Each test counts stored rows through a second, read-only connection, so these tests keep the store in a file.
+	const fixture = authFixture({ disk: true });
+	beforeEach(() => {
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 	});
 	afterEach(() => vi.restoreAllMocks());
 
@@ -92,54 +171,6 @@ describe("AuthStorage api-key login upsert", () => {
 		]);
 	});
 
-	it("replaces Token Plan Cookies by API-token identity without collapsing different tokens", async () => {
-		const firstToken = "sk-sp-first";
-		const secondToken = "sk-sp-second";
-
-		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
-			type: "api_key",
-			key: serializeAlibabaTokenPlanCredential(firstToken, "session=old"),
-			source: "login",
-		});
-		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
-			type: "api_key",
-			key: serializeAlibabaTokenPlanCredential(firstToken, "session=fresh"),
-			source: "login",
-		});
-		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
-			type: "api_key",
-			key: serializeAlibabaTokenPlanCredential(secondToken, "session=second"),
-			source: "login",
-		});
-
-		expect(fixture.store.listAuthCredentials("alibaba-token-plan").map(entry => entry.credential)).toEqual([
-			{
-				type: "api_key",
-				key: serializeAlibabaTokenPlanCredential(firstToken, "session=fresh"),
-				source: "login",
-			},
-			{
-				type: "api_key",
-				key: serializeAlibabaTokenPlanCredential(secondToken, "session=second"),
-				source: "login",
-			},
-		]);
-
-		await fixture.store.upsertAuthCredential("alibaba-token-plan", {
-			type: "api_key",
-			key: firstToken,
-			source: "login",
-		});
-		expect(fixture.store.listAuthCredentials("alibaba-token-plan").map(entry => entry.credential)).toEqual([
-			{ type: "api_key", key: firstToken, source: "login" },
-			{
-				type: "api_key",
-				key: serializeAlibabaTokenPlanCredential(secondToken, "session=second"),
-				source: "login",
-			},
-		]);
-	});
-
 	it("hard-deletes superseded api-key rows when a different key replaces them", async () => {
 		await fixture.store.saveApiKey("kagi", "old-key-123");
 		await fixture.store.saveApiKey("kagi", "new-key-456");
@@ -193,27 +224,5 @@ describe("AuthStorage api-key login upsert", () => {
 		expect(stored.credential.key).toBe("same-deepseek-key");
 		expect(fixture.store.getApiKey("deepseek")).toBe("same-deepseek-key");
 		expect(await fixture.auth.keys.get("deepseek", "session-deepseek-relogin")).toBe("same-deepseek-key");
-	});
-
-	it("offers Gemini API-key login and stores the pasted key for google", async () => {
-		expect(getOAuthProviders().find(provider => provider.id === "google")?.available).toBe(true);
-		await fixture.auth.oauth.login("google", { onAuth: () => {}, onPrompt: async () => "  AIza-gemini-key  " });
-
-		expect(fixture.store.listAuthCredentials("google").map(entry => entry.credential)).toEqual([
-			{ type: "api_key", key: "AIza-gemini-key", source: "login" },
-		]);
-		expect(await fixture.auth.keys.get("google", "session-gemini")).toBe("AIza-gemini-key");
-	});
-
-	it("uses a fresh OpenCode Go login over an existing env fallback", async () => {
-		getEnvApiKeySpy.mockImplementation(provider => (provider === "opencode-go" ? "old-opencode-key" : undefined));
-
-		await fixture.auth.oauth.login("opencode-go", {
-			onAuth: () => {},
-			onPrompt: async () => "new-opencode-key",
-		});
-
-		expect(await fixture.auth.keys.get("opencode-go", "session-opencode-go-login")).toBe("new-opencode-key");
-		expect(await fixture.auth.keys.peek("opencode-go")).toBe("new-opencode-key");
 	});
 });

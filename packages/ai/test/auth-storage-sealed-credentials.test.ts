@@ -166,7 +166,8 @@ describe("sealed credential rows", () => {
 	});
 
 	it("compare-and-sets a sealed row by its opened contents", async () => {
-		const store = open({ cipher, encrypt: true });
+		// One connection checks its own compare-and-set, so nothing here reopens the file.
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"), { cipher, encrypt: true });
 		const [stored] = await store.upsertAuthCredential(PROVIDER, login);
 		const expected = serializeCredential(PROVIDER, login)!.data;
 

@@ -1518,7 +1518,8 @@ describe("ModelRegistry", () => {
 					],
 				},
 			});
-			const cacheDbPath = ":memory:";
+			// The restart reads what survived the close of the cache file, so this test keeps its own file.
+			const cacheDbPath = path.join(tempDir, "copilot-models.db");
 			const copilotIds = (registry: ModelRegistry) =>
 				providerModels(registry, "github-copilot").map(model => model.id);
 			const registry = create(undefined, { fetch, cacheDbPath });
