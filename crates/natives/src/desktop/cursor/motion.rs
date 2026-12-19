@@ -697,8 +697,13 @@ mod tests {
 		let mut marks = Marks::default();
 		assert!(marks_at(&mut m, &mut marks, now + ms(16)) > 0);
 		let first = marks.dots().to_vec();
+		assert!(first.iter().all(|mark| mark.x >= -2), "no trail behind the rim");
 		marks_at(&mut m, &mut marks, now + ms(200));
 		assert_eq!(marks.dots(), first);
+		assert_eq!(m.next_wake(now + ms(200)), None, "no animation while held");
+		let up = now + ms(600);
+		m.press(false, up);
+		assert_eq!(marks_at(&mut m, &mut marks, up), 0, "the rim vanishes on release");
 	}
 
 	#[test]
