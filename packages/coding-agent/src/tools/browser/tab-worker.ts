@@ -26,6 +26,7 @@ import { CSSQueryHandler } from "puppeteer-core/internal/common/CSSQueryHandler.
 import { getQueryHandlerAndSelector } from "puppeteer-core/internal/common/GetQueryHandler.js";
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
+import type { CursorAppearance } from "../cursor-appearance";
 import { resolveToCwd } from "../path-utils";
 import {
 	bindRunFacade,
@@ -339,6 +340,11 @@ declare module "devtools-protocol/types/protocol-mapping" {
 		interface Commands {
 			/** The omp relay's own command: the other extensions' frames it hid in the tab, for the worker driving it. */
 			"OMP.takeHiddenFrames": { paramsType: []; returnType: { frames?: unknown } };
+			/** How the relay draws input from this connection. */
+			"OMP.setCursorAppearance": {
+				paramsType: [{ appearance: CursorAppearance }];
+				returnType: Record<string, never>;
+			};
 			/** The omp relay's own command: navigate a tab with Chrome's tab API, no debugger needed. */
 			"OMP.navigateTab": {
 				paramsType: [{ targetId: string; action: TabNavigation; url?: string; timeoutMs: number }];
@@ -2850,16 +2856,11 @@ export class WorkerCore {
 		const sent = JSON.stringify(session.cursor);
 		if (sent === this.#cursorSent) return;
 		this.#cursorSent = sent;
-		const connection = browserConnection(this.#browser);
-		// Puppeteer's protocol map cannot express the relay-private method; the send signature is otherwise identical.
-		const send = connection.send as unknown as (
-			this: typeof connection,
-			method: string,
-			params: Record<string, unknown>,
-		) => Promise<unknown>;
-		send.call(connection, "OMP.setCursorAppearance", { appearance: session.cursor }).catch(() => {
-			// Cosmetic: the run's input goes on regardless.
-		});
+		browserConnection(this.#browser)
+			.send("OMP.setCursorAppearance", { appearance: session.cursor })
+			.catch(() => {
+				// Cosmetic: the run's input goes on regardless.
+			});
 	}
 
 	/** Refuse a helper whose CDP domain Chrome's extension debugger API, which the omp relay drives tabs through, lacks. */

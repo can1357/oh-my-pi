@@ -472,10 +472,15 @@ fn run(
 	let mut marks = Marks::default();
 	let mut next = Some(first);
 	let mut scope = Scope::Display;
+	let mut refresh = true;
 	loop {
 		let now = Instant::now();
-		let refresh = next.is_none();
 		if let Some(command) = next.take() {
+			// A click or release alone keeps the window-relative anchor. A point
+			// anywhere in this batch places it anew, even if a click follows.
+			if matches!(command, Command::Lead(..) | Command::Track(..) | Command::Drag(_)) {
+				refresh = false;
+			}
 			if let Command::Lead(_, target, _) | Command::Track(_, target) = &command
 				&& *target != scope
 			{
@@ -512,6 +517,7 @@ fn run(
 		if !render(&mut *surface, &mut motion, &mut marks, scope, shared, now, refresh) {
 			break;
 		}
+		refresh = true;
 		surface.pump();
 		let mut wait = motion
 			.next_wake(Instant::now())
@@ -584,7 +590,7 @@ mod tests {
 
 	#[derive(Clone, Debug, PartialEq)]
 	enum Event {
-		Show(Frame, Appearance),
+		Show(Frame, Appearance, bool),
 		Hide,
 	}
 
@@ -608,12 +614,16 @@ mod tests {
 			_: &Marks,
 			appearance: Appearance,
 			_: Scope,
-			_: bool,
+			refresh: bool,
 		) -> CoreResult<()> {
 			if self.fail {
 				return Err(DesktopError::window_unavailable("overlay gone"));
 			}
-			self.log.events.lock().push(Event::Show(*frame, appearance));
+			self
+				.log
+				.events
+				.lock()
+				.push(Event::Show(*frame, appearance, refresh));
 			Ok(())
 		}
 
@@ -660,7 +670,7 @@ mod tests {
 			.lock()
 			.iter()
 			.filter_map(|e| match e {
-				Event::Show(f, _) => Some(*f),
+				Event::Show(f, ..) => Some(*f),
 				Event::Hide => None,
 			})
 			.collect()
@@ -686,7 +696,7 @@ mod tests {
 				false
 			));
 			assert!(
-				matches!(surface.log.events.lock().pop(), Some(Event::Show(_, actual)) if actual == look)
+				matches!(surface.log.events.lock().pop(), Some(Event::Show(_, actual, _)) if actual == look)
 			);
 		}
 	}
@@ -744,7 +754,7 @@ mod tests {
 		let log = Arc::new(Log::default());
 		let mut c = cursor(&log, true, false);
 		let (_source, token) = token();
-		c.lead((0.0, 0.0), Scope::Display, &token);
+		c.lead((10.0, 10.0), Scope::Window { id: 1, pid: 42, origin: (0, 0) }, &token);
 		{
 			let _held = c.press();
 			thread::sleep(Duration::from_millis(100));
@@ -752,9 +762,18 @@ mod tests {
 		}
 		thread::sleep(Duration::from_millis(220));
 		assert_eq!(shown(&log).last().unwrap().press, 0.0, "released on drop");
+		// After the window moves, a gesture cleanup or click without a new
+		// point must not place the cursor back at the old screen coordinates.
+		let start = log.events.lock().len();
+		c.button(false);
 		c.click(1);
-		thread::sleep(Duration::from_millis(60));
+		drop(c);
 		assert!(shown(&log).last().unwrap().ripples[0].is_some());
+		assert!(
+			!log.events.lock()[start..]
+				.iter()
+				.any(|e| matches!(e, Event::Show(_, _, false)))
+		);
 	}
 
 	#[test]
