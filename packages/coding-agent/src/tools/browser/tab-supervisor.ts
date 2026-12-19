@@ -19,6 +19,8 @@ import { webpExclusionForModel } from "../../utils/image-input";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
+import { cursorAppearance } from "../cursor-appearance";
+import { cfgAgentCursorStyle } from "../settings";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "../tool-errors";
@@ -1408,6 +1410,15 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 		screenshotLimits: model && screenshotLimits(model),
 		// Only a registered prelude defines the `computer` global the notice names; the setting alone does not.
 		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
+		// The caller's, not the tab owner's: an agent may drive a tab another opened. Only the omp relay draws it, and
+		// resolving an agent's appearance assigns its color slot.
+		cursor:
+			tabs.get(name)?.kindTag === "relay"
+				? cursorAppearance(
+						opts.session.getAgentId?.() ?? undefined,
+						cfgAgentCursorStyle.get(opts.session.settings) === "umbra",
+					)
+				: undefined,
 	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);

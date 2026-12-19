@@ -2075,6 +2075,8 @@ export class WorkerCore {
 	#userDriven = false;
 	/** The tab is driven through the omp browser relay (Chrome's extension debugger API). */
 	#relay = false;
+	/** The cursor appearance last sent to the omp relay for this worker's connection, as JSON. */
+	#cursorSent: string | undefined;
 	/** Buttons and keys `tab.mouseDown` / `tab.keyDown` pressed and nothing released yet; a run that is cut off releases them. */
 	readonly #heldButtons = new Set<MouseButton>();
 	readonly #heldKeys = new Set<KeyInput>();
@@ -2636,6 +2638,7 @@ export class WorkerCore {
 		};
 		this.#active = active;
 		this.#unanswered = active;
+		this.#sendCursorAppearance(msg.session);
 		this.#downloads?.setRunActive(true);
 		for (const text of this.#heldDialogNotices.splice(0)) this.#notice(text);
 		this.#pageDialogs?.start(PAGE_DIALOG_LOOK_INTERVAL_MS);
@@ -2835,6 +2838,28 @@ export class WorkerCore {
 				},
 			});
 		}
+	}
+
+	/**
+	 * Tell the omp relay how its page overlay draws the input this run sends: the calling agent's cursor. Sent ahead of
+	 * that input on the same connection, so the relay holds it first, and never awaited: input waits for no answer. An
+	 * older relay refuses the method and draws its own arrow.
+	 */
+	#sendCursorAppearance(session: SessionSnapshot): void {
+		if (!this.#relay || !session.cursor || !this.#browser) return;
+		const sent = JSON.stringify(session.cursor);
+		if (sent === this.#cursorSent) return;
+		this.#cursorSent = sent;
+		const connection = browserConnection(this.#browser);
+		// Puppeteer's protocol map cannot express the relay-private method; the send signature is otherwise identical.
+		const send = connection.send as unknown as (
+			this: typeof connection,
+			method: string,
+			params: Record<string, unknown>,
+		) => Promise<unknown>;
+		send.call(connection, "OMP.setCursorAppearance", { appearance: session.cursor }).catch(() => {
+			// Cosmetic: the run's input goes on regardless.
+		});
 	}
 
 	/** Refuse a helper whose CDP domain Chrome's extension debugger API, which the omp relay drives tabs through, lacks. */

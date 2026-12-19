@@ -2520,6 +2520,50 @@ describe("RelayBridge page overlay", () => {
 		expect(JSON.stringify(ext.messages.filter(msg => msg.t === "input"))).not.toContain("secret");
 	});
 
+	it("draws each claiming client's input in the appearance it set before sending it", async () => {
+		const bridge = new RelayBridge();
+		const ext = extension(bridge, [tab({ tabId: 1 })], OVERLAY);
+		// Two agents' workers driving one Chrome tab, each over its own connection.
+		const [first, firstId] = client(bridge, pageId(1));
+		const firstSession = await attachPage(bridge, ext, first, firstId, 1);
+		const [second, secondId] = client(bridge, pageId(1));
+		const secondSession = await attachPage(bridge, ext, second, secondId, 1);
+		await ack(bridge, ext, "overlay");
+
+		const setAppearance = (connId: number, appearance: unknown) =>
+			request(bridge, connId, { method: "OMP.setCursorAppearance", params: { appearance } });
+		const move = (connId: number, sessionId: string, x: number) =>
+			request(bridge, connId, {
+				sessionId,
+				method: "Input.dispatchMouseEvent",
+				params: { type: "mouseMoved", x, y: 1 },
+			});
+		const answerAll = async () => {
+			for (const rpc of ext.pending("send")) await answer(bridge, ext, rpc.id);
+		};
+		const drawn = () => inputs(ext).map(([, input]) => input);
+
+		const agent = { dark: true, fill: [0x6972ff, 0x4465ff, 0x005bfb] as const };
+		const setId = await setAppearance(firstId, agent);
+		expect(first.reply(setId)).toMatchObject({ result: {} });
+		await move(firstId, firstSession, 1);
+		// The client's next run sets another appearance before Chrome acknowledges the earlier move.
+		await setAppearance(firstId, { dark: false });
+		await move(firstId, firstSession, 2);
+		// The other client set none: its input keeps omp's own arrow, whatever the first one set.
+		await move(secondId, secondSession, 3);
+		// A malformed appearance resets the client to omp's own arrow rather than keeping the last one.
+		await setAppearance(firstId, { dark: true, fill: [0x6972ff, "blue", 0] });
+		await move(firstId, firstSession, 4);
+		await answerAll();
+		expect(drawn()).toEqual([
+			{ kind: "move", x: 1, y: 1, appearance: agent },
+			{ kind: "move", x: 2, y: 1, appearance: { dark: false } },
+			{ kind: "move", x: 3, y: 1 },
+			{ kind: "move", x: 4, y: 1 },
+		]);
+	});
+
 	it("draws in the browser of the claimed tab when another browser has a tab with the same id", async () => {
 		const bridge = new RelayBridge();
 		const chrome = extension(bridge, [tab({ tabId: 1 })], { ...OVERLAY, instanceId: "chrome" });

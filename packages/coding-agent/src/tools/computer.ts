@@ -23,11 +23,13 @@ import {
 } from "./computer/protocol";
 import { type ComputerController, ComputerSupervisor } from "./computer/supervisor";
 import { computerTurnInFlight, registerComputerController } from "./computer/owner-state";
+import { cursorAppearance } from "./cursor-appearance";
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { ToolError, throwIfAborted } from "./tool-errors";
 import { clampTimeout } from "./tool-timeouts";
 import {
+	cfgAgentCursorStyle,
 	cfgComputerAgentCursor,
 	cfgComputerTakeover,
 	cfgComputerDisplay,
@@ -325,7 +327,10 @@ async function invokeComputer(
 			};
 		}
 		case "capabilities": {
-			const capabilities = await controller.capabilities(buildComputerSnapshot(session, true), context.signal);
+			const capabilities = await controller.capabilities(
+				buildComputerSnapshot(session, controller, true),
+				context.signal,
+			);
 			throwIfAborted(context.signal);
 			return { content: [], details: capabilities };
 		}
@@ -353,7 +358,7 @@ function computerCaller(
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Computer act helper timed out after ${budgetMs}ms`);
 		const direct = Array.isArray(request);
-		const snapshot = buildComputerSnapshot(session, !direct || isReadOnlyComputerCall(request));
+		const snapshot = buildComputerSnapshot(session, controller, !direct || isReadOnlyComputerCall(request));
 		const code = direct
 			? renderComputerCall(request)
 			: renderFunctionRun(
@@ -384,17 +389,28 @@ function resolveComputerRunCode(params: ComputerRunParams | ComputerCallParams):
 }
 
 /** Freezes the current session settings into the snapshot every worker command carries. */
-function buildComputerSnapshot(session: ToolSession, readOnly: boolean): ComputerSessionSnapshot {
+function buildComputerSnapshot(
+	session: ToolSession,
+	controller: ComputerController,
+	readOnly: boolean,
+): ComputerSessionSnapshot {
 	const coordinateSafe = usesCoordinateSafeImageSizing(session.getActiveModel?.());
 	const cap = (configured: number, safe: number) => (coordinateSafe ? Math.min(configured, safe) : configured);
+	const agentId = session.getAgentId?.() ?? undefined;
+	const agentCursor = controller.activeAgentCursor ?? cfgComputerAgentCursor.get(session.settings);
 	return {
 		cwd: session.cwd,
 		sessionId: session.getEvalSessionId?.() ?? session.getSessionId?.() ?? "computer",
-		agentId: session.getAgentId?.() ?? undefined,
+		agentId,
 		captureMaxWidth: cap(cfgComputerMaxWidth.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_WIDTH),
 		captureMaxHeight: cap(cfgComputerMaxHeight.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_HEIGHT),
 		display: cfgComputerDisplay.get(session.settings),
-		agentCursor: cfgComputerAgentCursor.get(session.settings),
+		agentCursor,
+		// Resolving an agent's palette assigns its slot. Inspections don't need one.
+		cursorAppearance:
+			agentCursor && !readOnly
+				? cursorAppearance(agentId, cfgAgentCursorStyle.get(session.settings) === "umbra")
+				: undefined,
 		readOnly,
 		takeover: cfgComputerTakeover.get(session.settings),
 		displayTurn: computerTurnInFlight(session.getEvalKernelOwnerId?.() ?? undefined),
@@ -413,7 +429,7 @@ async function runComputer(
 	// Direct inspection calls run read-only so the desktop guard backs the read approval tier.
 	const readOnly = params.action === "call" ? isReadOnlyComputerCall(params.chain) : (params.read_only ?? false);
 	const timeoutSeconds = clampTimeout("computer", params.timeout, cfgToolsMaxTimeout.get(session.settings));
-	const snapshot = buildComputerSnapshot(session, readOnly);
+	const snapshot = buildComputerSnapshot(session, controller, readOnly);
 	const run = await controller.run(code, timeoutSeconds * 1000, snapshot, signal, context.context);
 	throwIfAborted(signal);
 
