@@ -118,20 +118,23 @@ fn filter_next(input: &str, exit_code: i32) -> String {
 }
 
 fn is_next_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	line.starts_with('▲')
 		|| line.starts_with('-')
-		|| line.starts_with('✓') && !lower.contains("error") && !lower.contains("warning")
+		|| line.starts_with('✓')
+			&& !primitives::with_ascii_lowercase(line, |lower| {
+				lower.contains("error") || lower.contains("warning")
+			})
 		|| line.starts_with('○') && line.contains("Static")
 		|| line.starts_with('●') && (line.contains("SSG") || line.contains("Dynamic"))
 		|| line.starts_with('ƒ') && line.contains("Dynamic")
-		|| lower.starts_with("creating an optimized")
-		|| lower.starts_with("compiling")
-		|| lower.starts_with("collecting page data")
-		|| lower.starts_with("generating static pages")
-		|| lower.starts_with("finalizing page optimization")
-		|| lower.starts_with("collecting build traces")
-		|| lower.starts_with("linting and checking")
+		|| starts_with(line, "creating an optimized")
+		|| starts_with(line, "compiling")
+		|| starts_with(line, "collecting page data")
+		|| starts_with(line, "generating static pages")
+		|| starts_with(line, "finalizing page optimization")
+		|| starts_with(line, "collecting build traces")
+		|| starts_with(line, "linting and checking")
 		|| is_spinner_frame(line)
 }
 
