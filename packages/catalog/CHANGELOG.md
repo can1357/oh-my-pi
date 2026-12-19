@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added GPT Image 2.5 and 2.6 Sunburst and Flare for generation and editing with an OpenAI API key ([#22698](https://github.com/can1357/oh-my-pi/pull/22698) by [@camjac251](https://github.com/camjac251), building on [#14373](https://github.com/can1357/oh-my-pi/pull/14373) by [@dannyisbad](https://github.com/dannyisbad)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
