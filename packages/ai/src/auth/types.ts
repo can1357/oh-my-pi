@@ -219,8 +219,6 @@ export type CompletionProbeCredential =
 			email?: string;
 			enterpriseUrl?: string;
 			apiEndpoint?: string;
-			orgId?: string;
-			region?: string;
 	  };
 
 /**
@@ -568,8 +566,6 @@ export interface OAuthRequestIdentity {
 	 * Claude `device_id` follow the account actually serving the request.
 	 */
 	accountId?: string;
-	orgId?: string;
-	region?: string;
 }
 
 /**
@@ -591,7 +587,6 @@ export interface OAuthAccess {
 	/** Organization/workspace the credential is scoped to (Anthropic/ChatGPT multi-subscription). */
 	orgId?: string;
 	orgName?: string;
-	region?: string;
 }
 
 /**

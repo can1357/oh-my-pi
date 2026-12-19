@@ -827,11 +827,6 @@ export interface OpenAICompletionsOptions extends StreamOptions {
 	openrouterVariant?: string;
 	/** Prompt-cache policy. Explicit caching is opt-in. */
 	promptCache?: OpenAIPromptCacheOptions;
-	/**
-	 * Send no `X-Stainless-Timeout` for the first-event budget. For adapter
-	 * wrappers whose native client strips the SDK telemetry headers.
-	 */
-	omitStainlessTimeoutHeader?: boolean;
 }
 
 type AppliedToolStrictMode = "mixed" | "all_strict" | "none";
@@ -1053,10 +1048,7 @@ const streamOpenAICompletionsOnce = (
 					);
 				}
 				try {
-					const headersWithTimeout = withStainlessTimeout(
-						headers,
-						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
-					);
+					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
 					const { events, response, requestId } = await postOpenAIStream<ChatCompletionChunk>({
 						url: completionsUrl,
 						headers: headersWithTimeout,
@@ -3016,8 +3008,9 @@ export function convertMessages(
 			}
 			// Tier 2: When the provider requires reasoning_content but there are genuinely no
 			// thinking blocks at all (e.g. proxy stripped reasoning_content from the response),
-			// emit an empty string, the most honest representation of "no reasoning
-			// was captured".
+			// emit the configured fallback (empty string by default — the most honest
+			// representation of "no reasoning was captured"). Providers that validate
+			// the exact value opt in via `syntheticReasoningContentFallback`.
 			if (
 				needsReasoningField &&
 				!hasReasoningField &&
@@ -3025,7 +3018,7 @@ export function convertMessages(
 				!compat.allowsSyntheticReasoningContentForToolCalls
 			) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				assistantMsg[reasoningField] = "";
+				assistantMsg[reasoningField] = compat.syntheticReasoningContentFallback ?? "";
 				hasReasoningField = true;
 			}
 			// Tier 3: For providers that accept synthetic placeholders (Kimi, OpenRouter).

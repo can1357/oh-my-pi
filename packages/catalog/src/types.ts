@@ -421,6 +421,12 @@ export interface OpenAICompat {
 	/** Whether the provider accepts a synthetic placeholder (e.g. ".") for missing reasoning_content on tool-call turns. Default: true. Set to false for providers like DeepSeek that validate the exact reasoning_content value. */
 	allowsSyntheticReasoningContentForToolCalls?: boolean;
 	/**
+	 * Value emitted for the reasoning field on tool-call turns when the provider
+	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
+	 * captured. Default: "". For upstreams that validate the exact value.
+	 */
+	syntheticReasoningContentFallback?: string;
+	/**
 	 * Replay preserved thinking blocks as `reasoning_content` (or the configured
 	 * `reasoningContentField`) on EVERY assistant turn that carried reasoning,
 	 * regardless of whether the upstream provider validates the field. Local
@@ -761,8 +767,6 @@ export interface AnthropicCompat {
 	supportsEagerToolInputStreaming?: boolean;
 	/** Whether long prompt-cache retention (`ttl: "1h"`) is supported. Default: true for canonical Anthropic API. */
 	supportsLongCacheRetention?: boolean;
-	/** Whether a `ttl: "1h"` breakpoint on API-key requests adds the `extended-cache-ttl-2025-04-11` beta. Unset: true (Vertex rawPredict URLs never send it). */
-	extendedCacheTtlBeta?: boolean;
 	/**
 	 * Whether mid-conversation `role: "system"` messages are accepted in the
 	 * `messages` array. When unset, auto-detected from model and deployment policy.
@@ -915,11 +919,6 @@ export interface AnthropicCompat {
 	 * `{ type: "between_tools" }`. Unset keeps the direct-provider behavior.
 	 */
 	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools";
-	/**
-	 * `output_config.effort` pinned on a `between_tools` turn. Unset leaves
-	 * the turn's effort untouched.
-	 */
-	betweenToolsEffort?: "low" | "medium" | "high";
 	/** The model is a fast-mode SKU: send `speed: "fast"` with the fast-mode beta. Default: false. */
 	fastMode?: boolean;
 	/**
@@ -1081,6 +1080,8 @@ export interface ResolvedOpenAISharedCompat {
 	requiresReasoningContentForToolCalls: boolean;
 	requiresReasoningContentForAllAssistantTurns: boolean;
 	allowsSyntheticReasoningContentForToolCalls: boolean;
+	/** See {@link OpenAICompat.syntheticReasoningContentFallback}. */
+	syntheticReasoningContentFallback?: string;
 	replayReasoningContent: boolean;
 	qwenPreserveThinking: boolean;
 	qwenTemplateReasoningEffort: boolean;
@@ -1183,6 +1184,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresReasoningContentForToolCalls"
 			| "requiresReasoningContentForAllAssistantTurns"
 			| "allowsSyntheticReasoningContentForToolCalls"
+			| "syntheticReasoningContentFallback"
 			| "replayReasoningContent"
 			| "qwenPreserveThinking"
 			| "qwenTemplateReasoningEffort"
@@ -1356,9 +1358,7 @@ export type ResolvedAnthropicCompat = Required<
 		AnthropicCompat,
 		| "streamIdleTimeoutMs"
 		| "bedrockMessagesApi"
-		| "extendedCacheTtlBeta"
 		| "disabledThinking"
-		| "betweenToolsEffort"
 		| "stripThinkingHistory"
 		| "fastMode"
 		| "additiveSessionHeader"
@@ -1367,12 +1367,8 @@ export type ResolvedAnthropicCompat = Required<
 		| "supportsNoneToolChoice"
 	>
 > & {
-	/** Extended-cache-ttl beta opt-out; undefined sends it where a 1h breakpoint needs it. */
-	extendedCacheTtlBeta?: AnthropicCompat["extendedCacheTtlBeta"];
 	/** Disabled-thinking wire form; undefined keeps the direct-provider behavior. */
 	disabledThinking?: AnthropicCompat["disabledThinking"];
-	/** Effort pinned on `between_tools` turns; undefined leaves effort untouched. */
-	betweenToolsEffort?: AnthropicCompat["betweenToolsEffort"];
 	/** Strip thinking history on non-thinking-led and disabled-thinking turns; undefined behaves as false. */
 	stripThinkingHistory?: AnthropicCompat["stripThinkingHistory"];
 	/** Fast-mode SKU; undefined behaves as false. */

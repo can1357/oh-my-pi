@@ -634,7 +634,7 @@ export class ModelBrowserState {
 		return perfText(item, this.measured(item), mode);
 	}
 
-	/** The detail line's facts after the name: badges, window, output, price, capabilities, speed, credits, blurb. */
+	/** The detail line's facts after the name: badges, window, output, price, capabilities, speed, blurb. */
 	detailFacts(
 		item: ModelBrowserItem,
 		options: { badges: boolean; description: boolean; symbol?: (key: string) => string },

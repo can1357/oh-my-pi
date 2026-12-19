@@ -734,14 +734,7 @@ export function createStrictCompletionProbe(): CompletionProbe {
 			return { ok: null, reason: `no bearer-compatible probe model bundled for provider ${input.provider}` };
 		}
 		const apiKey = composeProbeApiKey(input.provider, input.credential);
-		const oauthIdentity =
-			input.credential.type === "oauth"
-				? {
-						accountId: input.credential.accountId,
-						orgId: input.credential.orgId,
-						region: input.credential.region,
-					}
-				: undefined;
+		const oauthIdentity = input.credential.type === "oauth" ? { accountId: input.credential.accountId } : undefined;
 		let lastFailure: CredentialCompletionResult | undefined;
 		for (const model of candidates) {
 			if (input.signal.aborted) {

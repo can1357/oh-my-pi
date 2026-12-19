@@ -94,10 +94,7 @@ export function materializeTimeBasedCost(value: unknown): TimeBasedCost {
  * The dated card due at `timestamp`: the one with the latest `effectiveFrom`
  * at or before it, in any order, or undefined before the first card.
  */
-export function dueDatedCard<T extends { effectiveFrom: number }>(
-	cards: readonly T[],
-	timestamp: number,
-): T | undefined {
+function dueDatedCard<T extends { effectiveFrom: number }>(cards: readonly T[], timestamp: number): T | undefined {
 	let due: T | undefined;
 	for (const candidate of cards) {
 		if (candidate.effectiveFrom <= timestamp && (due === undefined || candidate.effectiveFrom > due.effectiveFrom)) {

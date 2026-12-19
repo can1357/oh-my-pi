@@ -148,6 +148,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"reasoning-effort-map": wire("reasoningEffortMap", OAI, "object"),
 	"reasoning-opaque-replay": wire("reasoningOpaqueReplay", ["openai"]),
 	"replay-reasoning-content": wire("replayReasoningContent", ["openai"]),
+	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
 	"fold-user-after-tool-result": wire("foldUserAfterToolResult", OAI),
 	"wrap-tool-result-json": wire("wrapToolResultJson", OAI),
@@ -231,7 +232,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"allow-anthropic-header-overrides": wire("allowAnthropicHeaderOverrides", ["anthropic"]),
 	"disable-adaptive-thinking": wire("disableAdaptiveThinking", ["anthropic"]),
 	"disable-strict-tools": wire("disableStrictTools", ["anthropic"]),
-	"between-tools-effort": wire("betweenToolsEffort", ["anthropic"], "scalar", ["low", "medium", "high"]),
 	"disabled-thinking": wire("disabledThinking", ["anthropic", "bedrock"], "scalar", [
 		"omit",
 		"disabled",
@@ -239,7 +239,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"between-tools",
 	]),
 	"escape-builtin-tool-names": wire("escapeBuiltinToolNames", ["anthropic"]),
-	"extended-cache-ttl-beta": wire("extendedCacheTtlBeta", ["anthropic"]),
 	"fast-mode": wire("fastMode", ["anthropic"]),
 	"first-party-provider": wire("firstPartyProvider", ["anthropic"]),
 	"honors-claude-code-beta-kill-switch": wire("honorsClaudeCodeBetaKillSwitch", ["anthropic"]),
