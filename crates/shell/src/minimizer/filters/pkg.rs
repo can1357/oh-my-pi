@@ -645,14 +645,15 @@ fn contains_audit_or_security_summary(input: &str) -> bool {
 }
 
 fn is_audit_or_security_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
 	// 'funding' deliberately excluded: funding nags are stripped as noise and
 	// must NOT bypass head_tail_cap. Real audit findings ('audit'/'vulnerab'/
 	// 'security') still trip the bypass.
-	lower.contains("audit")
-		|| lower.contains("audited")
-		|| lower.contains("vulnerab")
-		|| lower.contains("security")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("audit")
+			|| lower.contains("audited")
+			|| lower.contains("vulnerab")
+			|| lower.contains("security")
+	})
 }
 
 fn is_error_or_summary(line: &str) -> bool {
