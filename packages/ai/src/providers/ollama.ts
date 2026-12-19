@@ -759,8 +759,12 @@ const streamOllamaOnce = (
 /** Retry EOS-only Ollama completions before the agent loop sees an empty stop. */
 export const streamOllama: StreamFunction<"ollama-chat"> = (model, context, options) =>
 	// Defused here, where the healing scanner is built: no caller gets one without the other.
-	withDefusedToolMarkup(model, context, wire =>
-		withReplaySafeStreamRetry(model, wire, options, streamOllamaOnce, {
-			retryEmptyCompletion: true,
-		}),
+	withDefusedToolMarkup(
+		model,
+		context,
+		wire =>
+			withReplaySafeStreamRetry(model, wire, options, streamOllamaOnce, {
+				retryEmptyCompletion: true,
+			}),
+		options?.textToolCalls,
 	);
