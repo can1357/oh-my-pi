@@ -38,6 +38,7 @@ import { decodeDataUri } from "./openai-data-uri";
 import {
 	geminiToolCallExtraContent,
 	geminiToolCallFunctionSignature,
+	isStoredGeminiSignature,
 	rawGeminiToolCallSignature,
 	storeGeminiToolCallSignature,
 } from "./openai-completions";
@@ -319,24 +320,30 @@ function buildAssistantMessage(
 }
 
 /**
- * Stamp the replayed tool-call turns that carry a Gemini signature as `model`'s own: they came from this gateway
- * model, and a turn labeled as a foreign model loses its signature in `transformMessages`. Native Gemini
- * transports replay the raw signature; every other transport keeps the stored envelope.
+ * Stamp the replayed tool-call turns that carry a Gemini signature envelope ({@link isStoredGeminiSignature}) as
+ * `model`'s own: they came from this gateway model, and a turn labeled as a foreign model loses its signature in
+ * `transformMessages`. A turn whose calls carry no envelope (a Responses client sends every call's item id back as
+ * its signature) keeps its foreign label, so each provider handles its reasoning as another model's. In an adopted
+ * turn a call without an envelope carries no signature. Native Gemini transports replay the raw signature; every
+ * other transport keeps the stored envelope.
  */
 export function adoptReplayedGeminiSignatures(context: Context, model: Model): void {
 	const nativeGemini =
 		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions";
 	for (const message of context.messages) {
 		if (message.role !== "assistant") continue;
-		if (!message.content.some(block => block.type === "toolCall" && block.thoughtSignature)) continue;
+		if (
+			!message.content.some(block => block.type === "toolCall" && isStoredGeminiSignature(block.thoughtSignature))
+		) {
+			continue;
+		}
 		message.provider = model.provider;
 		message.api = model.api;
 		message.model = model.id;
-		if (!nativeGemini) continue;
 		for (const block of message.content) {
-			if (block.type === "toolCall" && block.thoughtSignature) {
-				block.thoughtSignature = rawGeminiToolCallSignature(block.thoughtSignature);
-			}
+			if (block.type !== "toolCall" || block.thoughtSignature === undefined) continue;
+			if (!isStoredGeminiSignature(block.thoughtSignature)) block.thoughtSignature = undefined;
+			else if (nativeGemini) block.thoughtSignature = rawGeminiToolCallSignature(block.thoughtSignature);
 		}
 	}
 }

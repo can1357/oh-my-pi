@@ -528,7 +528,11 @@ async function handleFormatEndpoint(
 	let parsed: ParsedFormatRequest;
 	try {
 		parsed = route.module.parseRequest(body, req.headers);
-		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+		// Both wires replay a client's signed tool-call turns under the gateway's own label; adopt them as the
+		// resolved model's turns so transformMessages keeps their Gemini signatures.
+		if (route.module === openaiChat || route.module === openaiResponses) {
+			openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+		}
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const message = error instanceof Error ? error.message : String(error);
