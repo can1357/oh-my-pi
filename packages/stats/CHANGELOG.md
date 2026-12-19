@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.4] - 2026-12-19
+
 ### Removed
 
 - Removed the year-in-review report for a calendar year.
