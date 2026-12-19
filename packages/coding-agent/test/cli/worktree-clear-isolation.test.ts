@@ -129,3 +129,45 @@ describe("worktree clear task-isolation ownership", () => {
 		expect(await exists(retained)).toBe(kept);
 	});
 });
+
+// Git links a checkout back with a relative gitdir under `worktree.useRelativePaths`. Resolved against the
+// process cwd instead of the checkout, a live PR checkout looked untracked and `clear` deleted it.
+describe("worktree clear PR checkouts", () => {
+	let root: string;
+	let savedEnv: string | undefined;
+
+	beforeEach(async () => {
+		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-clear-pr-"));
+		savedEnv = process.env.OMP_WORKTREE_DIR;
+		delete process.env.OMP_WORKTREE_DIR;
+		setWorktreesDir(path.join(root, "wt"));
+		vi.spyOn(console, "log").mockImplementation(() => {});
+	});
+
+	afterEach(async () => {
+		setWorktreesDir(undefined);
+		if (savedEnv === undefined) delete process.env.OMP_WORKTREE_DIR;
+		else process.env.OMP_WORKTREE_DIR = savedEnv;
+		vi.restoreAllMocks();
+		await fs.rm(root, { recursive: true, force: true });
+	});
+
+	/** A PR checkout whose `.git` file links back to `repo` relatively; `tracked` keeps its admin dir. */
+	async function relativeCheckout(name: string, tracked: boolean): Promise<string> {
+		const adminDir = path.join(root, "repo", ".git", "worktrees", name);
+		if (tracked) await Bun.write(path.join(adminDir, "HEAD"), `ref: refs/heads/${name}\n`);
+		const dir = path.join(root, "wt", name);
+		await Bun.write(path.join(dir, ".git"), `gitdir: ${path.relative(dir, adminDir)}\n`);
+		return dir;
+	}
+
+	it("keeps a tracked checkout with a relative gitdir and still clears an untracked one", async () => {
+		const live = await relativeCheckout("pr-live", true);
+		const stale = await relativeCheckout("pr-stale", false);
+
+		await clearWorktrees({ all: false, dryRun: false, json: true });
+
+		expect(await Bun.file(path.join(live, ".git")).exists()).toBe(true);
+		expect(await Bun.file(path.join(stale, ".git")).exists()).toBe(false);
+	});
+});
