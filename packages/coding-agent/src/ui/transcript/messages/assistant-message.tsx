@@ -4,6 +4,7 @@
  * in order, keyed by content index so streamed deltas reach a native terminal
  * as appends to the same node.
  *
+ * - A `label` heads the turn as a badge in its tone (`/live`'s spoken reply).
  * - Text is `md`; the block being written carries `stream: true` until the
  *   reply settles. Relative links are handed to native terminals resolved
  *   (once the block closes). A settled reply's ```svg fences become rasters
@@ -48,9 +49,10 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
-import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import {
@@ -139,8 +141,8 @@ export interface AssistantMessageModel {
 	readonly toolResultMedia?: Reactive<ReadonlyMap<string, ToolResultMedia>>;
 	/** Session-resolved destinations of relative prose links. */
 	readonly linkTargets?: Reactive<ReadonlyMap<string, string>>;
-	/** Tone of the reply's prose (`/live`'s spoken reply reads in the accent); undefined keeps the theme's text. */
-	readonly tone?: Reactive<TspTone | undefined>;
+	/** Render a spoken transcript as accented, italic text, not Markdown. */
+	readonly spoken?: boolean;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded?: Reactive<boolean>;
 	/** The same error is pinned above the composer (the terminal then keeps only the expanded inline copy). */
@@ -174,7 +176,7 @@ export interface AssistantMessageModel {
 	readonly thinkingRenderers?: Reactive<readonly AssistantThinkingRenderer[]>;
 	/** Index in the full reply of this segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
-	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
+	/** The session's fleet: `agent://<id>` / `proc://<id>` references in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
 }
 
@@ -219,6 +221,7 @@ type Part =
 			marks?: readonly TspSpan[];
 			termChips?: readonly RichTextTermChip[];
 	  }
+	| { kind: "spoken"; text: string }
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "svg"; source: string }
 	| { kind: "embed"; html: string }
@@ -438,7 +441,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const showImages = flag(model.showImages, true);
 		const native = nativeRendering();
 		// Tern draws a reply's ```svg fences itself, as vectors in its own palette and fonts, streaming or settled.
-		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
+		const renderSvg = !native && flag(model.renderSvg, false) && showImages;
 		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
 		const tail = finalized ? undefined : thinkingTail(answer);
@@ -508,6 +511,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 								streaming,
 							)
 						: content.text;
+				if (model.spoken) {
+					const text = providerDisplayText(rendered.trim(), obfuscator, streaming, wireRefs);
+					out.set(`t${i}`, { kind: "spoken", text: replaceTabs(text) });
+					continue;
+				}
 				let count = 0;
 				const slot = (): string => (count++ === 0 ? `t${i}` : `t${i}.${count - 1}`);
 				const linked = (text: string): string =>
@@ -587,6 +595,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
 					if (!picture) pictures = undefined;
 					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
+					else if (figure.kind === "svg" && !showFigureImages())
+						markdown("SVG figure · `/copy` for source", false);
 					else if (picture) {
 						if (pictures) pictures.push(figure.html);
 						else out.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });
@@ -750,7 +760,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						embedHost={model.embedHost}
 						showFigureImages={showFigureImages}
 						rate={() => read(model.thinkingRate) ?? 0}
-						tone={() => read(model.tone)}
 						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
 						fleet={model.fleet}
 					/>
@@ -854,37 +863,45 @@ function ReplyPart(props: {
 	embedHost?: EmbedHost;
 	showFigureImages: () => boolean;
 	rate: () => number;
-	tone: () => TspTone | undefined;
 	thinkingRenderers: () => readonly AssistantThinkingRenderer[];
 	fleet: FleetView | undefined;
 }): JSXNode {
 	const initial = untrack(props.part);
 	const kind = initial?.kind;
 	const slot = props.slot;
+	if (kind === "spoken") {
+		return (
+			<text
+				key={slot}
+				role="omp.assistant.spoken"
+				wrap="word"
+				spans={() => {
+					const part = props.part();
+					return part?.kind === "spoken" ? [{ t: part.text, s: "accent em" }] : [];
+				}}
+			/>
+		);
+	}
 	if (kind === "text") {
 		const text = (): Extract<Part, { kind: "text" }> | undefined => {
 			const part = props.part();
 			return part?.kind === "text" ? part : undefined;
 		};
+		// Settled prose only: a streaming tail may hold half a reference.
+		const prose = computed(() => {
+			const part = text();
+			if (!part) return undefined;
+			const fleet = part.stream ? undefined : props.fleet?.mentions(part.native, part.marks);
+			return fleet ?? { text: part.native, marks: part.marks };
+		});
 		return (
 			<md
 				key={slot}
-				text={() => text()?.native ?? ""}
-				// Settled prose only: a streaming tail would re-scan for names on every delta.
-				marks={() => {
-					const part = text();
-					if (!part) return undefined;
-					const own = part.marks;
-					// A mention inside one of the text's own marks stays that mark's text.
-					const fleet = part.stream ? undefined : props.fleet?.marks(part.native, own);
-					if (!own?.length) return fleet;
-					if (!fleet?.length) return own;
-					return [...own, ...fleet].sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
-				}}
+				text={() => prose()?.text ?? ""}
+				marks={() => prose()?.marks}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}
-				tone={props.tone}
 				term={() => ({
 					source: text()?.source,
 					chips: text()?.termChips,

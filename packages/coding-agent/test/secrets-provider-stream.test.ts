@@ -372,11 +372,15 @@ describe("provider secret stream", () => {
 		inner.push({ type: "text_start", contentIndex: 2, partial: raw });
 		inner.push({ type: "text_end", contentIndex: 2, content: clean, partial: raw });
 		raw.providerPayload = {
-			type: "geminiNativeContent",
+			type: "cursorHistory",
+			wireRoute: "test-route",
 			digest: "replay-digest",
-			content: {
-				parts: [{ text: thinking.thinking, thoughtSignature: LITERAL }, { inlineData: { data: LITERAL } }],
-			},
+			records: [
+				JSON.stringify({
+					role: "assistant",
+					content: [{ type: "reasoning", text: thinking.thinking, providerOptions: { signature: LITERAL } }],
+				}),
+			],
 		};
 		raw.ttft = 17;
 		raw.usage.output = 13;

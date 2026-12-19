@@ -116,7 +116,7 @@ export function inlineText(input: string): string {
 	return replaceTabs(input).replace(/\s+/g, " ").trim();
 }
 
-/** Inline code runs as `code` spans, the rest plain. */
+/** Inline code runs as `code` spans, Markdown links and bare URLs as `link` spans with their `href`, the rest plain. */
 export function inlineCodeSpans(value: string): TspSpan[] {
 	return value
 		.split(/(`[^`]+`)/)
@@ -125,8 +125,25 @@ export function inlineCodeSpans(value: string): TspSpan[] {
 				? []
 				: piece.length > 2 && piece.startsWith("`") && piece.endsWith("`")
 					? [{ s: "code", t: piece.slice(1, -1) }]
-					: [{ t: piece }],
+					: linkSpans(piece),
 		);
+}
+
+/** A Markdown link `[label](url)` (groups 1, 2) or a bare URL (group 3); trailing sentence punctuation stays text. */
+const INLINE_LINK = /\[([^\]\n]+)\]\(((?:https?|tern):\/\/[^\s)]+)\)|((?:https?|tern):\/\/[^\s<>()[\]]*[^\s<>()[\].,;:!?'"])/g;
+
+/** `text` with its links as `link` spans carrying `href`, the rest plain. */
+function linkSpans(text: string): TspSpan[] {
+	const spans: TspSpan[] = [];
+	let at = 0;
+	for (const match of text.matchAll(INLINE_LINK)) {
+		if (match.index > at) spans.push({ t: text.slice(at, match.index) });
+		const href = match[2] ?? match[3]!;
+		spans.push({ s: "link", t: match[1] ?? href, href });
+		at = match.index + match[0].length;
+	}
+	if (at < text.length) spans.push({ t: text.slice(at) });
+	return spans;
 }
 
 /** Display labels: sanitized, the recommendation badged, unique, never a reserved label. */

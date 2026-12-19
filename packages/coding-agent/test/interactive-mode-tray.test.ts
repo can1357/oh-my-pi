@@ -436,7 +436,7 @@ describe("InteractiveMode tray", () => {
 		expect(show).toHaveBeenLastCalledWith("bg_2");
 		const sheet = mode.shell.overlays.top()!;
 		const described = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
-		expect(described.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
+		expect(described.find(node => node.k === "tabs")?.p?.active).toBe("bg_2");
 		const focused = mode.shell.focused();
 		expect(focused !== null && nodesOf(sheet.node).includes(focused)).toBe(true);
 	});
@@ -451,7 +451,7 @@ describe("InteractiveMode tray", () => {
 			mode.showJobsSheet("bg_2");
 			const sheet = mode.shell.overlays.top()!;
 			const listed = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
-			expect(listed.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
+			expect(listed.find(node => node.k === "tabs")?.p?.active).toBe("bg_2");
 		} finally {
 			Reflect.deleteProperty(mode, "viewSession");
 		}
