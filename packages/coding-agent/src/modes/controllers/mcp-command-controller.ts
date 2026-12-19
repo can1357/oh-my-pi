@@ -693,7 +693,8 @@ export class MCPCommandController {
 			{ label: "Project level", path: projectPath, servers: projectConfig.mcpServers ?? {} },
 		];
 		const configServerNames = new Set(configured.flatMap(c => Object.keys(c.servers)));
-		const disabledServerNames = new Set(userConfig.disabledServers ?? []);
+		const overrideLists = mcpServerOverrideLists(userConfig);
+		const disabledServerNames = overrideLists.disabledServers;
 
 		const manager = this.#ctx.mcpManager;
 		// Servers `o2ctl mcp mount` connected for this process
@@ -739,7 +740,9 @@ export class MCPCommandController {
 
 		for (const { label, path, servers } of configured) {
 			const rows = Object.entries(servers).map(([name, config]) => {
-				const status = config.enabled === false ? fg("warning", " ◌ inactive") : statusOf(name);
+				const status = isMcpServerEnabled(name, config, overrideLists)
+					? statusOf(name)
+					: fg("warning", " ◌ inactive");
 				return `  ${fg("accent", name)}${status} ${fg("dim", `[${config.type ?? "stdio"}]`)}`;
 			});
 			section(label, ` (${shortenPath(path)}):`, rows);
