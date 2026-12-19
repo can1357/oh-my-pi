@@ -319,6 +319,14 @@
 - Long sessions fork faster through `/fork`, `--fork`, and Tern. Resuming long sessions in the terminal is also faster, especially on Windows.
 - The pull and merge request picker in `/review` and `/annotate code-review` now searches all open requests as you type, lets you load more results, and opens request numbers or pasted links directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
 
+### Changed
+
+- Coding agents now distinguish greenfield and established compatibility contracts, defaulting undeclared projects and scopes to preserving existing behavior. ([#15782](https://github.com/can1357/oh-my-pi/pull/15782) by [@mvid](https://github.com/mvid)).
+- `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
+- `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
+- The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- Coding agents now use the declared compatibility posture. Undeclared projects and scopes default to `established`. Published and persisted contracts stay protected in every posture ([#15782](https://github.com/can1357/oh-my-pi/pull/15782) by [@mvid](https://github.com/mvid)).
+
 ### Fixed
 
 - Old Homebrew kegs on macOS are now cleaned up during updates when `lsof` only reports stat warnings for other mounts, such as an unreachable Time Machine share, instead of being kept because of those unrelated warnings
