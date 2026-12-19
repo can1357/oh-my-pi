@@ -215,7 +215,7 @@ function paintText(node: UiNode, cx: PaintContext): Block {
 function paintCanvas(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as CanvasProps;
 	const rows = props.paint(cx.width);
-	if (!props.onMouse || rows.length === 0) return { rows };
+	if (!node.handlers.onMouse || rows.length === 0) return { rows };
 	return { rows, hits: [{ node, row: 0, col: 0, width: cx.width, height: rows.length }] };
 }
 
@@ -231,8 +231,7 @@ definePainter("text", paintText);
 definePainter("canvas", paintCanvas);
 defineWidget("canvas", {
 	mouse(node, mouse, at) {
-		const props = node.props();
-		return "onMouse" in props ? (props.onMouse?.({ ...mouse, ...at }) ?? false) : false;
+		return node.handlers.onMouse?.({ ...mouse, ...at }) ?? false;
 	},
 });
 definePainter("rows", paintRows);

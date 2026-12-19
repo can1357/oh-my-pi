@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, test } from "bun:test";
 import { createRoot, createSurface, isUiNode, type JSXNode, settle, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
+import type { MouseEvent, TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { kittyPlacementRows, kittyTransmit } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages, type TerminalImagesOptions } from "@oh-my-pi/pi-tui/driver/images/store";
@@ -148,6 +148,78 @@ test("the backend paints images through its supplied image store", async () => {
 		term.output.length = 0;
 		backend.start();
 		expect(term.output.join("").match(/\x1b_Ga=p/g)).toHaveLength(2);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
+test("an image receives mouse input only within its fitted cells, relative to the picture", async () => {
+	const term = await startProcessDriver();
+	const events: MouseEvent[] = [];
+	const onMouse = (event: MouseEvent) => {
+		events.push(event);
+		return true;
+	};
+	const surface = createSurface(() => ({
+		main: (
+			<col>
+				<text>Caption</text>
+				<image blob={BLOB} w={100} h={100} max={{ w: "4ch" }} onMouse={onMouse} />
+				<image blob="missing" alt="fallback" onMouse={onMouse} />
+			</col>
+		),
+	}));
+	const backend = new TermBackend({ surface, driver: term.driver, theme: () => theme, images: store().seam });
+	try {
+		backend.start();
+		// The 4×2 image starts at terminal row 2. Neither the right margin nor the fallback is part of it.
+		term.feed("\x1b[<0;1;2M");
+		term.feed("\x1b[<32;4;3M");
+		term.feed("\x1b[<32;5;3M");
+		term.feed("\x1b[<0;1;4M");
+		expect(events).toMatchObject([
+			{ action: "press", row: 0, col: 0 },
+			{ action: "drag", row: 1, col: 3 },
+		]);
+	} finally {
+		backend.stop();
+		surface.dispose();
+		await term.driver.stop();
+	}
+});
+
+test("a fullscreen image clipped by the viewport still routes hits on its visible rows", async () => {
+	const term = await startProcessDriver();
+	const events: MouseEvent[] = [];
+	const onMouse = (event: MouseEvent) => {
+		events.push(event);
+		return true;
+	};
+	const tail = Array.from({ length: term.driver.rows - 4 }, (_, i) => `tail ${i}`);
+	const surface = createSurface(() => ({
+		main: [<image blob={BLOB} w={100} h={100} max={{ w: "10ch" }} onMouse={onMouse} />, <rows lines={tail} />],
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver: term.driver,
+		theme: () => theme,
+		images: store().seam,
+		screen: () => "fullscreen",
+		separator: () => 0,
+	});
+	try {
+		backend.start();
+		// 10x5 image + (rows - 4) tail rows = rows + 1 total: image row 0 scrolls above the viewport,
+		// image rows 1..4 occupy terminal rows 1..4, and tail starts at terminal row 5.
+		term.feed("\x1b[<0;1;1M");
+		term.feed("\x1b[<32;10;4M");
+		term.feed("\x1b[<0;1;5M");
+		expect(events).toMatchObject([
+			{ action: "press", row: 1, col: 0 },
+			{ action: "drag", row: 4, col: 9 },
+		]);
 	} finally {
 		backend.stop();
 		surface.dispose();
