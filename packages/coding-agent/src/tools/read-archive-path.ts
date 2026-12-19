@@ -5,7 +5,7 @@ import {
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
 import type { ToolSession } from "../sdk";
-import { resolveReadPath } from "./path-utils";
+import { resolveReadPath, ZIP_DOCUMENT_MEMBER_RE } from "./path-utils";
 import {
 	findSuffixMatchCached,
 	isNotFoundError,
@@ -22,9 +22,6 @@ export interface ResolvedArchiveReadPath {
 	/** Container format, when the file's extension does not name it (`report.docx:word/document.xml`). */
 	format?: ArchiveFormat;
 }
-
-/** ZIP-container documents followed by a `:member` part (`doc.docx:word/document.xml`); bare reads convert to text. */
-const ZIP_DOCUMENT_MEMBER_RE = /\.(?:docx|docm|dotx|xlsx|xlsm|pptx|pptm|odt|ods|odp|epub)(?=:)/gi;
 
 /** Whether the file's first `length` bytes sniff as `format`; an unreadable file does not. */
 async function hasMagic(absolutePath: string, format: ArchiveFormat, length: number): Promise<boolean> {

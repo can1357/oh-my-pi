@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 import { glob } from "@oh-my-pi/pi-natives";
+import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import {
 	expandTilde,
 	hasFsCode,
@@ -656,13 +657,8 @@ async function delimitedPathPartResolves(entry: string, cwd: string, splitter: P
  */
 type DelimitedResolveRequirement = "all" | "some" | "none";
 
-async function tryDelimitedPathSplit(
-	entry: string,
-	cwd: string,
-	splitter: PathEntrySplitter,
-	mode: DelimitedPathSplitMode,
-	requirement: DelimitedResolveRequirement,
-): Promise<string[] | null> {
+/** Split `entry` into normalized candidate parts for `mode`, or null when it is not a plausible split. */
+function splitDelimitedCandidates(entry: string, mode: DelimitedPathSplitMode): string[] | null {
 	const rawParts = splitTopLevelDelimitedPath(entry, mode);
 	if (rawParts.length < 2) return null;
 
@@ -680,6 +676,18 @@ async function tryDelimitedPathSplit(
 	) {
 		return null;
 	}
+	return parts;
+}
+
+async function tryDelimitedPathSplit(
+	entry: string,
+	cwd: string,
+	splitter: PathEntrySplitter,
+	mode: DelimitedPathSplitMode,
+	requirement: DelimitedResolveRequirement,
+): Promise<string[] | null> {
+	const parts = splitDelimitedCandidates(entry, mode);
+	if (!parts) return null;
 
 	if (requirement !== "none") {
 		const resolved = await Promise.all(parts.map(part => delimitedPathPartResolves(part, cwd, splitter)));
@@ -699,7 +707,7 @@ function isExclusionPart(part: string): boolean {
 	return part.length > 1 && part.startsWith("!") && !part.includes("://");
 }
 
-const MISSING_OR_INVALID_URL_CODES = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG", "EINVAL"]);
+const MISSING_OR_INVALID_PATH_CODES = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG", "EINVAL"]);
 
 async function probeInternalUrlTarget(
 	url: string,
@@ -713,7 +721,7 @@ async function probeInternalUrlTarget(
 		if (stat.absent === true) return false;
 		return !requireDirectory || stat.type === "directory";
 	} catch (err) {
-		return !(err instanceof UrlFsError && MISSING_OR_INVALID_URL_CODES.has(err.code));
+		return !(err instanceof UrlFsError && MISSING_OR_INVALID_PATH_CODES.has(err.code));
 	}
 }
 
@@ -820,36 +828,158 @@ export async function splitDelimitedPathEntry(
 }
 
 /**
- * Split a `;` list that names URLs alongside local paths
- * (`https://x;src/a.ts:1-20`, `omp://;Makefile:1-3`). Engages only when URL
- * detection would otherwise claim the whole entry; everything else keeps the
- * normal image/sqlite/archive/literal ordering. Every part must be a URL (per
- * `isUrl`) or an existing literal path without glob characters, so a URL that
- * merely contains `;` (`https://a/x;v=1`) and a literal file named with `;`
- * (including `a;b.md:1-2`, issue #4618) stay whole.
+ * Split `text` on top-level `;`, respecting `"..."` quotes, `\`, and `()`/`[]`/`{}` nesting
+ * so `;` inside `?q=...` jq expressions (like `[limit(1; .name)]` or `"a;b"`) stays intact.
  */
-export async function splitMixedUrlPathList(
-	entry: string,
-	cwd: string,
-	isUrl: (part: string) => boolean,
-): Promise<string[] | null> {
-	const normalizedEntry = normalizePathLikeInput(entry);
-	if (!normalizedEntry.includes(";") || !isUrl(normalizedEntry)) return null;
-	if (!isInternalUrlPath(normalizedEntry)) {
-		if ((await probeLiteralPathExists(normalizedEntry, cwd)) !== "missing") return null;
-		const selectorSplit = splitPathAndSel(normalizedEntry);
-		if (selectorSplit.sel !== undefined && (await probeLiteralPathExists(selectorSplit.path, cwd)) !== "missing") {
-			return null;
+function splitTopLevelSemicolons(text: string): string[] {
+	const parts: string[] = [];
+	let depth = 0;
+	let quoted = false;
+	let start = 0;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (quoted) {
+			if (ch === "\\") i++;
+			else if (ch === '"') quoted = false;
+		} else if (ch === "\\") {
+			i++;
+		} else if (ch === '"') {
+			quoted = true;
+		} else if (ch === "(" || ch === "[" || ch === "{") {
+			depth++;
+		} else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) {
+			depth--;
+		} else if (ch === ";" && depth === 0) {
+			parts.push(text.slice(start, i));
+			start = i + 1;
 		}
 	}
-	const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, parseSearchPath, "semicolon", "none");
-	if (!parts) return null;
-	for (const part of parts) {
-		if (isUrl(part)) continue;
-		const partPath = splitPathAndSel(part).path;
-		if (hasGlobPathChars(partPath) || (await probeLiteralPathExists(partPath, cwd)) !== "exists") return null;
+	parts.push(text.slice(start));
+	return parts.map(normalizePathLikeInput).filter(part => part.length > 0);
+}
+
+/**
+ * Whether `candidate` names an existing filesystem path. Missing/invalid-path errors are `"missing"`; any other
+ * failure (`EACCES`, `EPERM`, `ELOOP`) is `"unknown"`. Never throws, so approval-time probing cannot fail a read.
+ * Routed URLs are never filesystem paths: they report `"missing"` without being resolved.
+ */
+function pathExistsSync(
+	candidate: string,
+	cwd: string,
+	isRoutedUrl: (part: string) => boolean,
+): "exists" | "missing" | "unknown" {
+	if (isRoutedUrl(candidate)) return "missing";
+	try {
+		fs.statSync(resolveToCwd(candidate, cwd));
+		return "exists";
+	} catch (err) {
+		return MISSING_OR_INVALID_PATH_CODES.has((err as NodeJS.ErrnoException).code ?? "") ? "missing" : "unknown";
 	}
-	return parts;
+}
+
+/** ZIP-container documents followed by a `:member` part (`doc.docx:word/document.xml`); bare reads convert to text. Global (`/g`) regex: use with `matchAll` only, never `test`/`exec`, to avoid shared `lastIndex` state. */
+export const ZIP_DOCUMENT_MEMBER_RE = /\.(?:docx|docm|dotx|xlsx|xlsm|pptx|pptm|odt|ods|odp|epub)(?=:)/gi;
+
+/**
+ * Whether `entry` is `archive.ext:member` (or `doc.docx:member`) for a container file that exists on disk. The
+ * member segment must not be only a line selector (`a.zip:1-5` is a selector read, not a member; `a.zip:x.txt:2`
+ * is member `x.txt` with a selector).
+ */
+function isExistingArchiveMemberSync(entry: string, cwd: string, isRoutedUrl: (part: string) => boolean): boolean {
+	const candidates = parseArchivePathCandidates(entry);
+	const normalized = entry.replace(/\\/g, "/");
+	for (const match of normalized.matchAll(ZIP_DOCUMENT_MEMBER_RE)) {
+		const end = (match.index ?? 0) + match[0].length;
+		candidates.push({ archivePath: entry.slice(0, end), subPath: normalized.slice(end + 1) });
+	}
+	for (const { archivePath, subPath } of candidates) {
+		if (archivePath === entry || subPath.length === 0) continue;
+		const firstSegment = subPath.split(";", 1)[0];
+		if (splitPathAndSel(`x:${firstSegment}`).path === "x") continue;
+		if (pathExistsSync(archivePath, cwd, isRoutedUrl) === "exists") return true;
+	}
+	return false;
+}
+
+/**
+ * Synchronous counterpart to {@link splitDelimitedPathEntry} for upfront
+ * approval tier and cache-target calculation. Evaluates every candidate part
+ * whenever a delimited string does not name an existing literal file, so
+ * multi-path reads cannot hide `exec`-tier URIs (e.g. `ssh://`) or restricted
+ * folders behind a benign prefix.
+ */
+export function splitDelimitedPathEntrySync(
+	entry: string,
+	cwd: string,
+	isUrl?: (part: string) => boolean,
+): string[] | null {
+	const normalizedEntry = normalizePathLikeInput(entry);
+	if (nextPathSeparator(normalizedEntry, "mixed") < 0) return null;
+	if (/^file:\/\//i.test(normalizedEntry)) return null;
+	const isRoutedUrl = (s: string): boolean => isInternalUrlPath(s) || Boolean(isUrl?.(s));
+	const stripQuerySuffix = (part: string): string => {
+		const qIdx = part.indexOf("?");
+		return qIdx > 0 ? part.slice(0, qIdx) : part;
+	};
+	const partResolvesSync = (part: string): boolean => {
+		if (isRoutedUrl(part)) return true;
+		const peeled = splitPathAndSel(stripQuerySuffix(part)).path;
+		return pathExistsSync(parseSearchPath(peeled).basePath, cwd, isRoutedUrl) === "exists";
+	};
+	const routedEntry = isRoutedUrl(normalizedEntry);
+	const peeledEntry = splitPathAndSel(normalizedEntry).path;
+	if (!routedEntry) {
+		if (probeLiteralPathExistsSync(normalizedEntry, cwd) !== "missing") return null;
+		if (peeledEntry !== normalizedEntry && probeLiteralPathExistsSync(peeledEntry, cwd) !== "missing") return null;
+		const unfoldedPath = splitPathAndSel(normalizedEntry, { foldListColons: false }).path;
+		if (unfoldedPath !== peeledEntry && probeLiteralPathExistsSync(unfoldedPath, cwd) !== "missing") return null;
+	}
+	if (normalizedEntry.includes(";")) {
+		const parts = splitTopLevelSemicolons(normalizedEntry);
+		// `bundle.zip:reports/a;b.txt` names one archive member: keep it whole unless every part is itself an archive member.
+		if (
+			!routedEntry &&
+			normalizedEntry.includes(":") &&
+			isExistingArchiveMemberSync(normalizedEntry, cwd, isRoutedUrl) &&
+			!(parts.length >= 2 && parts.every(part => isExistingArchiveMemberSync(part, cwd, isRoutedUrl)))
+		) {
+			return null;
+		}
+		if (parts.length >= 2) {
+			// Protect `;` inside URLs (`https://host/x;v=1`) and `?q=` queries unless every
+			// part resolves to a routed URL or an existing non-glob file. Non-URL `;` lists
+			// without a leading query split unconditionally so `existing.txt;missing.txt` works.
+			const hasLeadingQuery = parts.slice(0, -1).some(part => !isRoutedUrl(part) && part.includes("?"));
+			if (!routedEntry && !hasLeadingQuery) return parts;
+			const everyUrlOrExisting = parts.every(part => {
+				if (isRoutedUrl(part)) return true;
+				const partPath = splitPathAndSel(stripQuerySuffix(part)).path;
+				return !hasGlobPathChars(partPath) && probeLiteralPathExistsSync(partPath, cwd) === "exists";
+			});
+			return everyUrlOrExisting ? parts : null;
+		}
+	}
+	if (routedEntry) return null;
+	const queryBase = splitPathAndSel(stripQuerySuffix(normalizedEntry)).path;
+	if (queryBase !== normalizedEntry && probeLiteralPathExistsSync(queryBase, cwd) !== "missing") return null;
+	// An unreadable path (`"unknown"`) cannot be proven absent, so it stays whole like an existing one.
+	if (
+		!hasGlobPathChars(peeledEntry) &&
+		pathExistsSync(parseSearchPath(peeledEntry).basePath, cwd, isRoutedUrl) !== "missing"
+	) {
+		return null;
+	}
+	for (const [mode, requirement] of [
+		["comma", normalizedEntry.includes("?") ? "all" : "some"],
+		["whitespace", "all"],
+		["mixed", "all"],
+	] as const) {
+		const parts = splitDelimitedCandidates(normalizedEntry, mode) ?? [];
+		if (parts.length < 2) continue;
+		const valid = requirement === "all" ? parts.every(partResolvesSync) : parts.some(partResolvesSync);
+		if (valid) return parts;
+	}
+	return null;
 }
 
 /** Expand delimited entries in-place while preserving unsplit entries. */

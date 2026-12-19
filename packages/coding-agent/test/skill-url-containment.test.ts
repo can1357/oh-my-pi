@@ -3,9 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { ShellFsOp, type ShellFsResponse } from "@oh-my-pi/pi-natives";
 
 let tempDir: string;
@@ -110,4 +113,75 @@ it("never creates files through dangling symlinks or directories in uncontained 
 	});
 	expect(create.error?.code).toBe("EROFS");
 	await expect(fs.stat(path.join(skillDir, "new-dir"))).rejects.toThrow();
+});
+
+it("allows direct ReadTool access to symlinked local skill files while enforcing restrictedFolders", async () => {
+	const localSkillDir = path.join(tempDir, "local-skill");
+	await fs.mkdir(path.join(localSkillDir, "references"), { recursive: true });
+	const externalSkillFile = path.join(tempDir, "shared-SKILL.md");
+	await fs.writeFile(externalSkillFile, "---\nname: linked\ndescription: d\n---\n# Linked Skill\n");
+	await fs.symlink(externalSkillFile, path.join(localSkillDir, "SKILL.md"));
+
+	const restrictedDir = path.join(tempDir, "restricted-skill-target");
+	await fs.mkdir(restrictedDir, { recursive: true });
+	const restrictedFile = path.join(restrictedDir, "secret.md");
+	await fs.writeFile(restrictedFile, "RESTRICTED_SKILL_SECRET\n");
+	await fs.symlink(restrictedFile, path.join(localSkillDir, "references", "secret.md"));
+
+	const localSkill: Skill = {
+		name: "linked",
+		description: "d",
+		filePath: path.join(localSkillDir, "SKILL.md"),
+		baseDir: localSkillDir,
+		source: "custom:user",
+	};
+	const session: ToolSession = {
+		cwd: tempDir,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "tools.restrictedFolders": [restrictedDir] }),
+		skills: [localSkill],
+	};
+	const readTool = new ReadTool(session);
+	const ok = await readTool.execute("read-linked-skill", { path: "skill://linked" });
+	expect(ok.content.some(block => block.type === "text" && block.text.includes("# Linked Skill"))).toBe(true);
+
+	await expect(
+		readTool.execute("read-restricted-skill-ref", { path: "skill://linked/references/secret.md" }),
+	).rejects.toThrow(/Refusing skill path into restricted path/i);
+});
+
+it("refuses a skill:// symlinked directory that points into restrictedFolders", async () => {
+	const dirSkillDir = path.join(tempDir, "dir-skill");
+	await fs.mkdir(dirSkillDir, { recursive: true });
+	await fs.writeFile(path.join(dirSkillDir, "SKILL.md"), "---\nname: dirlinked\ndescription: d\n---\n# Dir Linked\n");
+
+	const restrictedDir = path.join(tempDir, "restricted-skill-dir-target");
+	await fs.mkdir(restrictedDir, { recursive: true });
+	await fs.writeFile(path.join(restrictedDir, "secret.md"), "RESTRICTED_DIR_SECRET\n");
+	await fs.symlink(restrictedDir, path.join(dirSkillDir, "linked-dir"));
+
+	const dirSkill: Skill = {
+		name: "dirlinked",
+		description: "d",
+		filePath: path.join(dirSkillDir, "SKILL.md"),
+		baseDir: dirSkillDir,
+		source: "custom:user",
+	};
+	const readTool = new ReadTool({
+		cwd: tempDir,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "tools.restrictedFolders": [restrictedDir] }),
+		skills: [dirSkill],
+	});
+
+	await expect(
+		readTool.execute("read-restricted-skill-dir", { path: "skill://dirlinked/linked-dir" }),
+	).rejects.toThrow(/Refusing skill path into restricted path/i);
+	await expect(
+		readTool.execute("read-restricted-skill-dir-file", { path: "skill://dirlinked/linked-dir/secret.md" }),
+	).rejects.toThrow(/Refusing skill path into restricted path/i);
 });
