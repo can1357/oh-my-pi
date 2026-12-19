@@ -430,12 +430,15 @@ fn is_noise_line(ctx: &MinimizerCtx<'_>, line: &str, lower: &str, exit_code: i32
 
 fn compact_package_lock_output(ctx: &MinimizerCtx<'_>, input: &str) -> String {
 	let mut out = String::new();
+	let mut lower = String::new();
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		let lower = trimmed.to_ascii_lowercase();
+		lower.clear();
+		lower.push_str(trimmed);
+		lower.make_ascii_lowercase();
 		if is_lock_summary_line(&lower) {
 			out.push_str(trimmed);
 			out.push('\n');
