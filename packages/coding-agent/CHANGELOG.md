@@ -2,9 +2,109 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/live` calls end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute; set `live.idleStopMinutes` to change the wait or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251))
+
 ### Changed
 
+- The subagent tray and the Tape list running and queued agents newest first; rows still never move as agents work.
 - Resuming a recent session by ID or prefix is faster in projects with many saved sessions ([#23134](https://github.com/can1357/oh-my-pi/pull/23134) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- Importing `@oh-my-pi/pi-coding-agent` no longer overwrites `Buffer.prototype.toBase64`, so programs that embed it build with Bun 1.5's `bun compile` ([#23507](https://github.com/can1357/oh-my-pi/issues/23507))
+- `omp browser-relay chill` now always restarts the browser: one that does not quit within 15s is force-quit and its tabs restored, instead of failing with "did not quit within 20s".
+- In Tern, links in the `ask` card's option labels and descriptions are clickable: bare `http(s)://` and `tern://` URLs as well as Markdown links.
+- In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
+- `/restart`, and Tern restoring a session, no longer rerun the last turn with "Previous OMP process exited before completing the turn." when the last thing you did was a `!` or `$` command such as `!omp update`.
+- `-p --wait-async` no longer ends the run and cancels a backgrounded eval cell that is waiting with `wait()` on a subagent it started; a `wait` called from inside an eval cell or bash command no longer waits on that cell or command itself.
+- Turns on Codex models such as GPT-6.3 Astra no longer fail with `undefined is not an object (evaluating 'r.thinking')` when the provider retries a request after an empty reasoning block while secret redaction is active ([#22707](https://github.com/can1357/oh-my-pi/issues/22707))
+- Auto-retry now retries the same model once when a gateway reports `upstream_stream_truncated` after the model streamed reasoning, instead of switching to the fallback chain on the first attempt ([#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
+- `/guided-goal`, `/goal`, a resumed goal and RPC goal mode make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm; before, it was enabled but not declared until the next context refresh, so the interview could not finish with `goal create` ([#23504](https://github.com/can1357/oh-my-pi/issues/23504))
+
+## [19.8.4] - 2026-12-19
+
+### Changed
+
+- Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
+
+### Fixed
+
+- `edit` no longer adds stray blank lines when blank rows end a replacement, such as a blank row left before the next `@@:open` or `@@:find` header.
+- In Tern, images the agent read no longer turn blurry when zoomed in the lightbox: the read gallery, its hover preview and the lightbox now show the file itself, an SVG as a drawing, instead of the model's downscaled copy.
+- `bash` and `eval` no longer fail with `undefined is not an object (evaluating 'to.file')` when a call deletes more files of identical content than it recreates, e.g. a `mv` loop that also drops duplicates.
+
+### Removed
+
+- Removed omp Wrapped: the `/wrapped` command, `omp wrapped`, and the once-a-year startup offer to replay your year.
+
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- `RpcClient.handoff` now takes an options object (`{ customInstructions?, local? }`). The Python SDK’s `handoff` now accepts keyword arguments only ([#23369](https://github.com/can1357/oh-my-pi/pull/23369) by [@pasquale95](https://github.com/pasquale95)).
+
+### Added
+
+- Editor extensions and other hosts can render native-style tool cards with the standalone `<omp-tool-view>` component shipped in `dist/tool-views.js` ([#23346](https://github.com/can1357/oh-my-pi/pull/23346) by [@pasquale95](https://github.com/pasquale95)).
+- RPC clients can pass `local: true` to `handoff` to save a brief without calling a model or changing the session. The response returns its path as `savedPath` ([#23369](https://github.com/can1357/oh-my-pi/pull/23369) by [@pasquale95](https://github.com/pasquale95)).
+- Use `/login subq` to sign in with a SubQ API key ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
+- Agent Hub’s `/` filter now searches agent task summaries ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
+- RPC `get_state` now exposes advisor settings and status (`advisorEnabled`, `advisors`), dictation availability (`dictationAvailable`), extended context (`extendedContextEnabled`), and whether computer use is loaded (`computerActive`). Advisor entries include a model when the advisor has an active runtime ([#23206](https://github.com/can1357/oh-my-pi/pull/23206) by [@pasquale95](https://github.com/pasquale95), [#23372](https://github.com/can1357/oh-my-pi/pull/23372) by [@pasquale95](https://github.com/pasquale95), [#22892](https://github.com/can1357/oh-my-pi/pull/22892) by [@pasquale95](https://github.com/pasquale95)).
+- RPC hosts can control plan mode with `/plan on`, `/plan off`, or `/plan <task>`, read `planModeEnabled` from `get_state`, and approve plans through a prompt that names the plan file. ACP clients can also switch plan mode with `/plan` ([#23176](https://github.com/can1357/oh-my-pi/pull/23176) by [@pasquale95](https://github.com/pasquale95)).
+
+### Changed
+
+- Model and thinking-level changes take effect on the next message. Reselecting the current model or switching back before sending preserves OpenAI Responses continuity, the Codex connection, and inherited prompt caches in forked sessions. Returning to a model with a warm cache now reports it as warm and skips unnecessary compaction.
+- Compaction, `find` ranking, and `omp spot` use Stencil Spotlight only when `spotlight.experiment.enabled` is on. Signing in to Stencil no longer enables Spotlight compaction by itself, and Spotlight-specific compaction options are hidden while the experiment is off.
+- `providers.stencilDeltaTunnel` was renamed to `providers.deltaTunnel`, and existing values carry over. The setting now also lets `omp auth-gateway` providers using `transport: pi-native` upload only what changed since the previous request.
+- Node hosts can now bundle `@oh-my-pi/pi-coding-agent/tiny/text` and `@oh-my-pi/pi-coding-agent/tools/html-form/data` without `bun:sqlite` or `bun:ffi`. `tiny/text` still requires a Node replacement for `Bun.stripANSI`, such as `node:util`’s `stripVTControlCharacters` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+- RPC `btw` now follows `btw.inject` when the caller omits `inject` ([#23067](https://github.com/can1357/oh-my-pi/pull/23067) by [@pasquale95](https://github.com/pasquale95)).
+- `/fast` and `set_fast_mode` only enable Fast when it changes requests for the active model. Models that always use Fast report it as active even when the toggle is off. RPC `get_state` exposes whether the toggle has an effect as `fastModeSupported`; Anthropic-compatible hosts support it when their compatibility settings mark them as first-party ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95)).
+
+### Fixed
+
+- Spotlight excerpts from Markdown tables now show the requested rows with their table titles and column names instead of repeating headers.
+- JSON mode now retries transient provider errors even after the response has started streaming text ([#22088](https://github.com/can1357/oh-my-pi/pull/22088) by [@abilliontokens](https://github.com/abilliontokens)).
+- Long GPT-6.3 Astra sessions on Amazon Bedrock leave more room for output and can automatically compact after a context-limit validation error instead of repeating the same failed request ([#23407](https://github.com/can1357/oh-my-pi/issues/23407)).
+- Edit commands copied into replacement text are now written literally rather than interpreted as additional edit operations, regardless of the model.
+- Collaboration guests no longer run scheduled prompts, side questions, or continued or retried turns from the host’s session. Those turns stay with the host, so guest credentials aren’t sent to the host’s model endpoint.
+- Browser and computer helpers now treat function-shaped page data as data, not executable code.
+- File previews no longer execute terminal control sequences embedded in file content.
+- Fixed unsafe handling of typographic quotes when opening URLs on Windows.
+- MCP OAuth sign-in now accepts only HTTP and HTTPS authorization URLs.
+- The browser relay now accepts connections only from extensions registered with omp.
+- `ask` forms now wrap preformatted lines that are wider than the dialog instead of truncating them ([#23339](https://github.com/can1357/oh-my-pi/issues/23339)).
+- The todo tool now accepts a JSON-encoded operation in its `op` argument ([#23332](https://github.com/can1357/oh-my-pi/pull/23332) by [@Jayvinz](https://github.com/Jayvinz)).
+- `provider/*` now matches all models from the provider, including model IDs that contain slashes ([#23334](https://github.com/can1357/oh-my-pi/pull/23334) by [@justdoGIT](https://github.com/justdoGIT)).
+- Model discovery now honors `PI_PROXY_<PROVIDER>` just like inference. The shared models.dev catalog still connects directly ([#23150](https://github.com/can1357/oh-my-pi/pull/23150) by [@Xytronix](https://github.com/Xytronix)).
+- Reads from gitlab.com now use your GitLab environment token or `glab` login, enabling access to private projects, merge requests, issues, and READMEs, including in nested groups. This avoids unauthenticated rate limits, and slow or failed `glab` lookups no longer block reads ([#23281](https://github.com/can1357/oh-my-pi/pull/23281) by [@connect-kai](https://github.com/connect-kai)).
+- Fixed completion menu navigation in Vim Normal mode after reopening autocomplete with Tab ([#23141](https://github.com/can1357/oh-my-pi/pull/23141) by [@Yahiro025](https://github.com/Yahiro025)).
+- Numbers in image, paste, and audio chip labels no longer trigger pull request or issue suggestions ([#23155](https://github.com/can1357/oh-my-pi/issues/23155)).
+- Text-only terminals now show a short `/copy` hint instead of raw SVG source when SVG rendering is enabled ([#23146](https://github.com/can1357/oh-my-pi/pull/23146) by [@Yahiro025](https://github.com/Yahiro025)).
+- MCP tool calls now preserve optional empty strings when the server schema explicitly accepts them and discard invalid placeholders without aborting the call ([#23198](https://github.com/can1357/oh-my-pi/pull/23198) by [@koeria](https://github.com/koeria)).
+- The tool-call loop guard now catches repeated empty `wait` calls so agents can recover instead of waiting indefinitely ([#23194](https://github.com/can1357/oh-my-pi/pull/23194) by [@daemonsysph](https://github.com/daemonsysph)).
+- Fixed rejected OpenAI Responses cache refreshes and excess output when replaying adaptive Claude responses ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- `bash` and `eval` now honor `tools.artifactSpillThreshold`, `tools.artifactTailBytes`, and `tools.artifactTailLines` for inline output ([#23172](https://github.com/can1357/oh-my-pi/issues/23172)).
+- Sessions can now be switched or resumed through another path to the same directory without changing the active working directory or breaking subsequent ACP loads and resumes ([#23311](https://github.com/can1357/oh-my-pi/issues/23311), [#23316](https://github.com/can1357/oh-my-pi/pull/23316) by [@koeria](https://github.com/koeria)).
+- Fixed startup authentication failures when auth broker or gateway instances are launched concurrently for the first time ([#23062](https://github.com/can1357/oh-my-pi/pull/23062) by [@pasquale95](https://github.com/pasquale95)).
+- Python Eval’s `wait(handles, raise_errors=False)` now returns schema validation errors alongside the other handle results instead of aborting the entire call ([#23389](https://github.com/can1357/oh-my-pi/pull/23389) by [@eggpeat](https://github.com/eggpeat)).
+- `local://` log links in `/tan` clones now resolve to the clone’s own output ([#23362](https://github.com/can1357/oh-my-pi/pull/23362) by [@eggpeat](https://github.com/eggpeat)).
+- After a daemon reconnect, sessions no longer retain ownership of replaced services, block waiting on completed services, or unnecessarily keep persistent services leased ([#22845](https://github.com/can1357/oh-my-pi/pull/22845) by [@eggpeat](https://github.com/eggpeat)).
+- Advisor reviews now honor configured thinking budgets and the Kimi API format, while retaining each model’s default budget when none is set ([#22842](https://github.com/can1357/oh-my-pi/pull/22842) by [@eggpeat](https://github.com/eggpeat)).
+- `read` no longer treats new audio renders or changed video previews as duplicates just because their file metadata matches ([#22710](https://github.com/can1357/oh-my-pi/pull/22710) by [@korri123](https://github.com/korri123)).
+- ACP and RPC `/todo done` and `/todo drop` with no argument mark every task completed or abandoned instead of leaving the list unchanged while reporting success, and a rejected `/todo` edit reports the error instead of claiming success ([#20680](https://github.com/can1357/oh-my-pi/pull/20680) by [@eggpeat](https://github.com/eggpeat))
+- Fixed the token rate overlapping time to first token on usage rows in narrow Tern panes ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
+- `/mcp enable` and `/mcp disable` no longer copy a discovered MCP server's definition into your config, and a server held off by `disabledServers` is no longer reported as already enabled ([#20079](https://github.com/can1357/oh-my-pi/pull/20079) by [@eggpeat](https://github.com/eggpeat))
+- ACP steering requests sent while a background run streams before the client prompt has started its own run now wait for the client prompt's run instead of being injected into the background run, where their answer never reached the client ([#19316](https://github.com/can1357/oh-my-pi/pull/19316) by [@eggpeat](https://github.com/eggpeat))
+- Reopening or switching to a session whose only thinking level came from a temporary retry fallback now uses the configured default thinking level instead of the fallback's ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
+- Spotlight's compacted view of a fixed-width ASCII table keeps an empty cell in its column instead of shifting later values left ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
+- Fixed the SDK examples and README quick reference so they work with the published package APIs ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
+
+### Removed
+
+- Removed the Factory Droid provider (`factory-droid`), its `/login factory-droid` sign-in, and its credit-rate badges from the model picker ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.2] - 2026-12-18
 

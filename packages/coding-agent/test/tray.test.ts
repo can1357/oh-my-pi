@@ -223,17 +223,17 @@ describe("tray items", () => {
 
 		const items = build(f).items;
 		expect(items.map(item => `${item.item}:${item.ref}:${item.status}`)).toEqual([
-			"agent:Queued:queued",
-			"agent:Running:running",
 			"agent:Woken:running",
+			"agent:Running:running",
+			"agent:Queued:queued",
 			"agent:Unread:done",
 			"done:done:done",
 		]);
-		// Agents stand in spawn order; the done card lists its agents newest first.
+		// Live agents stand newest first; the done card lists its agents newest first.
 		expect(items.at(-1)).toMatchObject({ count: 2, names: "Delivered, Inline" });
 	});
 
-	it("keeps every card in its place: agents in spawn order, the done card last", () => {
+	it("keeps every card in its place: live agents newest first, the done card last", () => {
 		const f = fixture();
 		const memory = new TrayMemory();
 		f.sessions.push(
@@ -241,30 +241,31 @@ describe("tray items", () => {
 			observed("Early", "active", { currentTool: "read", currentToolStartMs: 40_000 }),
 		);
 		f.refs.push(ref("Late", "running", 200), ref("Early", "running", 100), ref("Old", "idle", 50));
-		expect(cards(f, memory)).toEqual(["agent:Early:running", "agent:Late:running", "done:done:done"]);
+		expect(cards(f, memory)).toEqual(["agent:Late:running", "agent:Early:running", "done:done:done"]);
 
 		// The earlier agent acts later, and its registry entry moves on: it stays where it is.
 		f.sessions[1] = observed("Early", "active", { currentTool: "grep", currentToolStartMs: 90_000 });
 		f.refs[1] = { ...ref("Early", "running", 100), lastActivity: 90_000 };
-		expect(cards(f, memory)).toEqual(["agent:Early:running", "agent:Late:running", "done:done:done"]);
+		expect(cards(f, memory)).toEqual(["agent:Late:running", "agent:Early:running", "done:done:done"]);
 
-		// A new agent appends after the agents, before the done card.
+		// A new agent leads the live ones; the Tape draws its lanes in the same order.
 		f.refs.push(ref("New", "running", 300));
 		expect(cards(f, memory)).toEqual([
-			"agent:Early:running",
-			"agent:Late:running",
 			"agent:New:running",
+			"agent:Late:running",
+			"agent:Early:running",
 			"done:done:done",
 		]);
+		expect(lanes(f).slice(0, 3)).toEqual(["agent:New:running", "agent:Late:running", "agent:Early:running"]);
 	});
 
-	it("orders cards by urgency (failed, live, done), each group in spawn order, so a change of state moves a card once", () => {
+	it("orders cards by urgency (failed, live newest first, done in spawn order), so a change of state moves a card once", () => {
 		const f = fixture();
 		const memory = new TrayMemory();
 		f.sessions.push(observed("A", "active"), observed("B", "failed"), observed("C", "active"));
 		f.refs.push(ref("A", "running", 1), ref("B", "idle", 2), ref("C", "running", 3));
 		settle(f, "B", "failed");
-		expect(cards(f, memory)).toEqual(["agent:B:failed", "agent:A:running", "agent:C:running"]);
+		expect(cards(f, memory)).toEqual(["agent:B:failed", "agent:C:running", "agent:A:running"]);
 
 		// A finishes, its result not yet delivered: it joins the done ones, after what is under way.
 		f.sessions[0] = observed("A", "completed");
