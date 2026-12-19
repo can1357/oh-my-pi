@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, pathIsWithinLexical, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, pathIsWithin, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -284,7 +284,11 @@ function toPerFileResult(
 		mode !== "replace" &&
 		mode !== "patch" &&
 		!extractUriScheme(unwrapHashlineHeaderPath(file.displayPath.trim()).replace(/^@/, "")) &&
-		!sandboxRoots.some(root => pathIsWithinLexical(root, file.path))
+		!(
+			mode === "hashline" &&
+			path.isAbsolute(file.displayPath) &&
+			sandboxRoots.some(root => pathIsWithin(root, file.path))
+		)
 	) {
 		meta.sourcePath(file.displayPath);
 	}
