@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))
+- Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.0] - 2026-12-15
 
@@ -21,9 +22,6 @@
 
 - Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
 - Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
-- Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
-- Append-only context syncing now compares messages and prefix snapshots directly instead of relying on 32-bit digests, preventing hash collisions from reusing stale request content ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- Append-only context now resends tool specs when a tool's `deferLoading` or `native` setting changes ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ## [19.6.1] - 2026-12-14
 
