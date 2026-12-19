@@ -4664,7 +4664,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#pendingPlanModelSwitch = true;
 		} else if (transition.kind === "apply") {
 			try {
-				await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
+				await this.session.setModelTemporary(transition.model, transition.thinkingLevel, {
+					preserveDefaultRole: true,
+				});
 			} catch (error) {
 				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
@@ -4678,7 +4680,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingPlanModelSwitch = false;
 		if (!pending) return;
 		try {
-			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
+			await this.session.setModelTemporary(pending.model, pending.thinkingLevel, { preserveDefaultRole: true });
+			if (!this.planModeEnabled) await this.session.reapplyDefaultRoleModel();
 		} catch (error) {
 			this.showWarning(`Failed to switch model after streaming: ${errorMessage(error)}`);
 		}
@@ -4919,7 +4922,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#pendingModelSwitch = { model: prev.model, thinkingLevel: prev.thinkingLevel };
 			this.#pendingPlanModelSwitch = false;
 		} else {
-			await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
+			await this.session.setModelTemporary(prev.model, prev.thinkingLevel, { preserveDefaultRole: true });
 		}
 	}
 
@@ -4956,6 +4959,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#restorePrePlanToolPresentation();
 			if (this.#planModePreviousModelState && !approval?.deferModelRestore) {
 				await this.#restorePlanPreviousModel(this.#planModePreviousModelState);
+				// Only a role-owned entry model follows a default edited during planning.
+				await this.session.reapplyDefaultRoleModel();
 			}
 			// A queued plan-role switch must not land after leaving plan mode, deferred restore or not (#816).
 			if (this.#planModePreviousModelState) this.#clearPendingPlanModelSwitch();
@@ -5536,7 +5541,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			const deferredPrev = this.#planModePreviousModelState;
 			this.#planModePreviousModelState = undefined;
 			if (options.executionModel) await this.#applyPlanExecutionModel(options.executionModel);
-			else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
+			else if (deferredPrev) {
+				await this.#restorePlanPreviousModel(deferredPrev);
+				await this.session.reapplyDefaultRoleModel();
+			}
 		};
 		try {
 			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
