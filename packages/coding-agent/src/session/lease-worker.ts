@@ -120,6 +120,10 @@ function receive(data: unknown): void {
 		case "request":
 			void request(message);
 			return;
+		case "enroll":
+			nextProbeAt = 0;
+			void request(message);
+			return;
 		case "ack":
 			if (!lost) {
 				void daemon?.call(SESSION_LEASES_KIND, "ack", { id: message.id, error: message.error }).catch(error => {

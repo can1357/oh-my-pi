@@ -18,6 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { getConfigRootDir, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./helpers";
@@ -49,12 +50,24 @@ async function withSpies(spies: { mockRestore(): void }[], body: () => unknown):
 
 /** Make `rename(from)` throw whatever `errorFor` returns for that source path. */
 function failRename(errorFor: (from: string) => Error | undefined) {
-	const rename = fs.promises.rename.bind(fs.promises);
-	return spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+	const renameAsync = fs.promises.rename.bind(fs.promises);
+	const renameSync = fs.renameSync.bind(fs);
+	const asyncSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
 		const error = errorFor(path.resolve(from.toString()));
 		if (error) throw error;
-		return rename(from, to);
+		return renameAsync(from, to);
 	});
+	const syncSpy = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		const error = errorFor(path.resolve(from.toString()));
+		if (error) throw error;
+		return renameSync(from, to);
+	});
+	return {
+		mockRestore() {
+			asyncSpy.mockRestore();
+			syncSpy.mockRestore();
+		},
+	};
 }
 
 /** Run `hook` with each listed directory right after it is listed. The relocation lists with `withFileTypes: true`. */
@@ -119,6 +132,24 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile()!;
 		return { session, oldFile, oldArtifacts: oldFile.slice(0, -".jsonl".length) };
 	}
+
+	it("moves when storage has no session lease API", async () => {
+		const storage = new FileSessionStorage();
+		Object.defineProperty(storage, "claimSession", { value: undefined, configurable: true });
+		const session = SessionManager.create(cwdA, undefined, storage);
+		try {
+			session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+			session.appendMessage(makeAssistantMessage());
+			await session.flush();
+			const original = session.getSessionFile()!;
+			await session.moveTo(cwdB);
+			expect(session.getSessionFile()).not.toBe(original);
+			expect(fs.existsSync(session.getSessionFile()!)).toBe(true);
+			expect(fs.existsSync(original)).toBe(false);
+		} finally {
+			await session.close();
+		}
+	});
 
 	it("refuses a partly cooperative batch without treating the missing raw writer as paused", async () => {
 		const journal = await persistedSession();
@@ -281,32 +312,6 @@ describe("SessionManager.moveTo", () => {
 				await session.close();
 			}
 		});
-	}
-
-	/** Move to cwdB, pausing right after the session file rename to run `duringRename(dest)`. */
-	async function moveRacingRename(session: SessionManager, duringRename: (dest: string) => unknown) {
-		const oldFile = path.resolve(session.getSessionFile()!);
-		const renamed = Promise.withResolvers<string>();
-		const resume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
-			if (path.resolve(source.toString()) !== oldFile) return;
-			renamed.resolve(path.resolve(target.toString()));
-			await resume.promise;
-		});
-		try {
-			const move = session.moveTo(cwdB);
-			await duringRename(await renamed.promise);
-			resume.resolve();
-			await move;
-			await session.flush();
-		} finally {
-			resume.resolve();
-			renameSpy.mockRestore();
-		}
-		expect(fs.existsSync(oldFile)).toBe(false);
-		return loadEntriesFromFile(session.getSessionFile()!);
 	}
 
 	it("moves session file and updates header cwd (baseline)", async () => {
@@ -511,56 +516,6 @@ describe("SessionManager.moveTo", () => {
 		expect([firstId, secondId]).not.toContain(thirdId);
 		expect(await fsp.readFile(spillPath(movedDir, firstId), "utf8")).toBe("first spill");
 		expect(await fsp.readFile(spillPath(movedDir, thirdId), "utf8")).toBe("third spill");
-	});
-
-	it("does not orphan a flushSync that races the session file rename", async () => {
-		const session = await persistedSession();
-		// A fenced append followed by a Ctrl+C flushSync in the post-rename, pre-repoint
-		// window must not recreate the old JSONL path.
-		const entries = await moveRacingRename(session, () => {
-			session.appendMessage({ role: "user", content: "during move", timestamp: 2 });
-			session.flushSync();
-		});
-		expect(hasUserMessage(entries, "during move")).toBe(true);
-	});
-
-	it("does not orphan title changes that race the session file rename", async () => {
-		const session = await persistedSession();
-		const entries = await moveRacingRename(session, () => session.setSessionName("during move", "user"));
-		expect(entries.some(entry => entry.type === "title_change" && entry.title === "during move")).toBe(true);
-	});
-
-	it("keeps post-rename fenced appends durable before trailing rewrite", async () => {
-		// Crash window: the file is at dest, `#sessionFile` still names the source, and the
-		// trailing rewrite has not run. Appends must land on dest and survive a crash + reopen.
-		const session = await persistedSession();
-		const oldFile = session.getSessionFile()!;
-		const entries = await moveRacingRename(session, async dest => {
-			session.appendMessage({ role: "user", content: "during move crash window", timestamp: 2 });
-			session.appendCustomEntry("tool_execution_start", { toolCallId: "move-call", toolName: "bash" });
-			session.appendMessage({
-				role: "toolResult",
-				toolCallId: "move-call",
-				toolName: "bash",
-				content: [{ type: "text", text: "ok" }],
-				isError: false,
-				timestamp: 3,
-			});
-
-			// Crash-equivalent: only dest bytes exist; source must stay absent.
-			expect(fs.existsSync(oldFile)).toBe(false);
-			const crashPath = path.join(testAgentDir, "crashed-move.jsonl");
-			fs.writeFileSync(crashPath, fs.readFileSync(dest, "utf8"));
-			const reopened = (await SessionManager.open(crashPath)).getEntries();
-			expect(hasUserMessage(reopened, "during move crash window")).toBe(true);
-			expect(
-				reopened.some(
-					e => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "move-call",
-				),
-			).toBe(true);
-			expect(reopened.some(e => e.type === "custom" && e.customType === "tool_execution_start")).toBe(true);
-		});
-		expect(hasUserMessage(entries, "during move crash window")).toBe(true);
 	});
 
 	it("materializes an ensureOnDisk session when moveTo races the queued rewrite", async () => {

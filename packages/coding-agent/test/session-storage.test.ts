@@ -14,6 +14,7 @@ import {
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { localLeaseHeld } from "../src/session/lease-client";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 /** A backend whose every operation is a no-op unless overridden. */
@@ -472,6 +473,44 @@ describe("FileSessionStorage.writeTextSync", () => {
 		vi.restoreAllMocks();
 		expect(staged).toBe(0);
 		expect(read()).toBe("original\n");
+		await expectOnlySession();
+	});
+
+	it("rechecks the commit guard under the publish lock on the atomic path", async () => {
+		const local = new FileSessionStorage(tempDir);
+		local.writeTextSync(sessionPath, "original\n");
+		const publishKey = `publish:${path.resolve(sessionPath)}`;
+		const heldAtCheck: boolean[] = [];
+		await local.writeTextAtomic(sessionPath, "replacement\n", {
+			expectedSize: Buffer.byteLength("original\n"),
+			commitGuard: () => {
+				const held = localLeaseHeld(tempDir, publishKey);
+				heldAtCheck.push(held);
+				return !held;
+			},
+		});
+		expect(read()).toBe("original\n");
+		expect(heldAtCheck.length).toBeGreaterThanOrEqual(1);
+		expect(heldAtCheck[heldAtCheck.length - 1]).toBe(true);
+		await expectOnlySession();
+	});
+
+	it("checks the commit guard under the publish lock on the sync path", async () => {
+		const local = new FileSessionStorage(tempDir);
+		local.writeTextSync(sessionPath, "original\n");
+		const publishKey = `publish:${path.resolve(sessionPath)}`;
+		const heldAtCheck: boolean[] = [];
+		local.writeTextSync(sessionPath, "replacement\n", {
+			expectedSize: Buffer.byteLength("original\n"),
+			commitGuard: () => {
+				const held = localLeaseHeld(tempDir, publishKey);
+				heldAtCheck.push(held);
+				return !held;
+			},
+		});
+		expect(read()).toBe("original\n");
+		expect(heldAtCheck.length).toBeGreaterThanOrEqual(1);
+		expect(heldAtCheck[heldAtCheck.length - 1]).toBe(true);
 		await expectOnlySession();
 	});
 
