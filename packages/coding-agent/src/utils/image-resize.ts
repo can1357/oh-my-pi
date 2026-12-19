@@ -14,6 +14,8 @@ export interface ImageResizeOptions {
 	maxBytes?: number;
 	jpegQuality?: number;
 	excludeWebP?: boolean;
+	/** Enforces verified dimension/pixel caps and decodes pixels even on the fast path; failures set `decodeFailed: true` instead of throwing. */
+	verifyDecode?: boolean;
 }
 
 export interface ResizedImage {
@@ -43,6 +45,8 @@ export interface ImageBytesInput {
 // 500KB target — aggressive compression; Anthropic's 5MB per-image cap is rarely the
 // binding constraint once images are downsized to 1568px (Anthropic's internal threshold).
 const DEFAULT_MAX_BYTES = 500 * 1024;
+const MAX_VERIFIED_IMAGE_DIM = 8192;
+const MAX_VERIFIED_IMAGE_PIXELS = 16_777_216;
 
 /**
  * Smallest edge length (px) vision backends reliably accept. They tile images into
@@ -54,7 +58,7 @@ const DEFAULT_MAX_BYTES = 500 * 1024;
  */
 export const DEFAULT_MIN_DIMENSION = 200;
 
-const DEFAULT_OPTIONS: Required<Omit<ImageResizeOptions, "excludeWebP">> = {
+const DEFAULT_OPTIONS: Required<Omit<ImageResizeOptions, "excludeWebP" | "verifyDecode">> = {
 	// Anthropic's "internal recommended size" — Claude internally caps images at
 	// 1568px on the longest edge before vision processing.
 	maxWidth: 1568,
@@ -213,8 +217,11 @@ export async function decodePixels(bytes: Uint8Array, maxSide: number): Promise<
  * `input` with its color premultiplied by alpha, as an uncompressed PNG for `Bun.Image` to
  * resample, when some pixel is translucent; `undefined` when every pixel is opaque.
  */
-async function premultipliedPng(input: Uint8Array): Promise<Uint8Array | undefined> {
-	const source = await readRgba(new Bun.Image(input));
+async function premultipliedPng(
+	input: Uint8Array,
+	imageOptions?: Bun.Image.ConstructorOptions,
+): Promise<Uint8Array | undefined> {
+	const source = await readRgba(new Bun.Image(input, imageOptions));
 	if (!source) return undefined;
 	const { pixels } = source;
 	let translucent = false;
@@ -395,8 +402,39 @@ export async function resizeImage(
 		return originalData;
 	};
 
+	const decodeFailedResult = (headerDimensions: ImageHeaderDimensions | undefined): ResizedImage => ({
+		buffer: inputBuffer,
+		mimeType: callerMime ?? headerDimensions?.mimeType ?? "application/octet-stream",
+		originalWidth: headerDimensions?.width ?? 0,
+		originalHeight: headerDimensions?.height ?? 0,
+		width: headerDimensions?.width ?? 0,
+		height: headerDimensions?.height ?? 0,
+		wasResized: false,
+		decodeFailed: true,
+		get data() {
+			return getOriginalData();
+		},
+	});
+
+	// `verifyDecode` callers hand us untrusted bytes: refuse oversized canvases before any pixel buffer exists.
+	const verifiedImageOptions: Bun.Image.ConstructorOptions | undefined = options?.verifyDecode
+		? { maxPixels: MAX_VERIFIED_IMAGE_PIXELS }
+		: undefined;
+
 	try {
-		const { width: originalWidth, height: originalHeight, format } = await new Bun.Image(inputBuffer).metadata();
+		const {
+			width: originalWidth,
+			height: originalHeight,
+			format,
+		} = await new Bun.Image(inputBuffer, verifiedImageOptions).metadata();
+		if (
+			options?.verifyDecode &&
+			(originalWidth > MAX_VERIFIED_IMAGE_DIM ||
+				originalHeight > MAX_VERIFIED_IMAGE_DIM ||
+				originalWidth * originalHeight > MAX_VERIFIED_IMAGE_PIXELS)
+		) {
+			return decodeFailedResult(readImageHeaderDimensions(inputBuffer));
+		}
 		// Trust decoded bytes over caller metadata. A mislabeled WebP must not take
 		// the fast path when the target decoder explicitly excludes WebP.
 		const sourceMime = format ? `image/${format}` : (callerMime ?? "application/octet-stream");
@@ -418,6 +456,10 @@ export async function resizeImage(
 			originalSize <= comfortableSize &&
 			!(opts.excludeWebP && sourceMime === "image/webp")
 		) {
+			if (options?.verifyDecode) {
+				// A 1×1 resize forces a full decode (rejecting corrupt data) without allocating a full-frame PNG.
+				await new Bun.Image(inputBuffer, verifiedImageOptions).resize(1, 1).png().bytes();
+			}
 			return {
 				buffer: inputBuffer,
 				mimeType: sourceMime,
@@ -460,6 +502,7 @@ export async function resizeImage(
 				inputBuffer,
 				{ width: originalWidth, height: originalHeight },
 				{ minSide: minDimension, maxSide: Math.min(opts.maxWidth, opts.maxHeight), maxBytes: opts.maxBytes },
+				verifiedImageOptions,
 			);
 			return {
 				...encodedResult(
@@ -473,7 +516,9 @@ export async function resizeImage(
 			};
 		}
 
-		const premultiplied = mayHaveAlpha(inputBuffer) ? await premultipliedPng(inputBuffer) : undefined;
+		const premultiplied = mayHaveAlpha(inputBuffer)
+			? await premultipliedPng(inputBuffer, verifiedImageOptions)
+			: undefined;
 		const translucent = premultiplied !== undefined;
 		// No lossy format keeps a translucent image's alpha once WebP is excluded.
 		const lossy = !(translucent && opts.excludeWebP);
@@ -482,7 +527,7 @@ export async function resizeImage(
 		// for ladder intermediates.
 		async function resizedPng(width: number, height: number, compressionLevel?: number): Promise<Uint8Array> {
 			if (!premultiplied) {
-				const image = new Bun.Image(inputBuffer).resize(width, height);
+				const image = new Bun.Image(inputBuffer, verifiedImageOptions).resize(width, height);
 				return (compressionLevel === undefined ? image.png() : image.png({ compressionLevel })).bytes();
 			}
 			const resized = await readRgba(new Bun.Image(premultiplied).resize(width, height));
@@ -503,9 +548,10 @@ export async function resizeImage(
 			quality: number,
 			width?: number,
 			height?: number,
+			imageOptions?: Bun.Image.ConstructorOptions,
 		): Promise<EncodedCandidate> {
 			const pipeline = () => {
-				const image = new Bun.Image(source);
+				const image = new Bun.Image(source, imageOptions);
 				return width === undefined || height === undefined ? image : image.resize(width, height);
 			};
 			const candidates = await Promise.all([
@@ -550,7 +596,7 @@ export async function resizeImage(
 		} else {
 			[targetPng, firstLossy] = await Promise.all([
 				resizedPng(targetWidth, targetHeight),
-				encodeLossy(inputBuffer, opts.jpegQuality, targetWidth, targetHeight),
+				encodeLossy(inputBuffer, opts.jpegQuality, targetWidth, targetHeight, verifiedImageOptions),
 			]);
 		}
 		let best: EncodedCandidate = { buffer: targetPng, mimeType: "image/png" };
@@ -606,22 +652,15 @@ export async function resizeImage(
 		// When the caller demanded WebP exclusion AND the source might be WebP,
 		// returning the original buffer would silently violate that contract,
 		// so surface an explicit error instead.
-		if (excludeWebP && (fallbackMimeType === "image/webp" || (!callerMime && !headerDimensions))) {
+		// `verifyDecode` callers handle `decodeFailed: true` instead of throwing.
+		if (
+			!options?.verifyDecode &&
+			excludeWebP &&
+			(fallbackMimeType === "image/webp" || (!callerMime && !headerDimensions))
+		) {
 			throw new Error("resizeImage: failed to decode image and cannot honor excludeWebP for a WebP source");
 		}
-		return {
-			buffer: inputBuffer,
-			mimeType: fallbackMimeType,
-			originalWidth: headerDimensions?.width ?? 0,
-			originalHeight: headerDimensions?.height ?? 0,
-			width: headerDimensions?.width ?? 0,
-			height: headerDimensions?.height ?? 0,
-			wasResized: false,
-			decodeFailed: true,
-			get data() {
-				return getOriginalData();
-			},
-		};
+		return decodeFailedResult(headerDimensions);
 	}
 }
 
@@ -671,6 +710,7 @@ async function fitImageBytes(
 	input: Uint8Array,
 	{ width, height }: { width: number; height: number },
 	bounds: ImageFitBounds,
+	imageOptions?: Bun.Image.ConstructorOptions,
 ): Promise<{ buffer: Uint8Array; mimeType: string; width: number; height: number; content: BoxEdges }> {
 	const {
 		minSide = 1,
@@ -716,7 +756,7 @@ async function fitImageBytes(
 	const left = (canvasWidth - scaledWidth) >> 1;
 	const top = (canvasHeight - scaledHeight) >> 1;
 
-	const resized = new Bun.Image(input).resize(scaledWidth, scaledHeight);
+	const resized = new Bun.Image(input, imageOptions).resize(scaledWidth, scaledHeight);
 	let png: Uint8Array;
 	if (canvasWidth === scaledWidth && canvasHeight === scaledHeight) {
 		png = await resized.png().bytes();

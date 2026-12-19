@@ -168,6 +168,15 @@ const MAX_CELL_VIEW_JSON_CHARS = 256 * 1024;
 /** Minimum spacing between live eval updates; bursts coalesce to one trailing snapshot. */
 const LIVE_UPDATE_INTERVAL_MS = 50;
 /** Decode-verifies an `original`-detail image without resizing or re-encoding it: only the verified decode caps apply. */
+const VERIFY_ORIGINAL_IMAGE_OPTIONS: ImageResizeOptions = {
+	maxWidth: Number.MAX_SAFE_INTEGER,
+	maxHeight: Number.MAX_SAFE_INTEGER,
+	maxBytes: Number.MAX_SAFE_INTEGER,
+	minDimension: 0,
+	excludeWebP: false,
+	verifyDecode: true,
+};
+
 /** Model-facing eval description: core kernel surface plus one pointer per linked doc topic. */
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
 	const preludes: { name: string; summary: string }[] = [];
@@ -209,6 +218,8 @@ interface ResolvedEvalCell extends PreparedEvalSource {
 	/** Timeout-clamp notice prefixed to every frame and the result. */
 	notice: string | undefined;
 	excludeWebP: boolean | undefined;
+	/** Decode-verify returned images before attaching them to the tool result. */
+	verifyDecodedImages: boolean;
 	/** Aborts the run when the session tears down its eval executions. */
 	sessionAbort: AbortController;
 }
@@ -703,6 +714,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			backend,
 			notice,
 			excludeWebP,
+			verifyDecodedImages: registeredDef?.verifyDecodedImages === true,
 			sessionAbort: sessionAbortController,
 		};
 		const emitToolUpdate: EmitUpdate | undefined = onUpdate
@@ -968,18 +980,28 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			for (const output of result.displayOutputs) {
 				if (output.type === "image") {
 					// Computer frames keep their native input coordinate space: no display resizing.
-					if (output.detail === "original") {
+					if (output.detail === "original" && !cell.verifyDecodedImages) {
 						images.push(output);
 						continue;
 					}
-					const resized = await resizeImage(output, { excludeWebP });
+					const verifyDecode = cell.verifyDecodedImages;
+					// Only the inline payload that will be published: a plugin's own `bytes` could describe other content.
+					const resized = await resizeImage(
+						verifyDecode ? { type: "image", data: output.data, mimeType: output.mimeType } : output,
+						output.detail === "original" ? VERIFY_ORIGINAL_IMAGE_OPTIONS : { excludeWebP, verifyDecode },
+					);
+					if (verifyDecode && resized.decodeFailed) {
+						imageNotes.push("omitted an unreadable or unsupported image");
+						continue;
+					}
 					images.push({
 						type: "image",
 						data: resized.data,
 						mimeType: resized.mimeType,
 						...(output.detail === undefined ? {} : { detail: output.detail }),
-						// Remote references are valid only while the bytes remain unchanged.
-						...(resized.data === output.data && resized.mimeType === output.mimeType
+						// Remote references are valid only while the bytes remain unchanged, and a verified image is published as
+						// the inline bytes core decoded: a plugin's `url` or `providerFile` could name other content.
+						...(!verifyDecode && resized.data === output.data && resized.mimeType === output.mimeType
 							? { url: output.url, providerFile: output.providerFile }
 							: {}),
 					});

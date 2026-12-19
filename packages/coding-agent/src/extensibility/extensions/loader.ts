@@ -470,7 +470,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 				`Eval backend "${id}" approval must be "read", "write", "exec", or an object with a valid tier and an optional "deny" or "prompt" policy`,
 			);
 		}
-		for (const flag of ["approvalTouchesFilesystem", "boundedTimeout"] as const) {
+		for (const flag of ["approvalTouchesFilesystem", "boundedTimeout", "verifyDecodedImages"] as const) {
 			if (definition[flag] !== undefined && typeof definition[flag] !== "boolean") {
 				throw new TypeError(`Eval backend "${id}" ${flag} must be a boolean`);
 			}

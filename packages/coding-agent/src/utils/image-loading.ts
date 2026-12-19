@@ -68,6 +68,7 @@ function modelBoundaryImageCacheKey(image: ImageContent, resize: ImageResizeOpti
 		resize?.minDimension,
 		resize?.maxBytes,
 		resize?.jpegQuality,
+		resize?.verifyDecode === true,
 	].join(",");
 	return `${resizeKey}:${image.mimeType}:${image.data.length}:${image.data.slice(0, 32)}:${image.data.slice(-32)}:${String(Bun.hash(image.data))}`;
 }
@@ -177,20 +178,28 @@ export interface LoadedImageInput {
 	bytes: number;
 }
 
-interface LoadInMemoryImageInputOptions {
+/** Options for {@link loadInMemoryImageInput}. */
+export interface LoadInMemoryImageInputOptions {
+	/** In-memory image to normalize. */
 	image: ImageContent;
 	/** Raw bytes of `image.data` when the caller already holds them; skips a base64 decode in resize. */
 	bytes?: Uint8Array;
+	/** Path reported in the loaded result and notes. */
 	resolvedPath: string;
+	/** Prefix for the text note describing the image. */
 	textNotePrefix: string;
 	/** Original file type when the display image was rasterized before loading. */
 	sourceMimeType?: string;
+	/** Whether to downscale oversized images. */
 	autoResize: boolean;
+	/** Maximum accepted decoded byte size of the input. */
 	maxBytes: number;
+	/** Avoid WebP output when true. */
 	excludeWebP: boolean | undefined;
 }
 
-async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): Promise<LoadedImageInput> {
+/** Validate and optionally resize an in-memory image into a model-ready payload. */
+export async function loadInMemoryImageInput(options: LoadInMemoryImageInputOptions): Promise<LoadedImageInput> {
 	const inputBytes = Buffer.byteLength(options.image.data, "base64");
 	if (inputBytes > options.maxBytes) {
 		throw new ImageInputTooLargeError(inputBytes, options.maxBytes);

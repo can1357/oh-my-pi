@@ -253,6 +253,8 @@ export interface EvalBackendDefinition {
 	readonly approvalTouchesFilesystem?: boolean;
 	/** When true, `timeout: 0` clamps to the eval ceiling instead of disabling the cell deadline. */
 	readonly boundedTimeout?: boolean;
+	/** When true, returned images are decode-verified before attaching to tool results. */
+	readonly verifyDecodedImages?: boolean;
 	/** Optional prompt section appended to the `eval` tool description when this backend is advertised. */
 	readonly promptDescription?: (ctx: EvalBackendPromptContext) => string | undefined;
 	/** Optional `<prelude>` snippet shown when no built-in (`py` or `js`) backend is enabled alongside this backend. */

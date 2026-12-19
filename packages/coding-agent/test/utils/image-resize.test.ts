@@ -202,6 +202,50 @@ describe("resizeImage decode fallback", () => {
 	});
 });
 
+describe("resizeImage verifyDecode", () => {
+	const undecodableWebP = Buffer.from("524946461600000057454250565038200a0000001000009d012a41018e02", "hex");
+
+	it("accepts a valid image that fits every cap without resizing", async () => {
+		const result = await resizeImage(
+			{ type: "image", data: smallPng, mimeType: "image/png" },
+			{ verifyDecode: true },
+		);
+		expect(result.decodeFailed).toBeUndefined();
+		expect(result.wasResized).toBe(false);
+	});
+
+	it.each([
+		["edge cap (width > 8192)", 8193, 200],
+		["pixel cap (4097×4097, both edges ≤ 8192)", 4097, 4097],
+	])("rejects a decodable image over the verified %s only when verifyDecode is set", async (_name, width, height) => {
+		const data = await makeRedPng(width, height);
+		const verified = await resizeImage({ type: "image", data, mimeType: "image/png" }, { verifyDecode: true });
+		expect(verified).toMatchObject({ decodeFailed: true, wasResized: false, width, height });
+		const unverified = await resizeImage({ type: "image", data, mimeType: "image/png" });
+		expect(unverified.decodeFailed).toBeUndefined();
+	});
+
+	it("fails the fast path for a PNG whose pixel data is truncated, but only with verifyDecode", async () => {
+		const full = makeNoisePng(200, 200);
+		const truncated = full.subarray(0, Math.floor(full.length / 2));
+		const input = { bytes: truncated, mimeType: "image/png" };
+		const verified = await resizeImage(input, { verifyDecode: true });
+		expect(verified).toMatchObject({ decodeFailed: true, wasResized: false, width: 200, height: 200 });
+		const unverified = await resizeImage(input);
+		expect(unverified.decodeFailed).toBeUndefined();
+		expect(unverified.wasResized).toBe(false);
+	});
+
+	it("reports an undecodable WebP as decodeFailed with verifyDecode and throws without it when WebP is excluded", async () => {
+		const input = { bytes: undecodableWebP, mimeType: "image/webp" };
+		expect(await resizeImage(input, { excludeWebP: true, verifyDecode: true })).toMatchObject({
+			decodeFailed: true,
+			wasResized: false,
+		});
+		await expect(resizeImage(input, { excludeWebP: true })).rejects.toThrow("cannot honor excludeWebP");
+	});
+});
+
 describe("resizeImage minimum dimension", () => {
 	// A 1x1 PNG (e.g. an empty chart render) would pass the fast path and trip a provider 400.
 	it.each([
