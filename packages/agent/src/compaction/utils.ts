@@ -96,6 +96,7 @@ function addEditSource(file: unknown, fileOps: snapcompact.FileOperations): void
 	if (!isRecord(file) || file.isError || !isRecord(file.meta)) return;
 	// Rejected updates have no diff. Moves, creates and deletions can land without changing any lines.
 	if (!file.diff && !file.move && file.op !== "create" && file.op !== "delete") return;
+	// toPerFileResult in coding-agent/src/edit/index.ts stores the display path here. sourcePath is the absolute pre-move path.
 	const source = file.meta.source;
 	if (!isRecord(source) || source.type !== "path" || typeof source.value !== "string") return;
 	if (!snapcompact.isUrlSchemePath(source.value)) fileOps.edited.add(source.value);

@@ -285,6 +285,19 @@ describe("AgentSession handoff", () => {
 		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["one.txt", "two.txt"] });
 	});
 
+	it("lists a wrapped direct edit path only once in the handoff", async () => {
+		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "replace" }));
+		session.agent.setTools([new EditTool(tools, "replace")]);
+		await Bun.write(tempDir.join("one.txt"), "old\n");
+		const args = { path: "[one.txt]", old_string: "old", new_string: "new" };
+		useMock([{ content: [{ type: "toolCall", name: "edit", arguments: args }] }, { content: ["Done"] }]);
+		await session.prompt("Update the file");
+		expect(await Bun.file(tempDir.join("one.txt")).text()).toBe("new\n");
+		mockHandoff();
+		await session.compact(undefined, { mode: "handoff" });
+		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["[one.txt]"] });
+	});
+
 	it("records move-only and deleted sources in the handoff even without changed lines", async () => {
 		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "apply_patch" }));
 		session.agent.setTools([new EditTool(tools, "apply_patch")]);
