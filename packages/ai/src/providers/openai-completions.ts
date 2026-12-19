@@ -1259,9 +1259,13 @@ const streamOpenAICompletionsOnce = (
 				}
 				finishToolCallBlock(block);
 			};
+			// A LiteLLM block can span recovered thinking and preceding whitespace;
+			// its end waits for visible text, a tool call, or the stream's end.
+			let deferredLiteLLMEnd: ThinkingContent | undefined;
 			finishOpenBlocksOnError = () => {
 				flushHeldEncryptedReasoning();
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
+				if (deferredLiteLLMEnd) finishCurrentBlock(deferredLiteLLMEnd);
 				finishPendingToolCallBlocks();
 			};
 			const appendText = (text: string): void => {
@@ -1271,7 +1275,11 @@ const streamOpenAICompletionsOnce = (
 					// the first typically carry only `index`, so a finished (de-registered)
 					// call would be reborn as a nameless phantom block when its arguments
 					// resume. The stream-end sweep finalizes pending calls.
-					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
+					if (currentBlock && currentBlock === liteLLMThinkingBlock && !text.trim()) {
+						deferredLiteLLMEnd = liteLLMThinkingBlock;
+					} else if (currentBlock?.type !== "toolCall") {
+						finishCurrentBlock(currentBlock);
+					}
 					currentBlock = { type: "text", text: "" };
 					pushContentBlock(currentBlock);
 					stream.push({ type: "text_start", contentIndex: blockIndex(currentBlock), partial: output });
@@ -1287,7 +1295,11 @@ const streamOpenAICompletionsOnce = (
 			const openThinkingBlock = (signature?: string): ThinkingContent => {
 				// Same as appendText: leave toolCall blocks pending so index-only
 				// continuation deltas can still find them.
-				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
+				if (currentBlock && currentBlock === liteLLMThinkingBlock) {
+					deferredLiteLLMEnd = liteLLMThinkingBlock;
+				} else if (currentBlock?.type !== "toolCall") {
+					finishCurrentBlock(currentBlock);
+				}
 				// The wire marks no summaries here; `portable-reasoning` vouches per
 				// family that this text is the full trace.
 				const block: ThinkingContent = {
@@ -1315,6 +1327,11 @@ const streamOpenAICompletionsOnce = (
 			// fragments concatenate like Anthropic `signature_delta`. The raw
 			// signature lands in `thinkingSignature` for `encodeLiteLLMThinkingBlocks`.
 			let liteLLMThinkingBlock: ThinkingContent | undefined;
+			const closeLiteLLMBlock = (): void => {
+				if (deferredLiteLLMEnd) finishCurrentBlock(deferredLiteLLMEnd);
+				deferredLiteLLMEnd = undefined;
+				liteLLMThinkingBlock = undefined;
+			};
 			const appendLiteLLMThinkingBlock = (entry: unknown): void => {
 				if (typeof entry !== "object" || entry === null) return;
 				const type = Reflect.get(entry, "type");
@@ -1323,7 +1340,7 @@ const streamOpenAICompletionsOnce = (
 					if (typeof data !== "string" || data.length === 0) return;
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 					currentBlock = undefined;
-					liteLLMThinkingBlock = undefined;
+					closeLiteLLMBlock();
 					output.content.push({ type: "redactedThinking", data });
 					return;
 				}
@@ -1334,8 +1351,11 @@ const streamOpenAICompletionsOnce = (
 				const signature = typeof rawSignature === "string" ? rawSignature : "";
 				if (!thinking && !signature) return;
 				if (!firstTokenTime) firstTokenTime = performance.now();
-				let block = currentBlock === liteLLMThinkingBlock ? liteLLMThinkingBlock : undefined;
+				// Visible text and tool calls clear `liteLLMThinkingBlock`; a recovered
+				// `<think>` section between fragments does not split the block its signature covers.
+				let block = liteLLMThinkingBlock;
 				if (!block || (thinking && block.thinkingSignature)) {
+					if (block) closeLiteLLMBlock();
 					block = openThinkingBlock();
 					liteLLMThinkingBlock = block;
 				}
@@ -1349,12 +1369,14 @@ const streamOpenAICompletionsOnce = (
 					});
 				}
 				if (signature) block.thinkingSignature = (block.thinkingSignature ?? "") + signature;
+				// A signature can arrive in multiple fragments; the next boundary closes the block.
 				thinkingStream.observeSigned(block);
 			};
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
 				thinkingStream.boundary(text);
+				if (text.trim()) closeLiteLLMBlock();
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
 			};
@@ -1433,6 +1455,7 @@ const streamOpenAICompletionsOnce = (
 			let healedToolCallEmitted = false;
 			const emitHealedToolCall = (name: string, args: Record<string, unknown>): void => {
 				thinkingStream.boundary();
+				closeLiteLLMBlock();
 				finishCurrentBlock(currentBlock);
 				const partialArgs = JSON.stringify(args);
 				const block: ToolCall & { partialArgs: string } = {
@@ -1762,6 +1785,7 @@ const streamOpenAICompletionsOnce = (
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
 						thinkingStream.boundary();
+						closeLiteLLMBlock();
 						const toolCalls = choice.delta.tool_calls;
 						// Pure tool-call responses never emit a text/thinking delta, so
 						// without this stamp TTFT stays undefined for every turn that
@@ -2028,6 +2052,7 @@ const streamOpenAICompletionsOnce = (
 				}
 			}
 
+			closeLiteLLMBlock();
 			if (currentBlock?.type === "toolCall") {
 				finishPendingToolCallBlocks();
 			} else {

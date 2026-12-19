@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed LiteLLM thinking signatures being attached to the wrong text or truncated when a recovered `<think>` section streamed between a block's text and its signature ([#22891](https://github.com/can1357/oh-my-pi/pull/22891) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
