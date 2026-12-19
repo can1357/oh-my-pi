@@ -10,6 +10,7 @@ import screenLockedCaptureNote from "../../prompts/tools/computer-screen-locked-
 import secureInputTemplate from "../../prompts/tools/computer-secure-input.md" with { type: "text" };
 import secureInputHeldTemplate from "../../prompts/tools/computer-secure-input-held.md" with { type: "text" };
 import screenStateTemplate from "../../prompts/tools/computer-screen-state.md" with { type: "text" };
+import type { CursorAppearance } from "../cursor-appearance";
 
 export { COMPUTER_WORKER_ARG } from "../../cli/worker-selectors";
 
@@ -24,6 +25,8 @@ export interface ComputerSessionSnapshot {
 	display: string;
 	/** `computer.agentCursor`: show the native agent cursor overlay when the session is created. */
 	agentCursor: boolean;
+	/** Omitted when the run leaves the cursor alone. A missing fill restores Main's palette. */
+	cursorAppearance?: CursorAppearance;
 	readOnly: boolean;
 	/** `computer.takeover`: when window input takes over rather than running in the background. */
 	takeover: ComputerTakeoverMode;
@@ -189,6 +192,7 @@ export interface RunErrorPayload {
 /** Events emitted by the persistent computer worker. */
 export type ComputerWorkerOutbound =
 	| { type: "ready" }
+	| { type: "session-opened"; agentCursor: boolean }
 	| { type: "control-revoked"; id: string }
 	| { type: "pong"; id: string }
 	| { type: "result"; id: string; ok: true; payload: ComputerRunOk }
