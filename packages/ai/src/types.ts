@@ -1818,6 +1818,11 @@ export interface AssistantMessage {
 	model: string;
 	/** Stored credential row that produced this turn; absent for external or unknown keys. */
 	credentialId?: number;
+	/**
+	 * Set when {@link restoreReplyText} turned a defused quotation in this reply back into
+	 * live markup. Such a message is defused in full when replayed; the model's own markup is not.
+	 */
+	markupRestored?: boolean;
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one

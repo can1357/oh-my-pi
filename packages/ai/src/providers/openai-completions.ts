@@ -2152,12 +2152,16 @@ function resolveOpenAICompletionsCompat(model: Model<"openai-completions">): Mod
 export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (model, context, options) => {
 	const resolvedModel = resolveOpenAICompletionsCompat(model);
 	// Defused here, where the healing scanner is built: no caller gets one without the other.
-	return withDefusedToolMarkup(resolvedModel, context, wire =>
-		withReplaySafeStreamRetry(resolvedModel, wire, options, streamOpenAICompletionsOnce, {
-			retryEmptyCompletion: true,
-			retryProviderErrors: options?.maxHttpAttempts === undefined,
-			maxProviderErrorRetries: 1,
-		}),
+	return withDefusedToolMarkup(
+		resolvedModel,
+		context,
+		wire =>
+			withReplaySafeStreamRetry(resolvedModel, wire, options, streamOpenAICompletionsOnce, {
+				retryEmptyCompletion: true,
+				retryProviderErrors: options?.maxHttpAttempts === undefined,
+				maxProviderErrorRetries: 1,
+			}),
+		options?.textToolCalls,
 	);
 };
 

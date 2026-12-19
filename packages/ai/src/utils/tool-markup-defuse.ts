@@ -91,6 +91,11 @@ interface RequestDefusers {
 	 */
 	readonly assistantText: boolean;
 	/**
+	 * What an assistant message keeps defused when its own text is left live: encoder
+	 * tokens, reasoning tags and edit headers, but not the call grammar it writes.
+	 */
+	readonly assistantKeep: Defuser;
+	/**
 	 * For an edit payload tool's ({@link Tool.editPayload}) calls: the markup alone. A header the model
 	 * copied stays defused for the payload's parser, and the edit's own headers are shown as written.
 	 */
@@ -124,9 +129,10 @@ function defusersFor(
 	model: Model<Api> | undefined,
 	dialect?: Dialect,
 	editPayload = false,
+	textToolCalls?: boolean,
 ): RequestDefusers | undefined {
 	// Defused as on a request that lets text calls run: the stricter spelling costs nothing when they do not.
-	const grammar = model && replyCallGrammar(model, true);
+	const grammar = model && replyCallGrammar(model, textToolCalls);
 	const pattern = grammar?.pattern;
 	const reasoning = model !== undefined && !reachesOfficialEndpoint(model);
 	const encoder = model !== undefined && readsEncoderTokens(model);
@@ -134,19 +140,30 @@ function defusersFor(
 	const key = `${dialect ?? ""}/${pattern ?? ""}/${grammar?.runs === true}/${reasoning}/${encoder}/${editPayload}`;
 	let defusers = DEFUSERS.get(key);
 	if (!defusers) {
+		const dialectMarkup = dialect ? getDialectDefinition(dialect).markup : [];
+		const reasoningMarkup = reasoning ? THINKING_MARKUP : [];
+		const encoderMarkup = encoder ? DEEPSEEK_ENCODER_MARKUP : [];
 		const markup = [
-			...(dialect ? getDialectDefinition(dialect).markup : []),
+			...dialectMarkup,
 			...(pattern ? patternMarkup(pattern) : []),
-			...(reasoning ? THINKING_MARKUP : []),
-			...(encoder ? DEEPSEEK_ENCODER_MARKUP : []),
+			...reasoningMarkup,
+			...encoderMarkup,
 		];
-		const callsAreText = dialect !== undefined || grammar?.runs === true;
+		// The model's own call encoding must reach the provider live; its other reserved tokens may not.
+		const assistantMarkup = [
+			...reasoningMarkup,
+			...(encoder ? encoderMarkup.filter(({ tail }) => tail !== "DSML｜") : []),
+		];
+		// A grammar that is not run still shapes the request; only the exemption follows `runs`.
+		const callsAreText = dialect !== undefined || grammar !== undefined;
 		const moved = pattern === "dsml" || encoder ? DEEPSEEK_MOVED_MARKUP : [];
 		const instructions = compile(markup, moved);
+		const payload = callsAreText || editPayload ? [EDIT_PAYLOAD] : [];
 		defusers = {
 			thinking: encoder,
-			assistantText: !callsAreText,
-			content: compile(callsAreText || editPayload ? [...markup, EDIT_PAYLOAD] : markup, moved),
+			assistantText: grammar?.runs !== true,
+			assistantKeep: compile([...assistantMarkup, ...payload], moved),
+			content: compile([...markup, ...payload], moved),
 			instructions,
 			editCalls: instructions,
 			editResults: compile([...markup, EDIT_PAYLOAD_EXCERPT], moved),
@@ -188,11 +205,13 @@ function defuseMessage(
 	refused: ReadonlySet<string>,
 ): Message {
 	if (message.role === "toolResult" && refused.has(message.toolCallId)) return message;
-	const skipAssistantText = message.role === "assistant" && !defusers.assistantText;
+	const skipAssistantText = message.role === "assistant" && !defusers.assistantText && !message.markupRestored;
 	const map =
 		message.role === "toolResult" && editTools.has(message.toolName)
 			? defusers.editResults.defuse
-			: defusers.content.defuse;
+			: skipAssistantText
+				? defusers.assistantKeep.defuse
+				: defusers.content.defuse;
 	let shown = message;
 	if (typeof message.content === "string") {
 		const content = map(message.content);
@@ -201,7 +220,6 @@ function defuseMessage(
 		let changed = false;
 		const content = message.content.map(block => {
 			if (block.type === "text") {
-				if (skipAssistantText) return block;
 				const text = map(block.text);
 				if (text === block.text) return block;
 				changed = true;
@@ -216,7 +234,6 @@ function defuseMessage(
 				return { ...block, arguments: args };
 			}
 			if (block.type === "thinking" && defusers.thinking) {
-				if (skipAssistantText) return block;
 				const thinking = map(block.thinking);
 				if (thinking === block.thinking) return block;
 				changed = true;
@@ -300,9 +317,16 @@ export function restoreReplyText(
 ): void {
 	const restore = defusersFor(model, dialect, editPayload)?.content.restore;
 	if (!restore) return;
+	let restored = false;
 	for (const block of message.content) {
-		if (block.type === "text") block.text = restore(block.text);
+		if (block.type !== "text") continue;
+		const text = restore(block.text);
+		if (text === block.text) continue;
+		block.text = text;
+		restored = true;
 	}
+	// A restored quotation is the model repeating what a file or message showed it: keep it inert on replay.
+	if (restored) message.markupRestored = true;
 }
 
 /** Whether `model`'s host reads DeepSeek's special tokens out of message text (`neutralize-deepseek-special-tokens`). */
@@ -348,9 +372,12 @@ export function withDefusedToolMarkup(
 	model: Model<Api>,
 	context: Context,
 	dispatch: (context: Context) => AssistantMessageEventStream,
+	textToolCalls?: boolean,
 ): AssistantMessageEventStream {
 	const editTools = editPayloadTools(context.tools);
-	const defusers = context.markupDefused ? undefined : defusersFor(model, undefined, editTools.size > 0);
+	const defusers = context.markupDefused
+		? undefined
+		: defusersFor(model, undefined, editTools.size > 0, textToolCalls);
 	if (!defusers) return dispatch(context);
 	const { content, instructions, editCalls } = defusers;
 	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, instructions.defuse);

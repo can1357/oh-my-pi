@@ -1725,20 +1725,29 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
 	// A host given a tool-call grammar writes calls as text on Responses too.
 	// Its request is defused and its reply healed here together, like the
 	// chat-completions route: no caller gets one without the other.
-	return withDefusedToolMarkup(model, context, wire => {
-		const stream = withReplaySafeStreamRetry(
-			model,
-			wire,
-			options,
-			(attemptModel, attemptContextMessages, attemptOptions) =>
-				streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
-			{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
-		);
-		const grammar = replyCallGrammar(model, options?.textToolCalls);
-		return grammar
-			? wrapLeakedThinkingStream(stream, { toolCallPattern: grammar.pattern, callsRun: grammar.runs, context: wire })
-			: stream;
-	});
+	return withDefusedToolMarkup(
+		model,
+		context,
+		wire => {
+			const stream = withReplaySafeStreamRetry(
+				model,
+				wire,
+				options,
+				(attemptModel, attemptContextMessages, attemptOptions) =>
+					streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
+				{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
+			);
+			const grammar = replyCallGrammar(model, options?.textToolCalls);
+			return grammar
+				? wrapLeakedThinkingStream(stream, {
+						toolCallPattern: grammar.pattern,
+						callsRun: grammar.runs,
+						context: wire,
+					})
+				: stream;
+		},
+		options?.textToolCalls,
+	);
 };
 
 function isResponsesPromptCacheableContentBlock(block: unknown): block is ResponseInputContent {
