@@ -1,5 +1,5 @@
 import { getProviderDefinition } from "../registry";
-import { providerPauseReason } from "../registry/oauth";
+import { providerPauseReason, refreshesOnUseOnly } from "../registry/oauth";
 import type { Provider } from "../types";
 import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
 import type {
@@ -329,6 +329,13 @@ export class CredentialHealth implements HealthApi {
 				initialRequest.credential.expiresAt !== undefined &&
 				Date.now() >= initialRequest.credential.expiresAt
 			) {
+				// A health check is not a request: unless the completion probe is about to use the account, an
+				// expired login that refreshes only on use stays unverified, as its token would fail the usage probe.
+				if (!completionProbe && refreshesOnUseOnly(row.provider)) {
+					base.reason = "access token expired; this login refreshes only behind a request";
+					results.push(base);
+					continue;
+				}
 				const refreshable = buildRefreshableOauthCredential(initialRequest.credential);
 				if (refreshable) {
 					try {

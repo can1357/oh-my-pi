@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { type AuthCredential, AuthStorage, type AuthStorageOptions, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, AuthBrokerRefresher, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { UsageProvider } from "@oh-my-pi/pi-ai/usage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -12,7 +13,10 @@ const ON_USE = "acme-on-use";
 const EAGER = "acme-eager";
 const TOKEN = "on-use-only-bearer";
 
-const minted: string[] = [];
+/** Refresh exchanges attempted, as `provider:accountId`. */
+const exchanges: string[] = [];
+/** When set, every refresh exchange fails with it. */
+let refreshFailure: Error | undefined;
 
 function registerLogin(id: string, refreshOnUseOnly: boolean): void {
 	registerOAuthProvider({
@@ -23,7 +27,8 @@ function registerLogin(id: string, refreshOnUseOnly: boolean): void {
 			throw new Error("no login in tests");
 		},
 		refreshToken: async credentials => {
-			minted.push(`${id}:${credentials.accountId}`);
+			exchanges.push(`${id}:${credentials.accountId}`);
+			if (refreshFailure) throw refreshFailure;
 			return { ...credentials, access: `fresh-${credentials.accountId}`, expires: Date.now() + HOUR_MS };
 		},
 	});
@@ -51,7 +56,8 @@ async function openStorage(options?: AuthStorageOptions): Promise<AuthStorage> {
 }
 
 beforeEach(async () => {
-	minted.length = 0;
+	exchanges.length = 0;
+	refreshFailure = undefined;
 	registerLogin(ON_USE, true);
 	registerLogin(EAGER, false);
 	dir = TempDir.createSync("omp-oauth-on-use-only-");
@@ -74,7 +80,7 @@ test("the broker sweep leaves a login that refreshes only on use to its next req
 
 	await new AuthBrokerRefresher({ storage }).tick();
 
-	expect(minted).toEqual([`${EAGER}:eager`]);
+	expect(exchanges).toEqual([`${EAGER}:eager`]);
 });
 
 test("the broker announces no sweep rotation for a login that refreshes only on use", async () => {
@@ -103,7 +109,18 @@ test("selecting a login that refreshes only on use mints only the account it ser
 	const apiKey = await storage.keys.get(ON_USE, "session-on-use");
 
 	expect(apiKey).toStartWith("fresh-");
-	expect(minted).toHaveLength(1);
+	expect(exchanges).toHaveLength(1);
+});
+
+test("a transient refresh failure of a login that refreshes only on use makes one exchange", async () => {
+	const storage = await openStorage();
+	await storage.credentials.set(ON_USE, login("pooled", Date.now() - HOUR_MS));
+	refreshFailure = new Error("fetch failed: ECONNRESET");
+
+	const error = await storage.keys.getWithCredential(ON_USE, "session-on-use").catch((err: unknown) => err);
+
+	expect(error).toBeInstanceOf(AIError.OAuthRefreshUnavailableError);
+	expect(exchanges).toEqual([`${ON_USE}:pooled`]);
 });
 
 test("a usage probe does not refresh a login that refreshes only on use", async () => {
@@ -120,6 +137,21 @@ test("a usage probe does not refresh a login that refreshes only on use", async 
 
 	await storage.usage.reports({ provider: ON_USE });
 
-	expect(minted).toEqual([]);
+	expect(exchanges).toEqual([]);
 	expect(probed).toEqual(["stale-pooled"]);
+});
+
+test("a health check without a completion probe does not refresh a login that refreshes only on use", async () => {
+	const storage = await openStorage();
+	const expired = Date.now() - HOUR_MS;
+	await storage.credentials.set(ON_USE, login("pooled", expired));
+	await storage.credentials.set(EAGER, login("eager", expired));
+
+	const results = await storage.health.check();
+
+	expect(exchanges).toEqual([`${EAGER}:eager`]);
+	expect(results.find(result => result.provider === ON_USE)).toMatchObject({
+		ok: null,
+		reason: expect.stringContaining("expired"),
+	});
 });

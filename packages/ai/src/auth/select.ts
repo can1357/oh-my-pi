@@ -1189,7 +1189,11 @@ export class CredentialSelector {
 					rankingContext,
 					blockScope,
 					blockScopes,
-					onTransientRefreshFailure: recordTransientRefreshFailure,
+					onTransientRefreshFailure: error => {
+						recordTransientRefreshFailure(error);
+						// As after a failed preflight, a later pass must not replay this row's refresh token.
+						preflightFailures.add(candidate);
+					},
 					sessionBasis: sessionCredential,
 				});
 				if (!resolved) continue;

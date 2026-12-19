@@ -2690,8 +2690,8 @@ export interface ProviderConfig extends Pick<
 		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
 		/**
 		 * Refresh a login only behind a request about to use it: the auth broker's background sweep, usage
-		 * probes and credential selection leave idle accounts to expire. For providers that link accounts one
-		 * host refreshes with no request behind them.
+		 * probes, credential health checks without a completion probe and credential selection leave idle
+		 * accounts to expire. For providers that link accounts one host refreshes with no request behind them.
 		 */
 		refreshOnUseOnly?: boolean;
 	};
