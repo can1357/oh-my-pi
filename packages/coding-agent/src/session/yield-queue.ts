@@ -84,6 +84,11 @@ export class YieldQueue {
 		this.#options = options;
 	}
 
+	/** Whether a refusal's hold stands: from {@link hold} until explicit input ends it ({@link release}). */
+	get holding(): boolean {
+		return this.#holding;
+	}
+
 	register<P>(kind: string, dispatcher: YieldDispatcher<P>): () => void {
 		const stored: StoredDispatcher = {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),

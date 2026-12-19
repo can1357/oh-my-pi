@@ -345,6 +345,8 @@ export interface TurnRecoveryHost {
 		onError?: (error: unknown) => void;
 		/** An explicit host request, which still runs after an accepted refusal. */
 		explicit?: boolean;
+		/** The explicit request's run releases what an accepted refusal held as it claims the agent. */
+		release?: boolean;
 		/**
 		 * Runs once the start passed its checks, before its run claims the agent: a blocked start skips it. It hands each
 		 * change it makes to `record`, which puts that change back if the run then does not start.
@@ -3865,13 +3867,14 @@ export class TurnRecovery {
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
 	 * `dropAtRunStart` drops the failed turn only once the retry's run starts, past its checks, so a retry whose start
-	 * is blocked leaves it (a refused turn's record stands until an explicit run replaces it).
+	 * is blocked leaves it (a refused turn's record stands until an explicit run replaces it). `release` makes that run
+	 * release what the refusal held as it starts.
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(
 		prunedTerminalFailure?: AssistantMessage,
-		options?: { replayTools?: boolean; dropAtRunStart?: boolean },
+		options?: { replayTools?: boolean; dropAtRunStart?: boolean; release?: boolean },
 	): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
@@ -3898,6 +3901,7 @@ export class TurnRecovery {
 			delayMs: 1,
 			explicit: true,
 			...(options?.dropAtRunStart ? { prepareRun: dropFailedTurn } : {}),
+			...(options?.release ? { release: true } : {}),
 		});
 
 		return true;

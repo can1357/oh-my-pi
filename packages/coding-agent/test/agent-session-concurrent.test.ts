@@ -2781,14 +2781,15 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 	// Failure mode: explicit input releases what the refusal held when it enters, before the usage check decides whether
 	// its run starts; when that check blocks the start, the released input waits deliverable, and an automatic run
 	// (a queue drain, an unmarked prompt, a peer's IRC message) takes it. Held input is released by the explicit run
-	// that carries it, and a retry drops the refused reply only as its run starts, so the refusal stays in force.
-	it.each<{ name: string; enter: (s: AgentSession) => Promise<unknown> }>([
-		{ name: "a typed prompt", enter: s => s.prompt(BLOCKED_ENTRY, PERSON) },
-		{ name: "a follow-up typed while idle", enter: s => s.followUp(BLOCKED_ENTRY, undefined, PERSON) },
-		{ name: "a steer typed while idle", enter: s => s.steer(BLOCKED_ENTRY, undefined, PERSON) },
-		{ name: "a continue", enter: s => s.resume() },
-		{ name: "a retry", enter: s => s.retry() },
-	])("keeps held input held when the usage check blocks the start of $name", async ({ enter }) => {
+	// that carries it, and a retry drops the refused reply only as its run starts, so the refusal stays in force. A
+	// blocked follow-up or steer stays queued: the run that takes it, here the peer's, sends the held input after it.
+	it.each<{ name: string; enter: (s: AgentSession) => Promise<unknown>; queued: boolean }>([
+		{ name: "a typed prompt", enter: s => s.prompt(BLOCKED_ENTRY, PERSON), queued: false },
+		{ name: "a follow-up typed while idle", enter: s => s.followUp(BLOCKED_ENTRY, undefined, PERSON), queued: true },
+		{ name: "a steer typed while idle", enter: s => s.steer(BLOCKED_ENTRY, undefined, PERSON), queued: true },
+		{ name: "a continue", enter: s => s.resume(), queued: false },
+		{ name: "a retry", enter: s => s.retry(), queued: false },
+	])("keeps held input held when the usage check blocks the start of $name", async ({ enter, queued }) => {
 		const contexts: Context[] = [];
 		const live: { session?: AgentSession } = {};
 		let deny = false;
@@ -2823,6 +2824,15 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		await s.waitForIdle();
 
 		expect(contexts.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		if (queued) {
+			const taken = contexts.findIndex(context => mentions(context.messages, BLOCKED_ENTRY));
+			expect(taken).toBeGreaterThanOrEqual(0);
+			for (const held of [AGENT_NOTICE, MCP_MARKER]) {
+				expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
+			}
+			expect(lastRequestCarries(contexts, [BLOCKED_ENTRY, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+			return;
+		}
 		expect(contexts.some(context => mentions(context.messages, AGENT_NOTICE))).toBe(false);
 		expect(contexts.some(context => mentions(context.messages, MCP_MARKER))).toBe(false);
 
@@ -3091,9 +3101,9 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 
 	// Failure mode: an explicit follow-up's drain releases what the refusal held as it claims the agent, then a dequeue
 	// hook fails before its run starts; nothing holds the released input again, so the run a peer's IRC message starts
-	// takes the held user text, the agent's notice and the MCP notice. They are held again, and the next explicit
-	// request carries them once.
-	it("holds again what an explicit follow-up released when a dequeue hook fails before its run starts", async () => {
+	// takes the held user text, the agent's notice and the MCP notice with the peer's message. The follow-up is still
+	// queued: the peer's run takes it at its end and only then sends the held input, once.
+	it("sends held input only after an explicit follow-up whose dequeue hook failed, in the run that takes it", async () => {
 		const contexts: Context[] = [];
 		const live: { session?: AgentSession } = {};
 		const { agent, calls } = scriptedAgent([
@@ -3120,15 +3130,16 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(calls.count).toBe(1);
 		await s.deliverIrcMessage(peerMessage("peer-after-failed-dequeue"));
 		await s.waitForIdle();
-		const automatic = contexts.slice();
 
-		await run(s, "Next request");
-		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		expect(mentions(contexts[0]?.messages ?? [], PEER_MESSAGE)).toBe(true);
+		const taken = contexts.findIndex(context => mentions(context.messages, EXPLICIT_FOLLOW_UP));
+		expect(taken).toBeGreaterThan(0);
 		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
-			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
 		}
-		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
-		expect(lastRequestCarries(contexts, [EXPLICIT_FOLLOW_UP]).counts).toEqual([1]);
+		expect(
+			lastRequestCarries(contexts, [EXPLICIT_FOLLOW_UP, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts,
+		).toEqual([1, 1, 1, 1]);
 	});
 
 	const LATE_MCP_MARKER = "Marker of an MCP notice queued while the follow-up's drain started";
@@ -3171,8 +3182,9 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 
 	// Failure mode: the person's follow-up arrives while the drain of an own follow-up has claimed the agent but its run
 	// has not started (its dequeue hook still waits); the follow-up releases what the refusal held for that run, the
-	// hook then fails, and nothing holds the released input again, so an automatic run takes the MCP notice.
-	it("holds again what explicit input released for a claim whose run then does not start", async () => {
+	// hook then fails, and nothing holds the released input again, so an automatic run takes the MCP notice. Both
+	// follow-ups are still queued: the peer's run takes them and sends the held input only after the person's one.
+	it("sends held input only after the person's follow-up typed during a claim that then started no run", async () => {
 		const contexts: Context[] = [];
 		const live: { session?: AgentSession } = {};
 		const { agent, calls } = scriptedAgent([
@@ -3211,20 +3223,24 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(calls.count).toBe(1);
 		await s.deliverIrcMessage(peerMessage("peer-after-failed-claim"));
 		await s.waitForIdle();
-		const automatic = contexts.slice();
 
-		await run(s, "Next request");
-		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		expect(mentions(contexts[0]?.messages ?? [], PEER_MESSAGE)).toBe(true);
+		const taken = contexts.findIndex(context => mentions(context.messages, EXPLICIT_FOLLOW_UP));
+		expect(taken).toBeGreaterThan(0);
 		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
-			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
 		}
-		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+		expect(
+			lastRequestCarries(contexts, [OWN_FOLLOW_UP, EXPLICIT_FOLLOW_UP, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER])
+				.counts,
+		).toEqual([1, 1, 1, 1, 1]);
 	});
 
-	// Failure mode: an explicit follow-up's drain fails at its claim (a dequeue hook throws) after it released what the
-	// refusal held, and a later drain started by an own follow-up, which no explicit request started, takes the released
-	// input. The failed claim spends its pending release: the held input waits, held, for the next explicit request.
-	it("leaves held input held for the next explicit request after an explicit claim fails, through a later drain", async () => {
+	// Failure mode: an explicit follow-up's drain fails at its claim (a dequeue hook throws), and the failed claim spends
+	// the follow-up's release; the follow-up is still queued, and the drain an own follow-up starts later takes it
+	// without what the refusal held. The release stays with the queued follow-up: the run that takes it carries the held
+	// input once.
+	it("carries held input with an explicit follow-up whose claim failed in the run that takes it, an own follow-up's drain", async () => {
 		const contexts: Context[] = [];
 		const live: { session?: AgentSession } = {};
 		const { agent, calls } = scriptedAgent([
@@ -3251,14 +3267,11 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(calls.count).toBe(1);
 		await s.sendUserMessage(OWN_FOLLOW_UP, { deliverAs: "followUp", origin: "outside" });
 		await s.waitForIdle();
-		const automatic = contexts.slice();
 
-		await run(s, "Next request");
-		expect(automatic.some(context => mentions(context.messages, OWN_FOLLOW_UP))).toBe(true);
-		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
-			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
-		}
-		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+		expect(contexts.some(context => mentions(context.messages, OWN_FOLLOW_UP))).toBe(true);
+		expect(
+			lastRequestCarries(contexts, [EXPLICIT_FOLLOW_UP, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts,
+		).toEqual([1, 1, 1, 1]);
 	});
 
 	/**
@@ -3366,14 +3379,15 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 
 	// Failure mode: the person's next input (a follow-up, or an aside) arrives while the first follow-up's drain has
 	// claimed the agent and its memory check waits; that check then refuses the first one's batch, so the claim starts
-	// no run. The later input and what the refusal held go out in an automatic run. Input that came before the refusal
-	// is spent with the claim it joined: everything waits for the next explicit request, which carries each once. The
-	// held notice is a yield entry, so the drain's first batch is the follow-up whose memory check refuses it.
+	// no run, and the later input, joined to that claim, loses its release with it: it waits withheld, and nothing sends
+	// it. It keeps its own release: its own run (its drain, or for the aside its IRC wake) sends it with the refused
+	// follow-up and the held MCP notice, each once. The held notice is a yield entry, so the drain's first batch is the
+	// follow-up whose memory check refuses it.
 	it.each<{ name: string; send: (s: AgentSession) => Promise<unknown> }>([
 		{ name: "a follow-up", send: s => s.followUp(LATER_INPUT, undefined, PERSON) },
 		{ name: "an aside", send: s => s.prompt(LATER_INPUT, { ...PERSON, streamingBehavior: "aside" }) },
 	])(
-		"keeps $name sent during a claim that its own dequeue then refuses for the next explicit request",
+		"sends $name sent during a claim that its own dequeue then refuses in its own run, with the held input once",
 		async ({ send }) => {
 			const contexts: Context[] = [];
 			const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
@@ -3397,16 +3411,9 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			await send(s);
 			refuse.resolve();
 			await s.waitForIdle();
-			expect(calls.count).toBe(1);
-			await s.sendUserMessage(OWN_FOLLOW_UP, { deliverAs: "followUp", origin: "outside" });
-			await s.waitForIdle();
-			const automatic = contexts.slice();
 
-			await run(s, "Next request");
-			expect(automatic.some(context => mentions(context.messages, OWN_FOLLOW_UP))).toBe(true);
-			const held = [REFUSED_FOLLOW_UP, LATER_INPUT, MCP_MARKER];
-			for (const text of held) expect(automatic.some(context => mentions(context.messages, text))).toBe(false);
-			expect(lastRequestCarries(contexts, held).counts).toEqual([1, 1, 1]);
+			expect(calls.count).toBeGreaterThan(1);
+			expect(lastRequestCarries(contexts, [REFUSED_FOLLOW_UP, LATER_INPUT, MCP_MARKER]).counts).toEqual([1, 1, 1]);
 		},
 	);
 
@@ -3462,5 +3469,393 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 
 		await run(s, "Next request");
 		expect(lastRequestCarries(contexts, [MCP_MARKER, PROMPT_AFTER_STOPPED_RETRY]).counts).toEqual([1, 1]);
+	});
+
+	/** Starts a retry whose continuation is aborted right after its preparation drops the refused reply. */
+	async function retryStoppedAtItsDrop(s: AgentSession): Promise<void> {
+		const replaceMessages = Agent.prototype.replaceMessages;
+		let stopping = true;
+		const drop = vi.spyOn(Agent.prototype, "replaceMessages").mockImplementation(function (
+			this: Agent,
+			...args: Parameters<Agent["replaceMessages"]>
+		) {
+			replaceMessages.apply(this, args);
+			if (!stopping) return;
+			stopping = false;
+			void s.abort();
+		});
+		expect(await s.retry()).toBe(true);
+		await s.waitForIdle();
+		expect(stopping).toBe(false);
+		drop.mockRestore();
+	}
+
+	const HELD_RETRY_NOTICE = "User text an extension sent after the refusal, before a retry that stops";
+	const UNMARKED_AFTER_RETRY = "Prompt without authority after the retry stopped";
+
+	// Failure mode: a retry stops after its preparation dropped the refused reply; the drop is put back, but the retry's
+	// release stays pending for whatever run comes next, so an automatic drain sends the held user text before any
+	// explicit request, and a prompt without authority runs. The release is the retry's own and ends with it.
+	it("spends a retry's release when the retry stops before its run starts", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		await run(s, "First request");
+		await s.sendUserMessage(HELD_RETRY_NOTICE);
+		const requests = calls.count;
+
+		await retryStoppedAtItsDrop(s);
+		await s.waitForIdle();
+		expect(calls.count).toBe(requests);
+		expect(await s.prompt(UNMARKED_AFTER_RETRY)).toBe(false);
+		await s.waitForIdle();
+		expect(calls.count).toBe(requests);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [HELD_RETRY_NOTICE, UNMARKED_AFTER_RETRY]).counts).toEqual([1, 1]);
+	});
+
+	const QUEUED_AFTER_RETRY = "Follow-up the person typed after the retry stopped";
+
+	// Failure mode: as above, and the stopped retry's release goes to the first run that starts, here the drain an own
+	// follow-up starts, which sends the held user text with no explicit request. The person's follow-up queued later
+	// carries its own release: the run that takes it sends the held user text once.
+	it("carries held input with the person's follow-up, not an own follow-up's earlier drain, after a retry stops", async () => {
+		const contexts: Context[] = [];
+		const { agent } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		await run(s, "First request");
+		await s.sendUserMessage(HELD_RETRY_NOTICE);
+		await retryStoppedAtItsDrop(s);
+
+		await s.sendUserMessage(OWN_FOLLOW_UP, { deliverAs: "followUp", origin: "outside" });
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+		await s.followUp(QUEUED_AFTER_RETRY, undefined, PERSON);
+		await s.waitForIdle();
+
+		expect(automatic.some(context => mentions(context.messages, OWN_FOLLOW_UP))).toBe(true);
+		expect(automatic.some(context => mentions(context.messages, HELD_RETRY_NOTICE))).toBe(false);
+		expect(lastRequestCarries(contexts, [HELD_RETRY_NOTICE, QUEUED_AFTER_RETRY]).counts).toEqual([1, 1]);
+	});
+
+	// Failure mode: the person's follow-up releases what the refusal held as its drain claims the agent, then a dequeue
+	// hook withdraws it; the drain takes the released user text instead, and its run sends held input with no explicit
+	// request. A release goes only to the run that takes its item: with the item gone, no run starts, and the next
+	// explicit request carries the held input once.
+	it("spends the release of an explicit follow-up a dequeue hook withdraws as its drain starts", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendUserMessage(HELD_USER_TEXT);
+		let withdrawing = true;
+		agent.addBeforeQueuedMessageDequeueHook(() => {
+			if (!withdrawing) return;
+			withdrawing = false;
+			s.removeQueuedMessage(EXPLICIT_FOLLOW_UP, "followUp");
+		});
+
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await s.waitForIdle();
+		expect(withdrawing).toBe(false);
+		expect(calls.count).toBe(1);
+		await s.deliverIrcMessage(peerMessage("peer-after-withdrawn-release"));
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+
+		await run(s, "Next request");
+		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		for (const held of [HELD_USER_TEXT, MCP_MARKER]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, MCP_MARKER]).counts).toEqual([1, 1]);
+	});
+
+	const FOLLOW_UP_AFTER_HOOK_REFUSAL = "Follow-up the person typed after a dequeue hook accepted a refusal";
+
+	// Failure mode: a dequeue hook an extension registered accepts a refusal while the person's follow-up drains (the
+	// session's own refusal callbacks never see it) and then waits; the person's next follow-up joins that claim as input
+	// from before the refusal, the hook throws, and the next follow-up is withheld with the claim, so no request carries
+	// it. Each queued item keeps its own release whatever claim it arrived during: its own run sends it with the held
+	// input once.
+	it("sends a follow-up typed after an extension's dequeue hook accepted a refusal in its own run", async () => {
+		const contexts: Context[] = [];
+		const { agent } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		const accepted = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		let refusing = true;
+		agent.addBeforeQueuedMessageDequeueHook(async (_signal, onRefusal) => {
+			if (!refusing) return;
+			refusing = false;
+			onRefusal?.(new RangeError("dequeue refused"));
+			accepted.resolve();
+			await proceed.promise;
+			throw new Error("dequeue hook failed");
+		});
+
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await accepted.promise;
+		await s.followUp(FOLLOW_UP_AFTER_HOOK_REFUSAL, undefined, PERSON);
+		proceed.resolve();
+		await s.waitForIdle();
+
+		expect(contexts.some(context => mentions(context.messages, FOLLOW_UP_AFTER_HOOK_REFUSAL))).toBe(true);
+		expect(
+			lastRequestCarries(contexts, [EXPLICIT_FOLLOW_UP, FOLLOW_UP_AFTER_HOOK_REFUSAL, MCP_MARKER]).counts,
+		).toEqual([1, 1, 1]);
+	});
+
+	// Guard: a person's continue pressed while a refused run unwinds interrupts it to send the queued input, all of which
+	// is held. The resume is the explicit request, so the drain its abort starts carries the resume's own release and
+	// sends the held input once; that release is bound to no queued item, which here would leave nothing to take.
+	it("sends held input with a continue pressed while a refused run unwinds, when all queued input is held", async () => {
+		const { s, calls, contexts, accepted, unwind } = startUsageRefusedRun();
+		registerYieldKind(s, MCP_KIND);
+		const running = s.prompt("First request", PERSON);
+		await accepted;
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendUserMessage(HELD_USER_TEXT, { deliverAs: "followUp" });
+		const requests = calls.count;
+
+		const resuming = s.resume();
+		unwind.resolve();
+		await resuming;
+		await running;
+		await s.waitForIdle();
+
+		expect(calls.count).toBeGreaterThan(requests);
+		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	const PEER_RUN_FOLLOW_UP = "Follow-up the person typed while a peer's run streamed after the refusal";
+
+	// Failure mode: the person's follow-up, typed while a peer's IRC run streams after the refusal, releases what the
+	// refusal held as soon as it is queued, so that run's end-of-run poll takes the held user text first and sends it
+	// ahead of the follow-up. And once the peer's run has started the refusal no longer reads as in force, though what it
+	// held is still held: the follow-up's release is then partial and leaves the held next-turn context behind. The run
+	// that takes the follow-up carries out its whole release as it takes it: all the held input goes out once, after it.
+	it("sends all held input after the person's follow-up that a peer's run takes at its end", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, stream => {
+				const message = msg("ok");
+				stream.push({ type: "start", partial: message });
+				streaming.resolve();
+				void proceed.promise.then(() => stream.push({ type: "done", reason: "stop", message }));
+			}),
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendUserMessage(HELD_USER_TEXT);
+		await s.sendCustomMessage(
+			{ customType: "held-next-turn", content: HELD_NEXT_TURN, display: false },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+
+		await s.deliverIrcMessage(peerMessage("peer-taking-the-follow-up"));
+		await streaming.promise;
+		await s.followUp(PEER_RUN_FOLLOW_UP, undefined, PERSON);
+		proceed.resolve();
+		await s.waitForIdle();
+
+		expect(mentions(contexts[0]?.messages ?? [], PEER_MESSAGE)).toBe(true);
+		const taken = contexts.findIndex(context => mentions(context.messages, PEER_RUN_FOLLOW_UP));
+		expect(taken).toBeGreaterThan(0);
+		const held = [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER, HELD_NEXT_TURN];
+		for (const text of held) {
+			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, text))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [PEER_RUN_FOLLOW_UP, ...held]).counts).toEqual([1, 1, 1, 1, 1]);
+	});
+
+	const OWN_STEER = "Steer an extension relayed for an outside caller after the refusal";
+	const FOLLOW_UP_BEHIND_STEER = "Follow-up the person typed behind that steer";
+
+	/**
+	 * After a refused run (with the agent's notice, an MCP notice and an extension's user text held), an own steer and
+	 * the person's follow-up are queued together, so one drain takes the steer first and the follow-up only at its end.
+	 * `onSteerTurn` runs as the steer's request streams.
+	 */
+	async function drainOwnSteerBeforeFollowUp(
+		contexts: Context[],
+		onSteerTurn: (s: AgentSession) => void,
+	): Promise<AgentSession> {
+		const live: { session?: AgentSession } = {};
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(
+				contexts,
+				finish(() => {
+					if (live.session) onSteerTurn(live.session);
+				}),
+			),
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendUserMessage(HELD_USER_TEXT);
+		await s.withQueueDrainPaused(async () => {
+			await s.sendUserMessage(OWN_STEER, { deliverAs: "steer", origin: "outside" });
+			await s.followUp(FOLLOW_UP_BEHIND_STEER, undefined, PERSON);
+		});
+		await s.waitForIdle();
+		return s;
+	}
+
+	// Failure mode: a drain releases what the refusal held as it claims the agent, for the person's follow-up queued
+	// behind an own steer; the follow-up is withdrawn while the steer's turn streams, so the run ends without taking it,
+	// yet its end-of-run poll sends the released user text. Nothing is released until a run takes the follow-up.
+	it("releases nothing in a run that ends after an own steer, before it takes the person's follow-up", async () => {
+		const contexts: Context[] = [];
+		const s = await drainOwnSteerBeforeFollowUp(contexts, session => {
+			session.removeQueuedMessage(FOLLOW_UP_BEHIND_STEER, "followUp");
+		});
+
+		expect(contexts.some(context => mentions(context.messages, OWN_STEER))).toBe(true);
+		for (const text of [FOLLOW_UP_BEHIND_STEER, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
+			expect(contexts.some(context => mentions(context.messages, text))).toBe(false);
+		}
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	// Failure mode: as above with the follow-up left queued: the release at the drain's claim lets the run's end-of-run
+	// poll take the held user text before the follow-up. What was held goes out only after the follow-up, once.
+	it("sends held input only after the person's follow-up a drain takes behind an own steer", async () => {
+		const contexts: Context[] = [];
+		await drainOwnSteerBeforeFollowUp(contexts, () => {});
+
+		const taken = contexts.findIndex(context => mentions(context.messages, FOLLOW_UP_BEHIND_STEER));
+		expect(taken).toBeGreaterThan(0);
+		for (const held of [HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]) {
+			expect(contexts.slice(0, taken + 1).some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(
+			lastRequestCarries(contexts, [FOLLOW_UP_BEHIND_STEER, HELD_USER_TEXT, AGENT_NOTICE, MCP_MARKER]).counts,
+		).toEqual([1, 1, 1, 1]);
+	});
+
+	const FOLLOW_UP_BEFORE_REFUSAL = "Follow-up the person typed while the run streamed, before its refusal";
+
+	// Failure mode: a follow-up queued into a live run with nothing held back keeps a release for the run that takes it;
+	// the run is then refused, and the drain that takes the follow-up after that refusal sends what the refusal held,
+	// with no request after it. Input sent with nothing held back releases at once, so it carries nothing of a later
+	// refusal.
+	it("sends a follow-up typed before a live run's refusal without what that refusal held", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const streaming = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				streaming.resolve();
+				void proceed.promise.then(() => {
+					queueAgentNotice(live.session);
+					refusedTurn(stream, signal, context, options);
+				});
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		const running = s.prompt("First request", PERSON);
+		await streaming.promise;
+		await s.followUp(FOLLOW_UP_BEFORE_REFUSAL, undefined, PERSON);
+		proceed.resolve();
+		await running;
+		await s.waitForIdle();
+
+		expect(contexts.some(context => mentions(context.messages, FOLLOW_UP_BEFORE_REFUSAL))).toBe(true);
+		expect(contexts.some(context => mentions(context.messages, AGENT_NOTICE))).toBe(false);
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [AGENT_NOTICE]).counts).toEqual([1]);
+	});
+
+	const NOTICE_AFTER_SECOND_REFUSAL = "Marker of an MCP notice queued after the follow-up's run was refused";
+
+	// Failure mode: a run takes the person's follow-up only into a request that is refused before it goes out, and the
+	// follow-up's release is carried out after that refusal: it ends the hold of that refusal too, so a peer's run sends
+	// what the first refusal held and an MCP notice queued after the second. The follow-up's release is spent with its
+	// request; the next explicit request carries both once.
+	it("spends the release of the person's follow-up whose own request is refused", async () => {
+		const contexts: Context[] = [];
+		const { agent } = scriptedAgent([refusedTurn, recorded(contexts, refusedTurn), recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await s.waitForIdle();
+		expect(contexts.length).toBe(1);
+		expect(mentions(contexts[0]?.messages ?? [], EXPLICIT_FOLLOW_UP)).toBe(true);
+
+		s.yieldQueue.enqueue(MCP_KIND, NOTICE_AFTER_SECOND_REFUSAL);
+		await s.deliverIrcMessage(peerMessage("peer-after-follow-up-refused"));
+		await s.waitForIdle();
+		const automatic = contexts.slice(1);
+		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		for (const held of [MCP_MARKER, NOTICE_AFTER_SECOND_REFUSAL]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [MCP_MARKER, NOTICE_AFTER_SECOND_REFUSAL]).counts).toEqual([1, 1]);
+	});
+
+	// Failure mode: the run that takes the person's follow-up carries out its release, which also ends the hold of a
+	// refusal that run accepts later, at a later request; an MCP notice queued after that refusal goes out in the run a
+	// peer's IRC message starts. A refusal that comes after the take holds again.
+	it("holds what is queued after a later request of the run that took the person's follow-up is refused", async () => {
+		const contexts: Context[] = [];
+		const { agent } = scriptedAgent(
+			[
+				refusedTurn,
+				recorded(contexts, toolCallTurn([call("call_probe", "probe")])),
+				recorded(contexts, refusedTurn),
+				recorded(contexts, finish()),
+			],
+			{ tools: [makeTool("probe", "probed")] },
+		);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		await s.followUp(EXPLICIT_FOLLOW_UP, undefined, PERSON);
+		await s.waitForIdle();
+		expect(contexts.length).toBe(2);
+
+		s.yieldQueue.enqueue(MCP_KIND, NOTICE_AFTER_SECOND_REFUSAL);
+		await s.deliverIrcMessage(peerMessage("peer-after-later-refusal"));
+		await s.waitForIdle();
+		const automatic = contexts.slice(2);
+		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		expect(automatic.some(context => mentions(context.messages, NOTICE_AFTER_SECOND_REFUSAL))).toBe(false);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [NOTICE_AFTER_SECOND_REFUSAL]).counts).toEqual([1]);
 	});
 });

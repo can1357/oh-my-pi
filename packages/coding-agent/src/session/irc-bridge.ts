@@ -200,14 +200,6 @@ export class IrcBridge {
 		return taken;
 	}
 
-	/** Takes those of `records` still queued as asides, in queue order. */
-	takeAsides(records: readonly AgentMessage[]): AgentMessage[] {
-		const wanted = new Set(records);
-		const taken = this.#asides.filter(record => wanted.has(record));
-		if (taken.length > 0) this.#asides = this.#asides.filter(record => !wanted.has(record));
-		return taken;
-	}
-
 	/** Parks wake-intended records while a pooled contract owns the worker. Unlike
 	 *  asides, these are invisible to turn injection (`flushPending`, the loop
 	 *  aside poll) and resume into a monitored wake once the contract clears. */
