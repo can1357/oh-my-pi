@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.3] - 2026-12-19
+
 ### Breaking Changes
 
 - Removed the Factory Droid provider (`factory-droid`) after Factory began rejecting requests that declare omp’s built-in tools. This removes device-code login, the `factory-droid-agent` transport, image generation, and usage reporting for that provider ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).

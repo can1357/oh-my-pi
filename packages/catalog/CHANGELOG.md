@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.3] - 2026-12-19
+
 ### Breaking Changes
 
 - Removed the Factory Droid (`factory-droid`) provider and its subscription routing, regional limits, credit rates, pricing, entitlements, policy aliases, and default reasoning settings. The route-scoped `resolveModelPolicy(...).request` API and its request-policy axes, including the `on-upstream` selector, are no longer available. Also removed the `effort-beta`, `extended-cache-ttl-beta`, and `between-tools-effort` policy axes, the `getFactoryDroidCreditRate` and `dueDatedCard` exports, Factory-specific model fields, and the `alwaysRefetchDynamicModels` model-manager option ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).

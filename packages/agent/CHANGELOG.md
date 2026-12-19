@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.3] - 2026-12-19
+
 ### Fixed
 
 - Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))
