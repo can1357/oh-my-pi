@@ -55,3 +55,35 @@ test("a custom-api model's compat resolves on the wire its requests take", async
 		storage.close();
 	}
 });
+
+test("a relay row replacing a bundled model of the same id keeps its wire api", async () => {
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const registry = new ModelRegistry(storage);
+		registry.registerProvider("anthropic", {
+			baseUrl: "http://127.0.0.1:9/v1",
+			apiKey: "sk-acme",
+			api: "acme-relay-api",
+			streamSimple: () => createAssistantMessageEventStream(),
+			models: [
+				{
+					id: "claude-sonnet-4-5",
+					name: "Claude Sonnet 4.5 (relayed)",
+					wireApi: "anthropic-messages",
+					compat: { supportsLongCacheRetention: true },
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+					contextWindow: 200_000,
+					maxTokens: 8192,
+				},
+			],
+		});
+		const model = registry.find("anthropic", "claude-sonnet-4-5")!;
+		expect(model.api).toBe("acme-relay-api");
+		expect(model.wireApi).toBe("anthropic-messages");
+		expect(resolvePromptCacheTier(model, undefined, true)).toBe("long");
+	} finally {
+		storage.close();
+	}
+});

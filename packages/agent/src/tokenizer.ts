@@ -568,10 +568,12 @@ export class Tokenizer {
 	 * which overcounts a filtering reader's foreign turns.
 	 */
 	#receivesReasoningPayload(message: AssistantMessage): boolean {
-		const reader = this.#reasoningReader;
+		const reader = this.#wireReader;
 		if (reader === undefined) return true;
-		// The wire's rule judges another model's turn; the reader's own turn always keeps its payload.
-		return !dropsForeignReasoningPayload(message, this.#wireReader ?? reader) || isSameModelTurn(message, reader);
+		// A turn recorded under the reader's own custom api went out on the reader's wire, and the wire's rule judges it.
+		const api = this.#turnWire(message);
+		const turn = api === message.api ? message : { provider: message.provider, model: message.model, api };
+		return !dropsForeignReasoningPayload(turn, reader);
 	}
 
 	/** The api `message` was sent on: the reader's wire for a turn recorded under its own custom api. */

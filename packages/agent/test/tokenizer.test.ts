@@ -772,6 +772,13 @@ describe("countMessage replayed thinking", () => {
 		expect(new Tokenizer(model).countMessage(turn)).toBe(VISIBLE_TOKENS + (kept ? 1000 : 0));
 		expect(new Tokenizer(model).countMessage(turn, floored)).toBe(VISIBLE_TOKENS);
 	});
+
+	test("charges the signature of another model's turn on the same relay as the Anthropic wire keeps it", () => {
+		// An extension transport sends Anthropic Messages for every model under its own api and records turns under it.
+		const relayed: Model = { ...glm, api: "acme-relay-api", provider: "acme-relay", wireApi: "anthropic-messages" };
+		const turn = signedTurn({ ...relayed, id: "glm-5.2" }, VISIBLE);
+		expect(new Tokenizer(relayed).countMessage(turn)).toBe(VISIBLE_TOKENS + 1000);
+	});
 });
 
 // A turn's native Responses history replays its reasoning items only to the api, model and provider
