@@ -437,14 +437,16 @@ async function executeSearch(
 				continue;
 			}
 			lastProvider = provider;
-			// An extension may own the request for its provider's models: it can search wherever that provider has a
-			// credential, whatever api the grounding backend itself serves.
+			// An extension may own the request for its provider's grounded models: it can search wherever that provider
+			// has a credential, whatever api the grounding backend itself serves. Standalone engines (`web/*`) keep their
+			// own backend checks.
 			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);
-			const available = extensionSearch
-				? authStorage.keys.source(model.provider) !== undefined
-				: candidate.explicit
-					? await provider.isExplicitlyAvailable(authStorage, model)
-					: await provider.isAvailable(authStorage, model);
+			const available =
+				extensionSearch && modelKind(model) !== "search"
+					? authStorage.keys.source(model.provider) !== undefined
+					: candidate.explicit
+						? await provider.isExplicitlyAvailable(authStorage, model)
+						: await provider.isAvailable(authStorage, model);
 			if (!available && !candidate.explicit) continue;
 			if (!available && candidate.explicit) {
 				throw new SearchProviderError(
