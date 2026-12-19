@@ -72,6 +72,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		showError: vi.fn(),
 		statusLine: { refresh: vi.fn(), resetActiveTime: vi.fn() },
 		shell: {
+			native: () => false,
 			size: () => ({ columns: 80, rows: 24 }),
 			overlays: {
 				show: vi.fn((factory: () => unknown) => {

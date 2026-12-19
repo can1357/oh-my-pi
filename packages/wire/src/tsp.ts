@@ -890,6 +890,13 @@ export interface TspEditorProps {
 	/** The program cannot read input yet: while the field has the focus, the terminal keeps
 	 *  what is typed into it, draws it at the caret, and sends it once this clears. */
 	typeahead?: boolean;
+	/** Keys whose holds the program wants reported (`hold` events) while the field has the focus,
+	 *  when `hello.features` lists `"hold"`. Each is a chord: optional `ctrl+`, `alt+`, `shift+`,
+	 *  `cmd+`, then one character or `space`, `enter`, `tab`, `escape`, `backspace`, `delete`,
+	 *  `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `f1`…`f20`; names the
+	 *  terminal can't parse are ignored. A listed key's press still reaches the program (a tap types);
+	 *  once held its repeats never do. Absent or empty: no holds. */
+	hold?: readonly string[];
 }
 export type TspInputProps = Omit<TspEditorProps, "maxLines">;
 export interface TspStatusProps {
@@ -915,6 +922,10 @@ export interface TspOverlayProps {
 	size?: "sm" | "md" | "lg" | "full";
 	modal?: boolean;
 	head?: TspText;
+	/** Muted text after the title. */
+	meta?: TspText;
+	/** The id of the child drawn at the title row's right end (a close or edit button) instead of in the body. */
+	end?: string;
 }
 export interface TspToastProps {
 	text: string;
@@ -1827,6 +1838,15 @@ export type TspEvent =
 	 * the supplied prompt.
 	 */
 	| { ev: "send"; sf: string; id: string; text: string }
+	/**
+	 * Key `key` (its name exactly as `editor`/`input` node `id`'s `hold` lists it) has been held
+	 * 300 ms with no other key pressed (`on`), or that hold ended: the key came up, another key went
+	 * down (this is written ahead of that key), the field lost the keys, or the window went to the
+	 * background. Exactly one `on: false` follows every `on: true`. What the press typed already
+	 * reached the program; it takes that back itself if a hold should not type. Sent only when
+	 * `hello` lists `"hold"`.
+	 */
+	| { ev: "hold"; sf: string; id: string; key: string; on: boolean }
 	/**
 	 * The user clicked into node `id` (an `editor`/`input` without the focus, or
 	 * a `prefs` sheet while the focus is outside it): the program moves its
