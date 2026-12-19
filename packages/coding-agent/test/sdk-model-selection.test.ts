@@ -812,10 +812,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).not.toMatch(/returns to it/);
 	});
 
-	test("keeps the role model a depleted startup skipped as the one the session returns to", async () => {
+	test("returns to the resolved model when a role's bare selector was depleted at startup", async () => {
 		mockUsage("depleted");
 		const settings = withRoles(
-			{ task: RUNTIME },
+			{ task: "runtime-model" },
 			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [RUNTIME_FALLBACK] } },
 		);
 		const { session } = await deferred("task", { settings, hasUI: false });
@@ -824,7 +824,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	});
 
 	test("holds a skipped role primary until its own reset after an earlier selector also ran out", async () => {
-		const reset = Date.now() + 60_000;
+		const reset = Date.UTC(2100, 0, 1);
 		mockUsage("depleted").mockImplementation(async (_provider, options) => {
 			if (options.modelId === "runtime-fallback-model") return usage("healthy");
 			const depleted = usage("depleted");

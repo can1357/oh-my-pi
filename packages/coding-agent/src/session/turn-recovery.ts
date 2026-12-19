@@ -3212,6 +3212,7 @@ export class TurnRecovery {
 	 * hold's reported reset; any other answer moves the next check to the reset that answer reports.
 	 */
 	async #usageRecovered(model: Model, hold: UsageHold, signal: AbortSignal | undefined): Promise<boolean> {
+		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const now = Date.now();
 		if (hold.checkAfter !== undefined && now < hold.checkAfter) return false;
 		let health: ModelUsageHealth;
@@ -3249,7 +3250,10 @@ export class TurnRecovery {
 		if (!selector) return undefined;
 		return {
 			selector: formatRetryFallbackBaseSelector(selector),
-			returns: !active.pinned && this.#getRetryFallbackRevertPolicy() === "cooldown-expiry",
+			returns:
+				!active.pinned &&
+				cfgRetryUsageAwareFallback.get(this.#host.settings) &&
+				this.#getRetryFallbackRevertPolicy() === "cooldown-expiry",
 			checkAfter: active.usageHold.checkAfter,
 		};
 	}

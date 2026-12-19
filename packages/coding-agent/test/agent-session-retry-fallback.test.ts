@@ -4318,22 +4318,26 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([MINI, MINI]);
 	});
 
-	it("leaves a usage fallback's hold behind in the session it was made in", async () => {
-		const advance = frozenClock();
-		let anthropic: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+	it("returns from a new session's fallback to its own model, not the previous session's", async () => {
+		let depleted = "anthropic";
 		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
-			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+			provider === depleted
+				? { state: "depleted", accounts: [account(1, "depleted")] }
+				: { state: "healthy", accounts: [] },
 		);
-		const { session, requested } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
-
+		const { session, requested } = h.fallback({
+			chains: { [SONNET]: [MINI], [MINI]: [HAIKU] },
+			settings: USAGE_AWARE,
+		});
 		await turn(session, "Work on the fallback");
 		await session.newSession();
 		expect(session.preferredModel).toBeUndefined();
-		advance(60 * 60_000);
-		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
-		await turn(session, "Stay on the new session's model");
-
-		expect(requested).toEqual([MINI, MINI]);
+		depleted = "openai";
+		await turn(session, "Fall back again");
+		expect(session.preferredModel?.selector).toBe(MINI);
+		depleted = "";
+		await turn(session, "Return to this session's model");
+		expect(requested).toEqual([MINI, HAIKU, MINI]);
 	});
 
 	it("keeps a usage fallback under the never revert policy", async () => {
