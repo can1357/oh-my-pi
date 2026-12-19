@@ -26,6 +26,7 @@
 - Importing `@oh-my-pi/pi-coding-agent` no longer overwrites `Buffer.prototype.toBase64` or fails the type-check with TS2345 in `session-move-notice.ts`, so programs that embed it build with Bun 1.5's `bun compile` ([#23507](https://github.com/can1357/oh-my-pi/issues/23507), [#23512](https://github.com/can1357/oh-my-pi/issues/23512)).
 - `omp browser-relay chill` now always restarts the browser. A browser that does not quit within 15s is force-quit and its tabs are restored, instead of the command failing with "did not quit within 20s".
 - In Tern, links in the `ask` card's option labels and descriptions are now clickable, both bare `http(s)://` and `tern://` URLs and Markdown links.
+- In Tern, an SVG image in an `ask` form the model is still writing now draws on shape by shape as it grows, instead of blanking and redrawing from scratch on every update.
 - In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
 - `/restart`, and Tern restoring a session, no longer rerun the last turn with "Previous OMP process exited before completing the turn." when your last action was a `!` or `$` command such as `!omp update`.
 - `-p --wait-async` no longer ends the run and cancels a backgrounded eval cell that is waiting with `wait()` on a subagent it started. A `wait` called from inside an eval cell or bash command no longer waits on that cell or command itself.
