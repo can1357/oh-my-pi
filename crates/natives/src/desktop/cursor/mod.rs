@@ -693,6 +693,50 @@ mod tests {
 		assert!(!c.available(Some("quartz")));
 	}
 
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn mac_view_matches_the_bitmap_at_rest_and_while_held() {
+		use std::process::Command;
+
+		let dir = tempfile::tempdir().unwrap();
+		let exe = dir.path().join("offscreen");
+		std::fs::write(dir.path().join("helper.m"), include_bytes!("helper.m")).unwrap();
+		std::fs::write(dir.path().join("offscreen.m"), include_bytes!("offscreen.m")).unwrap();
+		let built = Command::new("/usr/bin/xcrun")
+			.current_dir(dir.path())
+			.args([
+				"clang",
+				"-fobjc-arc",
+				"-fblocks",
+				"-framework",
+				"AppKit",
+				"-framework",
+				"CoreGraphics",
+			])
+			.args(["offscreen.m", "-o", "offscreen"])
+			.status()
+			.unwrap();
+		assert!(built.success());
+		let mac = Command::new(exe).output().unwrap();
+		assert!(mac.status.success());
+
+		let mut bitmap = Vec::new();
+		for (i, press) in [0.0, 1.0].into_iter().enumerate() {
+			let frame = Frame { x: 0.0, y: 0.0, opacity: 1.0, press, ripples: [None; 3] };
+			sprite::render(&frame, 1.0, &mut bitmap);
+			let start = i * bitmap.len();
+			assert!(mac.stdout[start..start + bitmap.len()] == bitmap, "arrow at press {press}");
+		}
+		// The third frame has a half-faded ring. Its glow rasterizes
+		// differently in Core Graphics, but neither cap should be opaque.
+		let ring = &mac.stdout[2 * bitmap.len()..];
+		let tip = sprite::HOTSPOT as usize;
+		for y in tip - 15..=tip - 13 {
+			let alpha = ring[4 * (y * sprite::side(1.0) as usize + tip) + 3];
+			assert!((127..=161).contains(&alpha), "Mac tick at {y}: {alpha}");
+		}
+	}
+
 	#[test]
 	fn cancellation_cuts_the_wait_and_dropping_the_session_cursor_hides_it() {
 		let log = Arc::new(Log::default());

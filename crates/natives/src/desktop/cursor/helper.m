@@ -109,16 +109,14 @@ static void Corona(CGContextRef c, CGFloat t) {
 	// Three marks straddle the ring, with a dark outer and light inner edge.
 	static const uint32_t ticks[] = {0xffbd71, 0xff78bd, 0xff79e6};
 	static const uint32_t shadows[] = {0xc65a32, 0xb73c62, 0xb83e8d};
-	CGFloat length = round(3 * (1 - t)) + 1, y = -radius - ceil(length / 2);
+	int length = (int)round(3 * (1 - t)) + 1;
+	CGFloat y = -radius - ceil(length / 2.0);
 	CGContextRotateCTM(c, -M_PI_2);
 	for (int i = 0; i < 3; i++) {
-		Color(c, ticks[i]);
-		CGContextFillRect(c, CGRectMake(-1, y, 2, length));
-		Color(c, shadows[i]);
-		CGContextFillRect(c, CGRectMake(-1, y, 2, 1));
-		if (t < 0.52) {
-			Color(c, 0xfff3d6);
-			CGContextFillRect(c, CGRectMake(-1, y + length - 1, 2, 1));
+		// Each cell gets the fade once, including the two caps.
+		for (int step = 0; step < length; step++) {
+			Color(c, step == 0 ? shadows[i] : step == length - 1 && t < 0.52 ? 0xfff3d6 : ticks[i]);
+			CGContextFillRect(c, CGRectMake(-1, y + step, 2, 1));
 		}
 		CGContextRotateCTM(c, M_PI_2);
 	}

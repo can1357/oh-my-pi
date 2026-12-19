@@ -165,12 +165,16 @@ fn corona(out: &mut [Pixel], scale: f64, stride: usize, progress: f32) {
 			dot(offset, -at, top);
 			dot(at - 1, offset, right);
 		};
+		// Paint each cell once: overlaying a cap would apply the fade twice.
 		for step in 0..length {
-			marks(outer - step, [0xffbd71, 0xff78bd, 0xff79e6]);
-		}
-		marks(outer, [0xc65a32, 0xb73c62, 0xb83e8d]);
-		if t < 0.52 {
-			marks(outer - length + 1, [0xfff3d6; 3]);
+			let colors = if step == 0 {
+				[0xc65a32, 0xb73c62, 0xb83e8d]
+			} else if step == length - 1 && t < 0.52 {
+				[0xfff3d6; 3]
+			} else {
+				[0xffbd71, 0xff78bd, 0xff79e6]
+			};
+			marks(outer - step, colors);
 		}
 	}
 }
@@ -263,6 +267,18 @@ mod tests {
 		// A fresh ripple sits at its starting radius left of the tip.
 		assert!(pixel(&pressed, 1.0, (-4.0, 0.0))[3] > 100);
 		assert_eq!(pixel(&rest, 1.0, (-4.0, 0.0))[3], 0);
+	}
+
+	#[test]
+	fn fading_tick_caps_have_the_same_coverage_as_the_middle() {
+		let mut out = Vec::new();
+		render(&frame(1.0, [Some(0.5), None, None]), 1.0, &mut out);
+		// Half opacity over a glow of at most 0.5 × 131/255. A second
+		// application of the tick would take the alpha to at least 191.
+		for y in -15..=-13 {
+			let alpha = pixel(&out, 1.0, (0.0, f64::from(y)))[3];
+			assert!((127..=161).contains(&alpha), "tick at {y}: {alpha}");
+		}
 	}
 
 	#[test]
