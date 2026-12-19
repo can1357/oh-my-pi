@@ -266,6 +266,7 @@ import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
+import type { MemoryBackendStartReason } from "../memory-backend/types";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
@@ -9883,9 +9884,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Apply the backend; cwd rebinding can skip Mnemopi auto-retention while still draining writes. */
-	applyMemoryBackend(options: { retainMnemopi?: boolean } = {}): Promise<void> {
+	applyMemoryBackend(options: { retainMnemopi?: boolean; reason?: MemoryBackendStartReason } = {}): Promise<void> {
 		if (!this.memoryEnabled) return Promise.resolve();
 		return this.#memory.applyMemoryBackend(options);
+	}
+
+	/**
+	 * Reason a memory backend start decided now must carry; "rebind" when the session cwd has
+	 * moved past the applied one. Evaluate it after the last await before the start.
+	 */
+	memoryStartReason(requested: MemoryBackendStartReason = "start"): MemoryBackendStartReason {
+		return this.#memory.startReason(requested);
 	}
 
 	/** Resolves once every memory-setting edit so far, and the backend transitions it started, has settled. */
@@ -9904,6 +9913,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether a head change is held for a warm cache, to land at the next fold. */
 	get headChangeHeld(): boolean {
 		return this.#tools.headChangeHeld;
+	}
+
+	/**
+	 * Apply the paired decision backend alone, leaving the selected store running.
+	 * For a cwd move that cannot run a full apply, and for a live pairing toggle,
+	 * which must not restart the store and reset its retain and recall state.
+	 */
+	applyPairedMemoryBackend(reason: MemoryBackendStartReason): Promise<void> {
+		if (!this.memoryEnabled) return Promise.resolve();
+		return this.#memory.applyPairedMemoryBackend(reason);
 	}
 
 	/** Replaces connected MCP tools, enabling new names without changing existing selections. */
