@@ -1460,8 +1460,15 @@ export interface UsageApi {
 	 *
 	 * Runtime overrides are checked before the configured resolver, including its
 	 * built-in fallback. Removing the override restores that resolver unchanged.
+	 * `ranking` ranks the provider's accounts by the reports `usageProvider`
+	 * returns, ahead of `rankingStrategyResolver`, for as long as the override stays.
 	 */
-	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void;
+	setProvider(
+		provider: Provider,
+		usageProvider: UsageProvider,
+		apiKey?: string,
+		ranking?: CredentialRankingStrategy,
+	): void;
 	/**
 	 * How long a fetched usage report stays fresh before the next read refetches it
 	 * (default 5 minutes); a shorter interval also shortens reports cached under a

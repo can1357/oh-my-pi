@@ -1,6 +1,13 @@
 import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
-import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
+import type {
+	ApiKeyResolver,
+	CredentialRankingStrategy,
+	CredentialSource,
+	FetchImpl,
+	ResolvedApiKey,
+	UsageProvider,
+} from "@oh-my-pi/pi-ai";
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
@@ -5942,6 +5949,11 @@ export class ModelRegistry {
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
 		}
+		if (config.ranking && !config.usage) {
+			throw new Error(
+				`Provider ${providerName}: "ranking" ranks accounts by the reports of "usage", which is missing.`,
+			);
+		}
 
 		validateProviderConfiguration(
 			providerName,
@@ -6009,7 +6021,7 @@ export class ModelRegistry {
 		// provider lifetime. #clearRuntimeProviderState removes this override when
 		// the owning extension is unregistered or replaced.
 		if (config.usage && !this.#owner) {
-			this.authStorage.usage.setProvider(providerName, config.usage, config.apiKey);
+			this.authStorage.usage.setProvider(providerName, config.usage, config.apiKey, config.ranking);
 		}
 		// Lent logins live in the owner's AuthStorage, which mirrors resolve keys through.
 		if (config.credentials && !this.#owner) {
@@ -6559,6 +6571,11 @@ export interface ProviderConfigInput {
 	transport?: Model<Api>["transport"];
 	/** Optional normalized usage fetcher; takes precedence over built-in usage providers. */
 	usage?: UsageProvider;
+	/**
+	 * Ranks this provider's accounts by the reports `usage` returns: which windows bound each account, what
+	 * scope a model's limits fall in. Takes precedence over a built-in strategy; needs `usage`.
+	 */
+	ranking?: CredentialRankingStrategy;
 	/** Lends this provider's pool OAuth logins kept fresh elsewhere, beside the stored ones ({@link CredentialSource}). */
 	credentials?: CredentialSource;
 	/** Streams every request to this provider's models in place of their api's adapter ({@link ProviderHooks.stream}). */

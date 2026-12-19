@@ -2647,12 +2647,13 @@ export interface ExtensionAPI {
  * over a built-in provider without redefining its models: they replace its
  * request adapter, image generation, grounded web search request, and roster
  * fetch, and set KDL rule directives for its models. `credentials` lends its
- * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
+ * pool OAuth logins kept fresh elsewhere, beside the stored ones. `ranking`
+ * ranks the provider's accounts by the reports `usage` returns. Removed again
  * when the extension unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials" | "ranking"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;

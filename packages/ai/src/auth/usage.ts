@@ -16,6 +16,7 @@ import type {
 	ClientUsageReport,
 	ClientUsageSummary,
 	CredentialRankingContext,
+	CredentialRankingStrategy,
 	UsageCredential,
 	UsageFetchParams,
 	UsageHistoryEntry,
@@ -158,7 +159,10 @@ function tagReportCredentialId(report: UsageReport | null, request: UsageRequest
 export class UsageService implements UsageApi {
 	#deps: UsageServiceDeps;
 	/** Runtime extension providers take precedence over configured and resolver providers. */
-	#runtimeUsageProviderOverrides: Map<Provider, { provider: UsageProvider; apiKey?: string }> = new Map();
+	#runtimeUsageProviderOverrides: Map<
+		Provider,
+		{ provider: UsageProvider; apiKey?: string; ranking?: CredentialRankingStrategy }
+	> = new Map();
 	/** Configuration-sourced providers (models.yml gateways); above the resolver, below runtime overrides. */
 	#configuredUsageProviders: Map<Provider, UsageProvider> = new Map();
 	/** One probe per credential report key, tagged with the refresh epoch it can answer. */
@@ -216,8 +220,14 @@ export class UsageService implements UsageApi {
 		);
 	}
 
+	/** The ranking strategy a runtime usage provider override brought for `provider`, if any. */
+	rankingFor(provider: Provider): CredentialRankingStrategy | undefined {
+		return this.#runtimeUsageProviderOverrides.get(provider)?.ranking;
+	}
+
 	/**
-	 * Install a runtime usage provider override (not persisted to disk).
+	 * Install a runtime usage provider override (not persisted to disk), with the
+	 * strategy that ranks the provider's accounts by its reports.
 	 *
 	 * Runtime overrides are checked before the configured resolver, including its
 	 * built-in fallback. Removing the override restores that resolver unchanged.
@@ -228,7 +238,12 @@ export class UsageService implements UsageApi {
 	 * persisted reports were written by another process with that same
 	 * registration, under the same cache version.
 	 */
-	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
+	setProvider(
+		provider: Provider,
+		usageProvider: UsageProvider,
+		apiKey?: string,
+		ranking?: CredentialRankingStrategy,
+	): void {
 		const before =
 			this.#runtimeUsageProviderOverrides.get(provider)?.provider ??
 			this.#configuredUsageProviders.get(provider) ??
@@ -236,6 +251,7 @@ export class UsageService implements UsageApi {
 		this.#runtimeUsageProviderOverrides.set(provider, {
 			provider: usageProvider,
 			apiKey,
+			ranking,
 		});
 		if (before !== undefined && before !== usageProvider) this.#deps.cache.invalidateForProvider(provider);
 	}

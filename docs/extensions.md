@@ -231,6 +231,28 @@ long as that extension registration is active. `pi.unregisterProvider(name)` (an
 extension source cleanup) removes only that runtime override, restoring the built-in
 or configured usage resolver.
 
+With `usage`, an optional `ranking` field (a `CredentialRankingStrategy` from `@oh-my-pi/pi-ai`)
+ranks the provider's stored accounts by those reports, as built-in subscription providers do:
+`findWindowLimits` names the short and long windows that bound an account, and the optional
+scope hooks (`scopeLimits`, `blockScope`, `blockScopes`) say which limits a model draws on, so
+selection prefers an account with allowance left and a spent window blocks only its own models.
+It takes precedence over a built-in strategy for the same name; registering `ranking` without
+`usage` is an error.
+
+```ts
+pi.registerProvider("my-provider", {
+	// …
+	usage: myUsageProvider,
+	ranking: {
+		findWindowLimits: report => ({
+			primary: report.limits.find(limit => limit.window?.id === "5h"),
+			secondary: report.limits.find(limit => limit.window?.id === "weekly"),
+		}),
+		windowDefaults: { primaryMs: 5 * 60 * 60_000, secondaryMs: 7 * 24 * 60 * 60_000 },
+	},
+});
+```
+
 Cached usage reports live in the shared `agent.db`, keyed by provider name, the
 usage provider's `cacheVersion`, normalized base URL, and credential identity. When overriding a built-in provider, set a `cacheVersion`
 distinct from the built-in one so processes without the extension (older sessions,
