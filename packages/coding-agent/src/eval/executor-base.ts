@@ -253,7 +253,6 @@ export function isTimedOutCancellation(
 ): boolean {
 	if (error instanceof cancelledErrorClass) return error.timedOut;
 	if (isTimeoutReason(error) || isTimeoutReason(signal?.reason)) return true;
-	if (signal?.aborted) return false;
 	const remainingMs = getRemainingTimeoutMs(deadlineMs);
 	return remainingMs !== undefined && remainingMs <= 0;
 }
@@ -794,7 +793,7 @@ export function trackEvalDeferPhase(
 
 /** Build an `Error` from a wire run-error payload. */
 export function evalErrorFromPayload(payload: RunErrorPayload): Error {
-	if (payload.isAbort || payload.name === "AbortError" || payload.name === "ToolAbortError") {
+	if (payload.isAbort) {
 		const err = new ToolAbortError(payload.message || "Execution aborted");
 		if (payload.stack) err.stack = payload.stack;
 		return err;
