@@ -306,12 +306,32 @@ function branchRows(
 export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const leafId = props.currentLeafId;
 	const toolCalls = collectToolCalls(props.roots);
-	// Item lists rebuild on every filter or search change; an entry's parts never change.
+	// Item lists rebuild on every filter or search change; cache derived display/search fields so
+	// filter toggles and search keystrokes do not re-read stowed spill entries on every pass.
 	const partsCache = new Map<SessionTreeEntry, EntryPart[]>();
 	const partsOf = (entry: SessionTreeEntry): EntryPart[] => {
 		let parts = partsCache.get(entry);
 		if (!parts) partsCache.set(entry, (parts = entryParts(entry, toolCalls)));
 		return parts;
+	};
+	const blankAssistantCache = new Map<SessionTreeEntry, boolean>();
+	const isBlankAssistant = (entry: SessionTreeEntry, message: MessageLike): boolean => {
+		let blank = blankAssistantCache.get(entry);
+		if (blank === undefined) {
+			blank = readColdTransiently(() => !joinTextContent(message.content).trim());
+			blankAssistantCache.set(entry, blank);
+		}
+		return blank;
+	};
+	const searchTextCache = new Map<string, string>();
+	const searchTextOf = (entry: SessionTreeEntry, label: string | undefined): string => {
+		const key = `${entry.id}\0${label ?? ""}`;
+		let text = searchTextCache.get(key);
+		if (text === undefined) {
+			text = entrySearchText(entry, label);
+			searchTextCache.set(key, text);
+		}
+		return text;
 	};
 	// Iterative walks throughout: a long linear session nests thousands of entries deep.
 	const parentOf = new Map<string, string | null>();
@@ -447,7 +467,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const message = messageOf(entry);
 		if (message?.role === "assistant" && entry.id !== leafId) {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
-			if (!stopped && readColdTransiently(() => !joinTextContent(message.content).trim())) return false;
+			if (!stopped && isBlankAssistant(entry, message)) return false;
 		}
 		const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
 		switch (filter()) {
@@ -467,7 +487,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		}
 		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return true;
-		const text = entrySearchText(entry, labels().get(entry.id));
+		const text = searchTextOf(entry, labels().get(entry.id));
 		return tokens.every(token => fuzzyMatch(token, text).matches);
 	};
 	/** A Branches-tab row passes the search on what it reads. */

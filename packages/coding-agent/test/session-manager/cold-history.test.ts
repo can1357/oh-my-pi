@@ -23,7 +23,9 @@ import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secret
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { isColdStowed, readColdTransiently } from "@oh-my-pi/pi-coding-agent/session/cold-store";
-import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { createRoot, jsx, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
+import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { detachColdMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import type { JobResultLookup } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { TreeSelector } from "../../src/ui/overlays/pickers/tree-selector";
@@ -1030,23 +1032,60 @@ it("keeps stowed pre-tail entries unread and tail entries cold when opening /cop
 		extensionRunner: undefined,
 	};
 	const disposers: Array<() => void> = [];
+	const mountedRoots: Array<readonly UiNode[]> = [];
+	let nativeMode = false;
+	let replicaBuilds = 0;
+	const findByKind = (nodes: readonly UiNode[], kind: string): UiNode | undefined => {
+		for (const node of nodes) {
+			if (node.kind === kind) return node;
+			const nested = findByKind(node.children(), kind);
+			if (nested) return nested;
+		}
+		return undefined;
+	};
+	const replicaHost: ReplicaHost = {
+		mode: { shell: { native: () => true } } as unknown as ReplicaHost["mode"],
+		shell: {
+			size: () => ({ rows: 40, cols: 120 }),
+		} as unknown as ReplicaHost["shell"],
+		display: {
+			expanded: false,
+			showThinking: false,
+			showUsage: false,
+		} as unknown as ReplicaHost["display"],
+		messages: {} as ReplicaHost["messages"],
+		replaySteps: (target, context) =>
+			(function* () {
+				for (const msg of context.messages) {
+					if (msg.role === "assistant" || msg.role === "user") void msg.content.length;
+					target.present(() => jsx("text", { text: msg.role }));
+					yield;
+				}
+			})(),
+	};
 	const ctx = {
 		composer: { setNotice: () => {} },
 		shell: {
 			focus: () => {},
-			native: () => false,
+			native: () => nativeMode,
 			nextFrame: () => Promise.resolve(),
 			size: () => ({ rows: 40, cols: 120 }),
 			overlays: {
 				show: (factory: () => unknown) => {
 					const dispose = createRoot(d => {
-						factory();
+						// Invoke the lazy accessor returned by resolveChildren so picker components actually mount.
+						const resolved = resolveChildren(() => factory() as never)();
+						mountedRoots.push(resolved);
 						return d;
 					});
 					disposers.push(dispose);
-					return { node: {}, closed: false, close: () => dispose() };
+					return { node: mountedRoots.at(-1)?.[0] ?? {}, closed: false, close: () => dispose() };
 				},
 			},
+		},
+		createTranscriptReplica: (entries: readonly never[], clipped: boolean) => {
+			replicaBuilds++;
+			return new TranscriptReplica(replicaHost, entries, clipped);
 		},
 		session: fakeSession,
 		sessionManager: manager,
@@ -1074,12 +1113,30 @@ it("keeps stowed pre-tail entries unread and tail entries cold when opening /cop
 		await controller.showCopySelector();
 		await controller.showUserMessageSelector();
 		expect(disposers.length).toBe(2);
+		expect(mountedRoots[0]!.length).toBeGreaterThan(0);
+		expect(mountedRoots[1]!.length).toBeGreaterThan(0);
 		// Entries before the 600-entry tail must never be read when opening either picker.
 		expect(farOldAssistantReads).toBe(0);
+		// Only the two stowed in-tail messages can trigger transient spill reads during open (never pre-tail or job frames).
+		const terminalOpenReads = readSpy.mock.calls.length;
+		expect(terminalOpenReads).toBeLessThanOrEqual(4);
 
-		// Loading older history via startAt outside the tail exercises loadFull() while keeping stowed entries cold.
+		// Drive loadEarlier (`a`) on the mounted CopySelector; pre-tail entry is read transiently and stays cold.
+		const copyPicker = findByKind(mountedRoots[0]!, "picker");
+		expect(copyPicker).toBeDefined();
+		expect(bubbleKey([copyPicker!], decodeKey("a", { kitty: false, backspaceIsCtrl: false })!)).toBe(true);
+		expect(farOldAssistantReads).toBeGreaterThan(0);
+
+		// Reset read counter and test native Tern RewindSelector (tail open + loadFull via startAt before tail).
+		farOldAssistantReads = 0;
+		nativeMode = true;
+		await controller.showUserMessageSelector();
+		expect(replicaBuilds).toBe(1);
+		expect(farOldAssistantReads).toBe(0);
+
 		await controller.showUserMessageSelector({ startAt: farOldAssistantId });
-		expect(disposers.length).toBe(3);
+		expect(replicaBuilds).toBeGreaterThanOrEqual(3);
+		expect(farOldAssistantReads).toBeGreaterThan(0);
 
 		readSpy.mockClear();
 		const lookup: JobResultLookup = lazyJobResults(manager.getEntries());
@@ -1093,7 +1150,7 @@ it("keeps stowed pre-tail entries unread and tail entries cold when opening /cop
 		readSpy.mockRestore();
 	}
 
-	// Both pre-tail and in-tail cold messages stay stowed after opening /copy, /rewind, and loadFull().
+	// Both pre-tail and in-tail cold messages stay stowed after terminal/native open, loadEarlier, and loadFull.
 	if (farOldAssistant?.type === "message") expect(isColdStowed(farOldAssistant.message, "content")).toBe(true);
 	if (tailColdUser?.type === "message") expect(isColdStowed(tailColdUser.message, "content")).toBe(true);
 	if (tailColdAssistant?.type === "message") expect(isColdStowed(tailColdAssistant.message, "content")).toBe(true);
@@ -1141,9 +1198,10 @@ it("keeps stowed entries cold across TreeSelector render, native RewindSelector 
 		expect(isColdStowed(oldAssistant.message, "providerPayload")).toBe(true);
 	}
 
-	// Rendering TreeSelector evaluates passes() and preview() without hydrating stowed assistant content.
+	// Actually mount and evaluate TreeSelector (conversationStep + passes + entryParts + preview).
+	let treeNodes: readonly UiNode[] = [];
 	const disposeTree = createRoot(dispose => {
-		resolveChildren(() =>
+		treeNodes = resolveChildren(() =>
 			TreeSelector({
 				roots: manager.getTree(),
 				currentLeafId: manager.getLeafId(),
@@ -1151,21 +1209,27 @@ it("keeps stowed entries cold across TreeSelector render, native RewindSelector 
 				onSelect: () => {},
 				onCancel: () => {},
 			}),
-		);
+		)();
 		return dispose;
 	});
+	expect(treeNodes.length).toBeGreaterThan(0);
 	disposeTree();
-	if (oldAssistant?.type === "message") expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+	if (oldUser?.type === "message") expect(isColdStowed(oldUser.message, "content")).toBe(true);
+	if (oldAssistant?.type === "message") {
+		expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
+		expect(isColdStowed(oldAssistant.message, "providerPayload")).toBe(true);
+	}
 
-	// Native Tern RewindSelector replica replays entries and computes pageItems without hydrating stowed messages.
+	// Actually mount native Tern RewindSelector with a valid TranscriptReplica and real UiNode blocks.
 	const branchEntries = manager
 		.getBranch()
 		.filter(
 			(entry): entry is Extract<typeof entry, { type: "message" | "custom_message" }> =>
 				entry.type === "message" || entry.type === "custom_message",
 		);
+	let replayedMessages = 0;
 	const replicaHost: ReplicaHost = {
-		mode: {} as ReplicaHost["mode"],
+		mode: { shell: { native: () => true } } as unknown as ReplicaHost["mode"],
 		shell: {
 			size: () => ({ rows: 40, cols: 120 }),
 		} as unknown as ReplicaHost["shell"],
@@ -1178,29 +1242,27 @@ it("keeps stowed entries cold across TreeSelector render, native RewindSelector 
 		replaySteps: (target, context) =>
 			(function* () {
 				for (const msg of context.messages) {
-					if (msg.role === "assistant") {
-						void msg.content.length;
-					} else if (msg.role === "user") {
-						void msg.content.length;
-					}
-					target.present(
-						() => ({ kind: "text", props: () => ({}), children: () => [], key: () => undefined }) as never,
-					);
+					replayedMessages++;
+					if (msg.role === "assistant" || msg.role === "user") void msg.content.length;
+					target.present(() => jsx("text", { text: msg.role }));
 					yield;
 				}
 			})(),
 	};
+	let rewindNodes: readonly UiNode[] = [];
 	const disposeRewind = createRoot(dispose => {
-		resolveChildren(() =>
+		rewindNodes = resolveChildren(() =>
 			RewindSelector({
 				entries: branchEntries,
 				replica: (entries, clipped) => new TranscriptReplica(replicaHost, entries, clipped),
 				onSelect: () => {},
 				onCancel: () => {},
 			}),
-		);
+		)();
 		return dispose;
 	});
+	expect(rewindNodes.length).toBeGreaterThan(0);
+	expect(replayedMessages).toBeGreaterThanOrEqual(4);
 	disposeRewind();
 	if (oldUser?.type === "message") expect(isColdStowed(oldUser.message, "content")).toBe(true);
 	if (oldAssistant?.type === "message") {
@@ -1275,12 +1337,17 @@ it("keeps pre-compaction payloads cold during planProgressiveShake, shakePlanDel
 	if (oldAssistant?.type === "message") expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
 	if (oldToolResult?.type === "message") expect(isColdStowed(oldToolResult.message, "content")).toBe(true);
 
-	// Aborted pre-compaction assistant stays stowed across AgentSession.shake("thinking") and shake("elide").
+	// Aborted pre-compaction assistant and projected clones stay stowed across shake("thinking") and shake("elide").
 	const { session } = createTestSession({ sessionManager: manager });
 	await session.shake("thinking");
 	await session.shake("elide");
 	if (oldAssistant?.type === "message") expect(isColdStowed(oldAssistant.message, "content")).toBe(true);
 	if (oldToolResult?.type === "message") expect(isColdStowed(oldToolResult.message, "content")).toBe(true);
+	const projectedAfterShake = manager.getModelBranch();
+	const projectedAssistant = projectedAfterShake.find(entry => entry.id === oldAssistantId);
+	const projectedToolResult = projectedAfterShake.find(entry => entry.id === oldToolResultId);
+	if (projectedAssistant?.type === "message") expect(isColdStowed(projectedAssistant.message, "content")).toBe(true);
+	if (projectedToolResult?.type === "message") expect(isColdStowed(projectedToolResult.message, "content")).toBe(true);
 });
 
 it("hydrates pre-context latest mode_change and custom entries when branching to a compacted internal node", () => {
@@ -1311,4 +1378,9 @@ it("hydrates pre-context latest mode_change and custom entries when branching to
 	const secondContext = manager.buildSessionContext();
 	expect(firstContext.modeData).toEqual({ planFilePath: "/p1.md", pad: "m".repeat(5_000) });
 	expect(secondContext.modeData).toBe(firstContext.modeData);
+	const restoredCustom = manager.getEntry(custom1Id);
+	expect(restoredCustom?.type).toBe("custom");
+	if (restoredCustom?.type === "custom") {
+		expect(restoredCustom.data).toEqual({ state: "v1", pad: "c".repeat(5_000) });
+	}
 });

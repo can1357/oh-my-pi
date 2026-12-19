@@ -1042,74 +1042,80 @@ export function buildBranchContext(
 	// Those callers pass `inFlightToolCallIds` so the in-flight call stays visible as
 	// a pending block instead of vanishing from the chat, while older abandoned calls
 	// are still stripped.)
-	const pairedToolResultIds = new Set<string>(options?.inFlightToolCallIds);
-	for (const message of messages) {
-		if (message.role === "toolResult") pairedToolResultIds.add(message.toolCallId);
-	}
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role !== "assistant") continue;
-		let strippedToolCalls = 0;
-		for (const block of message.content) {
-			if (block.type === "toolCall" && !pairedToolResultIds.has(block.id)) strippedToolCalls++;
+	readColdTransiently(() => {
+		const pairedToolResultIds = new Set<string>(options?.inFlightToolCallIds);
+		for (const message of messages) {
+			if (message.role === "toolResult") pairedToolResultIds.add(message.toolCallId);
 		}
-		if (strippedToolCalls === 0) continue;
-		const normalized = message.content
-			.filter(
-				block =>
-					!(block.type === "toolCall" && !pairedToolResultIds.has(block.id)) && block.type !== "redactedThinking",
-			)
-			.map(block =>
-				block.type === "thinking" && block.thinkingSignature ? { ...block, thinkingSignature: undefined } : block,
-			);
-		if (normalized.length === 0 && !options?.transcript) {
-			messages.splice(i, 1);
-		} else {
-			const rewritten = { ...message, content: normalized };
-			if (options?.transcript) {
-				// Display transcript: keep the turn (even content-less) and mark
-				// how many calls were dropped so the TUI renders a placeholder
-				// row instead of silently erasing the turn's activity.
-				(rewritten as AgentMessage & StrippedToolCallsMarker).strippedToolCalls = strippedToolCalls;
-			}
-			messages[i] = rewritten;
-		}
-	}
-
-	// Error/abort assistant turns are transcript events, not safe assistant
-	// turns to replay into the next provider request. Drop them even when a
-	// later user message follows through non-context entries (`session_exit`,
-	// labels, etc.); otherwise a resumed session replays a dead partial turn
-	// and can spend minutes reprocessing old context before the new prompt.
-	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
-	// unsafe trailing thinking from that assistant and sends the hidden
-	// continuity note instead.
-	if (!options?.transcript) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
-			if (message?.role !== "assistant") continue;
-			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
-			const next = messages[i + 1];
-			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
-			// A failed turn that emitted tool calls persists paired synthetic
-			// tool_result placeholders after it. Dropping only the assistant would
-			// strand those results with no preceding tool_use — a shape providers
-			// reject — so remove the paired results alongside the turn.
-			const droppedToolCallIds = new Set<string>();
-			for (const block of message.content) {
-				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
+			if (message.role !== "assistant") continue;
+			const content = message.content;
+			let strippedToolCalls = 0;
+			for (const block of content) {
+				if (block.type === "toolCall" && !pairedToolResultIds.has(block.id)) strippedToolCalls++;
 			}
-			messages.splice(i, 1);
-			if (droppedToolCallIds.size > 0) {
-				for (let j = messages.length - 1; j >= i; j--) {
-					const candidate = messages[j];
-					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
-						messages.splice(j, 1);
+			if (strippedToolCalls === 0) continue;
+			const normalized = content
+				.filter(
+					block =>
+						!(block.type === "toolCall" && !pairedToolResultIds.has(block.id)) &&
+						block.type !== "redactedThinking",
+				)
+				.map(block =>
+					block.type === "thinking" && block.thinkingSignature
+						? { ...block, thinkingSignature: undefined }
+						: block,
+				);
+			if (normalized.length === 0 && !options?.transcript) {
+				messages.splice(i, 1);
+			} else {
+				const rewritten = { ...message, content: normalized };
+				if (options?.transcript) {
+					// Display transcript: keep the turn (even content-less) and mark
+					// how many calls were dropped so the TUI renders a placeholder
+					// row instead of silently erasing the turn's activity.
+					(rewritten as AgentMessage & StrippedToolCallsMarker).strippedToolCalls = strippedToolCalls;
+				}
+				messages[i] = rewritten;
+			}
+		}
+
+		// Error/abort assistant turns are transcript events, not safe assistant
+		// turns to replay into the next provider request. Drop them even when a
+		// later user message follows through non-context entries (`session_exit`,
+		// labels, etc.); otherwise a resumed session replays a dead partial turn
+		// and can spend minutes reprocessing old context before the new prompt.
+		// Keep the interrupted-thinking continuity pair: convertToLlm strips the
+		// unsafe trailing thinking from that assistant and sends the hidden
+		// continuity note instead.
+		if (!options?.transcript) {
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const message = messages[i];
+				if (message?.role !== "assistant") continue;
+				if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
+				const next = messages[i + 1];
+				if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
+				// A failed turn that emitted tool calls persists paired synthetic
+				// tool_result placeholders after it. Dropping only the assistant would
+				// strand those results with no preceding tool_use — a shape providers
+				// reject — so remove the paired results alongside the turn.
+				const droppedToolCallIds = new Set<string>();
+				for (const block of message.content) {
+					if (block.type === "toolCall") droppedToolCallIds.add(block.id);
+				}
+				messages.splice(i, 1);
+				if (droppedToolCallIds.size > 0) {
+					for (let j = messages.length - 1; j >= i; j--) {
+						const candidate = messages[j];
+						if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
+							messages.splice(j, 1);
+						}
 					}
 				}
 			}
 		}
-	}
+	});
 
 	return {
 		messages:
