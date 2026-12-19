@@ -581,7 +581,8 @@ export interface OpenAICompat {
 	/**
 	 * Stream-watchdog first-event timeout in ms.
 	 * Set to `0` to allow unbounded prompt processing. Default: auto-detected
-	 * (disabled for local OpenAI-compatible backends).
+	 * (disabled for local serving engines; a loopback base URL alone keeps
+	 * the transport default).
 	 */
 	streamFirstEventTimeoutMs?: number;
 	/**

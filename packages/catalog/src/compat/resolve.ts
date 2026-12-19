@@ -598,7 +598,9 @@ function detectOpenAICompat(
 				: d.isLocalOpenAICompatBackend
 					? "grammar"
 					: undefined,
-		streamFirstEventTimeoutMs: d.isLocalServingBackend ? 0 : undefined,
+		// Present as a key so rules and models.yml `compat` can set it; the local
+		// engine providers declare 0 in their KDL. A loopback URL alone keeps the default.
+		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs,
 		neutralizeDeepseekSpecialTokens: false,
 		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
@@ -826,7 +828,7 @@ function resolveOpenAIResponsesPolicy(
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
-		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
+		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
 			: spec.compat?.streamIdleTimeoutMs,
