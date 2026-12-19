@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Back-to-back and watcher-driven stats syncs now reuse their parse workers instead of booting a fresh one per pass, so repeat runs start faster ([#15331](https://github.com/can1357/oh-my-pi/pull/15331) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.4] - 2026-12-19
 
 ### Removed
@@ -13,9 +17,6 @@
 ### Added
 
 - Generate a year-in-review report for a calendar year, with stats on time spent, activity streaks, prompting patterns, voice usage, models, agents, and projects. Prompt counts include only prompts typed by people.
-### Changed
-
-- Back-to-back and watcher-driven stats syncs now reuse their parse workers instead of booting a fresh one per pass, so repeat runs start faster ([#15331](https://github.com/can1357/oh-my-pi/pull/15331) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.5.1] - 2026-12-11
 
