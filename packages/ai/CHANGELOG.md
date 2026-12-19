@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483))
+- Relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` now auto-retry instead of ending the turn ([#23444](https://github.com/can1357/oh-my-pi/issues/23444)).
+- In-band tool calls keep running after one is refused as incomplete: the refused call and its parse error are shown to the model as it wrote them, instead of with a zero-width space after `<` that the model copied into every later call ([#23472](https://github.com/can1357/oh-my-pi/issues/23472))
+- Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

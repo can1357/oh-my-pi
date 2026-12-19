@@ -610,7 +610,7 @@ describe("spotlight access verdicts in agent.db", () => {
 		async refusal => {
 			const url = `http://denied-db-${refusal.status}.test/v1/spotlight`;
 			const apiKey = "sk-stencil-denied-db";
-			const { rows, storage } = agentDb();
+			const { rows, storage, open } = agentDb();
 			const deny = vi.fn(async () =>
 				Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status }),
 			);
@@ -618,17 +618,17 @@ describe("spotlight access verdicts in agent.db", () => {
 			expect(deny).toHaveBeenCalledTimes(1);
 			expect([...rows.keys()].join(" ")).not.toContain(apiKey);
 
-			const unsent = vi.fn(deny);
+			const other = open();
 			await expect(
-				client(url, apiKey, storage, asGlobalFetch(unsent)).rank({
+				client(url, apiKey, other, asGlobalFetch(deny)).rank({
 					state: {},
 					source: "test",
 					items: ["line"],
 					questions: { q: "probe" },
 				}),
 			).rejects.toMatchObject({ status: refusal.status, code: refusal.error });
-			expect(unsent).not.toHaveBeenCalled();
-			expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+			expect(deny).toHaveBeenCalledTimes(1);
+			expect(spotlightAccess(url, apiKey, other)).toBe("denied");
 		},
 	);
 });
