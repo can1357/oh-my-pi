@@ -4199,20 +4199,12 @@ export class ModelRegistry {
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
 	): ModelManagerOptions<Api> {
-		// Residency belongs to the token selected for discovery, not another
-		// stored account that happens to appear first in the pool.
-		const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
-			credential => credential.access === apiKey,
-		);
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
 			fetch: this.#discoveryFetch(descriptor.providerId),
 			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
 			catalogFetch: this.#fetch,
-			region: identity?.region,
-			inferenceRegion: identity?.inferenceRegion,
-			orgId: identity?.orgId,
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;

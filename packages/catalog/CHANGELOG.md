@@ -16,6 +16,10 @@
 - Fixed a loopback or LAN base URL, such as a local proxy at `http://127.0.0.1:8787/v1`, switching off the first-event stream timeout: a request its upstream never answered waited until the run was killed instead of timing out and being retried. The llama.cpp, LM Studio, vLLM and Ollama providers still wait for the first event without a limit ([#22092](https://github.com/can1357/oh-my-pi/pull/22092) by [@abilliontokens](https://github.com/abilliontokens))
 - LiteLLM's reported USD cost now takes precedence over static model pricing, including for free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
+### Removed
+
+- Removed the Factory Droid provider (`factory-droid`): its discovery, wire helpers, registry, compat rules and routed-subscription axes (`upstream-rotation`, `region-upstreams-*`, `region-limits-eu`, `credit-rates`, `list-price-from`, `routing-family`, `policy-aliases`, `entitlement`, `default-reasoning-off`), the route-scoped request policy (`resolveModelPolicy(...).request`, its 17 request axes and the `on-upstream` selector), the `effort-beta`, `extended-cache-ttl-beta` and `between-tools-effort` axes, `getFactoryDroidCreditRate`, the `dueDatedCard` export, the Factory model fields and the `alwaysRefetchDynamicModels` model-manager option ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.2] - 2026-12-18
 
 ### Breaking Changes

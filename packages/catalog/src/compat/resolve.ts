@@ -58,7 +58,7 @@ import {
 import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
-import type { ModelIdentity, RequestPolicy, ResolvedAxes, ResolveTarget } from "./types";
+import type { ModelIdentity, ResolvedAxes, ResolveTarget } from "./types";
 
 /** Result of resolving one model spec through the compat engine. */
 export interface ResolvedModelPolicy<TApi extends Api = Api> {
@@ -67,25 +67,6 @@ export interface ResolvedModelPolicy<TApi extends Api = Api> {
 	thinking: ThinkingConfig | undefined;
 	/** Catalog-data axis assignments (longContext, priority, …) for generation. */
 	catalog: Record<string, unknown>;
-	/** Request-shaping directives for the selected upstream. */
-	request: RequestPolicy;
-}
-
-/** Request routing context is separate from model identity and deployment. */
-export interface ResolveRoute {
-	upstream?: string;
-}
-
-const REQUEST_AXIS_KEYS = Object.values(AXES)
-	.filter(axis => axis.records?.includes("request"))
-	.map(axis => axis.key);
-
-function resolveRequestPolicy(axes: ResolvedAxes): RequestPolicy {
-	const policy: Record<string, unknown> = {};
-	for (const key of REQUEST_AXIS_KEYS) {
-		if (key in axes.wire) policy[key] = axes.wire[key];
-	}
-	return policy as RequestPolicy;
 }
 
 // ---------------------------------------------------------------------------
@@ -586,7 +567,7 @@ function detectOpenAICompat(
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
-		// Keep the typed sparse override key present for DeepSeek proxy replay.
+		// Present as a key so models.yml `compat` can set it; unset unless configured.
 		syntheticReasoningContentFallback: undefined,
 		replayReasoningContent: d.isLocalOpenAICompatBackend,
 		qwenPreserveThinking:
@@ -1513,9 +1494,8 @@ export function resolveDiscoveryApi(spec: ModelSpec<Api>, providerType: string):
  * {@link resolveModelPolicy} without resolving the compat and thinking
  * policies, which dominate its cost on catalog-wide scans.
  */
-export function resolveCatalogAxes(spec: CatalogPolicyInputs, route?: ResolveRoute): Record<string, unknown> {
+export function resolveCatalogAxes(spec: CatalogPolicyInputs): Record<string, unknown> {
 	const target = buildResolveTarget(spec, resolveIdentity(spec));
-	target.upstream = route?.upstream;
 	return resolveCascadeCatalog(target);
 }
 
@@ -1534,16 +1514,12 @@ export function resolveCatalogAxis(model: CatalogPolicyInputs, axis: string): un
  * Resolves the full policy surface for one model spec: structured identity,
  * complete compat record, thinking metadata, and catalog-data corrections.
  */
-export function resolveModelPolicy<TApi extends Api>(
-	spec: ModelSpec<TApi>,
-	route?: ResolveRoute,
-): ResolvedModelPolicy<TApi>;
-export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute): ResolvedModelPolicy<Api> {
+export function resolveModelPolicy<TApi extends Api>(spec: ModelSpec<TApi>): ResolvedModelPolicy<TApi>;
+export function resolveModelPolicy(input: ModelSpec<Api>): ResolvedModelPolicy<Api> {
 	const spec = input.thinking?.unverified ? { ...input, reasoning: undefined, thinking: undefined } : input;
 	const identity = resolveIdentity(spec);
 	const facts = new IdentityFacts(identity);
 	const target = buildResolveTarget(spec, identity);
-	target.upstream = route?.upstream;
 	const axes = resolveCascade(target);
 	let compat: CompatOf<Api>;
 	if (specUsesApi(spec, "openrouter")) {
@@ -1588,7 +1564,6 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat,
 		thinking: resolveThinkingPolicy(spec, facts, axes, compat),
 		catalog: axes.catalog,
-		request: resolveRequestPolicy(axes),
 	};
 }
 
