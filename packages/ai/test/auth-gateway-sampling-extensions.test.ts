@@ -9,7 +9,7 @@ import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { type CapturedRequest, captureFetch, completionsChunks } from "./helpers/factory-droid";
+import { type CapturedRequest, captureFetch, completionsChunks } from "./helpers/sse-capture";
 
 const SAMPLING = {
 	temperature: 0.2,
