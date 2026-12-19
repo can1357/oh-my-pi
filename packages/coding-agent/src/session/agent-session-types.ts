@@ -193,14 +193,16 @@ export type UsageFallbackConfirmer = (confirmation: UsageFallbackConfirmation, s
 
 /** Identifies a retry fallback chain already entered during startup model resolution. */
 export interface InitialRetryFallbackState {
-	/** Role whose configured primary was unavailable. */
+	/** Chain key that produced this fallback: a model role or a selector. */
 	role: string;
 	/** Configured primary selector retained for restoration when it becomes available. */
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
-	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
+	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;
+	/** Only for quota fallbacks: earliest reported reset in epoch ms, or null to check at the next prompt. */
+	usageResetAt?: number | null;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */

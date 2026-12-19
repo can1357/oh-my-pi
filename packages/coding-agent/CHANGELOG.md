@@ -16,6 +16,7 @@
 - `@oh-my-pi/pi-coding-agent/tiny/text` and `@oh-my-pi/pi-coding-agent/tools/html-form/data` no longer reach the `pi-utils` root through their imports, so RPC hosts can bundle them for Node without `bun:sqlite` or `bun:ffi`. `tiny/text` still calls `Bun.stripANSI`, so a Node bundle must replace it (for example, define it as `stripVTControlCharacters` from `node:util`) or its first title check throws `ReferenceError: Bun is not defined` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
 - RPC side questions (`btw`) follow the `btw.inject` setting when the command leaves `inject` out ([#23067](https://github.com/can1357/oh-my-pi/pull/23067) by [@pasquale95](https://github.com/pasquale95))
 - `/fast` and `set_fast_mode` refuse to turn Fast on where it changes nothing: hosts that never receive it, such as Claude through OpenRouter, and models that always send it, which now report Fast active even with `/fast` off. An Anthropic-compatible host supports Fast when its resolved compat marks it first-party ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
+- A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 

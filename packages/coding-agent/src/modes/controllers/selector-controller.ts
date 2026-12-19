@@ -1101,6 +1101,7 @@ export class SelectorController {
 		const options: ModelPickerProps["options"] = {
 			currentContextTokens,
 			currentSelector,
+			preferred: viewed.preferredModel,
 			taskModeKeys: this.ctx.keybindings.keysFor("app.model.selectTemporary"),
 			taskSelector,
 			quickRoles: quickRoleCycle?.models,

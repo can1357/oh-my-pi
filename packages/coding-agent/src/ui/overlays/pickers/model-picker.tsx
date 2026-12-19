@@ -39,6 +39,7 @@ import {
 	type ThinkingSlider,
 	thinkingSlider,
 } from "../../../modes/view-model/overlays/model-picker";
+import { describePreferredModel } from "../../../session/retry-fallback-reason";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import "../../styles/pickers/model-picker";
 import { segmentPalette } from "../../styles/pickers/model-browser";
@@ -470,8 +471,13 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		return hint;
 	};
 
+	/** The session-mode head while a usage fallback stands in for another model. */
+	const standIn = (): string | undefined =>
+		options.preferred && mode() === "session" ? describePreferredModel(options.preferred, Date.now()) : undefined;
+
 	const term = (): ModelPickerLookTerm => {
 		const error = configError();
+		const note = standIn();
 		const shown = slider();
 		const theme = currentTheme();
 		return {
@@ -483,7 +489,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				? { text: error, tone: "error" }
 				: taskMode()
 					? { text: TASK_HINT, tone: "error" }
-					: { text: roleMode() ? QUICK_ROLE_HINT : STATUS_HINT, tone: "muted" },
+					: roleMode()
+						? { text: QUICK_ROLE_HINT, tone: "muted" }
+						: { text: note ?? STATUS_HINT, tone: note ? "warning" : "muted" },
 			...(shown
 				? {
 						thinking: shown.disabled
@@ -521,10 +529,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			current={() => rows().current}
 			total={() => rows().total}
 			level={level}
-			title={() => (configError() ? "Switch model" : undefined)}
+			title={() => (configError() || standIn() ? "Switch model" : undefined)}
 			subtitle={() => {
 				const error = configError();
-				return error ? [{ s: "error", t: error }] : undefined;
+				if (error) return [{ s: "error", t: error }];
+				const note = standIn();
+				return note ? [{ s: "warning", t: note }] : undefined;
 			}}
 			empty={() => (mode() === "role" ? `No quick roles in the ${cycleKey} cycle` : "No models available")}
 			actions={() =>
