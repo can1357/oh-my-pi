@@ -607,6 +607,7 @@ async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<Fetc
 	parsed.search = pairs.length > 0 ? `?${pairs.join("&")}` : "";
 	const result = await renderUrl(parsed.href, ctx);
 	if (!result.contentType.includes("json")) return null;
+	if (isFailedReadUrlMethod(result.method)) return result;
 	const scratch = path.join(os.tmpdir(), `omp-url-json-${crypto.randomUUID()}.json`);
 	await Bun.write(scratch, result.content);
 	try {
