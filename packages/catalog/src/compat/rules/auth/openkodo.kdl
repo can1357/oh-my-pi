@@ -1,0 +1,10 @@
+auth "openkodo" {
+	name "OpenKodo"
+	login "api-key" {
+		auth-url "https://openkodo.ai/"
+		instructions "Sign in to OpenKodo and create an API key in the OpenKodo Console → API keys"
+		prompt "Paste your OpenKodo API key" placeholder="ok_live_..."
+		// `/v1/models` answers 200 publicly and rejects a bad bearer key with 401.
+		validate "models-endpoint" label="OpenKodo" url="https://api.openkodo.ai/v1/models"
+	}
+}

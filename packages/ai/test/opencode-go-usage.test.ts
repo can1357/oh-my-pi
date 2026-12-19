@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { recordingFetch } from "./helpers/tai12";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
-import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "../src/usage/opencode-go";
+import { opencodeGoUsageProvider } from "../src/usage/opencode-go";
+import { fiveHourWeeklyRankingStrategy } from "../src/usage/shared";
 
 const DEFAULT_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 
@@ -109,13 +110,13 @@ describe("opencode-go ranking strategy", () => {
 		const report = await usage();
 		if (!report) throw new Error("expected report");
 
-		const windows = opencodeGoRankingStrategy.findWindowLimits(report);
+		const windows = fiveHourWeeklyRankingStrategy.findWindowLimits(report);
 		expect(windows.primary?.id).toBe("rolling-5h");
 		expect(windows.secondary?.id).toBe("weekly");
 
 		// Exhausted monthly (recoverable via the console "Use balance"
 		// fallback) must not enter credential-wide exhaustion checks.
-		const scoped = opencodeGoRankingStrategy.scopeLimits?.(report);
+		const scoped = fiveHourWeeklyRankingStrategy.scopeLimits?.(report);
 		expect(scoped?.map(limit => limit.id)).toEqual(["rolling-5h", "weekly"]);
 	});
 });

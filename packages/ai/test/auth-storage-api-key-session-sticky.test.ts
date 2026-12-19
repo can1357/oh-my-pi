@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { CredentialRankingStrategy, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { opencodeGoRankingStrategy } from "@oh-my-pi/pi-ai/usage/opencode-go";
+import { fiveHourWeeklyRankingStrategy } from "@oh-my-pi/pi-ai/usage/shared";
 import { removeWithRetries } from "../../utils/src/temp";
 
 const MINUTE_MS = 60 * 1000;
@@ -38,7 +38,7 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 	let store: AuthCredentialStore | null = null;
 	let authStorage: AuthStorage | null = null;
 	const usedByKey = new Map<string, number>();
-	let opencodeGoStrategy: CredentialRankingStrategy = opencodeGoRankingStrategy;
+	let opencodeGoStrategy: CredentialRankingStrategy = fiveHourWeeklyRankingStrategy;
 
 	const usageProvider: UsageProvider = {
 		id: "opencode-go",
@@ -53,7 +53,7 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-opencode-go-sticky-"));
 		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
-		opencodeGoStrategy = opencodeGoRankingStrategy;
+		opencodeGoStrategy = fiveHourWeeklyRankingStrategy;
 		authStorage = new AuthStorage(store, {
 			usageProviderResolver: provider => (provider === "opencode-go" ? usageProvider : undefined),
 			rankingStrategyResolver: provider => (provider === "opencode-go" ? opencodeGoStrategy : undefined),
@@ -137,7 +137,7 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 	test("re-ranks a session whose pin has sat idle past the provider's warm window", async () => {
 		if (!authStorage) throw new Error("test setup failed");
 		const start = Date.now();
-		opencodeGoStrategy = { ...opencodeGoRankingStrategy, stickyWarmMs: WARM_MS };
+		opencodeGoStrategy = { ...fiveHourWeeklyRankingStrategy, stickyWarmMs: WARM_MS };
 
 		await authStorage.credentials.set("opencode-go", [
 			{ type: "api_key", key: "oc-key-a", source: "login" },

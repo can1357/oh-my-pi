@@ -1,0 +1,39 @@
+// OpenKodo (openkodo.ai): OpenAI-compatible chat, image, and video models behind
+// https://api.openkodo.ai/v1. `/v1/models` advertises the public roster, and the
+// same route with a key returns that account's entitled roster; its chat rows
+// advertise tool calling while the image/video SKUs do not.
+provider "openkodo" {
+	default-model "deepseek-v4.1-flash-1214"
+	env "OPENKODO_API_KEY"
+	base-url "https://api.openkodo.ai/v1"
+	dynamic-models-authoritative #true
+	// Live rows carry the deployment's limits, modalities, and reasoning ladder;
+	// same-id rows on other hosts must not backfill capabilities or limits.
+	skip-cross-provider-reference-fills #true
+	discovery label="OpenKodo"
+
+	// Default model from the catalog. `/v1/models` publishes limits and
+	// capabilities but no prices, so the seed carries the reviewed rate card
+	// and stays bundled for offline selection.
+	seed api="openai-completions" base-url="https://api.openkodo.ai/v1" bundle="always" precedence="seed" {
+		model "deepseek-v4.1-flash-1214" name="DeepSeek V4.1 Flash 1214" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.15 output=0.6 cache-read=0.003 cache-write=0
+			limits context=1000000 max-tokens=65536
+		}
+	}
+
+	// `deepseek-v4.1-flash-1214` classifies as DeepSeek Flash revision 4.1.0;
+	// the DeepSeek class already supplies the low/high/max ladder and V4.1
+	// image carve-out. OpenKodo's rows advertise `none` alongside that ladder
+	// and default to high, so only those deployment facts live here.
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				thinking-default-level "high"
+				reasoning-disable-mode "none-effort"
+			}
+		}
+	}
+}
