@@ -3304,6 +3304,9 @@ pub struct SessionState {
 	/// Computer use is loaded in this session (`/computer`).
 	#[serde(rename = "computerActive", default = "default_session_state_computer_active")]
 	pub computer_active: bool,
+	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
+	pub dictation_available: bool,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -6077,6 +6080,8 @@ pub struct SetSessionNameParams {
 pub struct HandoffParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6598,6 +6603,10 @@ fn default_session_state_extended_context_enabled() -> bool {
 }
 
 fn default_session_state_computer_active() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_dictation_available() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
@@ -7806,11 +7815,13 @@ impl Command for SetSessionNameCommand {
 	}
 }
 
-/// Hand the conversation off to a fresh session; null when no handoff was produced.
+/// Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffCommand {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub local: Option<bool>,
 }
 
 impl Command for HandoffCommand {
