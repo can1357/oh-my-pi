@@ -8,6 +8,12 @@ const imageBudgetCache = new Map<string, number | null>();
 const IMAGE_BUDGET_CACHE_MAX = 8192;
 onCascadeRulesChange(() => imageBudgetCache.clear());
 
+/** Maximum UTF-8 text bytes in a framed transcript replay, if the transport imposes a limit. */
+export function resolveReplayByteLimit(model: Model): number | undefined {
+	const value = resolveCatalogPolicy(model).replayByteLimit;
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 /**
  * Maximum encoded inline-image bytes retained per request for a deployment with a documented body-size limit.
  * The axis is a host contract: a rerouted endpoint (proxy, gateway) imposes its own limit, so the budget applies

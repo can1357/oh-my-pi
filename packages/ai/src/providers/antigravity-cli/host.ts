@@ -52,6 +52,7 @@ import {
 	latestConversationId,
 	ledgerEntries,
 	planTurn,
+	ReplayTextLimitError,
 	replayPrompt,
 	toolResultDelivery,
 	transcriptDigest,
@@ -380,7 +381,7 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay, model);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -432,6 +433,9 @@ export class AgyHost implements ProviderSessionState {
 			}
 			await step.done.promise;
 		} catch (error) {
+			if (error instanceof ReplayTextLimitError) {
+				writer.output.errorClassificationMessage = ReplayTextLimitError.classification;
+			}
 			this.#fail(error);
 			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
