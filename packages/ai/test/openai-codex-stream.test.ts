@@ -924,6 +924,29 @@ describe("openai-codex streaming", () => {
 		expect(calls.get("apply_patch")?.arguments).toEqual({ input: patchInput });
 	});
 
+	it("keeps an interior closer but drops a split trailing closer from streamed custom input", async () => {
+		const edit = { type: "custom_tool_call", id: "ctc_edit", call_id: "call_edit", name: "edit", input: "" };
+		const tool: Tool = {
+			name: edit.name,
+			description: "",
+			parameters: type({ input: "string" }),
+			customFormat: { syntax: "lark", definition: "start: /.+/s // End Patch is optional on the wire" },
+		};
+		const deltas = ["@@:open a.ts\n*** End Patch", "\nmore\n*** End", " Patch\n"];
+		const { result } = await runCodexSseEvents(
+			[
+				itemAdded(edit),
+				...deltas.map(delta => ({ type: "response.custom_tool_call_input.delta", item_id: edit.id, delta })),
+				itemDone(edit),
+				completed(),
+			],
+			{ ...createCodexTestContext(), tools: [tool] },
+		);
+		expect(toolCallsByName(result.content).get(edit.name)?.arguments).toEqual({
+			input: "@@:open a.ts\n*** End Patch\nmore\n",
+		});
+	});
+
 	it("routes fully keyless deltas/done to the latest open item via currentEntry", async () => {
 		// Legacy/proxy stream: no item id and no output_index anywhere.
 		const taskArgs = '{"tasks":[{"assignment":"keyless"}]}';
