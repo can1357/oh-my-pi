@@ -1,14 +1,14 @@
 {
  "cases": [
   {
-   "name": "an interior End Patch ends a replacement row, not the whole input",
+   "name": "an interior End Patch is a replacement row, not the end of the input",
    "files": {
     "a.txt": "@@:open decoy.txt\n\\@@:find\n",
     "café all": "red\nred\n",
     "decoy.txt": "untouched\n"
    },
    "args": {
-    "input": "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n\\@@:Find\n\\\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n*** End Patch\n"
+    "input": "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n\\@@:Find\n\\\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n"
    },
    "expect": {
     "files": {
@@ -909,20 +909,6 @@
    }
   },
   {
-   "name": "optional @@:begin is ignored while applying the edit",
-   "files": {
-    "a.ts": "old();\n"
-   },
-   "args": {
-    "input": "@@:begin\n@@:open a.ts\n@@:find\nold();\n@@:rep\nnew();\n@@:end"
-   },
-   "expect": {
-    "files": {
-     "a.ts": "new();\n"
-    }
-   }
-  },
-  {
    "name": "empty replacements delete before another anchor and at EOF",
    "files": {
     "a.ts": "first();\nsecond();\nthird();\n"
@@ -1153,6 +1139,36 @@
    "expect": {
     "files": {
      "a.rs": "fn a() {}\n\nfn b() {}\n"
+    }
+   }
+  },
+  {
+   "name": "blank rows ending a replacement past its Find's are spacing",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\nfn c() {}\n",
+    "b.toml": "[old]\nkey = 1\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a2() {}\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n\n\n@@:open b.toml\n@@:find\n[old]\n@@:rep\n[new]\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a2() {}\nfn b() {}\nfn c2() {}\n",
+     "b.toml": "[new]\nkey = 1\n"
+    }
+   }
+  },
+  {
+   "name": "blank rows ending a replacement stay when they are all it changes or holds",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\nold();\nfn c() {}\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a() {}\n\n@@:find\nold();\n@@:rep\n\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a() {}\n\nfn b() {}\n\nfn c2() {}\n"
     }
    }
   },

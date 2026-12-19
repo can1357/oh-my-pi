@@ -74,7 +74,7 @@ import {
 	type SwipeCard,
 	type TextField,
 } from "../../tools/html-form/parse";
-import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
+import { extensionOutput, extensionTheme, renderExtension, singleNode } from "../../ui/extensions/render-output";
 import {
 	formMedia,
 	type HtmlFormAction,
@@ -112,7 +112,6 @@ import {
 } from "../view-model/overlays/ask-dialog";
 import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
-import { successLineView } from "./command-views";
 import { extensionOverlay } from "./extension-ui-blocks";
 
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
@@ -453,7 +452,6 @@ export class ExtensionUiController {
 				this.ctx.statusLine.resetActiveTime();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
-				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},
@@ -523,14 +521,27 @@ export class ExtensionUiController {
 			this.ctx.hud.widgets.set(key, content, placement, owner);
 			return;
 		}
-		const factory = content as Exclude<ExtensionWidgetContent, readonly string[] | undefined>;
+		if (typeof content !== "function") {
+			// Extensions load without type checking, so a plain-JS caller can pass a rows object.
+			this.ctx.hud.widgets.set(key, undefined, placement, owner);
+			this.#reportRenderError(
+				`widget "${key}"`,
+				new TypeError("widget content must be a string array or a render function"),
+			);
+			return;
+		}
+		let reported = false;
 		this.ctx.hud.widgets.set(
 			key,
 			() => {
 				const revision = signal(0);
-				return extensionOutput(factory(this.#uiHost(revision), extensionTheme(currentTheme())), {
+				return renderExtension(() => content(this.#uiHost(revision), extensionTheme(currentTheme())), {
 					revision,
-					onError: error => this.#reportRenderError(`widget "${key}"`, error),
+					onError: error => {
+						if (reported) return;
+						reported = true;
+						this.#reportRenderError(`widget "${key}"`, error);
+					},
 				});
 			},
 			placement,
@@ -1757,15 +1768,15 @@ export class ExtensionUiController {
 					handle = this.#showEditorAreaDialog(view);
 					return;
 				}
+				const fullscreen = options.fullscreen === true;
+				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
-				handle = this.ctx.shell.overlays.show(
-					() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
+				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
 					// A view that is its own sheet takes the keys on the screen inside it.
-					{
-						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
-						mouse: options.mouse,
-					},
-				);
+					focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+					blockUnderlyingFocus: fullscreen && !native,
+					mouse: options.mouse,
+				});
 				options.onHandle?.({
 					get closed() {
 						return handle?.closed ?? true;

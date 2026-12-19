@@ -23,8 +23,8 @@ import { ToolError } from "./tool-errors";
 export const PREVIEW_PENDING_NOTICE =
 	"Staged as a proposal — files NOT modified yet. To apply: `resolve <one-sentence reason>`. To discard: `reject <one-sentence reason>`.";
 
-/** Handler installed by plan mode; `propose` hands the plan title to it. */
-export type PlanProposalHandler = (title: string) => Promise<AgentToolResult<unknown>>;
+/** Handler installed by plan mode; `propose` hands it the plan title and its call's abort signal, which closes a pending review. */
+export type PlanProposalHandler = (title: string, signal?: AbortSignal) => Promise<AgentToolResult<unknown>>;
 
 type ToolCallLike = { name: string; arguments?: Record<string, unknown> };
 
@@ -243,7 +243,7 @@ export function specialToolCommands(session: ToolSession): Tool[] {
 			// decides ends the turn undecided, and the agent proposes again (#21296).
 			const release = context?.awaitingVerdict?.();
 			try {
-				return await handler(params.title.trim());
+				return await handler(params.title.trim(), signal);
 			} finally {
 				release?.();
 			}

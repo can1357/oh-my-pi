@@ -78,6 +78,7 @@
 			"icon.file": "📄",
 			"icon.git": "⎇",
 			"icon.branch": "⑂",
+			"icon.commit": "○",
 			"icon.pr": "⤴",
 			"icon.pin": "📌",
 			"icon.tokens": "🪙",
@@ -216,6 +217,7 @@
 			"advisor.rail": "▎",
 			"skill.rail": "▎",
 			"btw.rail": "▎",
+			"btw.aside": "↳",
 			"lang.default": "⌘",
 			"lang.typescript": "🟦",
 			"lang.javascript": "🟨",
@@ -406,6 +408,7 @@
 			"icon.file": "",
 			"icon.git": "",
 			"icon.branch": "",
+			"icon.commit": "",
 			"icon.pr": "",
 			"icon.pin": "",
 			"icon.tokens": "",
@@ -553,6 +556,7 @@
 			"advisor.rail": "▎",
 			"skill.rail": "▎",
 			"btw.rail": "▎",
+			"btw.aside": "󰍨",
 			"lang.default": "",
 			"lang.typescript": "",
 			"lang.javascript": "",
@@ -743,6 +747,7 @@
 			"icon.file": "[F]",
 			"icon.git": "git:",
 			"icon.branch": "@",
+			"icon.commit": "[C]",
 			"icon.pr": "PR",
 			"icon.pin": "*",
 			"icon.tokens": "tok:",
@@ -890,6 +895,7 @@
 			"advisor.rail": "|",
 			"skill.rail": "|",
 			"btw.rail": "|",
+			"btw.aside": ">",
 			"lang.default": "code",
 			"lang.typescript": "ts",
 			"lang.javascript": "js",
@@ -1013,11 +1019,11 @@
 	"spinners": {
 		"unicode": {
 			"status": ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"],
-			"activity": ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+			"activity": ["⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇", "⠋"]
 		},
 		"nerd": {
 			"status": ["󱑖", "󱑋", "󱑌", "󱑍", "󱑎", "󱑏", "󱑐", "󱑑", "󱑒", "󱑓", "󱑔", "󱑕"],
-			"activity": ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+			"activity": ["⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇", "⠋"]
 		},
 		"ascii": {
 			"status": ["[|]", "[/]", "[-]", "[\\]"],
