@@ -354,3 +354,10 @@ it("includes prompt images in the wire frame and omits an empty list", () => {
 		{ t: "prompt", text: "plain" },
 	]);
 });
+
+it("tags a prompt frame with the clientId option, next to followUp", () => {
+	const { sent } = captureSent();
+	const { client } = guest();
+	client.sendPrompt("hello", undefined, { followUp: true, clientId: "web-msg-42" });
+	expect(sent).toEqual([{ t: "prompt", text: "hello", followUp: true, clientId: "web-msg-42" }]);
+});

@@ -99,6 +99,7 @@
 ### Removed
 
 - Removed the Factory Droid provider (`factory-droid`), its `/login factory-droid` sign-in, and its credit-rate badges from the model picker ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
+- A collab guest can tag a `prompt` frame with a `clientId` (1-128 characters); the host stores it as `details.clientId` on the `collab-prompt` entry, so a client can match its own prompt to the stored one by id instead of by text ([#22983](https://github.com/can1357/oh-my-pi/pull/22983) by [@mttzzz](https://github.com/mttzzz))
 
 ## [19.8.2] - 2026-12-18
 
