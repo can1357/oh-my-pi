@@ -17,7 +17,7 @@
 - `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
 ### Fixed
 
-- A backgrounded `timeout` keeps running its operand in the embedded shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- A backgrounded `timeout` keeps running its operand in the embedded shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#23455](https://github.com/can1357/oh-my-pi/pull/23455) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.1] - 2026-12-17
 

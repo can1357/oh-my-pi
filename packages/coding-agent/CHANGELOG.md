@@ -132,7 +132,7 @@
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
 ### Fixed
 
-- A backgrounded `timeout` keeps running its operand in omp's shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- A backgrounded `timeout` keeps running its operand in omp's shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#23455](https://github.com/can1357/oh-my-pi/pull/23455) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.1] - 2026-12-17
 
