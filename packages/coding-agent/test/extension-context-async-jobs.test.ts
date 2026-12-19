@@ -162,6 +162,32 @@ describe("ExtensionContext.startAsyncJob", () => {
 		expect(session!.getAsyncJobSnapshot()?.running).toEqual([]);
 	});
 
+	it("holds a delivery group's results until its last job settles, then delivers them together", async () => {
+		const ctx = await extensionContext();
+		const delivered: string[] = [];
+		const enqueue = session!.yieldQueue.enqueueWithReceipt.bind(session!.yieldQueue);
+		vi.spyOn(session!.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind !== "async-result") return enqueue(kind, entry);
+			delivered.push((entry as AsyncResultEntry).jobId);
+			return Promise.resolve();
+		});
+		const first = Promise.withResolvers<string>();
+		const last = Promise.withResolvers<string>();
+		const firstId = ctx.startAsyncJob!("shard 1", () => first.promise, { deliveryGroup: "shards" });
+		const lastId = ctx.startAsyncJob!("shard 2", () => last.promise, { deliveryGroup: "shards" });
+		const manager = session!.asyncJobManager!;
+
+		first.resolve("SHARD 1 DONE");
+		await manager.getJob(firstId)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 200 });
+		expect(delivered).toEqual([]);
+
+		last.resolve("SHARD 2 DONE");
+		await manager.getJob(lastId)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual([firstId, lastId]);
+	});
+
 	it("fails the job with the rejection's message", async () => {
 		const ctx = await extensionContext();
 		const deliveries = captureDeliveries(1);

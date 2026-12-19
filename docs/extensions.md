@@ -544,6 +544,8 @@ const jobId = ctx.startAsyncJob?.(
 
 `options.intent` is the one-line purpose job views show next to the label. The label and intent are each stripped of terminal escapes, collapsed to one line, and cut to 120 characters. `reportProgress(text)` replaces the job's progress text, which job views show as its output while it runs; only its last 50 KB (at most 3000 lines) is kept. `signal` also aborts when the session ends; `isShutdown()` is then `true`, so work running elsewhere can be left to finish rather than cancelled. `startAsyncJob` throws when the session's running-job limit (`async.maxJobs`) is reached. Jobs are not persisted: they end with the session.
 
+`options.deliveryGroup` (and `spec.deliveryGroup` for `startAgent`) groups jobs whose results belong together, such as the shards of one remote wave: a member that settles holds its result until the last member settles or the group's hold window ends, and then the results arrive together, as a `task` wave with `wake: "all"` does. Groups belong to the session agent that started them and never join a `task` wave.
+
 ### Agents that run elsewhere (`ctx.startAgent`)
 
 `ctx.startAgent(spec, run)` shows an agent the extension drives elsewhere (a remote host, a job queue, another harness) as a subagent of the session's agent, the way a background `task` spawn is shown. It resolves with `{ id, jobId, close }` once the agent is registered.
