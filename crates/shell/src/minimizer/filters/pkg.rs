@@ -159,8 +159,9 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 /// 'success'/'complete', which would suppress the short-circuit on every no-op.
 fn uv_has_actionable_diagnostic(cleaned: &str) -> bool {
 	cleaned.lines().any(|line| {
-		let lower = line.to_ascii_lowercase();
-		lower.contains("warning") || lower.contains("error") || lower.contains("failed")
+		primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("warning") || lower.contains("error") || lower.contains("failed")
+		})
 	})
 }
 
