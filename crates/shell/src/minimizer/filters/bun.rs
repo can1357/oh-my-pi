@@ -169,13 +169,16 @@ fn compact_bun_check_output(ctx: &MinimizerCtx<'_>, input: &str, exit_code: i32)
 	let mut diagnostics: Vec<&str> = Vec::new();
 	let mut nonzero_exits: Vec<&str> = Vec::new();
 	let mut timeout: Option<&str> = None;
+	let mut lower = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		let lower = trimmed.to_ascii_lowercase();
+		lower.clear();
+		lower.push_str(trimmed);
+		lower.make_ascii_lowercase();
 		if lower.contains("timeout") || lower.contains("timed out") {
 			timeout = Some(trimmed);
 			continue;
