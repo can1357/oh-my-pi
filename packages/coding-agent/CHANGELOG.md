@@ -11,7 +11,7 @@
 
 ### Fixed
 
-- `omp worktree clear` no longer deletes a live PR checkout whose `.git` file links back with a relative path, as Git writes it when `worktree.useRelativePaths` is on.
+- `omp worktree clear` no longer deletes a live PR checkout whose `.git` file links back with a relative path, as Git writes it when `worktree.useRelativePaths` is on ([#23505](https://github.com/can1357/oh-my-pi/pull/23505) by [@camjac251](https://github.com/camjac251)).
 - `omp browser-relay chill` now always restarts the browser: one that does not quit within 15s is force-quit and its tabs restored, instead of failing with "did not quit within 20s".
 - In Tern, links in the `ask` card's option labels and descriptions are clickable: bare `http(s)://` and `tern://` URLs as well as Markdown links.
 - In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
