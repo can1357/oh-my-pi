@@ -105,6 +105,17 @@ describe("browser open options CDP helpers", () => {
 		}
 	});
 
+	it("sets the Chromium locale without adding a startup URL on any platform", () => {
+		const vp = { width: 800, height: 600 };
+		for (const platform of ["darwin", "linux", "win32"] as const) {
+			const args = buildHeadlessLaunchArgs(vp, { headless: true, platform });
+			expect(args).toContain("--lang=en-US");
+			expect(args).toContain("--accept-lang=en-US,en");
+			expect(args).not.toContain("-AppleLanguages");
+			expect(args.every(arg => arg.startsWith("-"))).toBe(true);
+		}
+	});
+
 	it("rejects insecure and a downloads folder on the relay before opening a tab", async () => {
 		// No relay listens here, so an option refused only after connecting fails differently, and no test reaches a real one.
 		const port = await findFreeCdpPort();

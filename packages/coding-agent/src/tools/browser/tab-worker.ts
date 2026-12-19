@@ -82,6 +82,7 @@ import {
 	targetIdForTarget,
 	puppeteerTimeoutError,
 	readPageViewport,
+	STEALTH_LOCALE,
 } from "./launch";
 import { extractReadableFromHtml, type ReadableFormat } from "./readable";
 import {
@@ -2379,6 +2380,7 @@ export class WorkerCore {
 				loadedKnownDevices(),
 				loadedNetworkConditions(),
 				baseUserAgent,
+				payload.mode === "headless" ? STEALTH_LOCALE : undefined,
 			);
 			await this.#consoleCapture.install(this.#page);
 			this.#tracing = new BrowserTracingController(this.#page);

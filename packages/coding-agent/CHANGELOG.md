@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Managed headless Chromium sessions now keep `Intl` locales aligned with `navigator.languages` (`en-US`) on non-US hosts ([#22507](https://github.com/can1357/oh-my-pi/issues/22507), [#23101](https://github.com/can1357/oh-my-pi/pull/23101) by [@baisiqi6](https://github.com/baisiqi6)).
 - `omp browser-relay chill` now always restarts the browser: one that does not quit within 15s is force-quit and its tabs restored, instead of failing with "did not quit within 20s".
 - In Tern, links in the `ask` card's option labels and descriptions are clickable: bare `http(s)://` and `tern://` URLs as well as Markdown links.
 - In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
