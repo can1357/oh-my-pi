@@ -133,8 +133,7 @@ export function streamGitLabDuo(
 			// mapOptionsForApi(), and keep the requested effort for their own
 			// off/fallback handling.
 			const thinkingOff = options.disableReasoning || options.forceReasoningOff;
-			// Persistent is unused when thinking is off. standardEffort rejects it,
-			// which used to happen only after the direct-access token was fetched.
+			// Persistent is unused when thinking is off, so skip its validation then.
 			const reasoningEffort =
 				thinkingOff && options.reasoning === Effort.Persistent ? undefined : standardEffort(options.reasoning);
 			const anthropicReasoningEffort = thinkingOff ? undefined : reasoningEffort;

@@ -1561,8 +1561,7 @@ function assertExplicitOpenAIResponsesPromptCacheSupport<TApi extends Api>(
 
 /**
  * Shared GenerateContent option mapping for the Gemini API and Vertex.
- * Every return forwards `serviceTier`: the two arms used to be copied, and the
- * Gemini budget-thinking return dropped it while thinking stayed on.
+ * Every branch forwards `serviceTier`.
  */
 function mapGoogleGenerateContentOptions<TApi extends "google-generative-ai" | "google-vertex">(
 	model: Model<TApi>,
