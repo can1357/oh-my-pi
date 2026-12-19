@@ -4874,8 +4874,19 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// compatibility encoder force-closes still-open calls before forwarding an
 		// upstream `length` stop. Only an explicit arguments/input-done event sets
 		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON.
-		if (pending[kStreamingArgumentsDone]) continue;
+		// retained strict-complete JSON. The encoder also sends a cut call's
+		// streamed text as its arguments-done, so the marker proves a function
+		// call finished only when those arguments parsed.
+		if (pending[kStreamingArgumentsDone]) {
+			if (
+				pending.customWireName === undefined &&
+				isRecord(pending.arguments) &&
+				"__parseError" in pending.arguments
+			) {
+				return false;
+			}
+			continue;
+		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
 		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
 	}
