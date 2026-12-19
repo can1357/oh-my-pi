@@ -13,11 +13,9 @@ import type {
 export type ShellVisualizationSource = RunTrace | ShellVisualization;
 
 const kVisualization = Symbol("shellTrace.visualization");
-const kRestoredVisualization = Symbol("shellTrace.restoredVisualization");
 
 interface VisualizedShellTrace extends ShellTrace {
 	[kVisualization]?: WeakRef<RunTrace>;
-	[kRestoredVisualization]?: Promise<ShellVisualization | undefined>;
 }
 
 /**
@@ -34,20 +32,14 @@ export function attachedShellVisualization(snapshot: ShellTrace): RunTrace | und
 	return (snapshot as VisualizedShellTrace)[kVisualization]?.deref();
 }
 
-/** Decode the archive once, on a native worker. Call from outside the paint path. */
+/** Decode the archive on a native worker. Call from outside the paint path. */
 export function restoreShellVisualization(snapshot: ShellTrace): Promise<ShellVisualization | undefined> {
-	const held = snapshot as VisualizedShellTrace;
-	let visualization = held[kRestoredVisualization];
-	if (!visualization) {
-		visualization = ShellVisualization.restore(JSON.stringify(snapshot)).catch(error => {
-			logger.warn("Stored shell trace cannot be restored; rendering without visualization", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-			return undefined;
+	return ShellVisualization.restore(JSON.stringify(snapshot)).catch(error => {
+		logger.warn("Stored shell trace cannot be restored; rendering without visualization", {
+			error: error instanceof Error ? error.message : String(error),
 		});
-		Object.defineProperty(held, kRestoredVisualization, { value: visualization });
-	}
-	return visualization;
+		return undefined;
+	});
 }
 
 /** Serialized bytes of replay history a persisted trace keeps, newest first; older records are evicted as the engine evicts them. */
