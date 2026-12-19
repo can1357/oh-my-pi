@@ -888,10 +888,16 @@ const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 // converts the already-successful response into a timeout error.
 const OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS = 2_500;
 
+/**
+ * In-band error `type` → the HTTP status the host would have answered with. `server_error`
+ * is OpenAI's type for a 500-class fault; gateways relay upstream model failures under it
+ * (stencil: `stream_interrupted` when Gemini emits a malformed answer), which replay can fix.
+ */
 const OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE: Readonly<Record<string, number>> = {
 	SERVICE_UNAVAILABLE: 503,
 	TOO_MANY_REQUESTS: 429,
 	REQUEST_TIMEOUT: 408,
+	SERVER_ERROR: 500,
 };
 
 function parseOpenAICompletionsErrorStatus(value: unknown): number | undefined {
