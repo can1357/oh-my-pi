@@ -744,14 +744,14 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		params: SearchToolParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<SearchResultDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
 		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
 		return executeSearch(_toolCallId, params, {
 			authStorage,
 			modelRegistry: this.#session.modelRegistry,
-			spotlight: { tool: this, session: this.#session, context: _context },
+			spotlight: { tool: this, session: this.#session, context },
 			sessionId,
 			sessionModel: this.#session.getActiveModel?.(),
 			settings: this.#session.settings,
