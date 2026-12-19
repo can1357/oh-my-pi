@@ -81,6 +81,52 @@ function diagnosticFingerprint(d: Diagnostic): string {
 }
 
 /**
+ * True when `position` falls inside `range`. Ranges end just before their `end`
+ * position, so a nonempty diagnostic ending where the position begins does not cover
+ * it; an empty range marks a point and covers exactly that position.
+ */
+function positionInRange(position: Diagnostic["range"]["start"], range: Diagnostic["range"]): boolean {
+	const startsBefore =
+		range.start.line < position.line ||
+		(range.start.line === position.line && range.start.character <= position.character);
+	const endsAfter =
+		position.line < range.end.line || (position.line === range.end.line && position.character < range.end.character);
+	if (startsBefore && endsAfter) return true;
+	return (
+		range.start.line === range.end.line &&
+		range.start.character === range.end.character &&
+		range.start.line === position.line &&
+		range.start.character === position.character
+	);
+}
+
+/** True when `range` has content on `line`; a range ending at column zero stops before it. */
+function rangeTouchesLine(range: Diagnostic["range"], line: number): boolean {
+	if (range.start.line > line || range.end.line < line) return false;
+	// Ending at column zero means the range only holds the previous line's newline,
+	// unless the range also starts on the requested line (an empty diagnostic there).
+	return range.end.line > line || range.end.character > 0 || range.start.line === line;
+}
+
+/**
+ * Diagnostics a `code_actions` request at `position` should put in its
+ * `CodeActionContext`. Servers synthesize quick fixes for every diagnostic in the
+ * context, so the whole file's diagnostics make a same-titled fix on an earlier
+ * line win the caller's title query. When a symbol pins the requested column, only
+ * diagnostics covering that position apply; a line-only request has no column to
+ * narrow it, so every diagnostic with content on the requested line applies.
+ */
+export function codeActionDiagnostics(
+	diagnostics: readonly Diagnostic[],
+	position: Diagnostic["range"]["start"],
+	columnPinned: boolean,
+): Diagnostic[] {
+	return diagnostics.filter(diagnostic =>
+		columnPinned ? positionInRange(position, diagnostic.range) : rangeTouchesLine(diagnostic.range, position.line),
+	);
+}
+
+/**
  * Merge two diagnostic lists, preserving order and deduplicating by range, source and message.
  */
 export function mergeDiagnosticLists(primary: Diagnostic[], secondary: Diagnostic[]): Diagnostic[] {

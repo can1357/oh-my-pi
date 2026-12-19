@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `lsp` `code_actions` sends only the diagnostics on the requested line, so applying a quick fix changes that line instead of an earlier one with the same fix title ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 
 - `/live` calls now end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute. Set `live.idleStopMinutes` to change the wait, or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251)).
