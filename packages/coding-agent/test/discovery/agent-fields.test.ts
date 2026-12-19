@@ -95,4 +95,14 @@ describe("parseAgentFields", () => {
 		);
 		expect(plan.names).toEqual(["yield"]);
 	});
+
+	test("parses restrictTools only with an explicit tool allowlist", () => {
+		expect(
+			parseAgentFields({ name: "worker", description: "desc", tools: ["read"], restrictTools: true })?.restrictTools,
+		).toBe(true);
+		expect(parseAgentFields({ name: "worker", description: "desc", restrictTools: false })?.restrictTools).toBe(
+			false,
+		);
+		expect(parseAgentFields({ name: "worker", description: "desc", restrictTools: true })).toBeNull();
+	});
 });

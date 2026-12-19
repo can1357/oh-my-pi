@@ -1,14 +1,16 @@
 ```
 {% if py %}
-agent(prompt, *, agent?="{{spawnDefaultAgent}}", label?=None, schema?=None, schema_mode?=None, isolated?=None, apply?=None, merge?=None{% if evalTools %}, tools?=None{% endif %}{% if perCallModel %}, model?=None{% endif %}) → AgentHandle
+agent(prompt, *, agent?="{{spawnDefaultAgent}}", label?=None, schema?=None, schema_mode?=None, isolated?=None, apply?=None, merge?=None{% if evalTools %}, tools?=None{% endif %}{% if perCallModel %}, model?=None{% endif %}, timeout?=None) → AgentHandle
 {% else %}
-await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?{% if evalTools %}, tools?{% endif %}{% if perCallModel %}, model?{% endif %} }) → AgentHandle
+await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?{% if evalTools %}, tools?{% endif %}{% if perCallModel %}, model?{% endif %}, timeout? }) → AgentHandle
 {% endif %}
   Spawns a background subagent and returns immediately.
   - `agent` selects a discovered agent; omit it to use `{{spawnDefaultAgent}}`.{% if spawnAllowedAgentsText %} Allowed agents: {{spawnAllowedAgentsText}}.{% endif %}
   - Handle: `.id`, `.handle` ("agent://<id>"), {% if py %}`.status`{% else %}`.status()`{% endif %}, `.done()`, `.wait(timeout?)` → final text (parsed with `schema`),
     `.send(message)`, `.cancel()`, `.output()`.
   - Unwaited results auto-deliver like async jobs.
+  - `timeout` caps wall-clock seconds. Omit it to use `task.maxRuntimeMs`. Set it to 0 to disable the limit. Positive values have a 1 ms minimum.
+  - After `wait()`, `.model` and `.family` report served identity when available.
 {% if perCallModel %}
   - `model`: one exact `provider/model-id[@upstream][:level]` string for this call only.
     - `@upstream` pins an aggregator route and is part of the model identity.
@@ -29,10 +31,11 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
   - `{% if py %}merge=False{% else %}merge: false{% endif %}` forces patch mode, otherwise `task.isolation.merge` decides.
 {% if evalTools %}
   - `tools`: names of tools you defined with {% if py and js %}`@tool` / `tool(fn)`{% else %}{% if py %}`@tool`{% else %}`tool(fn)`{% endif %}{% endif %} that the child may call.
+    - Agents with `restrictTools: true` keep their built-in allowlist.
 {% endif %}
 {% if py and js %}
   - Python: call without `await`; `await agent(…)` returns the final result, not a handle (`await h` = `h.wait()`).
-  - JS: ONE trailing object — `h = await agent(prompt, { agent, label, schema, schemaMode, isolated, apply, merge{% if evalTools %}, tools{% endif %}{% if perCallModel %}, model{% endif %} })`.
+  - JS: Pass one trailing object: `h = await agent(prompt, { agent, label, schema, schemaMode, isolated, apply, merge{% if evalTools %}, tools{% endif %}{% if perCallModel %}, model{% endif %}, timeout })`.
     - Without `await agent(…)`, `.id`/`.handle` are undefined.
     - Every handle method returns a Promise; `.status` is `await h.status()`.
 {% else %}
@@ -52,6 +55,7 @@ await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% 
   - Pool name = async job id; results auto-deliver.
   - The first full drain closes the pool: push the whole batch while it is active; next wave → new pool.
   - {% if waitTool %}Completely blocked? Leave `eval` and call the `wait` tool (not kernel `wait()`); {% endif %}NEVER poll.
+  - `eval.workpool.freshAgents=true` uses a new agent per item.
 {% if perCallModel %}
   - `model` selects each worker on its first turn; follow-ups reuse that session.
 {% endif %}
