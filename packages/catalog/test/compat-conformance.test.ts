@@ -17,6 +17,8 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"zai-search",
 	"synthetic-search",
 	"openai-codex-device",
+	// Local x402 proxy; live /v1/models is the catalog (`openzooModelManagerOptions`).
+	"openzoo",
 	// Live (often credential- or deployment-scoped) discovery; nothing frozen into the bundle:
 	// charmHyper/singularityapi/otari/bifrost/modal ModelManagerOptions.
 	"charm-hyper",

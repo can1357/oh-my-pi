@@ -139,6 +139,7 @@ import {
 	isCompiledGrammarTooLargeStrictError,
 	isStrictToolsDisabledForScope,
 	markOpenAIPromptCacheBoundaries,
+	openAISamplingExtensionEnabled,
 	type OpenAICompatPolicy,
 	type OpenAICompletionsParams,
 	type OpenAIPromptCacheBoundary,
@@ -151,6 +152,7 @@ import {
 	resolveOpenAICompletionsOutputClamp,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
+	samplingCompatFlag,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	withOpenAIPromptCacheBreakpoint,
@@ -2360,30 +2362,62 @@ function buildParams(
 	}
 
 	// OpenAI proprietary reasoning models (o-series, gpt-5+) reject explicit
-	// sampling params with a 400 on every serving host (#5606).
-	if (initialCompat.supportsSamplingParams) {
-		if (options?.temperature !== undefined || options?.topP !== undefined || options?.topK !== undefined) {
-			const allowed = resolveOpenAISamplingParameters(model, initialCompat.samplingParameters);
-			if (options.temperature !== undefined && allowed.includes("temperature"))
-				params.temperature = options.temperature;
-			if (options.topP !== undefined && allowed.includes("top_p")) params.top_p = options.topP;
-			if (options.topK !== undefined && allowed.includes("top_k")) params.top_k = options.topK;
+	// sampling params with a 400 on every serving host (#5606). The route's
+	// samplingParameters list governs temperature/top_p/top_k; top_k, min_p, and
+	// the penalty group may still send when an authored compat flag asks for
+	// them even while the core group is off.
+	const samplingOn = initialCompat.supportsSamplingParams;
+	const allowedSampling = samplingOn
+		? resolveOpenAISamplingParameters(model, initialCompat.samplingParameters)
+		: [];
+	if (samplingOn) {
+		if (options?.temperature !== undefined && allowedSampling.includes("temperature")) {
+			params.temperature = options.temperature;
 		}
-		if (options?.minP !== undefined) {
-			params.min_p = options.minP;
-		}
-		if (initialCompat.supportsPenaltyAndStopParams) {
-			if (options?.presencePenalty !== undefined) {
-				params.presence_penalty = options.presencePenalty;
-			}
-			if (options?.repetitionPenalty !== undefined) {
-				params.repetition_penalty = options.repetitionPenalty;
-			}
-			if (options?.frequencyPenalty !== undefined) {
-				params.frequency_penalty = options.frequencyPenalty;
-			}
+		if (options?.topP !== undefined && allowedSampling.includes("top_p")) {
+			params.top_p = options.topP;
 		}
 	}
+	if (
+		options?.topK !== undefined &&
+		openAISamplingExtensionEnabled(
+			samplingOn,
+			initialCompat.supportsTopK,
+			samplingCompatFlag(model.compatConfig, "supportsTopK"),
+			allowedSampling.includes("top_k"),
+		)
+	) {
+		params.top_k = options.topK;
+	}
+	if (
+		options?.minP !== undefined &&
+		openAISamplingExtensionEnabled(
+			samplingOn,
+			initialCompat.supportsMinP,
+			samplingCompatFlag(model.compatConfig, "supportsMinP"),
+		)
+	) {
+		params.min_p = options.minP;
+	}
+	if (
+		openAISamplingExtensionEnabled(
+			samplingOn,
+			initialCompat.supportsPenaltyAndStopParams,
+			samplingCompatFlag(model.compatConfig, "supportsPenaltyAndStopParams"),
+		)
+	) {
+		if (options?.presencePenalty !== undefined) {
+			params.presence_penalty = options.presencePenalty;
+		}
+		if (options?.repetitionPenalty !== undefined) {
+			params.repetition_penalty = options.repetitionPenalty;
+		}
+		if (options?.frequencyPenalty !== undefined) {
+			params.frequency_penalty = options.frequencyPenalty;
+		}
+	}
+	// `stop` stays governed by resolved capability support rather than the
+	// sampling-extension gate, preserving pre-extension OpenAI reasoning behavior.
 	if (options?.stopSequences?.length && initialCompat.supportsPenaltyAndStopParams) {
 		const seqs = options.stopSequences;
 		params.stop = seqs.length === 1 ? seqs[0] : seqs.slice(0, 4);

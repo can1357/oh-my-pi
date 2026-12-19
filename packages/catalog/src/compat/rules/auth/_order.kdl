@@ -12,7 +12,7 @@ login-order "stencil" "google-ai-ultra" "google" "openai-codex" "openai-codex-de
 	"modal" "qianfan" "venice" "siliconflow" "siliconflow-cn" "synthetic" "nanogpt" "wafer-serverless" "coreweave" \
 	"vercel-ai-gateway" "cloudflare-ai-gateway" "cloudflare-workers-ai" "snowflake" "litellm" "bifrost" "kilo" "zenmux" \
 	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "subq" "ollama" "ollama-cloud" \
-	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "singularityapi-dev" "singularityapi-tech" "coralbricks" "coralbricks-subscription" "modular" \
+	"lm-studio" "llama.cpp" "vllm" "openzoo" "gmi-cloud" "singularityapi-dev" "singularityapi-tech" "coralbricks" "coralbricks-subscription" "modular" \
 	"mistral" "scaleway" "otari" "verda"
 
 // One vendor's sign-in methods, regions and plans share a row in the interactive
