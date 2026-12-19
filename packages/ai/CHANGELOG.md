@@ -135,6 +135,8 @@
 ### Fixed
 
 - Fixed transient errors marked with `x-should-retry: false` so they skip retries on the same model and proceed directly to the fallback chain, or end the turn if no fallback is available ([#22735](https://github.com/can1357/oh-my-pi/issues/22735)).
+- Fixed `antigravity-cli` side requests (composer predictions, recaps) keeping an `agy` process, a session entry and a forked conversation on disk after they finished ([#22085](https://github.com/can1357/oh-my-pi/pull/22085) by [@eggpeat](https://github.com/eggpeat))
+- A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
 
 ## [19.6.0] - 2026-12-12
 
