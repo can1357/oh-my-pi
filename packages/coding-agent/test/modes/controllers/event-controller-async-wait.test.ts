@@ -257,7 +257,7 @@ describe("EventController — prediction held through a run the user did not sta
 				// One reply per call of `predict`: a request the controller makes on its own stays pending.
 				runEphemeralTurn: () => {
 					const settled = reply;
-					reply = new Promise(() => {});
+					reply = Promise.withResolvers<unknown>().promise;
 					return settled;
 				},
 			});
