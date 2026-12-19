@@ -739,7 +739,7 @@
 			},
 			{
 				"name": "handoff",
-				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
+				"doc": "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
 				"params": "HandoffParams",
 				"result": "HandoffResult",
 				"nullable": true,
@@ -2858,6 +2858,11 @@
 				"computerActive": {
 					"type": "boolean",
 					"description": "Computer use is loaded in this session (`/computer`).",
+					"default": false
+				},
+				"dictationAvailable": {
+					"type": "boolean",
+					"description": "`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
 					"default": false
 				},
 				"slowModeSupported": {
@@ -7634,6 +7639,9 @@
 			"properties": {
 				"customInstructions": {
 					"type": "string"
+				},
+				"local": {
+					"type": "boolean"
 				}
 			}
 		},

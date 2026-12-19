@@ -48,7 +48,6 @@ import type { AzureOpenAIResponsesOptions } from "./providers/azure-openai-respo
 import type { CursorOptions } from "./providers/cursor";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { DevinOptions } from "./providers/devin";
-import type { FactoryDroidOptions } from "./providers/factory-droid";
 import type { GitLabDuoWorkflowOptions } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
@@ -90,7 +89,6 @@ export interface ApiOptionsMap {
 	"kiro-api": KiroOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
-	"factory-droid-agent": FactoryDroidOptions;
 	"gitlab-duo-agent": GitLabDuoWorkflowOptions;
 	"devin-agent": DevinOptions;
 	"antigravity-acp": AntigravityCliOptions;
@@ -674,6 +672,8 @@ export interface StreamOptions {
 	 */
 	frequencyPenalty?: number;
 	maxTokens?: number;
+	/** @internal Estimated occupancy of the input used to fit this request's output cap. */
+	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
 	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
@@ -1097,6 +1097,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
+	/** Use the wire API's minimum output cap for a cache replay, including adaptive thinking. */
+	cacheReplay?: boolean;
 	/** Cursor exec handlers for local tool execution */
 	cursorExecHandlers?: CursorExecHandlers;
 	/**
@@ -1138,7 +1140,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/**
 	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
 	 * since the session's previous request. Applies to providers whose catalog rule sets
-	 * `supports-delta-tunnel`; default off.
+	 * `supports-delta-tunnel` and to `transport: "pi-native"` providers (their gateway's
+	 * `/v1/tunnel`); default off.
 	 */
 	deltaTunnel?: boolean;
 	/**
@@ -1164,8 +1167,6 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * provider. Non-Anthropic providers ignore the field.
 	 */
 	fallbacks?: FallbackParam[];
-	/** Factory Droid only: omit refusal fallbacks and reject responses served by another model. */
-	disableServerSideFallback?: boolean;
 }
 
 // Generic StreamFunction with typed options
@@ -1618,19 +1619,6 @@ export interface CursorHistoryPayload {
 	records: string[];
 }
 
-/**
- * The `candidates[0].content` a Gemini model streamed for one turn, every part
- * (thought text, signatures, call ids) merged in arrival order. Written and read
- * by the Factory Droid Gemini transport, which replays it unchanged to the same
- * model while the turn's content still matches `digest`.
- */
-export interface GeminiNativeContentPayload {
-	type: "geminiNativeContent";
-	/** Digest of the turn's text, thinking and tool calls when recorded; a rewritten turn rebuilds instead. */
-	digest: string;
-	content: { role?: string; parts: Record<string, unknown>[]; [key: string]: unknown };
-}
-
 /** Row counts of an agy conversation store at a turn end; truncating to them rewinds the conversation there. */
 export interface AntigravityCliCheckpoint {
 	steps: number;
@@ -1659,7 +1647,6 @@ export type ProviderPayload =
 	| AnthropicMessagePayload
 	| AnthropicCompactionPayload
 	| CursorHistoryPayload
-	| GeminiNativeContentPayload
 	| AntigravityCliPayload;
 
 /** Provider-reported rewrite applied to request content before inference. */

@@ -260,9 +260,9 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_branch_messages" }`
 - `{ id?, type: "get_last_assistant_text" }`
 - `{ id?, type: "set_session_name", name: string }`
-- `{ id?, type: "handoff", customInstructions?: string }`
+- `{ id?, type: "handoff", customInstructions?: string, local?: boolean }`
 
-`handoff` fails while a response is streaming. On success, its payload is `{ savedPath? }` or `null` when no handoff was produced. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
+The model `handoff` fails while a response is streaming; on success its payload is `{ savedPath? }`, or `null` when no handoff was produced. `local: true` runs `/handoff --local` instead: without calling a model it saves a continuation brief of the active branch as it stands, even mid-stream, leaves the session unchanged, and returns `{ savedPath }`, or `null` when the session has no recorded task. It refuses non-empty `customInstructions`. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
 
 `fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts (spills included), so kept `local://N.log` references still resolve, and its header's `parentSession` is the old session file. Inside an assistant tool-call batch, the cut includes its recorded results on the active branch, up to that branch's leaf; off the active branch it follows the newest recorded results. This runs `session_before_branch`/`session_branch` hooks with reason `"fork"`, and the hook's `entryId` is the last kept entry. Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, runs `session_before_switch`/`session_switch` with reason `"fork"`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while the fork's hooks or flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
 
@@ -517,7 +517,7 @@ switched, forked or reopened session starts outside it.
 
 `fastModeSupported` reports whether turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support while `fastModeActive` stays `true` until the endpoint rejects Fast. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Hosts that predate the field omit it, and support is then unknown.
 
-`extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session.
+`extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session. `dictationAvailable` reports whether `dictation_start` can start: `stt.enabled` is on and, in offline mode, a `modelRoles.dictation` model matches the session provider. A started capture can still fail, for example without a reachable microphone or when the speech model cannot load.
 
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
@@ -562,6 +562,7 @@ field is absent outside both stages. No event carries it, so re-read
 	"fastModeSupported": true,
 	"extendedContextEnabled": false,
 	"computerActive": false,
+	"dictationAvailable": false,
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",
@@ -1054,7 +1055,7 @@ is active** to observe complete refresh lifecycles:
 {
   type: "cache_warming_start";
   phase: "streaming" | "idle";
-  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay under a one-token output cap
+  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay capped at 16 tokens on Responses and one on Messages or Converse
   provider: string;
   model: string; // model id
 }
@@ -1627,7 +1628,8 @@ microphone track while that phase lasts. The server sends no `live_levels` and
 no `speaking` phase for these sessions. `voice`, `instructions`, `live_stop` and
 the frames work as for `live_start`. The server cannot see the client's peer, so
 send `live_stop` when that peer disconnects (`connectionstatechange` to `failed`
-or `closed`); otherwise the session stays open.
+or `closed`); otherwise the session stays open. `live.idleStopMinutes` does not end
+these sessions, because the server cannot hear the peer's playback.
 
 `live_stop` responds after the session has stopped and succeeds when none is
 active. `live_mute` sets the microphone mute, or toggles it when `muted` is

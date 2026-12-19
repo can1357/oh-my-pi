@@ -6,16 +6,13 @@ import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/c
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
 import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
+import { fetchSubqModels } from "../discovery/subq";
+import { normalizeSubqBaseUrl, subqSystemOneBaseUrl } from "../wire/subq";
 import { decodeKiroCredential } from "../wire/kiro";
-
-import {
-	type FactoryDroidModelDiscoveryOptions,
-	factoryDroidSeedModels,
-	fetchFactoryDroidModels,
-} from "../discovery/factory-droid";
 import { fetchTypeSafeModels, TYPESAFE_DEFAULT_BASE_URL } from "../discovery/typesafe";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
+import type { ModelManagerConfig } from "./descriptor-types";
 import { getBundledModel } from "../models";
 import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { DEVIN_DEFAULT_BASE_URL } from "../wire/devin";
@@ -399,25 +396,6 @@ export function devinModelManagerOptions(config: DevinModelManagerConfig = {}): 
 const devinDiscovery = once(() => import("../discovery/devin"));
 
 // ---------------------------------------------------------------------------
-// Factory Droid
-// ---------------------------------------------------------------------------
-
-export function factoryDroidModelManagerOptions(
-	config: FactoryDroidModelDiscoveryOptions = {},
-): ModelManagerOptions<"factory-droid-agent"> {
-	return {
-		providerId: "factory-droid",
-		cacheProviderId: resolveModelCacheProviderId("factory-droid", config),
-		// No model-listing endpoint exists; the registry narrowed offline is the seed.
-		staticModels: factoryDroidSeedModels(config),
-		dynamicModelsAuthoritative: true,
-		fetchDynamicModels: () => fetchFactoryDroidModels(config),
-		// Refresh current policy online; cached eligibility is not current entitlement.
-		alwaysRefetchDynamicModels: true,
-	};
-}
-
-// ---------------------------------------------------------------------------
 // Synthetic role providers
 // ---------------------------------------------------------------------------
 
@@ -461,6 +439,32 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
 		providerId: "nace",
 		cacheProviderId: resolveModelCacheProviderId("nace"),
 		staticModels: seedModels<"nace-systemone">("nace"),
+	};
+}
+
+/**
+ * SubQ serves both chat Savant rows and judge Snap rows. `api-routes` selects
+ * the wire; the authored rows keep the picker populated before a key resolves
+ * and after `/v1/models` is unreachable. A configured base URL moves the rows
+ * and the discovery probe to the proxy.
+ */
+export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
+	const { apiKey, fetch } = config;
+	const baseUrl = normalizeSubqBaseUrl(config.baseUrl);
+	const systemOneBaseUrl = subqSystemOneBaseUrl(baseUrl);
+	return {
+		providerId: "subq",
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl }),
+		staticModels: seedModels<Api>("subq").map(model => ({
+			...model,
+			baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : baseUrl,
+		})),
+		...(apiKey
+			? {
+					dynamicModelsAuthoritative: true,
+					fetchDynamicModels: signal => fetchSubqModels({ apiKey, baseUrl, signal, fetch }),
+				}
+			: undefined),
 	};
 }
 
