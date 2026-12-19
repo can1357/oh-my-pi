@@ -162,4 +162,11 @@ export interface OAuthProviderInterface {
 	getApiKey?(credentials: OAuthCredentials): string;
 	/** Store resulting OAuth credentials under a different provider id. */
 	readonly storeCredentialsAs?: string;
+	/**
+	 * Refresh a stored grant only behind a request about to use it: the broker's background sweep, usage probes,
+	 * credential health checks without a completion probe and credential selection leave idle accounts to expire.
+	 * For logins whose provider links accounts that one host refreshes with no request behind them, or that meters
+	 * refreshes.
+	 */
+	readonly refreshOnUseOnly?: boolean;
 }

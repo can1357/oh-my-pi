@@ -134,7 +134,11 @@ function streamOnMain(streamSimple: StreamSimple): MainStreamSimple {
 
 /** OAuth hooks for a worker: the synchronous ones answer its blocking calls. */
 function oauthOnMain(oauth: ProviderOAuth): ProviderOAuth {
-	const view: ProviderOAuth = { name: oauth.name, login: callbacks => oauth.login(callbacks) };
+	const view: ProviderOAuth = {
+		name: oauth.name,
+		login: callbacks => oauth.login(callbacks),
+		refreshOnUseOnly: oauth.refreshOnUseOnly,
+	};
 	const { refreshToken, getApiKey, modifyModels } = oauth;
 	if (refreshToken) view.refreshToken = credentials => refreshToken.call(oauth, credentials);
 	if (getApiKey) view.getApiKey = rpcSync(credentials => getApiKey.call(oauth, credentials));

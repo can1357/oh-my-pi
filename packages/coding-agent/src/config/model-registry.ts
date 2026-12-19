@@ -6585,6 +6585,8 @@ export interface ProviderConfigInput {
 		refreshToken?(credentials: OAuthCredentials): Promise<OAuthCredentials>;
 		getApiKey?(credentials: OAuthCredentials): string;
 		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
+		/** Refresh only behind a request that uses the account (see `OAuthProviderInterface.refreshOnUseOnly`). */
+		refreshOnUseOnly?: boolean;
 	};
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
