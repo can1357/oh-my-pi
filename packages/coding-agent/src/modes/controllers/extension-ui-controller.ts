@@ -34,6 +34,8 @@ import type {
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
 	ExtensionSidebar,
+	ExtensionSidebarFactory,
+	ExtensionSidebarOptions,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISearchSource,
@@ -553,7 +555,7 @@ export class ExtensionUiController {
 		);
 	}
 
-	#setSidebar(...[key, factory, options]: Parameters<NonNullable<ExtensionUIContext["setSidebar"]>>): void {
+	#setSidebar(key: string, factory: ExtensionSidebarFactory | undefined, options?: ExtensionSidebarOptions): void {
 		const slot = this.ctx.shell.sidebar;
 		const previous = slot.peek();
 		if (!factory && previous?.key !== key) return;

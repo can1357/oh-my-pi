@@ -36,7 +36,7 @@ import { dropCutImages, holdsImage } from "../driver/images/anchor";
 import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
-import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
+import { clipViewportImages, maskOverlayImages, offsetImageColumn } from "../driver/images/viewport";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { KeyEvent } from "../events";
 import type { ScrollRequest, UiNode } from "../node";
@@ -1210,7 +1210,7 @@ export class TermBackend {
 				const strip = sidebar.render(sidebar.width, height);
 				for (let row = 0; row < session.rows.length; row++) {
 					const prefix = padTo(singleLine(strip[row] ?? ""), sidebar.width);
-					session.rows[row] = `${prefix}\x1b[0m${session.rows[row]}`;
+					session.rows[row] = `${prefix}\x1b[0m${offsetImageColumn(session.rows[row]!, sidebar.width)}`;
 				}
 				if (cursor) cursor = { row: cursor.row, col: cursor.col + sidebar.width };
 			}

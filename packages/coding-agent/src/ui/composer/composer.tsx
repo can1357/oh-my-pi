@@ -591,6 +591,7 @@ export class Composer {
 
 	readonly #keyCaptures: ComposerKeyHandler[] = [];
 	readonly #keyHandlers: ComposerKeyHandler[] = [];
+	readonly #pasteCaptures: ComposerPasteHandler[] = [];
 	readonly #pasteHandlers: ComposerPasteHandler[] = [];
 	readonly #editListeners: ComposerEditListener[] = [];
 	/** The open popup lists replacements for a range of the draft. */
@@ -1807,6 +1808,7 @@ export class Composer {
 	 */
 	#onPaste(paste: PasteEvent): boolean {
 		this.#jump = undefined;
+		for (const handler of this.#pasteCaptures) if (handler(paste, this)) return true;
 		for (const handler of this.#pasteHandlers) if (handler(paste, this)) return true;
 		const text = paste.text.replace(/\r\n?/g, "\n");
 		if (!collapsesPaste(text)) return false;
@@ -3004,11 +3006,11 @@ export class Composer {
 
 	/** Consult `handler` for every paste into the field before the composer types or collapses it; returns its removal. */
 	addPasteHandler(handler: ComposerPasteHandler, options?: { capture?: boolean }): () => void {
-		if (options?.capture) this.#pasteHandlers.unshift(handler);
-		else this.#pasteHandlers.push(handler);
+		const handlers = options?.capture ? this.#pasteCaptures : this.#pasteHandlers;
+		handlers.push(handler);
 		return () => {
-			const at = this.#pasteHandlers.indexOf(handler);
-			if (at !== -1) this.#pasteHandlers.splice(at, 1);
+			const at = handlers.indexOf(handler);
+			if (at !== -1) handlers.splice(at, 1);
 		};
 	}
 

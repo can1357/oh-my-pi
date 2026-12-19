@@ -1568,6 +1568,7 @@ pi.on("session_start", (_event, ctx) => {
 `addKeyHandler`, `addPasteHandler` and `addDecorator` return their removal.
 Pass `{ capture: true }` as the second argument to a key or paste handler to
 run it before app shortcuts or paste handling while the composer has focus.
+Capture handlers run in registration order until one returns `true`.
 For example, a sidebar can consume navigation keys and block pastes while
 browsing its tree. Return `false` outside that mode to preserve normal editing.
 There is one submit transform: setting it replaces the previous one, `undefined` removes it.

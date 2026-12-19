@@ -8,7 +8,6 @@
  * - Interact with the user via UI primitives
  */
 
-import type { TermSidebar } from "@oh-my-pi/pi-tui/term/backend";
 import type {
 	AssistantTextRenderer,
 	AssistantThinkingRenderer,
@@ -321,8 +320,19 @@ export interface ExtensionWidgetOptions {
 }
 
 /** A non-modal left column in the fullscreen terminal. Coordinates are zero-based cells within the column. */
-export interface ExtensionSidebar extends Omit<TermSidebar, "key" | "width"> {
+export interface ExtensionSidebar {
+	render(width: number, height: number): readonly string[];
+	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
+	/** Reserve the last column for dragging. Set the sidebar again with the accepted width. */
+	onResize?(width: number): void;
 	dispose?(): void;
+}
+
+export type ExtensionSidebarFactory = (ui: ExtensionUiHost, theme: ExtensionTheme) => ExtensionSidebar;
+
+export interface ExtensionSidebarOptions {
+	/** Width in cells including the divider. Defaults to 32. */
+	width?: number;
 }
 
 /** An open `ExtensionUIContext.custom()` overlay. */
@@ -377,7 +387,7 @@ export interface ExtensionComposerHooks {
 	/** Return true to consume a key. Capture runs before app shortcuts while the composer has focus. */
 	addKeyHandler(handler: ExtensionComposerKeyHandler, options?: { capture?: boolean }): () => void;
 	/** Return true to consume a paste. Capture runs before app paste handlers. */
-	addPasteHandler?(handler: (paste: PasteEvent) => boolean, options?: { capture?: boolean }): () => void;
+	addPasteHandler(handler: (paste: PasteEvent) => boolean, options?: { capture?: boolean }): () => void;
 	/** Style ranges of the draft (re-run on every edit); returns its removal. */
 	addDecorator(decorator: ComposerDecorator): () => void;
 	/** Rewrite what a submission sends, or cancel it (return `undefined`; the draft stays); `undefined` removes it. */
@@ -555,11 +565,7 @@ export interface ExtensionUIContext {
 	setWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 
 	/** Replace the single sidebar, or remove it by key. Hidden when fewer than 60 columns would remain. */
-	setSidebar?(
-		key: string,
-		factory: ((ui: ExtensionUiHost, theme: ExtensionTheme) => ExtensionSidebar) | undefined,
-		options?: { width?: number },
-	): void;
+	setSidebar?(key: string, factory: ExtensionSidebarFactory | undefined, options?: ExtensionSidebarOptions): void;
 
 	/** View a local subagent in the current conversation, or return to main without an id. */
 	focusAgent?(id?: string): Promise<void>;

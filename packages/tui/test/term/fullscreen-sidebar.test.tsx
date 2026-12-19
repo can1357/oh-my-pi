@@ -2,8 +2,10 @@
 import { afterEach, expect, it } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { memoryHost } from "../helpers/ttui1";
 
 let term: TestTerminal;
 
@@ -18,6 +20,53 @@ function mouse(
 ): void {
 	term.mouse({ row, col, button, action, mods });
 }
+
+it("restores images beside a sheet in physical columns but masks overlaps in session columns", async () => {
+	const file = "\x1b]1337;File=inline=1;width=2;height=2:AA==\x07";
+	const image = anchoredRows(file, 2);
+	// The sheet covers session columns [16,48). Only the first image is outside it.
+	const lines = [...image.map(row => `  ${row}`), ...image.map(row => " ".repeat(18) + row)];
+	await using s = await memoryHost(
+		() => ({
+			main: <canvas paint={() => lines} />,
+			layer: (
+				<overlay anchor="top" size="sm" head="sheet">
+					<rows lines={["a", "b", "c"]} />
+				</overlay>
+			),
+		}),
+		{
+			terminal: { columns: 84, rows: 6 },
+			host: { screen: () => "fullscreen", sidebar: () => ({ width: 20, render: () => ["agents"] }) },
+		},
+	);
+	const output = s.term.output.join("");
+	expect(output).toContain("sheet");
+	expect(output).toContain(`\x1b[23G${image[1]}`);
+	expect(output.split(file)).toHaveLength(2);
+});
+
+it("shifts scrollbar image anchors once as the sidebar resizes and hides", () => {
+	const width = signal(10);
+	const image = anchoredRows("\x1b]1337;File=inline=1;width=2;height=2:AA==\x07", 2);
+	const sixel = '\x1bP9;1;0q"1;1;8;6#1!8~\x1b\\';
+	const kitty = "\x1b_Ga=T,f=100;AA==\x1b\\";
+	const lines = ["offscreen", ...image.map(row => `  ${row}`), sixel, ` ${kitty}`];
+	term = createTestTerminal(() => ({ main: <canvas paint={() => lines} /> }), {
+		columns: 80,
+		rows: 4,
+		screen: () => "fullscreen",
+		sidebar: () => ({ width: width(), render: () => ["agents"] }),
+	});
+	for (const size of [10, 20, 21]) {
+		width.set(size);
+		term.render();
+		const origin = size > 20 ? 0 : size;
+		expect(term.rows()[1]).toContain(`\x1b[${origin + 3}G${image[1]}`);
+		expect(term.rows()[2]).toContain(`\x1b[${origin + 1}G${sixel}`);
+		expect(term.rows()[3]).toContain(`\x1b[${origin + 2}G${kitty}`);
+	}
+});
 
 it("reserves exact sidebar cells for the whole session, reflows at the 60-column boundary and never prefixes history", () => {
 	const width = signal(6);

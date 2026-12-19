@@ -19,6 +19,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { SessionUiTeardown } from "../../../src/session/agent-session";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -371,7 +372,7 @@ describe("extension sidebar", () => {
 
 	it("restores the old view on a cancelled switch and retires it on commit", async () => {
 		const h = makeHarness();
-		let stage!: Parameters<typeof h.ctx.session.onBeforeSessionSwitchHooks>[0];
+		let stage!: () => SessionUiTeardown;
 		h.ctx.session.onBeforeSessionSwitchHooks = fn => {
 			stage = fn;
 			return () => {};
@@ -490,7 +491,7 @@ describe("ExtensionUiController editor UI", () => {
 			return true;
 		});
 		const releaseKey = ui.composer!.addKeyHandler(key => key.id === "left", { capture: true });
-		const releasePaste = ui.composer!.addPasteHandler!(() => true, { capture: true });
+		const releasePaste = ui.composer!.addPasteHandler(() => true, { capture: true });
 		h.press("left");
 		h.press("right");
 		h.term.paste("held");
@@ -503,6 +504,33 @@ describe("ExtensionUiController editor UI", () => {
 		h.term.paste("released");
 		expect(appKeys).toEqual(["right", "left"]);
 		expect(appPastes).toEqual(["released"]);
+	});
+
+	it("gives the first capturing extension both keys and pastes until it releases them", async () => {
+		const h = makeHarness();
+		const { composer } = await h.init();
+		const seen: string[] = [];
+		function register(name: string) {
+			const consume = () => {
+				seen.push(name);
+				return true;
+			};
+			const offKey = composer!.addKeyHandler(consume, { capture: true });
+			const offPaste = composer!.addPasteHandler(consume, { capture: true });
+			return () => {
+				offKey();
+				offPaste();
+			};
+		}
+		const release = register("first");
+		const finish = register("second");
+		h.press("left");
+		h.term.paste("one");
+		release();
+		h.press("left");
+		h.term.paste("two");
+		finish();
+		expect(seen).toEqual(["first", "first", "second", "second"]);
 	});
 
 	it("reports the composer's Vim mode, pending command and Visual selection to extensions (#20861)", async () => {
