@@ -101,6 +101,18 @@ function userMessage(content: string, timestamp: number): Message {
 	return { role: "user", content, timestamp } as Message;
 }
 
+/** A background job's result, delivered to the agent rather than typed by the user. */
+function jobResult(timestamp: number): AgentMessage {
+	return {
+		role: "custom",
+		customType: "async-result",
+		content: "job finished",
+		display: true,
+		attribution: "agent",
+		timestamp,
+	} as AgentMessage;
+}
+
 function harness(options: HarnessOptions = {}) {
 	const turns: PendingTurn[] = [];
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
@@ -344,6 +356,57 @@ describe("ComposerPredictionController", () => {
 		expect(controller.choices).toBeUndefined();
 	});
 
+	it("keeps the prediction through a turn the user did not start, until they send a message", async () => {
+		const { controller, messages, turns, type } = await offer();
+
+		// A background job reports and the agent answers it: the run starts without the user.
+		messages.push(jobResult(2));
+		controller.hold();
+		messages.push(createAssistantMessage("The build passed."));
+		expect(controller.choices).toEqual(["now run the tests"]);
+
+		// A draft blocks the next request, which leaves the standing prediction alone.
+		type("now");
+		controller.request();
+		expect(turns).toHaveLength(1);
+		expect(controller.choices).toEqual(["now run the tests"]);
+
+		messages.push(userMessage("something else", 3));
+		expect(controller.choices).toBeUndefined();
+	});
+
+	it("hands the standing alternatives to the next request and shows them until its reply replaces them", async () => {
+		const { controller, messages, turns, reply } = await offer(
+			{ alternatives: true },
+			"now run the tests\nopen a PR",
+		);
+		expect(turns[0]!.options.promptText).not.toContain("now run the tests");
+
+		messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		controller.request();
+
+		expect(turns[1]!.options.promptText).toContain("now run the tests\n");
+		expect(turns[1]!.options.promptText).toContain("open a PR\n");
+		expect(controller.choices).toEqual(["now run the tests", "open a PR"]);
+
+		await reply(1, "open a PR\nship it");
+		expect(controller.choices).toEqual(["open a PR", "ship it"]);
+	});
+
+	it("drops the standing prediction when the next request declines, and keeps it when that request fails", async () => {
+		const declined = await offer();
+		declined.messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		declined.controller.request();
+		await declined.reply(1, "NO_PREDICTION");
+		expect(declined.controller.choices).toBeUndefined();
+
+		const failed = await offer();
+		failed.messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		failed.controller.request();
+		await failed.fail(1, new Error("529 overloaded_error"));
+		expect(failed.controller.choices).toEqual(["now run the tests"]);
+	});
+
 	it("keeps the prediction when a silent advisor card lands during or after the request", async () => {
 		const advisorCard = (timestamp: number) =>
 			({ role: "custom", customType: "advisor", content: "note", display: true, timestamp }) as AgentMessage;
@@ -571,7 +634,8 @@ describe("ComposerPredictionController resume", () => {
 				.map(entry => entry.completion),
 		).toEqual([
 			{ reply: "run the tests", offered: true },
-			{ reply: "cancelled prediction", offered: false },
+			// The second request carried the prediction still standing: the one part of its prompt that varies.
+			{ prompt: "run the tests", reply: "cancelled prediction", offered: false },
 		]);
 		// The newest record was never offered, so a resume revives nothing.
 		const resumed = harness({ sessionManager: manager });
@@ -756,10 +820,12 @@ describe("ComposerPredictionController metrics", () => {
 		tab.accept(0);
 		expect(tab.editor.text()).toBe("now run the tests");
 		// The submitted message ends the turn; the next request retires the accepted prediction.
+		tab.advance("now run the tests");
 		tab.controller.request();
 
 		const ignored = await offer({ meterProvider });
 		ignored.paint();
+		ignored.advance("something else");
 		ignored.controller.request();
 
 		// Offered behind a diverging draft: never on screen, so neither accepted nor ignored.
@@ -809,6 +875,7 @@ describe("ComposerPredictionController metrics", () => {
 		swapped.paint();
 		swapped.accept(1);
 		expect(swapped.editor.text()).toBe("ship it");
+		swapped.advance("ship it");
 		swapped.controller.request();
 
 		// The ghost follows the first alternative the draft is a prefix of.

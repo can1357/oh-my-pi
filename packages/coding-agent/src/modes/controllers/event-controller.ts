@@ -1905,7 +1905,7 @@ export class EventController {
 		this.#restorePinnedErrorInline = true;
 		this.ctx.clearPinnedError();
 		this.ctx.clearWorking("retry");
-		this.composerPrediction.cancel();
+		this.composerPrediction.hold();
 		this.ctx.statusLine.markActivityStart();
 		if (this.ctx.viewSession !== this.ctx.session) {
 			// A focused subagent's run is the program's work too, whatever main does.
@@ -3419,8 +3419,11 @@ export class EventController {
 				this.ctx.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
 			else this.ctx.runYieldCompaction();
 		}
-		// The user stopped the run themselves: no prediction or toast for it.
-		if (options?.interrupted) return;
+		// The user stopped the run themselves: no prediction or toast for it, and none held through it.
+		if (options?.interrupted) {
+			this.composerPrediction.cancel();
+			return;
+		}
 		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
 		this.sendErrorNotification(event);
 		// A voice call's delegated turn settles quietly (`#settledRunStatus`): no "Complete" toast mid-call.

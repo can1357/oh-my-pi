@@ -34,11 +34,15 @@ export interface ComposerPredictionCapSession {
 	ephemeralMaxTokensPreservesRequest(): boolean;
 }
 
-/** Render the static composer-prediction side-turn prompt. */
-export function renderComposerPredictionPrompt(alternatives = false): string {
+/**
+ * Render the composer-prediction side-turn prompt. `carried` are the messages offered before a turn the
+ * user did not start: the reply repeats the ones that turn left standing.
+ */
+export function renderComposerPredictionPrompt(alternatives = false, carried?: readonly string[]): string {
 	return prompt.render(composerPredictionPrompt, {
 		skip: COMPOSER_PREDICTION_SKIP_REPLY,
 		choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
+		carried,
 	});
 }
 
