@@ -23,6 +23,8 @@ import { WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { asGlobalFetch } from "../../helpers/fetch-mock";
+import { rejectionOf } from "../../helpers/rejection";
 
 const FILLER = [
 	"The overview page describes plans, seats and workspace administration for teams that adopt the product at scale.",
@@ -91,15 +93,18 @@ describe("web_search Spotlight passages", () => {
 		authStorage.close();
 	});
 
-	/** A Spotlight endpoint rating items holding "10 credits" 1 and others 0, or failing with HTTP 500. */
-	function client(fail = false): SpotlightClient {
+	/**
+	 * A Spotlight endpoint rating items holding "10 credits" 1 and others 0, failing with HTTP 500, or cancelling the
+	 * call (`caller`) while its request is in flight.
+	 */
+	function client(mode: "score" | "fail" | "abort", caller: AbortController): SpotlightClient {
 		const credential = new StencilCredential();
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		return new SpotlightClient({
 			url: "http://spotlight.test/v1/spotlight",
 			timeoutMs: 2_000,
 			credential,
-			fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+			fetch: asGlobalFetch(async (_url, init) => {
 				const body = JSON.parse(requestBodyText(init)!) as {
 					items: string[];
 					questions: Record<string, unknown>;
@@ -107,19 +112,24 @@ describe("web_search Spotlight passages", () => {
 				};
 				ranked.push(body.items);
 				intents.push(body.state.intent);
-				if (fail) return new Response("boom", { status: 500 });
+				if (mode === "fail") return new Response("boom", { status: 500 });
+				if (mode === "abort") {
+					caller.abort();
+					throw init?.signal?.reason;
+				}
 				const answers: Record<string, { scores: number[] }> = {};
 				for (const id in body.questions) {
 					answers[id] = { scores: body.items.map(item => (item.includes("10 credits") ? 1 : 0)) };
 				}
 				return Response.json({ answers, usage: { input_tokens: 42 } });
-			}) as typeof fetch,
+			}),
 		});
 	}
 
 	/** The wrapped tool in a session, its experiment on when `shares` is given. */
-	function setup(shares?: SpotlightExperimentOptions, fail = false) {
+	function setup(shares?: SpotlightExperimentOptions, mode: "score" | "fail" | "abort" = "score") {
 		const manager = SessionManager.inMemory(os.tmpdir());
+		const caller = new AbortController();
 		const session = {
 			cwd: os.tmpdir(),
 			hasUI: false,
@@ -128,7 +138,7 @@ describe("web_search Spotlight passages", () => {
 			settings,
 			authStorage,
 			modelRegistry,
-			spotlight: shares && new SpotlightExperiment(client(fail), "low", manager, shares),
+			spotlight: shares && new SpotlightExperiment(client(mode, caller), "low", manager, shares),
 		} as unknown as ToolSession;
 		const tool = wrapToolWithMetaNotice(new WebSearchTool(session));
 		/** Runs the search as the agent's call `id`, or, with `agent` false, as a call the loop did not list. */
@@ -140,7 +150,7 @@ describe("web_search Spotlight passages", () => {
 				spotlightShape: (called: CalledToolResult) => shapeCalledTool(session, called),
 				...(agent ? { toolCall: { batchId: "b", index: 0, total: 1, toolCalls: [{ id, name: tool.name }] } } : {}),
 			} as unknown as AgentToolContext;
-			const result = await tool.execute(id, { query: QUERY }, undefined, undefined, context);
+			const result = await tool.execute(id, { query: QUERY }, caller.signal, undefined, context);
 			return { text: result.content.map(block => (block.type === "text" ? block.text : "")).join("\n"), result };
 		};
 		const journal = () =>
@@ -175,7 +185,7 @@ describe("web_search Spotlight passages", () => {
 	});
 
 	it("ranks by the query's words when Spotlight fails, without searching again", async () => {
-		const { call, journal } = setup({}, true);
+		const { call, journal } = setup({}, "fail");
 
 		const { text } = await call("s2");
 
@@ -183,6 +193,15 @@ describe("web_search Spotlight passages", () => {
 		expect(ranked).toHaveLength(1);
 		expect(searches).toBe(1);
 		expect(journal()[0]).toMatchObject({ spotlight: { calls: 1, failures: 1 }, stats: { fallbacks: 1 } });
+	});
+
+	it("rejects a search cancelled while Spotlight ranks, journaling nothing", async () => {
+		const { call, journal } = setup({}, "abort");
+
+		expect(await rejectionOf(call("s5"))).toBeInstanceOf(Error);
+		expect(ranked).toHaveLength(1);
+		expect(searches).toBe(1);
+		expect(journal()).toEqual([]);
 	});
 
 	it("shows the head for a held-out call and journals the would-be passages", async () => {
