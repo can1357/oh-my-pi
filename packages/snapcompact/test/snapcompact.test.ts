@@ -1054,12 +1054,6 @@ describe("frame data budget", () => {
 		expect(frameDataBytesBudget(throughProxy(sol))).toBe(budget);
 		expect(frameDataBytesBudget(getBundledModel("openrouter", "anthropic/claude-opus-5.5"))).toBe(budget);
 		expect(frameDataBytesBudget(undefined)).toBe(budget);
-		// Factory Droid's own hosts carry a smaller budget; a custom gateway in front of Factory keeps the default.
-		const haiku = toModelSpec(getBundledModel("anthropic", "claude-haiku-4-5"));
-		const factory = (baseUrl: string) =>
-			buildModel({ ...haiku, api: "factory-droid-agent", provider: "factory-droid", baseUrl });
-		expect(frameDataBytesBudget(factory("https://api.factory.ai/api/llm/a"))).toBeLessThan(budget);
-		expect(frameDataBytesBudget(factory("https://factory-gateway.example/api/llm/a"))).toBe(budget);
 		// Opus's 1932px frames: 17 under the default, 352 under Anthropic's share.
 		expect(maxFramesForDataBudget(resolveShape(opus), budget)).toBe(17);
 		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(352);
