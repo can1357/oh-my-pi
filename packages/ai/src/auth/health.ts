@@ -331,7 +331,10 @@ export class CredentialHealth implements HealthApi {
 			) {
 				// A health check is not a request: unless the completion probe is about to use the account, an
 				// expired login that refreshes only on use stays unverified, as its token would fail the usage probe.
-				if (!completionProbe && refreshesOnUseOnly(row.provider)) {
+				if (
+					refreshesOnUseOnly(row.provider) &&
+					(!completionProbe || (await options?.canProbe?.(row.provider as Provider)) === false)
+				) {
 					base.reason = "access token expired; this login refreshes only behind a request";
 					results.push(base);
 					continue;

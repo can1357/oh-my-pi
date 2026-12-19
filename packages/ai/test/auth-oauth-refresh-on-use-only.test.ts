@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { type AuthCredential, AuthStorage, type AuthStorageOptions, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import {
+	type AuthCredential,
+	AuthStorage,
+	type AuthStorageOptions,
+	type CompletionProbe,
+	SqliteAuthCredentialStore,
+} from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, AuthBrokerRefresher, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
@@ -174,4 +180,26 @@ test("a health check without a completion probe does not refresh a login that re
 		ok: null,
 		reason: expect.stringContaining("expired"),
 	});
+});
+
+test("a health check refreshes a login that refreshes only on use only for a completion probe that can probe it", async () => {
+	const storage = await openStorage();
+	await storage.credentials.set(ON_USE, login("pooled", Date.now() - HOUR_MS));
+	const probed: string[] = [];
+	const completionProbe: CompletionProbe = async input => {
+		probed.push(input.credential.type === "oauth" ? input.credential.accessToken : input.credential.apiKey);
+		return { ok: true };
+	};
+
+	const [unprobeable] = await storage.health.check({ completionProbe, canProbe: () => false });
+
+	expect(exchanges).toEqual([]);
+	expect(probed).toEqual([]);
+	expect(unprobeable).toMatchObject({ ok: null, reason: expect.stringContaining("expired") });
+
+	const [probeable] = await storage.health.check({ completionProbe, canProbe: async () => true });
+
+	expect(exchanges).toEqual([`${ON_USE}:pooled`]);
+	expect(probed).toEqual(["fresh-pooled"]);
+	expect(probeable?.completion).toEqual({ ok: true });
 });

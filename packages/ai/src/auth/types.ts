@@ -257,6 +257,12 @@ export interface CheckCredentialsOptions {
 	 * on `reason`.
 	 */
 	completionProbe?: CompletionProbe;
+	/**
+	 * Whether {@link completionProbe} can probe a provider's credentials. An expired login that refreshes only on
+	 * use is refreshed for the completion probe only when this holds; absent, the probe is taken to serve every
+	 * provider.
+	 */
+	canProbe?: (provider: Provider) => boolean | Promise<boolean>;
 	/** Per-credential completion probe timeout (ms). Defaults to `timeoutMs`. */
 	completionTimeoutMs?: number;
 	/** Providers whose credentials are skipped entirely (not probed, not reported). */

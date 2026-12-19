@@ -814,12 +814,17 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	try {
 		await storage.credentials.reload();
 		// The logins and usage hooks of extension providers: the check refreshes and probes their accounts as the
-		// gateway would, and leaves an expired login that refreshes only on use unrefreshed.
+		// gateway would, and leaves an expired login that refreshes only on use unrefreshed unless a bundled chat
+		// model can probe it.
 		await loadBrokerExtensionProviders(settings, flags, storage);
 		const results = await storage.health.check({
 			excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 			...(flags.strict
-				? { completionProbe: createStrictCompletionProbe(), completionTimeoutMs: STRICT_PROBE_OVERALL_TIMEOUT_MS }
+				? {
+						completionProbe: createStrictCompletionProbe(),
+						canProbe: provider => pickProbeCandidates(provider).length > 0,
+						completionTimeoutMs: STRICT_PROBE_OVERALL_TIMEOUT_MS,
+					}
 				: {}),
 		});
 
