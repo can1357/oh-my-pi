@@ -1,7 +1,11 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type Model } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "../src/config/model-registry";
 import {
+	formatCostDetail,
 	isFreeModel,
 	nextPriceChange,
 	pickerPrice,
@@ -10,6 +14,8 @@ import {
 
 const NOW = Date.UTC(2027, 0, 1);
 const CHANGE = Date.UTC(2027, 0, 15);
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const PRICED = { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 };
 
 afterEach(() => setSystemTime());
 
@@ -31,14 +37,14 @@ async function registeredModels() {
 				...base,
 				id: "priced",
 				name: "Priced",
-				cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 },
+				cost: PRICED,
 				planRate: { rate: 2, changes: [{ effectiveFrom: CHANGE, rate: 1 }] },
 			},
 			{
 				...base,
 				id: "plan-only",
 				name: "Plan only",
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				cost: ZERO_COST,
 				planRate: { rate: 0.5 },
 			},
 		],
@@ -47,15 +53,34 @@ async function registeredModels() {
 	return { storage, priced: find("priced"), planOnly: find("plan-only") };
 }
 
+/** A model of a plan-metered provider, free unless `spec` prices it. */
+function planModel(id: string, spec: Partial<ModelSpec>): Model {
+	return buildModel({
+		id,
+		name: id,
+		api: "openai-completions",
+		provider: "acme-plan",
+		baseUrl: "http://127.0.0.1:9/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: ZERO_COST,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		...spec,
+	});
+}
+
 test("the model picker shows an extension model's plan rate and its next dated change", async () => {
 	setSystemTime(NOW);
 	const { storage, priced, planOnly } = await registeredModels();
 	try {
 		expect(pickerPrice(priced)).toBe("$3·15 2×");
-		expect(previewPrice(priced)).toBe("$3 in · $15 out 2× (1× from 2027-01-15) per M");
+		expect(previewPrice(priced)).toBe("$3 in · $15 out per M 2× (1× from 2027-01-15)");
 		expect(nextPriceChange(priced)).toBe(CHANGE);
-		// No dollar price, but the plan still meters it: not free.
+		// No dollar price, but the plan still meters it: not free, and the multiplier carries no token unit.
 		expect(pickerPrice(planOnly)).toBe("0.5×");
+		expect(formatCostDetail(planOnly)).toBe("0.5×");
+		expect(previewPrice(planOnly)).toBe("0.5×");
 		expect(isFreeModel(planOnly)).toBe(false);
 
 		setSystemTime(CHANGE);
@@ -63,4 +88,55 @@ test("the model picker shows an extension model's plan rate and its next dated c
 	} finally {
 		storage.close();
 	}
+});
+
+test("a registered row replacing a bundled model keeps its plan rate", async () => {
+	const bundled = getBundledModel("openai", "gpt-5.5");
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const registry = new ModelRegistry(storage);
+		registry.registerProvider("openai", {
+			baseUrl: "http://127.0.0.1:9/v1",
+			apiKey: "sk-acme",
+			api: "openai-responses",
+			models: [
+				{
+					id: bundled.id,
+					name: bundled.name,
+					input: ["text"],
+					cost: PRICED,
+					contextWindow: 128_000,
+					maxTokens: 4096,
+					planRate: { rate: 2 },
+				},
+			],
+		});
+		const row = registry.getAll().find(model => model.provider === "openai" && model.id === bundled.id)!;
+		expect(pickerPrice(row)).toBe("$3·15 2×");
+	} finally {
+		storage.close();
+	}
+});
+
+test("a declared pricing state shows the plan rate beside it and is not free while the plan meters it", () => {
+	const included = planModel("included", { pricingStatus: "included", planRate: { rate: 2 } });
+	expect(pickerPrice(included)).toBe("included 2×");
+	expect(formatCostDetail(included)).toBe("included 2×");
+	const declaredFree = planModel("declared-free", { pricingStatus: "free", planRate: { rate: 2 } });
+	expect(pickerPrice(declaredFree)).toBe("2×");
+	expect(isFreeModel(declaredFree)).toBe(false);
+});
+
+test("the preview names a plan draw that starts on a model free until then", () => {
+	setSystemTime(NOW);
+	const later = planModel("metered-later", { planRate: { rate: 0, changes: [{ effectiveFrom: CHANGE, rate: 2 }] } });
+	expect(pickerPrice(later)).toBe("free");
+	expect(previewPrice(later)).toBe("free (2× from 2027-01-15)");
+});
+
+test("a plan-rate change dated past the Date range is neither shown nor awaited", () => {
+	setSystemTime(NOW);
+	const far = planModel("far", { cost: PRICED, planRate: { rate: 1, changes: [{ effectiveFrom: 9e15, rate: 3 }] } });
+	expect(previewPrice(far)).toBe("$3 in · $15 out per M 1×");
+	expect(nextPriceChange(far)).toBe(Number.POSITIVE_INFINITY);
 });

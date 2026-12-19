@@ -295,10 +295,12 @@ export class ModelHubState {
 		this.browser = new ModelBrowserState(source, {
 			emptyText: () => this.emptyStateMessage(),
 			searchIndex: this.#searchIndex,
+			watchedItems: () => this.#availableItems,
 		});
 		this.browser.onActivate = item => this.#activateItem(item);
 		this.browser.onCancel = () => this.callbacks.onCancel();
 		this.browser.onQueryChange = query => this.#onQueryChanged(query);
+		this.browser.onPriceChange = () => this.#onQueryChanged(this.browser.query);
 		this.browser.onSelectionChange = item => {
 			if (item?.selector !== this.#committed?.selector) this.#committed = null;
 		};
@@ -328,9 +330,10 @@ export class ModelHubState {
 		}
 	}
 
-	/** Cancel pending provider refreshes (the host calls this when the hub closes). */
+	/** Cancel pending provider refreshes and price wakeups (the host calls this when the hub closes). */
 	dispose(): void {
 		this.#disposed = true;
+		this.browser.dispose();
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
 		this.#refreshingProviders.clear();

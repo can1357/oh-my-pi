@@ -240,6 +240,46 @@ describe("ModelHub", () => {
 		}
 	});
 
+	test("an open search, its provider counts and its provider scope follow a dated plan-rate change unedited", () => {
+		const now = Date.UTC(2027, 0, 1);
+		const change = Date.UTC(2027, 0, 15);
+		vi.useFakeTimers({ now });
+		// Free until the change, then drawing the plan: the `free` search word leaves it there.
+		const metered: Model = {
+			...makeModel("demo", "metered-soon"),
+			planRate: { rate: 0, changes: [{ effectiveFrom: change, rate: 2 }] },
+		};
+		const models = [metered, makeModel("other", "always-free")];
+		const state = new ModelHubState(
+			createModelBrowserSource(Settings.isolated({})),
+			makeRegistry(() => models),
+			models.map(model => ({ model })),
+			{ onAssign: vi.fn(), onUnassign: vi.fn(), onCancel: vi.fn() },
+			{ initialProviderId: "demo" },
+		);
+		try {
+			state.browser.editQuery({ text: "free", cursor: 4 });
+			expect(state.searchCounts).toEqual(
+				new Map([
+					["demo", 1],
+					["other", 1],
+				]),
+			);
+			expect(state.browser.visible.flatMap(row => (isSeparator(row) ? [] : [row.selector]))).toEqual([
+				"demo/metered-soon",
+			]);
+
+			vi.advanceTimersByTime(change - now);
+			expect(state.searchCounts).toEqual(new Map([["other", 1]]));
+			expect(state.activeEntry().id).toBe("all");
+			expect(state.browser.visible.flatMap(row => (isSeparator(row) ? [] : [row.selector]))).toEqual([
+				"other/always-free",
+			]);
+		} finally {
+			state.dispose();
+		}
+	});
+
 	test("a native /model role action changes the quick-switch cycle in isolated settings", async () => {
 		await using ui = await nativeShell();
 		const settings = Settings.isolated();

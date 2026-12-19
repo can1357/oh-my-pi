@@ -15,7 +15,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { batch, computed, effect, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, computed, effect, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -208,6 +208,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const browser = pickerBrowser(source, options.currentContextTokens, () =>
 		roleMode() ? `  No quick roles in the ${cycleKey} cycle` : undefined,
 	);
+	onCleanup(() => browser.dispose());
 
 	const mode = (): Mode => (taskMode() ? "task" : roleMode() ? "role" : "session");
 

@@ -240,6 +240,7 @@ export const modelScene: SetupScene = {
 			),
 			focusTarget: body => body.children()[0],
 			onMount: () => void discover(),
+			dispose: () => browser.dispose(),
 		};
 	},
 };

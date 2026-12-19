@@ -18,7 +18,6 @@ export interface CustomModelDefinitionLike extends ModelPatch {
 	api?: Api;
 	baseUrl?: string;
 	cost?: Model<Api>["cost"];
-	planRate?: Model<Api>["planRate"];
 }
 
 export interface CustomModelBuildOptions {
@@ -31,7 +30,6 @@ export interface CustomModelOverlay extends ModelPatch {
 	api: Api;
 	baseUrl: string;
 	cost?: Model<Api>["cost"];
-	planRate?: Model<Api>["planRate"];
 	isOAuth?: boolean;
 	/** Provider endpoint type whose catalog rules the model resolves. */
 	providerType?: string;

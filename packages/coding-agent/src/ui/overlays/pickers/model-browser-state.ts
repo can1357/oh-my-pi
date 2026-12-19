@@ -18,7 +18,6 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
-import { planRateAt } from "@oh-my-pi/pi-catalog/models";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { sanitizeText, formatNumber } from "@oh-my-pi/pi-utils";
@@ -267,10 +266,18 @@ export interface ModelBrowserOptions {
 	readonly markOverContext?: boolean;
 	/** Host empty-state text (provider discovery status), with its indent. */
 	readonly emptyText?: () => string | undefined;
+	/**
+	 * Rows besides the listed ones whose dated price changes wake the browser: a host counting the query's
+	 * matches over them (the hub's catalog-wide scope counts) recounts in {@link ModelBrowserState.onPriceChange}.
+	 */
+	readonly watchedItems?: () => readonly ModelBrowserItem[];
 }
 
 /** Keys the browser takes from the query field. */
 const PAGE_KEYS: Readonly<Record<string, -1 | 1>> = { pageUp: -1, pageDown: 1 };
+
+/** The longest delay a timer takes (2^31-1 ms). */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** The browser state. */
 export class ModelBrowserState {
@@ -296,8 +303,13 @@ export class ModelBrowserState {
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
-	/** When the earliest dated plan-rate change of a listed model takes effect (the `free` search word follows it). */
-	#nextPlanRateChange = Number.POSITIVE_INFINITY;
+	readonly #watchedItems: (() => readonly ModelBrowserItem[]) | undefined;
+	/** Bumped when a dated price change takes effect: every price fact a view shows is read again. */
+	readonly #priceEpoch = signal(0);
+	/** The timer waking at the earliest pending dated price change of a listed or watched row. */
+	#priceTimer: { at: number; timer: Timer } | undefined;
+	/** The host closed the list: rows a late catalog load sets arm no timer. */
+	#disposed = false;
 	/** The rows last sent whole as picker `items`, and the ids patched since. */
 	#pickerBase: readonly TspPickerItem[] | undefined;
 	readonly #pickerPatched = new Set<string>();
@@ -312,6 +324,8 @@ export class ModelBrowserState {
 	onQueryChange?: (query: string) => void;
 	/** The cancel key with an empty query (a non-empty query is cleared first). */
 	onCancel?: () => void;
+	/** A dated price change took effect: the rows and the query's matches were read again. */
+	onPriceChange?: () => void;
 
 	constructor(source: ModelBrowserSource, options: ModelBrowserOptions = {}) {
 		this.source = source;
@@ -321,7 +335,15 @@ export class ModelBrowserState {
 		const tokens = options.currentContextTokens ?? 0;
 		this.#contextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#emptyText = options.emptyText;
+		this.#watchedItems = options.watchedItems;
 		this.#syncAffinity();
+	}
+
+	/** Stop waking for dated price changes (the host calls this when the list closes). */
+	dispose(): void {
+		this.#disposed = true;
+		clearTimeout(this.#priceTimer?.timer);
+		this.#priceTimer = undefined;
 	}
 
 	// ─── Inputs ─────────────────────────────────────────────────────────────
@@ -331,7 +353,7 @@ export class ModelBrowserState {
 		batch(() => {
 			const key = this.selected()?.selector;
 			this.#items.set(this.#withSeparator(items));
-			this.#trackPlanRateClock();
+			this.#armPriceClock();
 			this.#refilter(key);
 			this.onSelectionChange?.(this.selected());
 			if (key) this.selectSelector(key);
@@ -432,13 +454,13 @@ export class ModelBrowserState {
 
 	/** The rows the list shows now, rule included. */
 	get visible(): readonly BrowserRow[] {
-		this.#syncPlanRateClock();
 		return this.#visible();
 	}
 
 	/** The selected model; undefined when the list is empty. */
 	selected(): ModelBrowserItem | undefined {
-		this.#syncPlanRateClock();
+		// Views of the selection show its price facts, which a dated price change alters.
+		this.#priceEpoch();
 		const row = this.#visible()[this.#selected()];
 		return row && !isSeparator(row) ? row : undefined;
 	}
@@ -693,6 +715,8 @@ export class ModelBrowserState {
 
 	/** One model row's facts. */
 	rowView(item: ModelBrowserItem): ModelRowView {
+		// The price column follows dated price changes.
+		this.#priceEpoch();
 		const model = item.model;
 		const window = model.contextWindow ?? 0;
 		const displayName = this.#displayName(item);
@@ -713,7 +737,6 @@ export class ModelBrowserState {
 
 	/** The terminal snapshot; `symbol` resolves the theme's glyphs. */
 	view(symbol: (key: string) => string = glyph): ModelBrowserView {
-		this.#syncPlanRateClock();
 		const rows = this.#visible();
 		const max = this.#maxVisible();
 		const start = this.#start();
@@ -764,6 +787,8 @@ export class ModelBrowserState {
 
 	/** The row store for the inputs as they are now: this browser's, the shared one, or a fresh one. */
 	#pickerRowStore(): PickerRowStore {
+		// A due price change expires the store (`until`): views reading rows build them again.
+		this.#priceEpoch();
 		const perf = this.#perf();
 		const key: PickerRowKey = {
 			roles: this.#roles(),
@@ -922,7 +947,6 @@ export class ModelBrowserState {
 		hits: Record<string, [number, number][]> | undefined;
 		count: number;
 	} {
-		this.#syncPlanRateClock();
 		const visible = this.#visible();
 		const query = this.query.trim();
 		const split = visible.findIndex(isSeparator);
@@ -1009,34 +1033,44 @@ export class ModelBrowserState {
 		return ranges.length > 0 ? ranges : undefined;
 	}
 
-	/** Note the earliest upcoming dated plan-rate change across every listed model, shown or not. */
-	#trackPlanRateClock(): void {
-		const now = Date.now();
+	/** Wake at the earliest pending dated price change among the listed and watched rows (none: no timer). */
+	#armPriceClock(): void {
+		if (this.#disposed) return;
 		let next = Number.POSITIVE_INFINITY;
-		for (const row of this.#items.peek()) {
-			if (isSeparator(row)) continue;
-			const at = planRateAt(row.model, now)?.next?.at;
-			if (at !== undefined && at < next) next = at;
-		}
-		this.#nextPlanRateChange = next;
+		for (const row of this.#items.peek()) if (!isSeparator(row)) next = Math.min(next, nextPriceChange(row.model));
+		for (const item of this.#watchedItems?.() ?? []) next = Math.min(next, nextPriceChange(item.model));
+		const armed = this.#priceTimer;
+		if (armed?.at === next) return;
+		clearTimeout(armed?.timer);
+		this.#priceTimer = undefined;
+		if (next === Number.POSITIVE_INFINITY) return;
+		// A change further out than a timer reaches wakes early and arms again.
+		const timer = setTimeout(() => this.#onPriceDeadline(next), Math.min(next - Date.now(), MAX_TIMER_MS));
+		timer.unref();
+		this.#priceTimer = { at: next, timer };
 	}
 
 	/**
-	 * A dated plan-rate change took effect since the query was ranked: re-rank, so
-	 * the `free` search word follows the rate in force (the selection stays on its
-	 * model when still listed).
+	 * A dated price change took effect: re-rank a live query, so the `free` search word follows the price in
+	 * force (the selection stays on its model when still listed), re-read every price fact, and tell the host.
 	 */
-	#syncPlanRateClock(): void {
-		if (this.#nextPlanRateChange === Number.POSITIVE_INFINITY || Date.now() < this.#nextPlanRateChange) return;
-		this.#trackPlanRateClock();
-		// The ranker memoizes `provider/model` haystacks, `free` word included.
-		this.#ranker = undefined;
-		if (!this.query.trim()) return;
-		batch(() => {
-			const row = this.#visible.peek()[this.#selected.peek()];
-			this.#refilter(row && !isSeparator(row) ? row.selector : undefined);
-			this.#clampWindow();
-		});
+	#onPriceDeadline(at: number): void {
+		this.#priceTimer = undefined;
+		if (Date.now() >= at) {
+			batch(() => {
+				// The ranker memoizes `provider/model` haystacks, `free` word included.
+				this.#ranker = undefined;
+				if (this.query.trim()) {
+					const row = this.#visible.peek()[this.#selected.peek()];
+					this.#refilter(row && !isSeparator(row) ? row.selector : undefined);
+					this.#clampWindow();
+					this.onSelectionChange?.(this.selected());
+				}
+				this.#priceEpoch.update(epoch => epoch + 1);
+			});
+			this.onPriceChange?.();
+		}
+		this.#armPriceClock();
 	}
 
 	#syncAffinity(): void {

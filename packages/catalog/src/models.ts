@@ -158,9 +158,13 @@ export interface PlanRateAt {
 	next?: { rate: number; at: number };
 }
 
+/** The latest instant a `Date` holds (Unix ms). */
+const LATEST_DATE_MS = 8_640_000_000_000_000;
+
 /**
  * `model`'s {@link ModelPlanRate} at `timestamp` (Unix ms, default now): the latest dated change at or before
- * it, else the base rate, with the next change that alters it. Undefined for a model without a plan rate.
+ * it, else the base rate, with the next change that alters it. A change dated past the `Date` range never takes
+ * effect. Undefined for a model without a plan rate.
  */
 export function planRateAt(model: Pick<Model, "planRate">, timestamp?: number): PlanRateAt | undefined {
 	const planRate: ModelPlanRate | undefined = model.planRate;
@@ -171,7 +175,9 @@ export function planRateAt(model: Pick<Model, "planRate">, timestamp?: number): 
 	const at = timestamp ?? Date.now();
 	let rate = planRate.rate;
 	for (const change of changes) if (change.effectiveFrom <= at) rate = change.rate;
-	const next = changes.find(change => change.effectiveFrom > at && change.rate !== rate);
+	const next = changes.find(
+		change => change.effectiveFrom > at && change.effectiveFrom <= LATEST_DATE_MS && change.rate !== rate,
+	);
 	return next ? { rate, next: { rate: next.rate, at: next.effectiveFrom } } : { rate };
 }
 
