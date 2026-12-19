@@ -490,6 +490,8 @@ export function parseSearchQuery(raw: string): StructuredQuery {
 				case "after": {
 					const iso = parseDateValue(value);
 					if (!iso) {
+						// A space-separated word that is not a date (`Retry after: 5 seconds`) stays in the query.
+						if (!match[3].trim()) idx--;
 						pushTerm(tok.text, false);
 						continue;
 					}
