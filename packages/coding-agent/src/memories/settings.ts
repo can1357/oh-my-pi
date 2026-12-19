@@ -91,3 +91,12 @@ export const cfgMemoriesSummaryInjectionTokenLimit = register({
 	type: "number",
 	default: 5000,
 });
+
+// `full`: messages with tool results (bash/eval/read/grep up to 32k chars); `dialogue`: only the
+// user and assistant text, so the conversation fits the stage-1 budget of a long session.
+export const cfgMemoriesStage1Input = register({
+	id: "memories.stage1Input",
+	type: "enum",
+	values: ["full", "dialogue"] as const,
+	default: "full",
+});

@@ -12,6 +12,7 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
@@ -70,6 +71,7 @@ import {
 	cfgMemoriesPhase2RetryDelaySeconds,
 	cfgMemoriesRolloutPayloadPercent,
 	cfgMemoriesStage1Concurrency,
+	cfgMemoriesStage1Input,
 	cfgMemoriesStage1LeaseSeconds,
 	cfgMemoriesStage1RetryDelaySeconds,
 	cfgMemoriesSummaryInjectionTokenLimit,
@@ -94,6 +96,7 @@ interface MemoryRuntimeConfig {
 	phase1InputTokenLimit: number;
 	fallbackTokenLimit: number;
 	summaryInjectionTokenLimit: number;
+	stage1Input: Stage1Input;
 }
 
 interface Stage1Stats {
@@ -825,16 +828,58 @@ function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
 	return false;
 }
 
-function extractPersistableMessages(payload: string): AgentMessage[] {
+/** What a stage-1 extraction reads from a rollout (`memories.stage1Input`). */
+export type Stage1Input = "full" | "dialogue";
+
+/** A user or assistant turn reduced to its text: the unit of the `dialogue` stage-1 input. */
+interface DialogueItem {
+	role: "user" | "assistant";
+	text: string;
+}
+
+type Stage1Item = AgentMessage | DialogueItem;
+
+/** Text of a dialogue message's content; invalid content shapes and blocks are skipped. */
+function dialogueMessageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const blocks: Array<{ type: "text"; text: string }> = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const { type, text } = block as { type?: unknown; text?: unknown };
+		if (type === "text" && typeof text === "string") blocks.push({ type: "text", text });
+	}
+	return joinTextContent(blocks);
+}
+
+/**
+ * `dialogue` input keeps what the user and the assistant said to each other. Tool calls, tool
+ * results, reasoning, images and system/developer messages are dropped, so a long command output
+ * cannot push the conversation out of the stage-1 budget.
+ */
+function toDialogueItem(message: unknown): DialogueItem | undefined {
+	if (!message || typeof message !== "object") return undefined;
+	const { role, content } = message as { role?: unknown; content?: unknown };
+	if (role !== "user" && role !== "assistant") return undefined;
+	const text = dialogueMessageText(content).trim();
+	return text ? { role, text } : undefined;
+}
+
+function extractPersistableMessages(payload: string, input: Stage1Input): Stage1Item[] {
 	const rows = parseJsonlLenient(payload);
 	if (!Array.isArray(rows)) return [];
-	const messages: AgentMessage[] = [];
+	const messages: Stage1Item[] = [];
 	for (const row of rows) {
 		if (!row || typeof row !== "object") continue;
 		const entry = row as Record<string, unknown>;
 		if (entry.type !== "message") continue;
 		const maybeMessage = entry.message;
 		if (!maybeMessage || typeof maybeMessage !== "object") continue;
+		if (input === "dialogue") {
+			const item = toDialogueItem(maybeMessage);
+			if (item) messages.push(item);
+			continue;
+		}
 		const message = maybeMessage as AgentMessage;
 		if (!shouldPersistResponseItemForMemories(message)) continue;
 		if (message.role !== "assistant") {
@@ -865,7 +910,11 @@ const MEMORY_CACHE_RETENTION: CacheRetention = "none";
 const STAGE1_ROLLOUT_WINDOW_BYTES = 1024 * 1024;
 
 /** Persistable messages from the start of the rollout, in file order, read window by window. */
-async function* persistableMessagesFromFront(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
+async function* persistableMessagesFromFront(
+	file: Bun.BunFile,
+	size: number,
+	input: Stage1Input,
+): AsyncGenerator<Stage1Item> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
 	let offset = 0;
@@ -876,12 +925,16 @@ async function* persistableMessagesFromFront(file: Bun.BunFile, size: number): A
 		const bytes = carry ? Buffer.concat([carry, window]) : window;
 		const cut = offset >= size ? bytes.length : bytes.lastIndexOf(0x0a) + 1;
 		carry = cut < bytes.length ? bytes.subarray(cut) : undefined;
-		if (cut > 0) yield* extractPersistableMessages(decoder.decode(bytes.subarray(0, cut)));
+		if (cut > 0) yield* extractPersistableMessages(decoder.decode(bytes.subarray(0, cut)), input);
 	}
 }
 
 /** Persistable messages from the end of the rollout, in reverse file order, read window by window. */
-async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
+async function* persistableMessagesFromBack(
+	file: Bun.BunFile,
+	size: number,
+	input: Stage1Input,
+): AsyncGenerator<Stage1Item> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
 	let end = size;
@@ -897,7 +950,7 @@ async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): As
 			continue;
 		}
 		carry = cut > 0 ? bytes.subarray(0, cut) : undefined;
-		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)));
+		const messages = extractPersistableMessages(decoder.decode(bytes.subarray(cut)), input);
 		for (let i = messages.length - 1; i >= 0; i--) yield messages[i];
 	}
 }
@@ -905,12 +958,17 @@ async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): As
 /**
  * Build the stage-1 `response_items_json` payload for a rollout file.
  *
- * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)`, but
- * streams the rollout in byte windows and serializes messages from the front and back only until
- * the head/tail budgets fill. Peak memory is bounded by the window size plus the largest single
- * JSONL record (a record spanning windows is carried until its newline), not by rollout size.
+ * Equivalent to `truncateByApproxTokens(JSON.stringify(items), tokenLimit)`, where `items` are the
+ * rollout messages `input` keeps (see `extractPersistableMessages`), but streams the rollout in byte
+ * windows and serializes items from the front and back only until the head/tail budgets fill. Peak
+ * memory is bounded by the window size plus the largest single JSONL record (a record spanning
+ * windows is carried until its newline), not by rollout size.
  */
-export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: number): Promise<string> {
+export async function buildStage1RolloutItems(
+	rolloutPath: string,
+	tokenLimit: number,
+	input: Stage1Input = "full",
+): Promise<string> {
 	const file = Bun.file(rolloutPath);
 	// stat() throws for a missing rollout, matching the previous Bun.file().text() failure.
 	const { size } = await file.stat();
@@ -921,7 +979,7 @@ export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: n
 
 	let head = "[";
 	let truncated = false;
-	for await (const message of persistableMessagesFromFront(file, size)) {
+	for await (const message of persistableMessagesFromFront(file, size, input)) {
 		head += head.length === 1 ? JSON.stringify(message) : `,${JSON.stringify(message)}`;
 		if (head.length > maxChars) {
 			truncated = true;
@@ -935,7 +993,7 @@ export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: n
 
 	let tail = "]";
 	let exhausted = true;
-	for await (const message of persistableMessagesFromBack(file, size)) {
+	for await (const message of persistableMessagesFromBack(file, size, input)) {
 		tail = `,${JSON.stringify(message)}${tail}`;
 		if (tail.length >= tailChars) {
 			exhausted = false;
@@ -971,9 +1029,10 @@ async function runStage1Job(options: {
 			config.phase1InputTokenLimit,
 			Math.floor(modelMaxTokens * config.rolloutPayloadPercent),
 		);
-		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens);
+		const truncatedItems = await buildStage1RolloutItems(claim.rolloutPath, budgetTokens, config.stage1Input);
 		const inputPrompt = prompt.render(stageOneInputTemplate, {
 			thread_id: claim.threadId,
+			dialogue: config.stage1Input === "dialogue",
 			response_items_json: truncatedItems,
 		});
 
@@ -1515,6 +1574,7 @@ function loadMemoryConfig(settings: Settings): MemoryRuntimeConfig {
 		phase1InputTokenLimit: cfgMemoriesPhase1InputTokenLimit.get(settings),
 		fallbackTokenLimit: cfgMemoriesFallbackTokenLimit.get(settings),
 		summaryInjectionTokenLimit: cfgMemoriesSummaryInjectionTokenLimit.get(settings),
+		stage1Input: cfgMemoriesStage1Input.get(settings),
 	};
 }
 
