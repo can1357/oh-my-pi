@@ -406,6 +406,25 @@ export default function (pi: HookAPI): void {
 }
 ```
 
+## Optional MergeSeal portable trailer
+
+An opt-in example hook at [`packages/coding-agent/examples/hooks/mergeseal.ts`](../packages/coding-agent/examples/hooks/mergeseal.ts) can attach a local [`Agent-Certificate-Portable:`](https://mergeseal.dev) trailer to `git commit` tool calls.
+
+It is **off by default**. Copying the file does nothing until `OMP_MERGESEAL` is set to `true`, `1`, or `yes`. The hook calls the `mergeseal` binary on PATH only (never `npx`), reads `MERGESEAL_KEY` from the environment, and silently no-ops if the binary or key is missing. It does not open a network connection and does not fail the tool call.
+
+Place the factory under a discovered `pre/` directory, not directly in `hooks/`:
+
+```bash
+cp packages/coding-agent/examples/hooks/mergeseal.ts .omp/hooks/pre/mergeseal.ts
+# or: cp packages/coding-agent/examples/hooks/mergeseal.ts ~/.omp/agent/hooks/pre/
+export OMP_MERGESEAL=true
+export MERGESEAL_KEY=...   # from `mergeseal keygen --json`
+```
+
+Alternatively: `omp --hook packages/coding-agent/examples/hooks/mergeseal.ts` with the same environment.
+
+The hook listens on `tool_call` and, for a `bash` command that invokes `git commit`, prefixes the command with `GIT_CONFIG_COUNT` / `core.hooksPath` pointing at a temporary hooks directory. A `commit-msg` hook appends the trailer with `git interpret-trailers --in-place` and chains any existing `commit-msg` hook from `core.hooksPath` or `.git/hooks`. Other hook names are proxied, so the original command string is left intact — including `git commit && git push`, pipes, heredocs, `-- pathspec`, `cd X && git commit`, and `git -C X commit`. A command that only mentions git commit in a string (for example `echo "run git commit later"`) is a no-op because git never runs. That avoids amending HEAD. `cargo install mergeseal` installs the verifier `mergeseal-portable`, not the emit CLI; install the `mergeseal` Node CLI to emit.
+
 ## Export surface
 
 `packages/coding-agent/src/extensibility/hooks/index.ts` and the package subpath `@oh-my-pi/pi-coding-agent/extensibility/hooks` export:
