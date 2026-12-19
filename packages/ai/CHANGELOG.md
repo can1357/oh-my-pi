@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `SqliteAuthCredentialStore` declares the row type at each prepared statement instead of asserting it with `as` at the read site, so a consumer that reads a field the declaration does not cover stops typechecking instead of being papered over ([#15437](https://github.com/can1357/oh-my-pi/pull/15437) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
