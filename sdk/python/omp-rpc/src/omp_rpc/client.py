@@ -25,6 +25,7 @@ from ._wire import (
     ImageContent,
     MessageEndEvent,
     PromptResultEvent,
+    PromptSource,
     ReadyEvent,
     RpcAgentEvent,
     RpcNotification,
@@ -380,6 +381,10 @@ class PromptTurn:
 
 TodoSeed = str | TodoItem | Mapping[str, object]
 TodoPhaseSeed = TodoPhase | Mapping[str, object]
+
+
+def _prompt_source_payload(source: PromptSource | None) -> JsonValue:
+    return {"kind": source.kind, "from": source.from_} if source is not None else None
 
 
 @dataclass(slots=True)
@@ -1109,10 +1114,12 @@ class RpcClient(WireClient):
         *,
         images: Sequence[ImageContent] | None = None,
         streaming_behavior: StreamingBehavior | None = None,
+        source: PromptSource | None = None,
     ) -> str:
         """Submit a prompt and return its request id once accepted.
 
         The prompt's `prompt_result` (see `on_prompt_result`) carries the same id.
+        `source` sends it as another agent's message rather than the user's.
         """
         request_id = self._next_request_id()
         self._submit_prompt(
@@ -1121,6 +1128,7 @@ class RpcClient(WireClient):
             message=message,
             images=cast(JsonValue, list(images)) if images is not None else None,
             streamingBehavior=streaming_behavior,
+            source=_prompt_source_payload(source),
         )
         return request_id
 
@@ -1143,6 +1151,7 @@ class RpcClient(WireClient):
         *,
         images: Sequence[ImageContent] | None = None,
         streaming_behavior: StreamingBehavior | None = None,
+        source: PromptSource | None = None,
         timeout: float | None = None,
     ) -> PromptTurn:
         """Submit a prompt and wait for its own `prompt_result`, i.e. the agent's yield.
@@ -1167,6 +1176,7 @@ class RpcClient(WireClient):
                 message=message,
                 images=cast(JsonValue, list(images)) if images is not None else None,
                 streamingBehavior=streaming_behavior,
+                source=_prompt_source_payload(source),
             )
             if not agent_invoked:
                 with self._event_condition:
