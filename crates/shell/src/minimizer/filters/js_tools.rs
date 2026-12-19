@@ -261,9 +261,10 @@ fn filter_prettier(input: &str, exit_code: i32) -> String {
 }
 
 fn looks_like_prettier_write_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
 	line.split_whitespace().next().is_some_and(looks_like_file)
-		&& (lower.contains("ms") || lower.contains("unchanged") || lower.contains("written"))
+		&& primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("ms") || lower.contains("unchanged") || lower.contains("written")
+		})
 }
 
 fn looks_like_file(line: &str) -> bool {
