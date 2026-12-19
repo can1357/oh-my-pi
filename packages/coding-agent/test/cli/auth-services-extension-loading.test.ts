@@ -1,9 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import { AuthStorage, getOAuthProviders, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import {
+	AuthStorage,
+	type CredentialHealthResult,
+	getOAuthProviders,
+	type OAuthCredential,
+	SqliteAuthCredentialStore,
+} from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, AuthBrokerRefresher, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createBrokerAuthStorage, loadBrokerExtensionProviders } from "../../src/cli/auth-broker-cli";
 import {
 	createGatewayModelRegistry,
@@ -11,8 +17,10 @@ import {
 	gatewayRoutableProviders,
 	indexModelsByRequestId,
 	resolveGatewayModel,
+	runAuthGatewayCommand,
 } from "../../src/cli/auth-gateway-cli";
-import { Settings } from "../../src/config/settings";
+import { resetSettingsForTest, Settings } from "../../src/config/settings";
+import { captureStdout, saveEnv } from "../helpers/t-coding-agen-41";
 
 const PROVIDER = "acme-login";
 const CONFIGURED_PROVIDER = "acme-configured";
@@ -92,6 +100,66 @@ test("the broker sweep skips an extension login that refreshes only on use", asy
 		expect(storage.credentials.get(PROVIDER)).toMatchObject({ access: "stale-access" });
 		expect(result.snapshot.credentials.find(entry => entry.provider === PROVIDER)?.rotatesInMs).toBeNull();
 	} finally {
+		await handle.close();
+		storage.close();
+		store.close();
+	}
+});
+
+test("the gateway check leaves an expired extension login that refreshes only on use unrefreshed", async () => {
+	using dir = TempDir.createSync("omp-gateway-check-on-use-");
+	const extension = await writeProviderExtension(dir, PROVIDER, true);
+	const refreshes: string[] = [];
+	const store = await SqliteAuthCredentialStore.open(dir.join("broker.db"));
+	// The broker host's vault, which refreshes whatever login a client asks it to.
+	const storage = new AuthStorage(store, {
+		refreshOAuthCredential: async (provider, _credentialId, credential) => {
+			refreshes.push(provider);
+			return { ...credential, access: "fresh-access", expires: Date.now() + 3_600_000 };
+		},
+		refreshOAuthCredentialMints: true,
+	});
+	await storage.credentials.reload();
+	await storage.credentials.set(PROVIDER, {
+		type: "oauth",
+		access: "stale-access",
+		refresh: "first-refresh",
+		expires: Date.now() - 60_000,
+	} as OAuthCredential);
+	const handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [BEARER], disableRefresher: true });
+	const originalAgentDir = getAgentDir();
+	const restoreEnv = saveEnv([
+		"OMP_AUTH_BROKER_URL",
+		"OMP_AUTH_BROKER_TOKEN",
+		"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
+		"OMP_AUTH_BROKER_SNAPSHOT_TTL_MS",
+		"PI_CODING_AGENT_DIR",
+		"PI_CONFIG_FILES",
+	]);
+	process.env.OMP_AUTH_BROKER_URL = handle.url;
+	process.env.OMP_AUTH_BROKER_TOKEN = BEARER;
+	process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS = "0";
+	delete process.env.OMP_AUTH_BROKER_ACCOUNT_POOL_FILE;
+	delete process.env.PI_CONFIG_FILES;
+	setAgentDir(dir.join("agent"));
+	resetSettingsForTest();
+	try {
+		const output = await captureStdout(() =>
+			runAuthGatewayCommand({
+				action: "check",
+				flags: { json: true, extensions: [extension], noExtensions: true },
+			}),
+		);
+		const { credentials } = JSON.parse(output) as { credentials: CredentialHealthResult[] };
+		expect(refreshes).toEqual([]);
+		expect(credentials.find(row => row.provider === PROVIDER)).toMatchObject({
+			ok: null,
+			reason: "access token expired; this login refreshes only behind a request",
+		});
+	} finally {
+		resetSettingsForTest();
+		setAgentDir(originalAgentDir);
+		restoreEnv();
 		await handle.close();
 		storage.close();
 		store.close();

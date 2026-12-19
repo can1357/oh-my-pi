@@ -43,11 +43,11 @@ export default class AuthGateway extends Command {
 		}),
 		extension: Flags.string({
 			char: "e",
-			description: "Load an extension file (serve; repeatable)",
+			description: "Load an extension file (serve/check; repeatable)",
 			multiple: true,
 		}),
 		"no-extensions": Flags.boolean({
-			description: "Disable extension discovery (serve); explicit -e paths still load",
+			description: "Disable extension discovery (serve/check); explicit -e paths still load",
 		}),
 	};
 
