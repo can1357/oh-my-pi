@@ -8,7 +8,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
@@ -19,6 +19,7 @@ import { type SlashCommand, slashCommandCapability } from "../capability/slash-c
 import { type CustomTool, toolCapability } from "../capability/tool";
 import type { LoadContext, LoadResult } from "../capability/types";
 import { legacyProviderAllowed } from "./agent-plugin-format";
+import { type ContainedPathResolution, realpathIfExists } from "./contained-path";
 import {
 	discoverRuleFromMarkdown,
 	type ClaudePluginRoot,
@@ -81,7 +82,7 @@ interface ResolvePluginDirOptions {
 }
 
 interface ResolvedMCPConfig {
-	/** On-disk config file to read, or null when servers are inline or nothing applies. */
+	/** Canonical path of the on-disk config file to read, or null when servers are inline or nothing can be read. */
 	path: string | null;
 	/** Server map declared inline in the plugin manifest, or null when the source is a file. */
 	inlineServers: Record<string, unknown> | null;
@@ -145,6 +146,30 @@ async function readMarketplaceRootManifest(root: ClaudePluginRoot): Promise<Clau
 }
 
 /**
+ * Resolve a path a plugin manifest names, without reading it. The lexical check runs
+ * first. Symlinks are then resolved, and the real target must sit under the real root.
+ * A target that does not resolve, missing or dangling, is `missing`, so nothing is read
+ * from it. Any other failure to resolve means it cannot be checked, so it is `outside`.
+ * An `ok` result carries the canonical path, which is the one to read.
+ */
+async function resolvePluginTarget(rootPath: string, targetPath: string): Promise<ContainedPathResolution> {
+	if (!pathIsWithinLexical(rootPath, targetPath)) return { status: "outside" };
+	let realTarget: string;
+	try {
+		realTarget = await fs.realpath(targetPath);
+	} catch (error) {
+		return isEnoent(error) ? { status: "missing" } : { status: "outside" };
+	}
+	const realRoot = (await realpathIfExists(rootPath)) ?? rootPath;
+	return pathIsWithinLexical(realRoot, realTarget) ? { status: "ok", realPath: realTarget } : { status: "outside" };
+}
+
+/** Whether a path a plugin names resolves to a target inside the plugin root. */
+async function isWithinPluginRoot(rootPath: string, targetPath: string): Promise<boolean> {
+	return (await resolvePluginTarget(rootPath, targetPath)).status === "ok";
+}
+
+/**
  * Resolve manifest-declared component paths within a plugin root.
  *
  * Manifest path fields may be `string` or `string[]`
@@ -188,25 +213,35 @@ async function resolvePluginDir(root: ClaudePluginRoot, options: ResolvePluginDi
 		}
 	}
 
+	const outsideFallbackWarning = `[claude-plugins] Ignoring ${options.fallback} directory outside plugin root for ${root.id}`;
 	if (configured.length === 0) {
-		return { dirs: [fallbackDir], declared: false, warnings: [] };
+		const fallback = await resolvePluginTarget(root.path, fallbackDir);
+		if (fallback.status === "outside") return { dirs: [], declared: false, warnings: [outsideFallbackWarning] };
+		return { dirs: fallback.status === "ok" ? [fallbackDir] : [], declared: false, warnings: [] };
 	}
 
 	const seen = new Set<string>();
 	const dirs: string[] = [];
 	const warnings: string[] = [];
 	if (options.includeFallback && !options.marketplaceRootManifest) {
-		seen.add(fallbackDir);
-		dirs.push(fallbackDir);
+		const fallback = await resolvePluginTarget(root.path, fallbackDir);
+		if (fallback.status === "ok") {
+			seen.add(fallbackDir);
+			dirs.push(fallbackDir);
+		} else if (fallback.status === "outside") {
+			warnings.push(outsideFallbackWarning);
+		}
 	}
 	for (const { entryPath, key } of configured) {
 		const resolved = path.resolve(root.path, entryPath);
-		if (!pathIsWithinLexical(root.path, resolved)) {
+		const target = await resolvePluginTarget(root.path, resolved);
+		if (target.status === "outside") {
 			warnings.push(
 				`[claude-plugins] Ignoring ${String(key)} path outside plugin root for ${root.id}: ${entryPath}`,
 			);
 			continue;
 		}
+		if (target.status === "missing") continue;
 		if (seen.has(resolved)) continue;
 		seen.add(resolved);
 		dirs.push(resolved);
@@ -270,6 +305,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 					providerId: PROVIDER_ID,
 					level: root.scope,
 					includeSelf: true,
+					isWithinRoot: skillPath => isWithinPluginRoot(root.path, skillPath),
 					origin: root.origin,
 					pluginName: root.plugin,
 				});
@@ -286,6 +322,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 						providerId: PROVIDER_ID,
 						level: root.scope,
 						includeSelf: true,
+						isWithinRoot: skillPath => isWithinPluginRoot(root.path, skillPath),
 						origin: root.origin,
 						pluginName: root.plugin,
 					}),
@@ -464,7 +501,7 @@ function extractServerMap(obj: Record<string, unknown>): Record<string, unknown>
  * The field may be an inline object (the server map itself) or a string path to
  * a config file within the plugin root; a path escaping the root is rejected
  * with a warning. When no manifest declares the field, `<root>/.mcp.json` is the
- * fallback source.
+ * fallback source, refused with a warning when it resolves outside the root.
  */
 async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedMCPConfig> {
 	const fallback = path.join(root.path, ".mcp.json");
@@ -500,7 +537,8 @@ async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedM
 			const configured = pointer.trim();
 			if (configured.length === 0) continue;
 			const resolved = path.resolve(root.path, configured);
-			if (!pathIsWithinLexical(root.path, resolved)) {
+			const target = await resolvePluginTarget(root.path, resolved);
+			if (target.status === "outside") {
 				return {
 					path: null,
 					inlineServers: null,
@@ -512,8 +550,20 @@ async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedM
 					],
 				};
 			}
+			if (target.status === "missing") {
+				const warning = `[claude-plugins] Missing mcpServers file declared by ${root.id}: ${resolved}`;
+				logger.warn(warning);
+				return {
+					path: null,
+					inlineServers: null,
+					sourcePath: resolved,
+					baseDir: path.dirname(resolved),
+					declared: true,
+					warnings: [warning],
+				};
+			}
 			return {
-				path: resolved,
+				path: target.realPath,
 				inlineServers: null,
 				sourcePath: resolved,
 				baseDir: path.dirname(resolved),
@@ -523,8 +573,19 @@ async function resolvePluginMCPConfig(root: ClaudePluginRoot): Promise<ResolvedM
 		}
 	}
 
+	const target = await resolvePluginTarget(root.path, fallback);
+	if (target.status === "outside") {
+		return {
+			path: null,
+			inlineServers: null,
+			sourcePath: fallback,
+			baseDir: root.path,
+			declared: false,
+			warnings: [`[claude-plugins] Ignoring .mcp.json outside plugin root for ${root.id}`],
+		};
+	}
 	return {
-		path: fallback,
+		path: target.status === "ok" ? target.realPath : null,
 		inlineServers: null,
 		sourcePath: fallback,
 		baseDir: path.dirname(fallback),
