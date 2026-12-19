@@ -1051,6 +1051,19 @@ export interface ExtensionContext {
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
+	 * Restart the interactive session exactly as `/restart` does: tear it down and relaunch omp
+	 * through the launcher with the original launch flags, resuming this session when it is on
+	 * disk. The close is claimed before the first await, so input arriving during the teardown is
+	 * refused, not dropped. Resolves only if the process was not replaced (for example the working
+	 * directory was removed or the teardown failed); rejects when the host cannot restart the
+	 * session (only interactive TUI sessions can), or when called from a tool's `execute`, a managed
+	 * async job, or an agent-loop event handler (`turn_end`, `message_end`, `agent_end`, …), where
+	 * awaiting it would deadlock teardown against that execution; a callback scheduled with
+	 * `ctx.setTimeout` restarts after the tool, job, or handler returns. Call it from a command or
+	 * shortcut handler, or from `session_start`.
+	 */
+	restart(): Promise<void>;
+	/**
 	 * Answer the open interactive plan review as if the operator picked `choice` in it.
 	 * `refine` needs non-empty `input.feedback`, which is sent as the next planning prompt.
 	 * `save` writes the plan under its default file name without the path prompt; the review
@@ -2856,6 +2869,8 @@ export interface ExtensionContextActions {
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
+	/** Restart the interactive session as `/restart` does; omitted outside the TUI. */
+	restart?: () => Promise<void>;
 	resolvePlanReview?: (
 		reviewId: string,
 		choice: PlanReviewChoice,

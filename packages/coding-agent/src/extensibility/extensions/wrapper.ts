@@ -149,18 +149,20 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		// call, so a bare `ctx.invokeTool(params)` keeps the caller's `toolCall`/provider metadata
 		// (write/edit LSP batching, computer safety acknowledgement), stops when the outer call is
 		// aborted, and still streams native progress.
-		return this.registeredTool.definition.execute(
-			toolCallId,
-			params,
-			signal,
-			onUpdate,
-			this.runner.createContext(undefined, {
-				toolName: this.registeredTool.definition.name,
-				extensionPath: this.registeredTool.extensionPath,
-				context,
+		return await this.runner.runWithRestartGuard(() =>
+			this.registeredTool.definition.execute(
+				toolCallId,
+				params,
 				signal,
 				onUpdate,
-			}),
+				this.runner.createContext(undefined, {
+					toolName: this.registeredTool.definition.name,
+					extensionPath: this.registeredTool.extensionPath,
+					context,
+					signal,
+					onUpdate,
+				}),
+			),
 		);
 	}
 }
@@ -681,10 +683,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
 			result = await this.runner.runScoped(() =>
-				withFileMutationSession(this.runner.sessionId, () => {
-					signal?.throwIfAborted();
-					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
-				}),
+				this.runner.runWithRestartGuard(() =>
+					withFileMutationSession(this.runner.sessionId, () => {
+						signal?.throwIfAborted();
+						return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					}),
+				),
 			);
 		} catch (err) {
 			executionError = toError(err);

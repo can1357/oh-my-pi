@@ -230,6 +230,22 @@ const SESSION_BEFORE_EVENTS: Record<string, true> = {
 };
 
 /**
+ * Events whose handlers run outside the agent loop and its teardown, so awaiting `ctx.restart()`
+ * in them cannot deadlock against the handler itself. Every other event is dispatched while the
+ * session awaits that handler (agent loop, tool, session transition or teardown), so a restart
+ * awaited there would wait on itself.
+ */
+const RESTART_ALLOWED_EVENTS: Record<string, true> = {
+	agent_view_changed: true,
+	credential_disabled: true,
+	link_activate: true,
+	mcp_notification: true,
+	mode_changed: true,
+	resources_discover: true,
+	session_start: true,
+};
+
+/**
  * Events whose `signal` releases the dispatch: on abort the emitter stops
  * waiting, pending handler dialogs close, and late results are dropped. Other
  * events' signals (`session_before_compact`, `session_before_tree`) are
@@ -640,6 +656,23 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
 
+/** `ctx.restart()` for hosts without a restartable interactive session: every call rejects. */
+export function unavailableRestart(): Promise<void> {
+	return Promise.reject(new Error("ctx.restart() is not available in this host."));
+}
+
+/**
+ * `ctx.restart()` inside a tool, managed job, or agent-loop event handler. Awaiting it there would
+ * deadlock: teardown waits for that execution to finish before the process is replaced.
+ */
+function restartFromAgentLoop(): Promise<void> {
+	return Promise.reject(
+		new Error(
+			"ctx.restart() cannot be awaited from a tool, managed job, or agent-loop event handler; schedule the restart after the execution returns.",
+		),
+	);
+}
+
 /** Host UI seam for attributing widgets without changing the extension's `setWidget` API. */
 export interface ExtensionHostUIContext extends ExtensionUIContext {
 	/** Set an editor widget attributed to a resolved extension entry path. */
@@ -691,6 +724,9 @@ export class ExtensionRunner {
 	#switchSessionHandler: SwitchSessionHandler = async () => ({ cancelled: false });
 	#reloadHandler: () => Promise<void> = async () => {};
 	#shutdownHandler: ShutdownHandler = () => {};
+	#restartHandler?: () => Promise<void>;
+	/** Active tool, managed-job, or agent-loop execution whose teardown would wait on its own restart. */
+	#restartExecutionScope = new AsyncLocalStorage<{ active: boolean }>();
 	#resolvePlanReviewFn: NonNullable<ExtensionContextActions["resolvePlanReview"]> = () => false;
 	#getPendingPlanReviewFn: NonNullable<ExtensionContextActions["getPendingPlanReview"]> = () => undefined;
 	#openPlanReviewFn: NonNullable<ExtensionContextActions["openPlanReview"]> = async () => false;
@@ -1077,6 +1113,7 @@ export class ExtensionRunner {
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.#shutdownHandler = contextActions.shutdown;
+		this.#restartHandler = contextActions.restart;
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
 		if (contextActions.getPendingPlanReview) this.#getPendingPlanReviewFn = contextActions.getPendingPlanReview;
 		if (contextActions.openPlanReview) this.#openPlanReviewFn = contextActions.openPlanReview;
@@ -2144,6 +2181,17 @@ export class ExtensionRunner {
 		return withActiveSettings(this.settings, fn);
 	}
 
+	/** Run a tool, event handler, or managed job with a restart guard shared by every context inside it. */
+	async runWithRestartGuard<T>(fn: () => T | Promise<T>): Promise<T> {
+		const scope = { active: true };
+		try {
+			return await this.#restartExecutionScope.run(scope, fn);
+		} finally {
+			// Detached callbacks retain the async scope, but may restart once execution has settled.
+			scope.active = false;
+		}
+	}
+
 	/**
 	 * Creates an extension context, optionally scoped to a provider request model.
 	 *
@@ -2210,6 +2258,7 @@ export class ExtensionRunner {
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
+			restart: () => this.restart(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
@@ -2257,7 +2306,10 @@ export class ExtensionRunner {
 					}
 				: undefined,
 			startLive: this.#startLiveFn,
-			startAsyncJob: jobHost ? (label, run, options) => startExtensionJob(jobHost, label, run, options) : undefined,
+			startAsyncJob: jobHost
+				? (label, run, options) =>
+						startExtensionJob(jobHost, label, job => this.runWithRestartGuard(() => run(job)), options)
+				: undefined,
 			startAgent:
 				jobHost && agentAccess
 					? (spec, run) =>
@@ -2311,6 +2363,16 @@ export class ExtensionRunner {
 	 */
 	shutdown(): void {
 		this.#shutdownHandler();
+	}
+
+	/**
+	 * Restart the interactive session, as `/restart` does. Resolves only if the process was not
+	 * replaced; rejects where the host has no restart (non-interactive modes).
+	 */
+	restart(): Promise<void> {
+		if (this.#restartExecutionScope.getStore()?.active) return restartFromAgentLoop();
+		if (!this.#restartHandler) return unavailableRestart();
+		return this.#restartHandler();
 	}
 
 	/**
@@ -2396,6 +2458,7 @@ export class ExtensionRunner {
 				raceHandlerWithTimeout(
 					async (handlerSignal, budget) => {
 						registrationScope.signal = handlerSignal;
+						const guardRestart = RESTART_ALLOWED_EVENTS[event.type] !== true;
 						let result: R | undefined;
 						try {
 							const handlerContext = createHandlerContext(
@@ -2408,9 +2471,13 @@ export class ExtensionRunner {
 									? budget
 									: undefined,
 							);
-							result = await this.#toolRegistrationScope.run(registrationScope, () =>
-								handler(event, handlerContext),
-							);
+							result = guardRestart
+								? await this.runWithRestartGuard(() =>
+										this.#toolRegistrationScope.run(registrationScope, () => handler(event, handlerContext)),
+									)
+								: await this.#toolRegistrationScope.run(registrationScope, () =>
+										handler(event, handlerContext),
+									);
 						} catch (error) {
 							handlerFailure = { error };
 						} finally {

@@ -6860,22 +6860,25 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * The teardown cuts running turns off (main and subagents) instead of stopping them, so the relaunch goes on
 	 * with them through `--restore` exactly as after a crash.
 	 * POSIX replaces the process image; the Windows launcher waits for this runtime to exit before relaunching.
+	 *
+	 * The close is claimed before the first await: `#beginClose()` runs in the turn of the call, then the working
+	 * directory is checked asynchronously and a refusal releases the claim. What arrives during the check or teardown
+	 * (a key, a guest's prompt) meets a closing session, not one that admits it and is then disposed under it.
+	 * `session.beginDispose()` still runs only inside the teardown, after its pre-dispose steps.
 	 */
 	async restart(): Promise<void> {
 		if (this.#isShuttingDown) return;
+		this.#beginClose();
 		try {
 			// Bun can return a cached process.cwd() after the directory is unlinked. Linux fails
 			// `realpath(".")`; macOS still resolves the removed path, so stat what it names.
 			await fs.stat(await fs.realpath("."));
 		} catch (error) {
+			this.#abandonClose();
 			if (!isEnoent(error)) throw error;
-			if (!this.#isShuttingDown) {
-				this.showError("Could not restart: the working directory no longer exists. Run /move <dir> first.");
-			}
+			this.showError("Could not restart: the working directory no longer exists. Run /move <dir> first.");
 			return;
 		}
-		if (this.#isShuttingDown) return;
-		this.#beginClose();
 		try {
 			await this.#teardown({ reason: postmortem.Reason.EXIT });
 		} catch (error) {

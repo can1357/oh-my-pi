@@ -46,7 +46,7 @@ import type {
 	SessionStopEvent,
 	ToolResultEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, wrapRegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import {
 	deobfuscateToolArguments,
@@ -363,6 +363,171 @@ describe("ExtensionRunner", () => {
 		expect(runner.createContext().getContextUsage()).toEqual(usage);
 		await runner.createContext().compact("preserve current task");
 		expect(compact).toHaveBeenCalledWith("preserve current task");
+	});
+
+	it("lets an extension request a restart through the host callback and waits for it", async () => {
+		const { runner, errors } = await setup({
+			"restart.ts": ext(`pi.on("session_start", async (_event, ctx) => {
+				await ctx.restart();
+				globalThis.__rec.push("returned");
+			});`),
+		});
+		const gate = Promise.withResolvers<void>();
+		const restart = vi.fn(() => gate.promise);
+		init(runner, { context: { restart }, mode: "tui" });
+		const emission = runner.emit({ type: "session_start" });
+		await nextTurn();
+		expect(restart).toHaveBeenCalledTimes(1);
+		// The handler resumes only if the host restart returned without replacing the process.
+		expect(rec).toEqual([]);
+		gate.resolve();
+		await emission;
+		expect(rec).toEqual(["returned"]);
+		expect(errors).toEqual([]);
+	});
+
+	it("refuses ctx.restart() when the host has none and forgets a previous host's on rebind", async () => {
+		const { runner, errors } = await setup({
+			"restart.ts": ext(`pi.on("session_start", async (_event, ctx) => {
+				try {
+					await ctx.restart();
+					globalThis.__rec.push("returned");
+				} catch (error) {
+					globalThis.__rec.push(error.message);
+				}
+			});`),
+		});
+		const restart = vi.fn(async () => {});
+		init(runner, { context: { restart }, mode: "tui" });
+		await runner.emit({ type: "session_start" });
+		expect(restart).toHaveBeenCalledTimes(1);
+		init(runner, { mode: "print" });
+		await runner.emit({ type: "session_start" });
+		expect(restart).toHaveBeenCalledTimes(1);
+		expect(rec).toEqual(["returned", expect.stringContaining("not available in this host")]);
+		expect(errors).toEqual([]);
+	});
+
+	it("refuses ctx.restart() from a tool execute or an agent-loop event handler", async () => {
+		const { runner, errors } = await setup({
+			"restart-agent-loop.ts": ext(`
+				pi.registerTool({
+					name: "restart_tool",
+					label: "Restart tool",
+					description: "Requests a restart",
+					parameters: pi.typebox.Type.Object({}),
+					async execute(_id, _params, _signal, _onUpdate, ctx) {
+						try { await ctx.restart(); } catch (error) { globalThis.__rec.push(error.message); }
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				});
+				pi.on("turn_end", async (_event, ctx) => {
+					try { await ctx.restart(); } catch (error) { globalThis.__rec.push(error.message); }
+				});`),
+		});
+		const restart = vi.fn(async () => {});
+		init(runner, { context: { restart }, mode: "tui" });
+		const registered = runner.getRegisteredTool("restart_tool");
+		if (!registered) throw new Error("expected registered restart tool");
+		await wrapRegisteredTool(registered, runner).execute("call", {}, undefined, undefined);
+		await runner.emit({ type: "turn_end", turnIndex: 0, message: createAssistantMessage("done"), toolResults: [] });
+		expect(restart).not.toHaveBeenCalled();
+		expect(rec).toEqual([
+			expect.stringContaining("ctx.restart() cannot be awaited"),
+			expect.stringContaining("ctx.restart() cannot be awaited"),
+		]);
+		expect(errors).toEqual([]);
+	});
+
+	it("rejects saved-context restarts without waiting for the host inside guarded executions", async () => {
+		const { runner, errors } = await setup({
+			"saved-restart-context.ts": ext(`
+				let savedCtx;
+				pi.on("session_start", (_event, ctx) => { savedCtx = ctx; });
+				pi.registerTool({
+					name: "saved_restart_tool",
+					label: "Saved restart tool",
+					description: "Requests a restart through a saved context",
+					parameters: pi.typebox.Type.Object({}),
+					async execute() {
+						try { await savedCtx.restart(); } catch (error) { globalThis.__rec.push("tool: " + error.message); }
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				});
+				pi.on("turn_end", async () => {
+					try { await savedCtx.restart(); } catch (error) { globalThis.__rec.push("turn: " + error.message); }
+				});`),
+		});
+		// A host restart that reached this callback would stay pending, just as process replacement
+		// waits for the active tool or handler. Both executions must instead settle by rejecting.
+		const restart = vi.fn(() => Promise.withResolvers<void>().promise);
+		init(runner, { context: { restart }, mode: "tui" });
+		await runner.emit({ type: "session_start" });
+		const registered = runner.getRegisteredTool("saved_restart_tool");
+		if (!registered) throw new Error("expected registered saved-context restart tool");
+		await wrapRegisteredTool(registered, runner).execute("call", {}, undefined, undefined);
+		await runner.emit({ type: "turn_end", turnIndex: 0, message: createAssistantMessage("done"), toolResults: [] });
+		expect(restart).not.toHaveBeenCalled();
+		expect(rec).toEqual([
+			expect.stringMatching(/^tool: ctx\.restart\(\) cannot be awaited/),
+			expect.stringMatching(/^turn: ctx\.restart\(\) cannot be awaited/),
+		]);
+		expect(errors).toEqual([]);
+	});
+
+	it("lifts the restart guard after a tool or agent-loop handler returns", async () => {
+		const { runner, errors } = await setup({
+			"restart-later.ts": ext(`
+				pi.registerTool({
+					name: "restart_later_tool",
+					label: "Restart later tool",
+					description: "Schedules a restart after returning",
+					parameters: pi.typebox.Type.Object({}),
+					async execute(_id, _params, _signal, _onUpdate, ctx) {
+						try { await ctx.restart(); } catch (error) { globalThis.__rec.push("tool direct: " + error.message); }
+						ctx.setTimeout(async () => {
+							try { await ctx.restart(); } catch (error) { globalThis.__rec.push("tool timer: " + error.message); }
+							finally { globalThis.__restartTimerDone?.(); }
+						}, 0);
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				});
+				pi.on("turn_end", async (_event, ctx) => {
+					try { await ctx.restart(); } catch (error) { globalThis.__rec.push("turn direct: " + error.message); }
+					ctx.setTimeout(async () => {
+						try { await ctx.restart(); } catch (error) { globalThis.__rec.push("turn timer: " + error.message); }
+						finally { globalThis.__restartTimerDone?.(); }
+					}, 0);
+				});`),
+		});
+		const timersDone = Promise.withResolvers<void>();
+		let timers = 0;
+		Reflect.set(globalThis, "__restartTimerDone", () => {
+			timers++;
+			if (timers === 2) timersDone.resolve();
+		});
+		try {
+			const restart = vi.fn(async () => {});
+			init(runner, { context: { restart }, mode: "tui" });
+			const registered = runner.getRegisteredTool("restart_later_tool");
+			if (!registered) throw new Error("expected registered restart tool");
+			await wrapRegisteredTool(registered, runner).execute("call", {}, undefined, undefined);
+			await runner.emit({
+				type: "turn_end",
+				turnIndex: 0,
+				message: createAssistantMessage("done"),
+				toolResults: [],
+			});
+			await timersDone.promise;
+			expect(restart).toHaveBeenCalledTimes(2);
+			expect(rec).toEqual([
+				expect.stringMatching(/^tool direct: ctx\.restart\(\) cannot be awaited/),
+				expect.stringMatching(/^turn direct: ctx\.restart\(\) cannot be awaited/),
+			]);
+			expect(errors).toEqual([]);
+		} finally {
+			Reflect.deleteProperty(globalThis, "__restartTimerDone");
+		}
 	});
 
 	it("does not abort a session_start handler that registers an autocomplete provider without UI", async () => {

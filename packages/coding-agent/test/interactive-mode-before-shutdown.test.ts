@@ -272,6 +272,7 @@ async function createShutdownHost() {
 		queued: 0,
 		runActive: false,
 		closed: false,
+		restarts: 0,
 		admitted: 0,
 		pendingSubmission: false,
 		settleAdmitted: undefined as (() => void) | undefined,
@@ -319,6 +320,9 @@ async function createShutdownHost() {
 			async shutdown() {
 				state.closed = true;
 			},
+			async restart() {
+				state.restarts++;
+			},
 			showError(message: string) {
 				errors.push(message);
 			},
@@ -343,6 +347,17 @@ async function flushShutdown() {
 	await Promise.resolve();
 	await Promise.resolve();
 }
+
+describe("InteractiveMode extension-requested restart", () => {
+	it("forwards ctx.restart() to the host restart", async () => {
+		const { actions, state, errors } = await createShutdownHost();
+		if (!actions.restart) throw new Error("expected restart action");
+		await actions.restart();
+		expect(state.restarts).toBe(1);
+		expect(state.closed).toBe(false);
+		expect(errors).toEqual([]);
+	});
+});
 
 describe("InteractiveMode extension-requested shutdown", () => {
 	it("an idle background request closes the initialized host without terminal input", async () => {
