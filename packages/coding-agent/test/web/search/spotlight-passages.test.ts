@@ -283,7 +283,7 @@ describe("web_search Spotlight passages", () => {
 		response = { provider: "brave", sources: [{ ...RATE_CARD, snippet: `${SNIPPET}\n`.repeat(120) }] };
 		const long = await setup({}).call("s9");
 		expect(long.result.details?.spotlight?.steps).not.toContain("passages");
-		expect(ranked.flat()).not.toContain(PASSAGES);
+		expect(long.text).toContain(`https://example.com/rate-card\n    ${HEAD}`);
 	});
 
 	it("keeps the head without the experiment, and for a call the agent did not make", async () => {

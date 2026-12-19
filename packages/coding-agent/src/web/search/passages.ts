@@ -201,11 +201,12 @@ export async function rankSnippets(
 			savedTokens: plainTokens - outTokens,
 			...coinFields,
 		};
+		if (scorer.params) spotlight.request = scorer.params;
+		// The sink and seen-line keys need the same redaction the wrapper gives the result.
+		const redact = (text: string) => (secrets ? secrets.sanitizeText(text) : text);
+		const safeShown = redact(shown);
 		try {
-			// The sink saves text as given: titles, URLs, the answer and citations pass the redaction the wrapper
-			// gives the result.
-			const redact = (text: string) => (secrets ? secrets.sanitizeText(text) : text);
-			const shownLines = new Set(redact(shown).split("\n"));
+			const shownLines = new Set(safeShown.split("\n"));
 			const lines = redact(whole).split("\n");
 			spotlight.original = {
 				url: await experiment.sink.save(lines.join("\n"), tool.name),
@@ -213,13 +214,13 @@ export async function rankSnippets(
 				start: 1,
 				heat: "",
 				kept: keptRanges(lines.map(line => shownLines.has(line))),
-				...(coins.holdout ? { shapedUrl: await experiment.sink.save(redact(shown), tool.name) } : {}),
+				...(coins.holdout ? { shapedUrl: await experiment.sink.save(safeShown, tool.name) } : {}),
 			};
 		} catch (caught) {
 			logger.debug("spotlight: original not saved", { tool: tool.name, error: String(caught) });
 		}
 		const text = coins.holdout ? plain : shown;
-		noteShown(state, text, toolCallId);
+		noteShown(state, coins.holdout ? redact(plain) : safeShown, toolCallId);
 		journalShape(experiment, toolCallId, spotlight, {
 			ms: Math.round(performance.now() - started),
 			usage: scorer.usage,
