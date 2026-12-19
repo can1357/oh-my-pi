@@ -121,8 +121,9 @@ fn success_up_to_date_short_circuit(ctx: &MinimizerCtx<'_>, cleaned: &str) -> Op
 	if ctx.program == "poetry"
 		&& matches!(ctx.subcommand, Some("install" | "lock" | "update"))
 		&& cleaned.lines().any(|line| {
-			let lower = line.trim().to_ascii_lowercase();
-			lower.starts_with("no dependencies to install or update") || lower == "no changes."
+			let line = line.trim();
+			primitives::starts_with_ignore_ascii_case(line, "no dependencies to install or update")
+				|| line.eq_ignore_ascii_case("no changes.")
 		}) {
 		return Some("ok (up to date)");
 	}
