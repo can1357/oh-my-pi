@@ -50,6 +50,7 @@
 - On X11 and Wayland, `scroll` now interprets `dx` and `dy` as pixels, matching Windows at one wheel notch per 100 pixels. Scrolls over 27,300 pixels per axis are rejected.
 - On Windows, takeover input now stops with `UserIntervened` at the user's first keystroke, click, or pointer movement and releases any held keys or buttons.
 - Stale native addon caches are now cleaned up reliably on macOS hosts running many processes.
+- Fixed restore, checkout, and patch application so a symlink is replaced instead of followed, including when a parent directory is a symlink, and discarding or merging a link no longer overwrites the file it points at ([#19315](https://github.com/can1357/oh-my-pi/pull/19315) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.6.0] - 2026-12-12
 
