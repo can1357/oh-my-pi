@@ -137,6 +137,10 @@
 - OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
 - Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
 
+### Added
+
+- Added RPC `dictation_cancel` (`RpcClient.dictationCancel()`): ends the active dictation capture without transcribing it, so no text is returned and the `dictation_end` frame is empty; it cancels a pending `dictation_start` too, succeeds as a no-op when no capture is active, and fails with an error response once a stop has already started on the capture ([#23163](https://github.com/can1357/oh-my-pi/pull/23163) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.0] - 2026-12-17
 
 ### Added
