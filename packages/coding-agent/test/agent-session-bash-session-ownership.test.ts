@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -77,12 +77,12 @@ describe("AgentSession bash session ownership", () => {
 	function createSession(
 		sessionManager: SessionManager = SessionManager.inMemory(tempDir.path()),
 		extensionRunner?: ExtensionRunner,
-		responseContent: () => readonly (string | Record<string, unknown>)[] = () => ["Done"],
+		responseContent: () => MockResponse["content"] | Promise<MockResponse["content"]> = () => ["Done"],
 		settings?: Record<string, unknown>,
 	): AgentSession {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-		const mock = createMockModel({ handler: () => ({ content: responseContent() }) });
+		const mock = createMockModel({ handler: async () => ({ content: await responseContent() }) });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [] },
@@ -546,10 +546,13 @@ describe("AgentSession bash session ownership", () => {
 		await session.waitForIdle();
 
 		const entries = sessionManager.getEntries();
-		expect(entries.find(entry => entry.type === "message" && entry.message.role === "developer")).toBeDefined();
-		const assistantTexts = entries
-			.filter(entry => entry.type === "message" && entry.message.role === "assistant")
-			.flatMap(entry => entry.message.content.filter(c => c.type === "text").map(c => c.text));
+		// The retry nudge lands in live context (developer role), and the follow-up turn recovers.
+		expect(session.agent.state.messages.some(message => message.role === "developer")).toBe(true);
+		const assistantTexts = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant"
+				? entry.message.content.filter(c => c.type === "text").map(c => (c.type === "text" ? c.text : ""))
+				: [],
+		);
 		expect(assistantTexts.join("\n")).toContain("Recovered reply");
 	});
 
@@ -586,16 +589,25 @@ describe("AgentSession bash session ownership", () => {
 		await session.waitForIdle();
 
 		const entries = sessionManager.getEntries();
-		// The steer is not swallowed: normal unexpected-stop recovery ran...
-		expect(entries.find(entry => entry.type === "message" && entry.message.role === "developer")).toBeDefined();
+		// The steer is not swallowed: no accepted-terminal-empty-stop settle ran, the wake
+		// authorization was revoked when the steer was consumed...
+		expect(
+			entries.some(
+				entry =>
+					entry.type === "custom" &&
+					(entry as { customType?: string }).customType === "accepted-terminal-empty-stop",
+			),
+		).toBe(false);
 		// ...and the human steer got a visible reply.
 		const steerEntry = entries.find(
 			entry => entry.type === "message" && entry.message.role === "user" && entry.message.steering === true,
 		);
 		expect(steerEntry).toBeDefined();
-		const assistantTexts = entries
-			.filter(entry => entry.type === "message" && entry.message.role === "assistant")
-			.flatMap(entry => entry.message.content.filter(c => c.type === "text").map(c => c.text));
+		const assistantTexts = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant"
+				? entry.message.content.filter(c => c.type === "text").map(c => (c.type === "text" ? c.text : ""))
+				: [],
+		);
 		expect(assistantTexts.join("\n")).toContain("Ack: answered the steer");
 	});
 });
