@@ -485,12 +485,53 @@ describe("provider context image budgets", () => {
 			ctx([assistant([half, half]), user([text("look"), image("AAAA")], 1)]),
 			ANTHROPIC_MODEL,
 		],
+		[
+			"Anthropic file references on a custom api that sends Anthropic Messages",
+			ctx([user([{ ...half, providerFile: { provider: "anthropic", id: "file_123" } }])]),
+			{ ...DEVIN_GEMINI_MODEL, wireApi: "anthropic-messages" },
+		],
 		["another provider", overAnthropicBudget, UMANS_MODEL],
 		["an Anthropic proxy", overAnthropicBudget, ANTHROPIC_PROXY_MODEL],
 		["another API", overAnthropicBudget, { ...ANTHROPIC_MODEL, api: "openai-responses" }],
 		["a text-only model", overAnthropicBudget, { ...ANTHROPIC_MODEL, input: ["text"] }],
 	])("charges no inline image bytes for %s", (_label, context, model) => {
 		expect(clampProviderContextImageBytes(context, model)).toBe(context);
+	});
+
+	// Devin's 32 MB body limit beside two images that fit its 24 MB image budget.
+	const RELAYED_RESPONSES = { ...DEVIN_GEMINI_MODEL, wireApi: "openai-responses" as const };
+	const twoLooks = (...before: Message[]) =>
+		ctx([...before, look("A".repeat(10_000_000), 2), look("B".repeat(8_000_000), 3)]);
+
+	it("measures tool-call arguments as the JSON strings a custom api that sends Responses puts on the wire", () => {
+		// 8 MB of quotes as an object, 16 MB once the arguments are a JSON string escaped again.
+		const call = {
+			type: "toolCall" as const,
+			id: "call-q",
+			name: "read",
+			arguments: { quotes: '"'.repeat(4_000_000) },
+		};
+		const context = twoLooks(user([text("go")]), assistant([call]));
+		expect(imageData(clampProviderContextImageBytes(context, DEVIN_GEMINI_MODEL))).toHaveLength(2);
+		expect(imageData(clampProviderContextImageBytes(context, RELAYED_RESPONSES))).toEqual(["B".repeat(8_000_000)]);
+	});
+
+	it("charges the Responses history of a custom api's own turn, recorded under its own api", () => {
+		const history = {
+			type: "openaiResponsesHistory" as const,
+			items: [
+				{ type: "message", role: "assistant", content: [{ type: "output_text", text: "x".repeat(16_000_000) }] },
+			],
+		};
+		const turn = (api: Api) =>
+			assistant([text("done")], { api, provider: "devin", model: "gemini-4-carbon", providerPayload: history });
+		// Its own turn replays the payload; one recorded under the wire api is another model's and replays none.
+		expect(imageData(clampProviderContextImageBytes(twoLooks(turn("devin-agent")), RELAYED_RESPONSES))).toEqual([
+			"B".repeat(8_000_000),
+		]);
+		expect(
+			imageData(clampProviderContextImageBytes(twoLooks(turn("openai-responses")), RELAYED_RESPONSES)),
+		).toHaveLength(2);
 	});
 
 	const frame = (fill: string) => image(fill.repeat(1_600_000));

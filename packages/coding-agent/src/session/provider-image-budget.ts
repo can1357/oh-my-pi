@@ -11,7 +11,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
+import { modelWireApi, reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
@@ -81,11 +81,11 @@ function inlineImageBytes(image: ImageContent, model: Model): number {
  * Whether `model`'s request sends a computer result's `providerMetadata.screenshot` in place of its content image.
  * The Responses wire does (`appendResponsesToolResultMessages`: a `computer_call_output`, or an assistant note quoting
  * it on a model without native computer use), except Codex without native computer use, which unrolls the result to its
- * content. Every other wire sends only the content. A custom api that sends a built-in wire ({@link Model.wireApi})
+ * content. Every other wire sends only the content. A custom api that sends a built-in wire ({@link modelWireApi})
  * sends as that wire.
  */
 function sendsComputerScreenshotMetadata(model: Model): boolean {
-	switch (model.wireApi ?? model.api) {
+	switch (modelWireApi(model)) {
 		case "openai-responses":
 		case "azure-openai-responses":
 			return true;
@@ -329,14 +329,15 @@ function measuredContent(
  * UTF-8 bytes `context` puts in the request body around its inline images. Text, tools and the system prompt ride in
  * the same body as the images; they are measured with every image's base64 emptied, so the cost follows the text
  * rather than the images. Never sent: tool-result `details` (UI-only), another provider's native payload (assistant
- * turns, compaction summaries), an assistant's Responses or Cursor history from another model, which those wires
- * replay only on the model that produced it, and inactive tool definitions anywhere but the Anthropic wire, the only
- * one that re-declares them. A same-model Responses turn goes out as its native content or as its rebuilt content,
- * never both: the larger is charged. A computer result carries its screenshot twice and sends one copy
+ * turns, compaction summaries), an assistant's Responses or Cursor history from another model (a turn records the
+ * model's own `api`, not its wire), which those wires replay only on the model that produced it, and inactive tool
+ * definitions anywhere but the Anthropic wire, the only one that re-declares them. A same-model Responses turn goes
+ * out as its native content or as its rebuilt content, never both: the larger is charged. A computer result carries
+ * its screenshot twice and sends one copy
  * (sentScreenshotBytes); where that is the metadata copy, none of its content is sent.
  */
 function otherRequestBytes(context: Context, model: Model, metadataWire: boolean): number {
-	const api = model.wireApi ?? model.api;
+	const api = modelWireApi(model);
 	const stringArguments =
 		api === "openai-responses" ||
 		api === "azure-openai-responses" ||
@@ -369,7 +370,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 		if (owner !== undefined && owner !== model.provider) return { ...message, content, providerPayload: undefined };
 		if (message.role !== "assistant") return { ...message, content };
 		if (payload.type !== "openaiResponsesHistory" && payload.type !== "cursorHistory") return { ...message, content };
-		if (message.api !== api || message.model !== model.id) {
+		if (message.api !== model.api || message.model !== model.id) {
 			return { ...message, content, providerPayload: undefined };
 		}
 		if (payload.type === "cursorHistory") return { ...message, content };
@@ -509,22 +510,21 @@ async function unreadableImageReason(image: ImageContent): Promise<string | null
 function sendsInlineImageBytes(image: ImageContent, model: Model): boolean {
 	const reference = image.providerFile;
 	if (reference) {
+		const api = modelWireApi(model);
 		switch (reference.provider) {
 			case "openai":
 				if (
 					reference.id &&
-					(model.api === "openai-responses" ||
-						model.api === "openai-codex-responses" ||
-						model.api === "azure-openai-responses")
+					(api === "openai-responses" || api === "openai-codex-responses" || api === "azure-openai-responses")
 				) {
 					return false;
 				}
 				break;
 			case "anthropic":
-				if (reference.id && model.api === "anthropic-messages") return false;
+				if (reference.id && api === "anthropic-messages") return false;
 				break;
 			case "google":
-				if (reference.uri && (model.api === "google-generative-ai" || model.api === "google-vertex")) {
+				if (reference.uri && (api === "google-generative-ai" || api === "google-vertex")) {
 					return false;
 				}
 				break;
