@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { $ } from "bun";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,6 +26,9 @@ import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
 const tempDirs: string[] = [];
 const isWindows = process.platform === "win32";
 const posixNonRoot = !isWindows && process.getuid?.() !== 0;
+
+const gitInitHelp = await $`git init -h`.quiet().nothrow().text();
+const supportsReftable = gitInitHelp.includes("--ref-format");
 
 // Identity (CI has none), verbatim line endings (Git for Windows autocrlf), and no auto
 // maintenance (its transient locks race the fs.cp fixture copies).
@@ -375,6 +379,26 @@ describe("worktree isolation helpers", () => {
 				await expect(runGit(repo, ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])).rejects.toThrow();
 			});
 		});
+	});
+});
+
+describe.skipIf(!supportsReftable)("captureDeltaPatch on a reftable repo", () => {
+	it("surfaces a committed diff that cannot be replayed instead of reporting no changes", async () => {
+		const repo = await tmp("worktree-reftable");
+		await runGit(repo, ["init", "-q", "--ref-format=reftable", "-b", "main"]);
+		await fs.appendFile(path.join(repo, ".git", "config"), REPO_CONFIG);
+		await fs.writeFile(path.join(repo, ".gitattributes"), "*.txt -text diff\n");
+		await commitFiles(repo, { "text.txt": "original\n" }, "initial");
+		const baseline = await captureBaseline(repo);
+
+		await fs.writeFile(
+			path.join(repo, "text.txt"),
+			Buffer.concat([Buffer.from("changed "), Buffer.from([0xff, 0x0a])]),
+		);
+		await runGit(repo, ["add", "--", "text.txt"]);
+		await runGit(repo, ["commit", "-q", "-m", "forced-text invalid UTF-8"]);
+
+		await expect(captureDeltaPatch(repo, baseline)).rejects.toThrow(/UTF-8/);
 	});
 });
 

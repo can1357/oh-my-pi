@@ -49,14 +49,20 @@ impl GitRepo {
 		if self.is_reftable() {
 			// Pin the `a/`/`b/` headers callers parse against `diff.noprefix` and
 			// friends.
-			let mut args = vec![
+			let mut args = Vec::new();
+			if options.binary {
+				// Leave non-ASCII path bytes visible to UTF-8 validation too.
+				// Git still quotes path delimiters and other control bytes.
+				args.extend(["-c".to_owned(), "core.quotePath=false".to_owned()]);
+			}
+			args.extend([
 				"diff".to_owned(),
 				"--no-ext-diff".to_owned(),
 				"--no-textconv".to_owned(),
 				"--no-color".to_owned(),
 				"--src-prefix=a/".to_owned(),
 				"--dst-prefix=b/".to_owned(),
-			];
+			]);
 			if options.binary {
 				args.push("--binary".to_owned());
 			}
@@ -65,6 +71,9 @@ impl GitRepo {
 			}
 			push_cli_diff_scope(self, &mut args, options)?;
 			let limit = options.max_bytes.unwrap_or(cli::OUTPUT_LIMIT_BYTES);
+			if options.binary {
+				return cli::run_sync_patch(self.root(), &args, cli::COMMAND_TIMEOUT, limit);
+			}
 			let output = cli::run_sync_capped(self.root(), &args, cli::COMMAND_TIMEOUT, limit)?
 				.into_checked(&args)?;
 			if cli::is_truncated(&output.stdout) {
@@ -2093,6 +2102,65 @@ mod tests {
 			.expect("bounded commit review");
 		assert!(shown.truncated);
 		assert_eq!(shown.bytes.len(), 8);
+	}
+
+	#[test]
+	fn reftable_binary_mode_rejects_unrepresentable_patch_bytes() {
+		let Some(dir) = reftable_fixture() else {
+			return;
+		};
+		let root = dir.path();
+		fs::write(root.join(".gitattributes"), "*.txt -text diff\n*.bin -text -diff\n")
+			.expect("set fixed diff attributes");
+		fs::write(root.join("text.txt"), b"original\n").expect("write text");
+		fs::write(root.join("blob.bin"), b"\x00\xfe\n").expect("write binary");
+		git(root, &["add", "."]);
+		git(root, &["commit", "-qm", "initial"]);
+		fs::write(root.join("text.txt"), b"changed \xff\n").expect("edit text");
+		fs::write(root.join("blob.bin"), b"\x00\xff\n").expect("edit binary");
+
+		let repo = GitRepo::require(root).expect("discover reftable");
+		let display = repo
+			.diff_text(&DiffOptions::default())
+			.expect("display patch");
+		assert!(display.contains("+changed \u{fffd}"), "{display}");
+		let options = DiffOptions { binary: true, ..DiffOptions::default() };
+		assert!(matches!(
+			repo.diff_text(&options),
+			Err(Error::Backend {
+				context: "git diff: patch is not valid UTF-8 and cannot be replayed",
+				..
+			})
+		));
+		assert!(matches!(
+			repo.diff_text(&DiffOptions { max_bytes: Some(8), ..options.clone() }),
+			Err(Error::OutputTooLarge { operation: "diffText", limit: 8 })
+		));
+		let binary = repo
+			.diff_text(&DiffOptions { files: vec!["blob.bin".into()], ..options.clone() })
+			.expect("binary blobs are encoded in a UTF-8 patch");
+		assert_eq!(binary, git(root, &["diff", "--no-ext-diff", "--binary", "--", "blob.bin"]));
+
+		fs::write(root.join("text.txt"), "changed \u{fffd}\n").expect("write valid UTF-8");
+		let patch = repo
+			.diff_text(&options)
+			.expect("valid replacement character is not data loss");
+		assert!(patch.contains("+changed \u{fffd}"), "{patch}");
+		#[cfg(unix)]
+		{
+			use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+			let path = root.join(OsStr::from_bytes(b"invalid-\xff.txt"));
+			fs::write(&path, b"added\n").expect("write non-UTF-8 path");
+			git(root, &["add", "."]);
+			assert!(matches!(
+				repo.diff_text(&DiffOptions { cached: true, ..options }),
+				Err(Error::Backend {
+					context: "git diff: patch is not valid UTF-8 and cannot be replayed",
+					..
+				})
+			));
+		}
 	}
 
 	#[test]
