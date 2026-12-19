@@ -2548,9 +2548,7 @@ export class Agent {
 			const errorModel = requestModel ?? this.#state.model ?? model;
 			const errorStatus = stoppedForAbort ? undefined : AIError.status(err);
 			const errorId = stoppedForAbort
-				? rawErrorMessage === "Request was aborted"
-					? AIError.create(AIError.Flag.Abort)
-					: AIError.classify(loopSignal.reason) || undefined
+				? AIError.classifyCallerAbort(loopSignal.reason, errorModel.api) || undefined
 				: AIError.classify(err, errorModel.api) || undefined;
 			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
 			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),

@@ -5,6 +5,7 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	agentLoopDetailed,
+	createToolScopedAbortReason,
 	resolveToolEffect,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
@@ -43,6 +44,7 @@ import {
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -519,6 +521,7 @@ describe("agentLoop with AgentMessage", () => {
 	it.each([
 		[undefined, "Request was aborted"],
 		["Interrupted by user", "Interrupted by user"],
+		[createToolScopedAbortReason("", {}, "Tool call was cancelled"), "Request was aborted"],
 	])(
 		"emits an aborted assistant message when cancellation (reason %p) precedes provider events",
 		async (reason, expected) => {
@@ -1250,6 +1253,26 @@ describe("agentLoop with AgentMessage", () => {
 			expect(assistant.content.some(block => block.type === "toolCall")).toBe(false);
 		},
 	);
+
+	it("preserves structural flags on synthesized aborts with empty-message caller errors", async () => {
+		const controller = new AbortController();
+		const streamFn = scriptedStream(stream => {
+			const partial = createAssistantMessage([call("yield", { data: { ok: true } }, "")], "toolUse");
+			stream.push({ type: "start", partial });
+			setTimeout(() => {
+				controller.abort(new AIError.StreamTimeoutError(""));
+				stream.push({ type: "done", reason: "toolUse", message: partial });
+			}, 0);
+		});
+		const { events } = await runLoop({ signal: controller.signal, streamFn });
+
+		const assistant = assistants(eventsOf(events, "message_end").map(e => e.message))[0];
+		expect(assistant.stopReason).toBe("aborted");
+		expect(assistant.errorMessage).toBe("Request was aborted");
+		expect(AIError.is(assistant.errorId, AIError.Flag.Timeout)).toBe(true);
+		expect(AIError.is(assistant.errorId, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(assistant.errorId, AIError.Flag.Abort)).toBe(false);
+	});
 	describe("steering interrupts", () => {
 		/** `echo` calls `first` and `second`, one at a time, under `steer`; `interruptible` decides whether it aborts them. */
 		async function runSteeredBatch(

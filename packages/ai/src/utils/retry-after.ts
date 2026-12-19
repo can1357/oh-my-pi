@@ -15,9 +15,15 @@ export function extractProviderRetryHint(
 
 const RETRY_AFTER_HINT = "retry-after-ms=";
 
+/**
+ * A thrown value's message text. A thrown string already is that text: quoting it would hide
+ * sentinels callers match exactly.
+ */
 export function errorMessageText(error: unknown): string {
 	if (error == null) return "";
-	return error instanceof Error ? error.message : JSON.stringify(error);
+	if (error instanceof Error) return error.message;
+	if (typeof error === "string") return error;
+	return JSON.stringify(error);
 }
 
 /** `message` without the hint {@link appendRetryAfterHint} adds at its end. */
@@ -97,12 +103,42 @@ export function getZeroRateLimitHeader(headers: HeadersLike): string | undefined
 	return undefined;
 }
 
+function readErrorField(value: object, key: string): unknown {
+	try {
+		return Reflect.get(value, key);
+	} catch {
+		return undefined;
+	}
+}
+
+function readableHeaders(value: unknown): HeadersLike {
+	try {
+		return extractHeaders(value);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Response headers on `error`, or on the nearest cause that has them. A repeated cause stops the walk.
+ * A throwing accessor is treated as absent so inspection cannot reject the caller.
+ */
 export function getHeadersFromError(error: unknown): HeadersLike {
-	if (!error || typeof error !== "object") return undefined;
-	const record = error as { headers?: unknown; response?: { headers?: unknown }; cause?: unknown };
-	const direct = extractHeaders(record.headers) ?? extractHeaders(record.response?.headers);
-	if (direct) return direct;
-	if (record.cause) return getHeadersFromError(record.cause);
+	const seen = new Set<object>();
+	let current: unknown = error;
+	while (current && typeof current === "object") {
+		if (seen.has(current)) return undefined;
+		seen.add(current);
+		let direct = readableHeaders(readErrorField(current, "headers"));
+		if (!direct) {
+			const response = readErrorField(current, "response");
+			const responseHeaders =
+				response !== null && typeof response === "object" ? readErrorField(response, "headers") : undefined;
+			direct = readableHeaders(responseHeaders);
+		}
+		if (direct) return direct;
+		current = readErrorField(current, "cause");
+	}
 	return undefined;
 }
 
