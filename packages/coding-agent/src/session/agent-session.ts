@@ -48,6 +48,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import {
 	type CompactionPreparation,
+	CompactionCancelledError,
 	type CompactionResult,
 	calculatePromptTokens,
 	collectEntriesForBranchSummary,
@@ -790,6 +791,12 @@ const sessionTransitionTurnScope = new AsyncLocalStorage<{
 	readonly turns: ReadonlyMap<object, SessionTransitionTurn>;
 	readonly body?: { readonly session: object; entered: boolean };
 }>();
+/**
+ * Marks work a user-invoked extension command of `session` does while its handler runs: what it sends is that user's
+ * new input. The store also reaches timers and promises the handler leaves behind, so the handler's end clears
+ * `running`; a later send from them is the extension's own.
+ */
+const userCommandScope = new AsyncLocalStorage<{ readonly session: object; running: boolean }>();
 
 /** A failed preparation, not a provider failure: the ordinary input can still be restored. */
 class AgentStartPolicyChangedError extends Error {
@@ -3885,7 +3892,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	enableIdleMaintenance(options: IdleMaintenanceOptions = {}): void {
 		if (this.#isDisposed || this.#idleMaintenance) return;
-		const maintenance = new IdleMaintenance(this, options);
+		// After a refused run the session starts no recap or compaction of its own until a new run ends.
+		const maintenance = new IdleMaintenance(this, {
+			...options,
+			isBlocked: () => options.isBlocked?.() === true || this.#latestRunRefused(),
+		});
 		this.#idleMaintenance = maintenance;
 		this.addDisposer(() => maintenance.dispose());
 	}
@@ -6294,8 +6305,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// and compaction-driven continuations for the rest of this prompt cycle:
 			// the executor consumed the yield as the terminal result, so a trailing
 			// empty/aborted assistant stop must NOT revive the agent loop. The
-			// `#yieldTerminationPending` sticky flag clears on the next `prompt()`.
-			if (successfulYieldMessage || this.#yieldTerminationPending) {
+			// `#yieldTerminationPending` sticky flag clears on the next `prompt()`. A refused run takes the refused
+			// route below even after a successful `yield`: its turn is recorded and nothing is compacted for it.
+			if (!refusedTurn && (successfulYieldMessage || this.#yieldTerminationPending)) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				if (successfulYieldMessage && activeGoal) {
 					maintenanceRoute(
@@ -9539,7 +9551,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		const extensionRequest = options?.extensionRequest;
+		if (extensionRequest) {
+			// After a refused run an extension's compaction waits for an explicit request, like the session's own; a
+			// command the user ran asks for it as that user while its handler runs.
+			if (!this.#userCommandRunning() && this.#latestRunRefused()) {
+				return Promise.reject(
+					new CompactionCancelledError("Compaction waits for an explicit request after a refused run."),
+				);
+			}
+			customInstructions ??= extensionRequest.instructions;
+		}
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
+	}
+
+	/** Whether the caller is a user-invoked extension command of this session whose handler still runs. */
+	#userCommandRunning(): boolean {
+		const command = userCommandScope.getStore();
+		return command !== undefined && command.session === this && command.running;
 	}
 
 	/** Cancel active context maintenance, preserving an optional source reason. */
@@ -9579,6 +9608,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// resume the session, so the resumed turn keeps its context (the threshold path
 		// compacts if still needed).
 		if (this.#runActive || this.#wakeSources()) return;
+		// A refused run's history is not compacted on the session's own initiative: only an explicit request does.
+		if (this.#latestRunRefused()) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -10687,7 +10718,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
-				const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted);
+				const command = await this.#tryExecuteExtensionCommand(
+					text,
+					options?.onPromptAdmitted,
+					this.#isExplicitInput(options),
+				);
 				if (command) {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
@@ -11828,9 +11863,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Try to execute an extension command: undefined when no command matches, else whether its handler ran or threw.
-	 * `onRouted` fires once the command is found, before its handler runs.
+	 * `onRouted` fires once the command is found, before its handler runs. A `userInvoked` command came with explicit
+	 * input: what its handler sends while it runs is that input too ({@link userCommandScope}).
 	 */
-	async #tryExecuteExtensionCommand(text: string, onRouted?: () => void): Promise<"ran" | "failed" | undefined> {
+	async #tryExecuteExtensionCommand(
+		text: string,
+		onRouted: (() => void) | undefined,
+		userInvoked: boolean,
+	): Promise<"ran" | "failed" | undefined> {
 		if (!this.#extensionRunner) return undefined;
 
 		// Parse command name and args
@@ -11844,8 +11884,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
 
+		const scope = userInvoked ? { session: this, running: true } : undefined;
 		try {
-			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
+			await this.#extensionRunner.runScoped(() =>
+				scope ? userCommandScope.run(scope, () => command.handler(args, ctx)) : command.handler(args, ctx),
+			);
 			return "ran";
 		} catch (err) {
 			// Emit error via extension runner
@@ -11855,6 +11898,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				error: callbackFailureText(err),
 			});
 			return "failed";
+		} finally {
+			if (scope) scope.running = false;
 		}
 	}
 
@@ -13091,7 +13136,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 		},
 	): Promise<boolean> {
-		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
+		// Read at the call: an extension's `pi.sendMessage` does not wait for the send, so the command that made it may
+		// have returned before the send gets past its awaits.
+		const userCommandSend = this.#userCommandRunning();
+		return this.#admitSubmission(() => this.#sendCustomMessage(message, options, userCommandSend));
 	}
 
 	/** Append a custom message to the agent context and persist it as a session entry. */
@@ -13112,13 +13160,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-			origin?: InputOrigin;
-		},
+		options:
+			| {
+					triggerTurn?: boolean;
+					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+					queueChipText?: string;
+					acceptTerminalEmptyStop?: boolean;
+					origin?: InputOrigin;
+			  }
+			| undefined,
+		userCommandSend: boolean,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -13128,9 +13179,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome);
+		if (!release) return this.#dispatchCustomMessage(message, options, outcome, userCommandSend);
 		try {
-			return await this.#dispatchCustomMessage(message, options, outcome);
+			return await this.#dispatchCustomMessage(message, options, outcome, userCommandSend);
 		} finally {
 			release(outcome.sessionClaimed);
 		}
@@ -13148,6 +13199,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
+		userCommandSend: boolean,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
@@ -13217,6 +13269,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.origin === "outside" && !normalizedAppMessage.excludeFromContext) {
 			this.#releaseQueuedMessagesForExplicitInput();
 		}
+		// After a refused run, a turn the agent or an extension asks for itself waits for the next explicit prompt as a
+		// pending next-turn message. Outside input, and what a user-invoked command sends while it runs, start a run.
+		const heldByRefusal = (): boolean =>
+			options?.origin !== "outside" && !userCommandSend && this.#refusalHolds(undefined);
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -13251,7 +13307,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (options?.deliverAs === "nextTurn") {
 			if (options?.triggerTurn) {
-				if (this.#clientBridge?.deferAgentInitiatedTurns) {
+				if (this.#clientBridge?.deferAgentInitiatedTurns || heldByRefusal()) {
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 					return false;
 				}
@@ -13297,6 +13353,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#irc.queueAside([normalizedAppMessage]);
 				return false;
 			}
+			if (heldByRefusal()) {
+				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
+				return false;
+			}
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 			});
@@ -13304,7 +13364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (options?.triggerTurn) {
-			if (this.#clientBridge?.deferAgentInitiatedTurns) {
+			if (this.#clientBridge?.deferAgentInitiatedTurns || heldByRefusal()) {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}

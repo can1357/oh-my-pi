@@ -9,6 +9,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { cfgRecapEnabled, cfgRecapIdleSeconds } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -58,6 +61,8 @@ interface FixtureHooks {
 	/** `/park` runs `parkAction` synchronously, then awaits `parkGate`. */
 	parkGate?: Promise<void>;
 	parkAction?: () => void;
+	/** Runs in the fixture's `agent_end` listener with that listener's context. */
+	onAgentEnd?: (ctx: ExtensionContext) => void;
 }
 let hooks: FixtureHooks = { signals: [] };
 
@@ -230,6 +235,13 @@ describe("AgentSession auto-compaction queue resume", () => {
 						hooks.parkAction?.();
 						if (hooks.parkGate) await hooks.parkGate;
 						hooks.signals.push("command:park");
+					},
+				});
+				pi.on("agent_end", (_event, ctx) => hooks.onAgentEnd?.(ctx));
+				// A command that compacts through its own context while it runs.
+				pi.registerCommand("compact-now", {
+					handler: async (_args, ctx) => {
+						await ctx.compact();
 					},
 				});
 			},
@@ -955,6 +967,103 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.emitExternalEvent({ type: "agent_end", messages: [yielded] });
 		await session.waitForIdle();
 		expectThresholdCompaction();
+	});
+
+	/** Ends a run on an accepted refusal, as the agent publishes it: the refused turn, then `agent_end` for the run. */
+	function emitRefusedRun(content = text(""), before: AssistantMessage[] = []): AssistantMessage {
+		const refused: AssistantMessage = {
+			...assistant(content, "error"),
+			errorMessage: "memory withdrawn before the request",
+			errorDispatchRefused: true,
+		};
+		session.agent.emitExternalEvent({ type: "message_end", message: refused });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [...before, refused] });
+		return refused;
+	}
+
+	// Failure mode: a run that yields and is then refused still compacts for the active goal, a summary model call for
+	// the run the refusal ended.
+	it("starts no threshold compaction when an active goal's yielded run ends refused", async () => {
+		activateGoal();
+		const yielded = emitYield();
+		emitRefusedRun(text(""), [yielded]);
+		await session.waitForIdle();
+		expect(hooks.signals).not.toContain("compaction:start:threshold");
+	});
+
+	// Failure mode: a run that yields and is then refused reads as a yielded run, so its refused turn is never recorded.
+	it("records the refused turn of a run that yielded before its refusal", async () => {
+		const yielded = emitYield();
+		emitRefusedRun(text(""), [yielded]);
+		await session.waitForIdle();
+		const recorded = sessionManager
+			.getBranch()
+			.filter(
+				entry =>
+					entry.type === "message" && entry.message.role === "assistant" && entry.message.errorDispatchRefused,
+			);
+		expect(recorded).toHaveLength(1);
+	});
+
+	// Failure mode: the idle timer's compaction summarizes a refused run's history, a model call the session starts on
+	// its own after the refusal.
+	it("starts no idle compaction after a refused run", async () => {
+		seedCompactableBranch();
+		emitRefusedRun();
+		await session.waitForIdle();
+		await session.runIdleCompaction();
+		expect(hooks.signals.filter(signal => signal.startsWith("compaction:start"))).toEqual([]);
+	});
+
+	// Failure mode: the idle recap of a refused run's output is a model call the session starts on its own.
+	it("starts no idle recap after a refused run", async () => {
+		cfgRecapEnabled.set(session.settings, true);
+		cfgRecapIdleSeconds.set(session.settings, 1);
+		const recap = vi.spyOn(session, "runEphemeralTurn").mockResolvedValue({ replyText: "recap" } as never);
+		session.enableIdleMaintenance();
+		emitRefusedRun(text("partial answer before the refusal"));
+		await flushEventLoop();
+		vi.advanceTimersByTime(1_000);
+		await flushEventLoop();
+		expect(recap).not.toHaveBeenCalled();
+	});
+
+	// Failure mode: an extension's `agent_end` listener compacts through its context after a refused run, a summary
+	// model call the extension starts on its own.
+	it("holds a compaction an agent_end listener asks for after a refused run", async () => {
+		seedCompactableBranch();
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		let requested: Promise<unknown> | undefined;
+		hooks.onAgentEnd = ctx => {
+			requested ??= ctx.compact().then(
+				() => "compacted",
+				(error: unknown) => error,
+			);
+		};
+		emitRefusedRun();
+		await session.waitForIdle();
+		await flushEventLoop();
+		expect(await requested).toBeInstanceOf(CompactionCancelledError);
+		expect(hooks.signals).not.toContain("before_compact:enter");
+	});
+
+	// Failure mode: holding extension compactions after a refusal also holds one a command the user ran asks for.
+	it("runs a compaction a user-invoked command asks for after a refused run", async () => {
+		seedCompactableBranch();
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		emitRefusedRun();
+		await session.waitForIdle();
+		await session.prompt("/compact-now");
+		expect(hooks.signals).toContain("before_compact:enter");
+	});
+
+	// Failure mode: the refusal hold also stops an explicit `/compact`.
+	it("runs an explicit compaction after a refused run", async () => {
+		seedCompactableBranch();
+		emitRefusedRun();
+		await session.waitForIdle();
+		await session.compact();
+		expect(hooks.signals).toContain("before_compact:enter");
 	});
 
 	it("runs active-goal threshold compaction after yield followed by a trailing empty stop", async () => {

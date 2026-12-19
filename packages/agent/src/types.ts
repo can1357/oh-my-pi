@@ -110,6 +110,12 @@ export interface AgentTurnEndContext {
 	willContinue: boolean;
 	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
 	unresolvedToolCallIds?: string[];
+	/**
+	 * The run's {@link AgentOperationOwner.canStart}: false once the run accepted a refusal or was cancelled, also while
+	 * the hook awaits. Work the hook would start for the run checks it after its awaits. Absent when the host builds
+	 * the context.
+	 */
+	canStart?: () => boolean;
 }
 
 export interface AgentPreModelCallStop {

@@ -853,7 +853,7 @@ async function emitTurnEnd(
 	config: AgentLoopConfig,
 	owner: AgentOperationOwner,
 	signal?: AbortSignal,
-	context?: Omit<AgentTurnEndContext, "message" | "toolResults">,
+	context?: Omit<AgentTurnEndContext, "message" | "toolResults" | "canStart">,
 	runHookOnAbortedMessage = false,
 ): Promise<void> {
 	owner.complete();
@@ -870,6 +870,7 @@ async function emitTurnEnd(
 		additionalMessages: [],
 		willContinue: false,
 		...context,
+		canStart: owner.canStart,
 	});
 	owner.complete();
 }

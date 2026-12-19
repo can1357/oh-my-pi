@@ -629,6 +629,12 @@ export interface CompactOptions {
 	 * skipped, so the switch does not land on a placeholder summary.
 	 */
 	readerModel?: Model;
+	/**
+	 * Internal: the extension runner sets it on every `ctx.compact()` call, carrying the instructions a string call gave.
+	 * After a refused run the session skips a compaction marked this way unless a command the user ran asks for it while
+	 * its handler runs. Explicit callers (`/compact`, RPC) leave it unset.
+	 */
+	extensionRequest?: { instructions?: string };
 }
 
 /**

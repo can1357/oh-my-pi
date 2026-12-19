@@ -43,6 +43,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -1404,6 +1405,98 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 
 		expect(calls.count).toBe(2);
 		expect(mentions(contexts[0]?.messages, NEXT_TURN)).toBe(true);
+	});
+
+	const EXTENSION_TURN = "Turn an extension asked for";
+	const extensionTurnMessage = { customType: "extension-turn", content: EXTENSION_TURN, display: false };
+
+	/** A session whose extension `setup` registers handlers; every `pi.sendMessage` lands in `sends`. */
+	async function startWithExtension(turns: Turn[], setup: ExtensionFactory) {
+		const { agent, calls } = scriptedAgent(turns);
+		const sessionManager = SessionManager.inMemory();
+		const s = start({ agent, sessionManager, extensionRunner: await realRunner(sessionManager, setup) });
+		const sends: Promise<unknown>[] = [];
+		await initializeExtensions(s, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+			trackExtensionSend: task => sends.push(task),
+		});
+		const settle = async () => {
+			await Promise.allSettled(sends);
+			await s.waitForIdle();
+		};
+		return { s, calls, settle };
+	}
+
+	// Failure mode: an extension's `agent_end` listener asks for a turn of its own after the refused run, and the idle
+	// session starts that model call; it must wait for the next explicit request, which takes it along.
+	it("holds a turn an agent_end listener asks for after the refusal until the next explicit request", async () => {
+		const contexts: Context[] = [];
+		let asked = false;
+		const { s, calls, settle } = await startWithExtension([refusedTurn, recorded(contexts, finish())], pi => {
+			pi.on("agent_end", () => {
+				if (asked) return;
+				asked = true;
+				pi.sendMessage(extensionTurnMessage, { triggerTurn: true });
+			});
+		});
+
+		await run(s, "First request");
+		await settle();
+		expect(asked).toBe(true);
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, EXTENSION_TURN)).toBe(true);
+	});
+
+	// Failure mode: holding extension turns after a refusal also holds the turn a command the user ran asks for; the
+	// command is new user input and starts a fresh run.
+	it("starts a turn a user-invoked command asks for while it runs after the refusal", async () => {
+		const contexts: Context[] = [];
+		const { s, calls, settle } = await startWithExtension([refusedTurn, recorded(contexts, finish())], pi => {
+			pi.registerCommand("relay", {
+				handler: async () => {
+					pi.sendMessage(extensionTurnMessage, { triggerTurn: true });
+				},
+			});
+		});
+
+		await run(s, "First request");
+		await s.prompt("/relay");
+		await settle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, EXTENSION_TURN)).toBe(true);
+	});
+
+	// Failure mode: a timer a user-invoked command left behind keeps the command's standing after the handler returned,
+	// so the extension's later turn starts a model call after the refusal.
+	it("holds a turn a timer asks for after the command that set it returned", async () => {
+		const contexts: Context[] = [];
+		const fired = Promise.withResolvers<void>();
+		const { s, calls, settle } = await startWithExtension([refusedTurn, recorded(contexts, finish())], pi => {
+			pi.registerCommand("later", {
+				handler: async () => {
+					// A real timer, not a fake one: what is under test is the async context it inherits from the handler.
+					setTimeout(() => {
+						pi.sendMessage(extensionTurnMessage, { triggerTurn: true });
+						fired.resolve();
+					}, 0);
+				},
+			});
+		});
+
+		await run(s, "First request");
+		await s.prompt("/later");
+		await fired.promise;
+		await settle();
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, EXTENSION_TURN)).toBe(true);
 	});
 
 	// Failure mode: with queue drains paused when the run is refused (a mode exit's teardown), nothing withholds TTSR's

@@ -3785,7 +3785,9 @@ export class SessionMaintenance {
 				ready.fail(error);
 			}
 		}
-		if (!context?.willContinue || signal?.aborted) return;
+		// The loop signal does not carry a refusal the run accepts while this hook awaits; the run's owner does.
+		const runEnded = () => signal?.aborted === true || context?.canStart?.() === false;
+		if (!context?.willContinue || runEnded()) return;
 
 		const model = this.#model;
 		const contextWindow = model?.contextWindow ?? 0;
@@ -3809,7 +3811,7 @@ export class SessionMaintenance {
 			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
 			// An abort or disposal that raced the awaited persistence barrier must
 			// not commit a boundary the interrupted turn never observed.
-			if (signal?.aborted || this.#host.isDisposed()) return;
+			if (runEnded() || this.#host.isDisposed()) return;
 			const result = await this.runAutoCompaction("threshold", false, {
 				autoContinue: false,
 				suppressContinuation: true,
@@ -3846,7 +3848,7 @@ export class SessionMaintenance {
 			const bridged = this.#claimArmedSpeculation(contextTokens);
 			if (bridged) {
 				if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
-				if (signal?.aborted || this.#host.isDisposed()) return;
+				if (runEnded() || this.#host.isDisposed()) return;
 				await this.runAutoCompaction("threshold", false, {
 					autoContinue: false,
 					suppressContinuation: true,
@@ -3867,7 +3869,7 @@ export class SessionMaintenance {
 		const persistedDeadEnd = this.#midTurnCompactionDeadEnds.has(activeMessages);
 		if (persistedDeadEnd) {
 			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
-			if (signal?.aborted || this.#host.isDisposed()) return;
+			if (runEnded() || this.#host.isDisposed()) return;
 			// A prior boundary already ran maintenance/rescue and could not reduce
 			// this turn. Re-running on every following tool boundary is wasted work
 			// while no new cut point exists. Once a later tool turn advances the
@@ -3899,6 +3901,7 @@ export class SessionMaintenance {
 		}
 
 		if (!persistedDeadEnd && !(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
+		if (runEnded()) return;
 
 		// Promote to a larger-context sibling before compacting, mirroring the
 		// pre-prompt (runPrePromptCompactionIfNeeded) and post-turn threshold
@@ -3915,6 +3918,7 @@ export class SessionMaintenance {
 			return;
 		}
 
+		if (runEnded()) return;
 		const messagesBefore = activeMessages.length;
 		const result = await this.runAutoCompaction("threshold", false, {
 			autoContinue: false,

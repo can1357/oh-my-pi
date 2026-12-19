@@ -215,6 +215,39 @@ describe("AgentSession mid-run threshold compaction", () => {
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
 	});
 
+	// Failure mode: a refusal the run accepts while its turn-end hook awaits leaves the mid-run threshold check to
+	// compact, a summary model call for the run the refusal ended.
+	it("starts no mid-run compaction for a run refused while its turn-end hook runs", async () => {
+		let refuse: ((error: unknown) => void) | undefined;
+		const { session, observedContexts } = createHarness(
+			{},
+			{
+				configureAgent: agent => {
+					const stream = agent.streamFn;
+					agent.streamFn = (streamModel, context, options) => {
+						refuse ??= options?.onDispatchRefusal;
+						return stream(streamModel, context, options);
+					};
+				},
+			},
+		);
+		const compactSpy = mockCompaction();
+		const compactionStarts: string[] = [];
+		// Session listeners hear `turn_end` once the loop has entered the turn-end hook.
+		session.subscribe(event => {
+			if (event.type === "turn_end") refuse?.(new RangeError("memory withdrawn after the tool turn"));
+			if (event.type === "auto_compaction_start") compactionStarts.push(event.reason);
+		});
+
+		await session.prompt("work on the release");
+		await session.waitForIdle();
+
+		expect(session.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+		expect(compactionStarts).toEqual([]);
+		expect(compactSpy).not.toHaveBeenCalled();
+		expect(observedContexts).toHaveLength(1);
+	});
+
 	it("continues below the mid-run threshold while message_end notifications remain pending", async () => {
 		const release = Promise.withResolvers<void>();
 		const entered = Promise.withResolvers<void>();
