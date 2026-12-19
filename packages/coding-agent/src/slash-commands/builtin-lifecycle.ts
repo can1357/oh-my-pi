@@ -65,6 +65,11 @@ async function localHandoffNotice(
 	return `Local handoff: ${file}\nReview it, then use /new in the same workspace and attach that file. No model was called; the original session is unchanged.`;
 }
 
+/** `/compact`'s ACP input hint naming `modes`; `available-commands.ts` narrows it to the modes a session can run. */
+export function compactInputHint(modes: readonly { name: string }[]): string {
+	return `[${modes.map(mode => mode.name).join("|")}] [focus]`;
+}
+
 async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	if (command.name === "handoff" && command.args.trim() === "--local") {
 		await runtime.output(
@@ -603,7 +608,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			description: mode.description,
 			usage: mode.rejectsFocus ? undefined : "[focus]",
 		})),
-		acpInputHint: `[${COMPACT_MODES.map(mode => mode.name).join("|")}] [focus]`,
+		acpInputHint: compactInputHint(COMPACT_MODES),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const usage = runtime.ctx.session.getContextUsage();

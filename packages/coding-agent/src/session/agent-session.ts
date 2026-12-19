@@ -10073,7 +10073,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether Spotlight compaction may run for this session (policy allows
+	 * Whether Spotlight compaction may run for this session (`spotlight.experiment.enabled`, policy allows
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
 	 */
 	isSpotlightCompactionAvailable(): boolean {
