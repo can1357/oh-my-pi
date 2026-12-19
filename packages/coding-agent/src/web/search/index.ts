@@ -26,7 +26,7 @@ import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
 import { truncateForPrompt } from "../../tools/approval";
-import { rankSnippets, SNIPPET_CHARS, type SnippetRankingCall } from "./passages";
+import { rankSnippets, type SnippetRankingCall } from "./passages";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -43,6 +43,7 @@ import {
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
 	getSearchProviderLabel,
 	SearchProviderError,
+	SNIPPET_CHARS,
 	type SearchFailureDetail,
 	type SearchResponse,
 	type SearchResultDetails,
@@ -143,9 +144,13 @@ function formatForLLM(
 		const age = formatAge(src.ageSeconds) || src.publishedDate;
 		const agePart = age ? ` (${age})` : "";
 		parts.push(`[${i + 1}] ${src.title}${agePart}\n    ${src.url}`);
-		const snippet = snippets?.[i] ?? truncate(src.snippet ?? "", SNIPPET_CHARS);
-		if (snippet) {
-			parts.push(`    ${snippet}`);
+		const passages = snippets?.[i];
+		if (passages) {
+			parts.push(`    ${passages}`);
+			continue;
+		}
+		if (src.snippet) {
+			parts.push(`    ${truncate(src.snippet, SNIPPET_CHARS)}`);
 		}
 	}
 
@@ -553,13 +558,22 @@ async function executeSearch(
 			const failed = failureDetails(failures);
 			const notes = [...fallbackNotes(failed, provider), ...constraintNotes];
 			const render = (snippets?: readonly (string | undefined)[]) => formatForLLM(finalResponse, notes, snippets);
-			const text =
-				(await rankSnippets(options.spotlight, toolCallId, params, finalResponse.sources, render, signal)) ??
-				render();
+			const ranked = await rankSnippets(
+				options.spotlight,
+				toolCallId,
+				params,
+				finalResponse.sources,
+				render,
+				signal,
+			);
 
 			return {
-				content: [{ type: "text" as const, text }],
-				details: failed.length > 0 ? { response: finalResponse, failures: failed } : { response: finalResponse },
+				content: [{ type: "text" as const, text: ranked?.text ?? render() }],
+				details: {
+					response: finalResponse,
+					...(failed.length > 0 ? { failures: failed } : {}),
+					...(ranked ? { spotlight: ranked.spotlight } : {}),
+				},
 			};
 		} catch (error) {
 			// Surface user-initiated cancellation immediately so the session sees

@@ -14,6 +14,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { SpotlightExperiment, type SpotlightExperimentOptions } from "@oh-my-pi/pi-coding-agent/spotlight/session";
+import { readArtifactText } from "@oh-my-pi/pi-coding-agent/spotlight/sink";
 import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
 import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -40,13 +41,23 @@ const SNIPPET = [...FILLER, TOKEN, ROW].join("\n");
 const PASSAGES = `${FILLER[0]} … T#${"y".repeat(50)} ${ROW}`;
 const HEAD = `${SNIPPET.slice(0, 239)}…`;
 const QUERY = "codex cached input credits";
+const RATE_CARD = { title: "Codex rate card", url: "https://example.com/rate-card", snippet: SNIPPET };
+/** An unspaced line whose hard break falls inside an emoji's surrogate pair. */
+const EMOJI = {
+	title: "Emoji notes",
+	url: "https://example.com/emoji",
+	snippet: `${"x".repeat(235)}😀${"y".repeat(100)}`,
+};
 const RESPONSE: SearchResponse = {
 	provider: "brave",
 	sources: [
-		{ title: "Codex rate card", url: "https://example.com/rate-card", snippet: SNIPPET },
+		RATE_CARD,
 		{ title: "Credits FAQ", url: "https://example.com/faq", snippet: "Credits renew monthly." },
+		EMOJI,
 	],
 };
+/** A UTF-16 surrogate without its pair. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /** Hides {@link SECRET} as the session's secret boundary does. */
 const secrets = {
@@ -64,6 +75,8 @@ describe("web_search Spotlight passages", () => {
 	let ranked: string[][];
 	/** Every ranking request's intent. */
 	let intents: string[];
+	/** What the search engine answers. */
+	let response: SearchResponse;
 
 	beforeEach(async () => {
 		settings = await Settings.init({ inMemory: true });
@@ -74,6 +87,7 @@ describe("web_search Spotlight passages", () => {
 		searches = 0;
 		ranked = [];
 		intents = [];
+		response = RESPONSE;
 		vi.spyOn(provider, "getSearchProvider").mockResolvedValue({
 			id: "brave",
 			label: "Engine",
@@ -82,7 +96,7 @@ describe("web_search Spotlight passages", () => {
 			isKeyless: () => false,
 			search: async () => {
 				searches++;
-				return RESPONSE;
+				return response;
 			},
 		});
 	});
@@ -127,7 +141,11 @@ describe("web_search Spotlight passages", () => {
 	}
 
 	/** The wrapped tool in a session, its experiment on when `shares` is given. */
-	function setup(shares?: SpotlightExperimentOptions, mode: "score" | "fail" | "abort" = "score") {
+	function setup(
+		shares?: SpotlightExperimentOptions,
+		mode: "score" | "fail" | "abort" = "score",
+		overrides: Partial<ToolSession> = {},
+	) {
 		const manager = SessionManager.inMemory(os.tmpdir());
 		const caller = new AbortController();
 		const session = {
@@ -139,6 +157,7 @@ describe("web_search Spotlight passages", () => {
 			authStorage,
 			modelRegistry,
 			spotlight: shares && new SpotlightExperiment(client(mode, caller), "low", manager, shares),
+			...overrides,
 		} as unknown as ToolSession;
 		const tool = wrapToolWithMetaNotice(new WebSearchTool(session));
 		/** Runs the search as the agent's call `id`, or, with `agent` false, as a call the loop did not list. */
@@ -161,11 +180,11 @@ describe("web_search Spotlight passages", () => {
 						entry.type === "custom" && entry.customType === SPOTLIGHT_ENTRY.shape,
 				)
 				.map(entry => entry.data!);
-		return { call, journal };
+		return { call, journal, manager };
 	}
 
 	it("shows a long snippet's ranked passages in place, ranking once for the query and sending no secret", async () => {
-		const { call, journal } = setup({});
+		const { call, journal, manager } = setup({});
 
 		const { text, result } = await call("s1");
 
@@ -176,6 +195,12 @@ describe("web_search Spotlight passages", () => {
 		expect(intents).toEqual([QUERY]);
 		expect(ranked[0].join("\n")).not.toMatch(/sk-live|0123456789/);
 		expect(text).not.toMatch(/sk-live|0123456789/);
+		expect(ranked[0].some(item => LONE_SURROGATE.test(item))).toBe(false);
+		expect(text).not.toMatch(LONE_SURROGATE);
+		const trace = result.details?.spotlight;
+		expect(trace).toMatchObject({ tool: "web_search", steps: ["passages"], outChars: text.length });
+		expect(trace?.holdout).toBeUndefined();
+		expect(await readArtifactText(manager, trace!.original!.url)).toContain(ROW);
 		const [entry] = journal();
 		expect(journal()).toHaveLength(1);
 		expect(entry).toMatchObject({ toolCallId: "s1", tool: "web_search", steps: ["passages"] });
@@ -204,15 +229,51 @@ describe("web_search Spotlight passages", () => {
 		expect(journal()).toEqual([]);
 	});
 
-	it("shows the head for a held-out call and journals the would-be passages", async () => {
-		const { call, journal } = setup({ holdout: 1 });
+	it("shows the head for a held-out call and traces the would-be passages", async () => {
+		const { call, journal, manager } = setup({ holdout: 1 });
 
-		const { text } = await call("s3");
+		const { text, result } = await call("s3");
 
 		expect(text).toContain(`https://example.com/rate-card\n    ${HEAD}\n`);
 		expect(text).not.toContain("10 credits");
 		expect(journal()).toEqual([expect.objectContaining({ holdout: true, steps: ["passages"] })]);
+		expect(result.details?.spotlight?.holdout).toBe(true);
+		expect(await readArtifactText(manager, result.details!.spotlight!.original!.shapedUrl!)).toContain(PASSAGES);
 		expect(ranked).toHaveLength(1);
+	});
+
+	it("keeps the heads and journals the error when ranking throws after claiming the call", async () => {
+		const { call, journal } = setup({}, "score", {
+			getCallContext: () => {
+				throw new Error("no context");
+			},
+		});
+
+		const { text, result } = await call("s6");
+
+		expect(text).toContain(`https://example.com/rate-card\n    ${HEAD}\n`);
+		expect(journal()).toEqual([expect.objectContaining({ steps: ["none"], error: "no context" })]);
+		expect(result.details?.spotlight?.steps).toEqual(["none"]);
+	});
+
+	it("ranks only within the generic shaper's short size and a bounded request, leaving the rest to it", async () => {
+		const sources = (count: number) =>
+			Array.from({ length: count }, (_, i) => ({ ...RATE_CARD, url: `https://example.com/rate-card-${i}` }));
+		response = { provider: "brave", sources: sources(11) };
+		const tight = await setup({}).call("s7");
+		expect(tight.text.length).toBeLessThanOrEqual(3_900);
+		expect(tight.text).toContain(`rate-card-10\n    … T#${"y".repeat(50)} ${ROW}`);
+		expect(tight.text).not.toContain(FILLER[0]);
+
+		response = { provider: "brave", sources: sources(14) };
+		const large = await setup({}).call("s8");
+		expect(large.result.details?.spotlight?.steps).not.toContain("passages");
+		expect(large.text).not.toContain(PASSAGES);
+
+		response = { provider: "brave", sources: [{ ...RATE_CARD, snippet: `${SNIPPET}\n`.repeat(120) }] };
+		const long = await setup({}).call("s9");
+		expect(long.result.details?.spotlight?.steps).not.toContain("passages");
+		expect(ranked.flat()).not.toContain(PASSAGES);
 	});
 
 	it("keeps the head without the experiment, and for a call the agent did not make", async () => {

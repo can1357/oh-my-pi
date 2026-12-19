@@ -142,7 +142,7 @@ const DOC_WHOLE = 6_000;
  * A result of a tool without steps of its own this short, in characters and lines, passes whole (under every size
  * the steps act on) but for runs of lines already seen that pay for their marker ({@link SHORT_SEEN_RUN}).
  */
-const SHORT_CHARS = 3_900;
+export const SHORT_CHARS = 3_900;
 const SHORT_LINES = 40;
 /**
  * Fewest tokens a changed text must save against what the agent gets without it: below this, the gap markers and

@@ -2,24 +2,22 @@
  * Spotlight passages for `web_search`: in a Spotlight experiment session, the agent's own search call shows each
  * snippet longer than {@link SNIPPET_CHARS} as its most relevant passages instead of its head. Spotlight ranks every
  * passage of the call's long snippets in one request; the score-free coin, or a ranking that does not answer, ranks
- * them by the query's words instead. A held-out call shows the plain heads, and its journal entry records the
- * would-be passages.
+ * them by the query's words instead. The call is traced and journaled like any shaped result: a held-out call shows
+ * the plain heads, and its trace keeps the would-be passages.
  */
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { logger, truncate } from "@oh-my-pi/pi-utils";
-import { shapingExperiment } from "../../spotlight";
+import { logger } from "@oh-my-pi/pi-utils";
+import { journalShape, shapingExperiment } from "../../spotlight";
 import { buildCallContext, callSummary } from "../../spotlight/context";
 import { RecordingScorer } from "../../spotlight/scorer";
-import { countTokens } from "../../spotlight/shape";
+import { countTokens, noteCall, noteShown, SHORT_CHARS, syncSeen } from "../../spotlight/shape";
 import { words } from "../../spotlight/shape/lines";
-import { SPOTLIGHT_ENTRY } from "../../spotlight/types";
 import type { ToolSession } from "../../tools";
+import { keptRanges, type SpotlightDetails } from "../../tools/details/spotlight";
 import { isAgentCall } from "../../tools/output-meta";
 import { throwIfAborted } from "../../tools/tool-errors";
 import type { SearchSource } from "./provider-types";
-
-/** Longest snippet the search result shows whole; a longer one shows its head, or its passages under Spotlight. */
-export const SNIPPET_CHARS = 240;
+import { SNIPPET_CHARS } from "./types";
 
 /** Passages one long snippet shows. */
 const PASSAGES_PER_SOURCE = 2;
@@ -30,11 +28,26 @@ const EXCERPT_CHARS = PASSAGES_PER_SOURCE * SNIPPET_CHARS;
 /** Longest passage: two of them and the three elision marks around them (`… `, ` … `, ` …`) fit {@link EXCERPT_CHARS}. */
 const PASSAGE_CHARS = (EXCERPT_CHARS - 8) / PASSAGES_PER_SOURCE;
 
+/**
+ * Most passage text one ranking request carries (about 16k tokens, past every captured multi-KB result set): a call
+ * with more is left to the generic shaping every other tool result gets, which keeps the search path's request bounded.
+ */
+const RANK_INPUT_CHARS = 64_000;
+
 /** The call a search ranks its snippets for: the tool, its session, and the agent's tool context. */
 export interface SnippetRankingCall {
 	tool: Pick<AgentTool, "name" | "customWireName">;
-	session: Pick<ToolSession, "spotlight" | "isToolActive" | "getCallContext" | "getToolCallIntent">;
+	session: Pick<
+		ToolSession,
+		"spotlight" | "isToolActive" | "getCallContext" | "getToolCallIntent" | "getContextMessages"
+	>;
 	context: AgentToolContext | undefined;
+}
+
+/** A ranked call's text, and the trace its details keep (`details.spotlight`). */
+export interface RankedSnippets {
+	text: string;
+	spotlight: SpotlightDetails;
 }
 
 /**
@@ -50,6 +63,9 @@ function snippetPassages(snippet: string): string[] {
 			if (end > PASSAGE_CHARS) {
 				const space = line.lastIndexOf(" ", PASSAGE_CHARS);
 				end = space >= PASSAGE_CHARS / 2 ? space : PASSAGE_CHARS;
+				// A hard break never splits a surrogate pair (emoji, CJK extension characters).
+				const code = line.charCodeAt(end - 1);
+				if (code >= 0xd800 && code <= 0xdbff) end--;
 			}
 			const part = line.slice(0, end);
 			line = line.slice(end).trimStart();
@@ -62,22 +78,28 @@ function snippetPassages(snippet: string): string[] {
 }
 
 /**
- * The {@link PASSAGES_PER_SOURCE} best-scored passages in snippet order (ties go to the earlier one), with `…` where
- * the snippet has text before, between, or after them.
+ * The best-scored passage, and the next best up to {@link PASSAGES_PER_SOURCE} while the text stays within `cap`
+ * (ties go to the earlier one), in snippet order with `…` where the snippet has text before, between, or after them.
+ * One passage always fits {@link SNIPPET_CHARS}.
  */
-function excerpt(passages: readonly string[], scores: readonly number[]): string {
-	const chosen = passages
-		.map((_, i) => i)
-		.sort((a, b) => scores[b] - scores[a] || a - b)
-		.slice(0, PASSAGES_PER_SOURCE)
-		.sort((a, b) => a - b);
+function excerpt(passages: readonly string[], scores: readonly number[], cap: number): string {
+	const ranked = passages.map((_, i) => i).sort((a, b) => scores[b] - scores[a] || a - b);
+	let chosen = ranked.slice(0, 1);
+	for (const next of ranked.slice(1, PASSAGES_PER_SOURCE)) {
+		const wider = [...chosen, next].sort((a, b) => a - b);
+		if (marked(passages, wider).length <= cap) chosen = wider;
+	}
+	return marked(passages, chosen);
+}
+
+/** `chosen` passages (in snippet order) joined, with `…` where the snippet has text before, between, or after them. */
+function marked(passages: readonly string[], chosen: readonly number[]): string {
 	let text = chosen[0] > 0 ? "… " : "";
 	for (const [k, i] of chosen.entries()) {
 		if (k > 0) text += i === chosen[k - 1] + 1 ? " " : " … ";
 		text += passages[i];
 	}
-	if (chosen[chosen.length - 1] < passages.length - 1) text += " …";
-	return truncate(text, EXCERPT_CHARS);
+	return chosen[chosen.length - 1] < passages.length - 1 ? `${text} …` : text;
 }
 
 /** Scores without Spotlight: the query words (`words`) each passage holds, a word fewer passages hold weighing more. */
@@ -91,13 +113,20 @@ function lexicalScores(items: readonly string[], query: string): number[] {
 }
 
 /**
- * The result text with Spotlight passages in place of the cut snippets (the plain text for a held-out call), or
- * undefined when the call is not ranked and the caller renders it as usual. Ranks only the agent's own `web_search`
- * calls in a session whose Spotlight experiment shapes `web_search`, under the gates the tool wrapper shapes results
- * under; a call it ranks is claimed, so the wrapper does not shape it again, and journals one `spotlight:shape` entry
- * (`steps: ["passages"]`). Snippets pass the session's secret redaction whole, before they are split, so neither
- * Spotlight nor the model sees a secret cut across passages. Spotlight ranks for the call's intent, else its query.
- * `format` renders the result with the given snippets in place of the cut ones. Never throws but on abort.
+ * The result text with Spotlight passages in place of the cut snippets (the plain text for a held-out call) and its
+ * trace, or undefined when the call is not ranked and the caller renders it as usual. Ranks only the agent's own
+ * `web_search` calls in a session whose Spotlight experiment shapes `web_search`, under the gates the tool wrapper
+ * shapes results under, and only results the generic shaper would pass whole: a plain result over its short size
+ * ({@link SHORT_CHARS}) or passages over {@link RANK_INPUT_CHARS} are left to that shaper. The passages grow the result
+ * by at most the room the plain one leaves under that size.
+ *
+ * A ranked call is claimed, so the wrapper does not shape it again: it notes the call and what the model was shown in
+ * the session's shaping state and journals one `spotlight:shape` entry (`steps: ["passages"]`) as shaping does, with
+ * the whole snippets saved as its original (and a held-out call's would-be text beside it); a failure after the
+ * claim keeps the plain text and journals the error. Snippets pass the session's secret redaction whole, before they
+ * are split, so neither Spotlight nor the model sees a secret cut across passages. Spotlight ranks for the call's
+ * intent, else its query. `format` renders the result with the given snippets in place of the cut ones. Never throws
+ * but on abort.
  */
 export async function rankSnippets(
 	call: SnippetRankingCall | undefined,
@@ -106,7 +135,7 @@ export async function rankSnippets(
 	sources: readonly SearchSource[],
 	format: (snippets?: readonly (string | undefined)[]) => string,
 	signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<RankedSnippets | undefined> {
 	if (!call) return undefined;
 	const { tool, session, context } = call;
 	if (!context?.spotlightShape || context.programmatic || !isAgentCall(tool, toolCallId, context)) return undefined;
@@ -118,55 +147,105 @@ export async function rankSnippets(
 		snippet && snippet.length > SNIPPET_CHARS ? snippetPassages(snippet) : [],
 	);
 	const items = passages.flat();
-	if (items.length === 0 || !experiment.claimCall(toolCallId)) return undefined;
+	const ranked = passages.filter(list => list.length > 0).length;
+	if (ranked === 0 || items.reduce((sum, item) => sum + item.length, 0) > RANK_INPUT_CHARS) return undefined;
+	const plain = format();
+	if (plain.length > SHORT_CHARS || !experiment.claimCall(toolCallId)) return undefined;
 	// Drawn only for calls with a snippet to rank, so held-out and score-free calls are random shares of those.
 	const coins = experiment.drawCoins();
 	const scorer = new RecordingScorer(experiment.client, experiment.thinking);
+	const state = experiment.shapeState;
 	const started = performance.now();
+	const coinFields = { ...(coins.holdout ? { holdout: true } : {}), ...(coins.scoreFree ? { scoreFree: true } : {}) };
 	try {
 		const args = secrets?.sanitizeArguments(params, tool.name) ?? params;
 		const source = callSummary(tool.name, args);
 		const called =
 			session.getCallContext?.(toolCallId, source) ??
 			buildCallContext([], toolCallId, source, session.getToolCallIntent?.(toolCallId));
+		const messages = session.getContextMessages?.();
+		if (messages) syncSeen(state, messages);
+		noteCall(state, called, tool.name, source, toolCallId);
 		const ctx = called.intent.trim() ? called : { ...called, intent: String(args.query) };
 		const scored = coins.scoreFree ? null : await scorer.score(items, ctx, signal);
 		// The client reports a cancelled request as a transport failure: a cancelled call is not a fallback.
 		throwIfAborted(signal);
 		const scores = scored ?? lexicalScores(items, `${String(args.query)} ${called.intent}`);
+		// Each source's share of the room under the short size; one passage never grows past its head.
+		const cap = Math.min(EXCERPT_CHARS, SNIPPET_CHARS + Math.floor((SHORT_CHARS - plain.length) / ranked));
 		let at = 0;
 		const excerpts = passages.map(list => {
 			if (list.length === 0) return undefined;
 			at += list.length;
-			return excerpt(list, scores.slice(at - list.length, at));
+			return excerpt(list, scores.slice(at - list.length, at), cap);
 		});
-		const plain = format();
 		const shown = format(excerpts);
 		const whole = format(snippets);
-		experiment.log(SPOTLIGHT_ENTRY.shape, {
-			toolCallId,
+		const plainTokens = countTokens(plain);
+		const outTokens = countTokens(shown);
+		const spotlight: SpotlightDetails = {
 			tool: tool.name,
 			steps: ["passages"],
 			inChars: whole.length,
 			outChars: shown.length,
 			inTokens: countTokens(whole),
-			outTokens: countTokens(shown),
+			outTokens,
+			plainChars: plain.length,
+			plainTokens,
+			savedTokens: plainTokens - outTokens,
+			...coinFields,
+		};
+		try {
+			const shownLines = new Set(shown.split("\n"));
+			const lines = whole.split("\n");
+			spotlight.original = {
+				url: await experiment.sink.save(whole, tool.name),
+				lines: lines.length,
+				start: 1,
+				heat: "",
+				kept: keptRanges(lines.map(line => shownLines.has(line))),
+				...(coins.holdout ? { shapedUrl: await experiment.sink.save(shown, tool.name) } : {}),
+			};
+		} catch (caught) {
+			logger.debug("spotlight: original not saved", { tool: tool.name, error: String(caught) });
+		}
+		const text = coins.holdout ? plain : shown;
+		noteShown(state, text, toolCallId);
+		journalShape(experiment, toolCallId, spotlight, {
 			ms: Math.round(performance.now() - started),
-			spotlight: { ...scorer.usage, costUsd: Number(scorer.usage.costUsd.toFixed(8)) },
+			usage: scorer.usage,
 			stats: {
-				sources: excerpts.filter(text => text !== undefined).length,
+				sources: ranked,
 				passages: items.length,
 				...(scored === null && !coins.scoreFree ? { fallbacks: 1 } : {}),
 			},
-			plainChars: plain.length,
-			plainTokens: countTokens(plain),
-			...(coins.holdout ? { holdout: true } : {}),
-			...(coins.scoreFree ? { scoreFree: true } : {}),
+			errors: [],
 		});
-		return coins.holdout ? plain : shown;
+		return { text, spotlight };
 	} catch (error) {
 		throwIfAborted(signal);
-		logger.warn("spotlight: ranking search snippets failed; keeping their heads", { error: String(error) });
-		return undefined;
+		const message = error instanceof Error ? error.message : String(error);
+		logger.warn("spotlight: ranking search snippets failed; keeping their heads", { error: message });
+		const tokens = countTokens(plain);
+		const spotlight: SpotlightDetails = {
+			tool: tool.name,
+			steps: ["none"],
+			inChars: plain.length,
+			outChars: plain.length,
+			inTokens: tokens,
+			outTokens: tokens,
+			plainChars: plain.length,
+			plainTokens: tokens,
+			savedTokens: 0,
+			// Nothing was cut, so nothing was held out.
+			...(coins.scoreFree ? { scoreFree: true } : {}),
+		};
+		journalShape(experiment, toolCallId, spotlight, {
+			ms: Math.round(performance.now() - started),
+			usage: scorer.usage,
+			stats: {},
+			errors: [message],
+		});
+		return { text: plain, spotlight };
 	}
 }
