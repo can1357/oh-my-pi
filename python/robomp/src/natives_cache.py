@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from robomp.fs_safety import pinned_directory
+
 log = logging.getLogger(__name__)
 
 
@@ -154,31 +156,6 @@ def _repo_slug(repo: str) -> str:
     return repo.replace("/", "__")
 
 
-@contextmanager
-def _directory(path: Path, *, create: bool = False, owner: tuple[int, int] | None = None) -> Generator[int]:
-    """Pin every directory component without following symbolic links."""
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in path.absolute().parts[1:]:
-            try:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                if owner is not None:
-                    os.fchown(child, *owner)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _copy_file(
     src_dir: int, dst_dir: int, name: str, *, expected_uid: int | None = None, owner: tuple[int, int] | None = None
 ) -> None:
@@ -265,10 +242,12 @@ class NativesCache:
         max_entries_per_repo: int = 8,
         max_bytes: int = 4 * 1024**3,
     ) -> None:
-        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        # Operator-configured, so resolved once; `pinned_directory` pins the cache's
+        # entries from this root.
+        self.root = Path(os.path.realpath(root))
         self.max_entries_per_repo = max(1, max_entries_per_repo)
         self.max_bytes = max(0, max_bytes)
-        root.mkdir(parents=True, exist_ok=True)
 
     # ---- layout helpers ----
     def repo_root(self, repo: str) -> Path:
@@ -303,7 +282,7 @@ class NativesCache:
         try:
             lines = (seed_dir / "trees.txt").read_text(encoding="utf-8").splitlines()
             key = _key_from_lines(lines, target_triple())
-            return self.capture("_image-seed", key, seed_dir, expected_uid=os.geteuid())
+            return self.capture("_image-seed", key, seed_dir, trusted_root=seed_dir, expected_uid=os.geteuid())
         except (OSError, ValueError, RuntimeError):
             log.exception("natives_cache image seed import failed")
             return None
@@ -315,14 +294,22 @@ class NativesCache:
         key: str,
         native_dir: Path,
         *,
+        trusted_root: Path,
         owner: tuple[int, int] | None = None,
     ) -> CacheHit | None:
-        """Copy cached artifacts into independent workspace inodes."""
+        """Copy cached artifacts into independent workspace inodes.
+
+        ``native_dir`` lies below ``trusted_root``, a directory no slot can
+        change (the configured workspace root); see `pinned_directory`.
+        """
         entry = self.lookup(repo, key)
         if entry is None:
             return None
         copied: list[Path] = []
-        with _directory(entry) as source, _directory(native_dir, create=True, owner=owner) as dest:
+        with (
+            pinned_directory(entry, root=self.root) as source,
+            pinned_directory(native_dir, root=trusted_root, create=True, owner=owner) as dest,
+        ):
             if owner is not None:
                 os.fchown(dest, *owner)
             names = sorted(name for name in os.listdir(source) if fnmatch.fnmatchcase(name, _CACHED_NODE_GLOB))
@@ -338,12 +325,16 @@ class NativesCache:
         key: str,
         native_dir: Path,
         *,
+        trusted_root: Path,
         source_workspace: str | None = None,
         commit: str | None = None,
         expected_uid: int | None = None,
     ) -> Path | None:
         """Atomically capture ``native_dir`` contents under ``key``.
 
+        ``native_dir`` lies below ``trusted_root``, a directory no slot can
+        change (the configured workspace root, or the image seed dir); see
+        `pinned_directory`.
         Returns the final cache directory on store, ``None`` if there was
         nothing to capture or if another worker already populated the same
         key (idempotent under flock).
@@ -351,7 +342,7 @@ class NativesCache:
         if expected_uid is None:
             expected_uid = os.geteuid()
         try:
-            with _directory(native_dir) as source:
+            with pinned_directory(native_dir, root=trusted_root) as source:
                 node_names = sorted(name for name in os.listdir(source) if fnmatch.fnmatchcase(name, _CACHED_NODE_GLOB))
                 if not node_names or any(name not in os.listdir(source) for name in _CACHED_COMPANION_FILES):
                     return None
@@ -368,7 +359,7 @@ class NativesCache:
                         shutil.rmtree(staging, ignore_errors=True)
                     staging.mkdir(parents=True)
                     try:
-                        with _directory(staging) as dest:
+                        with pinned_directory(staging, root=self.root) as dest:
                             for name in (*node_names, *_CACHED_COMPANION_FILES):
                                 _copy_file(source, dest, name, expected_uid=expected_uid)
                         manifest = {

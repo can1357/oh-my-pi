@@ -394,7 +394,14 @@ def test_natives_cache_shares_artifacts_across_slot_workspaces(
 
     key = natives_compute_key(ws1.repo_dir, target="linux-arm64")
     native_dir1 = ws1.repo_dir / "packages" / "natives" / "native"
-    stored = natives_cache.capture(_REPO, key, native_dir1, source_workspace=ws1.workspace_key, expected_uid=_SLOT_ONE)
+    stored = natives_cache.capture(
+        _REPO,
+        key,
+        native_dir1,
+        trusted_root=ws1.root.parent,
+        source_workspace=ws1.workspace_key,
+        expected_uid=_SLOT_ONE,
+    )
     assert stored is not None
     cached_node = stored / "pi_natives.linux-arm64.node"
     cached_companion = stored / "index.d.ts"
@@ -464,5 +471,12 @@ def test_natives_cache_shares_artifacts_across_slot_workspaces(
 
     # --- Recapture from ws2 (different key now — but same key here since
     #     tree didn't change) is idempotent under the flock. ---
-    again = natives_cache.capture(_REPO, key, native_dir2, source_workspace=ws2.workspace_key, expected_uid=_SLOT_TWO)
+    again = natives_cache.capture(
+        _REPO,
+        key,
+        native_dir2,
+        trusted_root=ws2.root.parent,
+        source_workspace=ws2.workspace_key,
+        expected_uid=_SLOT_TWO,
+    )
     assert again is not None and again == stored, "second capture must reuse the same entry"
