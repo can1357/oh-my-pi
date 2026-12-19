@@ -1,48 +1,24 @@
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import type { TodoItem, TodoPhase } from "../../tools/details/todo";
+import type { TodoPhase } from "../../tools/details/todo";
 import {
-	applyOpsToPhases,
 	getLatestTodoPhasesFromEntries,
 	markdownToPhases,
 	phasesToMarkdown,
 	resolveTodoMarkdownPath,
 } from "../../tools/todo";
+import {
+	applyTodoMutation,
+	applyTodoStart,
+	commitTodoUserEdit,
+	findPhaseFuzzy,
+	tokenize,
+	type TodoCommandOutcome,
+	type TodoMutationVerb,
+	type TodoUserEditHost,
+	type TodoUserEditVerb,
+} from "../../tools/todo-command";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 import { commandConsumed, parseSubcommand, usage } from "./parse";
-
-type TodoMutationVerb = "done" | "drop" | "rm";
-
-interface TodoTaskMatch {
-	task: TodoItem;
-	phase: TodoPhase;
-}
-
-export function tokenize(input: string): string[] {
-	const tokens: string[] = [];
-	let current = "";
-	let inQuote = false;
-	for (let index = 0; index < input.length; index++) {
-		const ch = input[index];
-		if (ch === "\\" && index + 1 < input.length) {
-			current += input[++index];
-			continue;
-		}
-		if (ch === '"') {
-			inQuote = !inQuote;
-			continue;
-		}
-		if (!inQuote && /\s/.test(ch)) {
-			if (current) {
-				tokens.push(current);
-				current = "";
-			}
-			continue;
-		}
-		current += ch;
-	}
-	if (current) tokens.push(current);
-	return tokens;
-}
 
 export function titleCaseWords(text: string): string {
 	return text
@@ -59,29 +35,27 @@ export function titleCaseSentence(text: string): string {
 	return trimmed[0].toUpperCase() + trimmed.slice(1);
 }
 
-export function findPhaseFuzzy(phases: TodoPhase[], query: string): TodoPhase | undefined {
-	const normalizedQuery = query.trim().toLowerCase();
-	if (!normalizedQuery) return undefined;
-	const exact = phases.find(phase => phase.name.toLowerCase() === normalizedQuery);
-	if (exact) return exact;
-	const prefixMatches = phases.filter(phase => phase.name.toLowerCase().startsWith(normalizedQuery));
-	if (prefixMatches.length === 1) return prefixMatches[0];
-	const substringMatches = phases.filter(phase => phase.name.toLowerCase().includes(normalizedQuery));
-	if (substringMatches.length === 1) return substringMatches[0];
-	return undefined;
+function todoEditHost(runtime: SlashCommandRuntime): TodoUserEditHost {
+	return {
+		commitTodoPhases: phases => runtime.session.commitTodoPhases(phases),
+		appendMessage: message => {
+			runtime.session.agent.appendMessage(message);
+			runtime.sessionManager.appendMessage(message);
+		},
+	};
 }
 
-export function findTaskFuzzy(phases: TodoPhase[], query: string): TodoTaskMatch | undefined {
-	const normalizedQuery = query.trim().toLowerCase();
-	if (!normalizedQuery) return undefined;
-	const all = phases.flatMap(phase => phase.tasks.map(task => ({ task, phase })));
-	const exact = all.find(match => match.task.content.toLowerCase() === normalizedQuery);
-	if (exact) return exact;
-	const matches = all.filter(match => match.task.content.toLowerCase().includes(normalizedQuery));
-	if (matches.length === 1) return matches[0];
-	const active = matches.filter(match => match.task.status === "in_progress" || match.task.status === "pending");
-	if (active.length === 1) return active[0];
-	return undefined;
+function commitTodos(runtime: SlashCommandRuntime, phases: TodoPhase[], verb: TodoUserEditVerb, detail?: string): void {
+	commitTodoUserEdit(todoEditHost(runtime), phases, verb, detail ? { detail } : undefined);
+}
+
+async function presentTodoOutcome(
+	outcome: TodoCommandOutcome,
+	runtime: SlashCommandRuntime,
+): Promise<SlashCommandResult> {
+	if (!outcome.ok) return usage(outcome.error, runtime);
+	await runtime.output(outcome.status);
+	return commandConsumed();
 }
 
 function currentPhases(runtime: SlashCommandRuntime): TodoPhase[] {
@@ -105,11 +79,18 @@ const TODO_HELP_TEXT = [
 	"  /todo rm     [<task|phase>]        Remove task/phase/all",
 ].join("\n");
 
+async function handleTodoCopyCommand(runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const phases = currentPhases(runtime);
+	const markdown = phases.length === 0 ? "" : phasesToMarkdown(phases).trimEnd();
+	await runtime.output(`Copy not available in ACP mode; printing instead:\n\n${markdown || "No todos."}`);
+	return commandConsumed();
+}
+
 async function handleTodoExportCommand(restArgs: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const phases = currentPhases(runtime);
 	if (phases.length === 0) {
 		await runtime.output("No todos to export.");
-		return;
+		return commandConsumed();
 	}
 	let target: string;
 	try {
@@ -119,6 +100,7 @@ async function handleTodoExportCommand(restArgs: string, runtime: SlashCommandRu
 		return usage(`Failed to write todos: ${errorMessage(err)}`, runtime);
 	}
 	await runtime.output(`Wrote todos to ${target}`);
+	return commandConsumed();
 }
 
 async function handleTodoImportCommand(restArgs: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
@@ -132,106 +114,82 @@ async function handleTodoImportCommand(restArgs: string, runtime: SlashCommandRu
 	}
 	const { phases, errors } = markdownToPhases(content);
 	if (errors.length > 0) return usage(`Could not parse ${target}:\n  ${errors.join("\n  ")}`, runtime);
-	runtime.session.commitTodoPhases(phases);
+	commitTodos(runtime, phases, "import", target);
 	const taskCount = phases.reduce((sum, phase) => sum + phase.tasks.length, 0);
 	await runtime.output(`Imported ${phases.length} phase(s), ${taskCount} task(s) from ${target}.`);
+	return commandConsumed();
 }
 
 async function handleTodoAppendCommand(restArgs: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const tokens = tokenize(restArgs);
 	if (tokens.length === 0) return usage("Usage: /todo append [<phase>] <task...>", runtime);
+
+	const current = currentPhases(runtime);
 	const phaseName = tokens.length === 1 ? undefined : tokens[0];
-	const content = titleCaseSentence(tokens.length === 1 ? tokens[0]! : tokens.slice(1).join(" "));
-	const next = currentPhases(runtime).map(phase => ({ ...phase, tasks: phase.tasks.slice() }));
-	let targetPhase = phaseName ? findPhaseFuzzy(next, phaseName) : next.at(-1);
-	if (!targetPhase) {
-		targetPhase = { name: phaseName ? titleCaseWords(phaseName) : "Todos", tasks: [] };
+	const content = tokens.length === 1 ? tokens[0]! : tokens.slice(1).join(" ");
+	const next = current.map(phase => ({ ...phase, tasks: phase.tasks.slice() }));
+	let targetPhase: TodoPhase;
+
+	if (phaseName) {
+		const existing = findPhaseFuzzy(next, phaseName);
+		targetPhase = existing ?? { name: titleCaseWords(phaseName), tasks: [] };
+		if (!existing) next.push(targetPhase);
+	} else if (next.length > 0) {
+		targetPhase = next[next.length - 1]!;
+	} else {
+		targetPhase = { name: "Todos", tasks: [] };
 		next.push(targetPhase);
 	}
-	targetPhase.tasks.push({ content, status: "pending" });
-	runtime.session.commitTodoPhases(next);
-	await runtime.output(`Appended to ${targetPhase.name}: ${content}`);
+
+	const finalContent = titleCaseSentence(content);
+	targetPhase.tasks.push({ content: finalContent, status: "pending" });
+	commitTodos(runtime, next, "append", `→ ${targetPhase.name}`);
+	await runtime.output(`Appended to ${targetPhase.name}: ${finalContent}`);
+	return commandConsumed();
 }
 
 async function handleTodoStartCommand(restArgs: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	if (!restArgs) return usage("Usage: /todo start <task>", runtime);
-	const current = currentPhases(runtime);
-	const hit = findTaskFuzzy(current, tokenize(restArgs).join(" ") || restArgs);
-	if (!hit) return usage(`No task matched "${restArgs}". Use /todo to list current tasks.`, runtime);
-	runtime.session.commitTodoPhases(applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]).phases);
-	await runtime.output(`Started: ${hit.task.content}`);
+	return presentTodoOutcome(applyTodoStart(todoEditHost(runtime), currentPhases(runtime), restArgs), runtime);
 }
-
-const MUTATION_LABELS: Record<TodoMutationVerb, { all: string; task: string; phase: (name: string) => string }> = {
-	done: {
-		all: "Marked all tasks completed.",
-		task: "Marked completed",
-		phase: name => `Marked phase ${name} completed.`,
-	},
-	drop: {
-		all: "Marked all tasks abandoned.",
-		task: "Marked abandoned",
-		phase: name => `Marked phase ${name} abandoned.`,
-	},
-	rm: { all: "Cleared all todos.", task: "Removed", phase: name => `Removed phase: ${name}` },
-};
 
 async function handleTodoMutationCommand(
 	verb: TodoMutationVerb,
 	restArgs: string,
 	runtime: SlashCommandRuntime,
 ): Promise<SlashCommandResult> {
-	const current = currentPhases(runtime);
-	const labels = MUTATION_LABELS[verb];
-	const target = restArgs.trim();
-	const commit = async (phases: TodoPhase[], message: string): Promise<undefined> => {
-		runtime.session.commitTodoPhases(phases);
-		await runtime.output(message);
-	};
-	if (!target) {
-		return commit(verb === "rm" ? [] : applyOpsToPhases(current, [{ op: verb }]).phases, labels.all);
-	}
-	const taskHit = findTaskFuzzy(current, target);
-	if (taskHit) {
-		const { phases } = applyOpsToPhases(current, [{ op: verb, task: taskHit.task.content }]);
-		return commit(phases, `${labels.task}: ${taskHit.task.content}`);
-	}
-	const phaseHit = findPhaseFuzzy(current, target);
-	if (phaseHit) {
-		const { phases } = applyOpsToPhases(current, [{ op: verb, phase: phaseHit.name }]);
-		return commit(phases, labels.phase(phaseHit.name));
-	}
-	return usage(`No task or phase matched "${target}".`, runtime);
+	return presentTodoOutcome(applyTodoMutation(todoEditHost(runtime), currentPhases(runtime), verb, restArgs), runtime);
 }
 
-async function dispatchTodo(trimmed: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+/** ACP/text-mode `/todo` handler. Shared by both dispatchers via the spec. */
+export async function handleTodoAcp(
+	command: ParsedSlashCommand,
+	runtime: SlashCommandRuntime,
+): Promise<SlashCommandResult> {
+	const trimmed = command.args.trim();
 	if (!trimmed) {
 		const phases = currentPhases(runtime);
 		await runtime.output(
 			phases.length === 0 ? "No todos. Use /todo append <task> to start one." : phasesToMarkdown(phases).trimEnd(),
 		);
-		return;
+		return commandConsumed();
 	}
+
 	const { verb, rest } = parseSubcommand(trimmed);
 	switch (verb) {
-		case "copy": {
-			const phases = currentPhases(runtime);
-			const markdown = phases.length === 0 ? "" : phasesToMarkdown(phases).trimEnd();
-			await runtime.output(`Copy not available in ACP mode; printing instead:\n\n${markdown || "No todos."}`);
-			return;
-		}
+		case "copy":
+			return await handleTodoCopyCommand(runtime);
 		case "export":
-			return handleTodoExportCommand(rest, runtime);
+			return await handleTodoExportCommand(rest, runtime);
 		case "import":
-			return handleTodoImportCommand(rest, runtime);
+			return await handleTodoImportCommand(rest, runtime);
 		case "append":
-			return handleTodoAppendCommand(rest, runtime);
+			return await handleTodoAppendCommand(rest, runtime);
 		case "start":
-			return handleTodoStartCommand(rest, runtime);
+			return await handleTodoStartCommand(rest, runtime);
 		case "done":
 		case "drop":
 		case "rm":
-			return handleTodoMutationCommand(verb, rest, runtime);
+			return await handleTodoMutationCommand(verb, rest, runtime);
 		case "edit":
 			return usage(
 				"/todo edit requires the TUI editor; use /todo export then /todo import for non-interactive edits.",
@@ -243,16 +201,8 @@ async function dispatchTodo(trimmed: string, runtime: SlashCommandRuntime): Prom
 		case "help":
 		case "?":
 			await runtime.output(TODO_HELP_TEXT);
-			return;
+			return commandConsumed();
 		default:
 			return usage("Unknown /todo subcommand. Use append, start, done, drop, rm, copy, export, import.", runtime);
 	}
-}
-
-/** ACP/text-mode `/todo` handler. Shared by both dispatchers via the spec. */
-export async function handleTodoAcp(
-	command: ParsedSlashCommand,
-	runtime: SlashCommandRuntime,
-): Promise<SlashCommandResult> {
-	return (await dispatchTodo(command.args.trim(), runtime)) ?? commandConsumed();
 }

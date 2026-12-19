@@ -12,6 +12,8 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { renderAdvisorDeltaChunks } from "@oh-my-pi/pi-coding-agent/advisor/delta-split";
 import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
+import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
+import { applyTodoMutation } from "@oh-my-pi/pi-coding-agent/tools/todo-command";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
 /** An assistant tool call and its paired result; `result` overrides result fields (isError, details). */
@@ -280,5 +282,48 @@ describe("shortening label (#12777)", () => {
 		const text = (chunks ?? []).map(chunk => (chunk as { content: { text: string }[] }).content[0].text).join("\n");
 		expect(text).toContain(`Tool result (${ELIDED_HERE}):\n`);
 		expect(text).toMatch(/\[…\d+ln elided…\]/);
+	});
+
+	it("keeps hidden todo user-edit snapshots in advisor and history transcripts", () => {
+		const appended: AgentMessage[] = [];
+		const phases = [
+			{
+				id: "phase-1",
+				name: "Work",
+				tasks: [
+					{ id: "task-1", content: "First long checklist item to mark complete", status: "in_progress" as const },
+					{
+						id: "task-2",
+						content: "Second checklist item that remains pending after the edit",
+						status: "pending" as const,
+					},
+				],
+			},
+		];
+		const outcome = applyTodoMutation(
+			{
+				commitTodoPhases: () => {},
+				appendMessage: message => appended.push(message),
+			},
+			phases,
+			"done",
+			"First long checklist item to mark complete",
+		);
+		expect(outcome.ok).toBe(true);
+		expect(appended).toHaveLength(2);
+		expect(appended[1]).toMatchObject({ role: "custom", display: false });
+
+		const chunks = renderAdvisorDeltaChunks(appended, {
+			wip: false,
+			includeThinking: false,
+			advisorRegexSecretValues: new Set(),
+		});
+		const advisorText = (chunks ?? [])
+			.filter(chunk => chunk.role === "user")
+			.map(chunk => textContent(chunk.content, "\n"))
+			.join("\n");
+		expect(advisorText).toContain("Todo edit: /todo done First long checklist item to mark complete");
+		expect(advisorText).toContain("Second checklist item that remains pending after the edit");
+		expect(advisorText).toContain("**user**:");
 	});
 });

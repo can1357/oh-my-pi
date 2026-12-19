@@ -59,6 +59,9 @@ export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 /** Custom message carrying a coding request delegated by the live voice model. */
 export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
 
+/** Hidden custom message carrying user/file-sourced todo edit names and checklist at user precedence. */
+export const TODO_USER_EDIT_DATA_MESSAGE_TYPE = "todo-user-edit-data";
+
 /** One finished turn of a live voice conversation; `assistant` is what the voice model said aloud. */
 export interface LiveTurn {
 	role: "user" | "assistant";
