@@ -1026,7 +1026,12 @@ export class TurnRecovery {
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			suppressContinuation?: boolean;
+		},
 	): Promise<RecoveryCompactionResult> {
 		return this.#runRecoveryCompactionWithRollback(reason, message, options);
 	}
@@ -1826,7 +1831,12 @@ export class TurnRecovery {
 	async #runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		assistantMessage: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: {
+			autoContinue: boolean;
+			triggerContextTokens?: number;
+			excludeMediaMethods?: boolean;
+			suppressContinuation?: boolean;
+		},
 	): Promise<RecoveryCompactionResult> {
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		await this.dropPersistedAssistantTurn(assistantMessage);
@@ -1835,6 +1845,7 @@ export class TurnRecovery {
 			triggerContextTokens: options.triggerContextTokens,
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
+			suppressContinuation: options.suppressContinuation,
 		});
 		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
@@ -1989,6 +2000,7 @@ export class TurnRecovery {
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
+			errorRequiresCompaction: message.errorRequiresCompaction,
 		});
 		message.errorId = id;
 		return id;
@@ -3078,6 +3090,7 @@ export class TurnRecovery {
 	 * compaction cannot help but a different model can.
 	 */
 	#overflowTextContradictedByFit(message: AssistantMessage, model: Model, contextWindow: number): boolean {
+		if (message.errorRequiresCompaction === true) return false;
 		if (contextWindow <= 0) return false;
 		if (AIError.isUsageBackedContextOverflow(message, contextWindow)) return false;
 		// Judge the text alone: a provider that attached the overflow flag itself keeps compaction.

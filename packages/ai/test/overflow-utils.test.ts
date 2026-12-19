@@ -25,6 +25,16 @@ function createErrorMessage(errorMessage: string): AssistantMessage {
 }
 
 describe("context overflow evidence", () => {
+	it.each([429, 500])("treats an exact %i-step rejection as provider-directed overflow, not an HTTP error", steps => {
+		const message = createErrorMessage(`Rebuilding this conversation would require ${steps} hidden seed steps.`);
+		message.errorRequiresCompaction = true;
+		const ambiguous = AIError.create(AIError.Flag.PayloadRejected | AIError.Flag.ContextOverflow);
+		expect(isContextOverflow(message, 128_000)).toBe(true);
+		expect(AIError.isTextAmbiguousContextOverflow(ambiguous, message, 128_000)).toBe(false);
+		message.errorId = AIError.create(AIError.Flag.Transient | AIError.Flag.UsageLimit);
+		expect(AIError.classifyMessage(message)).toBe(AIError.create(AIError.Flag.ContextOverflow));
+	});
+
 	it.each([
 		"prompt (105522 tokens) + max tokens (25571) exceeds the context (131072); requests are never truncated",
 		"prompt (131072 tokens) leaves no room to answer in the context (131072); requests are never truncated",
