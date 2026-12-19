@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `bash.patterns` rules accept `matchOn: command` to match only the effective command words of a command line and ignore argument prose ([#23433](https://github.com/can1357/oh-my-pi/pull/23433) by [@abkrim](https://github.com/abkrim)).
+
+### Fixed
+
+- Bash approval no longer prompts when `reboot`, `shutdown` or `diskutil` appear only in command arguments (comment text, `-m` messages, quoted or laced with semicolons); wrapped real commands (`sudo reboot`, `timeout 1h shutdown -h now`, `sh -c 'reboot'`) still prompt ([#23433](https://github.com/can1357/oh-my-pi/pull/23433) by [@abkrim](https://github.com/abkrim)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

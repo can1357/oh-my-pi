@@ -112,6 +112,7 @@ import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
+	type ShellToken,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -225,14 +226,38 @@ export const CRITICAL_BASH_PATTERNS = [
 
 	// Process/host control.
 	/\bkill\s+-9\s+1\b/, // kill PID 1.
-	// Process/host control — must sit at command position so `npm run reboot-tests`
-	// or `echo 'shutdown the queue'` don't false-positive.
-	/(?:^|[\s;&|(])(?:shutdown|poweroff|reboot|halt)(?:\s|$|[;|&])/i,
-	/(?:^|[\s;&|(])init\s+0\b/i,
+	// Host-control words (shutdown/poweroff/reboot/halt, `init 0`) live in
+	// CRITICAL_HOST_CONTROL_COMMAND_PATTERNS below: they gate at command position only (AID-2868),
+	// so `npm run reboot-tests` and `echo 'shutdown the queue'` can never false-positive.
 
 	// Network-shell exfil.
 	/\bnc\b[^|;]*\s-[a-zA-Z]*[ec][a-zA-Z]*\s/i, // `nc -e` / `nc -c`.
 ] as const;
+
+/**
+ * Host-control words gate at command position only (AID-2868): `reboot`, `sudo reboot`,
+ * `systemctl reboot`, `xargs -0 reboot`, `sh -c 'reboot'`, `init 0` prompt; `npm run reboot-tests`,
+ * `git commit -m 'fix reboot flow'` and `echo 'shutdown cancelled'` stay silent. The regexes see
+ * the effective command words of each simple command, never argument prose.
+ */
+export const CRITICAL_HOST_CONTROL_COMMAND_PATTERNS = [
+	/(?:^|\s)(?:shutdown|poweroff|reboot|halt)(?:\s|$)/i,
+	/(?:^|\s)init\s+0\b/i,
+] as const;
+
+/** Whether any simple command of `command` runs a host-control command at command position. */
+function criticalHostControlCommand(command: string): boolean {
+	return commandWordSurfaces(command).some(surface =>
+		CRITICAL_HOST_CONTROL_COMMAND_PATTERNS.some(pattern => pattern.test(surface)),
+	);
+}
+
+/** Whether a structured argv runs a host-control command at command position. argv boundaries are
+ * trusted as given (AID-2868 adversarial): quoted prose such as `echo 'note; reboot'` never re-lexes. */
+function criticalHostControlCommandWords(words: readonly string[]): boolean {
+	const surface = commandPositionWords(words).join(" ");
+	return surface !== "" && CRITICAL_HOST_CONTROL_COMMAND_PATTERNS.some(pattern => pattern.test(surface));
+}
 
 function normalizeBashApprovalPattern(value: string): string {
 	return value.trim().replace(/\s+/gu, " ");
@@ -288,15 +313,28 @@ function getBashApprovalPatternRules(value: unknown): BashApprovalPatternRule[] 
 			const approval = normalizeBashPatternApproval(record.approval);
 			const env = normalizeBashAllowedEnvList(record.env);
 			if (match.length === 0 || !approval) return undefined;
-			return env.length > 0 ? { match, approval, env } : { match, approval };
+			const rule: BashApprovalPatternRule = { match, approval };
+			if (record.matchOn === "command") rule.matchOn = "command";
+			if (env.length > 0) rule.env = env;
+			return rule;
 		})
 		.filter((rule): rule is BashApprovalPatternRule => !!rule);
 }
 
-function commandMatchesBashApprovalPattern(command: string, pattern: string): boolean {
+/**
+ * Whether one bash approval-pattern rule matches a command. `text` rules (default) match the
+ * normalized whole text; `command` rules match only the effective command words of its simple
+ * commands (AID-2868) - argument prose, quoted or not, can never match.
+ */
+function commandMatchesBashApprovalPattern(command: string, rule: BashApprovalPatternRule): boolean {
+	if (rule.matchOn === "command") {
+		return commandWordSurfaces(command).some(surface =>
+			bashApprovalPatternMatches(rule.match, normalizeBashApprovalPattern(surface)),
+		);
+	}
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
-	return bashApprovalPatternMatches(pattern, normalizedCommand);
+	return bashApprovalPatternMatches(rule.match, normalizedCommand);
 }
 
 // Names match exactly: a wildcard such as `CARGO_*` would also admit
@@ -311,31 +349,60 @@ function stripAllowedLeadingEnvAssignments(command: string, allowedEnvNames: rea
 // including when prefixed by leading `NAME=value` environment assignments.
 function fallbackBashRestrictionSegments(command: string): string[] {
 	const candidates: string[] = [];
-	for (const words of tokenizeShellSegments(command)) {
-		if (words.length === 0) continue;
-		candidates.push(words.join(" "));
+	let words: Extract<ShellToken, { kind: "word" }>[] = [];
+	const flushSegment = () => {
+		if (words.length === 0) return;
+		// Join raw spellings, not unquoted values (AID-2868): segments get re-lexed downstream, and a
+		// value-joined segment loses its quoting - a quoted `;` then re-lexes as a boundary, dropping
+		// quoted prose at command position where host-control and `matchOn: "command"` rules see it.
+		candidates.push(words.map(word => word.raw).join(" "));
 		let firstCmdIndex = 0;
-		while (firstCmdIndex < words.length && isShellEnvironmentAssignment(words[firstCmdIndex]!)) {
+		while (firstCmdIndex < words.length && isShellEnvironmentAssignment(words[firstCmdIndex]!.value)) {
 			firstCmdIndex++;
 		}
 		if (firstCmdIndex > 0 && firstCmdIndex < words.length) {
-			candidates.push(words.slice(firstCmdIndex).join(" "));
+			candidates.push(
+				words
+					.slice(firstCmdIndex)
+					.map(word => word.raw)
+					.join(" "),
+			);
+		}
+		words = [];
+	};
+	for (const token of lexShellCommand(command)) {
+		if (token.kind === "word") {
+			// Empty quoted words (`''`) carry no argument text.
+			if (token.value.length > 0) words.push(token);
+		} else if (/[\n;&|()]/.test(token.raw)) {
+			flushSegment();
 		}
 	}
+	flushSegment();
 	return candidates;
 }
 
 // `deny`/`prompt` matching: the rule fires when its glob matches the whole
-// command or any single segment of a compound command.
+// command or any single segment of a compound command. `matchOn: "command"` rules instead match
+// the effective command words of the clause and its restriction segments (AID-2868).
 function commandSegmentMatchesBashApprovalPattern(
 	command: string,
-	pattern: string,
+	rule: BashApprovalPatternRule,
 	restrictionSegments: readonly string[],
 ): boolean {
+	if (rule.matchOn === "command") {
+		// Surfaces come from the raw command text only (AID-2868): restriction segments arrive as
+		// value-joined text whose quoting is already lost, so re-lexing them would split a quoted `;`
+		// and place quoted prose at command position. The raw command's own segments cover every real
+		// boundary (assignments, launchers, subcommand leaders, interpreter payloads, xargs targets).
+		return commandWordSurfaces(command).some(surface =>
+			bashApprovalPatternMatches(rule.match, normalizeBashApprovalPattern(surface)),
+		);
+	}
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
-	if (bashApprovalPatternMatches(pattern, normalizedCommand)) return true;
-	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
+	if (bashApprovalPatternMatches(rule.match, normalizedCommand)) return true;
+	return restrictionSegments.some(segment => bashApprovalPatternMatches(rule.match, segment));
 }
 
 function isSimpleAllowEligible(
@@ -374,26 +441,26 @@ function simpleCommandAllowsRule(
 			withoutLeadingEnvironmentAssignments(trimmedCommand) !== null || isShellEnvironmentAssignment(trimmedCommand);
 		if (
 			(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-			commandMatchesBashApprovalPattern(command, rule.match)
+			commandMatchesBashApprovalPattern(command, rule)
 		) {
 			return true;
 		}
 		if (!hasLeadingEnv) return false;
 		const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 		const stripped = stripAllowedLeadingEnvAssignments(trimmedCommand, effectiveEnv);
-		return stripped !== undefined && commandMatchesBashApprovalPattern(stripped, rule.match);
+		return stripped !== undefined && commandMatchesBashApprovalPattern(stripped, rule);
 	}
 	const hasLeadingEnv = simple.assignNames.length > 0;
 	if (
 		(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-		commandMatchesBashApprovalPattern(simple.text, rule.match)
+		commandMatchesBashApprovalPattern(simple.text, rule)
 	) {
 		return true;
 	}
 	if (!hasLeadingEnv) return false;
 	const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 	const allAssignsAllowed = simple.assignNames.every(name => effectiveEnv.includes(name));
-	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule.match);
+	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule);
 }
 
 function findNonCompoundBashRestrictionRule(
@@ -405,8 +472,8 @@ function findNonCompoundBashRestrictionRule(
 	for (const rule of rules) {
 		if (
 			rule.approval !== "allow" &&
-			commandMatchesBashApprovalPattern(command, rule.match) &&
-			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule.match))
+			commandMatchesBashApprovalPattern(command, rule) &&
+			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule))
 		) {
 			if (rule.approval === "deny") return rule;
 			promptRule ??= rule;
@@ -414,7 +481,7 @@ function findNonCompoundBashRestrictionRule(
 	}
 	for (const segment of segments) {
 		const segmentRule = rules.find(
-			rule => rule.approval !== "allow" && commandMatchesBashApprovalPattern(segment, rule.match),
+			rule => rule.approval !== "allow" && commandMatchesBashApprovalPattern(segment, rule),
 		);
 		if (segmentRule?.approval === "deny") return segmentRule;
 		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
@@ -432,7 +499,7 @@ function matchAllowOrRestrictionRule(
 	return rules.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
-			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments),
+			: commandSegmentMatchesBashApprovalPattern(command, rule, restrictionSegments),
 	);
 }
 
@@ -504,9 +571,9 @@ function resolveBashPatternDecision(
 		for (const rule of patternRules) {
 			if (
 				rule.approval !== "allow" &&
-				commandMatchesBashApprovalPattern(command, rule.match) &&
+				commandMatchesBashApprovalPattern(command, rule) &&
 				!compoundClauses.some(clause =>
-					commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clause.restrictionSegments),
+					commandSegmentMatchesBashApprovalPattern(clause.text, rule, clause.restrictionSegments),
 				)
 			) {
 				if (rule.approval === "deny") return { kind: "deny", rule };
@@ -757,6 +824,190 @@ function invokedToolCommand(command: string, names: ReadonlySet<string>): string
 	return undefined;
 }
 
+// --- Command-position word extraction (AID-2868) ------------------------------------------
+//
+// Danger globs with `matchOn: "command"` and the critical host-control patterns match the
+// EFFECTIVE COMMAND WORDS of each simple command: the name past assignments/list keywords, plus
+// launcher chains (`sudo reboot`, `xargs reboot`) and subcommand words (`systemctl reboot`,
+// `init 0`). Arguments never become command words, so argument prose - quoted or not - cannot
+// match, while every real invocation of the command still gates.
+
+/** Shells that run their `-c <payload>` (or piped input) as a command line. */
+const SHELL_INTERPRETERS: Record<string, true> = { sh: true, bash: true, zsh: true, ksh: true, ash: true, fish: true };
+/** Builtins that run their argument as a command line (`eval 'sudo reboot'`). */
+const EVAL_COMMANDS: Record<string, true> = { eval: true };
+/**
+ * Launchers whose next non-flag argument runs as the command (`sudo`, `nohup`, `xargs`, ...):
+ * the name is kept in the words, flags and valued-flag values are skipped.
+ */
+const COMMAND_LAUNCHERS: Record<string, true> = {
+	sudo: true,
+	su: true,
+	doas: true,
+	env: true,
+	nice: true,
+	ionice: true,
+	nohup: true,
+	setsid: true,
+	stdbuf: true,
+	timeout: true,
+	xargs: true,
+};
+const LAUNCHER_VALUED_FLAGS: Record<string, Record<string, true>> = {
+	sudo: { "-u": true, "-g": true, "-h": true, "-p": true, "-r": true, "-t": true, "-U": true },
+	doas: { "-u": true },
+	env: { "-u": true, "-C": true },
+	nice: { "-n": true },
+	ionice: { "-c": true, "-n": true, "-p": true },
+	stdbuf: { "-i": true, "-o": true, "-e": true },
+	timeout: { "-k": true, "-s": true, "--signal": true, "--kill-after": true },
+	xargs: {
+		"-a": true,
+		"-d": true,
+		"-E": true,
+		"-I": true,
+		"-i": true,
+		"-L": true,
+		"-l": true,
+		"-n": true,
+		"-P": true,
+		"-s": true,
+	},
+};
+/** Managers whose first non-flag argument names the action: `systemctl reboot`, `init 0`. */
+const SUBCOMMAND_LEADERS: Record<string, true> = {
+	systemctl: true,
+	service: true,
+	busybox: true,
+	init: true,
+	telinit: true,
+};
+
+/** The `-c` payload of a shell interpreter invocation, when present (`bash -lc 'reboot'`). */
+function interpreterPayloadWord(args: readonly string[]): string | undefined {
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (isShellEnvironmentAssignment(arg)) continue;
+		if (arg.startsWith("-")) {
+			if (arg.slice(1).includes("c")) return args[i + 1]; // `-c`, `-lc`, `-cx`.
+			continue;
+		}
+		return undefined; // first operand is a script file, not a payload.
+	}
+	return undefined;
+}
+
+/** Skip a launcher's flags (and valued-flag values) at `index`; returns the next word's index. */
+function skipLauncherArgs(launcher: string, words: readonly string[], index: number): number {
+	const valued = LAUNCHER_VALUED_FLAGS[launcher];
+	while (index < words.length) {
+		const word = words[index]!;
+		if (isShellEnvironmentAssignment(word)) {
+			index++;
+			continue;
+		}
+		if (launcher === "timeout" && /^\d/.test(word)) {
+			index++; // bare duration: `timeout 60 reboot`.
+			continue;
+		}
+		if (!word.startsWith("-") || word === "-") return index;
+		index += valued?.[word] ? 2 : 1;
+	}
+	return index;
+}
+
+/**
+ * Effective command words of one simple command (AID-2868): unwraps launcher chains and
+ * subcommand words; argument prose is never a command word. `pipedInput` carries the pipe
+ * chain's argument words to their consumer - for a bare interpreter they ARE the payload, to
+ * parse as a command line.
+ */
+function commandPositionWords(words: readonly string[], pipedInput?: readonly string[], depth = 0): string[] {
+	if (depth > 4) return [];
+	const out: string[] = [];
+	let index = 0;
+	while (
+		index < words.length &&
+		(isShellEnvironmentAssignment(words[index]!) || SHELL_COMMAND_PREFIX_WORDS.has(words[index]!))
+	) {
+		index++;
+	}
+	if (index >= words.length) return out;
+	const name = words[index]!;
+	out.push(name.split("/").pop()!);
+	const rest = words.slice(index + 1);
+	if (EVAL_COMMANDS[name]) {
+		for (const segment of tokenizeShellSegments(rest.join(" "))) {
+			out.push(...commandPositionWords(segment, undefined, depth + 1));
+		}
+		return out;
+	}
+	if (SHELL_INTERPRETERS[name]) {
+		const payload =
+			interpreterPayloadWord(rest) ?? (pipedInput && pipedInput.length > 0 ? pipedInput.join(" ") : undefined);
+		if (payload !== undefined) {
+			for (const segment of tokenizeShellSegments(payload)) {
+				out.push(...commandPositionWords(segment, undefined, depth + 1));
+			}
+		} else {
+			const file = rest.find(word => !word.startsWith("-") && !isShellEnvironmentAssignment(word));
+			if (file !== undefined) out.push(file.split("/").pop()!);
+		}
+		return out;
+	}
+	const effective = pipedInput && pipedInput.length > 0 ? [...words, ...pipedInput] : words;
+	if (COMMAND_LAUNCHERS[name]) {
+		return out.concat(
+			commandPositionWords(effective.slice(skipLauncherArgs(name, effective, index + 1)), undefined, depth + 1),
+		);
+	}
+	if (SUBCOMMAND_LEADERS[name]) {
+		let sub = index + 1;
+		while (sub < effective.length && effective[sub]!.startsWith("-")) sub++;
+		if (sub < effective.length && !isShellEnvironmentAssignment(effective[sub]!)) out.push(effective[sub]!);
+		return out;
+	}
+	return out;
+}
+
+/**
+ * Command-position match surfaces: joined effective command words per simple command. Pipe
+ * input travels to its consumer (`echo reboot | sh` parses `reboot` as a command line) while
+ * piped prose keeps its own command words (`echo 'el reboot limpio' | sh` runs `el`, silent).
+ */
+function commandWordSurfaces(command: string): string[] {
+	const segments: { words: string[]; pipeFed: boolean }[] = [];
+	let current: string[] = [];
+	let pipeFed = false;
+	for (const token of lexShellCommand(command)) {
+		if (token.kind === "word") {
+			if (token.value.length > 0) current.push(token.value);
+			continue;
+		}
+		if (!/[\n;&|()]/.test(token.raw)) continue;
+		const operator = token.raw.replace(/[ \t\n]/g, "");
+		if (current.length > 0) {
+			segments.push({ words: current, pipeFed });
+			current = [];
+		}
+		pipeFed = operator === "|" || operator === "|&";
+	}
+	if (current.length > 0) segments.push({ words: current, pipeFed });
+
+	const surfaces: string[] = [];
+	for (let i = 0; i < segments.length; i++) {
+		const segment = segments[i]!;
+		let pipedInput: string[] | undefined;
+		if (segment.pipeFed && i > 0) {
+			let origin = i - 1;
+			while (origin > 0 && segments[origin]!.pipeFed) origin--;
+			pipedInput = segments[origin]!.words.slice(1);
+		}
+		const commandWords = commandPositionWords(segment.words, pipedInput);
+		if (commandWords.length > 0) surfaces.push(commandWords.join(" "));
+	}
+	return surfaces;
+}
 /** Operators that may join the commands of a line made only of tool commands. */
 const TOOL_COMMAND_LINE_OPERATORS: Record<string, true> = {
 	"": true,
@@ -1010,19 +1261,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
 			};
 		}
-		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
+		const singleArgv = analysis?.valid && analysis.single ? analysis.single.argv : undefined;
+		const singleArgvLine = singleArgv?.join(" ");
 		const criticalCommand =
 			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(
+			(CRITICAL_BASH_PATTERNS.some(
 				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
-			);
+			) ||
+				criticalHostControlCommand(command) ||
+				(singleArgv !== undefined && criticalHostControlCommandWords(singleArgv)));
 		if (!compoundSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
 		if (compoundSegments) {
 			for (const segment of compoundSegments) {
 				const literalCommand = segment.argv.join(" ");
-				if (criticalCommand || CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand))) {
+				if (
+					criticalCommand ||
+					CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand)) ||
+					criticalHostControlCommandWords(segment.argv)
+				) {
 					return { tier: "exec", override: true, reason: "Critical pattern detected" };
 				}
 			}
@@ -1075,9 +1333,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			for (const rule of rules) {
 				if (
 					rule.approval !== "allow" &&
-					commandMatchesBashApprovalPattern(command, rule.match) &&
+					commandMatchesBashApprovalPattern(command, rule) &&
 					!clauses.some((clause, idx) =>
-						commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clauseRestrictions[idx]!),
+						commandSegmentMatchesBashApprovalPattern(clause.text, rule, clauseRestrictions[idx]!),
 					)
 				) {
 					return null;
@@ -1087,13 +1345,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const clauseEligibility = clauses.map(clause => isCompoundLiteralClauseEligible(clause));
 		const segmentCritical = clauses.map((clause, idx) => {
 			const literalCommand = clauseEligibility[idx] ? clause.simple!.argv.join(" ") : undefined;
-			return CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(clause.text) || (literalCommand !== undefined && pattern.test(literalCommand)),
+			return (
+				CRITICAL_BASH_PATTERNS.some(
+					pattern => pattern.test(clause.text) || (literalCommand !== undefined && pattern.test(literalCommand)),
+				) ||
+				criticalHostControlCommand(clause.text) ||
+				(clauseEligibility[idx]! && criticalHostControlCommandWords(clause.simple!.argv))
 			);
 		});
 		const wholeChainOnlyCritical =
 			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) &&
+			(CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) || criticalHostControlCommand(command)) &&
 			!segmentCritical.some(Boolean);
 		if (wholeChainOnlyCritical) return null;
 
