@@ -28,12 +28,13 @@ export function spinnerIndex(cx: PaintContext, count: number): number {
 
 /**
  * The spinner cell, ready for the caller's usual text styling. A pixel renderer needs the
- * foreground up front. Views with their own clock can supply a tick instead of reading ours.
+ * foreground up front. Pass null for an inherited foreground. Views with their own clock
+ * can supply a tick instead of reading ours.
  */
 export function spinnerFrame(
 	cx: PaintContext,
 	style: TspSpinnerProps["style"] | "activity" = "dots",
-	color = "accent",
+	color: string | null = "accent",
 	tick?: number,
 ): string {
 	const frames =
@@ -44,10 +45,14 @@ export function spinnerFrame(
 	const index = tick === undefined ? spinnerIndex(cx, frames.length) : tick % frames.length;
 	const glyph = frames[index]!;
 	const render = cx.images?.braille;
-	// A placeholder names its image with a 24-bit foreground; keep plain and palette output as text.
-	if (!render || cx.theme.depth !== "truecolor") return glyph;
-	const hex = color.startsWith("#") ? color : cx.theme.hex(TONE_COLORS[color] ?? color);
-	return render(frames, index, hex) ?? glyph;
+	if (!render || color === null || cx.theme.depth !== "truecolor") return glyph;
+	if (!color.startsWith("#")) {
+		const key = TONE_COLORS[color] ?? color;
+		// Even on truecolor terminals, the default foreground and palette belong to the terminal.
+		if (!cx.theme.fgSgr(key).startsWith("\x1b[38;2;")) return glyph;
+		color = cx.theme.hex(key);
+	}
+	return render(frames, index, color) ?? glyph;
 }
 
 definePainter("spinner", (node, cx) => {

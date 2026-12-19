@@ -5,6 +5,7 @@
 ### Fixed
 
 - Braille spinners in Ghostty now center the whole animation, preserving dot spacing and movement between frames ([#23319](https://github.com/can1357/oh-my-pi/pull/23319) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

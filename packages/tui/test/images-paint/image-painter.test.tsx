@@ -70,6 +70,25 @@ describe("Braille spinner cells", () => {
 		});
 	});
 
+	test.each(["", 4] as const)("leaves terminal-controlled accent %j as text even in truecolor", accent => {
+		const { seam, images } = store({}, { centerBraille: true, placeholders: () => true });
+		const custom = createTheme({
+			...theme.json,
+			colors: { ...theme.json.colors, accent },
+			symbols: { spinnerFrames: ["⠁", "⠂"] },
+		});
+		const env = staticEnvironment(custom, { images: seam });
+		createRoot(dispose => {
+			try {
+				const rows = paint(env, one(<spinner />), 1);
+				expect(rows).toEqual([custom.fg("accent", "⠁")]);
+				expect(images.takeSequences("main", rows)).toEqual({ uploads: "", commands: "" });
+			} finally {
+				dispose();
+			}
+		});
+	});
+
 	test("already centered, mixed and multi-cell cycles stay selectable text for every frame", () => {
 		const { seam, images } = store({}, { centerBraille: true, placeholders: () => true });
 		createRoot(dispose => {

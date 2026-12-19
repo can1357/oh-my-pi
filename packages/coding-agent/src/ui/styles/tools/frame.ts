@@ -161,7 +161,7 @@ export function spinnerGlyph(cx: PaintContext): string {
 	const theme = cx.theme;
 	if (cx.spinnerInterval === 0 || theme.symbols.spinnerFrames.length === 0)
 		return theme.fg("muted", theme.symbols.symbol("status.pending"));
-	return spinnerFrame(cx, "dots", "text");
+	return spinnerFrame(cx, "dots", null);
 }
 
 /** Whether the tool is still working (its head animates). */

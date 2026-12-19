@@ -15,7 +15,7 @@ import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
 import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { getSegmentGalleryEntries } from "../../../src/cli/gallery-fixtures/segments";
 import type { StatusLineSegmentId } from "../../../src/config/status-line-schema";
-import type { StatusFacts, StatusPlacement } from "../../../src/ui/status/facts";
+import { BRAND_FADE_MS, type StatusFacts, type StatusPlacement } from "../../../src/ui/status/facts";
 import { createStatusLine, StatusLine, statusSegs } from "../../../src/ui/status/status-line";
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
@@ -74,6 +74,7 @@ describe("working spinner beside the elapsed time", () => {
 	async function workingBar(
 		env: Record<string, string | undefined>,
 		theme = loadThemeSync("dark", { symbolPreset: "unicode" }),
+		brandEdgeAt?: number,
 	) {
 		const { driver } = await startProcessDriver({ env }, "\x1b[6;34;16t");
 		const paint = staticEnvironment(theme, {
@@ -83,7 +84,7 @@ describe("working spinner beside the elapsed time", () => {
 		return createRoot(dispose => {
 			const { preview } = createStatusLine({
 				settings: () => ({ preset: "custom", leftSegments: ["pi"], rightSegments: [], sessionAccent: false }),
-				facts: () => ({ ...corpusStatusFacts(), turnStartedAt: 4000, profile: "work" }),
+				facts: () => ({ ...corpusStatusFacts(), turnStartedAt: 4000, profile: "work", brandEdgeAt }),
 				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
 			});
 			const bar = preview(undefined);
@@ -137,6 +138,20 @@ describe("working spinner beside the elapsed time", () => {
 			const next = bar.frame(1);
 			expect(next.text).not.toBe(first.text);
 			expect(next.sent).toBe("");
+		} finally {
+			await bar.stop();
+		}
+	});
+
+	test("the working spinner stays centered and reuses one sheet through the brand fade", async () => {
+		const bar = await workingBar({ TERM_PROGRAM: "ghostty" }, undefined, 16000);
+		try {
+			for (let i = 0; i <= Math.ceil(BRAND_FADE_MS / 80); i++) {
+				const { text, sent } = bar.frame(i);
+				expect(text).toStartWith(KITTY_PLACEHOLDER);
+				if (i === 0) expect(sent).toContain("\x1b_Ga=t,");
+				else expect(sent).toBe("");
+			}
 		} finally {
 			await bar.stop();
 		}

@@ -21,7 +21,7 @@ function lines(cx: PaintContext, entries: readonly AsyncLine[], width: number, t
 	return entries.flatMap(entry => {
 		let text = entry.text;
 		if (entry.spinner) {
-			const frame = theme.symbols.spinnerFrames.length ? spinnerFrame(cx, "dots", entry.tone ?? "text", tick) : "|";
+			const frame = theme.symbols.spinnerFrames.length ? spinnerFrame(cx, "dots", entry.tone ?? null, tick) : "|";
 			text = `${frame} ${text}`;
 		}
 		if (text === "") return [""];

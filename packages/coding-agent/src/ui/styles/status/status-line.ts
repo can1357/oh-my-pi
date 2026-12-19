@@ -34,7 +34,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeInlineStatusText } from "../../../modes/view-model/chrome/shared";
 import { sessionAccentHex } from "../../status/accent";
 import { BRAND_FADE_MS } from "../../status/facts";
-import type { IconPiece, LookPiece, SegLook } from "../../status/look";
+import type { BrandPiece, IconPiece, LookPiece, SegLook } from "../../status/look";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import type { StatusBarLook, StatusHookLook, StatusPanelLook } from "../../status/status-line";
 
@@ -117,12 +117,7 @@ class LookPainter {
 			return space === "after" ? `${icon} ` : ` ${icon}`;
 		}
 		if ("statuses" in piece) return this.statuses(piece.statuses, piece.s);
-		return this.brand(
-			piece.brand,
-			this.#brandStyle(piece.s, piece.fadeFrom, piece.fadeAt),
-			piece.awaiting,
-			piece.profile,
-		);
+		return this.brand(piece);
 	}
 
 	statuses(statuses: readonly string[], tokens: string): string {
@@ -136,7 +131,8 @@ class LookPainter {
 		return out ? `${fg}${out}${FG_DEFAULT}` : "";
 	}
 
-	brand(since: number | null, tokens: string, awaiting: boolean | undefined, profile: string | undefined): string {
+	brand({ brand: since, s, fadeFrom, fadeAt, awaiting, profile }: BrandPiece): string {
+		const tokens = this.#brandStyle(s, fadeFrom, fadeAt);
 		const tag = (glyph: string) => (profile ? (glyph ? `${glyph}-${profile}` : profile) : glyph);
 		if (since === null) return this.style(tokens, tag(this.#theme.symbols.icon("omp")));
 		const cx = this.#cx;
@@ -149,7 +145,8 @@ class LookPainter {
 					? `${Math.floor(seconds / 60)}m`
 					: `${Math.min(99, Math.floor(seconds / 3600))}h`;
 		if (awaiting) return this.style(tokens, `${tag(this.#theme.symbols.symbol("cmd.question") || "?")} ${timer}`);
-		const color = tokens.includes("sessionAccent") ? (this.#accentHex ?? "accent") : tokens;
+		// Fade the text, but tint the sprite once with the destination color, not once per fade step.
+		const color = s.includes("sessionAccent") ? (this.#accentHex ?? "accent") : s;
 		return this.style(tokens, `${tag(spinnerFrame(cx, "activity", color))} ${timer}`);
 	}
 
