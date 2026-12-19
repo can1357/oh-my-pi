@@ -250,17 +250,17 @@ fn remove_email_fragments(line: &str) -> String {
 }
 
 fn is_progress_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("enumerating objects:")
-		|| lower.starts_with("counting objects:")
-		|| lower.starts_with("compressing objects:")
-		|| lower.starts_with("writing objects:")
-		|| lower.starts_with("remote: counting objects:")
-		|| lower.starts_with("remote: compressing objects:")
-		|| lower.starts_with("remote: total")
-		|| lower.starts_with("resolving deltas:")
-		|| lower.starts_with("delta compression")
-		|| lower.starts_with("total ")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	starts_with(line, "enumerating objects:")
+		|| starts_with(line, "counting objects:")
+		|| starts_with(line, "compressing objects:")
+		|| starts_with(line, "writing objects:")
+		|| starts_with(line, "remote: counting objects:")
+		|| starts_with(line, "remote: compressing objects:")
+		|| starts_with(line, "remote: total")
+		|| starts_with(line, "resolving deltas:")
+		|| starts_with(line, "delta compression")
+		|| starts_with(line, "total ")
 }
 
 fn is_low_value_status(line: &str) -> bool {
