@@ -1180,7 +1180,11 @@ session: `cancel_subagent` kills it the same way (its `aborted` tombstone stops
 the job running it), and `steer_subagent` hands the message to the extension
 while a turn runs, returning the extension's refusal as the error. Like a local
 subagent whose result was accepted, one idle between turns is not reachable
-through `steer_subagent`.
+through `steer_subagent`. Its `progress` (in `get_subagents` and
+`subagent_progress` frames) carries what the extension reports of where it runs
+as `execution` (`host`, `jobId`, `sessionId`, `startedAt`, `finishedAt`), and
+the model and effort it reports as `resolvedModel` (`model:effort`),
+`resolvedModelIdentity` and `resolvedThinkingLevel`, like a local subagent's.
 
 `cancelled` is `false` when the id is not a running subagent of this session:
 unknown, another session's same-name agent, finished (including a subagent

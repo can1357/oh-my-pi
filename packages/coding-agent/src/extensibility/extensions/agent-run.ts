@@ -13,10 +13,13 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
+import { formatModelSelectorValue } from "../../config/model-selector";
 import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
+import type { AgentExecution } from "../../registry/agent-hub-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
@@ -31,6 +34,7 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../../task/session-observer-registry";
 import type { AgentProgress } from "../../task/task-details";
+import { parseThinkingLevel } from "../../thinking/levels";
 import { enforceInlineByteCap } from "../../tools/streaming-output";
 import {
 	capExtensionJobError,
@@ -40,6 +44,7 @@ import {
 	isShutdownAbort,
 } from "./async-jobs";
 import type {
+	ExtensionAgentExecution,
 	ExtensionAgentIncomingMessage,
 	ExtensionAgentMessage,
 	ExtensionAgentRunContext,
@@ -98,7 +103,25 @@ export async function startExtensionAgent(
 	const { registry, manager, ownerId } = host;
 	const agent = (spec.agent && extensionJobText(spec.agent)) || "external";
 	const description = (spec.description && extensionJobText(spec.description)) || undefined;
-	const model = (spec.model && extensionJobText(spec.model)) || undefined;
+	/** The model and effort it runs on, from `spec`, then each {@link ExtensionAgentRunContext.setExecution}. */
+	let model = (spec.model && extensionJobText(spec.model)) || undefined;
+	let effort: ThinkingLevel | undefined;
+	/** Where it runs, as the extension reports it; replaced, never mutated, as published progress snapshots share it. */
+	let execution: AgentExecution | undefined;
+	const takeExecution = (update: ExtensionAgentExecution): void => {
+		const next: AgentExecution = { ...execution };
+		for (const key of ["host", "jobId", "sessionId"] as const) {
+			const value = update[key];
+			const text = value && extensionJobText(value);
+			if (text) next[key] = text;
+		}
+		if (update.startedAt !== undefined) next.startedAt = update.startedAt;
+		if (update.finishedAt !== undefined) next.finishedAt = update.finishedAt;
+		execution = Object.keys(next).length > 0 ? next : undefined;
+		model = (update.model && extensionJobText(update.model)) || model;
+		effort = parseThinkingLevel(update.effort) ?? effort;
+	};
+	if (spec.execution) takeExecution(spec.execution);
 
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
 	const id = await host.outputManager.allocate(spec.name);
@@ -146,7 +169,11 @@ export async function startExtensionAgent(
 			sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
 			status: "running",
 			activity: description,
-			history: { agent, resolvedModel: model },
+			history: {
+				agent,
+				resolvedModel: model && formatModelSelectorValue(model, effort),
+				...(execution ? { execution } : {}),
+			},
 			runsElsewhere: true,
 		},
 		null,
@@ -175,8 +202,15 @@ export async function startExtensionAgent(
 		tokens: 0,
 		cost: 0,
 		durationMs: 0,
-		...(model ? { resolvedModel: model } : {}),
+		...(execution ? { execution } : {}),
 	};
+	/** Shows `identity` and the reported effort as a spawned subagent's resolved model. */
+	const showModel = (identity: string): void => {
+		progress.resolvedModel = formatModelSelectorValue(identity, effort);
+		progress.resolvedModelIdentity = identity;
+		progress.resolvedThinkingLevel = effort;
+	};
+	if (model) showModel(model);
 	let reportJobProgress: ((text: string, details: { progress: AgentProgress[] }) => Promise<void>) | undefined;
 	const publishProgress = (): void => {
 		progress.durationMs = activeDuration();
@@ -217,7 +251,7 @@ export async function startExtensionAgent(
 			const usage = message.usage;
 			progress.tokens += (usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheWrite ?? 0);
 			progress.cost += usage?.cost?.total ?? 0;
-			if (!model && message.model) progress.resolvedModel = message.model;
+			if (!model && message.model) showModel(message.model);
 			let text = "";
 			for (const block of message.content) {
 				if (block.type === "toolCall") {
@@ -361,6 +395,7 @@ export async function startExtensionAgent(
 							{
 								agent,
 								resolvedModel: progress.resolvedModel,
+								execution,
 								outputPath,
 								metrics: {
 									tokens: progress.tokens,
@@ -468,6 +503,13 @@ export async function startExtensionAgent(
 					const line = extensionJobText(text);
 					progress.lastIntent = line || undefined;
 					registry.setActivity(id, line, ref);
+					publishProgress();
+				},
+				setExecution: update => {
+					if (turnEnded) return;
+					takeExecution(update);
+					progress.execution = execution;
+					if (model) showModel(model);
 					publishProgress();
 				},
 			};

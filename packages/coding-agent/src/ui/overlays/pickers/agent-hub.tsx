@@ -86,6 +86,7 @@ import {
 	compareFrozenRanks,
 	type FrozenRank,
 	formatMetricDuration,
+	hubExecution,
 	hubModel,
 	localDateTime,
 	metricsText,
@@ -1004,6 +1005,8 @@ export function AgentHub<T extends AgentRecordLike>(
 		const facts: { k: string; v: TspSpan[] | string }[] = [];
 		const task = agentTask(ref, session);
 		if (task) facts.push({ k: "Task", v: taskSummary(task) });
+		const execution = hubExecution(ref, session, SEP);
+		if (execution?.host) facts.push({ k: "Host", v: [span(execution.host, "mono")] });
 		const current = agentCurrent(ref, session, SEP);
 		if (current) {
 			const value = [span(sanitizeDisplaySingleLine(current))];
@@ -1024,6 +1027,8 @@ export function AgentHub<T extends AgentRecordLike>(
 			facts.push({ k: "Children", v: [span(`${named.join(", ")}${more > 0 ? `, … +${more}` : ""}`, "dim")] });
 		}
 		facts.push({ k: "Registered", v: [span(localDateTime(ref.createdAt), "dim")] });
+		if (execution?.started) facts.push({ k: "Started", v: [span(execution.started, "dim")] });
+		if (execution?.finished) facts.push({ k: "Finished", v: [span(execution.finished, "dim")] });
 		facts.push({
 			k: "Changes",
 			v: [
@@ -1297,6 +1302,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			active: formatAge(Math.max(1, Math.round((at - ref.lastActivity) / 1000))),
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,
 			model: hubModel(ref, session),
+			execution: hubExecution(ref, session, SEP),
 			task: agentTask(ref, session),
 			current: agentCurrent(ref, session, SEP),
 			retry: progress?.retryState

@@ -20,6 +20,20 @@ export interface AgentMetricsSummary {
 	contextWindow?: number;
 }
 
+/** Where an agent runs when not in this process, as the extension that runs it reports it (`ctx.startAgent`). */
+export interface AgentExecution {
+	/** Machine or host label. */
+	host?: string;
+	/** Its job id on that host. */
+	jobId?: string;
+	/** Its session id on that host. */
+	sessionId?: string;
+	/** When it started there, as epoch milliseconds. */
+	startedAt?: number;
+	/** When it finished there, as epoch milliseconds. */
+	finishedAt?: number;
+}
+
 /** Live session data and actions used by the agent hub. */
 export interface AgentHubSession {
 	readonly thinkingLevel: ThinkingLevel | undefined;
@@ -71,6 +85,8 @@ export interface AgentRecordLike {
 		patchPath?: string;
 		branchName?: string;
 		nestedPatchPaths?: string[];
+		/** Where it ran, when an extension runs it elsewhere. */
+		execution?: AgentExecution;
 	};
 	lifecycle?: { responseAt?: number; acceptedAt?: number; terminalAt?: number };
 }

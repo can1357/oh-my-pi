@@ -110,6 +110,7 @@ import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+import type { AgentExecution } from "../../registry/agent-hub-types";
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compaction";
@@ -731,6 +732,18 @@ export interface ExtensionAsyncJobRunContext {
 /** A transcript message an agent started by {@link ExtensionContext.startAgent} records. */
 export type ExtensionAgentMessage = UserMessage | AssistantMessage | ToolResultMessage;
 
+/**
+ * Where and on what an agent started by {@link ExtensionContext.startAgent} runs, as its host reports it. The Agent
+ * Hub inspector shows the host, ids and timings, and RPC subagent progress carries them as `execution`; the model and
+ * effort show wherever a subagent's model does.
+ */
+export interface ExtensionAgentExecution extends AgentExecution {
+	/** Model it resolved to; replaces {@link ExtensionAgentSpec.model}. */
+	model?: string;
+	/** Reasoning effort it runs at, a thinking level (`off`, `minimal` to `max`); any other value is ignored. */
+	effort?: string;
+}
+
 /** An agent an extension runs elsewhere, as {@link ExtensionContext.startAgent} takes it. */
 export interface ExtensionAgentSpec {
 	/** Preferred id; cleaned and made unique like a `task` subagent's name. */
@@ -743,6 +756,8 @@ export interface ExtensionAgentSpec {
 	task?: string;
 	/** Model it runs on, for display. */
 	model?: string;
+	/** Where and on what it runs, as known at start; {@link ExtensionAgentRunContext.setExecution} updates it. */
+	execution?: ExtensionAgentExecution;
 	/**
 	 * Take a message sent while a turn runs: from another agent (`agent://<id>` writes, peer messaging, a main-agent
 	 * broadcast) or the operator (Agent Hub chat, the tray, collab chat, RPC `steer_subagent`). Throwing fails that send
@@ -795,6 +810,11 @@ export interface ExtensionAgentRunContext {
 	append(messages: ExtensionAgentMessage | readonly ExtensionAgentMessage[]): void;
 	/** Set the one-line gist of what it is doing now. Ignored once this turn ended. */
 	setActivity(text: string): void;
+	/**
+	 * Report where and on what it runs now: its host, ids and timings, or the model and effort it resolved to. Fields
+	 * it names replace the reported ones; the rest are kept. Ignored once this turn ended.
+	 */
+	setExecution(execution: ExtensionAgentExecution): void;
 }
 
 /** What {@link ExtensionContext.startAgent} returns once the agent is registered. */

@@ -17,6 +17,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { AgentActivityIndex, type AgentActivityRow } from "../src/activity";
 import { agentColored, agentColorHex, agentPalette } from "../src/ui/tools/agent-identity";
+import { localDateTime } from "../src/ui/overlays/pickers/agent-hub-model";
 import { type HubProps, type MountedHub, mountAgentHub } from "./helpers/agent-hub";
 import { paintedIn } from "./helpers/layer-terminal";
 
@@ -541,6 +542,28 @@ describe("Agent hub row ordering", () => {
 		expect(rendered).toContain("Patch /tmp/Reviewer.patch");
 		hub.handleInput("\x1b[6~");
 		expect(text(hub, 140)).toContain("Worktree branch omp/task/Reviewer");
+	});
+
+	it("shows the host, ids and times an extension reports for an agent it runs elsewhere", () => {
+		setSize(140, 32);
+		const agents = new AgentRegistry();
+		reg(agents, "Remote", { status: "running", runsElsewhere: true });
+		const startedAt = Date.parse("2026-08-09T20:15:00Z");
+		const finishedAt = startedAt + 300_000;
+		const observers = observersWith(
+			observed("Remote", {
+				status: "running",
+				recentTools: [],
+				recentOutput: [],
+				resolvedModel: "remote/served:high",
+				execution: { host: "gpu-box", jobId: "job-7", sessionId: "s-7", startedAt, finishedAt },
+			}),
+		);
+
+		const rendered = text(makeHub(agents, { observers }), 140);
+		expect(rendered).toContain("Host gpu-box · job job-7 · session s-7");
+		expect(rendered).toContain(`Started ${localDateTime(startedAt)}`);
+		expect(rendered).toContain(`Finished ${localDateTime(finishedAt)}`);
 	});
 
 	it("shows dense measured usage for running and completed progress with aggregate coverage", () => {

@@ -307,6 +307,40 @@ describe("ExtensionContext.startAgent", () => {
 		agent.open("done");
 	});
 
+	it("reports where and on what it runs, from its spec and from updates while it runs", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { id } = await ctx.startAgent!(
+			{ name: "Placed", model: "remote/requested", execution: { host: "gpu-box", startedAt: 1_000 } },
+			async run => {
+				runCtx = run;
+				return agent.run(run);
+			},
+		);
+		expect(AgentRegistry.global().get(id)?.history).toMatchObject({
+			resolvedModel: "remote/requested",
+			execution: { host: "gpu-box", startedAt: 1_000 },
+		});
+
+		runCtx!.setExecution({ jobId: "job-7", sessionId: "s-7", model: "remote/served", effort: "high" });
+		runCtx!.setExecution({ finishedAt: 2_000 });
+		const execution = { host: "gpu-box", jobId: "job-7", sessionId: "s-7", startedAt: 1_000, finishedAt: 2_000 };
+		const progress = frames
+			.filter(frame => frame.channel === TASK_SUBAGENT_PROGRESS_CHANNEL)
+			.map(frame => (frame.payload as SubagentProgressPayload).progress)
+			.at(-1)!;
+		expect(progress).toMatchObject({
+			resolvedModel: "remote/served:high",
+			resolvedModelIdentity: "remote/served",
+			resolvedThinkingLevel: "high",
+			execution,
+		});
+		agent.open("done");
+		await untilStatus(id, "parked");
+		expect(AgentRegistry.global().get(id)?.history).toMatchObject({ resolvedModel: "remote/served:high", execution });
+	});
+
 	it("delivers its result once, writes its output, and parks it when the run resolves", async () => {
 		await start();
 		const settled = deliveries(1);

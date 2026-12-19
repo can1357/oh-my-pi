@@ -556,14 +556,17 @@ const { id } = await ctx.startAgent!(
 		description: "Review PR 42 on the review farm",
 		task: "Review PR 42",
 		model: "remote/review-model",
+		execution: { host: "review-farm" },
 		onMessage: ({ from, text }) => farm.steer(runId, `${from}: ${text}`),
 	},
-	async ({ signal, isShutdown, append, setActivity }) => {
+	async ({ signal, isShutdown, append, setActivity, setExecution }) => {
 		const run = await farm.start(runId, { signal });
+		setExecution({ jobId: run.id, model: run.model, effort: run.effort, startedAt: run.startedAt });
 		for await (const event of run.events()) {
 			if (event.message) append(event.message); // user, assistant and tool-result messages
 			if (event.activity) setActivity(event.activity);
 		}
+		setExecution({ finishedAt: Date.now() });
 		return await run.report();
 	},
 );
@@ -578,7 +581,8 @@ const { id } = await ctx.startAgent!(
 - With `spec.onFollowUp(message, turn)`, a turn that completes or fails leaves the agent idle, with no timeout. A direct or operator message to an idle agent starts the next turn: a new `task` job running `onFollowUp`, appending to the same transcript and delivering its result to the owner like the first. A message sent while a turn is ending is refused with a retry hint. RPC `steer_subagent`, like for local subagents, reaches only a running turn.
 - `close()` ends the agent for good, parked rather than killed, for when its remote side is gone or done: a running turn is cancelled (its result dropped), an idle agent stops taking messages.
 - Any other cancel or kill ends it as `aborted`. When the top-level session ends, a running turn's `signal` aborts with `isShutdown()` `true` and the agent, running or idle, is parked without a kill. When a subagent's session ends (its run finished or it was killed), its extension's running turns are cancelled like its other jobs and end `aborted`, while idle ones are parked. If the extension runs in a subagent worker that dies, its agents are parked (or aborted without a transcript).
-- `name` is cleaned and made unique like a `task` subagent's name; `agent` (the type label beside the name), `description` and `model` are display-only and cut to one line (a model named by appended assistant messages replaces `model`).
+- `spec.execution` and `setExecution(update)` report where and on what it runs: `host` (a machine label), `jobId` and `sessionId` (its ids there), `startedAt` and `finishedAt` (epoch milliseconds), and the `model` and `effort` it resolved to. An update replaces the fields it names and keeps the rest; like `setActivity`, it is ignored once the turn ended. The Agent Hub inspector shows the host, ids and times, and RPC subagent progress carries them as `execution`. The model and effort show wherever a subagent's model does, as `model:effort`; an `effort` that is not a thinking level (`off`, `minimal` to `max`) is ignored.
+- `name` is cleaned and made unique like a `task` subagent's name; `agent` (the type label beside the name), `description`, `model` and the `execution` host and ids are display-only and cut to one line. `execution.model` replaces `model`; without either, the model appended assistant messages name is shown.
 
 `startAgent` rejects, leaving nothing registered, when the session's running-job limit is reached.
 
