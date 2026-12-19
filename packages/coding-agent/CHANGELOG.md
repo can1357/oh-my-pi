@@ -52,6 +52,7 @@
 - A `/tan` clone's spills now live in the parent session's local folder, so `local://<N>.log` in the clone returns the clone's own output instead of the parent's unrelated file or an error ([#23362](https://github.com/can1357/oh-my-pi/pull/23362) by [@eggpeat](https://github.com/eggpeat))
 - After the daemon reconnects, a service another session replaced is no longer kept alive by a leftover lease or treated as still owned, a service that already finished no longer blocks wait, and a service switched to persistent is no longer pinned by a lease this session retook ([#22845](https://github.com/can1357/oh-my-pi/pull/22845) by [@eggpeat](https://github.com/eggpeat)).
 - Advisor reviews now use the thinking budgets and Kimi API format you set, and still use each model's own budget when you have not set one ([#22842](https://github.com/can1357/oh-my-pi/pull/22842) by [@eggpeat](https://github.com/eggpeat))
+- `agent://` and `history://` reads, messages to a parked agent and subagent starts no longer wait minutes in a session with thousands of subagent transcripts: the roster rescan after a subagent ends awaits filesystem calls only for transcripts it registers, lists directories and agent outputs in place, yields to the event loop every 16 ms instead of every 16 entries, and reads the root transcript for Vibe spawn records only for ids that can be Vibe children ([#23315](https://github.com/can1357/oh-my-pi/pull/23315) by [@sjawhar](https://github.com/sjawhar))
 
 ### Removed
 
