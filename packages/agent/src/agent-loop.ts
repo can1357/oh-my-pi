@@ -4109,9 +4109,8 @@ async function executeToolCalls(
 			emitToolResult(record, result, isError);
 		}
 
-		const firstTextBlock = result.content?.[0];
-		const errorMessageForSpan =
-			caughtError === undefined && isError && firstTextBlock?.type === "text" ? firstTextBlock.text : undefined;
+		const errorBlock =
+			isError && caughtError === undefined && telemetry?.contentCapture === "full" ? result.content?.[0] : undefined;
 		const status = abortedDuringExecution
 			? "aborted"
 			: caughtError instanceof ToolCallBlockedError
@@ -4123,7 +4122,7 @@ async function executeToolCalls(
 			result,
 			isError,
 			status,
-			errorMessage: errorMessageForSpan,
+			errorMessage: errorBlock?.type === "text" ? errorBlock.text : undefined,
 			errorObject: caughtError,
 			sanitizeText: sanitizeToolText,
 			toolCallId: toolCall.id,
