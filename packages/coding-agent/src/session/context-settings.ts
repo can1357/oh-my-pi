@@ -370,7 +370,7 @@ export const cfgCompactionIdleMethodOrder = register({
 		group: "Compaction",
 		label: "Idle Compaction Method Order",
 		description:
-			"Preferred fallback order for idle compaction; prefix-free methods (spotlight, shake, smolscan, snapcompact) defer to cold resumption while warm-prefix methods (remote, handoff, soft) run on the idle timer",
+			"Preferred fallback order for idle compaction; prefix-free methods (such as shake, smolscan, snapcompact) defer to cold resumption while warm-prefix methods (remote, handoff, soft) run on the idle timer",
 		options: COMPACTION_METHOD_CHOICES,
 		ordered: true,
 	},
@@ -454,6 +454,7 @@ export const cfgCompactionSpotlightTargetTokens = register({
 		group: "Compaction",
 		label: "Spotlight Target Tokens",
 		description: "Target token budget for Spotlight contextual compaction and progressive trimming",
+		condition: "spotlightEnabled",
 		options: [
 			{ value: "32000", label: "32K tokens" },
 			{ value: "48000", label: "48K tokens" },

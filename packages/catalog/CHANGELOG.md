@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- Removed the Factory Droid (`factory-droid`) provider and its subscription routing, regional limits, credit rates, pricing, entitlements, policy aliases, and default reasoning settings. The route-scoped `resolveModelPolicy(...).request` API and its request-policy axes, including the `on-upstream` selector, are no longer available. Also removed the `effort-beta`, `extended-cache-ttl-beta`, and `between-tools-effort` policy axes, the `getFactoryDroidCreditRate` and `dueDatedCard` exports, Factory-specific model fields, and the `alwaysRefetchDynamicModels` model-manager option ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
+
+### Added
+
+- Added Muse Glimmer 1.5 with image input, tool support, and a 1M-token context window. It’s free with any stencil.so account via `/login stencil`.
+- Added the native `subq` provider for Savant chat models and Snap decision models. The provider discovers the models available to your API key, and `/login subq` validates the key against the Decisions endpoint ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
+- Added Gemini Helium (`gemini-helium`, temporarily also available as `gemini-4-helium`) to Google, Google AI Ultra, and Antigravity CLI. It supports text and image input, tools, a 1M-token context window, and thinking levels from `minimal` to `xhigh`, defaulting to `high`.
+- Added the opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input and introductory pricing until January 1, 2027. The default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
+
+### Changed
+
+- Google AI Ultra now defaults to Gemini Helium instead of Gemini 4 Neon.
+
+### Fixed
+
+- Requests through local proxies now time out if the upstream never responds. Only local serving engines still wait indefinitely for the first event ([#22092](https://github.com/can1357/oh-my-pi/pull/22092) by [@abilliontokens](https://github.com/abilliontokens)).
+- LiteLLM’s reported USD cost now takes precedence over static model pricing, including when LiteLLM reports a zero-cost request ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Breaking Changes

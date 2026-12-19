@@ -456,6 +456,12 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	}
 
 	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }> {
+		// The server names this URL (a challenge's `realm` included) and the login opens it with the OS handler:
+		// any other scheme would launch whatever app owns it (`file:`, `ms-settings:`, …).
+		const authProtocol = new URL(this.config.authorizationUrl).protocol;
+		if (authProtocol !== "http:" && authProtocol !== "https:") {
+			throw new Error(`OAuth authorization URL must use http or https, not ${authProtocol}`);
+		}
 		if (!this.#resolvedClientId) {
 			await this.#tryRegisterClient(redirectUri);
 			// `unapproved_client` explicitly establishes that registration cannot

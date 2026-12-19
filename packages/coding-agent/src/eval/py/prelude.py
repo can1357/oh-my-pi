@@ -861,13 +861,15 @@ if "__omp_prelude_loaded__" not in globals():
             ):
                 try:
                     results[index] = _handle_value(handle, snapshot)
-                except RuntimeError as error:
+                except TimeoutError:
+                    raise
+                except Exception as error:
                     results[index] = error
             if len(snapshots) != len(pending):
                 raise RuntimeError("wait() returned an incomplete handle result")
         if raise_errors:
             for result in results:
-                if isinstance(result, RuntimeError):
+                if isinstance(result, Exception):
                     raise result
         return results
 
