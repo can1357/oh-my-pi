@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `SqliteAuthCredentialStore` declares the row type at each prepared statement instead of asserting it with `as` at the read site, so a consumer that reads a field the declaration does not cover stops typechecking instead of being papered over ([#15437](https://github.com/can1357/oh-my-pi/pull/15437) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
@@ -98,7 +100,6 @@
 - Fixed Antigravity CLI turns failing when tool call notifications arrive late.
 - OpenAI usage-policy refusals now end the request without retrying, even when a gateway reports them as a 5xx error ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed Z.ai Coding Plan sign-in after Z.ai retired its API key-copy endpoint. Sign-in now uses short-lived project tokens that renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz)).
-- `SqliteAuthCredentialStore` declares the row type at each prepared statement instead of asserting it with `as` at the read site, so a consumer that reads a field the declaration does not cover stops typechecking instead of being papered over ([#15437](https://github.com/can1357/oh-my-pi/pull/15437) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.7.0] - 2026-12-15
 
