@@ -2,6 +2,7 @@ import { scheduler } from "node:timers/promises";
 import {
 	Agent,
 	type AgentMessage,
+	type AgentTurnEndContext,
 	type AgentTool,
 	type AgentToolContext,
 	type CompactionSummaryMessage,
@@ -668,16 +669,31 @@ export class SessionAdvisors {
 	#advisorPrimaryTurnsCompleted = 0;
 	#advisorPrimaryWillContinue = false;
 	/**
-	 * Set when an advisor delivery itself starts a continuation of a finished
-	 * run (a steer while idle or unwinding past a terminal boundary), stamped with
-	 * the last genuine user message at that moment. Every boundary of that
-	 * continuation, through its terminal one, captures without scheduling a
-	 * review or advancing cadence: otherwise each advisor-triggered turn
+	 * Set when an advisor delivery starts a continuation of a finished run: a
+	 * steer while idle or unwinding past a terminal boundary, or advisor cards
+	 * that alone begin the turn after a clean terminal answer in the same run.
+	 * Stamped with the last genuine user message at that moment. Every boundary
+	 * of that continuation, through its terminal one, captures without scheduling
+	 * a review or advancing cadence: otherwise each advisor-triggered turn
 	 * re-schedules reviewers and the session cascades advisor→primary→advisor.
 	 * Continuations started by anything else (todo reminders, async wakes, live
 	 * delegations) are reviewed normally. Fresh user input voids the mark.
 	 */
 	#advisorContinuation: { userMessage: AgentMessage | undefined } | undefined;
+	/**
+	 * The previous clean terminal answer of the current primary run, retained
+	 * until the next turn boundary, run start, or reset. A turn whose committed
+	 * input consists solely of advisor cards starts an advisor continuation even
+	 * when the note was queued while the previous turn was still streaming.
+	 */
+	#advisorTerminalBoundary:
+		| {
+				messages: readonly AgentMessage[];
+				message: AgentMessage;
+				messageIndex: number;
+				endIndex: number;
+		  }
+		| undefined;
 	/**
 	 * True while a terminal-boundary {@link onPrimaryTurnEnd} callback runs
 	 * (deferred flush + catch-up wait). The agent loop still reports
@@ -726,10 +742,42 @@ export class SessionAdvisors {
 	/** Queues eligible primary updates for each live advisor. */
 	async onPrimaryTurnEnd(
 		messages: AgentMessage[],
-		willContinue: boolean | undefined,
+		context: AgentTurnEndContext | undefined,
 		signal?: AbortSignal,
 	): Promise<void> {
+		const willContinue = context?.willContinue;
 		const terminalBoundary = willContinue !== true;
+		const previousTerminal = this.#advisorTerminalBoundary;
+		this.#advisorTerminalBoundary = undefined;
+		const currentMessage = context?.message;
+		const currentMessageIndex = currentMessage === undefined ? -1 : messages.lastIndexOf(currentMessage);
+		if (
+			previousTerminal !== undefined &&
+			previousTerminal.messages === messages &&
+			currentMessageIndex > previousTerminal.endIndex &&
+			messages[previousTerminal.messageIndex] === previousTerminal.message
+		) {
+			const input = messages.slice(previousTerminal.endIndex, currentMessageIndex);
+			if (input.every(isAdvisorCard)) {
+				this.#advisorContinuation = { userMessage: lastPrimaryUserMessage(messages) };
+			}
+		}
+		if (
+			context !== undefined &&
+			currentMessage !== undefined &&
+			currentMessageIndex !== -1 &&
+			willContinue !== true &&
+			context.continuesTurn !== true &&
+			isTerminalTextAssistantAnswer(currentMessage) &&
+			currentMessage.stopDetails?.type !== "pause_turn"
+		) {
+			this.#advisorTerminalBoundary = {
+				messages,
+				message: currentMessage,
+				messageIndex: currentMessageIndex,
+				endIndex: messages.length,
+			};
+		}
 		if (terminalBoundary) this.#terminalUnwindActive = true;
 		// Delivery state follows primary boundaries even when review cadence skips a callback.
 		this.#advisorPrimaryWillContinue = willContinue === true;
@@ -1193,6 +1241,7 @@ export class SessionAdvisors {
 		this.#advisorPrimaryTurnsCompleted = 0;
 		this.#advisorPrimaryWillContinue = false;
 		this.#advisorContinuation = undefined;
+		this.#advisorTerminalBoundary = undefined;
 		this.#advisorInterruptImmuneTurnStart = undefined;
 		this.#advisorAutoResumeSuppressed = false;
 		this.#advisorBoundaryNotes = [];
@@ -2118,6 +2167,7 @@ export class SessionAdvisors {
 
 	/** Re-prime every advisor's transcript view after an in-conversation history rewrite. */
 	#resetAllAdvisorRuntimes(reason: string | undefined, compacted: boolean): void {
+		this.#advisorTerminalBoundary = undefined;
 		for (const a of this.#advisors) {
 			a.runtime.reset(reason);
 			// Match the conversation-boundary re-prime: a reset must not carry a
@@ -3052,6 +3102,7 @@ export class SessionAdvisors {
 	/** Clear terminal-unwind delivery when a new primary run starts. */
 	onPrimaryAgentStart(): void {
 		this.#terminalUnwindActive = false;
+		this.#advisorTerminalBoundary = undefined;
 	}
 
 	/** Restore normal advisor routing when the primary starts or continues work. */

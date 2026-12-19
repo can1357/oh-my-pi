@@ -162,6 +162,10 @@
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
 
+### Fixed
+
+- Advisor notes that arrive after a final answer no longer trigger another routine review ([#23046](https://github.com/can1357/oh-my-pi/pull/23046) by [@thaiphucc](https://github.com/thaiphucc))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
