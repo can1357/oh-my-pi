@@ -63,18 +63,22 @@ bun install -g @oh-my-pi/pi-coding-agent
 **Nix**
 
 ```sh
-# Run without installing
-nix run github:can1357/oh-my-pi
+# Run the prebuilt release on Linux or macOS (x86_64 and ARM64)
+nix run https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
 
 # Or install into the active profile (Nix < 2.30: `nix profile install`)
-nix profile add github:can1357/oh-my-pi
+nix profile add https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
+
+# Compile from source instead. Replace main with a beta tag or commit to pin it.
+nix run github:can1357/oh-my-pi/main
 ```
 
 Flake consumers can use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default`. A Home Manager configuration can install OMP and own its settings declaratively:
 
 ```nix
 {
-  inputs.omp.url = "github:can1357/oh-my-pi";
+  inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz";
+  # To compile from source instead, set the URL to "github:can1357/oh-my-pi/main".
 
   # In your Home Manager module:
   imports = [ inputs.omp.homeManagerModules.default ];
