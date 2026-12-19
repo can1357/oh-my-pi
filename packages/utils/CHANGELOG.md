@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `materializeString` now keeps ASCII and Latin-1 text 8-bit instead of copying it to UTF-16, which halves the memory of truncated tool output and raw SSE debug lines
+- `materializeString` now keeps ASCII and Latin-1 text 8-bit instead of copying it to UTF-16, which halves the memory of truncated tool output and raw SSE debug lines ([#23526](https://github.com/can1357/oh-my-pi/pull/23526) by [@Samyazz](https://github.com/Samyazz))
 
 ## [19.8.3] - 2026-12-19
 
