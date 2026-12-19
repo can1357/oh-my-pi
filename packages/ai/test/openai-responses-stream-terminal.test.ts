@@ -9,8 +9,10 @@
 //    accumulation buffer, mirroring the function_call branch.
 import { describe, expect, test } from "bun:test";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
+import { encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -220,10 +222,71 @@ describe("processResponsesStream: terminal events", () => {
 			stopReason: "length",
 			content: [readCall("a.txt"), patchCall("*** Begin Patch")],
 		},
+		{
+			name: "keeps a function call at length when its arguments.done carries the cut JSON prefix",
+			events: [
+				added(fnCall("fc"), 0),
+				fnDelta("fc", '{"path":"a.tx'),
+				ev("function_call_arguments.done", { output_index: 0, item_id: "fc", arguments: '{"path":"a.tx' }),
+				itemDone({ ...fnCall("fc", '{"path":"a.tx'), status: "incomplete" }, 0),
+			],
+			stopReason: "length",
+			content: [
+				expect.objectContaining({
+					type: "toolCall",
+					arguments: { __parseError: expect.any(String), __rawJson: '{"path":"a.tx' },
+				}),
+			],
+		},
+		{
+			name: "still promotes a function call whose arguments.done parses",
+			events: [
+				added(fnCall("fc"), 0),
+				fnDelta("fc", '{"path":"a.txt"}'),
+				ev("function_call_arguments.done", { output_index: 0, item_id: "fc", arguments: '{"path":"a.txt"}' }),
+			],
+			stopReason: "toolUse",
+			content: [readCall("a.txt")],
+		},
 	])("max-output incomplete $name", async ({ events, stopReason, content }) => {
 		const { output } = await run([...events, incomplete("max_output_tokens")]);
 		expect(output.stopReason).toBe(stopReason);
 		expect(output.content).toEqual([...content]);
+	});
+
+	// The auth gateway's Responses encoder sends a call's streamed text as its `arguments.done` when the call
+	// ends, and closes the item `completed`; at a `length` stop that text is the cut JSON prefix. The client
+	// must not read that `.done` as proof the call finished.
+	test("keeps a call that the gateway encoder cut at max output at length", async () => {
+		const call: ToolCall = { type: "toolCall", id: "call_1", name: "read", arguments: {} };
+		const message: AssistantMessage = {
+			...makeOutput(),
+			api: "openai-completions",
+			content: [call],
+			stopReason: "length",
+		};
+		const providerEvents: AssistantMessageEvent[] = [
+			{ type: "start", partial: message },
+			{ type: "toolcall_start", contentIndex: 0, partial: message },
+			{ type: "toolcall_delta", contentIndex: 0, delta: '{"path":"a.tx', partial: message },
+			{ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message },
+			{ type: "done", reason: "length", message },
+		];
+		const providerStream = new AssistantMessageEventStream();
+		queueMicrotask(() => {
+			for (const event of providerEvents) providerStream.push(event);
+			providerStream.end();
+		});
+		const sse = await new Response(encodeStream(providerStream, "gpt-test")).text();
+		const events: Ev[] = sse
+			.split("\n")
+			.filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+			.map(line => JSON.parse(line.slice("data: ".length)) as Ev);
+		expect(events.map(event => event.type)).toContain("response.function_call_arguments.done");
+
+		const { output } = await run(events);
+
+		expect(output.stopReason).toBe("length");
 	});
 
 	test.each([
