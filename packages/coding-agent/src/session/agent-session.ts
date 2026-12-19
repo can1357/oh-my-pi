@@ -1005,6 +1005,11 @@ function cacheModelKey(provider: string, modelId: string): string {
 	return `${provider}\u0000${modelId}`;
 }
 
+/** Whether requests to `a` and `b` can share provider sessions: same routed model over the same transport. */
+function sameProviderSessionRoute(a: Model, b: Model): boolean {
+	return routedModelsAreEqual(a, b) && a.api === b.api && a.baseUrl === b.baseUrl;
+}
+
 /**
  * A branch view folded up to `scanned`. The session manager extends its
  * memoized view in place on append and hands out a new array otherwise, so a
@@ -1794,6 +1799,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * dropped by the ACP host).
 	 */
 	#clientPromptInFlightCount = 0;
+	/**
+	 * Raised when a client prompt's own run claims the agent; cleared when the
+	 * client bracket drains. A run streaming while this is set counts as
+	 * client-owned (retries and continuations inside the bracket stay steerable).
+	 */
+	#clientRunClaimed = false;
 	/** Dialogs open and waiting for the user's answer; while any is, the computer turn is ended. */
 	#userWaitCount = 0;
 	/** Whether the open dialogs ended a prompt's computer turn, which goes on once they settle. */
@@ -1889,6 +1900,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
+	/**
+	 * Retired sessions of switches no model call has followed yet, with the model they served. A switch
+	 * is committed by the next model call: switching back before it puts them back untouched, the call
+	 * closes the rest once its run ends.
+	 */
+	#parkedProviderSessions = new Map<ProviderSessionState, Model>();
+	/**
+	 * Model and thinking selection the inherited prompt-cache key's prefix was last sent with, captured
+	 * when the first change since the last model call lands. The next call drops the key only if it
+	 * goes out with a different shape.
+	 */
+	#inheritedKeyShape: string | undefined;
 	readonly #cacheWarmer: CacheWarmer | undefined;
 	/** Transcript the warmer was last armed for: its confirmed entry describes no other transcript. */
 	#promptCacheArmSessionId: string | undefined;
@@ -2662,6 +2685,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
+		this.#clientRunClaimed = false;
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
@@ -2992,7 +3016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
-			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
+			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
@@ -3878,6 +3902,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
+		// Model and thinking changes are committed by the call that sends them, not when they are picked.
+		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#commitRequestShape()));
 		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
 		this.addDisposer(this.sessionManager.onPersistenceNotice(() => this.#mirrorTodoPhases()));
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed.
@@ -7813,9 +7839,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getPromptCacheStatus(nowMs = Date.now(), nextTokens?: number): PromptCacheStatus | undefined {
 		const warmer = this.#cacheWarmer;
 		if (!warmer) return undefined;
-		const view =
-			this.#promptCacheArmSessionId === this.sessionManager.getSessionId() ? warmer.confirmedView : undefined;
-		const confirmed = view?.entry;
+		const armed = this.#promptCacheArmSessionId === this.sessionManager.getSessionId();
+		const view = armed ? warmer.confirmedView : undefined;
+		// Back on a model after another one's turns: the entry this model confirmed speaks for its
+		// prefix, not the other model's newer one. It has no warm-up running.
+		const model = this.model;
+		const modelKey = model && wireModelKey(model);
+		const own =
+			armed && view?.entry && modelKey !== undefined && wireModelKey(view.entry.model) !== modelKey
+				? warmer.confirmedEntryFor(modelKey)
+				: undefined;
+		const confirmed = own ?? view?.entry;
 		const change = confirmed?.change;
 		// A replaced transcript (rewind, branch switch, reload, compaction) no longer extends the
 		// armed request; the branch now on screen says what its own replies cached.
@@ -7826,7 +7860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!entry) return undefined;
 		return promptCacheStatus(entry, {
 			nowMs,
-			warming: live ? view?.warming : undefined,
+			warming: live && !own ? view?.warming : undefined,
 			nextTokens: nextTokens ?? this.getContextUsage()?.tokens ?? 0,
 		});
 	}
@@ -7935,12 +7969,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The warmer's live keepalive can outlast what the branch records.
 		const confirmed =
 			this.#promptCacheArmSessionId === this.sessionManager.getSessionId()
-				? this.#cacheWarmer?.confirmedView?.entry
+				? this.#cacheWarmer?.confirmedEntryFor(modelKey)
 				: undefined;
-		if (
-			confirmed &&
-			cacheModelKey(confirmed.model.provider, confirmed.model.id) === cacheModelKey(provider, modelId)
-		) {
+		if (confirmed) {
 			expiresAt = Math.max(expiresAt, confirmed.touchedAt + confirmed.ttlMs, confirmed.keptAliveUntil ?? 0);
 		}
 		return nowMs < expiresAt;
@@ -8468,6 +8499,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#releaseInheritedProviderPromptCacheKey(): string | undefined {
 		const key = this.#inheritedProviderPromptCacheKey;
 		this.#inheritedProviderPromptCacheKey = undefined;
+		this.#inheritedKeyShape = undefined;
 		if (key === undefined || this.agent.promptCacheKey !== key) return undefined;
 		this.agent.promptCacheKey = undefined;
 		return key;
@@ -8487,6 +8519,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				error: String(error),
 			});
 		});
+	}
+
+	/** What the inherited prompt-cache key depends on: the routed model and the configured thinking selection. */
+	#requestShape(): string {
+		const model = this.model;
+		const route = model ? `${wireModelKey(model)}\u0000${model.api}\u0000${model.baseUrl ?? ""}` : "";
+		return `${route}\u0000${this.configuredThinkingLevel() ?? ""}`;
+	}
+
+	/** Called before a model or thinking change lands: remembers the shape the inherited key still matches. */
+	#notePromptShapeChanging(): void {
+		if (this.#inheritedProviderPromptCacheKey === undefined) return;
+		this.#inheritedKeyShape ??= this.#requestShape();
+	}
+
+	/**
+	 * Commits the model and thinking changes picked since the last model call: closes the provider sessions
+	 * the switches retired once this run ends, and drops the inherited prompt-cache key if this call goes out
+	 * with another model or thinking selection than the prefix it was inherited with.
+	 */
+	#commitRequestShape(): void {
+		this.#closeParkedProviderSessions();
+		const shape = this.#inheritedKeyShape;
+		if (shape === undefined) return;
+		this.#inheritedKeyShape = undefined;
+		if (shape !== this.#requestShape()) this.#clearInheritedProviderPromptCacheKey();
 	}
 
 	/**
@@ -10022,7 +10080,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether Spotlight compaction may run for this session (policy allows
+	 * Whether Spotlight compaction may run for this session (`spotlight.experiment.enabled`, policy allows
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
 	 */
 	isSpotlightCompactionAvailable(): boolean {
@@ -11198,6 +11256,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// refuse (keeping their content) instead of admitting after
 				// settle, mirroring #resetInFlight's wake.
 				if (this.#clientPromptInFlightCount === 0) {
+					this.#clientRunClaimed = false;
 					this.#wakeDispatchLiveWaiters();
 				}
 			}
@@ -11612,6 +11671,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				followUpBatch: followUps,
+				clientOwned: true,
 				images: normalizedImages,
 				prependMessages:
 					preludeMessages.length > 0 || keywordNotices.length > 0 || attachmentSourceNotices.length > 0
@@ -12132,6 +12192,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
+			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
+			clientOwned?: boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -12444,11 +12506,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when THIS
-					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run) — wake steers parked on
-					// the dispatch so they admit into the run they targeted.
-					this.#wakeDispatchLiveWaiters();
+					// first await: this callback fires exactly when this run
+					// goes live (never on a busy-retry that waits behind an
+					// autonomous run). A client prompt's claim wakes steers
+					// parked on the dispatch so they admit into the run they
+					// targeted.
+					if (options?.clientOwned) {
+						this.#clientRunClaimed = true;
+						this.#wakeDispatchLiveWaiters();
+					}
 					options?.followUpBatch?.release();
 				});
 				await run;
@@ -12873,7 +12939,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// until the owning prompt goes live, then admit: the steer injects
 		// at the first batch boundary of the run it was meant for, and the
 		// ACP bridge answers `injected`.
-		if (!this.agent.state.isStreaming) {
+		if (!this.#clientRunIsLive()) {
 			for (;;) {
 				await this.#waitForPromptDispatchLive();
 				// The owning prompt settled without going live (setup
@@ -12881,7 +12947,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// keep the caller's content instead of injecting into a
 				// dead run.
 				if (this.#abortInProgress || this.#clientPromptInFlightCount === 0) return false;
-				if (this.agent.state.isStreaming) break;
+				if (this.#clientRunIsLive()) break;
 				// The client prompt is still dispatching behind an
 				// autonomous run (e.g. an IRC wake its busy-retry is
 				// waiting out) that has since ended: keep parking — only
@@ -13038,10 +13104,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// not-admitted so the caller (the ACP bridge) keeps its content for the
 		// host; the enqueue below is synchronous, so nothing interleaves
 		// between this check and the message landing on the queue.
-		if (
-			options?.requireActiveRun &&
-			(this.#abortInProgress || !this.isStreaming || this.#clientPromptInFlightCount === 0)
-		) {
+		if (options?.requireActiveRun && (this.#abortInProgress || !this.#clientRunIsLive())) {
 			return false;
 		}
 		if (mode === "aside") {
@@ -13241,6 +13304,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// settled between the caller's reads and this registration.
 		if (this.#clientPromptInFlightCount === 0) wake();
 		else await gate.promise;
+	}
+
+	/** A client prompt's run claimed the agent and is still streaming. */
+	#clientRunIsLive(): boolean {
+		return this.#clientRunClaimed && this.agent.state.isStreaming;
 	}
 
 	/** Resolve every parked dispatch-live waiter (streaming rose, or drained). */
@@ -16488,19 +16556,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #setModelWithProviderSessionReset(model: Model, options?: { restoringSession: boolean }): Promise<void> {
+	async #setModelWithProviderSessionReset(
+		model: Model,
+		options?: { restoringSession: boolean; commit?: boolean },
+	): Promise<void> {
 		const currentModel = this.model;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
 		if (currentModel) {
-			// Requests from here on open fresh provider sessions. A response still streaming over the
-			// retired ones keeps them until its run ends — the whole run, tool turns included, so an
-			// idle Codex WebSocket stays connected that long.
-			this.#closeProviderSessionsForModelSwitch(currentModel, model, this.agent.waitForIdle());
+			// Reselecting the same routed model on the same transport keeps its provider sessions: their
+			// `previous_response_id` chain and Codex WebSocket still match the conversation, and retiring
+			// them forces a full-context replay on a fresh connection that misses the prompt cache.
+			// Otherwise requests from here on open fresh provider sessions, while the retired ones stay open
+			// (parked) until the next model call commits the switch: switching back first restores them, and
+			// a response still streaming over them keeps them until its run ends.
+			if (!sameProviderSessionRoute(currentModel, model)) {
+				for (const state of this.#retireProviderSessionsForModelSwitch(currentModel, model)) {
+					this.#parkedProviderSessions.set(state, currentModel);
+				}
+				this.#unparkProviderSessions(model);
+			}
+			// A transcript transition (reload, session switch) commits at once: its new history is
+			// no conversation the parked sessions can continue.
+			if (options?.commit) this.#closeParkedProviderSessions();
 			if (isChanging && !options?.restoringSession) {
 				this.#maintenance.noteModelSwitch(currentModel);
 				// A restore puts back the model the resumed session's prefix was cached under, so the
-				// key it just adopted from that session's header still matches; only a real switch clears it.
-				this.#clearInheritedProviderPromptCacheKey();
+				// key it just adopted from that session's header still matches; only a sent switch drops it.
+				this.#notePromptShapeChanging();
 			}
 		}
 		this.agent.setModel(model);
@@ -16552,6 +16634,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#closeCodexProviderSessionsForHistoryRewrite(): void {
+		// Parked sessions served the history before the rewrite: switching back must not revive them.
+		this.#closeParkedProviderSessions();
 		const currentModel = this.model;
 		if (currentModel?.api !== "openai-codex-responses") return;
 		this.#closeProviderSessionsForModelSwitch(currentModel, currentModel);
@@ -16586,12 +16670,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Moves the provider sessions a switch from `currentModel` to `nextModel` invalidates out of
-	 * `#providerSessionState`, so later requests open fresh ones, and closes those sessions once
-	 * `closeAfter` settles (at once without it). Sessions an earlier switch retired keep their own
-	 * deadline; `#closeAllProviderSessions` closes whatever is still retired.
+	 * Closes at once the provider sessions a switch from `currentModel` to `nextModel` would retire
+	 * (see {@link #retireProviderSessionsForModelSwitch}), for resets that invalidate them in place.
 	 */
-	#closeProviderSessionsForModelSwitch(currentModel: Model, nextModel: Model, closeAfter?: Promise<void>): void {
+	#closeProviderSessionsForModelSwitch(currentModel: Model, nextModel: Model): void {
+		this.#closeRetiredProviderSessions(this.#retireProviderSessionsForModelSwitch(currentModel, nextModel));
+	}
+
+	/** Closes the sessions switches parked once the current run ends: nothing can switch back to them any more. */
+	#closeParkedProviderSessions(): void {
+		if (this.#parkedProviderSessions.size === 0) return;
+		const parked = [...this.#parkedProviderSessions.keys()];
+		this.#parkedProviderSessions.clear();
+		void this.agent.waitForIdle().then(() => this.#closeRetiredProviderSessions(parked));
+	}
+
+	/** Puts back the sessions a switch away from `model` parked, where no newer session took their key. */
+	#unparkProviderSessions(model: Model): void {
+		for (const [state, owner] of this.#parkedProviderSessions) {
+			const providerKey = this.#retiredProviderSessions.get(state);
+			if (
+				providerKey === undefined ||
+				!sameProviderSessionRoute(owner, model) ||
+				this.#providerSessionState.has(providerKey)
+			) {
+				continue;
+			}
+			this.#parkedProviderSessions.delete(state);
+			this.#retiredProviderSessions.delete(state);
+			this.#providerSessionState.set(providerKey, state);
+		}
+	}
+
+	/**
+	 * Moves the provider sessions a switch from `currentModel` to `nextModel` invalidates out of
+	 * `#providerSessionState`, so later requests open fresh ones, and returns them for the caller to close.
+	 * `#closeAllProviderSessions` closes whatever is still retired.
+	 */
+	#retireProviderSessionsForModelSwitch(currentModel: Model, nextModel: Model): ProviderSessionState[] {
 		const providerKeys = new Set<string>();
 		if (currentModel.api === "openai-codex-responses" || nextModel.api === "openai-codex-responses") {
 			providerKeys.add("openai-codex-responses");
@@ -16636,9 +16752,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		if (retired.length === 0) return;
-		if (closeAfter) void closeAfter.then(() => this.#closeRetiredProviderSessions(retired));
-		else this.#closeRetiredProviderSessions(retired);
+		return retired;
 	}
 
 	/** Closes `states` (every retired session by default) that are still open, once each. */
@@ -16649,6 +16763,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const providerKey = this.#retiredProviderSessions.get(state);
 			if (providerKey === undefined) continue;
 			this.#retiredProviderSessions.delete(state);
+			this.#parkedProviderSessions.delete(state);
 			try {
 				state.close();
 			} catch (error) {
@@ -17819,6 +17934,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (shouldResetProviderState) {
 					await this.#setModelWithProviderSessionReset(targetModel, {
 						restoringSession: switchingToDifferentSession,
+						commit: true,
 					});
 				} else {
 					this.agent.setModel(targetModel);
@@ -17847,7 +17963,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const hasThinkingEntry = this.sessionManager.getBranch().some(entry => entry.type === "thinking_level_change");
+			const hasThinkingEntry = sessionContext.hasSavedThinkingEntry;
 			const hasServiceTierEntry = this.sessionManager
 				.getBranch()
 				.some(entry => entry.type === "service_tier_change");
@@ -17858,8 +17974,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// resumes in auto mode (reclassifying the next turn) instead of freezing at
 			// the last resolved level. Entries written before the `configured` field
 			// existed fall back to the concrete level (legacy pin-on-resume behavior).
-			// With no thinking entry, fall back to the global default so fresh sessions
-			// still classify their first turn.
+			// With no saved thinking entry (retry-fallback hops don't count), fall back
+			// to the global default so fresh sessions still classify their first turn.
 			const restoredConfigured = sessionContext.configuredThinkingLevel;
 			const restoredThinkingLevel: ConfiguredThinkingLevel | undefined =
 				hasThinkingEntry || (defaultThinkingLevel === AUTO_THINKING && sessionContext.thinkingLevel !== "off")
