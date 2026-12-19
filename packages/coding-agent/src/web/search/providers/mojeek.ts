@@ -1,4 +1,3 @@
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { Page } from "puppeteer-core";
@@ -7,7 +6,7 @@ import { SearchProviderError } from "../../../web/search/types";
 import { formatScraperQuery, type QuerySyntax } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { KeylessSearchProvider } from "./base";
 import type { LoadedHtmlPage } from "./browser-page";
 import { browserFetch } from "./browser-page";
 import {
@@ -194,21 +193,9 @@ export async function searchMojeek(params: SearchParams): Promise<SearchResponse
 }
 
 /** Search provider for Mojeek (independent index, no API key required). */
-export class MojeekProvider extends SearchProvider {
+export class MojeekProvider extends KeylessSearchProvider {
 	readonly id = "mojeek";
 	readonly label = "Mojeek";
-
-	isAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isKeyless(): boolean {
-		return true;
-	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchMojeek(params);
