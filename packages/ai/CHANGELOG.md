@@ -4,7 +4,7 @@
 
 ### Added
 
-- `usage.setProvider` takes a `CredentialRankingStrategy` for the runtime usage provider it installs; account selection, usage blocks and health use it ahead of `rankingStrategyResolver` while the override stays.
+- `usage.setProvider` takes a `CredentialRankingStrategy` for the runtime usage provider it installs; account selection, usage blocks and health use it ahead of `rankingStrategyResolver` while the override stays ([#23410](https://github.com/can1357/oh-my-pi/pull/23410) by [@Xytronix](https://github.com/Xytronix)).
 - `transport: pi-native` providers send session turns through their gateway's delta tunnel (`GET /v1/tunnel`) when the request sets `deltaTunnel`, uploading only what changed since the previous turn; the `x-omp-*` usage attribution rides the upgrade, and a gateway without the route keeps getting HTTP.
 - `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
 
