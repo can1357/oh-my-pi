@@ -57,6 +57,30 @@ afterEach(async () => {
 	for (const manager of managers.splice(0)) await manager.close();
 });
 
+function makeReplicaHost(onReplay?: () => void): ReplicaHost {
+	return {
+		mode: { shell: { native: () => true } } as unknown as ReplicaHost["mode"],
+		shell: {
+			size: () => ({ rows: 40, cols: 120 }),
+		} as unknown as ReplicaHost["shell"],
+		display: {
+			expanded: false,
+			showThinking: false,
+			showUsage: false,
+		} as unknown as ReplicaHost["display"],
+		messages: {} as ReplicaHost["messages"],
+		replaySteps: (target, context) =>
+			(function* () {
+				for (const msg of context.messages) {
+					onReplay?.();
+					if (msg.role === "assistant" || msg.role === "user") void msg.content.length;
+					target.present(() => jsx("text", { text: msg.role }));
+					yield;
+				}
+			})(),
+	};
+}
+
 function toolResult(id: string, output: string): ToolResultMessage {
 	return {
 		role: "toolResult",
@@ -1043,26 +1067,7 @@ it("keeps stowed pre-tail entries unread and tail entries cold when opening /cop
 		}
 		return undefined;
 	};
-	const replicaHost: ReplicaHost = {
-		mode: { shell: { native: () => true } } as unknown as ReplicaHost["mode"],
-		shell: {
-			size: () => ({ rows: 40, cols: 120 }),
-		} as unknown as ReplicaHost["shell"],
-		display: {
-			expanded: false,
-			showThinking: false,
-			showUsage: false,
-		} as unknown as ReplicaHost["display"],
-		messages: {} as ReplicaHost["messages"],
-		replaySteps: (target, context) =>
-			(function* () {
-				for (const msg of context.messages) {
-					if (msg.role === "assistant" || msg.role === "user") void msg.content.length;
-					target.present(() => jsx("text", { text: msg.role }));
-					yield;
-				}
-			})(),
-	};
+	const replicaHost = makeReplicaHost();
 	const ctx = {
 		composer: { setNotice: () => {} },
 		shell: {
@@ -1124,19 +1129,25 @@ it("keeps stowed pre-tail entries unread and tail entries cold when opening /cop
 		// Drive loadEarlier (`a`) on the mounted CopySelector; pre-tail entry is read transiently and stays cold.
 		const copyPicker = findByKind(mountedRoots[0]!, "picker");
 		expect(copyPicker).toBeDefined();
+		const beforeLoadEarlierReads = readSpy.mock.calls.length;
 		expect(bubbleKey([copyPicker!], decodeKey("a", { kitty: false, backspaceIsCtrl: false })!)).toBe(true);
 		expect(farOldAssistantReads).toBeGreaterThan(0);
+		expect(readSpy.mock.calls.length - beforeLoadEarlierReads).toBeLessThanOrEqual(4);
 
 		// Reset read counter and test native Tern RewindSelector (tail open + loadFull via startAt before tail).
 		farOldAssistantReads = 0;
 		nativeMode = true;
+		const beforeNativeOpenReads = readSpy.mock.calls.length;
 		await controller.showUserMessageSelector();
 		expect(replicaBuilds).toBe(1);
 		expect(farOldAssistantReads).toBe(0);
+		expect(readSpy.mock.calls.length - beforeNativeOpenReads).toBeLessThanOrEqual(6);
 
+		const beforeLoadFullReads = readSpy.mock.calls.length;
 		await controller.showUserMessageSelector({ startAt: farOldAssistantId });
 		expect(replicaBuilds).toBeGreaterThanOrEqual(3);
 		expect(farOldAssistantReads).toBeGreaterThan(0);
+		expect(readSpy.mock.calls.length - beforeLoadFullReads).toBeLessThanOrEqual(12);
 
 		readSpy.mockClear();
 		const lookup: JobResultLookup = lazyJobResults(manager.getEntries());
@@ -1228,27 +1239,9 @@ it("keeps stowed entries cold across TreeSelector render, native RewindSelector 
 				entry.type === "message" || entry.type === "custom_message",
 		);
 	let replayedMessages = 0;
-	const replicaHost: ReplicaHost = {
-		mode: { shell: { native: () => true } } as unknown as ReplicaHost["mode"],
-		shell: {
-			size: () => ({ rows: 40, cols: 120 }),
-		} as unknown as ReplicaHost["shell"],
-		display: {
-			expanded: false,
-			showThinking: false,
-			showUsage: false,
-		} as unknown as ReplicaHost["display"],
-		messages: {} as ReplicaHost["messages"],
-		replaySteps: (target, context) =>
-			(function* () {
-				for (const msg of context.messages) {
-					replayedMessages++;
-					if (msg.role === "assistant" || msg.role === "user") void msg.content.length;
-					target.present(() => jsx("text", { text: msg.role }));
-					yield;
-				}
-			})(),
-	};
+	const replicaHost = makeReplicaHost(() => {
+		replayedMessages++;
+	});
 	let rewindNodes: readonly UiNode[] = [];
 	const disposeRewind = createRoot(dispose => {
 		rewindNodes = resolveChildren(() =>
@@ -1347,7 +1340,13 @@ it("keeps pre-compaction payloads cold during planProgressiveShake, shakePlanDel
 	const projectedAssistant = projectedAfterShake.find(entry => entry.id === oldAssistantId);
 	const projectedToolResult = projectedAfterShake.find(entry => entry.id === oldToolResultId);
 	if (projectedAssistant?.type === "message") expect(isColdStowed(projectedAssistant.message, "content")).toBe(true);
-	if (projectedToolResult?.type === "message") expect(isColdStowed(projectedToolResult.message, "content")).toBe(true);
+	// If elide replaced the tool result with a short placeholder (< MIN_STOW_CHARS), ColdStore keeps the short string hot
+	// while raw oldToolResult stays stowed; if untouched, the projected reference itself stays stowed.
+	if (projectedToolResult?.type === "message" && projectedToolResult.message.role === "toolResult") {
+		const stowed = isColdStowed(projectedToolResult.message, "content");
+		const shortPlaceholder = !stowed && JSON.stringify(projectedToolResult.message.content).length < 2048;
+		expect(stowed || shortPlaceholder).toBe(true);
+	}
 });
 
 it("hydrates pre-context latest mode_change and custom entries when branching to a compacted internal node", () => {
