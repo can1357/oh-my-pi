@@ -2,6 +2,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { isDirective, lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import type { Token, Tokens } from "@oh-my-pi/pi-utils/marked";
+import { resolveEvalHighlightLanguage } from "../../../eval/language-meta";
 
 /** A runnable command found in the transcript. */
 export interface LastCommand {
@@ -31,7 +32,7 @@ function extractEvalCode(args: unknown): { code: string; language: string } | un
 		codeBlocks.push(code);
 		if (!languageResolved) {
 			const lang = (cell as { language?: unknown }).language;
-			language = lang === "js" ? "javascript" : "python";
+			language = resolveEvalHighlightLanguage(typeof lang === "string" ? lang : undefined);
 			languageResolved = true;
 		}
 	}

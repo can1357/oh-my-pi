@@ -15,6 +15,8 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import type { TspAgentProps, TspSpan } from "@oh-my-pi/pi-wire";
+import { type EvalHighlightLang, resolveEvalHighlightLanguage } from "../../eval/language-meta";
+import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 import { formatTaskId } from "../../task/task-details";
 import { formatChangesOmitted } from "../../tools/details/bash";
 import {
@@ -61,6 +63,7 @@ interface EvalRenderContext {
 /** One cell as the terminal draws it. */
 export interface EvalTermCell {
 	readonly language: EvalLanguage;
+	readonly highlightLang?: EvalHighlightLang;
 	/** Source reflowed for display. */
 	readonly code: string;
 	readonly title?: string;
@@ -121,12 +124,8 @@ const INK_STYLE: Readonly<Record<StatusInk, string | undefined>> = {
 };
 
 function cellLanguage(value: string | undefined): EvalLanguage {
-	return value === "js" ? "js" : "python";
-}
-
-/** The highlighter's name of a cell language. */
-export function highlightLanguage(language: EvalLanguage | undefined): "python" | "javascript" {
-	return language === "js" ? "javascript" : "python";
+	if (value === "py" || value === "python" || !value) return "python";
+	return value;
 }
 
 /** The call's cells, source reflowed for display. */
@@ -404,6 +403,7 @@ function cellState(status: EvalCellResult["status"], frozen: boolean, cancelled:
 
 interface CellRun {
 	readonly language: EvalLanguage;
+	readonly highlightLang?: EvalHighlightLang;
 	readonly code: string;
 	readonly title?: string;
 	readonly outputs?: readonly JSXNode[];
@@ -429,7 +429,7 @@ function CellBox(props: { readonly cell: CellRun; readonly index: number; readon
 				<RunInput
 					source={cell.code}
 					role="omp.tool.eval.input"
-					lang={highlightLanguage(cell.language)}
+					lang={resolveEvalHighlightLanguage(cell.language, cell.highlightLang)}
 					wrap={false}
 				/>
 			)}
@@ -449,7 +449,9 @@ function evalHead(
 	details?: EvalToolDetails,
 	frozen?: boolean,
 ): ToolHead {
-	const badges: { text: string; title?: string }[] = [...new Set(languages)].map(language => ({ text: language }));
+	const badges: { text: string; title?: string }[] = [
+		...new Set(languages.map(language => sanitizeDisplayLine(language))),
+	].map(text => ({ text }));
 	if (!frozen && details?.async?.state === "running")
 		badges.push({
 			text: "background",
@@ -529,7 +531,8 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 				<CellBox
 					cell={{
 						language,
-						code: formatEvalCodeForDisplay(cell.code, language),
+						...(cell.highlightLang !== undefined ? { highlightLang: cell.highlightLang } : {}),
+						code: formatEvalCodeForDisplay(cell.code, language, cell.highlightLang),
 						...(cell.title !== undefined ? { title: cell.title } : {}),
 						outputs: outputNodes(cell.output, cell.views, previewLines),
 						status: <StatusSection log={cell} expanded={expanded} />,
@@ -560,7 +563,8 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 			const status = cell.status === "running" && frozen ? (cancelled ? "pending" : "complete") : cell.status;
 			return {
 				language: languages[i]!,
-				code: formatEvalCodeForDisplay(cell.code, languages[i]!),
+				...(cell.highlightLang !== undefined ? { highlightLang: cell.highlightLang } : {}),
+				code: formatEvalCodeForDisplay(cell.code, languages[i]!, cell.highlightLang),
 				...(cell.title !== undefined ? { title: cell.title } : {}),
 				status,
 				...(cell.durationMs !== undefined ? { durationMs: cell.durationMs } : {}),

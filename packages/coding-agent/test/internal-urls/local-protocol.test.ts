@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,7 +9,11 @@ import {
 	listLocalFiles,
 	resolveLocalUrlToPath,
 } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	resolveCanonicalMissingPath,
+	UrlContainmentError,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/filesystem-resource";
+import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 
 describe("LocalProtocolHandler", () => {
 	let tmp: TempDir;
@@ -198,5 +202,94 @@ describe("LocalProtocolHandler", () => {
 		const files = await listLocalFiles(options);
 		expect(files.map(file => file.url)).toEqual(["local://sub/new.md", "local://mid.md", "local://old.md"]);
 		expect(files[0]?.path).toBe(path.join(root, "sub", "new.md"));
+	});
+
+	/** `linkBase` symlinks to `realBase`, standing in for a temp prefix such as macOS `/var` → `/private/var`. */
+	async function makeSymlinkedParent() {
+		const realBase = tmp.join("real-base");
+		const linkBase = tmp.join("link-base");
+		await fs.mkdir(realBase);
+		await fs.symlink(realBase, linkBase);
+		return { realBase, linkBase, canonicalBase: await fs.realpath(realBase) };
+	}
+
+	it("canonicalizes a missing root behind a symlinked parent to its real location", async () => {
+		if (process.platform === "win32") return;
+		const { linkBase, canonicalBase } = await makeSymlinkedParent();
+
+		const missingRoot = path.join(linkBase, "session", "local");
+		expect(await resolveCanonicalMissingPath(missingRoot, "local", "local://x.md")).toBe(
+			path.join(canonicalBase, "session", "local"),
+		);
+	});
+
+	it("keeps a write under a missing root valid when another writer creates the root mid-check behind a symlinked parent", async () => {
+		if (process.platform === "win32") return;
+		const { linkBase, canonicalBase } = await makeSymlinkedParent();
+		const artifactsDir = path.join(linkBase, "session");
+		const localRoot = path.join(artifactsDir, "local");
+		const target = path.join(localRoot, "notes", "x.md");
+
+		// The root appears right after `locate` found it missing, as when two writers start a session together.
+		const realRealpath = fs.realpath.bind(fs);
+		let created = false;
+		const realpath = spyOn(fs, "realpath").mockImplementation((async (
+			probe: Parameters<typeof fs.realpath>[0],
+			encoding?: Parameters<typeof fs.realpath>[1],
+		) => {
+			try {
+				return await realRealpath(probe, encoding);
+			} catch (error) {
+				if (!created && isEnoent(error) && String(probe) === localRoot) {
+					created = true;
+					await fs.mkdir(localRoot, { recursive: true });
+				}
+				throw error;
+			}
+		}) as typeof fs.realpath);
+		const located = await router
+			.locate("local://notes/x.md", context(artifactsDir), { create: true })
+			.finally(() => realpath.mockRestore());
+
+		expect(created).toBe(true);
+		expect(located).toBe(target);
+		await Bun.write(target, "written");
+		expect(await Bun.file(path.join(canonicalBase, "session", "local", "notes", "x.md")).text()).toBe("written");
+	});
+
+	it("fails closed on a dangling symlink, a symlink loop, or a file ancestor behind a symlinked parent", async () => {
+		if (process.platform === "win32") return;
+		const { realBase, linkBase } = await makeSymlinkedParent();
+		await fs.symlink(path.join(realBase, "gone"), path.join(realBase, "dangling"));
+		await fs.symlink(path.join(realBase, "loopB"), path.join(realBase, "loopA"));
+		await fs.symlink(path.join(realBase, "loopA"), path.join(realBase, "loopB"));
+		await Bun.write(path.join(realBase, "file.txt"), "x");
+		const failure = async (name: string): Promise<Error> => {
+			const error = await resolveCanonicalMissingPath(
+				path.join(linkBase, name, "x.md"),
+				"local",
+				`local://${name}/x.md`,
+			).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			if (!(error instanceof Error)) throw new Error(`expected ${name} to fail closed`);
+			return error;
+		};
+
+		const dangling = await failure("dangling");
+		expect(dangling).toBeInstanceOf(UrlContainmentError);
+		expect(dangling.message).toBe("local:// URL goes through a dangling symlink: local://dangling/x.md");
+		const loop = await failure("loopA");
+		expect(loop).toBeInstanceOf(UrlContainmentError);
+		expect(loop.message).toBe("local:// URL goes through a symlink loop: local://loopA/x.md");
+		const notDir = await failure("file.txt");
+		expect(notDir).not.toBeInstanceOf(UrlContainmentError);
+		expect(notDir.message).toBe("local:// URL goes through a file, not a directory: local://file.txt/x.md");
+
+		// A session root under the dangling link is refused by `locate` before anything is created.
+		await expect(
+			router.locate("local://x.md", context(path.join(linkBase, "dangling")), { create: true }),
+		).rejects.toThrow("local:// URL goes through a dangling symlink: local://x.md");
 	});
 });

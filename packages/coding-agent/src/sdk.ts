@@ -115,9 +115,9 @@ import { resolveProviderFileCredential } from "./blob-broker/provider-file-crede
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
-import { disposeVmContextsByOwner } from "./eval/js/context-manager";
+import { disposeEvalKernelsByOwner } from "./eval";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
-import { disposeAllKernelSessions, disposeKernelSessionsByOwner } from "./eval/py/executor";
+import { disposeAllKernelSessions } from "./eval/py/executor";
 import { defaultEvalSessionId } from "./eval/session-id";
 import type { EditMode } from "./tools/details/edit";
 import {
@@ -363,6 +363,7 @@ import { BashTool } from "./tools/bash";
 import { releaseComputerSessionsForOwner } from "./tools/computer/owner-state";
 import { defaultLoadModeForToolName } from "./tools/essential-tools";
 import { EvalTool } from "./tools/eval";
+import { hasAdvertisedExtraEvalBackend } from "./tools/eval-backends";
 import { GlobTool } from "./tools/glob";
 import { GrepTool } from "./tools/grep";
 import { ReadTool } from "./tools/read";
@@ -2907,6 +2908,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		agentRegistry.unregister(resolvedAgentId, ref);
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
+	let extensionRunnerRef: ExtensionRunner | undefined;
 
 	try {
 		const getActiveModelString = (): string | undefined => {
@@ -4293,6 +4295,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			createAnnotationsAPI,
 		);
+		extensionRunnerRef = extensionRunner;
+		toolSession.getExtensionRunner = () => extensionRunner;
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
 		extensionRunner.setUserWaitTracker(trackUserWait);
@@ -4446,6 +4450,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolRegistry.set(goalTool.name, wrapped);
 				builtInRegistryToolNames.add(goalTool.name);
 				nativeToolsByName.set(goalTool.name, wrapped);
+			}
+		}
+		const requestedNormalizedTools = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
+		const evalAllowedByRequest = restrictToolNames
+			? Boolean(requestedNormalizedTools?.includes("eval"))
+			: !requestedNormalizedTools || requestedNormalizedTools.includes("eval");
+		if (!toolRegistry.has("eval") && evalAllowedByRequest && hasAdvertisedExtraEvalBackend(toolSession)) {
+			const evalTool = await logger.time("createTools:eval:session", BUILTIN_TOOLS.eval, toolSession);
+			if (evalTool) {
+				const wrapped = wrapToolWithMetaNotice(evalTool);
+				toolRegistry.set(evalTool.name, wrapped);
+				builtInRegistryToolNames.add(evalTool.name);
+				nativeToolsByName.set(evalTool.name, wrapped);
 			}
 		}
 		for (const tool of wrappedExtensionTools) {
@@ -6566,6 +6583,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				syncForwardedSources(scopeKey);
 				if (restrictToolNames) return;
+				// Extensions that gained, lost or regained eval backends can make the `eval` tool newly
+				// worthwhile (or no longer worthwhile) in the session.
+				if ([...added, ...suspended, ...resumed].some(extension => (extension.evalBackends?.size ?? 0) > 0)) {
+					await session.reconcileBuiltinTools();
+				}
 				const suspendedToolNames = new Set(suspended.flatMap(extension => [...extension.tools.keys()]));
 				const resumedToolNames = new Set(resumed.flatMap(extension => [...extension.tools.keys()]));
 				for (const name of new Set([...suspendedToolNames, ...resumedToolNames])) {
@@ -7131,6 +7153,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				for (const prepared of deferredPrepared) forwardablePreparedExtensions.set(prepared.resolvedPath, prepared);
 				forwardableExtensionPaths.push(...deferredPaths);
 				await extensionRunner.addExtensions(loaded.extensions);
+				if (!restrictToolNames && loaded.extensions.some(extension => (extension.evalBackends?.size ?? 0) > 0)) {
+					await session.reconcileBuiltinTools();
+				}
 			});
 		}
 		if (startDeferredMCPDiscovery) {
@@ -7173,14 +7198,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					await asyncJobManager.dispose({ timeoutMs: 3_000 });
 				}
-				await releaseComputerSessionsForOwner(evalKernelOwnerId);
-				await disposeKernelSessionsByOwner(evalKernelOwnerId);
-				await disposeVmContextsByOwner(evalKernelOwnerId);
-				if (ownsAuthStorage) authStorage.close();
+				try {
+					await releaseComputerSessionsForOwner(evalKernelOwnerId);
+					await disposeEvalKernelsByOwner(evalKernelOwnerId, { extensionRunner: extensionRunnerRef });
+				} finally {
+					if (ownsAuthStorage) authStorage.close();
+				}
 			}
 		} catch (cleanupError) {
 			logger.warn("Failed to clean up createAgentSession resources after startup error", {
 				error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+				...(cleanupError instanceof AggregateError
+					? {
+							errors: cleanupError.errors.map(inner => (inner instanceof Error ? inner.message : String(inner))),
+						}
+					: {}),
 			});
 		}
 		throw error;

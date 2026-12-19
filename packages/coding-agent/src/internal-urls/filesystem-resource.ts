@@ -136,10 +136,36 @@ export async function ensureCreatableWithinRoot(
 	url: string,
 ): Promise<void> {
 	ensureWithinRoot(targetPath, realRoot, scheme, url);
+	const ancestor = await findExistingAncestor(targetPath, scheme, url, realRoot);
+	if (ancestor) ensureWithinRoot(ancestor.real, realRoot, scheme, url);
+}
+
+/**
+ * Canonical form of a possibly missing `targetPath`: the realpath of its deepest
+ * existing ancestor joined with the missing tail. Symlink loops, file ancestors,
+ * and dangling symlinks fail closed; errors name `url`, never the on-disk path.
+ */
+export async function resolveCanonicalMissingPath(targetPath: string, scheme: string, url: string): Promise<string> {
+	const ancestor = await findExistingAncestor(targetPath, scheme, url);
+	if (!ancestor) return targetPath;
+	const tail = path.relative(ancestor.path, targetPath);
+	return path.resolve(ancestor.real, tail);
+}
+
+/**
+ * Walk from `targetPath` toward the filesystem root (or `stopAt`) and return the first
+ * entry that realpaths, with its realpath; `undefined` when none exists. Throws on symlink
+ * loops, file ancestors, and dangling symlinks.
+ */
+async function findExistingAncestor(
+	targetPath: string,
+	scheme: string,
+	url: string,
+	stopAt?: string,
+): Promise<{ path: string; real: string } | undefined> {
 	for (let current = targetPath; ; current = path.dirname(current)) {
 		try {
-			ensureWithinRoot(await fs.realpath(current), realRoot, scheme, url);
-			return;
+			return { path: current, real: await fs.realpath(current) };
 		} catch (error) {
 			if (hasFsCode(error, "ELOOP")) {
 				throw new UrlContainmentError(`${scheme}:// URL goes through a symlink loop: ${url}`);
@@ -155,7 +181,7 @@ export async function ensureCreatableWithinRoot(
 			isLink = false;
 		}
 		if (isLink) throw new UrlContainmentError(`${scheme}:// URL goes through a dangling symlink: ${url}`);
-		if (current === realRoot || path.dirname(current) === current) return;
+		if (current === stopAt || path.dirname(current) === current) return undefined;
 	}
 }
 

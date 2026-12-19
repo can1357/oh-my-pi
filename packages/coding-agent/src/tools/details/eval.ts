@@ -1,10 +1,11 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { EvalHighlightLang } from "../../eval/language-meta";
 import type { OutputMeta } from "../output-meta-format";
 import type { ToolCommandRenderDispatch } from "./tool-commands";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 
 /** Runtime backend that an eval cell dispatches to. */
-export type EvalLanguage = "python" | "js";
+export type EvalLanguage = "python" | "js" | (string & {});
 
 /** Status event emitted by eval prelude helpers for TUI rendering. */
 export interface EvalStatusEvent {
@@ -50,6 +51,7 @@ export interface EvalCellResult {
 	title?: string;
 	code: string;
 	language?: EvalLanguage;
+	highlightLang?: EvalHighlightLang;
 	/** The cell's printed text plus image notes; the model's result adds the `log()` lines of `statusEvents`. */
 	output: string;
 	/** Pretty views of spans of `output`, in print order. */

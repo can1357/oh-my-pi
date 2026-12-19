@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as zod from "@oh-my-pi/omptype/zod";
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { ThinkingLevel, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
 	Model,
@@ -26,6 +26,12 @@ import { getExtensionNameFromPath } from "../../discovery/helpers";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
+import {
+	EVAL_BACKEND_ID_PATTERN,
+	type EvalBackendDefinition,
+	RESERVED_EVAL_BACKEND_IDS,
+	recordValidatedEvalBackendApproval,
+} from "../../eval/plugin-host";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
@@ -70,6 +76,24 @@ type LoadedExtensionModule = ExtensionFactory | { default?: ExtensionFactory };
 
 /** RFC 3986 scheme syntax, lowercased, two characters at least so `c` cannot capture `C:/` paths. */
 const LINK_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]+$/;
+
+/**
+ * Whether `value` is a static {@link ToolApprovalDecision} a plugin eval backend may declare: a bare tier or a
+ * well-formed decision object. `policy: "allow"` is refused, since it would override the user's `always-ask` mode
+ * and `tools.approval` policy; a plugin may only tighten with `"deny"` or `"prompt"`.
+ */
+function isToolApprovalDecision(value: unknown): value is ToolApprovalDecision {
+	if (value === "read" || value === "write" || value === "exec") return true;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const { tier, reason, override, policy } = value as Record<string, unknown>;
+	return (
+		(tier === "read" || tier === "write" || tier === "exec") &&
+		(reason === undefined || typeof reason === "string") &&
+		(override === undefined || typeof override === "boolean") &&
+		(policy === undefined || policy === "deny" || policy === "prompt")
+	);
+}
+
 /** `todo.backend` ids: safe to print and to type in a config file. */
 const TODO_BACKEND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -400,6 +424,76 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			throw new TypeError(`Todo backend "${id}" apply must be a function`);
 		}
 		(this.extension.todoBackends ??= new Map()).set(id, definition);
+	}
+
+	registerEvalBackend(definition: EvalBackendDefinition): void {
+		const id = definition.id;
+		if (typeof id !== "string" || !EVAL_BACKEND_ID_PATTERN.test(id)) {
+			throw new TypeError(
+				'Eval backend id must be lowercase letters, digits, "_" or "-", starting with a lowercase letter',
+			);
+		}
+		if (RESERVED_EVAL_BACKEND_IDS.has(id)) {
+			throw new Error(`Eval backend id "${id}" is reserved for omp's built-in eval runtimes`);
+		}
+		if (typeof definition.label !== "string" || sanitizeDisplayLine(definition.label).length === 0) {
+			throw new TypeError(
+				`Eval backend "${id}" label must be text that is not blank once control sequences are removed`,
+			);
+		}
+		for (const field of ["runtimeDescription", "inputLabel", "standalonePrelude"] as const) {
+			const text = definition[field];
+			if (text !== undefined && typeof text !== "string") {
+				throw new TypeError(`Eval backend "${id}" ${field} must be a string`);
+			}
+		}
+		if (definition.inputLabel !== undefined && sanitizeDisplayLine(definition.inputLabel).length === 0) {
+			throw new TypeError(
+				`Eval backend "${id}" inputLabel must be text that is not blank once control sequences are removed`,
+			);
+		}
+		if (definition.highlightLang !== "javascript" && definition.highlightLang !== "python") {
+			throw new TypeError(`Eval backend "${id}" highlightLang must be "javascript" or "python"`);
+		}
+		if (
+			definition.preludeFlavor !== undefined &&
+			definition.preludeFlavor !== "js" &&
+			definition.preludeFlavor !== "py"
+		) {
+			throw new TypeError(`Eval backend "${id}" preludeFlavor must be "js" or "py"`);
+		}
+		const rawApproval = definition.approval;
+		const approval =
+			typeof rawApproval === "object" && rawApproval !== null ? Object.freeze({ ...rawApproval }) : rawApproval;
+		if (approval !== undefined && !isToolApprovalDecision(approval)) {
+			throw new TypeError(
+				`Eval backend "${id}" approval must be "read", "write", "exec", or an object with a valid tier and an optional "deny" or "prompt" policy`,
+			);
+		}
+		for (const flag of ["approvalTouchesFilesystem", "boundedTimeout"] as const) {
+			if (definition[flag] !== undefined && typeof definition[flag] !== "boolean") {
+				throw new TypeError(`Eval backend "${id}" ${flag} must be a boolean`);
+			}
+		}
+		if (typeof definition.checkAvailability !== "function") {
+			throw new TypeError(`Eval backend "${id}" must have a checkAvailability function`);
+		}
+		if (typeof definition.execute !== "function") {
+			throw new TypeError(`Eval backend "${id}" must have an execute function`);
+		}
+		for (const fnField of [
+			"promptDescription",
+			"criticalGuidance",
+			"isAdvertised",
+			"prepareSource",
+			"disposeByOwner",
+		] as const) {
+			if (definition[fnField] !== undefined && typeof definition[fnField] !== "function") {
+				throw new TypeError(`Eval backend "${id}" ${fnField} must be a function`);
+			}
+		}
+		recordValidatedEvalBackendApproval(definition, approval);
+		(this.extension.evalBackends ??= new Map()).set(id, definition);
 	}
 
 	getFlag(name: string): boolean | string | undefined {

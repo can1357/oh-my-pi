@@ -5,12 +5,14 @@
  * Only a previous load can tell whether an extension's factory registers state
  * that must exist before the first frame: model providers (startup model
  * resolution), keyboard shortcuts (bound once at editor setup), composer shapes
- * (installed at UI init), file-mutation fallbacks (installed at runner init), or
- * custom message renderers, assistant reply renderers and link schemes (the
- * first frame replays the transcript with them, and the schemes reach the
- * markdown renderer at UI init), or the todo backend `todo.backend` selects
- * (a resumed session's list goes to it at `session_start`; an extension whose
- * backends are all unselected may defer). Each load records that verdict in agent.db,
+ * (installed at UI init), file-mutation fallbacks (installed at runner init),
+ * eval backends (the `eval` tool's languages and prompt are built with the
+ * session's tools), or custom message renderers, assistant reply renderers and
+ * link schemes (the first frame replays the transcript with them, and the
+ * schemes reach the markdown renderer at UI init), or the todo backend
+ * `todo.backend` selects (a resumed session's list goes to it at
+ * `session_start`; an extension whose backends are all unselected may defer).
+ * Each load records that verdict in agent.db,
  * keyed by the module's resolved path and fingerprinted by its size and mtime.
  * A source with no verdict for its current fingerprint loads eagerly and
  * records one, so a changed module is never deferred on stale knowledge.
@@ -23,7 +25,7 @@ import type { Extension } from "./types";
 
 // Bumped whenever canBindAfterStartup counts a new registration, so verdicts recorded without it
 // are not trusted.
-const CACHE_PREFIX = "extension_startup:v3:";
+const CACHE_PREFIX = "extension_startup:v4:";
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface StartupVerdict {
@@ -83,7 +85,8 @@ export function canBindAfterStartup(extension: Extension): boolean {
 		extension.assistantTextRenderers.length === 0 &&
 		extension.assistantThinkingRenderers.length === 0 &&
 		extension.linkSchemes.length === 0 &&
-		extension.messageRenderers.size === 0
+		extension.messageRenderers.size === 0 &&
+		(extension.evalBackends?.size ?? 0) === 0
 	);
 }
 

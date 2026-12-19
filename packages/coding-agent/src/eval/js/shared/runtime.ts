@@ -19,7 +19,7 @@ import type { EvalPreludeSource } from "../worker-protocol";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
-import { JAVASCRIPT_PRELUDE_SOURCE } from "./prelude";
+import { JAVASCRIPT_ORCHESTRATION_EXPORTS, JAVASCRIPT_PRELUDE_SOURCE } from "./prelude";
 import type { RunTouchLog } from "../worker-protocol";
 import { trackedBuiltin } from "./file-tracking";
 import { diagnoseCellSyntaxError, wrapCode } from "./rewrite-imports";
@@ -52,7 +52,7 @@ export interface RuntimeHooks {
  * the payload with a note so echoing the result cannot flood the transcript
  * with base64.
  */
-function surfaceBridgedToolImages(value: unknown, hooks: RuntimeHooks): unknown {
+export function surfaceBridgedToolImages(value: unknown, onDisplay: (output: EvalDisplayOutput) => void): unknown {
 	if (!isRecord(value)) return value;
 	const { images, ...rest } = value;
 	if (!Array.isArray(images) || images.length === 0) return value;
@@ -61,7 +61,7 @@ function surfaceBridgedToolImages(value: unknown, hooks: RuntimeHooks): unknown 
 		if (!isRecord(image)) continue;
 		const { data, mimeType } = image;
 		if (typeof data !== "string" || typeof mimeType !== "string") continue;
-		hooks.onDisplay({ type: "image", data, mimeType, ...evalImageMetadata(image) });
+		onDisplay({ type: "image", data, mimeType, ...evalImageMetadata(image) });
 		displayed++;
 	}
 	if (displayed === 0) return value;
@@ -108,26 +108,15 @@ const BASE64_STRICT_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const DECIMAL_CSV_RE = /^\d{1,3}(?:,\d{1,3})*$/;
 
 const PRELUDE_GLOBAL_KEYS = [
+	"__omp_options_arg__",
 	"__omp_tools__",
 	"console",
 	"print",
 	"tool",
 	"functions",
-	"completion",
-	"output",
-	"agent",
-	"wait",
-	"AgentHandle",
-	"CompletionHandle",
-	"judge",
-	"judgeBatch",
-	"JudgmentBatch",
-	"JudgmentItem",
-	"workpool",
-	"WorkPool",
+	...JAVASCRIPT_ORCHESTRATION_EXPORTS,
 	"log",
 	"phase",
-	"budget",
 	"read",
 	"write",
 	"env",
@@ -137,6 +126,16 @@ const PRELUDE_GLOBAL_KEYS = [
 function isStrictBase64(s: string): boolean {
 	if (s.length === 0 || s.length % 4 !== 0) return false;
 	return BASE64_STRICT_RE.test(s);
+}
+
+function bytesToBase64(values: readonly unknown[], parseString = false): string | null {
+	const bytes = new Uint8Array(values.length);
+	for (let i = 0; i < values.length; i++) {
+		const n = parseString ? Number(values[i]) : values[i];
+		if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 255) return null;
+		bytes[i] = n;
+	}
+	return bytes.toBase64();
 }
 
 /**
@@ -154,36 +153,13 @@ function isStrictBase64(s: string): boolean {
 function coerceImageBase64(data: unknown): string | null {
 	if (typeof data === "string") {
 		if (isStrictBase64(data)) return data;
-		if (DECIMAL_CSV_RE.test(data)) {
-			const parts = data.split(",");
-			const bytes = new Uint8Array(parts.length);
-			for (let i = 0; i < parts.length; i++) {
-				const n = Number(parts[i]);
-				if (!Number.isInteger(n) || n < 0 || n > 255) return null;
-				bytes[i] = n;
-			}
-			return Buffer.from(bytes).toString("base64");
-		}
-		return null;
+		return DECIMAL_CSV_RE.test(data) ? bytesToBase64(data.split(","), true) : null;
 	}
-	if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
-	if (data instanceof ArrayBuffer) return Buffer.from(data).toString("base64");
-	if (ArrayBuffer.isView(data)) {
-		const view = data as ArrayBufferView;
-		return Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString("base64");
-	}
-	if (data && typeof data === "object") {
-		const obj = data as { type?: unknown; data?: unknown };
-		if (obj.type === "Buffer" && Array.isArray(obj.data)) {
-			const arr = obj.data as unknown[];
-			const bytes = new Uint8Array(arr.length);
-			for (let i = 0; i < arr.length; i++) {
-				const n = arr[i];
-				if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 255) return null;
-				bytes[i] = n;
-			}
-			return Buffer.from(bytes).toString("base64");
-		}
+	if (data instanceof Uint8Array) return data.toBase64();
+	if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) return new Uint8Array(data).toBase64();
+	if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).toBase64();
+	if (isRecord(data) && data.type === "Buffer" && Array.isArray(data.data)) {
+		return bytesToBase64(data.data);
 	}
 	return null;
 }
@@ -543,6 +519,7 @@ export class JsRuntime {
 			// A previous runtime may still own its initialized prelude globals.
 			// This runtime needs its own console bridge, not the restored host console.
 			__omp_js_prelude_loaded__: false,
+			__omp_orchestration_loaded__: false,
 			__omp_helpers__: this.helpers,
 			__omp_call_tool__: async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
 				const hooks = this.#activeHooks("tool");
@@ -550,13 +527,17 @@ export class JsRuntime {
 				const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
 				// Every embedder of this runtime gets the pre-aborted guarantee, even those whose hooks drop `signal`.
 				signal?.throwIfAborted();
-				return surfaceBridgedToolImages(await hooks.callTool(name, args, signal), hooks);
+				return surfaceBridgedToolImages(await hooks.callTool(name, args, signal), output =>
+					hooks.onDisplay(output),
+				);
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
 				if (!hooks) return undefined;
 				const payload = { name, parameters };
-				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), hooks);
+				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), output =>
+					hooks.onDisplay(output),
+				);
 			},
 			__omp_import__: async (source: string, options?: ImportCallOptions) => {
 				const filename = this.#activeFilename();
@@ -939,7 +920,8 @@ function logConsoleArgs(level: string, args: unknown[], hooks: RuntimeHooks, sit
 	}
 }
 
-const NUMERIC_CELL_RE = /^[-+]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|\d+n|Infinity)$|^NaN$/;
+/** Matches cell values that render as bare numeric literals (incl. bigint, Infinity, NaN). */
+export const NUMERIC_CELL_RE = /^[-+]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|\d+n|Infinity)$|^NaN$/;
 
 /** Splits a `│ a │ b │` box row into trimmed cells; `null` when the line is not a row. */
 function tableRowCells(line: string): string[] | null {
@@ -988,7 +970,7 @@ function parseConsoleTable(rendered: string): { kind: "table"; columns: EvalTabl
 }
 
 /** A string cell's text without the quotes `inspect` puts around it (`'Ada'` → `Ada`). */
-function unquoteCell(cell: string): string {
+export function unquoteCell(cell: string): string {
 	const quote = cell[0];
 	if (cell.length < 2 || (quote !== "'" && quote !== '"' && quote !== "`") || cell.at(-1) !== quote) return cell;
 	return cell.slice(1, -1).replaceAll(`\\${quote}`, quote);

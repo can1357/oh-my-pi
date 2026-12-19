@@ -125,9 +125,9 @@ This pattern policy controls approval for the `bash` tool; it is not process or 
 The disabled-by-default Eval [`computer` API](./computer-use.md) chooses its tier per call:
 
 - direct helpers (`computer.windows()`, `win.screenshot()`, `win.ax()`, `el.bounds()`, `computer.clipboard.read()`, …) use `read` when the invoked method is inspection-only and `exec` for input, focus, mutation, and `clipboard.write`; read calls also run under the worker's read-only guard;
-- `computer.run(fnOrCode, options)` uses `read` only for `read_only: true` (JavaScript trailing option or Python keyword); `read_only: false`, a missing field, malformed arguments, or any other value uses `exec`.
+- `computer.run(fnOrCode, options)` always uses `exec`, including with `read_only: true`: the evaluated code has full host access, so the tier cannot be lowered by a flag. `read_only` only blocks mutation through the `desktop` facade.
 
-The approval prompt shows `read-only` when applicable, followed by the resolved JavaScript (truncated to 2,000 characters by the standard formatter). For `computer.run`, `read_only: true` also enables the worker's desktop guard: input, focus, mutation, and clipboard writes throw. It is not static analysis or a general JavaScript sandbox.
+The approval prompt shows `read-only` when applicable, followed by the resolved JavaScript (truncated to 2,000 characters by the standard formatter). For `computer.run`, `read_only: true` enables the worker's desktop guard (input, focus, mutation, and clipboard writes throw) but does not change the approval tier. It is not static analysis or a general JavaScript sandbox.
 
 `computer.control.acquire` asks the user before handing the agent foreground control, in every mode, and answers `no-ui` when nobody can be asked. Only `tools.approval["computer.control"]` answers it without asking: `allow` grants control even without an interactive UI, for unattended machines, and `deny` refuses it. The approval mode and `tools.approval.computer` never grant it, because the default `yolo` would otherwise let every headless subagent take the user's foreground.
 

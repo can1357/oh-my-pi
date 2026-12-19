@@ -9,7 +9,7 @@ import { normalizePackageRequirements } from "./package-requirements";
 
 /** Code-only eval input; standalone percent commands prepare files or dependencies. */
 export interface EvalSourceInput {
-	language: "py" | "js";
+	language: string;
 	code: string;
 }
 
@@ -22,9 +22,31 @@ export interface PreparedEvalSource {
 	environment?: "managed" | "project";
 }
 
+const STANDALONE_COMMAND = /^%(load|pip|bun|environment)(?:[ \t]+([\s\S]*))?$/;
+
+/** Name of the standalone percent command `code` consists of, if any. */
+export function standaloneEvalCommand(code: string): "load" | "pip" | "bun" | "environment" | undefined {
+	return STANDALONE_COMMAND.exec(code.trim())?.[1] as "load" | "pip" | "bun" | "environment" | undefined;
+}
+
+/** The single script path of a standalone `%load <path>` cell; `undefined` when `code` is no such cell or does not parse. */
+export function standaloneLoadTarget(code: string): string | undefined {
+	const command = STANDALONE_COMMAND.exec(code.trim());
+	if (command?.[1] !== "load") return undefined;
+	const rawArgs = command[2] ?? "";
+	if (/[\r\n]/.test(rawArgs)) return undefined;
+	try {
+		const [file, ...rest] = parseCommandArgs(rawArgs, { strict: true });
+		return file && rest.length === 0 ? file : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Resolve standalone percent commands without downloads, execution, or source
- * echo. Python only intercepts `%load` (for internal URL paths); its `%pip`
+ * echo. Only JavaScript intercepts `%pip`, `%bun`, and `%environment`; every other
+ * language intercepts `%load` alone (for internal URL paths), and Python's `%pip`
  * runs through the runner's own magic in the kernel's interpreter.
  */
 export async function prepareEvalSource(
@@ -33,8 +55,8 @@ export async function prepareEvalSource(
 	signal?: AbortSignal,
 ): Promise<PreparedEvalSource> {
 	throwIfAborted(signal);
-	const command = /^%(load|pip|bun|environment)(?:[ \t]+([\s\S]*))?$/.exec(input.code.trim());
-	if (!command || (input.language === "py" && command[1] !== "load")) return { code: input.code };
+	const command = STANDALONE_COMMAND.exec(input.code.trim());
+	if (!command || (input.language !== "js" && command[1] !== "load")) return { code: input.code };
 	const rawArgs = command[2] ?? "";
 	if (/[\r\n]/.test(rawArgs)) {
 		throw new ToolError(

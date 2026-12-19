@@ -128,7 +128,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - Approval:
   - Inspection helpers (`windows`, `screenshot`, `ax`, `find`, `value`, `bounds`, `clipboard.read`, …) need read approval.
   - Input and mutation helpers need exec approval.
-  - `computer.run` uses `read_only: true` for the read tier, which also blocks facade mutation.
+  - `computer.run` always needs exec approval (even with `read_only: true`, which only blocks facade mutation).
 - `computer.run` executes in the persistent JavaScript session with full Bun/Node and tool-bridge access; it is not sandboxed.
   Window handles, screenshot frames, and AX refs persist across calls until `computer.close()`, which ends the session; the next call opens a new one.
 - `computer.capabilities()` reports native permissions and `applications`, `menus`, `heldInput`, `spaces`, and `globalEscape` support;

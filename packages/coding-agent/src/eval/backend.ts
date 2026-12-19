@@ -5,6 +5,7 @@ import type { BackendProbeOptions } from "./probe";
 import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
 import type { EvalCellResult } from "./executor-base";
 import type { FileChange } from "../tools/file-changes";
+import type { EvalHighlightLang } from "./language-meta";
 
 /** Per-cell execute() options. */
 export interface ExecutorBackendExecOptions {
@@ -62,7 +63,7 @@ export interface ExecutorBackend {
 	readonly id: EvalLanguage;
 	readonly label: string;
 	/** Source language identifier passed to the syntax highlighter (e.g. "python", "javascript"). */
-	readonly highlightLang: string;
+	readonly highlightLang: EvalHighlightLang;
 	/** Cheap availability check. Used by backend resolution and bounded by the caller's probe options. */
 	checkAvailability(session: ToolSession, opts?: BackendProbeOptions): Promise<BackendAvailability>;
 	/** Execute one cell. Caller invokes once per cell and aggregates results. */

@@ -15,10 +15,12 @@ export async function resolvePythonEvalWarning({
 	cwd,
 	settings,
 	signal,
+	extraBackendLabels,
 }: {
 	cwd: string;
 	settings: Settings;
 	signal?: AbortSignal;
+	extraBackendLabels?: readonly string[];
 }): Promise<string | undefined> {
 	if (!cfgEvalPy.get(settings)) return undefined;
 	const interpreter = cfgPythonInterpreter.get(settings)?.trim() || undefined;
@@ -27,8 +29,12 @@ export async function resolvePythonEvalWarning({
 	if (availability.ok || signal?.aborted) return undefined;
 	// The reason embeds interpreter paths and spawn errors: shorten home, strip controls, bound length.
 	const [reason] = sanitizeDisplayWarnings([availability.reason ?? "no working Python interpreter"]);
-	return cfgEvalJs.get(settings)
-		? `Python eval unavailable (${reason}); eval will run JavaScript only. ${PYTHON_FIX_HINT}`
+	// Backend labels come from registrations: bound and strip them like the probe reason; empty ones name nothing.
+	const namedLabels = (extraBackendLabels ?? []).filter(label => label.trim().length > 0);
+	const extraLabels = sanitizeDisplayWarnings(namedLabels).filter(label => label.length > 0);
+	const availableBackends = [...(cfgEvalJs.get(settings) ? ["JavaScript"] : []), ...extraLabels];
+	return availableBackends.length > 0
+		? `Python eval unavailable (${reason}); eval will run ${availableBackends.join(" / ")} only. ${PYTHON_FIX_HINT}`
 		: `Eval tool unavailable: ${reason}, and JavaScript eval is disabled. ${PYTHON_FIX_HINT}`;
 }
 
@@ -45,17 +51,19 @@ export async function resolveFirstLaunchPythonEvalWarning({
 	cwd,
 	settings,
 	signal,
+	extraBackendLabels,
 }: {
 	args: Pick<Args, "continue" | "resume" | "fromClaude" | "fromCodex" | "fromAgy" | "tools" | "noTools">;
 	lastChangelogVersion: string | undefined;
 	cwd: string;
 	settings: Settings;
 	signal?: AbortSignal;
+	extraBackendLabels?: readonly string[];
 }): Promise<string | undefined> {
 	if (lastChangelogVersion !== undefined) return undefined;
 	if (args.continue || args.resume || args.fromClaude || args.fromCodex || args.fromAgy) return undefined;
 	// An explicit --tools list wins over --no-tools, matching session tool selection.
 	const evalExposed = args.tools ? args.tools.includes("eval") : !args.noTools;
 	if (!evalExposed) return undefined;
-	return resolvePythonEvalWarning({ cwd, settings, signal });
+	return resolvePythonEvalWarning({ cwd, settings, signal, extraBackendLabels });
 }

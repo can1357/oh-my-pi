@@ -7,8 +7,10 @@ import {
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkHeadBytes,
 } from "../../tools/output-meta";
+import { toExecutorBackendResult } from "../backend-helpers";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
+import { isTimeoutReason } from "../kernel-base";
 import { executeInVmContext, hasLiveVmContext, JsRunStoppedError } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
@@ -58,13 +60,6 @@ function getExecutionTimeoutMs(options: Pick<JsExecutorOptions, "deadlineMs" | "
 		return Math.max(1, options.deadlineMs - Date.now());
 	}
 	return options.timeoutMs;
-}
-
-function isTimeoutReason(reason: unknown): boolean {
-	return (
-		(reason instanceof DOMException && reason.name === "TimeoutError") ||
-		(reason instanceof Error && reason.name === "TimeoutError")
-	);
 }
 
 const JS_PACKAGE_INSTALL_TIMEOUT_MS = 10 * 60_000;
@@ -188,21 +183,12 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				},
 			},
 		});
-		const summary = await outputSink.dump();
-		return {
-			output: summary.output,
+		return toExecutorBackendResult({
+			...(await outputSink.dump()),
+			displayOutputs,
 			exitCode: 0,
 			cancelled: false,
-			truncated: summary.truncated,
-			artifactId: summary.artifactId,
-			artifactElidedBytes: summary.artifactElidedBytes,
-			artifactError: summary.artifactError,
-			totalLines: summary.totalLines,
-			totalBytes: summary.totalBytes,
-			outputLines: summary.outputLines,
-			outputBytes: summary.outputBytes,
-			displayOutputs,
-		};
+		});
 	} catch (error) {
 		const activeSignal = packageWorkComplete ? signal : packageSignal;
 		// Every requested cancellation (the caller's signal, the cell timeout, the
@@ -223,21 +209,12 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 						? "timed out before JS ran; JS state kept"
 						: formatPackageInstallTimeoutAnnotation(packageTimeoutSignal?.aborted === true);
 			if (annotation) outputSink.push(`[${annotation}]`);
-			const summary = await outputSink.dump();
-			return {
-				output: summary.output,
+			return toExecutorBackendResult({
+				...(await outputSink.dump()),
+				displayOutputs,
 				exitCode: undefined,
 				cancelled: true,
-				truncated: summary.truncated,
-				artifactId: summary.artifactId,
-				artifactElidedBytes: summary.artifactElidedBytes,
-				artifactError: summary.artifactError,
-				totalLines: summary.totalLines,
-				totalBytes: summary.totalBytes,
-				outputLines: summary.outputLines,
-				outputBytes: summary.outputBytes,
-				displayOutputs,
-			};
+			});
 		}
 		const message =
 			error instanceof Error
@@ -256,21 +233,12 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				? `${message}\nEval code runs in omp's Bun runtime, not in a page; run page code in a browser tab with tab.evaluate(() => …).`
 				: message,
 		);
-		const summary = await outputSink.dump();
-		return {
-			output: summary.output,
+		return toExecutorBackendResult({
+			...(await outputSink.dump()),
+			displayOutputs,
 			exitCode: 1,
 			cancelled: false,
-			truncated: summary.truncated,
-			artifactId: summary.artifactId,
-			artifactElidedBytes: summary.artifactElidedBytes,
-			artifactError: summary.artifactError,
-			totalLines: summary.totalLines,
-			totalBytes: summary.totalBytes,
-			outputLines: summary.outputLines,
-			outputBytes: summary.outputBytes,
-			displayOutputs,
-		};
+		});
 	} finally {
 		await touchLog?.record();
 		await outputSink.dispose();

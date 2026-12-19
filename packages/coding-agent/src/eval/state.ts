@@ -4,7 +4,7 @@ import { escapeXmlText, prompt } from "@oh-my-pi/pi-utils";
 import evalStateContextPrompt from "../prompts/system/eval-state-context.md" with { type: "text" };
 import type { CustomMessage } from "../session/messages";
 import type { ToolSession } from "../tools";
-import { defaultEvalSessionId } from "./session-id";
+import { defaultEvalSessionId, resolveIsolatedSessionId } from "./session-id";
 
 /**
  * `customType` of the hidden eval runtime snapshot `AgentSession` appends after the
@@ -25,11 +25,14 @@ const MAX_LOADED_PATHS = 12;
 const MAX_FIELD_CHARS = 512;
 
 /** Language identifiers used by retained-kernel lifecycle notifications. */
-export type EvalStateLanguage = "python" | "js";
+export type EvalStateLanguage = "python" | "js" | (string & {});
 
 /** A backend's observed kernel lifecycle or successful script-load event. */
 export interface EvalStateUpdate {
 	language: EvalStateLanguage;
+	label?: string;
+	cwdIndependent?: boolean;
+	isolateFileless?: boolean;
 	kernelId?: string;
 	alive: boolean;
 	environment?: string;
@@ -40,6 +43,9 @@ export interface EvalStateUpdate {
 /** Runtime identity and bounded load history; never contains user values. */
 export interface EvalRuntimeState {
 	language: EvalStateLanguage;
+	label?: string;
+	cwdIndependent?: boolean;
+	isolateFileless?: boolean;
 	kernelId?: string;
 	generation: number;
 	alive: boolean;
@@ -80,7 +86,18 @@ function evalSessionId(session: ToolSession): string {
 	return explicit && explicit.length > 0 ? explicit : defaultEvalSessionId(session);
 }
 
-function evalOwnerId(session: ToolSession): string {
+function isIsolatedFilelessSession(session: ToolSession, isolateFileless: boolean, sessionId: string): boolean {
+	return isolateFileless && !normalizeOptional(session.getSessionFile?.()) && sessionId.startsWith("cwd:");
+}
+
+function defaultLanguageLabel(language: EvalStateLanguage): string {
+	return language === "python" ? "Python" : language === "js" ? "JavaScript" : language;
+}
+
+function evalOwnerId(session: ToolSession, isolateFileless: boolean, sessionId: string): string {
+	if (isIsolatedFilelessSession(session, isolateFileless, sessionId)) {
+		return resolveIsolatedSessionId(session);
+	}
 	return normalizeOptional(session.getEvalKernelOwnerId?.()) ?? FALLBACK_OWNER;
 }
 
@@ -93,8 +110,13 @@ function normalizeOptional(value: string | null | undefined): string | undefined
 	return normalized ? normalized : undefined;
 }
 
-function runtimeConfigKey(language: EvalStateLanguage, cwd: string, interpreter: string | undefined): string {
-	if (language === "js") return language;
+function runtimeConfigKey(
+	language: EvalStateLanguage,
+	cwd: string,
+	interpreter: string | undefined,
+	cwdIndependent: boolean,
+): string {
+	if (cwdIndependent) return language;
 	return `${language}\0${cwd}\0${interpreter ?? ""}`;
 }
 
@@ -181,15 +203,18 @@ function newestRuntimeValue(
  */
 export function updateEvalState(session: ToolSession, update: EvalStateUpdate): void {
 	const sessionId = evalSessionId(session);
-	const ownerId = evalOwnerId(session);
+	const bucket = touchBucket(sessionId);
+	const kernelId = normalizeOptional(update.kernelId);
+	const exact = kernelId ? runtimeEntryByKernel(bucket, update.language, kernelId) : undefined;
+	let runtime = exact?.[1];
+	const cwdIndependent = update.cwdIndependent ?? runtime?.cwdIndependent ?? update.language === "js";
+	const isolateFileless = update.isolateFileless ?? runtime?.isolateFileless ?? false;
+	const label = normalizeOptional(update.label) ?? runtime?.label ?? defaultLanguageLabel(update.language);
+	const ownerId = evalOwnerId(session, isolateFileless, sessionId);
 	const cwd = normalizeCwd(session.cwd);
 	const interpreter = normalizeOptional(update.interpreter);
 	const environment = normalizeOptional(update.environment);
-	const kernelId = normalizeOptional(update.kernelId);
-	const configKey = runtimeConfigKey(update.language, cwd, interpreter);
-	const bucket = touchBucket(sessionId);
-	const exact = kernelId ? runtimeEntryByKernel(bucket, update.language, kernelId) : undefined;
-	let runtime = exact?.[1];
+	const configKey = runtimeConfigKey(update.language, cwd, interpreter, cwdIndependent);
 
 	if (!update.alive) {
 		if (!runtime && !kernelId) {
@@ -213,10 +238,11 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 		const candidates = Array.from(bucket.runtimes.entries()).filter(
 			([, candidate]) => candidate.configKey === configKey,
 		);
+		const isolatedFileless = isIsolatedFilelessSession(session, isolateFileless, sessionId);
 		const ownedPrivate = newestRuntime(candidates, candidate => !candidate.shared && candidate.ownerIds.has(ownerId));
-		const shared = newestRuntime(candidates, candidate => candidate.shared);
+		const shared = isolatedFileless ? undefined : newestRuntime(candidates, candidate => candidate.shared);
 		const predecessor = ownedPrivate ?? shared;
-		let sharedRuntime = true;
+		let sharedRuntime = !isolatedFileless;
 		if (ownedPrivate) {
 			sharedRuntime = false;
 			bucket.runtimes.delete(ownedPrivate[0]);
@@ -234,6 +260,9 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 		const now = Date.now();
 		runtime = {
 			language: update.language,
+			label,
+			cwdIndependent,
+			isolateFileless,
 			kernelId,
 			generation: predecessor ? predecessor[1].generation + 1 : 1,
 			alive: true,
@@ -254,6 +283,9 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 	} else {
 		runtime.ownerIds.add(ownerId);
 		runtime.alive = true;
+		runtime.label = label;
+		runtime.cwdIndependent = cwdIndependent;
+		runtime.isolateFileless = isolateFileless;
 		runtime.environment = environment ?? runtime.environment;
 		runtime.interpreter = interpreter ?? runtime.interpreter;
 		runtime.cwd = cwd;
@@ -266,6 +298,9 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 function cloneRuntime(runtime: MutableEvalRuntimeState): EvalRuntimeState {
 	return {
 		language: runtime.language,
+		label: runtime.label,
+		cwdIndependent: runtime.cwdIndependent,
+		isolateFileless: runtime.isolateFileless,
 		kernelId: runtime.kernelId,
 		generation: runtime.generation,
 		alive: runtime.alive,
@@ -281,12 +316,11 @@ function cloneRuntime(runtime: MutableEvalRuntimeState): EvalRuntimeState {
 /** Returns the current process's retained runtimes relevant to this tool session. */
 export function getEvalState(session: ToolSession): EvalStateSnapshot | undefined {
 	const sessionId = evalSessionId(session);
-	const ownerId = evalOwnerId(session);
 	const cwd = normalizeCwd(session.cwd);
 	const bucket = registry.get(sessionId);
 	if (!bucket) return undefined;
 	const relevant = Array.from(bucket.runtimes.values()).filter(
-		runtime => runtime.language === "js" || runtime.cwd === cwd,
+		runtime => runtime.cwdIndependent || runtime.cwd === cwd,
 	);
 	const byConfig = new Map<string, MutableEvalRuntimeState[]>();
 	for (const runtime of relevant) {
@@ -296,6 +330,11 @@ export function getEvalState(session: ToolSession): EvalStateSnapshot | undefine
 	}
 	const visible: MutableEvalRuntimeState[] = [];
 	for (const runtimes of byConfig.values()) {
+		const ownerId = evalOwnerId(
+			session,
+			runtimes.some(runtime => runtime.isolateFileless),
+			sessionId,
+		);
 		const selected =
 			newestRuntimeValue(runtimes, runtime => !runtime.shared && runtime.ownerIds.has(ownerId) && runtime.alive) ??
 			newestRuntimeValue(runtimes, runtime => runtime.shared && runtime.alive) ??
@@ -316,7 +355,7 @@ function safeField(value: string): string {
 }
 
 function formatRuntime(runtime: EvalRuntimeState, index: number, languageCount: number): string[] {
-	const language = runtime.language === "python" ? "Python" : "JavaScript";
+	const language = safeField(runtime.label ?? defaultLanguageLabel(runtime.language));
 	const label = languageCount > 1 ? `${language} ${index + 1}` : language;
 	const status = runtime.alive ? "alive" : "dead; state is unavailable";
 	const metadata = [
@@ -348,14 +387,16 @@ export function formatEvalStateContext(
 	if (!snapshot && options?.historyHasEval !== true) return undefined;
 	let stateSummary: string | undefined;
 	if (snapshot) {
-		const languageCounts: Record<EvalStateLanguage, number> = { python: 0, js: 0 };
-		for (const runtime of snapshot.runtimes) languageCounts[runtime.language]++;
-		const languageIndexes: Record<EvalStateLanguage, number> = { python: 0, js: 0 };
+		const languageCounts = new Map<string, number>();
+		for (const runtime of snapshot.runtimes) {
+			languageCounts.set(runtime.language, (languageCounts.get(runtime.language) ?? 0) + 1);
+		}
+		const languageIndexes = new Map<string, number>();
 		const lines: string[] = [];
 		for (const runtime of snapshot.runtimes) {
-			const index = languageIndexes[runtime.language];
-			lines.push(...formatRuntime(runtime, index, languageCounts[runtime.language]));
-			languageIndexes[runtime.language]++;
+			const index = languageIndexes.get(runtime.language) ?? 0;
+			lines.push(...formatRuntime(runtime, index, languageCounts.get(runtime.language) ?? 1));
+			languageIndexes.set(runtime.language, index + 1);
 		}
 		stateSummary = `Current host registry:\n${lines.join("\n")}`;
 	}

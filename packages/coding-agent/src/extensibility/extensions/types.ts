@@ -89,8 +89,11 @@ import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
 import type { ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
 import type { VimMode } from "../../ui/composer/vim";
+import type { EvalBackendDefinition, EvalBackendHost, EvalBackendPromptContext } from "../../eval/plugin-host";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { CodeReviewAnnotation, TextReviewAnnotation } from "../custom-commands/bundled/annotate/annotation-types";
+
+export type { EvalBackendDefinition, EvalBackendHost, EvalBackendPromptContext };
 export type { ComposerDecoration, ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
 export type { VimMode } from "../../ui/composer/vim";
 export type {
@@ -2480,6 +2483,13 @@ export interface ExtensionAPI {
 	 * keeps it; once that id is selected, the others are reported as extension errors.
 	 */
 	registerTodoBackend(definition: TodoBackendDefinition): void;
+	/**
+	 * Register a custom eval language backend (e.g. a sandboxed JavaScript runtime)
+	 * handled by the built-in `eval` tool. Throws for malformed or reserved ids
+	 * (`py`, `python`, `js`, `javascript`) or missing required callbacks. When several extensions
+	 * register an id, the first one loaded keeps it.
+	 */
+	registerEvalBackend(definition: EvalBackendDefinition): void;
 
 	// =========================================================================
 	// Actions
@@ -2905,6 +2915,8 @@ export interface Extension {
 	composerShapes: Map<string, ComposerShape>;
 	/** Backends registered with `registerTodoBackend`, by id; absent until the first one. */
 	todoBackends?: Map<string, TodoBackendDefinition>;
+	/** Eval backends registered with `registerEvalBackend`, by id; absent until the first one. */
+	evalBackends?: Map<string, EvalBackendDefinition>;
 	commands: Map<string, RegisteredCommand>;
 	flags: Map<string, ExtensionFlag>;
 	shortcuts: Map<KeyId, ExtensionShortcut>;

@@ -13,6 +13,7 @@ import type { Settings } from "../config/settings";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
+import type { ExtensionRunner } from "../extensibility/extensions/runner";
 import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
@@ -61,7 +62,7 @@ import { type CheckpointState, CheckpointTool, type CompletedRewindState, Rewind
 import { ContextNotesTool, NewContextTool } from "./context-notes";
 import { DebugTool } from "./debug";
 import { EvalTool } from "./eval";
-import { resolveEvalBackends } from "./eval-backends";
+import { hasAdvertisedExtraEvalBackend, resolveEvalBackends } from "./eval-backends";
 import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
@@ -367,6 +368,8 @@ export interface ToolSession {
 	rawSseDebugBuffer?: RawSseDebugBuffer;
 	/** Get eval kernel owner ID for session-scoped retained-kernel cleanup. */
 	getEvalKernelOwnerId?: () => string | null;
+	/** Extension runner for tool-call hook enforcement and plugin backend lookup. */
+	getExtensionRunner?: () => ExtensionRunner | undefined;
 	/** Current enabled eval prelude definitions. */
 	getEvalPreludes?: () => readonly EvalPreludeDefinition[];
 	/**
@@ -745,13 +748,15 @@ async function buildBuiltinToolPlan(
 	const backends = resolveEvalBackends(session);
 	const allowPython = backends.python;
 	const allowJs = backends.js;
-	const skipEvalPreflight = session.skipPythonPreflight === true;
-	// Eval tool is enabled if ANY backend is reachable. JS needs no preflight, so
-	// we only probe Python when JS is disabled — otherwise allowEval is
-	// already true and per-backend availability is checked at first invocation.
-	let pythonAvailable = true;
 	const evalRequested = requestedTools === undefined || requestedTools.includes("eval");
-	if (!skipEvalPreflight && !allowJs && evalRequested) {
+	// Plugin `isAdvertised` callbacks run only when this plan can include `eval`.
+	const extraEvalAvailable = evalRequested && hasAdvertisedExtraEvalBackend(session);
+	const skipEvalPreflight = session.skipPythonPreflight === true;
+	// Eval tool is enabled if ANY backend is reachable. JS and plugin backends need no
+	// async preflight, so we only probe Python when none are enabled — otherwise allowEval
+	// is already true and per-backend availability is checked at first invocation.
+	let pythonAvailable = true;
+	if (!skipEvalPreflight && !allowJs && !extraEvalAvailable && evalRequested) {
 		if (allowPython) {
 			const availability = await logger.time(
 				"createTools:pythonCheck",
@@ -762,7 +767,9 @@ async function buildBuiltinToolPlan(
 			);
 			pythonAvailable = availability.ok;
 			if (!availability.ok) {
-				logger.warn("Python kernel unavailable and JS backend disabled", { reason: availability.reason });
+				logger.warn("Python kernel unavailable and JS/plugin backends unavailable", {
+					reason: availability.reason,
+				});
 			}
 		}
 	}
@@ -770,7 +777,7 @@ async function buildBuiltinToolPlan(
 	const effectivePythonAllowed = allowPython && pythonAvailable;
 	// Eval is exposed whenever any backend is reachable. A backend may be
 	// unreachable, in which case eval dispatches exclusively to the others.
-	const allowEval = effectivePythonAllowed || allowJs;
+	const allowEval = effectivePythonAllowed || allowJs || extraEvalAvailable;
 
 	// Checkpoint and rewind are a pair: listing one without the other strands
 	// the agent (it can checkpoint but not rewind, or vice versa). Auto-include

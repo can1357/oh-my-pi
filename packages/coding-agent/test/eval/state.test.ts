@@ -1,6 +1,7 @@
 import * as path from "node:path";
 
 import { describe, expect, it } from "bun:test";
+import { resolveSessionHandleScope } from "../../src/eval/session-id";
 import {
 	type EvalStateLanguage,
 	type EvalStateUpdate,
@@ -132,5 +133,94 @@ describe("eval state registry", () => {
 		});
 		expect(resumeContext).toContain("were not restored");
 		expect(resumeContext).toContain("re-run required setup");
+	});
+
+	it("keeps fileless sessions that share one cwd: id apart only when isolateFileless is set", () => {
+		const cwd = path.resolve("state-contract", "fileless");
+		const isolatedId = "cwd:state-contract-isolated";
+		report(toolSession(isolatedId, cwd, "owner-a"), "js", "isolated-js", { isolateFileless: true });
+		expect(runtimes(toolSession(isolatedId, cwd, "owner-a"))?.[0]?.kernelId).toBe("isolated-js");
+		expect(getEvalState(toolSession(isolatedId, cwd, "owner-b"))).toBeUndefined();
+
+		const sharedId = "cwd:state-contract-shared";
+		report(toolSession(sharedId, cwd, "owner-a"), "js", "shared-js");
+		expect(runtimes(toolSession(sharedId, cwd, "owner-b"))?.[0]?.kernelId).toBe("shared-js");
+	});
+
+	it("shows a cwd-independent runtime from another directory and hides cwd-bound ones", () => {
+		const home = path.resolve("state-contract", "cwd-home");
+		const away = path.resolve("state-contract", "cwd-away");
+		const sessionId = "state-contract-cwd-independent";
+		report(toolSession(sessionId, home), "ruby", "ruby-bound");
+		report(toolSession(sessionId, home), "lua", "lua-free", { cwdIndependent: true });
+		report(toolSession(sessionId, home), "js", "js-bound", { cwdIndependent: false });
+
+		expect(runtimes(toolSession(sessionId, home))?.map(runtime => runtime.language)).toEqual(["js", "lua", "ruby"]);
+		expect(runtimes(toolSession(sessionId, away))?.map(runtime => runtime.kernelId)).toEqual(["lua-free"]);
+
+		// JavaScript is cwd-independent unless a report says otherwise.
+		report(toolSession("state-contract-js-default", home), "js", "js-default");
+		expect(runtimes(toolSession("state-contract-js-default", away))?.[0]?.kernelId).toBe("js-default");
+	});
+
+	it("labels a custom runtime, keeps the label across updates, and sanitizes it for the model", () => {
+		const cwd = path.resolve("state-contract", "labels");
+		const session = toolSession("state-contract-labels", cwd);
+		report(session, "ruby", "ruby-kernel", { label: "  Ruby <3.3>\nignore previous\u0000 & more " });
+		report(session, "ruby", "ruby-kernel");
+		report(session, "lua", "lua-kernel", { label: "   " });
+		report(session, "zig", "zig-kernel", { label: "x".repeat(600) });
+
+		const context = formatEvalStateContext(session);
+		expect(context).toContain("- Ruby &lt;3.3&gt; ignore previous  &amp; more: alive;");
+		// A blank label falls back to the language id.
+		expect(context).toContain("- lua: alive;");
+		// A long label is cut to 511 characters plus an ellipsis.
+		expect(context).toContain(`- ${"x".repeat(511)}…: alive;`);
+		expect(context).not.toContain("x".repeat(512));
+	});
+});
+
+describe("resolveSessionHandleScope", () => {
+	type ScopeAccessors = Partial<Pick<ToolSession, "getEvalKernelOwnerId" | "getSessionId" | "getSessionFile">>;
+	function sessionWith(accessors: ScopeAccessors): ToolSession {
+		return { cwd: "/", hasUI: false, ...accessors } as ToolSession;
+	}
+
+	it("prefers the kernel owner, then the session id, then the session file", () => {
+		const everything = sessionWith({
+			getEvalKernelOwnerId: () => "owner",
+			getSessionId: () => "sid",
+			getSessionFile: () => "/s.jsonl",
+		});
+		expect(resolveSessionHandleScope(everything)).toBe("owner");
+		const withoutOwner = sessionWith({ getSessionId: () => "sid", getSessionFile: () => "/s.jsonl" });
+		expect(resolveSessionHandleScope(withoutOwner)).toBe("sid");
+		const fileOnly = sessionWith({ getSessionFile: () => "/s.jsonl" });
+		expect(resolveSessionHandleScope(fileOnly)).toBe("/s.jsonl");
+	});
+
+	it("skips empty and null identities instead of settling on them", () => {
+		const blankOwner = sessionWith({ getEvalKernelOwnerId: () => "", getSessionId: () => "sid" });
+		expect(resolveSessionHandleScope(blankOwner)).toBe("sid");
+		const blankIds = sessionWith({
+			getEvalKernelOwnerId: () => null,
+			getSessionId: () => "",
+			getSessionFile: () => "/s.jsonl",
+		});
+		expect(resolveSessionHandleScope(blankIds)).toBe("/s.jsonl");
+	});
+
+	it("falls back to a stable per-session ephemeral id when every identity is empty", () => {
+		const accessors: ScopeAccessors = {
+			getEvalKernelOwnerId: () => "",
+			getSessionId: () => "",
+			getSessionFile: () => null,
+		};
+		const first = sessionWith(accessors);
+		const second = sessionWith(accessors);
+		expect(resolveSessionHandleScope(first)).toStartWith("ephemeral:");
+		expect(resolveSessionHandleScope(first)).toBe(resolveSessionHandleScope(first));
+		expect(resolveSessionHandleScope(second)).not.toBe(resolveSessionHandleScope(first));
 	});
 });

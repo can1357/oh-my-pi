@@ -18,13 +18,14 @@ import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
+import { resolveEvalHighlightLanguage } from "../../../eval/language-meta";
 import { formatChangesOmitted } from "../../../tools/details/bash";
 import type { EvalStatusEvent } from "../../../tools/details/eval";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled } from "../../../utils/render-utils";
 import { expandKeyLabel } from "../../keys/hints";
 import { feedModel } from "../../tools/agent-common";
-import { type EvalTerm, type EvalTermCell, highlightLanguage } from "../../tools/eval";
+import type { EvalTerm, EvalTermCell } from "../../tools/eval";
 import { type StatusInk, statusFace } from "../../tools/eval-status";
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
@@ -305,7 +306,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 					cx,
 					{
 						code: cell.code,
-						language: highlightLanguage(cell.language),
+						language: resolveEvalHighlightLanguage(cell.language, cell.highlightLang),
 						showLanguage: true,
 						index: i,
 						total: cells.length,
@@ -340,7 +341,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 					cx,
 					{
 						code: cell.code,
-						language: highlightLanguage(cell.language),
+						language: resolveEvalHighlightLanguage(cell.language, cell.highlightLang),
 						showLanguage: true,
 						index: i,
 						total: cells.length,

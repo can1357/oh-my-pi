@@ -44,8 +44,9 @@ function foldRunArg<T>(value: unknown, fold: RunArgFold<T>, seen: Set<object>): 
 	const isObject = isPlainObject(value);
 	if (isObject) {
 		const keys = Reflect.ownKeys(value);
-		if (keys.length === 1 && keys[0] === "__omp_fn" && typeof value.__omp_fn === "string")
+		if (keys.length === 1 && keys[0] === "__omp_fn" && typeof value.__omp_fn === "string") {
 			return fold.fn(value.__omp_fn);
+		}
 		if (keys.length === 1 && keys[0] === "__omp_re") {
 			const re = value.__omp_re;
 			if (
@@ -72,6 +73,21 @@ function foldRunArg<T>(value: unknown, fold: RunArgFold<T>, seen: Set<object>): 
 	} finally {
 		seen.delete(value);
 	}
+}
+
+const CONTAINS_FN: RunArgFold<boolean> = {
+	undefined: false,
+	hole: false,
+	fn: () => true,
+	re: () => false,
+	array: items => items.some(Boolean),
+	object: members => members.some(([, found]) => found),
+	leaf: () => false,
+};
+
+/** Whether `value` contains any nested `{ __omp_fn }` serialized function marker. */
+export function containsFnMarker(value: unknown): boolean {
+	return foldRunArg(value, CONTAINS_FN, new Set());
 }
 
 const MATERIALIZE: RunArgFold<unknown> = {

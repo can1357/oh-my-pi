@@ -87,4 +87,5 @@ export * from "./tools/hashline-header-path";
 export * from "./utils/github";
 // Helpers and setting handles for extensions, so they need not import internal paths
 export { ansiSpans } from "./ui/transcript/messages/spans";
+export * from "./extensibility/plugins/settings";
 export { cfgExtensionTranscriptPresenters, type SkillsSettings } from "./extensibility/settings";

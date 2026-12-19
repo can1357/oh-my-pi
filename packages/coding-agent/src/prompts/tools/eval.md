@@ -1,10 +1,12 @@
 One cell per call; top-level state persists, including across compaction.{% if spawns %} Subagents have separate kernels.{% endif %}
 A cell without `timeout` stops after {{timeoutDefault}}s{% if timeoutRaisable %}; pass a larger `timeout` for slow subprocesses, network calls or large scans{% endif %}.
+{% if py or js or hasExtraBackends %}
 {% if spawns %}
 {% if eagerDelegation %}
 For 2+ independent items, use a named `workpool()`; results auto-deliver.
 {% if waitTool %}
 If blocked, leave `eval` and call `wait`.
+{% endif %}
 {% endif %}
 {% endif %}
 {% endif %}
@@ -14,10 +16,17 @@ Magics like %pip, %load, %time and `!cmd` are rewritten to Python.
 Top-level `await` works; so does `asyncio.run(…)`, but its coroutine runs on a worker thread, where main-thread-only APIs (`loop.add_signal_handler`, `signal.signal`) fail.
 {% endif %}
 {% if js %}JS: Bun (Bun.file, Bun.write, Bun.$); top-level `await`/`return` work.{% endif %}
+{% for backend in extraBackends %}
+{% if backend.promptDescription %}
+{{ backend.promptDescription }}
+{% endif %}
+{% endfor %}
 On error, retry only the failed step; earlier steps may have taken effect.
 Printing an image{% if py %} or figure{% endif %} attaches it.
 
+{% if py or js or standalonePreludes or toolNames %}
 <prelude>
+{% if py or js %}
 {% if py and js %}
 Python helpers take kwargs; JS helpers take the same parameters (camelCase) as positional args or ONE trailing options object.
 `await` marks async helpers; the rest are sync.
@@ -56,16 +65,23 @@ await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, 
 ```
 {% endif %}
 {% endif %}
+{% else %}
+{% for preludeText in standalonePreludes %}
+{{ preludeText }}
+{% endfor %}
+{% endif %}
 {% if toolNames %}Session tool names: {% for toolName in toolNames sep ", " %}{{ toolName }}{% endfor %}.{% endif %}
 </prelude>
+{% endif %}
 
+{% if py or js or hasExtraBackends %}
 {% if inlineTopics %}
 {% slot inlineTopics %}
 {% else %}
 <namespaces>
 More globals; `read` the linked docs before first use:
-- `judge`, {% if py and js %}`judge_batch` (Py) / `judgeBatch` (JS){% else %}{% if py %}`judge_batch`{% else %}`judgeBatch`{% endif %}{% endif %}, `completion`: classification, bulk judgment, model calls → help://eval/judge
-- `%load`{% if py %}, `%pip`{% endif %}{% if js %}, `%bun add`{% endif %}, `budget`{% if evalTools %}, `@tool`/`tool(fn)`{% endif %}: setup, installs, utilities → help://eval/helpers
+- `judge`, {% if hasPyFlavor %}{% if hasJsFlavor %}`judge_batch` (Py) / `judgeBatch` (JS){% else %}`judge_batch`{% endif %}{% else %}`judgeBatch`{% endif %}, `completion`: classification, bulk judgment, model calls → help://eval/judge
+- {% if hasLoad %}`%load`, {% endif %}{% if py %}`%pip`, {% endif %}{% if js %}`%bun add`, {% endif %}`budget`{% if evalTools and (py or js) %}, `@tool`/`tool(fn)`{% endif %}: setup, installs, utilities → help://eval/helpers
 {% if spawns %}
 - `agent`, `workpool`: background subagents, DAG waves → help://eval/agents
 {% endif %}
@@ -80,12 +96,20 @@ No `read` needed before first use; the guide follows the first call's result (fu
 {% endif %}
 </namespaces>
 {% endif %}
+{% endif %}
 
 <critical>
 NEVER repeat successful setup. Kernel-loss notice means reload setup.
+{% for guidance in criticalGuidanceList %}
+{{ guidance }}
+{% endfor %}
 </critical>
 
 {% if timedPromotion %}
 Long cells may auto-background and deliver later; the kernel stays busy.
-`timeout: 0` disables the cell deadline, not the foreground wait.
+{% if timeoutCapped or (hasBoundedTimeout and not hasUnboundedTimeout) %}
+`timeout: 0` clamps to the cell timeout ceiling, not disabling the foreground wait.
+{% else %}
+`timeout: 0` disables the cell deadline{% if hasBoundedTimeout %} on {% for id in unboundedBackendIds sep "/" %}`"{{ id }}"`{% endfor %} (on {% for id in boundedBackendIds sep "/" %}`"{{ id }}"`{% endfor %} it clamps to the ceiling){% endif %}, not the foreground wait.
+{% endif %}
 {% endif %}

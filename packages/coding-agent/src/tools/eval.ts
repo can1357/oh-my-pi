@@ -1,16 +1,29 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	ToolApprovalDecision,
+} from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
-import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { LineJournal, runJobOutputs } from "../async/job-output";
-import { jsBackend, pythonBackend } from "../eval";
-import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
+import {
+	type EvalBackendPromptContext,
+	getEvalBackendHost,
+	getEvalLanguageLabel,
+	jsBackend,
+	pythonBackend,
+} from "../eval";
+import type { BackendAvailability, ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
+import { type EvalBackendDefinition, getValidatedEvalBackendApproval } from "../eval/plugin-host";
 import type { EvalDisplayOutput } from "../eval/types";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { IdleTimeout } from "../eval/idle-timeout";
@@ -20,9 +33,10 @@ import {
 	hasEvalPreludeGuide,
 	noteEvalPreludesNamed,
 } from "../eval/preludes";
-import { type PreparedEvalSource, prepareEvalSource } from "../eval/input";
-import type { BackendProbeOptions } from "../eval/probe";
+import { type PreparedEvalSource, prepareEvalSource, standaloneEvalCommand, standaloneLoadTarget } from "../eval/input";
+import { type BackendProbeOptions, DEFAULT_PROBE_TIMEOUT_MS } from "../eval/probe";
 import { defaultEvalSessionId } from "../eval/session-id";
+import { InternalUrlRouter } from "../internal-urls";
 import {
 	type EvalCellResult,
 	type EvalLanguage,
@@ -44,14 +58,23 @@ import {
 	truncateTail,
 } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
+import { resolveSpawnPolicy } from "../task/spawn-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
-import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+import { formatDimensionNote, type ImageResizeOptions, resizeImage } from "../utils/image-resize";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
+import {
+	evalBackendPromptText,
+	getRegisteredEvalBackends,
+	isEvalBackendAdvertised,
+	resolveAdvertisedEvalBackends,
+	resolveAdvertisedExtraEvalBackends,
+	resolveEvalBackends,
+} from "./eval-backends";
 import { formatOutputNotice } from "./output-meta-format";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
+import { readPathCandidates, resolveToCwd } from "./path-utils";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
@@ -65,10 +88,10 @@ import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
 
-/** Language tokens the eval tool accepts, in stable display order. */
-type EvalLanguageToken = "py" | "js";
+/** Language token for an `eval` call: built-in `py`/`js` or a plugin backend id. */
+export type EvalLanguageToken = "py" | "js" | (string & {});
 const EVAL_LANGUAGE_ORDER: readonly EvalLanguageToken[] = ["py", "js"];
-const EVAL_LANGUAGES: Record<EvalLanguageToken, { runtime: string; name: string }> = {
+const EVAL_LANGUAGES: Record<string, { runtime: string; name: string }> = {
 	py: { runtime: '"py": Python', name: "Python" },
 	js: { runtime: '"js": Bun', name: "JavaScript" },
 };
@@ -85,8 +108,11 @@ function joinWithOr(items: readonly string[]): string {
 	return `${items.slice(0, -1).join(", ")}, or ${items[items.length - 1]}`;
 }
 
-function describeLanguageField(langs: readonly EvalLanguageToken[]): string {
-	return langs.map(lang => EVAL_LANGUAGES[lang].runtime).join("; ");
+function describeLanguageField(
+	langs: readonly EvalLanguageToken[],
+	descriptions?: ReadonlyMap<string, string>,
+): string {
+	return langs.map(lang => descriptions?.get(lang) ?? EVAL_LANGUAGES[lang]?.runtime ?? `"${lang}"`).join("; ");
 }
 
 const evalCellCommonFields = {
@@ -96,25 +122,39 @@ const evalCellCommonFields = {
 	"reset?": type("boolean").describe("Wipe only this kernel."),
 };
 
-function evalTimeoutSchema(maxTimeout?: number) {
+function evalTimeoutSchema(
+	maxTimeout?: number,
+	options?: { boundedIds?: readonly string[]; unboundedIds?: readonly string[] },
+) {
 	const { min, max } = TOOL_TIMEOUTS.eval;
 	// The deadline an omitted `timeout` resolves to, after any configured ceiling.
 	const defaultTimeout = clampTimeout("eval", undefined, maxTimeout);
-	const disabled =
-		maxTimeout !== undefined && maxTimeout > 0
-			? `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
-			: "0 disables it.";
+	const boundedIds = options?.boundedIds ?? [];
+	const unboundedIds = options?.unboundedIds ?? ["py", "js"];
+	let disabled: string;
+	if (maxTimeout !== undefined && maxTimeout > 0) {
+		disabled = `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`;
+	} else if (boundedIds.length === 0) {
+		disabled = "0 disables it.";
+	} else if (unboundedIds.length === 0) {
+		disabled = `0 clamps to ${max}s.`;
+	} else {
+		disabled = `0 disables it on ${unboundedIds.join("/")} (clamps to ${max}s on ${boundedIds.join("/")}).`;
+	}
 	return type("number").describe(
 		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; ${disabled}`,
 	);
 }
 
-/** Static schema with the full language union; {@link EvalTool.parameters} narrows the wire copy per session. */
+/** Static schema with the built-in language union; {@link EvalTool.parameters} narrows or extends the wire copy per session. */
 const evalSchema = type({
 	language: type("'py' | 'js'").describe(describeLanguageField(EVAL_LANGUAGE_ORDER)),
 	...evalCellCommonFields,
 });
-export type EvalToolParams = typeof evalSchema.infer;
+/** Parsed `eval` tool arguments with the language widened to any registered backend token. */
+export type EvalToolParams = Omit<typeof evalSchema.infer, "language"> & {
+	language: EvalLanguageToken;
+};
 
 type EvalProxyExecutor = (
 	params: EvalToolParams,
@@ -127,7 +167,7 @@ const MAX_VIEW_JSON_CHARS = 32 * 1024;
 const MAX_CELL_VIEW_JSON_CHARS = 256 * 1024;
 /** Minimum spacing between live eval updates; bursts coalesce to one trailing snapshot. */
 const LIVE_UPDATE_INTERVAL_MS = 50;
-
+/** Decode-verifies an `original`-detail image without resizing or re-encoding it: only the verified decode caps apply. */
 /** Model-facing eval description: core kernel surface plus one pointer per linked doc topic. */
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
 	const preludes: { name: string; summary: string }[] = [];
@@ -181,11 +221,101 @@ type ManagedEvalJobCompletion =
 	| { kind: "completed"; result: AgentToolResult<EvalToolDetails | undefined> }
 	| { kind: "failed"; error: unknown };
 
+/**
+ * Resolve a cell's source. A plugin's `prepareSource` runs under the cell deadline. Core `prepareEvalSource` reads
+ * host files for `%load`, so a backend that declares itself filesystem-free without its own `prepareSource` never reaches it.
+ */
+async function prepareCellSource(
+	params: EvalToolParams,
+	def: EvalBackendDefinition | undefined,
+	session: ToolSession,
+	timeoutSec: number,
+	signal: AbortSignal | undefined,
+): Promise<PreparedEvalSource> {
+	if (!def?.prepareSource) {
+		if (def?.approvalTouchesFilesystem !== false) return prepareEvalSource(params, session, signal);
+		if (standaloneEvalCommand(params.code) === "load") {
+			throw new ToolError(
+				`%load is unavailable on the "${def.id}" backend: it does not touch the host filesystem and defines no prepareSource.`,
+			);
+		}
+		return { code: params.code };
+	}
+	const deadline = timeoutSec > 0 ? AbortSignal.timeout(timeoutSec * 1000) : undefined;
+	const prepareSignal = deadline && signal ? AbortSignal.any([signal, deadline]) : (deadline ?? signal);
+	try {
+		const pending = def.prepareSource(
+			{ language: params.language, code: params.code },
+			session,
+			prepareSignal,
+			getEvalBackendHost(),
+		);
+		return await untilAborted(prepareSignal, pending);
+	} catch (error) {
+		throwIfAborted(signal);
+		if (!deadline?.aborted) throw error;
+		throw new ToolError(`Preparing ${def.label} source exceeded the ${timeoutSec}s cell timeout.`);
+	}
+}
+
+/** Whether `%load` works on `def`: it owns source preparation, or core may read host files for it. */
+function backendSupportsLoad(def: EvalBackendDefinition): boolean {
+	return Boolean(def.prepareSource) || def.approvalTouchesFilesystem !== false;
+}
+
+/**
+ * A plugin's availability probe, bounded by the cell timeout and {@link DEFAULT_PROBE_TIMEOUT_MS} like the built-in
+ * probes: one that never settles would wedge the foreground call, even under `timeout: 0`. The plugin receives the
+ * bounded signal so it can stop its own work.
+ */
+async function checkRegisteredAvailability(
+	registered: EvalBackendDefinition,
+	session: ToolSession,
+	probeOpts: BackendProbeOptions,
+): Promise<BackendAvailability> {
+	const { signal, timeoutMs } = probeOpts;
+	const cellBounded = Boolean(timeoutMs && timeoutMs > 0 && timeoutMs <= DEFAULT_PROBE_TIMEOUT_MS);
+	const effectiveProbeMs =
+		timeoutMs && timeoutMs > 0 ? Math.min(timeoutMs, DEFAULT_PROBE_TIMEOUT_MS) : DEFAULT_PROBE_TIMEOUT_MS;
+	const deadline = AbortSignal.timeout(effectiveProbeMs);
+	const probeSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+	try {
+		return await untilAborted(probeSignal, () =>
+			registered.checkAvailability(session, { ...probeOpts, signal: probeSignal }),
+		);
+	} catch (error) {
+		throwIfAborted(signal);
+		if (!deadline.aborted) throw error;
+		throw new ToolError(
+			`Checking ${registered.label} availability exceeded the ${effectiveProbeMs / 1000}s ${cellBounded ? "cell" : "probe"} timeout.`,
+		);
+	}
+}
+
 async function resolveBackend(
 	session: ToolSession,
 	language: EvalLanguage,
+	registered: EvalBackendDefinition | undefined,
 	probeOpts: BackendProbeOptions,
 ): Promise<ExecutorBackend> {
+	if (registered) {
+		if (!isEvalBackendAdvertised(registered, session)) {
+			throw new ToolError(`${registered.label} backend is disabled in this session.`);
+		}
+		const availability = await checkRegisteredAvailability(registered, session, probeOpts);
+		throwIfAborted(probeOpts.signal);
+		if (!availability.ok) {
+			throw new ToolError(availability.reason ?? `${registered.label} eval backend is unavailable.`);
+		}
+		const host = getEvalBackendHost();
+		return {
+			id: registered.id,
+			label: registered.label,
+			highlightLang: registered.highlightLang,
+			checkAvailability: (probeSession, opts) => registered.checkAvailability(probeSession, opts),
+			execute: (code, opts) => registered.execute(code, opts, host),
+		};
+	}
 	const backends = resolveEvalBackends(session);
 	if (language === "js") {
 		if (!backends.js) throw new ToolError("JavaScript backend is disabled (PI_JS=0 or eval.js = false).");
@@ -195,9 +325,12 @@ async function resolveBackend(
 	const availability = await pythonBackend.checkAvailability(session, probeOpts);
 	throwIfAborted(probeOpts.signal);
 	if (availability.ok) return pythonBackend;
-	const remedy = backends.js
-		? 'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).'
-		: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
+	const extraFallbacks = resolveAdvertisedExtraEvalBackends(session).map(backend => `"${backend.id}"`);
+	const fallbacks = [...(backends.js ? ['"js"'] : []), ...extraFallbacks];
+	const remedy =
+		fallbacks.length > 0
+			? `Python backend is unavailable in this session. Pass language: ${joinWithOr(fallbacks)}, or provide a working Python 3.8+ on PATH (or set python.interpreter).`
+			: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
 	if (!availability.reason) throw new ToolError(remedy);
 	const reason = truncateToWidth(
 		replaceTabs(sanitizeText(shortenEmbeddedPaths(availability.reason))).replaceAll("\n", " "),
@@ -206,10 +339,14 @@ async function resolveBackend(
 	throw new ToolError(`${remedy}\n${reason}`);
 }
 
-function formatEvalInputLanguage(value: string): string {
+function formatEvalInputLanguage(value: string, session?: ToolSession | null): string {
 	if (value === "py" || value === "python") return "python";
 	if (value === "js" || value === "javascript") return "javascript";
-	return value;
+	if (session) {
+		const def = getRegisteredEvalBackends(session).get(value);
+		if (def) return def.inputLabel ?? def.label;
+	}
+	return getEvalLanguageLabel(value) ?? value;
 }
 
 /** A backend status event with its configured thinking level resolved. */
@@ -223,7 +360,49 @@ function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
 
 export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly name = "eval";
-	readonly approval = "exec" as const;
+	readonly approval = (args: unknown): ToolApprovalDecision => {
+		if (isRecord(args) && typeof args.language === "string" && this.session) {
+			const def = getRegisteredEvalBackends(this.session).get(args.language);
+			// The snapshot validated at registration: the plugin's own object may have changed since.
+			const approval = def && getValidatedEvalBackendApproval(def);
+			if (approval !== undefined) return approval;
+		}
+		return "exec";
+	};
+	readonly approvalTouchesFilesystem = (args: unknown): boolean => {
+		if (isRecord(args) && typeof args.language === "string" && this.session) {
+			const def = getRegisteredEvalBackends(this.session).get(args.language);
+			if (def?.approvalTouchesFilesystem !== undefined) return def.approvalTouchesFilesystem;
+		}
+		return true;
+	};
+	/**
+	 * The host script a standalone `%load` reads through core `prepareEvalSource`, so `tools.restrictedFolders` covers it
+	 * whatever the backend's approval tier. A backend that owns `%load` (`prepareSource`) or touches no filesystem never
+	 * reaches that read. Runs before preflight on unvalidated input: it reports only what it can resolve.
+	 */
+	readonly approvalRestrictionPaths = (args: unknown): readonly string[] | undefined => {
+		const session = this.session;
+		if (!session || !isRecord(args) || typeof args.code !== "string") return undefined;
+		const file = standaloneLoadTarget(args.code);
+		if (file === undefined) return undefined;
+		const def = typeof args.language === "string" ? getRegisteredEvalBackends(session).get(args.language) : undefined;
+		if (def && (def.prepareSource || def.approvalTouchesFilesystem === false)) return undefined;
+		// Internal URLs resolve through their own handlers, and remote scripts are refused before any read.
+		if (InternalUrlRouter.instance().canHandle(file)) return undefined;
+		if (/^[a-z][a-z0-9+.-]*:\/\//i.test(file) && !file.startsWith("file://")) return undefined;
+		try {
+			// `resolveReadPath` may fall back to an alternate spelling of the name, so every candidate is checked.
+			return [...new Set(readPathCandidates(resolveToCwd(file, session.cwd)))];
+		} catch {
+			return undefined;
+		}
+	};
+	/** Records the backend that owned this call's language when it was approved; `#execute` refuses the call if that changes. */
+	readonly bindApprovalTargets = (args: unknown): void => {
+		if (!isRecord(args) || typeof args.language !== "string" || !this.session) return;
+		this.#boundBackends.set(args, getRegisteredEvalBackends(this.session).get(args.language) ?? null);
+	};
 	readonly loadMode = "essential";
 	readonly label = "Eval";
 	readonly strict = true;
@@ -231,23 +410,35 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = isRecord(args) ? args : {};
 		const language =
-			typeof params.language === "string" ? formatEvalInputLanguage(params.language) : "javascript (default)";
+			typeof params.language === "string"
+				? formatEvalInputLanguage(params.language, this.session)
+				: "javascript (default)";
 		const code = typeof params.code === "string" ? params.code : "";
 		return [`Language: ${language}`, `Code:\n${truncateForPrompt(code)}`];
 	};
 
-	readonly intent = (args: Partial<typeof evalSchema.infer>): string | undefined => {
+	readonly intent = (args: Partial<EvalToolParams>): string | undefined => {
 		const title = typeof args.title === "string" ? args.title : undefined;
-		const language = typeof args.language === "string" ? formatEvalInputLanguage(args.language) : "javascript";
+		const language =
+			typeof args.language === "string" ? formatEvalInputLanguage(args.language, this.session) : "javascript";
 		return title || `running ${language}`;
 	};
 
 	/** One-line discovery summary listing the runtimes available this session. */
 	get summary(): string {
-		const names = this.#enabledLanguages().map(lang => EVAL_LANGUAGES[lang].name);
-		return names.length > 0
-			? `Execute ${joinWithOr(names)} in persistent kernels; load scripts or install packages`
-			: "No eval runtimes are currently available";
+		const registered = this.session ? getRegisteredEvalBackends(this.session) : undefined;
+		const extraBackends = this.session ? resolveAdvertisedExtraEvalBackends(this.session) : [];
+		const langs = this.#enabledLanguages(extraBackends);
+		if (langs.length === 0) return "No eval runtimes are currently available";
+		const names = langs.map(lang => registered?.get(lang)?.label ?? EVAL_LANGUAGES[lang]?.name ?? lang);
+		// `%pip` and `%bun add` exist only on the built-in kernels; a plugin-only session can at most `%load`.
+		const hasBuiltin = langs.some(lang => lang === "py" || lang === "js");
+		const setup = hasBuiltin
+			? "; load scripts or install packages"
+			: extraBackends.some(backendSupportsLoad)
+				? "; load scripts"
+				: "";
+		return `Execute ${joinWithOr(names)} in persistent kernels${setup}`;
 	}
 
 	get description(): string {
@@ -277,12 +468,33 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			(perCallModel
 				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
 				: undefined);
+		const evalTools = cfgEvalToolsEnabled.get(session.settings);
+		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
+		const spawns = depthAllowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false;
+		const promptCtx: EvalBackendPromptContext = {
+			py: backends.python,
+			js: backends.js,
+			evalTools,
+			spawns: resolveSpawnPolicy(spawns).enabled,
+			maxTimeout,
+		};
+		const extraBackends = resolveAdvertisedExtraEvalBackends(session).map(backend => ({
+			id: backend.id,
+			label: backend.label,
+			promptDescription: evalBackendPromptText(backend, "promptDescription", promptCtx),
+			standalonePrelude: backend.standalonePrelude?.trim() || undefined,
+			criticalGuidance: evalBackendPromptText(backend, "criticalGuidance", promptCtx),
+			boundedTimeout: backend.boundedTimeout === true,
+			preludeFlavor: backend.preludeFlavor,
+			supportsLoad: backendSupportsLoad(backend),
+		}));
 		return {
 			py: backends.python,
 			js: backends.js,
-			spawns: depthAllowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false,
+			extraBackends,
+			spawns,
 			timedPromotion: session.timedPromotion !== false,
-			evalTools: cfgEvalToolsEnabled.get(session.settings),
+			evalTools,
 			eagerDelegation: sessionDelegationBias(session) === "eager",
 			waitTool: hasWaitTool(session),
 			preludes: session.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []),
@@ -292,7 +504,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			perCallModel,
 			perCallModelAdvertisement,
 			toolNames: session.getAdvertisedEvalToolNames?.(),
-			maxTimeout: cfgToolsMaxTimeout.get(session.settings),
+			maxTimeout,
 		};
 	}
 
@@ -304,41 +516,84 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		},
 	];
 	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
-		const langs = new Set(this.#enabledLanguages());
+		const extraBackends = this.session ? resolveAdvertisedExtraEvalBackends(this.session) : [];
+		const langs = new Set(this.#enabledLanguages(extraBackends));
 		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
 	}
 
 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
 	get parameters(): typeof evalSchema {
-		const langs = this.#enabledLanguages();
 		const maxTimeout = this.session ? cfgToolsMaxTimeout.get(this.session.settings) : undefined;
-		if (langs.length === EVAL_LANGUAGE_ORDER.length && !maxTimeout) return evalSchema;
-		const key = `${langs.join(",")}:${maxTimeout ?? 0}`;
+		const extraBackends = this.session ? resolveAdvertisedExtraEvalBackends(this.session) : [];
+		const langs = this.#enabledLanguages(extraBackends);
+		const boundedIds = extraBackends.filter(backend => backend.boundedTimeout).map(backend => backend.id);
+		if (extraBackends.length === 0 && langs.length === EVAL_LANGUAGE_ORDER.length && !maxTimeout) return evalSchema;
+		const descriptions = new Map<string, string>();
+		for (const backend of extraBackends) {
+			descriptions.set(backend.id, backend.runtimeDescription ?? `"${backend.id}": ${backend.label}`);
+		}
+		const key = `${langs.join(",")}:${boundedIds.join(",")}:${maxTimeout ?? 0}:${[...descriptions.values()].join("\0")}`;
 		if (this.#paramsKey !== key || !this.#cachedParams) {
+			const boundedSet = new Set(boundedIds);
+			const unboundedIds = langs.filter(lang => !boundedSet.has(lang));
+			const languageSchema = type.enumerated(...langs).describe(describeLanguageField(langs, descriptions));
 			this.#cachedParams = type({
-				language: type.enumerated(...langs).describe(describeLanguageField(langs)),
+				language: languageSchema,
 				...evalCellCommonFields,
-				"timeout?": evalTimeoutSchema(maxTimeout),
-			});
+				"timeout?": evalTimeoutSchema(maxTimeout, { boundedIds, unboundedIds }),
+			}) as typeof evalSchema;
 			this.#paramsKey = key;
 		}
 		return this.#cachedParams;
 	}
 
 	readonly #proxyExecutor?: EvalProxyExecutor;
+	/** The backend that owned each approved call's language at approval (`null`: a built-in runtime), keyed by the call's arguments. */
+	readonly #boundBackends = new WeakMap<object, EvalBackendDefinition | null>();
 	#paramsKey?: string;
 	#cachedParams?: typeof evalSchema;
+	#validationKey?: string;
+	#cachedValidation?: typeof evalSchema;
 	readonly #environmentModes: Partial<Record<EvalLanguage, "managed" | "project">> = {};
+
+	/** Refuses a call approved under one backend when another now owns its language, so a swap never runs under the old approval. */
+	#assertApprovedBackend(input: unknown, registered: ReadonlyMap<string, EvalBackendDefinition> | undefined): void {
+		if (!isRecord(input) || !this.#boundBackends.has(input)) return;
+		const current = typeof input.language === "string" ? registered?.get(input.language) : undefined;
+		if (this.#boundBackends.get(input) !== (current ?? null)) {
+			throw new ToolError("Eval backend changed between approval and execution; retry the call.");
+		}
+	}
+
+	/** Input schema accepting the built-in languages plus every registered plugin id; rebuilt only when the id set changes. */
+	#validationSchema(registered: ReadonlyMap<string, EvalBackendDefinition> | undefined): typeof evalSchema {
+		if (!registered || registered.size === 0) return evalSchema;
+		const key = [...registered.keys()].join(",");
+		if (this.#validationKey !== key || !this.#cachedValidation) {
+			this.#cachedValidation = type({
+				language: type.enumerated(...EVAL_LANGUAGE_ORDER, ...registered.keys()),
+				...evalCellCommonFields,
+			}) as typeof evalSchema;
+			this.#validationKey = key;
+		}
+		return this.#cachedValidation;
+	}
 
 	/**
 	 * Languages enabled for this session, in display order. Detached tools (no
 	 * session) fall back to the shipped defaults (py/js). Synchronous reads use
 	 * only definitive memoized probes, never blocking runtime discovery.
 	 */
-	#enabledLanguages(): EvalLanguageToken[] {
+	#enabledLanguages(extraBackends: readonly EvalBackendDefinition[]): EvalLanguageToken[] {
 		if (!this.session) return ["py", "js"];
 		const backends = resolveAdvertisedEvalBackends(this.session);
-		return EVAL_LANGUAGE_ORDER.filter(lang => (lang === "py" ? backends.python : backends.js));
+		const langs: EvalLanguageToken[] = EVAL_LANGUAGE_ORDER.filter(lang =>
+			lang === "py" ? backends.python : backends.js,
+		);
+		for (const backend of extraBackends) {
+			langs.push(backend.id);
+		}
+		return langs;
 	}
 
 	constructor(
@@ -350,7 +605,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 	async execute(
 		toolCallId: string,
-		params: typeof evalSchema.infer,
+		params: EvalToolParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
@@ -380,12 +635,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 	async #execute(
 		toolCallId: string,
-		input: typeof evalSchema.infer,
+		input: EvalToolParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
-		const params = evalSchema(input);
+		const registeredBackends = this.session ? getRegisteredEvalBackends(this.session) : undefined;
+		this.#assertApprovedBackend(input, registeredBackends);
+		const params = this.#validationSchema(registeredBackends)(input);
 		if (params instanceof type.errors) {
 			throw new ToolError(`Validation failed for tool "eval": ${params.summary}`);
 		}
@@ -393,16 +650,23 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const session = this.session;
 		if (!session) throw new ToolError("Eval tool requires a session when not using proxy executor");
 
-		noteEvalPreludesNamed(params.code, params.language, session);
+		const registeredDef = registeredBackends?.get(params.language);
+		const preludeFlavor = params.language === "py" ? "py" : (registeredDef?.preludeFlavor ?? "js");
+		noteEvalPreludesNamed(params.code, preludeFlavor, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
 		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
-		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164).
+		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164);
+		// backends with `boundedTimeout` always clamp `timeout: 0` to the bounded ceiling.
 		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
-		const timeoutSec =
-			params.timeout === 0 && !(maxTimeout > 0)
-				? 0
-				: clampTimeout("eval", params.timeout === 0 ? maxTimeout : params.timeout, maxTimeout);
+		let timeoutSec: number;
+		if (params.timeout !== 0) {
+			timeoutSec = clampTimeout("eval", params.timeout, maxTimeout);
+		} else if (registeredDef?.boundedTimeout) {
+			timeoutSec = clampTimeout("eval", TOOL_TIMEOUTS.eval.max, maxTimeout);
+		} else {
+			timeoutSec = maxTimeout > 0 ? clampTimeout("eval", maxTimeout, maxTimeout) : 0;
+		}
 		const notice =
 			params.timeout !== undefined && params.timeout !== timeoutSec
 				? formatTimeoutClampNotice(params.timeout, timeoutSec)
@@ -413,8 +677,19 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				details: { language, languages: [language], notice },
 			});
 		}
-		const backend = await resolveBackend(session, language, { signal, timeoutMs: timeoutSec * 1000 });
-		const source = await prepareEvalSource(params, session, signal);
+		// Discovery and preparation are async: an extension suspended or replaced meanwhile must not run the cell.
+		const assertBackendCurrent = (): void => {
+			if (registeredDef && getRegisteredEvalBackends(session).get(params.language) !== registeredDef) {
+				throw new ToolError("Eval backend changed or was suspended before execution; retry the call.");
+			}
+		};
+		const backend = await resolveBackend(session, language, registeredDef, {
+			signal,
+			timeoutMs: timeoutSec * 1000,
+		});
+		assertBackendCurrent();
+		const source = await prepareCellSource(params, registeredDef, session, timeoutSec, signal);
+		assertBackendCurrent();
 		const sessionAbortController = new AbortController();
 		const cell: ResolvedEvalCell = {
 			toolCallId,
@@ -586,6 +861,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			title: cell.title,
 			code: cell.displayCode,
 			language: backend.id,
+			highlightLang: backend.highlightLang,
 			output: "",
 			status: "running",
 		};
@@ -708,7 +984,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							: {}),
 					});
 					const dimensionNote = formatDimensionNote(resized);
-					if (dimensionNote) imageNotes.push(`image ${imageNotes.length + 1}: ${dimensionNote}`);
+					if (dimensionNote) imageNotes.push(`image ${images.length}: ${dimensionNote}`);
 				} else if (output.type === "status") {
 					if (output.event.op === "log") loggedLines++;
 					// Kept on the cell only: a call-level copy doubled every persisted event.
@@ -804,7 +1080,15 @@ function buildBackgroundStartResult(
 		language,
 		languages: [language],
 		cells: [
-			{ index: 0, title: cell.title, code: cell.displayCode, language, output: previewText, status: "running" },
+			{
+				index: 0,
+				title: cell.title,
+				code: cell.displayCode,
+				language,
+				highlightLang: backend.highlightLang,
+				output: previewText,
+				status: "running",
+			},
 		],
 	};
 	if (notice) details.notice ??= notice;

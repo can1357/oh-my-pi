@@ -733,7 +733,7 @@ describe("computer prelude", () => {
 		expect(statuses).toContainEqual(expect.objectContaining({ op: "computer", error: "stop after act" }));
 	});
 
-	it("validates action shapes and maps explicitly read-only runs to read approval", async () => {
+	it("validates action shapes and maps all runs to exec approval", async () => {
 		const prelude = idlePrelude();
 		const context = { session: toolSession(), toolCallId: "computer-validation" };
 		const invalid = "computer received invalid arguments";
@@ -751,9 +751,13 @@ describe("computer prelude", () => {
 			await expect(prelude.invoke(parameters, context)).rejects.toThrow(message);
 		}
 		for (const [parameters, approval] of [
-			[{ action: "run", code: "1", read_only: true }, "read"],
-			[{ action: "run", code: "1", read_only: false }, "exec"],
+			[{ action: "run", code: "1", read_only: true }, "exec"],
 			[call(["windows"]), "read"],
+			[{ action: "call", chain: [{ method: "windows", args: [{ __omp_fn: "() => 1" }] }] }, "exec"],
+			[
+				{ action: "call", chain: [{ method: "windows", args: [{ filter: { cb: { __omp_fn: "() => 1" } } }] }] },
+				"exec",
+			],
 			[call(["window", "42"], ["ax"]), "read"],
 			[call(["ref", "e1"], ["press"]), "exec"],
 			[call(["launch"]), "exec"],
@@ -765,6 +769,18 @@ describe("computer prelude", () => {
 		] as Array<[unknown, "read" | "exec"]>) {
 			expect(computerApproval(parameters)).toBe(approval);
 		}
+		await expect(
+			prelude.invoke(
+				{
+					action: "call",
+					chain: [{ method: "windows", args: [{ filter: { cb: { __omp_fn: "() => 1" } } }] }],
+				},
+				context,
+			),
+		).rejects.toMatchObject({
+			name: "ToolError",
+			message: expect.stringContaining("plain data arguments only"),
+		});
 		await prelude.invoke({ action: "close" }, context);
 	});
 

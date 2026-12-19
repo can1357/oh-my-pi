@@ -1,4 +1,5 @@
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { type EvalHighlightLang, resolveEvalHighlightLanguage } from "../../eval/language-meta";
 import type { EvalLanguage } from "../details/eval";
 import { formatJavaScriptForDisplay } from "./javascript";
 import { formatPythonForDisplay } from "./python";
@@ -24,10 +25,14 @@ const jsDisplayMemo = createDisplayFormatMemo();
 const pythonDisplayMemo = createDisplayFormatMemo();
 
 /** Formats an arbitrary eval-code prefix for display without changing the executed source. */
-export function formatEvalCodeForDisplay(source: string, language: EvalLanguage): string {
+export function formatEvalCodeForDisplay(
+	source: string,
+	language: EvalLanguage,
+	cellHighlightLang?: EvalHighlightLang,
+): string {
 	if (/^\s*%/.test(source)) return source;
-	switch (language) {
-		case "js":
+	switch (resolveEvalHighlightLanguage(language, cellHighlightLang)) {
+		case "javascript":
 			return memoizedFormat(jsDisplayMemo, source, formatJavaScriptForDisplay);
 		case "python":
 			return memoizedFormat(pythonDisplayMemo, source, formatPythonForDisplay);

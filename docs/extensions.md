@@ -136,7 +136,7 @@ Core methods:
 - `getServiceTiers`, `setServiceTier`
 - `registerProvider`, `unregisterProvider`
 - `registerFileWriteFallback`, `registerFileDeleteFallback`
-- `registerTodoBackend`
+- `registerTodoBackend`, `registerEvalBackend`
 - `events` (shared event bus)
 
 `ExtensionAPI` methods retain their extension binding when destructured or passed as callbacks.
@@ -382,6 +382,46 @@ export default function (pi: ExtensionAPI) {
 - **Selection.** `todo.backend` holds a registered `id` (letters, digits, `.`, `_`, `-`; `native` is reserved). A missing `replace` or an `apply` that is not a function throws at registration. When several extensions register the selected id, the first one loaded keeps it and the others are reported as extension errors. A selected id no enabled extension registers is reported once as an extension error (again if it is selected again after another id), and todos work as with `native`. A backend selected mid-session gets the list with the next change, or at once when picked in `/settings`.
 - **Scope.** Main session only: subagents and `/tan` clones are not mirrored.
 - **Settings.** `/settings` → Tools → Todos → "Todo Backend" lists `Native` and every backend an enabled extension registers, with its `label` (the `id` when omitted) and `description`. Both are optional; a blank one throws at registration.
+
+### Eval backends (`registerEvalBackend`)
+
+An eval backend adds a language to the built-in `eval` tool: the model passes the backend's `id` as `language`, and omp hands each cell to its `execute`. Callbacks receive an `EvalBackendHost`, a frozen facade over omp's tool, URL, filesystem, output, lifecycle, and image helpers, so the extension needs no runtime `@oh-my-pi/*` imports.
+
+```ts
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+	pi.registerEvalBackend({
+		id: "sandbox",
+		label: "Sandbox",
+		highlightLang: "javascript",
+		approval: "read",
+		approvalTouchesFilesystem: false,
+		checkAvailability: async () => ({ ok: true }),
+		async execute(code, _opts, host) {
+			const output = await runInSandbox(code);
+			return host.output.toExecutorBackendResult({
+				output,
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				totalLines: 1,
+				totalBytes: output.length,
+				outputLines: 1,
+				outputBytes: output.length,
+				displayOutputs: [],
+			});
+		},
+	});
+}
+```
+
+- **Registration.** Register inside the factory; a backend added later is not picked up. `id` is lowercase letters, digits, `_` or `-`, starting with a letter; `py`, `python`, `js` and `javascript` are reserved. `label` must not be blank, `highlightLang` is `"javascript"` or `"python"`, and `checkAvailability` and `execute` are required. A malformed definition throws at registration. An extension that registers an eval backend always loads before the session is created.
+- **Approval.** `approval` is the tier a cell needs (`"read"`, `"write"` or `"exec"`; default `"exec"`), or an object with `tier` and optional `reason`, `override` and `policy`. `policy` may be `"deny"` or `"prompt"`; `"allow"` throws at registration, so a backend cannot bypass `always-ask` mode or the user's `tools.approval.eval` setting. `approvalTouchesFilesystem: false` (default `true`) tells `tools.restrictedFolders` checks that cells never touch host files; without a `prepareSource`, such a backend also rejects `%load`.
+- **Limits.** `boundedTimeout: true` makes `timeout: 0` clamp to the eval ceiling instead of removing the cell deadline. `verifyDecodedImages: true` decode-checks returned images before they join the tool result. These flags and `approvalTouchesFilesystem` must be booleans or omitted.
+- **Duplicate ids.** When several extensions register an id, the first one loaded keeps it, and omp logs a warning once.
+- **Suspension.** A suspended extension's backends are not advertised and cannot run cells; resuming the extension brings them back.
+- **Disposal.** `disposeByOwner(ownerId, options, host)` runs when the session releases its kernels: on dispose, and when a session switch leaves kernels under a session id nothing can reach (`options.keepSession` names the kernels to keep). It also runs for suspended extensions. Pick the kernels to release synchronously, before the first `await`. Each call is bounded to about 2 s, and a failure or timeout is reported with the backend id without blocking other backends.
 
 ### Runtime setting overrides
 

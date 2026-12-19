@@ -473,10 +473,12 @@ export function deriveTextSlug(text: string): string {
 	return chosen.join("-");
 }
 
-/** Derive a 1-to-2 token slug for an `eval` job from its optional title and language (`eval-py` / `eval-js`). */
+/** Derive a slug for an `eval` job from its optional title and language (`eval-py` / `eval-js` / `eval-<backend id>`); the job manager's slug cleanup keeps `eval-` plus the backend id's first token. */
 export function deriveEvalJobSlug(title: string | undefined, language: EvalLanguage): string {
 	const fromTitle = title ? deriveTextSlug(title) : "";
-	return fromTitle || `eval-${language === "python" ? "py" : "js"}`;
+	if (fromTitle) return fromTitle;
+	const languageSlug = language === "python" ? "py" : language;
+	return `eval-${languageSlug}`;
 }
 
 /** Normalize a caller-supplied slug hint to a URL-safe, widget-safe 1-to-2 token identifier. */

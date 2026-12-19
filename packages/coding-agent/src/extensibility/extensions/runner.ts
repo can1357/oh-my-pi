@@ -57,6 +57,7 @@ import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
+import { registerEvalLanguageMeta } from "../../eval/language-meta";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import type { TodoApplyOutcome, TodoPhase } from "../../tools/details/todo";
 import { extensionLinkClicksAvailable } from "./link-clicks";
@@ -82,6 +83,7 @@ import type {
 	ContextEvent,
 	ContextEventResult,
 	ContextUsage,
+	EvalBackendDefinition,
 	Extension,
 	ExtensionActions,
 	ExtensionAgentIdentity,
@@ -698,6 +700,9 @@ export class ExtensionRunner {
 	#commandDiagnostics: Array<{ type: string; message: string; path: string }> = [];
 	/** Link schemes already reported as claimed by more than one extension. */
 	#warnedLinkSchemes = new Set<string>();
+	#warnedEvalBackends = new Set<string>();
+	/** Winning eval backends of the active extensions; dropped whenever that set changes. */
+	#cachedEvalBackends: ReadonlyMap<string, { extension: Extension; definition: EvalBackendDefinition }> | undefined;
 	#toolRegistrationScope = new AsyncLocalStorage<ToolRegistrationScope>();
 	#toolRegistrationBarrier: Promise<void> | undefined;
 	/** Latest pending delivery per extension; see {@link #reserveDeliveryTurns}. Absent while idle. */
@@ -977,6 +982,17 @@ export class ExtensionRunner {
 		this.#createAnnotations = createAnnotations;
 		this.#asyncJobs = asyncJobs;
 		this.runtime.getShortcutConflict = (shortcut, extensionPath) => this.getShortcutConflict(shortcut, extensionPath);
+		this.#syncEvalLanguageMeta();
+	}
+
+	/** Publish display metadata for the winning, active eval backends so transcript rendering can resolve plugin cell languages. */
+	#syncEvalLanguageMeta(): void {
+		for (const [id, { definition }] of this.getEvalBackends()) {
+			registerEvalLanguageMeta(id, {
+				highlightLang: definition.highlightLang,
+				label: sanitizeDisplayLine(definition.label),
+			});
+		}
 	}
 
 	/**
@@ -1373,6 +1389,8 @@ export class ExtensionRunner {
 		if (added.length === 0) return;
 		this.extensions.push(...added);
 		this.#loadOrder?.push(...added);
+		this.#cachedEvalBackends = undefined;
+		this.#syncEvalLanguageMeta();
 		// Presenters their factories registered before they joined.
 		if (added.some(extension => extension.transcriptPresenters.length > 0)) {
 			notifyTranscriptPresentersChanged();
@@ -1449,6 +1467,8 @@ export class ExtensionRunner {
 		if (suspended.length > 0 || resumed.length > 0) {
 			const active = this.#loadOrder.filter(extension => !this.#suspendedExtensions.has(extension));
 			this.extensions.splice(0, this.extensions.length, ...active);
+			this.#cachedEvalBackends = undefined;
+			this.#syncEvalLanguageMeta();
 			for (const listener of this.#suspensionListeners) listener();
 		}
 		return { suspended, resumed };
@@ -1820,6 +1840,35 @@ export class ExtensionRunner {
 		for (const extension of this.extensions) {
 			for (const [id, definition] of extension.todoBackends ?? []) {
 				if (!backends.has(id)) backends.set(id, { extension, definition });
+			}
+		}
+		return backends;
+	}
+
+	/**
+	 * Eval backends by id. When extensions reuse an id, the first one loaded keeps it. The map is shared until the
+	 * active extensions change: do not mutate it.
+	 */
+	getEvalBackends(): ReadonlyMap<string, { extension: Extension; definition: EvalBackendDefinition }> {
+		this.#cachedEvalBackends ??= this.#collectEvalBackends();
+		return this.#cachedEvalBackends;
+	}
+
+	#collectEvalBackends(): Map<string, { extension: Extension; definition: EvalBackendDefinition }> {
+		const backends = new Map<string, { extension: Extension; definition: EvalBackendDefinition }>();
+		for (const extension of this.extensions) {
+			for (const [id, definition] of extension.evalBackends ?? []) {
+				const owner = backends.get(id);
+				if (!owner) {
+					backends.set(id, { extension, definition });
+				} else if (!this.#warnedEvalBackends.has(id)) {
+					this.#warnedEvalBackends.add(id);
+					logger.warn("Eval backend id claimed by several extensions; the first loaded keeps it", {
+						id,
+						owner: owner.extension.path,
+						ignored: extension.path,
+					});
+				}
 			}
 		}
 		return backends;

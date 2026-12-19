@@ -2,15 +2,23 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Eval completion handles, judgment batches, and workpools are now isolated per session: two sessions that share an agent id no longer see each other's handles, batches, or pools, and `WorkPoolRegistry.getForSession` replaces `WorkPoolRegistry.get`. A session keeps at most 256 delivered completion handles (oldest delivered go first; undelivered results are never dropped by the cap, though the 30-minute retention still applies). `judge_batch()` now takes `retries` of 0–5, at most 10,000 items per batch, and at most 32 active or unread batches per session (a finished batch with both successes and failures frees its slot once both `results()` and `failed()` are read, `drain()` reaches the end, or `close()` is called), and rejects item keys that match once converted to strings, such as `1` and `"1"`. Eval runtime lifecycle, bridge settlement, and sandboxed cell rewriting share backend-agnostic abstractions.
+
 ### Added
 
 - In `always-ask-cached` mode, the `archive`, `commit`, `dsm`, and `ratchet` eval preludes now record approvals per target (for example one project's sessions, one session file, or one flow) instead of per tool. Targeted read-tier `archive` calls, `commit` `draft`, and `dsm` calls now prompt until you grant them.
 - `tools.restrictedFolders` now applies to the files and folders the `archive`, `commit`, `dsm`, `ratchet`, and `browser` eval preludes touch.
+- Extensions can register external eval language backends with `ExtensionAPI.registerEvalBackend()`. Backends receive an `EvalBackendHost` facade for tools, URLs, filesystem, eval state, output, lifecycle, and images, and the plugin settings helper `getPluginSettings` is now exported from the package root.
 
 ### Fixed
 
-- `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc
+- Writing to `local://` no longer fails with a containment error when a session's temp directory is reached through a symlink (e.g. macOS `/var`) and two writers start at once.
+- `tools.restrictedFolders` now also covers scripts loaded with a standalone `%load <path>` eval cell, including alternate spellings of the filename, whichever eval backend runs it.
+- `computer.run` now always requires `exec` approval, even with `read_only: true`, and `computer.call` chains reject callback markers
 - `read` now enforces approval tiers and `restrictedFolders` across delimited multi-path lists, suffix matches, and `skill://` symlinks
+- `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc
 - Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
