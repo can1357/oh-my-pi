@@ -155,6 +155,45 @@ const READ_MIN_SAVED_TOKENS = 250;
 /** Lines longer than this keep {@link LINE_KEEP} characters plus a marker for the omitted text. */
 const MAX_LINE = 400;
 const LINE_KEEP = 280;
+const LINE_MARKER = 36;
+
+function capLine(lines: readonly string[], i: number, at: number, gitHeader: boolean): string {
+	const line = lines[i];
+	const marker = (n: number) => (n ? ` …[+${n.toLocaleString("en-US")} chars: line ${at}]` : "");
+	const gap = line.length - LINE_KEEP;
+	if (!gitHeader) return line.slice(0, LINE_KEEP) + marker(gap);
+
+	// Reserve the basename and slash, leaving the rest for the directory that changed.
+	let tail = Math.max(line.length - 256, line.lastIndexOf("/"));
+	const move = /^(?:\d+\|)?(?:rename|copy) (from|to) /.exec(line);
+	const other = move && lines[i + (move[1] === "from" ? 1 : -1)];
+	if (move && other) {
+		// If the gap would swallow the last difference, keep the changed directory in the tail too.
+		const head = tail - gap;
+		let last = line.length - 1;
+		while (last >= head && line[last] === other.at(last - line.length)) last--;
+		if (last >= head && last < tail) {
+			const prefix = move[0].length - 1;
+			const dir = line.lastIndexOf("/", last);
+			const room = head - prefix - LINE_MARKER;
+			if (dir - gap >= prefix) tail = dir;
+			else if (room > 0) {
+				// Deep inside a shared tree, the directory needs a second gap. Pay for it from the same cap.
+				const start = Math.max(dir, last - room + 1);
+				const end = start + room;
+				return (
+					line.slice(0, prefix) +
+					marker(start - prefix) +
+					line.slice(start, end) +
+					marker(tail - end) +
+					line.slice(tail)
+				);
+			}
+		}
+	}
+	return line.slice(0, tail - gap) + marker(gap) + line.slice(tail);
+}
+
 /** A numpy scalar's repr (`np.float64(103.6)`), printed as its number. */
 const NP_SCALAR = /np\.(?:float|int|uint)\d*\(([-+\d.e]+|nan|inf)\)/g;
 /** The verbatim-copy pointer at the end of a compaction header, dropped when the valve cuts the result again. */
@@ -551,7 +590,7 @@ async function shapeSubject(
 	// Renames, mode changes and binary diffs can name files without any unified hunks.
 	const headers = diffHeaders(b.steps.length ? lines : raw, witnessed);
 	const capLines = !short;
-	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
+	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + LINE_MARKER : l.length));
 	let shown = 0;
 	lines.forEach((_, i) => {
 		if (!witnessed[i]) shown += width[i] + 1;
@@ -705,11 +744,8 @@ async function shapeSubject(
 			const l = lines[i];
 			if (capLines && l.length > MAX_LINE) {
 				const at = target.spans?.[i]?.[0] ?? i + 1;
-				// Leave room for a slash and a 255-character filename after a long shared directory.
 				const header = headers?.[i];
-				const head = header && i <= header.end ? LINE_KEEP - 256 : LINE_KEEP;
-				const gap = l.length - LINE_KEEP;
-				out.push(`${l.slice(0, head)} …[+${gap.toLocaleString("en-US")} chars: line ${at}]${l.slice(head + gap)}`);
+				out.push(capLine(lines, i, at, !!header && i <= header.end));
 				shortened++;
 			} else out.push(l);
 			outSpans.push(spans?.[i] ?? null);

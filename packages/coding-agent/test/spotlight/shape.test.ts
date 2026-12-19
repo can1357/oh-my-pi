@@ -962,6 +962,13 @@ describe("spotlight shaping", () => {
 		expect((await run("git diff master -- quickjs.c", diff(500))).text).not.toBe(diff(500));
 	});
 
+	it("traces capped output even when a NumPy scalar in the omitted text was shortened", async () => {
+		const lines = rows(6).map(row => `${row}${"1.2, ".repeat(100)}np.float64(3.4)`);
+		const out = await shape(bash("python simulation.py", lines.join("\n")));
+		expect(out.text).not.toContain("np.float64");
+		expect(out.lines?.map.slice(0, lines.length)).toEqual([1, 2, 3, 4, 5, 6]);
+	});
+
 	it("keeps a cut diff's selected changes under their own file, including both paths of a rename", async () => {
 		const changes = rows(90);
 		const lines = ["cache", "queue", "worker"].flatMap(name => {
@@ -1066,6 +1073,29 @@ describe("spotlight shaping", () => {
 			if (!rank) throw new Error("expected a windowed diff");
 			expect(rank.used).toBeLessThanOrEqual(rank.budget ?? 0);
 		}
+	});
+
+	it("shows the directory that changed when a long rename keeps the same basename", async () => {
+		const path = (dir: string) => `packages/${"shared/".repeat(40)}${dir}/${"implementation/".repeat(28)}queue.ts`;
+		const from = path("old-module");
+		const to = path("new-module");
+		const lines = [
+			`diff --git a/${from} b/${to}`,
+			"similarity index 99%",
+			`rename from ${from}`,
+			`rename to ${to}`,
+			`--- a/${from}`,
+			`+++ b/${to}`,
+			"@@ -1,300 +1,300 @@",
+			...rows(299).map(row => ` ${row}`),
+			"-return base;",
+			"+return delay;",
+		];
+		const out = await shape(bash("git diff -M", lines.join("\n")));
+		expect(out.text).toContain("+return delay;");
+		expect(out.text).toMatch(/^rename from .*old-module.*\/queue\.ts$/m);
+		expect(out.text).toMatch(/^rename to .*new-module.*\/queue\.ts$/m);
+		expect(out.lines?.map.slice(2, 4)).toEqual([3, 4]);
 	});
 
 	it("keeps a previously seen file header above a new change while collapsing the repeated hunk", async () => {
