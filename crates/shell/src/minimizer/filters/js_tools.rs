@@ -393,11 +393,12 @@ fn is_prisma_change_line(line: &str) -> bool {
 }
 
 fn is_error_or_warning(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("warning")
-		|| lower.contains("warn ")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("warning")
+			|| lower.contains("warn ")
+	})
 }
 
 fn is_spinner_frame(line: &str) -> bool {
