@@ -12,6 +12,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatCodexUsageReportLabel } from "../../../slash-commands/helpers/active-oauth-account";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
@@ -158,6 +159,17 @@ function accountIdentity(report: UsageReport, index: number): string {
 	);
 }
 
+/**
+ * Whose credits a row names, on the card and in Details alike: Codex workspaces
+ * sharing an email carry their workspace, as `/usage` labels them.
+ */
+export function creditAccountLabel(report: UsageReport, peers: readonly UsageReport[], index: number): string {
+	const identity = accountIdentity(report, index);
+	return report.provider === "openai-codex"
+		? formatCodexUsageReportLabel(report, peers, identity, undefined, false)
+		: identity;
+}
+
 function resetCreditsOf(reports: readonly UsageReport[], nowMs: number): ResetCredits | undefined {
 	const summaries = reports
 		.map(report => summarizeUsageResetCredits(report.resetCredits, nowMs))
@@ -249,7 +261,7 @@ export function buildProviderCards(
 		);
 		const credits = providerReports.flatMap((report, index) => {
 			const summary = summarizeUsageCredits(report);
-			return summary?.tone ? [{ account: accountIdentity(report, index), summary }] : [];
+			return summary?.tone ? [{ account: creditAccountLabel(report, providerReports, index), summary }] : [];
 		});
 		const card: ProviderCard = {
 			provider,

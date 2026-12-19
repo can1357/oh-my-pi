@@ -225,6 +225,12 @@ describe("openai-codex usage parser", () => {
 		});
 	});
 
+	it("distinguishes a spent plan missing allowed from a credit-billed seat", async () => {
+		const { allowed: _omitted, ...rate_limit } = EXHAUSTED_PLAN;
+		const r = await report({ ...makePayload(), rate_limit, ...FUNDED });
+		expect(r.credits).toMatchObject({ includedUsageAllowed: false, funding: "credits" });
+	});
+
 	// `raw` never leaves the process (cache, broker, `omp usage --json`), so the report field is the only copy.
 	it("keeps the exact balance, unreported values and the saved-reset count apart in a valid report", async () => {
 		const exact = await report({
@@ -241,7 +247,12 @@ describe("openai-codex usage parser", () => {
 		});
 		expect(exact.resetCredits).toEqual({ availableCount: 0 });
 
-		const unreported = await report({ plan_type: "enterprise", rate_limit: null, credits: { unlimited: true } });
+		// A non-decimal balance is as unknown as a missing one.
+		const unreported = await report({
+			plan_type: "enterprise",
+			rate_limit: null,
+			credits: { unlimited: true, balance: "N/A" },
+		});
 		expect(unreported.credits).toEqual({ balance: null, unit: "credits", unlimited: true, funding: "unknown" });
 
 		for (const r of [exact, unreported]) {
@@ -274,6 +285,8 @@ describe("openai-codex usage parser", () => {
 	it.each([
 		["under the cap", false, "663.0780472755432", "ok", true],
 		["at the cap", true, "500000", "exhausted", false],
+		// The explicit flag wins over counters that show no headroom.
+		["unreached at 100%", false, "500000", "warning", true],
 		// The backend can deny before the reported amount reaches the limit.
 		["reached below 100%", true, "450000", "exhausted", false],
 	] as const)(
@@ -288,7 +301,7 @@ describe("openai-codex usage parser", () => {
 			expect(cap.status).toBe(status);
 			expect(r.metadata).toMatchObject({ planType: "business", allowed, limitReached: !allowed });
 			// No included allowance: credits pay for every request the cap allows.
-			expect(r.credits?.funding).toBe(allowed ? "credits" : "blocked");
+			expect(r.credits).toMatchObject({ spendCapReached: reached, funding: allowed ? "credits" : "blocked" });
 			// The cap gates chat requests (and heals the chat block) but not Spark.
 			expect(scopeIds(r, CHAT)).toEqual(["openai-codex:spend-cap"]);
 			expect(scopeIds(r, SPARK)).toEqual([]);
@@ -337,7 +350,8 @@ describe("openai-codex usage parser", () => {
 			});
 			expect(healable(r, "chat")?.healthy).toBe(false);
 			expect(healable(r, "shared")?.healthy).toBe(false);
-			expect(r.credits?.funding).toBe("blocked");
+			// The counters' stop is the reason credits cannot pay.
+			expect(r.credits).toMatchObject({ spendCapReached: true, funding: "blocked" });
 		},
 	);
 

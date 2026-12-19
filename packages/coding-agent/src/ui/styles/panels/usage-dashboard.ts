@@ -76,7 +76,8 @@ function cardLines(
 	const indented = (color: string, text: string) => `  ${theme.fg(color, truncate(text, width - 2))}`;
 	for (const { account, summary } of card.credits ?? []) {
 		const owner = card.accounts > 1 ? ` · ${sanitizeDisplayLine(account)}` : "";
-		lines.push(indented(summary.tone ?? "muted", `${summary.short}${owner}`));
+		for (const line of wrap(`${summary.short}${owner}`, content))
+			lines.push(`  ${theme.fg(summary.tone ?? "muted", line)}`);
 	}
 	for (const account of card.daybreakAccounts ?? [])
 		lines.push(indented("success", `daybreak · ${account.replace(/[\r\n\t]+/g, " ")}`));

@@ -8,6 +8,7 @@
  * and untiered groups outrank tiered ones.
  */
 import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
+import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { summarizeUsageCredits, summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -201,16 +202,20 @@ export function quotaFromReports(
 	}
 	const limitedAccounts = limitedAccountsOf(providerReports, activeModelId, now);
 	// Only an account whose requests credits are paying for shows them: that is when each turn spends money.
-	// Credits fund the plan meter alone, so a model's own meter (Spark) never shows them, and without
-	// an active identity only a single-account pool knows whose credits they are.
-	const creditReport =
-		selected && selected.priority < 2
-			? undefined
-			: context.identity
+	// Credits fund the plan meter alone, so a model the catalog bills on its own meter (Spark) never
+	// shows them, whether or not that meter is reported, and without an active identity only a
+	// single-account pool knows whose credits they are.
+	const ownMeter =
+		context.provider !== undefined &&
+		activeModelId !== undefined &&
+		quotaTierFor(context.provider, activeModelId) === "spark";
+	const creditReport = ownMeter
+		? undefined
+		: context.identity
+			? creditReports[0]
+			: providerReports.length === 1
 				? creditReports[0]
-				: providerReports.length === 1
-					? creditReports[0]
-					: undefined;
+				: undefined;
 	const creditSummary = creditReport && summarizeUsageCredits(creditReport);
 	const paidCredits = creditSummary?.funding === "credits" ? { balance: creditSummary.balance } : undefined;
 	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !paidCredits && !limitedAccounts) {
