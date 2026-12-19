@@ -362,13 +362,13 @@ function branchUsageAnchor(
 
 /** A terminal payload rejection may be byte-sized history or irreducible media, not necessarily token overflow. */
 function payloadRejectionNotice(storedTokens: number, contextWindow: number): string {
-	const limit = "The request exceeds a size or media budget (HTTP 413 or equivalent)";
-	const remedies = "Shorten the request, remove oversized media, or shrink older history.";
+	const remedies =
+		"Reduce or remove oversized media from the live request, shrink older history, or raise the provider/proxy body limit.";
 	if (contextWindow <= 0) {
-		return `${limit}, and this model has no known context window to compare against — this is NOT necessarily a token-context problem. ${remedies}`;
+		return `The provider rejected the request size or media budget (HTTP 413), and this model has no known context window to compare against — this is NOT necessarily a token-context problem. ${remedies}`;
 	}
 	const headroom = Math.max(0, Math.floor(contextWindow - storedTokens));
-	return `${limit}, but ~${headroom.toLocaleString("en-US")} tokens of headroom remain locally — this is NOT necessarily a token-context problem. ${remedies}`;
+	return `The provider rejected the request size or media budget (HTTP 413), but ~${headroom.toLocaleString("en-US")} tokens of headroom remain locally — this is NOT necessarily a token-context problem. ${remedies}`;
 }
 
 /** Dead-end notice when provider-reported usage proves context overflow but no recovery exists (#9235). */
@@ -1860,7 +1860,7 @@ export class SessionMaintenance {
 					}
 					const cause = result.spotlightFallbackCause ?? "unavailable";
 					throw new Error(
-						`spotlight compaction requires Stencil auth and Spotlight access (${cause}). Run /compact shake instead.`,
+						`spotlight compaction requires spotlight.experiment.enabled, Stencil auth, and Spotlight access (${cause}). Run /compact shake instead.`,
 					);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {
@@ -4154,11 +4154,16 @@ export class SessionMaintenance {
 		// the terminal dead-end check further down agree with each other.
 		const explicitMediaRejection =
 			payloadRejection && hasExplicitMediaRejectionEvidence(assistantMessage.errorMessage);
-		// Frames grow an HTTP request body (#11482), but agy's replay cap counts text only.
-		// An explicit media limit still rules out frames even with a proven token overflow.
-		const excludeMediaForPayloadRejection =
-			payloadRejection &&
-			(explicitMediaRejection || (!usageBackedOverflow && !ReplayTextLimitError.isRejection(assistantMessage)));
+		// `payloadRejection` alone is not sufficient reason to exclude media
+		// compaction methods (snapcompact): a *usage-backed* overflow proves the
+		// rejection is a genuine token-context problem, not a byte/media budget
+		// one, so a user configured with e.g. `methodOrder: ["snapcompact"]` must
+		// still be able to use it instead of being told no recovery exists.
+		// Explicit media-limit evidence overrides that exception, though: usage
+		// proving a token overflow doesn't negate a provider *simultaneously*
+		// reporting an image-count limit, and snapcompact adds image frames before
+		// retrying — guaranteeing the retry stays over that limit (#11482).
+		const excludeMediaForPayloadRejection = payloadRejection && (!usageBackedOverflow || explicitMediaRejection);
 		// Whether a compaction method actually exists to attempt shrinking the
 		// history. Computed up front so the unknown-context-window branch below
 		// can fall through to a real attempt instead of always assuming defeat.
@@ -4167,6 +4172,10 @@ export class SessionMaintenance {
 		// configuration — e.g. `methodOrder: ["handoff"]`, or `snapcompact`-only
 		// on a text-only model — isn't reported as available and then silently
 		// no-ops instead of surfacing the payload-rejection notice (#11482).
+		// For a payload rejection specifically, `snapcompact` is excluded from
+		// this availability check too: it archives history onto base64 image
+		// frames, which only grows the byte size a payload/byte-limit 413 is
+		// already complaining about (#11482).
 		// (Named distinctly from the `compactionSettings` used further down in
 		// this function's later, unrelated threshold check.)
 		const payloadCompactionSettings = this.#compactionSettings;
@@ -4181,6 +4190,26 @@ export class SessionMaintenance {
 					excludeMediaForPayloadRejection,
 					this.#availability(),
 				));
+		const replayRejection = ReplayTextLimitError.isRejection(assistantMessage);
+		if (replayRejection && sameModel && !errorIsFromBeforeCompaction) {
+			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
+			// A larger token window cannot raise agy's text limit.
+			const result =
+				compactionAvailable && assistantMessage.errorClassificationMessage !== ReplayTextLimitError.irreducible
+					? await this.#host.runRecoveryCompactionWithRollback("overflow", assistantMessage, { autoContinue })
+					: undefined;
+			if (result?.continuationScheduled) return result;
+			// A no-op recovery rolls the failure back into active history. Don't retry it before the next prompt.
+			if (result && !result.historyRewritten) this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
+			this.#host.retainTerminalFailure(assistantMessage);
+			if (result?.automaticContinuationBlocked || result?.historyRewritten) return result;
+			this.#host.emitNotice(
+				"warning",
+				assistantMessage.errorMessage ?? ReplayTextLimitError.classification,
+				"compaction",
+			);
+			return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+		}
 		// A cut point inside the failing turn is not older reclaimable history.
 		// Require a delivered assistant turn in the part being summarized;
 		// shake selects its own victims and has a no-progress guard.
@@ -4202,7 +4231,7 @@ export class SessionMaintenance {
 							"overflow",
 							payloadModel,
 							payloadCompactionSettings,
-							excludeMediaForPayloadRejection,
+							true,
 							this.#availability(),
 						)
 					)
@@ -4375,6 +4404,7 @@ export class SessionMaintenance {
 		// old user-switched models keep surfacing untouched.
 		if (
 			!sameModel &&
+			!replayRejection &&
 			autoContinue &&
 			!errorIsFromBeforeCompaction &&
 			assistantMessage.stopReason === "error" &&

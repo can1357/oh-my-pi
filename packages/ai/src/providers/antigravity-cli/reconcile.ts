@@ -3,7 +3,7 @@ import { resolveReplayByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
-import * as AIError from "../../error/flags";
+import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
@@ -27,13 +27,27 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
+const TEXT_BLOCK_FRAMING_BYTES = 2;
+
+function replayTextBytes(block: ContentBlock): number {
+	return block.type === "text" ? Buffer.byteLength(block.text, "utf8") + TEXT_BLOCK_FRAMING_BYTES : 0;
+}
+
 /** A local refusal, before ACP receives a prompt. Only older history can be compacted. */
 export class ReplayTextLimitError extends Error {
 	static readonly classification = "Antigravity CLI conversation replay";
+	static readonly irreducible = "Antigravity CLI conversation replay: live input";
 
-	constructor(bytes: number, limit: number) {
+	constructor(
+		bytes: number,
+		limit: number,
+		readonly compactable: boolean,
+	) {
+		const remedy = compactable
+			? "Compact older history or start a new session"
+			: "Shorten the current request or tool output";
 		super(
-			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${limit}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			`${ReplayTextLimitError.classification} is ${bytes} bytes, above the ${limit}-byte limit. ${remedy}; the prompt was not sent.`,
 		);
 	}
 
@@ -41,8 +55,9 @@ export class ReplayTextLimitError extends Error {
 		return (
 			message.api === "antigravity-acp" &&
 			message.errorStatus === undefined &&
-			message.errorClassificationMessage === ReplayTextLimitError.classification &&
-			AIError.isPayloadRejection(message)
+			(message.errorClassificationMessage === ReplayTextLimitError.classification ||
+				message.errorClassificationMessage === ReplayTextLimitError.irreducible) &&
+			AIError.isContextOverflow(message)
 		);
 	}
 }
@@ -195,10 +210,11 @@ export function replayPrompt(replay: readonly Message[], model: Model): ContentB
 	const { bytes, inputBytes } = measureReplay(replay, blocks);
 	const limit = resolveReplayByteLimit(model);
 	if (limit !== undefined && bytes > limit) {
-		const error = new ReplayTextLimitError(bytes, limit);
-		// Compacting history cannot help if the new input alone exceeds agy's byte budget.
-		if (inputBytes > limit) throw error;
-		throw AIError.attach(error, AIError.create(AIError.Flag.PayloadRejected));
+		// Summary callers can shrink even a single input. Main turns must keep the live request intact.
+		throw AIError.attach(
+			new ReplayTextLimitError(bytes, limit, inputBytes <= limit),
+			AIError.create(AIError.Flag.ContextOverflow),
+		);
 	}
 	return blocks;
 }
@@ -224,8 +240,7 @@ function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { b
 	let inputBytes = 0;
 	function append(block: ContentBlock): void {
 		blocks?.push(block);
-		if (block.type !== "text") return;
-		const size = Buffer.byteLength(block.text, "utf8") + 2;
+		const size = replayTextBytes(block);
 		bytes += size;
 		inputBytes += size;
 	}

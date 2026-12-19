@@ -204,10 +204,18 @@ interface Turn {
 	cancellation?: Promise<void>;
 }
 
+/** The session-state map entry holding a host, so the host can drop itself when its session is released. */
+export interface AgyHostSession {
+	id: string;
+	key: string;
+	states: Map<string, ProviderSessionState>;
+}
+
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	#geminiDir = "";
 	readonly #options: Required<AgyHostOptions>;
+	readonly #session: AgyHostSession | undefined;
 	/** Conversations this host created, by the account directory holding them. */
 	readonly #ownedConversations = new Map<string, string>();
 	readonly #exits = new Set<Promise<number>>();
@@ -238,7 +246,8 @@ export class AgyHost implements ProviderSessionState {
 	#unannounced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
-	constructor(options: AgyHostOptions = {}) {
+	constructor(options: AgyHostOptions = {}, session?: AgyHostSession) {
+		this.#session = session;
 		this.#options = {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
@@ -262,6 +271,11 @@ export class AgyHost implements ProviderSessionState {
 	/** Stable identity for retaining a host when a caller omitted providerSessionState. */
 	get conversationId(): string | undefined {
 		return this.#conversation?.id;
+	}
+
+	/** True while this host is executing a request, rather than only holding a parked tool. */
+	get hasActiveStep(): boolean {
+		return this.#step !== undefined;
 	}
 
 	/** True while inference or an unresolved tool result still belongs to this host. */
@@ -435,7 +449,9 @@ export class AgyHost implements ProviderSessionState {
 			await step.done.promise;
 		} catch (error) {
 			if (error instanceof ReplayTextLimitError) {
-				writer.output.errorClassificationMessage = ReplayTextLimitError.classification;
+				writer.output.errorClassificationMessage = error.compactable
+					? ReplayTextLimitError.classification
+					: ReplayTextLimitError.irreducible;
 			} else {
 				this.#fail(error);
 			}
@@ -445,6 +461,16 @@ export class AgyHost implements ProviderSessionState {
 			if (this.#step === step) this.#step = undefined;
 			this.#armIdleStop();
 		}
+	}
+
+	/** A finished side request: forget its map entry, stop agy and delete the conversations this host created. */
+	releaseSession(sessionId: string): Promise<void> | undefined {
+		const session = this.#session;
+		if (session?.id !== sessionId) return;
+		session.states.delete(session.key);
+		return this.dispose().catch(error => {
+			logger.debug("Antigravity CLI released session did not dispose cleanly", { error: String(error) });
+		});
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */

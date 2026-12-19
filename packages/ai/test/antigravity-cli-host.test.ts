@@ -1,23 +1,322 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
+import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
+import * as agyCredentials from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
+import * as agyHostModule from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import {
 	AgyHost,
 	type AgyConnection,
+	type AgyHostOptions,
+	type AgyScheduler,
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
-import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
-import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
-import type { ContentBlock, PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
+import { ReplayTextLimitError, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import type {
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	ProviderSessionState,
+	Tool,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type {
+	ContentBlock,
+	PromptRequest,
+	PromptResponse,
+	SessionConfigOption,
+	Usage as AgyUsage,
+} from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
+
+const IDLE_MS = 5 * 60_000;
+
+const model = buildModel({
+	api: "antigravity-acp",
+	provider: "antigravity-cli",
+	id: "gemini-3.8-flash",
+	name: "Test model",
+	baseUrl: "",
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	maxTokens: 8_192,
+	contextWindow: 200_000,
+	reasoning: true,
+});
+const tools: Tool[] = [{ name: "read", description: "Read a file", parameters: type({ path: "string" }) }];
+const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
+
+class Queue<T> {
+	#items: T[] = [];
+	#waiters: PromiseWithResolvers<T>[] = [];
+	push(item: T): void {
+		const waiter = this.#waiters.shift();
+		if (waiter) waiter.resolve(item);
+		else this.#items.push(item);
+	}
+	next(): Promise<T> {
+		if (this.#items.length > 0) return Promise.resolve(this.#items.shift()!);
+		const waiter = Promise.withResolvers<T>();
+		this.#waiters.push(waiter);
+		return waiter.promise;
+	}
+}
+
+class Clock {
+	readonly timers = new Map<object, { ms: number; callback(): void }>();
+	readonly schedule: AgyScheduler = (ms, callback) => {
+		const token = {};
+		this.timers.set(token, { ms, callback });
+		return {
+			cancel: () => {
+				this.timers.delete(token);
+			},
+		};
+	};
+}
+
+interface FakePrompt {
+	request: PromptRequest;
+	response: PromiseWithResolvers<PromptResponse>;
+}
+
+class FakeAgy implements AgyTransport {
+	readonly options: AgyTransportOptions;
+	readonly prompts = new Queue<FakePrompt>();
+	readonly abort = new AbortController();
+	readonly exit = Promise.withResolvers<number>();
+	readonly exited = this.exit.promise;
+	readonly connection: AgyConnection;
+	closed = false;
+	currentId = "";
+	#pending = new Set<FakePrompt>();
+
+	constructor(options: AgyTransportOptions) {
+		this.options = options;
+		const configOptions: SessionConfigOption[] = [
+			{
+				id: "model",
+				name: "Model",
+				type: "select",
+				currentValue: model.id,
+				options: [{ value: model.id, name: model.id }],
+			},
+			{
+				id: "thought_level",
+				name: "Reasoning",
+				type: "select",
+				currentValue: "medium",
+				options: [
+					{ value: "medium", name: "Medium" },
+					{ value: "high", name: "High" },
+				],
+			},
+		];
+		this.connection = {
+			signal: this.abort.signal,
+			initialize: async () => ({ protocolVersion: 1 }),
+			newSession: async () => {
+				this.currentId = crypto.randomUUID();
+				return { sessionId: this.currentId, configOptions };
+			},
+			loadSession: async params => {
+				this.currentId = params.sessionId;
+				return { configOptions };
+			},
+			closeSession: async () => ({}),
+			setSessionConfigOption: async () => ({ configOptions }),
+			prompt: request => {
+				for (const old of this.#pending) old.response.resolve({ stopReason: "end_turn" });
+				const prompt = { request, response: Promise.withResolvers<PromptResponse>() };
+				this.#pending.add(prompt);
+				this.prompts.push(prompt);
+				void prompt.response.promise.then(
+					() => this.#pending.delete(prompt),
+					() => this.#pending.delete(prompt),
+				);
+				return prompt.response.promise;
+			},
+			cancel: async () => {
+				for (const prompt of this.#pending) prompt.response.resolve({ stopReason: "cancelled" });
+			},
+		};
+	}
+
+	text(text: string): void {
+		this.options.onUpdate({
+			sessionId: this.currentId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+		});
+	}
+	call(name = "read", args: Record<string, unknown> = { path: "a.txt" }, id = this.currentId): Promise<McpToolOutput> {
+		this.options.onUpdate({
+			sessionId: id,
+			update: {
+				sessionUpdate: "tool_call",
+				toolCallId: crypto.randomUUID(),
+				title: `mcp_ide-tools_${name}`,
+				status: "in_progress",
+			},
+		});
+		return this.options.onCall(name, args, id);
+	}
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.abort.abort();
+		for (const prompt of this.#pending) prompt.response.reject(new Error("connection closed"));
+		this.exit.resolve(0);
+	}
+}
+
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+	for (const dispose of cleanup.splice(0).reverse()) await dispose();
+});
+
+async function fixture(options: AgyHostOptions = {}) {
+	const tempDir = await TempDir.create("agy-host-test-");
+	const dir = tempDir.path();
+	const started = new Queue<FakeAgy>();
+	const clock = new Clock();
+	const host = new AgyHost({
+		startupTimeoutMs: 500,
+		cancelTimeoutMs: 60,
+		announcementTimeoutMs: 30,
+		schedule: clock.schedule,
+		startTransport: async input => {
+			const fake = new FakeAgy(input);
+			started.push(fake);
+			return fake;
+		},
+		...options,
+	});
+	cleanup.push(async () => {
+		await host.dispose();
+		await tempDir.remove();
+	});
+	return { host, started, dir };
+}
+
+function mockImplicitHosts(root: () => string, ...hosts: AgyHost[]): void {
+	vi.spyOn(agyBinary, "agyGeminiDir").mockImplementation(root);
+	// "." keeps the fixture root itself as the host's account-scoped directory.
+	vi.spyOn(agyCredentials, "agyCredentialKey").mockReturnValue(".");
+	vi.spyOn(agyCredentials, "agyCredentialVersion").mockReturnValue("credential-version");
+	vi.spyOn(agyCredentials, "stageAgyCredentials").mockResolvedValue(undefined);
+	let next = 0;
+	vi.spyOn(agyHostModule, "AgyHost").mockImplementation((() => {
+		const host = hosts[next++];
+		if (!host) throw new Error("Unexpected implicit host construction");
+		return host;
+	}) as never);
+}
+
+function implicitStep(messages: Message[], sessionId: string): AssistantMessageEventStream {
+	return streamAntigravityCli(model, { messages, tools }, { apiKey: "test", sessionId });
+}
+
+async function waitForIdleTimer(
+	setTimeoutSpy: { mock: { calls: unknown[][] } },
+	expectedCount: number,
+	errorMessage: string,
+): Promise<void> {
+	for (let i = 0; i < 1000; i++) {
+		const armed = setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS).length;
+		if (armed >= expectedCount) return;
+		await Promise.resolve();
+	}
+	throw new Error(errorMessage);
+}
+
+describe("implicit host retention", () => {
+	it("closes a parked host, keeps its disk history, and replays a late tool result", async () => {
+		const parkedState = await fixture();
+		const replayState = await fixture();
+		let root = parkedState.dir;
+		mockImplicitHosts(() => root, parkedState.host, replayState.host);
+		vi.useFakeTimers();
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const sessionId = crypto.randomUUID();
+		const first = implicitStep([user("read a.txt")], sessionId);
+		const fake = await parkedState.started.next();
+		await fake.prompts.next();
+		fake.text("Reading now.");
+		const heldCall = fake.call();
+		const assistant = await first.result();
+		expect(assistant.stopReason).toBe("toolUse");
+
+		const store = conversationStorePath(parkedState.dir, fake.currentId);
+		const artifacts = [
+			store,
+			`${store}.checkpoints`,
+			path.join(parkedState.dir, "antigravity-cli", "brain", fake.currentId, "artifact"),
+			path.join(parkedState.dir, "antigravity-cli", "annotations", `${fake.currentId}.pbtxt`),
+		];
+		for (const artifact of artifacts) await Bun.write(artifact, "owned conversation artifact");
+		await waitForIdleTimer(setTimeoutSpy, 1, "Implicit host idle timer was not armed");
+		vi.advanceTimersByTime(60 * 60_000);
+		expect(fake.closed).toBe(true);
+		expect((await heldCall).isError).toBe(true);
+		for (const artifact of artifacts) expect(await Bun.file(artifact).exists()).toBe(true);
+
+		const armed = setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS).length;
+		root = replayState.dir;
+		const replay = implicitStep(
+			[user("read a.txt"), assistant, readResult(assistant, "actual file body")],
+			sessionId,
+		);
+		const replacement = await replayState.started.next();
+		const prompt = await replacement.prompts.next();
+		const promptText = prompt.request.prompt.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(promptText).toContain("actual file body");
+		replacement.text("Replayed result received.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		expect((await replay.result()).content).toEqual([{ type: "text", text: "Replayed result received." }]);
+		await waitForIdleTimer(setTimeoutSpy, armed + 1, "Replacement host idle timer was not armed");
+		vi.advanceTimersByTime(60 * 60_000);
+		await replacement.exited;
+	});
+
+	it("does not let a rejected overlapping request retire the active request", async () => {
+		const state = await fixture();
+		mockImplicitHosts(() => state.dir, state.host);
+		vi.useFakeTimers();
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const sessionId = crypto.randomUUID();
+		const first = implicitStep([user("first")], sessionId);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const overlapping = implicitStep([user("second")], sessionId);
+		const rejected = await overlapping.result();
+		expect(rejected.stopReason).toBe("error");
+		expect(rejected.errorMessage).toContain("already running");
+
+		vi.advanceTimersByTime(60 * 60_000);
+		expect(fake.closed).toBe(false);
+		fake.text("First request finished.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		expect((await first.result()).stopReason).toBe("stop");
+		await waitForIdleTimer(setTimeoutSpy, 1, "Completed host idle timer was not armed");
+		vi.advanceTimersByTime(60 * 60_000);
+		await fake.exited;
+	});
+});
 
 interface FakeTimer {
 	delayMs: number;
@@ -28,16 +327,17 @@ interface FakeTimer {
 
 class FakeTransport implements AgyTransport {
 	readonly connection: AgyConnection;
-	readonly exited: Promise<number>;
+	readonly #exit = Promise.withResolvers<number>();
+	readonly exited = this.#exit.promise;
 	closed = false;
 
 	constructor(connection: AgyConnection) {
 		this.connection = connection;
-		this.exited = new Promise<number>(() => undefined);
 	}
 
 	close(): void {
 		this.closed = true;
+		this.#exit.resolve(0);
 	}
 }
 
@@ -109,27 +409,16 @@ class Harness {
 	}
 }
 
-function user(text: string): UserMessage {
-	return { role: "user", content: text, timestamp: 0 };
-}
-
 const READ_TOOL = {
 	name: "read",
 	description: "Read a file",
 	parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
 };
 
-function readResult(writer: StepWriter, text: string): ToolResultMessage {
-	const call = writer.output.content.find(block => block.type === "toolCall");
+function readResult(message: AssistantMessage, text: string): ToolResultMessage {
+	const call = message.content.find(block => block.type === "toolCall");
 	if (call?.type !== "toolCall") throw new Error("step emitted no tool call");
-	return {
-		role: "toolResult",
-		toolCallId: call.id,
-		toolName: call.name,
-		content: [{ type: "text", text }],
-		isError: false,
-		timestamp: 0,
-	};
+	return toolResultMessage(call.id, text, { toolName: call.name });
 }
 
 it.each([
@@ -184,8 +473,12 @@ it.each([
 			expect(writer.output.errorMessage).toMatch(
 				/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
 			);
-			expect(AIError.isPayloadRejection(writer.output)).toBe(compact);
-			expect(AIError.isContextOverflow(writer.output)).toBe(false);
+			expect(AIError.isPayloadRejection(writer.output)).toBe(false);
+			expect(AIError.isContextOverflow(writer.output)).toBe(true);
+			expect(ReplayTextLimitError.isRejection(writer.output)).toBe(true);
+			expect(writer.output.errorClassificationMessage).toBe(
+				compact ? ReplayTextLimitError.classification : ReplayTextLimitError.irreducible,
+			);
 			expect(AIError.retriable(writer.output.errorId!)).toBe(false);
 			expect(writer.output.errorStatus).toBeUndefined();
 			expect(harness.sessions).toEqual([]);
@@ -318,12 +611,14 @@ describe("AgyHost idle stop", () => {
 			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
 			await expect(harness.step([user("é".repeat(75_000))], host)).rejects.toThrow(/conversation replay/);
 			// Without the parked step's tools, even a matching transcript needs a replay.
-			const moved = [request, parked.output, readResult(parked, "é".repeat(75_000))];
+			const moved = [request, parked.output, readResult(parked.output, "é".repeat(75_000))];
 			await expect(harness.step(moved, host)).rejects.toThrow(/conversation replay/);
 			expect(host.exceedsReplayTextLimit(moved, harness.model)).toBe(true);
 			expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
 			expect(harness.transports[0].closed).toBe(false);
-			const next = await harness.step([request, parked.output, readResult(parked, "done")], host, [READ_TOOL]);
+			const next = await harness.step([request, parked.output, readResult(parked.output, "done")], host, [
+				READ_TOOL,
+			]);
 			expect(next.output.stopReason).toBe("stop");
 			expect(harness.sessions).toHaveLength(1);
 		} finally {
@@ -382,7 +677,7 @@ describe("AgyHost sibling tool calls", () => {
 			expect(step.output.stopReason).toBe("toolUse");
 			const call = step.output.content.find(block => block.type === "toolCall");
 			paths.push(call?.type === "toolCall" ? call.arguments.path : undefined);
-			messages.push(step.output, readResult(step, text));
+			messages.push(step.output, readResult(step.output, text));
 		}
 		const last = await harness.step(messages, host, [READ_TOOL]);
 
@@ -497,7 +792,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			// omp's tool outlives the hold limit: the host cancels agy's prompt and keeps running the tool.
 			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
 			hold!.callback();
-			messages.push(parked.output, readResult(parked, "A"));
+			messages.push(parked.output, readResult(parked.output, "A"));
 
 			const late = await step(harness, host, messages);
 			expect(late.output.stopReason).toBe("toolUse");
@@ -511,7 +806,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 				contextTokens: 0,
 			});
 			expect(late.output.usage.cost.total).toBeCloseTo(0.01919865, 9);
-			messages.push(late.output, readResult(late, "B"));
+			messages.push(late.output, readResult(late.output, "B"));
 
 			const last = await step(harness, host, messages);
 			expect(last.output.stopReason).toBe("stop");
@@ -556,13 +851,13 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			const messages: Message[] = [user("read a")];
 			const parked = await step(harness, host, messages);
 			expect(parked.output.stopReason).toBe("toolUse");
-			messages.push(parked.output, readResult(parked, "A"));
+			messages.push(parked.output, readResult(parked.output, "A"));
 
 			const next = await step(harness, host, messages);
 			expect(next.output.stopReason).toBe("toolUse");
 			expect(next.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
 			expect(next.output.content[0]).toEqual({ type: "text", text: "reading b" });
-			messages.push(next.output, readResult(next, "B"));
+			messages.push(next.output, readResult(next.output, "B"));
 
 			const last = await step(harness, host, messages);
 			expect(last.output.stopReason).toBe("stop");
@@ -611,7 +906,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			const hold = harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled);
 			hold!.callback();
 			await detached.promise;
-			messages.push(parked.output, readResult(parked, "A"));
+			messages.push(parked.output, readResult(parked.output, "A"));
 
 			const switched = await step(harness, host, messages, otherModel);
 			expect(harness.sessions).toHaveLength(1);
@@ -619,7 +914,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			expect(switched.output.stopReason).toBe("toolUse");
 			expect(switched.output.usage.totalTokens).toBe(0);
 			expect(switched.output.usage.cost.total).toBe(0);
-			messages.push(switched.output, readResult(switched, "B"));
+			messages.push(switched.output, readResult(switched.output, "B"));
 
 			const last = await step(harness, host, messages, otherModel);
 			expect(last.output.stopReason).toBe("stop");
@@ -659,7 +954,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		try {
 			const messages: Message[] = [user("read a")];
 			const parked = await step(harness, host, messages);
-			messages.push(parked.output, readResult(parked, "A"), user("also say done"));
+			messages.push(parked.output, readResult(parked.output, "A"), user("also say done"));
 
 			const last = await step(harness, host, messages);
 			expect(last.output.stopReason).toBe("stop");
@@ -710,7 +1005,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		try {
 			const messages: Message[] = [user("read a")];
 			const parked = await step(harness, host, messages);
-			messages.push(parked.output, readResult(parked, "A"), user("also say done"));
+			messages.push(parked.output, readResult(parked.output, "A"), user("also say done"));
 			const steered = step(harness, host, messages);
 			// Let the steer prompt start, then fire the cancel cliff before agy settles the previous prompt.
 			for (let round = 0; round < 10; round++) {
@@ -766,7 +1061,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 		try {
 			const messages: Message[] = [user("read a")];
 			const parked = await step(harness, host, messages);
-			messages.push(parked.output, readResult(parked, "A"), user("also say done"));
+			messages.push(parked.output, readResult(parked.output, "A"), user("also say done"));
 			const steered = step(harness, host, messages);
 			// Let the steer prompt start, then fire the startup cap before agy settles the previous prompt.
 			for (let round = 0; round < 10; round++) {
@@ -893,7 +1188,7 @@ describe("AgyHost on-disk conversations", () => {
 			const messages: Message[] = [user("read a")];
 			const parked = await run(first, harness, messages, harness.geminiDir, "v1");
 			first.close();
-			messages.push(parked.output, readResult(parked, "contents of a"));
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
 
 			const answer = await run(second, harness, messages, harness.geminiDir, "v1");
 
@@ -911,6 +1206,40 @@ describe("AgyHost on-disk conversations", () => {
 		}
 	});
 
+	it("releasing a side session stops its agy and deletes its fork while the main session continues", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const options = { schedule: harness.schedule, startTransport: toolLoop(harness, prompts) };
+		const states = new Map<string, ProviderSessionState>();
+		const main = new AgyHost(options, { id: "main", key: "main-key", states });
+		const side = new AgyHost(options, { id: "main:side", key: "side-key", states });
+		states.set("main-key", main).set("side-key", side);
+		try {
+			const messages: Message[] = [user("read a")];
+			const parked = await run(main, harness, messages, harness.geminiDir, "v1");
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
+			await run(side, harness, messages, harness.geminiDir, "v1");
+			const mainStore = conversationStorePath(harness.geminiDir, harness.sessions[0]!);
+			const forkStore = conversationStorePath(harness.geminiDir, harness.loadSessions[0]!);
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			expect(main.releaseSession("main:side")).toBeUndefined();
+			const cleanup = side.releaseSession("main:side");
+
+			expect([...states.keys()]).toEqual(["main-key"]);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true]);
+			await cleanup;
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+			const answer = await run(main, harness, messages, harness.geminiDir, "v1");
+			expect(answer.output.stopReason).toBe("stop");
+		} finally {
+			main.close();
+			side.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
 	it("carries the latest conversation across account rotations without replaying it", async () => {
 		const harness = new Harness();
 		const prompts: ContentBlock[][] = [];
@@ -920,7 +1249,7 @@ describe("AgyHost on-disk conversations", () => {
 		try {
 			const messages: Message[] = [user("read a")];
 			const parked = await run(host, harness, messages, accountA, "a");
-			messages.push(parked.output, readResult(parked, "contents of a"));
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
 			const answered = await run(host, harness, messages, accountB, "b");
 			messages.push(answered.output, user("summarize"));
 
@@ -951,7 +1280,7 @@ describe("AgyHost on-disk conversations", () => {
 		try {
 			const messages: Message[] = [user("read a")];
 			const parked = await run(host, harness, messages, accountA, "a");
-			messages.push(parked.output, readResult(parked, "contents of a"));
+			messages.push(parked.output, readResult(parked.output, "contents of a"));
 			await expect(run(host, harness, messages, accountB, "b")).rejects.toThrow("quota exhausted");
 
 			const answer = await run(host, harness, messages, accountC, "c");

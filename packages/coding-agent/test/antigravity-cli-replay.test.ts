@@ -91,17 +91,19 @@ function createReplaySession(
 	for (const message of messages) sessionManager.appendMessage(message);
 	const compactions: string[] = [];
 	const shakeRetries: boolean[] = [];
+	const rewriteRetries: boolean[] = [];
 	const warnings: string[] = [];
 	session.subscribe(event => {
 		if (event.type === "auto_compaction_start") compactions.push(event.action);
 		if (event.type === "auto_compaction_end" && event.action === "shake" && !event.skipped) {
 			shakeRetries.push(event.willRetry);
 		}
+		if (event.type === "auto_compaction_end" && event.result) rewriteRetries.push(event.willRetry);
 		if (event.type === "notice" && event.source === "compaction" && event.level === "warning") {
 			warnings.push(event.message);
 		}
 	});
-	return { host, session, prompts, compactions, shakeRetries, warnings, summary };
+	return { host, session, prompts, compactions, shakeRetries, rewriteRetries, warnings, summary };
 }
 
 function logInspection(tail?: string): Message[] {
@@ -326,13 +328,12 @@ it.each([
 			expect(failure?.errorMessage).toContain("conversation replay");
 			expect(prompts).toHaveLength(0);
 			expect(compactions).toEqual([]);
-			expect(failure && AIError.isPayloadRejection(failure)).toBe(tail === "compaction disabled");
-			if (tail === "compaction disabled") {
-				expect(failure?.errorStatus).toBeUndefined();
-				expect(warnings).toHaveLength(1);
-				expect(warnings[0]).toContain("history");
-				expect(warnings[0]).not.toMatch(/proxy|body limit/i);
-			}
+			expect(failure && AIError.isContextOverflow(failure)).toBe(true);
+			expect(failure && AIError.isPayloadRejection(failure)).toBe(false);
+			expect(failure?.errorStatus).toBeUndefined();
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toContain(tail === "compaction disabled" ? "history" : "current request");
+			expect(warnings[0]).not.toMatch(/proxy|body limit/i);
 			const old = session.agent.state.messages.find(
 				message => message.role === "toolResult" && message.toolCallId === "old",
 			);
@@ -354,6 +355,25 @@ it.each([
 			expect(text).not.toContain("prior context");
 		}
 		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+	} finally {
+		host.close();
+	}
+});
+
+it("blocks a local replay when shake has no eligible results and keeps the failure out of the next prompt", async () => {
+	const { host, session, prompts, compactions, warnings } = createReplaySession(
+		[userMessage("Review"), assistantMessage(model, [{ type: "text", text: "x".repeat(160_000) }])],
+		{ "compaction.methodOrder": ["shake"] },
+	);
+	try {
+		await session.prompt("Compare");
+		await session.waitForIdle();
+		expect(compactions).toEqual(["shake"]);
+		expect(prompts).toHaveLength(0);
+		expect(session.getLastAssistantMessage()?.errorMessage).toContain("conversation replay");
+		expect(session.agent.state.messages.at(-1)?.role).toBe("user");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("replay");
 	} finally {
 		host.close();
 	}
@@ -466,7 +486,7 @@ it("does not add frames when Antigravity reports too many images alongside a tok
 });
 
 it.each(["soft", "snapcompact"])("pauses when %s keeps a turn larger than the replay budget", async method => {
-	const { host, session, prompts, warnings, compactions } = createReplaySession(largeHistory(), {
+	const { host, session, prompts, warnings, compactions, rewriteRetries } = createReplaySession(largeHistory(), {
 		"compaction.methodOrder": [method],
 		"compaction.keepRecentTokens": 65_000,
 	});
@@ -475,6 +495,7 @@ it.each(["soft", "snapcompact"])("pauses when %s keeps a turn larger than the re
 		await session.prompt("Compare the logs");
 		await session.waitForIdle();
 		expect(compactions).toEqual([method === "soft" ? "context-full" : "snapcompact"]);
+		expect(rewriteRetries).toEqual([false]);
 		expect(steps).toHaveBeenCalledTimes(1);
 		expect(prompts).toHaveLength(0);
 		expect(warnings).toHaveLength(1);

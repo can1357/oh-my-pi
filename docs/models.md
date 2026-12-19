@@ -435,9 +435,12 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `openai-decisions`
 - `google-decisions`
 - `workers-ai-systemone`
+- `liquid-systemone`
+- `nace-systemone`
+- `subq-systemone`
 
-`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
-Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, and Workers AI judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
+`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, `workers-ai-systemone`, `liquid-systemone`, `nace-systemone`, and `subq-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. `liquid-systemone` posts to `{baseUrl}/decisions/v1/systemone`, `nace-systemone` to `{baseUrl}/v1/systemone`, and both carry image data URLs in a top-level `images` array. `subq-systemone` posts to `{baseUrl}/v1/systemone` and carries images as `{ mediaType, base64 }` objects. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
+Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, Workers AI, Liquid AI, Nace Drex, and SubQ Snap judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
 
@@ -693,9 +696,7 @@ command.
 
 Direct Anthropic keeps its existing 5 min / 1 h lifetimes (`short: 300`, `long: 3600`),
 defaulting to 5 min for API keys and 1 h for OAuth subscriber sessions; API keys can
-explicitly select `long`. Factory Droid's Claude models have the same 5 min / 1 h lifetimes and
-default to 5 min; `long` writes 1 h entries on the Anthropic, Vertex, Bedrock and Azure upstreams
-and stays 5 min elsewhere. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
+explicitly select `long`. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
 request support; an explicit `long` request falls back to `short` when unsupported. A tier
@@ -706,7 +707,7 @@ Lifetimes alone do not warm a model: the warmer refreshes an entry only with the
 catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic
 pre-warms with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
 for any model whose responses report cache usage. Everything else — gateways and proxies
-reusing a provider id, Bedrock's Anthropic Messages routes, Factory Droid, OpenRouter (which
+reusing a provider id, Bedrock's Anthropic Messages routes, OpenRouter (which
 bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).
 

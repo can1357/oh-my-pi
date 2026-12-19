@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
 	exceedsReplayTextLimit,
 	ledgerEntries,
@@ -265,5 +266,26 @@ describe("antigravity-cli replayPrompt", () => {
 
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
+	});
+
+	it("classifies an oversized replay as a context overflow", async () => {
+		const error = (() => {
+			try {
+				replayPrompt([user("x".repeat(150_001))], model);
+			} catch (error) {
+				return error;
+			}
+			throw new Error("replayPrompt accepted a transcript above the replay limit");
+		})();
+		const finalized = await AIError.finalize(error, { api: "antigravity-acp", provider: "antigravity-cli" });
+
+		expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(
+			AIError.isContextOverflow({
+				stopReason: finalized.stopReason,
+				errorId: finalized.id,
+				errorMessage: finalized.message,
+			}),
+		).toBe(true);
 	});
 });
