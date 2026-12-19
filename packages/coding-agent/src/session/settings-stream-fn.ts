@@ -2,13 +2,15 @@
  * Settings-aware stream wrapper shared by the main agent (sdk.ts) and the
  * advisor agent (AgentSession.#buildAdvisorRuntime).
  *
- * verbosity, stream watchdog budgets, per-provider in-flight caps, and the loop
- * guard out of `Settings`
- * per request, layering them onto whatever options the caller passed. Before
- * this helper existed, advisor turns called bare `streamSimple` while the main
- * turn went through an inline closure that read these settings — so an advisor on
- * OpenRouter never saw `providers.openrouterVariant`, breaking sticky routing
- * and OpenRouter response-cache hits across advisor calls.
+ * Reads configured thinking budgets, Kimi API format, text verbosity, stream
+ * watchdog budgets, per-provider in-flight caps, and the loop guard out of
+ * `Settings` per request, layering them onto whatever options the caller
+ * passed. An effort the user has not set stays off the request, so the model's
+ * own budget still applies. Before this helper existed, advisor turns called
+ * bare `streamSimple` while the main turn went through an inline closure that
+ * read these settings — so an advisor on OpenRouter never saw
+ * `providers.openrouterVariant`, breaking sticky routing and OpenRouter
+ * response-cache hits across advisor calls.
  */
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type Model, providerHasInFlightLimit, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
@@ -23,6 +25,12 @@ import {
 	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
 	cfgOmitThinking,
+	cfgThinkingBudgetsHigh,
+	cfgThinkingBudgetsLow,
+	cfgThinkingBudgetsMax,
+	cfgThinkingBudgetsMedium,
+	cfgThinkingBudgetsMinimal,
+	cfgThinkingBudgetsXhigh,
 	cfgThinkingProgressUpdates,
 	cfgProvidersAnthropicServerSideFallback,
 	cfgProvidersAnthropicCacheKeepalive,
@@ -31,6 +39,7 @@ import {
 	cfgProvidersCacheRetention,
 	cfgProvidersDeltaTunnel,
 	cfgProvidersGeminiStreamToolArguments,
+	cfgProvidersKimiApiFormat,
 	cfgProvidersMaxInFlightRequests,
 	cfgProvidersMuseCodeStoreResponses,
 	cfgProvidersOpenaiCodexDaybreak,
@@ -87,12 +96,41 @@ export interface SettingsStreamSlowModeContext {
  * Build a {@link StreamFn} that reads provider routing/guard settings from
  * `settings` per call and forwards to `base` (defaults to `streamSimple`).
  *
- * Caller-supplied `streamOptions` normally win. Standard Responses WS requires
- * its opt-in setting and honors either explicit false; the output cap is lowered
- * when prompt plus cap would exceed the model's context window (see
+ * Caller-supplied `streamOptions` normally win, including thinking budgets and
+ * Kimi API format (`auto` leaves the format unset). Only thinking-budget levels
+ * the user has set are added here; an unset level keeps the model's own budget
+ * (schema defaults would override it — Gemini 2.5 Pro high is 32,768 in the
+ * catalog and 16,384 in settings). Standard Responses WS requires its opt-in
+ * setting and honors either explicit false; the output cap is lowered when
+ * prompt plus cap would exceed the model's context window (see
  * {@link fitOutputTokensToContextWindow}); every request this session drives,
- * including side turns like `/btw`, goes through here.
+ * including advisor reviews and side turns like `/btw`, goes through here.
  */
+
+const THINKING_BUDGET_SETTINGS = [
+	["minimal", cfgThinkingBudgetsMinimal],
+	["low", cfgThinkingBudgetsLow],
+	["medium", cfgThinkingBudgetsMedium],
+	["high", cfgThinkingBudgetsHigh],
+	["xhigh", cfgThinkingBudgetsXhigh],
+	["max", cfgThinkingBudgetsMax],
+] as const;
+
+/**
+ * Thinking budgets the user has set. Schema defaults are omitted so an unset
+ * effort still falls through to model policy.
+ */
+function configuredThinkingBudgets(settings: Settings): SimpleStreamOptions["thinkingBudgets"] {
+	const budgets: NonNullable<SimpleStreamOptions["thinkingBudgets"]> = {};
+	let configured = false;
+	for (const [effort, setting] of THINKING_BUDGET_SETTINGS) {
+		if (!setting.isConfigured(settings)) continue;
+		budgets[effort] = setting.get(settings);
+		configured = true;
+	}
+	return configured ? budgets : undefined;
+}
+
 export function createSettingsAwareStreamFn(
 	settings: Settings,
 	base: StreamFn = streamSimple,
@@ -106,6 +144,10 @@ export function createSettingsAwareStreamFn(
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
 		const openrouterVariant =
 			openrouterRoutingPreset && openrouterRoutingPreset !== "default" ? openrouterRoutingPreset : undefined;
+		// Read per call so a `/settings` change reaches the next request. `auto`
+		// leaves the option unset so live model metadata keeps choosing the format.
+		const configuredKimiApiFormat = cfgProvidersKimiApiFormat.get(settings);
+		const kimiApiFormat = configuredKimiApiFormat === "auto" ? undefined : configuredKimiApiFormat;
 		const textVerbosity =
 			model.api === "openai-codex-responses" || model.api === "openai-responses"
 				? cfgTextVerbosity.get(settings)
@@ -192,6 +234,8 @@ export function createSettingsAwareStreamFn(
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
+			thinkingBudgets: streamOptions?.thinkingBudgets ?? configuredThinkingBudgets(settings),
+			kimiApiFormat: streamOptions?.kimiApiFormat ?? kimiApiFormat,
 			streamFunctionCallArguments:
 				streamOptions?.streamFunctionCallArguments ?? cfgProvidersGeminiStreamToolArguments.get(settings),
 			dumpRefusals: streamOptions?.dumpRefusals ?? cfgProvidersAnthropicDumpRefusals.get(settings),
