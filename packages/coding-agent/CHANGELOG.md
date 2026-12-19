@@ -24,6 +24,8 @@
 - Turns on Codex models such as GPT-6.3 Astra no longer fail with `undefined is not an object (evaluating 'r.thinking')` when the provider retries a request after an empty reasoning block while secret redaction is active ([#22707](https://github.com/can1357/oh-my-pi/issues/22707)).
 - Auto-retry now retries the same model once when a gateway reports `upstream_stream_truncated` after the model streamed reasoning, instead of switching to the fallback chain on the first attempt ([#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode now make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm. Before, the interview could not finish with `goal create` until the next context refresh ([#23504](https://github.com/can1357/oh-my-pi/issues/23504)).
+- `/guided-goal`, `/goal`, a resumed goal and RPC goal mode make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm; before, it was enabled but not declared until the next context refresh, so the interview could not finish with `goal create` ([#23504](https://github.com/can1357/oh-my-pi/issues/23504))
+- Automatic retry on the same model drops the poisoned `reasoning.encrypted_content` replay payload when a gateway 400s with "encrypted reasoning was created for a different account or model", instead of resending the identical request until the retry budget runs out ([#12612](https://github.com/can1357/oh-my-pi/pull/12612) by [@nick-maderight](https://github.com/nick-maderight))
 
 ## [19.8.4] - 2026-12-19
 
