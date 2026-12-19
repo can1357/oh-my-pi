@@ -153,6 +153,10 @@ const HTTP2_STREAM_RESET_ERROR_RE =
 // eligible for preserved-turn continuation on resolved tool turns.
 const PREMATURE_STREAM_CLOSE_ERROR_RE =
 	/(?:stream closed before a (?:finish_reason|terminal response event)|Codex stream ended before terminal completion event|Cursor stream ended before turnEnded)/i;
+// A gateway's in-band error frame standing in for a cut upstream stream
+// (`code=upstream_stream_truncated`, as Codex and Anthropic diagnostics render
+// it): the transport, not the model, ended the turn.
+const GATEWAY_STREAM_TRUNCATION_ERROR_RE = /\bcode=upstream_stream_truncated\b/;
 
 /**
  * Bare abort sentinels with no provider reason: our own `"Request was aborted"`
@@ -2279,21 +2283,29 @@ export class TurnRecovery {
 		);
 	}
 	/**
-	 * First-attempt mid-stream socket drop with streamed progress: the transport
-	 * died after the model had already emitted reasoning or tool calls, so the
-	 * failure says nothing about model health — retry the same model once before
-	 * consulting the fallback chain. A drop with no streamed content keeps the
-	 * immediate fallback (a different route may genuinely help), as do later
-	 * attempts. Never applies once the retry budget is spent (e.g.
-	 * `retry.maxRetries: 0`): there is no same-model retry left, so the
-	 * fallback-chain consult is the only recovery. Mirrors the stall handler's
-	 * socket check, extended to turns with tool calls.
+	 * First-attempt mid-stream transport drop with streamed progress: the socket
+	 * died, or a gateway reported the upstream stream truncated, after the model
+	 * had already emitted reasoning or tool calls, so the failure says nothing
+	 * about model health — retry the same model once before consulting the
+	 * fallback chain. A drop with no streamed content keeps the immediate
+	 * fallback (a different route may genuinely help), as do later attempts.
+	 * Never applies once the retry budget is spent (e.g. `retry.maxRetries: 0`):
+	 * there is no same-model retry left, so the fallback-chain consult is the
+	 * only recovery. Mirrors the stall handler's socket check, extended to turns
+	 * with tool calls.
 	 */
-	#isFirstAttemptMidStreamSocketDrop(message: AssistantMessage, id: number, retryBudgetExhausted: boolean): boolean {
+	#isFirstAttemptMidStreamTransportDrop(
+		message: AssistantMessage,
+		id: number,
+		retryBudgetExhausted: boolean,
+	): boolean {
 		if (this.#retryAttempt !== 1 || retryBudgetExhausted) return false;
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
-		if (!isUnexpectedSocketCloseMessage(message.errorMessage ?? "")) return false;
+		const errorMessage = message.errorMessage ?? "";
+		if (!isUnexpectedSocketCloseMessage(errorMessage) && !GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)) {
+			return false;
+		}
 		return message.content.some(
 			block =>
 				(block.type === "thinking" && block.thinking.trim().length > 0) ||
@@ -3655,7 +3667,7 @@ export class TurnRecovery {
 				!sameModelSteerReplay &&
 				(!waitForSiblingCredential || billingCap) &&
 				!refusalWalkRepeats &&
-				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
+				!this.#isFirstAttemptMidStreamTransportDrop(message, id, retryBudgetExhausted)
 			) {
 				if (classifierRefusal) {
 					this.#refusalWalkTried.add(refusalWalkKey);
