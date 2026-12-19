@@ -3183,10 +3183,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "handoff": {
 				if (command.local) {
-					// The local brief takes no focus, so instructions would be dropped without a word.
-					if (command.customInstructions) {
+					if (command.customInstructions)
 						return error(id, "handoff", "Local handoff does not take custom instructions");
-					}
 					const manager = session.sessionManager;
 					const savedPath = await saveLocalHandoff(manager.getBranchView(), manager.getCwd(), manager);
 					return success(id, "handoff", savedPath ? { savedPath } : null);

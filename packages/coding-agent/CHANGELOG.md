@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `RpcClient.handoff` takes an options object (`{ customInstructions?, local? }`), and the Python SDK's `handoff` takes keyword arguments only ([#23369](https://github.com/can1357/oh-my-pi/pull/23369) by [@pasquale95](https://github.com/pasquale95))
+
 ### Added
 
 - RPC `handoff` takes `local: true` to save the model-free `/handoff --local` brief and return its path as `savedPath`, leaving the session unchanged ([#23369](https://github.com/can1357/oh-my-pi/pull/23369) by [@pasquale95](https://github.com/pasquale95))
