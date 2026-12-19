@@ -14,9 +14,9 @@ import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
+	flattenLine,
 	isRecord,
 	logger,
 	popLoopPhase,
@@ -34,7 +34,7 @@ import {
 } from "../async";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import { ModelRegistry } from "../config/model-registry";
+import { isAuthenticated, kNoAuth, ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -563,6 +563,11 @@ export interface ExecutorOptions {
 	perCallModelGrants?: PerCallModelGrants;
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
 	callerSelectedModel?: boolean;
+	/**
+	 * The dispatched model pattern is the selector the user tagged this `m<N>` agent with. The spawn
+	 * fails when that model is unavailable or has no usable credentials; the parent's never runs in its place.
+	 */
+	pinnedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
@@ -5727,7 +5732,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			checkAbort();
 
-			if (options.perCallModelGrants) {
+			if (options.perCallModelGrants || options.pinnedModel) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
 			const allowedProvider = cfgOffline.get(settings)
@@ -5755,7 +5760,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			} = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
 					modelPatterns,
-					options.parentActiveModelPattern,
+					options.pinnedModel ? undefined : options.parentActiveModelPattern,
 					modelRegistry,
 					settings,
 					id,
@@ -5764,6 +5769,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			);
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
+			}
+			if (options.pinnedModel) {
+				// A tag names the model that must run, so a model that cannot is a refused spawn, not another model's run.
+				const pinned = `Agent "${agent.name}" is pinned by the user to ${modelPatterns.join(", ")}`;
+				const refused =
+					"It was not started, because a user-tagged model never runs as another model. Tell the user.";
+				if (!model) {
+					throw new Error(
+						`${pinned}, which is not an available model: its provider may be signed out or disabled. ${refused}`,
+					);
+				}
+				// A host that resolves credentials itself is the only judge of them.
+				if (!options.getApiKey) {
+					const key = await awaitAbortable(modelRegistry.getApiKey(model, id));
+					if (key !== kNoAuth && !isAuthenticated(key)) {
+						throw new Error(
+							`${pinned}, which has no usable credentials right now; \`/login ${model.provider}\` signs the provider in again. ${refused}`,
+						);
+					}
+				}
 			}
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(

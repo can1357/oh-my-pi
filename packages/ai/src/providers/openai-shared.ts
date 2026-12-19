@@ -1,4 +1,5 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -158,6 +159,7 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
+import { applyStencilSpeedHeader, recordStencilServedTier } from "./stencil-speed";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import {
@@ -196,6 +198,7 @@ export interface OpenAIStrictToolsState {
  */
 export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPolicyInputs {
 	headers?: Record<string, string>;
+	serviceTiers?: Model["serviceTiers"];
 	premiumMultiplier?: number;
 	compat?: Pick<ResolvedOpenAISharedCompat, "promptCacheSessionHeader" | "sessionHeader">;
 }
@@ -211,6 +214,7 @@ export interface OpenAICacheOptions {
 
 export interface OpenAIRequestSetupOptions {
 	apiKey?: string;
+	serviceTier?: ServiceTier;
 	extraHeaders?: Record<string, string>;
 	initiatorOverride?: MessageAttribution;
 	messages: Message[];
@@ -409,6 +413,7 @@ export function resolveOpenAIRequestSetup(
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
 	}
 	applySessionHeader(headers, model.compat, options.sessionId);
+	if (model.provider === "stencil") applyStencilSpeedHeader(headers, model, options.serviceTier);
 
 	if (options.defaultBaseUrl !== undefined) {
 		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
@@ -435,7 +440,7 @@ export function applyOpenAIServiceTier(
 	serviceTier: ServiceTier | null | undefined,
 	model: Pick<Model, "provider" | "api" | "identity">,
 ): void {
-	if (!shouldSendServiceTier(serviceTier, model)) return;
+	if (model.provider === "stencil" || !shouldSendServiceTier(serviceTier, model)) return;
 	params.service_tier = serviceTier;
 }
 
@@ -481,7 +486,8 @@ export function scaleUsageCost(usage: Usage, multiplier: number): void {
  * multipliers. The served tier comes from the response echo, falling back to the
  * resolved request tier. Scoped to `provider: "openai"` (the only standard
  * Responses biller) so an echoed `service_tier` from an Azure/OpenRouter/Copilot
- * proxy can never skew those costs.
+ * proxy can never skew those costs. Stencil records the confirmed speed for
+ * usage statistics but never applies OpenAI pricing or infers a missing echo.
  *
  * Returns the tier the turn ran on for the caller to record on the message, and
  * counts the premium request the tier bills.
@@ -491,7 +497,11 @@ export function applyOpenAIResponsesServiceTierCost(
 	usage: AssistantMessage["usage"],
 	responseServiceTier: unknown,
 	requestServiceTier: ServiceTier | null | undefined,
+	priorResponseServiceTier?: ServiceTier,
 ): ServiceTier | undefined {
+	if (model.provider === "stencil") {
+		return recordStencilServedTier(model, usage, responseServiceTier, priorResponseServiceTier);
+	}
 	if (model.provider !== "openai") return undefined;
 	// The response echo is authoritative when present (OpenAI may downgrade a
 	// requested priority/flex turn to default under load); only fall back to the
@@ -506,18 +516,11 @@ export function applyOpenAIResponsesServiceTierCost(
 
 /**
  * Reconcile token-price estimates with a gateway's authoritative account charge.
- * BYOK turns (`is_byok: true`) price from the provider spend in
- * `cost_details.upstream_inference_cost` plus whatever credits charge
- * OpenRouter reports in `cost` (its BYOK fee is plan-dependent and can be $0),
- * so both are covered.
+ * Only credit-based reports exclude the upstream spend on BYOK turns.
  */
 export function applyProviderReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
-	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass") ||
-		typeof rawUsage !== "object" ||
-		rawUsage === null
-	)
-		return;
+	const mode = providerEntry(model.provider)?.reportedCost;
+	if (!mode || typeof rawUsage !== "object" || rawUsage === null) return;
 	let reportedCost = Reflect.get(rawUsage, "cost");
 	// BYOK turns run on the account's own provider key: `cost` carries only the
 	// credits charge OpenRouter bills the turn (its BYOK fee, plan-dependent and
@@ -525,7 +528,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	// carries the provider spend. Both are real charges, so add them (verified
 	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
 	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
-	if (Reflect.get(rawUsage, "is_byok") === true) {
+	if (mode === "credits" && Reflect.get(rawUsage, "is_byok") === true) {
 		const details = Reflect.get(rawUsage, "cost_details");
 		const upstreamCost =
 			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
@@ -535,15 +538,19 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 			reportedCost = creditsCharge + upstreamCost;
 		}
 	}
+	applyReportedUsageCost(usage, reportedCost);
+}
+
+/** Replace an estimate with a valid total while keeping the cost components additive. */
+export function applyReportedUsageCost(usage: Usage, reportedCost: unknown): void {
 	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
 
 	const estimatedCost = usage.cost.total;
 	if (Number.isFinite(estimatedCost) && estimatedCost > 0) {
-		const scale = reportedCost / estimatedCost;
-		usage.cost.input *= scale;
-		usage.cost.output *= scale;
-		usage.cost.cacheRead *= scale;
-		usage.cost.cacheWrite *= scale;
+		usage.cost.input = (usage.cost.input / estimatedCost) * reportedCost;
+		usage.cost.output = (usage.cost.output / estimatedCost) * reportedCost;
+		usage.cost.cacheRead = (usage.cost.cacheRead / estimatedCost) * reportedCost;
+		usage.cost.cacheWrite = (usage.cost.cacheWrite / estimatedCost) * reportedCost;
 	} else {
 		// Keep legacy component-only aggregators additive when catalog pricing is unavailable.
 		usage.cost.input = reportedCost;
@@ -1084,7 +1091,6 @@ export interface OpenAICompatPolicy {
 		supportsMultipleSystemMessages: boolean;
 	};
 	stream: {
-		stripSpecialTokens: "deepseek" | false;
 		markupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 		reasoningDeltasMayBeCumulative: boolean;
 		emptyLengthFinishIsContextError: boolean;
@@ -1254,7 +1260,6 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 			supportsMultipleSystemMessages: compat.supportsMultipleSystemMessages ?? true,
 		},
 		stream: {
-			stripSpecialTokens: compat.stripDeepseekSpecialTokens ? "deepseek" : false,
 			markupHealingPattern: compat.streamMarkupHealingPattern,
 			reasoningDeltasMayBeCumulative: compat.reasoningDeltasMayBeCumulative,
 			emptyLengthFinishIsContextError: compat.emptyLengthFinishIsContextError,
@@ -4399,6 +4404,15 @@ export async function processResponsesStream<TApi extends Api>(
 
 	for await (const event of openaiStream) {
 		const terminalEvent = getOpenAIResponsesTerminalEvent(event);
+		// Cloud can forward a tier on the preamble and omit it on the usage-bearing final event.
+		if (model.provider === "stencil" && !terminalEvent && "response" in event && isRecord(event.response)) {
+			output.serviceTier = recordStencilServedTier(
+				model,
+				output.usage,
+				event.response.service_tier,
+				output.serviceTier,
+			);
+		}
 		if (event.type === "response.created") {
 			output.responseId = event.response.id;
 		} else if (event.type === "response.output_item.added") {
@@ -4758,11 +4772,13 @@ export async function processResponsesStream<TApi extends Api>(
 			recordResponsesInputTransformations(output, response?.input_transformations);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
+			const echo = (response as { service_tier?: unknown } | undefined)?.service_tier;
 			output.serviceTier = applyOpenAIResponsesServiceTierCost(
 				model,
 				output.usage,
-				(response as { service_tier?: unknown } | undefined)?.service_tier,
+				echo,
 				options?.requestServiceTier,
+				output.serviceTier,
 			);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 			const nativeError = getNativeFinishReasonError(
