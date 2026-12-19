@@ -148,15 +148,17 @@ export function getCacheWarmingDelayMs(ttlMs: number): number | undefined {
  * Whether the provider emits a real one-hour cache marker. Unsupported long
  * retention is emitted as the provider's default five-minute entry, so the
  * warmer must use that actual tier rather than a nonexistent long lifetime.
+ * A custom api that sends a built-in wire ({@link Model.wireApi}) answers as that wire.
  */
 function supportsLongCacheRetention(model: Model<Api>): boolean {
 	const compat = model.compat;
-	if (model.api === "anthropic-messages") {
+	const api = model.wireApi ?? model.api;
+	if (api === "anthropic-messages") {
 		return (
 			compat !== undefined && "supportsLongCacheRetention" in compat && compat.supportsLongCacheRetention === true
 		);
 	}
-	if (model.api === "bedrock-converse-stream") {
+	if (api === "bedrock-converse-stream") {
 		return (
 			compat !== undefined &&
 			"supportsLongPromptCacheRetention" in compat &&
@@ -227,7 +229,8 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
  * `max_tokens`; lowering the cap can change that budget and the cache key.
  */
 export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
-	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") {
+	const api = model.wireApi ?? model.api;
+	if (api === "anthropic-messages" || api === "bedrock-converse-stream") {
 		const reasoningRequested =
 			model.reasoning &&
 			((options?.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff) ||

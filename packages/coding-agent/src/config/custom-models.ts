@@ -18,6 +18,7 @@ export interface CustomModelDefinitionLike extends ModelPatch {
 	api?: Api;
 	baseUrl?: string;
 	cost?: Model<Api>["cost"];
+	wireApi?: Api;
 }
 
 export interface CustomModelBuildOptions {
@@ -30,6 +31,7 @@ export interface CustomModelOverlay extends ModelPatch {
 	api: Api;
 	baseUrl: string;
 	cost?: Model<Api>["cost"];
+	wireApi?: Api;
 	isOAuth?: boolean;
 	/** Provider endpoint type whose catalog rules the model resolves. */
 	providerType?: string;
@@ -109,6 +111,7 @@ export function buildCustomModelOverlay(
 		compactionModel: modelDef.compactionModel,
 		remoteCompaction: mergeRemoteCompactionConfig(providerRemoteCompaction, modelDef.remoteCompaction),
 		premiumMultiplier: modelDef.premiumMultiplier,
+		wireApi: modelDef.wireApi,
 		voice: modelDef.voice,
 		speechFormats: modelDef.speechFormats,
 		isOAuth: resolveCustomModelIsOAuth(api, providerAuth),
@@ -183,6 +186,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		compactionModel: resolvedModel.compactionModel,
 		remoteCompaction: resolvedModel.remoteCompaction,
 		premiumMultiplier: resolvedModel.premiumMultiplier,
+		wireApi: resolvedModel.wireApi,
 		voice: resolvedModel.voice,
 		speechFormats: resolvedModel.speechFormats,
 		isOAuth: resolvedModel.isOAuth,

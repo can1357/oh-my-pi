@@ -81,10 +81,11 @@ function inlineImageBytes(image: ImageContent, model: Model): number {
  * Whether `model`'s request sends a computer result's `providerMetadata.screenshot` in place of its content image.
  * The Responses wire does (`appendResponsesToolResultMessages`: a `computer_call_output`, or an assistant note quoting
  * it on a model without native computer use), except Codex without native computer use, which unrolls the result to its
- * content. Every other wire sends only the content.
+ * content. Every other wire sends only the content. A custom api that sends a built-in wire ({@link Model.wireApi})
+ * sends as that wire.
  */
 function sendsComputerScreenshotMetadata(model: Model): boolean {
-	switch (model.api) {
+	switch (model.wireApi ?? model.api) {
 		case "openai-responses":
 		case "azure-openai-responses":
 			return true;
@@ -335,11 +336,12 @@ function measuredContent(
  * (sentScreenshotBytes); where that is the metadata copy, none of its content is sent.
  */
 function otherRequestBytes(context: Context, model: Model, metadataWire: boolean): number {
+	const api = model.wireApi ?? model.api;
 	const stringArguments =
-		model.api === "openai-responses" ||
-		model.api === "azure-openai-responses" ||
-		model.api === "openai-codex-responses" ||
-		model.api === "openai-completions";
+		api === "openai-responses" ||
+		api === "azure-openai-responses" ||
+		api === "openai-codex-responses" ||
+		api === "openai-completions";
 	const messages = context.messages.map(message => {
 		if (message.role === "toolResult") {
 			const metadata = message.providerMetadata;
@@ -367,7 +369,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 		if (owner !== undefined && owner !== model.provider) return { ...message, content, providerPayload: undefined };
 		if (message.role !== "assistant") return { ...message, content };
 		if (payload.type !== "openaiResponsesHistory" && payload.type !== "cursorHistory") return { ...message, content };
-		if (message.api !== model.api || message.model !== model.id) {
+		if (message.api !== api || message.model !== model.id) {
 			return { ...message, content, providerPayload: undefined };
 		}
 		if (payload.type === "cursorHistory") return { ...message, content };
@@ -380,7 +382,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 			...context,
 			messages,
 			tools: declaredTools(context.tools),
-			inactiveTools: model.api === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
+			inactiveTools: api === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
 		}),
 	);
 }

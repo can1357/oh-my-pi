@@ -60,6 +60,7 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		wireApi?: Model["wireApi"];
 	};
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
@@ -412,7 +413,9 @@ export class Tokenizer {
 	 * `streamSimple` never forwards, so a caller using it passes `model` with
 	 * that compat set.
 	 */
-	constructor(model?: TokenizerModel | null, options?: TokenizerOptions) {
+	constructor(counted?: TokenizerModel | null, options?: TokenizerOptions) {
+		// A custom api that sends a built-in wire is counted as that wire sends it.
+		const model = counted?.wireApi ? { ...counted, api: counted.wireApi } : counted;
 		this.#encoding = tokenizerEncodingForModel(model);
 		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);

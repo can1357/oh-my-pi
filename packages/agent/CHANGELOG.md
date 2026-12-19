@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Tokenizer` counts a model with `wireApi` as that wire sends its requests (thinking replay, signatures, tool arguments).
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
