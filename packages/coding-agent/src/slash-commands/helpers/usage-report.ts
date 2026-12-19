@@ -87,9 +87,7 @@ function oneLineNote(note: string): string {
 
 /** An account's label for its account-wide lines (credits, saved resets). */
 function reportLabel(report: UsageReport, peers: readonly UsageReport[]): string {
-	const email = report.metadata?.email;
-	const accountId = report.metadata?.accountId;
-	const identity = typeof email === "string" ? email : typeof accountId === "string" ? accountId : "account";
+	const identity = metadataString(report, "email") ?? metadataString(report, "accountId") ?? "account";
 	const label = accountLabel(report, peers, identity);
 	return report.provider === "openai-codex" ? label : oneLine(label);
 }

@@ -178,8 +178,9 @@ export interface UsageCreditsSummary {
 const CREDIT_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 
 function formatCreditBalance(value: number): string {
-	// Rounded to two places, a positive balance below 0.01 would read as none.
-	return `${value > 0 && value < 0.01 ? "<0.01" : CREDIT_FORMAT.format(value)} credits`;
+	if (value > 0 && value < 0.01) return "<0.01 credits";
+	if (value < 0 && value > -0.01) return ">-0.01 credits";
+	return `${CREDIT_FORMAT.format(value || 0)} credits`;
 }
 
 /**
@@ -190,7 +191,8 @@ export function summarizeUsageCredits(report: Pick<UsageReport, "credits">): Usa
 	const credits = report.credits;
 	if (!credits) return undefined;
 	const funding = credits.funding;
-	const balanceValue = credits.balance === null ? undefined : Number(credits.balance);
+	const parsed = credits.balance?.trim() ? Number(credits.balance) : Number.NaN;
+	const balanceValue = Number.isFinite(parsed) ? parsed : undefined;
 	const holds =
 		credits.unlimited === true || credits.hasCredits === true || (balanceValue !== undefined && balanceValue > 0);
 	if (!holds && funding !== "credits" && funding !== "blocked") return undefined;

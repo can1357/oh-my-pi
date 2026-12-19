@@ -108,7 +108,8 @@ export function quotaFromReports(
 	const monthlyProvider = context.provider !== undefined && MONTHLY_SUBSCRIPTION_PROVIDERS[context.provider] === true;
 	const groups = new Map<string, ScopeGroup>();
 	const resetReports: UsageReport[] = [];
-	const creditReports: UsageReport[] = [];
+	// A second match makes the active workspace ambiguous, even if only one reports credits.
+	let creditReport: UsageReport | null | undefined;
 	const providerReports: UsageReport[] = [];
 	for (const report of reports) {
 		if (!isUsageReport(report)) continue;
@@ -116,7 +117,7 @@ export function quotaFromReports(
 		providerReports.push(report);
 		const ownReport = !context.identity || reportMatchesExactIdentity(report, context.identity);
 		if (report.resetCredits && ownReport) resetReports.push(report);
-		if (report.credits && ownReport) creditReports.push(report);
+		if (ownReport) creditReport = creditReport === undefined ? report : null;
 		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
@@ -206,17 +207,11 @@ export function quotaFromReports(
 	// shows them, whether or not that meter is reported, and without an active identity only a
 	// single-account pool knows whose credits they are.
 	const ownMeter =
-		context.provider !== undefined &&
-		activeModelId !== undefined &&
-		quotaTierFor(context.provider, activeModelId) === "spark";
-	const creditReport = ownMeter
-		? undefined
-		: context.identity
-			? creditReports[0]
-			: providerReports.length === 1
-				? creditReports[0]
-				: undefined;
-	const creditSummary = creditReport && summarizeUsageCredits(creditReport);
+		(selected !== undefined && selected.priority < 2) ||
+		(context.provider !== undefined &&
+			activeModelId !== undefined &&
+			quotaTierFor(context.provider, activeModelId) === "spark");
+	const creditSummary = !ownMeter && creditReport ? summarizeUsageCredits(creditReport) : undefined;
 	const paidCredits = creditSummary?.funding === "credits" ? { balance: creditSummary.balance } : undefined;
 	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !paidCredits && !limitedAccounts) {
 		return undefined;
