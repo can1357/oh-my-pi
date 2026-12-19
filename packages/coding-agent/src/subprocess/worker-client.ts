@@ -130,10 +130,10 @@ export function resolveExecutablePath(): string {
 /**
  * Resolve the command that re-enters this CLI's entrypoint: the compiled
  * binary itself, or the runtime plus the declared worker-host entry. Used by
- * the TUI `/restart` relaunch; workers go through {@link resolveWorkerSpawnCmd},
- * whose no-host fallback deliberately differs (cwd-relative entry pinned to the
- * package root for `bun test` IPC). Outside a CLI host this falls back to the
- * absolute path of `src/cli.ts` so the relaunch keeps the caller's cwd.
+ * {@link resolveRestartCmd}, whose compiled and dev launcher paths may differ.
+ * Workers use {@link resolveWorkerSpawnCmd}, whose no-host fallback pins the
+ * cwd-relative entry to the package root for `bun test` IPC. Outside a CLI host
+ * this falls back to the absolute path of `src/cli.ts` to keep the caller's cwd.
  */
 export function resolveCliEntryCmd(): string[] {
 	const executable = resolveExecutablePath();
@@ -142,6 +142,9 @@ export function resolveCliEntryCmd(): string[] {
 	if (hostEntry) return [executable, hostEntry];
 	return [executable, path.resolve(import.meta.dir, "..", "cli.ts")];
 }
+
+/** Set by the dev launcher (`scripts/omp`) so relaunches re-enter it instead of bare `bun src/cli.ts`. */
+export const DEV_LAUNCHER_ENV = "OMP_DEV_LAUNCHER";
 
 /**
  * Resolve the command that relaunches omp later: `/restart` re-execs it, and
@@ -160,10 +163,15 @@ export function resolveCliEntryCmd(): string[] {
  * name, while PowerShell passes the full path. Keep the entry command when no
  * executable launcher is found, and leave workers on
  * {@link resolveExecutablePath} so they stay pinned to the parent build
- * (issues #16262, #19259).
+ * (issues #16262, #19259). Source launches reuse the dev launcher when present
+ * so Bun starts outside the project's bunfig and the preload restores the cwd.
  */
 export function resolveRestartCmd(): string[] {
-	if (!isCompiledBinary()) return resolveCliEntryCmd();
+	if (!isCompiledBinary()) {
+		const launcher = process.env[DEV_LAUNCHER_ENV]?.trim();
+		if (launcher && fs.existsSync(launcher)) return [launcher];
+		return resolveCliEntryCmd();
+	}
 	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
 	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
 	const launcher = isPath
