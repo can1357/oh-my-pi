@@ -4,6 +4,7 @@ import type {
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
 	ImageContent,
 	MessageAttribution,
@@ -494,6 +495,11 @@ export interface PersistedSessionInit {
 	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
 	 */
 	taskEffortCeiling?: boolean;
+	/**
+	 * The spawning session's effective effort, which capped this subagent's thinking; cold revival caps it there
+	 * again. Absent when the parent thought `off` or had no effort surface, and on older files.
+	 */
+	parentEffortCeiling?: Effort;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
