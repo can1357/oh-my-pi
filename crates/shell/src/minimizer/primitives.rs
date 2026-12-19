@@ -62,6 +62,10 @@ pub fn with_ascii_lowercase<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
 #[inline]
 #[must_use]
 pub fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+	debug_assert!(
+		!prefix.bytes().any(|b| b.is_ascii_uppercase()),
+		"prefix must be ASCII-lowercase: {prefix:?}"
+	);
 	text
 		.as_bytes()
 		.get(..prefix.len())
@@ -465,6 +469,7 @@ mod tests {
 			assert_eq!(text.len(), len);
 			assert_eq!(with_ascii_lowercase(&text, str::to_owned), text.to_ascii_lowercase());
 		}
+		assert_eq!(with_ascii_lowercase("", str::to_owned), "");
 	}
 
 	#[test]
@@ -532,6 +537,12 @@ mod tests {
 	fn truncate_line_counts_unicode_scalars_not_bytes() {
 		// "aaaα" is 4 scalars, 5 bytes. Cap at 2 drops 2 scalars.
 		assert_eq!(truncate_line("aaaα", 2), "aa\u{2026}[+2]");
+	}
+
+	#[test]
+	fn truncate_line_keeps_lines_longer_in_bytes_than_the_char_cap() {
+		// 3 scalars, 6 bytes: over the byte cap, within the scalar cap.
+		assert_eq!(truncate_line("ééé", 4), "ééé");
 	}
 
 	#[test]
