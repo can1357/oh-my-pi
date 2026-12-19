@@ -1,4 +1,4 @@
-//! The Windows and X11 cursor bitmap. Keep the pixel grid and Pass colors
+//! The Windows and X11 cursor bitmap. Keep the pixel grid and colors
 //! in sync with the standalone macOS cursor in helper.m.
 
 use std::sync::LazyLock;

@@ -22,7 +22,7 @@ static const CGFloat Side = 56, Hotspot = 24;
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-// The helper is a standalone executable. Keep the pixel grid and Pass colors
+// The helper is a standalone executable. Keep the pixel grid and colors
 // in sync with sprite.rs (Windows/X11).
 static uint32_t Mix(uint32_t a, uint32_t b, CGFloat t) {
 	uint32_t color = 0xff000000;

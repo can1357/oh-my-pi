@@ -2,11 +2,11 @@
 
 ## [Unreleased]
 
-## [19.8.3] - 2026-12-19
-
 ### Changed
 
-- On macOS, Windows and X11, the agent cursor now fills toward its tip while pressed or dragging and flashes a dotted ring on click.
+- On macOS, Windows and X11, the agent cursor is now a pixel arrow whose orange-to-pink fill rises toward its tip while pressed or dragging. A dotted ring marks each click.
+
+## [19.8.3] - 2026-12-19
 
 ### Fixed
 
