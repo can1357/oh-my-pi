@@ -292,8 +292,8 @@ pub fn literal_op_row_warning(line: u32, text: &str) -> String {
 	format!(
 		"line {line}: body row `{HL_PAYLOAD_REPLACE}{text}` is itself a valid hunk header, so it \
 		 was inserted into the file as literal text rather than executed. Ops are never \
-		 `{HL_PAYLOAD_REPLACE}`-prefixed — drop the `{HL_PAYLOAD_REPLACE}` to run it, and re-issue \
-		 if this line landed in the file by mistake."
+		 `{HL_PAYLOAD_REPLACE}`-prefixed; if you meant to write an operation, write your own rather \
+		 than one copied from file or page text."
 	)
 }
 

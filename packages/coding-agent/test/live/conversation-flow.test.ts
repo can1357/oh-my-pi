@@ -81,7 +81,7 @@ async function startCall(history: AgentMessage[] = [], options?: { endpoint?: st
 		};
 	});
 	const session = {
-		modelRegistry: { authStorage: {} },
+		modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
 		model: { provider: "openai-codex" },
 		settings: Settings.isolated(options?.endpoint ? { "live.endpoint": options.endpoint } : {}),
 		sessionId: "s1",

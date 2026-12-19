@@ -9,8 +9,13 @@
 ### Fixed
 
 - `--guided` now shows valid Hashline patches with a snapshot tag and numbered `PUT` and `CUT` operations. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
-- omp trials on Docker no longer lose the agent to the out-of-memory killer when it kills a second process right after the program that ran out of memory.
-- `--resume` keeps the job's original Docker Compose overlay, so Harbor no longer rejects the resume after deleting the trials selected for re-run.
+
+## [19.8.0] - 2026-12-17
+
+### Fixed
+
+- Fixed an issue where a Docker out-of-memory event could kill the agent running an omp trial.
+- Fixed Harbor job resumption with `--resume` when trials are selected for rerun by preserving the job’s original Docker Compose overlay.
 
 ## [19.7.1] - 2026-12-17
 

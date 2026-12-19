@@ -13,10 +13,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
-import { adoptFactoryReplay, toGeminiTools } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
-import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
-import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -84,11 +81,10 @@ function inlineImageBytes(image: ImageContent, model: Model): number {
  * Whether `model`'s request sends a computer result's `providerMetadata.screenshot` in place of its content image.
  * The Responses wire does (`appendResponsesToolResultMessages`: a `computer_call_output`, or an assistant note quoting
  * it on a model without native computer use), except Codex without native computer use, which unrolls the result to its
- * content. Every other wire sends only the content. Factory Droid sends each model over its registry wire.
+ * content. Every other wire sends only the content.
  */
 function sendsComputerScreenshotMetadata(model: Model): boolean {
-	const api = model.api === "factory-droid-agent" ? resolveFactoryDroidPolicy(model)?.wire : model.api;
-	switch (api) {
+	switch (model.api) {
 		case "openai-responses":
 		case "azure-openai-responses":
 			return true;
@@ -334,25 +330,17 @@ function measuredContent(
  * rather than the images. Never sent: tool-result `details` (UI-only), another provider's native payload (assistant
  * turns, compaction summaries), an assistant's Responses or Cursor history from another model, which those wires
  * replay only on the model that produced it, and inactive tool definitions anywhere but the Anthropic wire, the only
- * one that re-declares them. A same-model Responses turn, or a Factory Gemini turn kept for native replay, goes out
- * as its native content or as its rebuilt content, never both: the larger is charged. Factory's Gemini wire is
- * measured as it sends: tool schemas dereferenced, and replay reasoning and native content settled by
- * {@link adoptFactoryReplay}. A computer result carries its screenshot twice and sends one copy
+ * one that re-declares them. A same-model Responses turn goes out as its native content or as its rebuilt content,
+ * never both: the larger is charged. A computer result carries its screenshot twice and sends one copy
  * (sentScreenshotBytes); where that is the metadata copy, none of its content is sent.
  */
 function otherRequestBytes(context: Context, model: Model, metadataWire: boolean): number {
-	// Factory Droid replays a turn on its upstream wire, and records the turn under that wire's api.
-	const factory = model.api === "factory-droid-agent" ? (model as Model<"factory-droid-agent">) : undefined;
-	const replayApi = factory ? resolveFactoryDroidPolicy(factory)?.wire : model.api;
-	const gemini = replayApi === "google-generate" ? factory : undefined;
-	const nativeReplay = gemini !== undefined && resolveModelPolicy(gemini).request.googleNativeReplay === true;
 	const stringArguments =
-		replayApi === "openai-responses" ||
-		replayApi === "azure-openai-responses" ||
-		replayApi === "openai-codex-responses" ||
-		replayApi === "openai-completions";
-	const messages = context.messages.map(original => {
-		const message = gemini ? adoptFactoryReplay(original, gemini, nativeReplay) : original;
+		model.api === "openai-responses" ||
+		model.api === "azure-openai-responses" ||
+		model.api === "openai-codex-responses" ||
+		model.api === "openai-completions";
+	const messages = context.messages.map(message => {
 		if (message.role === "toolResult") {
 			const metadata = message.providerMetadata;
 			if (metadata?.type !== "computer" || sentScreenshotBytes(message, metadataWire) === undefined) {
@@ -378,17 +366,11 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 			message.role === "assistant" ? message.provider : "provider" in payload ? payload.provider : undefined;
 		if (owner !== undefined && owner !== model.provider) return { ...message, content, providerPayload: undefined };
 		if (message.role !== "assistant") return { ...message, content };
-		if (payload.type === "openaiResponsesHistory" || payload.type === "cursorHistory") {
-			if (message.api !== replayApi || message.model !== model.id) {
-				return { ...message, content, providerPayload: undefined };
-			}
-			if (payload.type === "cursorHistory") return { ...message, content };
-		} else if (payload.type !== "geminiNativeContent") {
-			return { ...message, content };
-		} else if (!gemini) {
-			// Only Factory's Gemini wire replays it, and adoptFactoryReplay kept it only where it does.
+		if (payload.type !== "openaiResponsesHistory" && payload.type !== "cursorHistory") return { ...message, content };
+		if (message.api !== model.api || message.model !== model.id) {
 			return { ...message, content, providerPayload: undefined };
 		}
+		if (payload.type === "cursorHistory") return { ...message, content };
 		return Buffer.byteLength(JSON.stringify(payload)) > Buffer.byteLength(JSON.stringify(content))
 			? { ...message, content: [] }
 			: { ...message, content, providerPayload: undefined };
@@ -397,8 +379,8 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 		JSON.stringify({
 			...context,
 			messages,
-			tools: gemini ? toGeminiTools(context.tools) : declaredTools(context.tools),
-			inactiveTools: replayApi === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
+			tools: declaredTools(context.tools),
+			inactiveTools: model.api === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
 		}),
 	);
 }
