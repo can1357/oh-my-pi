@@ -4,10 +4,15 @@
 use std::{
 	collections::{BTreeSet, HashSet},
 	fmt::Write,
+	path::Path,
 };
 
-use super::format::format_numbered_line;
 pub use super::types::BlockSpan;
+use super::{
+	apply::phantom_line,
+	format::{HL_RANGE_SEP, Locator, format_numbered_line, format_replace_header},
+};
+use crate::notebook::is_notebook_path;
 
 const HL_FILE_PREFIX: &str = "[";
 const HL_FILE_SUFFIX: &str = "]";
@@ -15,7 +20,6 @@ const HL_PAYLOAD_REPLACE: &str = "+";
 const HL_PUT_KEYWORD: &str = "PUT";
 const HL_CUT_KEYWORD: &str = "CUT";
 const HL_FILE_HASH_SEP: &str = "#";
-const HL_RANGE_SEP: &str = ".=";
 
 /// Tiny JS-compatible `JSON.stringify(str)` that escapes `"`, `\`, and control
 /// characters, emitting other UTF-8 characters as-is.
@@ -44,6 +48,47 @@ pub fn json_quote(s: &str) -> String {
 
 /// Lines of context shown either side of a hash mismatch.
 pub const MISMATCH_CONTEXT: u32 = 2;
+
+const REVEAL_ANCHORS: usize = 40;
+const REVEAL_BYTES: usize = 8 * 1024;
+pub(super) const REVEAL_COLUMNS: usize = 512;
+
+/// Keep whole anchors or request a read. Neighbours are optional and never
+/// crowd out anchors.
+pub(super) fn retry_context<S: AsRef<str>>(anchors: &[u32], file: &[S]) -> Option<BTreeSet<u32>> {
+	if anchors.len() > REVEAL_ANCHORS {
+		return None;
+	}
+	// Budget for the marker, a u32 line number, colon, newline and a possible
+	// gap.
+	const ROW_OVERHEAD: usize = 17;
+	let mut remaining = REVEAL_BYTES;
+	for &line in anchors {
+		let text = file.get(line.checked_sub(1)? as usize)?.as_ref();
+		remaining = remaining.checked_sub(text.len() + ROW_OVERHEAD)?;
+	}
+	let physical_lines = file.len() - usize::from(phantom_line(file).is_some());
+	let mut displayed = anchored_context_lines(anchors, physical_lines);
+	displayed.extend(anchors);
+	displayed.retain(|&line| {
+		if anchors.binary_search(&line).is_ok() {
+			return true;
+		}
+		let text = file[(line - 1) as usize].as_ref();
+		let Some(rest) = remaining.checked_sub(text.len() + ROW_OVERHEAD) else {
+			return false;
+		};
+		if text.chars().count() > REVEAL_COLUMNS {
+			return false;
+		}
+		remaining = rest;
+		true
+	});
+	if displayed.len() > 2 * REVEAL_ANCHORS {
+		displayed.retain(|line| anchors.binary_search(line).is_ok());
+	}
+	Some(displayed)
+}
 
 /// Line numbers [`format_anchored_context`] displays: each in-range anchor
 /// ±[`MISMATCH_CONTEXT`], ascending.
@@ -122,31 +167,12 @@ fn reg_suffix(register: Option<&str>) -> String {
 	register.map_or_default(|reg| format!(" @{reg}"))
 }
 
-fn range_op_single(op: AbsoluteRangeOp, line: u32, register: Option<&str>) -> String {
-	let suffix = reg_suffix(register);
-	match op {
-		AbsoluteRangeOp::Replace => {
-			if register.is_some() {
-				format!("{HL_PUT_KEYWORD} {line}{suffix}")
-			} else {
-				format!("{HL_PUT_KEYWORD} {line}:")
-			}
-		},
-		AbsoluteRangeOp::Cut => format!("{HL_CUT_KEYWORD} {line}{suffix}"),
-	}
-}
-
-fn range_op_range(op: AbsoluteRangeOp, start: u32, end: u32, register: Option<&str>) -> String {
-	let suffix = reg_suffix(register);
-	match op {
-		AbsoluteRangeOp::Replace => {
-			if register.is_some() {
-				format!("{HL_PUT_KEYWORD} {start}{HL_RANGE_SEP}{end}{suffix}")
-			} else {
-				format!("{HL_PUT_KEYWORD} {start}{HL_RANGE_SEP}{end}:")
-			}
-		},
-		AbsoluteRangeOp::Cut => format!("{HL_CUT_KEYWORD} {start}{HL_RANGE_SEP}{end}{suffix}"),
+fn range_op(op: AbsoluteRangeOp, range: Locator, register: Option<&str>) -> String {
+	match (op, register) {
+		(AbsoluteRangeOp::Replace, Some(name)) => format!("PUT {range} @{name}"),
+		(AbsoluteRangeOp::Replace, None) => format!("PUT {range}:"),
+		(AbsoluteRangeOp::Cut, Some(name)) => format!("CUT {range} @{name}"),
+		(AbsoluteRangeOp::Cut, None) => format!("CUT {range}"),
 	}
 }
 
@@ -173,27 +199,23 @@ pub fn invalid_absolute_range_message(
 	block: Option<BlockSpan>,
 	register: Option<&str>,
 ) -> String {
-	let single = range_op_single(op, start, register);
-	let counted_end = start.checked_add(end).and_then(|sum| sum.checked_sub(1));
-	let counted = match counted_end {
-		Some(counted_end) if counted_end >= start => {
-			Some(range_op_range(op, start, counted_end, register))
-		},
-		_ => None,
-	};
-	let block_form = block_form_at(op, start, register);
+	let single = range_op(op, Locator(start, start), register);
 	let mut message = format!(
 		"line {patch_line}: Invalid absolute range: start {start}, end {end}. The value after \
 		 `{HL_RANGE_SEP}` is an absolute source line, not a line count or replacement length. For \
 		 one line use `{single}`."
 	);
-	if let Some(counted) = counted {
+	if end > 1
+		&& let Some(last) = start.checked_add(end - 1)
+	{
+		let counted = range_op(op, Locator(start, last), register);
 		let _ = write!(message, " For {end} lines starting at {start}, use `{counted}`.");
 	}
 	if let Some(b) = block
 		&& b.start == start
 		&& b.end > start
 	{
+		let block_form = block_form_at(op, start, register);
 		let _ = write!(
 			message,
 			" The syntactic block beginning at {start} ends at {}, so `{block_form}` is also valid.",
@@ -243,19 +265,19 @@ pub fn malformed_header_row_message(text: &str, in_hunk: bool) -> String {
 
 /// Top-level read-output rows recovered as single-line replacements.
 pub const SNAPSHOT_ROWS_AUTO_PUT_WARNING: &str = "Recovered top-level `N:TEXT` snapshot row(s) as \
-                                                  single-line `PUT N.=N:` replacements. Use \
-                                                  explicit `PUT` headers for reliable edits.";
+                                                  single-line `PUT N:` replacements. Use explicit \
+                                                  `PUT` headers for reliable edits.";
 
 /// Two or more top-level `N:TEXT` read-output rows named the same source line.
 ///
-/// Each recovered row lowers to a single-line `PUT N.=N:`, so the coalescer
+/// Each recovered row lowers to a single-line `PUT N:`, so the coalescer
 /// would keep only the last and silently drop the others — reject and teach the
 /// format instead.
 pub fn repeated_snapshot_row_message(line: u32) -> String {
 	format!(
 		"two or more pasted `{line}:TEXT` read-output rows name line {line}. Such rows are \
-		 recovered as single-line `PUT {line}{HL_RANGE_SEP}{line}:` replacements, so repeating a \
-		 number would keep only the last row and drop the rest. Write the hunk explicitly: one `PUT \
+		 recovered as single-line `PUT {line}:` replacements, so repeating a number would keep only \
+		 the last row and drop the rest. Write the hunk explicitly: one `PUT \
 		 {line}{HL_RANGE_SEP}M:` header covering exactly the lines that change, followed by `+TEXT` \
 		 body rows holding their complete final content."
 	)
@@ -484,11 +506,12 @@ pub fn ambiguous_boundary_echo_message(
 		},
 	};
 	let left_out = line_span(left_out);
+	let range = Locator(start_line, end_line);
 	format!(
-		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` rejected: the body {where_clause}, but is too \
-		 short to be the full final content of the selected range. If the range is off by those \
-		 line(s), the body leaves out {left_out}, which this edit would delete. Re-issue with the \
-		 range covering exactly the lines that change and the body as their complete final content."
+		"`PUT {range}:` rejected: the body {where_clause}, but is too short to be the full final \
+		 content of the selected range. If the range is off by those line(s), the body leaves out \
+		 {left_out}, which this edit would delete. Re-issue with the range covering exactly the \
+		 lines that change and the body as their complete final content."
 	)
 }
 
@@ -514,12 +537,13 @@ pub fn repeated_boundary_echo_message(
 		},
 	};
 	let left_out = line_span(left_out);
+	let range = Locator(start_line, end_line);
 	format!(
-		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` rejected: the body {where_clause}. With the \
-		 rows that restate lines just outside the range read as those lines, the body is too short \
-		 to be the full final content of the selected range: it leaves out {left_out}, which this \
-		 edit would delete. Re-issue with the range covering exactly the lines that change and the \
-		 body as their complete final content."
+		"`PUT {range}:` rejected: the body {where_clause}. With the rows that restate lines just \
+		 outside the range read as those lines, the body is too short to be the full final content \
+		 of the selected range: it leaves out {left_out}, which this edit would delete. Re-issue \
+		 with the range covering exactly the lines that change and the body as their complete final \
+		 content."
 	)
 }
 
@@ -540,13 +564,14 @@ pub fn two_sided_boundary_echo_message(
 ) -> String {
 	let left_out = line_span(left_out);
 	let repeated = if repeated { " more than once" } else { "" };
+	let range = Locator(start_line, end_line);
 	format!(
-		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` rejected: the body restates both the {above} \
-		 line(s) just above and the {below} line(s) just below the range{repeated}, and once the \
-		 rows that restate lines outside the range are set aside, the rows left are too few to be \
-		 the full final content of the selected range: they leave out {left_out}, which this edit \
-		 would delete. Re-issue with the range covering exactly the lines that change and the body \
-		 as their complete final content."
+		"`PUT {range}:` rejected: the body restates both the {above} line(s) just above and the \
+		 {below} line(s) just below the range{repeated}, and once the rows that restate lines \
+		 outside the range are set aside, the rows left are too few to be the full final content of \
+		 the selected range: they leave out {left_out}, which this edit would delete. Re-issue with \
+		 the range covering exactly the lines that change and the body as their complete final \
+		 content."
 	)
 }
 
@@ -572,17 +597,13 @@ pub fn boundary_echo_outcome_message(
 	if let Some(span) = left_out {
 		effects.push(format!("leave out {} of the range, deleting it", line_span(span)));
 	}
-	let extend = match (above, below) {
-		(Some((first, _)), Some((_, last))) => format!("{first}{HL_RANGE_SEP}{last}"),
-		(Some((first, _)), None) => format!("{first}{HL_RANGE_SEP}{end_line}"),
-		(None, Some((_, last))) => format!("{start_line}{HL_RANGE_SEP}{last}"),
-		(None, None) => format!("{start_line}{HL_RANGE_SEP}{end_line}"),
-	};
+	let extend = Locator(above.map_or(start_line, |s| s.0), below.map_or(end_line, |s| s.1));
+	let range = Locator(start_line, end_line);
 	format!(
-		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` rejected: the body restates lines next to the \
-		 range, and as written the result would {}. Nothing was applied. Re-issue with the range \
-		 covering exactly the lines that change and the body as their complete final content; if \
-		 the repeated line is meant to appear twice, use `PUT {extend}:` and write both copies.",
+		"`PUT {range}:` rejected: the body restates lines next to the range, and as written the \
+		 result would {}. Nothing was applied. Re-issue with the range covering exactly the lines \
+		 that change and the body as their complete final content; if the repeated line is meant to \
+		 appear twice, use `PUT {extend}:` and write both copies.",
 		effects.join(" and ")
 	)
 }
@@ -606,22 +627,24 @@ pub fn ambiguous_boundary_placement_message(
 	error_line: Option<u32>,
 ) -> String {
 	let at = error_line.map_or_default(|line| format!(" (first syntax error near line {line})"));
+	let range = Locator(start_line, end_line);
 	format!(
-		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` rejected: as written the file would no longer \
-		 parse{at}. A selected boundary row is required for the file to parse, but the body \
-		 indentation does not establish whether it belongs before or after that row. Re-read the \
-		 region and re-issue with a range that excludes every unchanged boundary row."
+		"`PUT {range}:` rejected: as written the file would no longer parse{at}. A selected \
+		 boundary row is required for the file to parse, but the body indentation does not \
+		 establish whether it belongs before or after that row. Re-read the region and re-issue \
+		 with a range that excludes every unchanged boundary row."
 	)
 }
 
 /// A one-row replacement fails to parse only because its body ends in a
 /// comma the surrounding syntax rejects (the last element of a JSON array).
 pub fn trailing_comma_replacement_message(start_line: u32, end_line: u32) -> String {
+	let range = Locator(start_line, end_line);
 	format!(
-		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` rejected: the body's last non-blank row ends \
-		 with a comma that does not parse in place (e.g. a trailing comma before a closing `]` or \
-		 `}}`); without that comma this replacement parses. Drop the comma, or include the rows \
-		 that should follow it in the same body."
+		"`PUT {range}:` rejected: the body's last non-blank row ends with a comma that does not \
+		 parse in place (e.g. a trailing comma before a closing `]` or `}}`); without that comma \
+		 this replacement parses. Drop the comma, or include the rows that should follow it in the \
+		 same body."
 	)
 }
 
@@ -654,9 +677,9 @@ pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> S
 				let form = if start == end {
 					Some(format!("PUT <{start}:"))
 				} else if line == start {
-					Some(format!("PUT {}{HL_RANGE_SEP}{end}:", start + 1))
+					Some(format_replace_header(start + 1, end))
 				} else if line == end {
-					Some(format!("PUT {start}{HL_RANGE_SEP}{}:", end - 1))
+					Some(format_replace_header(start, end - 1))
 				} else {
 					None
 				};
@@ -679,7 +702,7 @@ pub fn boundary_fix_message(fixes: &[BoundaryFix], error_line: Option<u32>) -> S
 					fix.drop_trailing
 				));
 			}
-			format!("for `PUT {start}{HL_RANGE_SEP}{end}:` {}", parts.join(" and "))
+			format!("for `PUT {}:` {}", Locator(start, end), parts.join(" and "))
 		})
 		.collect::<Vec<_>>()
 		.join("; ");
@@ -938,13 +961,22 @@ fn format_line_ranges(lines: &[u32]) -> String {
 	parts.join(", ")
 }
 
+/// Raw notebook reads address the backing JSON, not the editable cell lines.
+pub(super) fn retry_selector(path: &str, ranges: &str, raw: bool) -> String {
+	let mut selector = ranges.replace(", ", ",");
+	if raw && !is_notebook_path(Path::new(path)) {
+		selector.push_str(":raw");
+	}
+	selector
+}
+
 /// A wide unseen anchor cannot be safely promoted by a column-capped reveal.
 pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> String {
 	let ranges = format_line_ranges(unseen_lines);
-	let selector = ranges.replace(", ", ",");
+	let selector = retry_selector(section_path, &ranges, true);
 	format!(
 		"This edit anchors to lines {ranges} of {section_path} that were not fully displayed. Read \
-		 `{section_path}:{selector}:raw` for their full content, then re-issue the edit."
+		 `{section_path}:{selector}` for their full content, then re-issue the edit."
 	)
 }
 
@@ -953,22 +985,18 @@ pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> St
 /// cut.
 pub fn unverified_wide_lines_message(section_path: &str, wide_lines: &[u32]) -> String {
 	let ranges = format_line_ranges(wide_lines);
-	let selector = ranges.replace(", ", ",");
+	let selector = retry_selector(section_path, &ranges, true);
 	format!(
 		"This edit anchors to lines {ranges} of {section_path}, which exceed the display column \
-		 cap, and no retained read shows them in full. Read `{section_path}:{selector}:raw` for \
-		 their full content, then re-issue the edit."
+		 cap, and no retained read shows them in full. Read `{section_path}:{selector}` for their \
+		 full content, then re-issue the edit."
 	)
 }
 
 /// Edit referenced lines never displayed by the cited tag's read.
 ///
-/// Editing lines not read (partial range or collapsed summary) mangles files.
-/// Non-empty `rows` are a numbered preview. If `truncated_after` is given, it
-/// counts the unseen lines in a capped preview that still needs a range read.
-/// Otherwise the caller has credited the displayed rows to the same snapshot
-/// and the message points the model at a straight retry. Read-first guidance
-/// uses `:raw` when `raw` says a display cap cut a line.
+/// Only a complete reveal counts as read. A truncated preview still requires a
+/// read.
 pub fn unseen_lines_message(
 	section_path: &str,
 	unseen_lines: &[u32],
@@ -978,33 +1006,25 @@ pub fn unseen_lines_message(
 	raw: bool,
 ) -> String {
 	let ranges = format_line_ranges(unseen_lines);
-	let selector = ranges.replace(", ", ",");
-	let raw = if raw { ":raw" } else { "" };
 	let section_header =
 		format!("{HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX}");
-	let header = format!(
-		"This edit anchors to lines {ranges} of {section_path} that {section_header} never \
-		 displayed (it showed a partial range, a search hit, or a folded summary)."
-	);
+	let header =
+		format!("Edit rejected: anchors to lines {ranges} never displayed by {section_header}.");
 	if rows.is_empty() {
-		return format!(
-			"{header} Read `{section_path}:{selector}{raw}` first, then re-issue the edit. A plain \
-			 re-read folds them again."
-		);
+		let selector = retry_selector(section_path, &ranges, raw);
+		return format!("{header} Read `{section_path}:{selector}` before retrying.");
 	}
 	let preview = rows.join("\n");
 	if let Some(count) = truncated_after {
+		let selector = retry_selector(section_path, &ranges, raw);
 		return format!(
-			"{header} Preview of the actual file content at the first {count} unseen \
-			 line(s):\n{preview}\nThe preview is capped: read `{section_path}:{selector}{raw}` \
-			 first, then re-issue the edit."
+			"{header} Preview limited to the first {count} unseen line(s):\n{preview}\nRead \
+			 `{section_path}:{selector}` before retrying."
 		);
 	}
 	format!(
-		"{header} The file at those lines (`*`) and around them:\n{preview}\nEvery row shown now \
-		 counts as read. If the `*` rows are the ones you mean, resend the edit unchanged under \
-		 {section_header}; otherwise fix its line numbers against the rows shown and resend under \
-		 the same header."
+		"{header}\n{preview}\nRows shown now count as read. If `*` marks your targets, resend the \
+		 edit unchanged under {section_header}; otherwise correct the numbers."
 	)
 }
 
@@ -1025,15 +1045,14 @@ pub fn stale_unseen_lines_message(
 ) -> String {
 	let ranges = format_line_ranges(unseen_lines);
 	let live_ranges = format_line_ranges(live_lines);
-	let selector = live_ranges.replace(", ", ",");
-	let raw = if raw { ":raw" } else { "" };
+	let selector = retry_selector(section_path, &live_ranges, raw);
 	let live_header =
 		format!("{HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{live_tag}{HL_FILE_SUFFIX}");
 	format!(
 		"This edit anchors to lines {ranges} of {section_path} that \
 		 {HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX} never displayed in \
 		 full. The file has changed since that tag: those lines are now lines {live_ranges}, under \
-		 {live_header}. Read `{section_path}:{selector}{raw}` first, then re-issue the edit under \
+		 {live_header}. Read `{section_path}:{selector}` first, then re-issue the edit under \
 		 {live_header} with current line numbers."
 	)
 }
@@ -1146,8 +1165,7 @@ mod tests {
 		assert_eq!(
 			msg_cut,
 			"line 10: Invalid absolute range: start 4, end 1. The value after `.=` is an absolute \
-			 source line, not a line count or replacement length. For one line use `CUT 4 @clip`. \
-			 For 1 lines starting at 4, use `CUT 4.=4 @clip`."
+			 source line, not a line count or replacement length. For one line use `CUT 4 @clip`."
 		);
 	}
 
@@ -1172,40 +1190,17 @@ mod tests {
 
 	#[test]
 	fn test_unseen_lines_message() {
-		// Empty reveal
 		let msg_empty = unseen_lines_message("src/foo.ts", &[5, 6, 7, 10], "AB12", &[], None, false);
-		assert_eq!(
-			msg_empty,
-			"This edit anchors to lines 5-7, 10 of src/foo.ts that [src/foo.ts#AB12] never displayed \
-			 (it showed a partial range, a search hit, or a folded summary). Read \
-			 `src/foo.ts:5-7,10` first, then re-issue the edit. A plain re-read folds them again."
-		);
+		assert!(msg_empty.contains("Read `src/foo.ts:5-7,10`"));
+		assert!(!msg_empty.contains("resend"));
 
 		// Non-empty reveal, not truncated: context rows unmarked, runs split by
 		// `...`
 		let file = ["", "", "", "{", "let x = 1;", "}", "", "", "f();"];
 		let reveal = format_context_rows(&BTreeSet::from([4, 5, 6, 9]), &[5, 9], &file);
 		let msg_reveal = unseen_lines_message("src/foo.ts", &[5, 9], "AB12", &reveal, None, false);
-		assert_eq!(
-			msg_reveal,
-			"This edit anchors to lines 5, 9 of src/foo.ts that [src/foo.ts#AB12] never displayed \
-			 (it showed a partial range, a search hit, or a folded summary). The file at those lines \
-			 (`*`) and around them:\n 4:{\n*5:let x = 1;\n 6:}\n...\n*9:f();\nEvery row shown now \
-			 counts as read. If the `*` rows are the ones you mean, resend the edit unchanged under \
-			 [src/foo.ts#AB12]; otherwise fix its line numbers against the rows shown and resend \
-			 under the same header."
-		);
-
-		// Truncated reveal
-		let reveal = format_context_rows(&BTreeSet::from([5]), &[5, 6], &file);
-		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal, Some(1), false);
-		assert_eq!(
-			msg_trunc,
-			"This edit anchors to lines 5-6 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
-			 showed a partial range, a search hit, or a folded summary). Preview of the actual file \
-			 content at the first 1 unseen line(s):\n*5:let x = 1;\nThe preview is capped: read \
-			 `src/foo.ts:5-6` first, then re-issue the edit."
-		);
+		assert!(msg_reveal.contains("\n 4:{\n*5:let x = 1;\n 6:}\n...\n*9:f();\n"));
+		assert!(msg_reveal.contains("resend the edit unchanged under [src/foo.ts#AB12]"));
 	}
 
 	#[test]

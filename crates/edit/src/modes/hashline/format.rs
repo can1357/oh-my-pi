@@ -1,6 +1,6 @@
 //! Hashline syntax constants and display helpers.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use super::types::Cursor;
 
@@ -46,13 +46,27 @@ pub(super) fn is_snapshot_tag(tag: &str) -> bool {
 	tag.len() == HL_FILE_HASH_LENGTH && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Canonical numeric locator shared by headers and retry instructions.
+pub(super) struct Locator(pub u32, pub u32);
+
+impl fmt::Display for Locator {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let Self(start, end) = self;
+		write!(f, "{start}")?;
+		if start != end {
+			write!(f, "{HL_RANGE_SEP}{end}")?;
+		}
+		Ok(())
+	}
+}
+
 /// Format a concrete replacement hunk header.
 pub fn format_replace_header(start: u32, end: u32) -> String {
-	format!("PUT {start}.={end}:")
+	format!("PUT {}:", Locator(start, end))
 }
 /// Format a concrete cut hunk header.
 pub fn format_cut_header(start: u32, end: u32) -> String {
-	format!("CUT {start}.={end}")
+	format!("CUT {}", Locator(start, end))
 }
 /// Format a gap locator.
 pub fn format_gap_locator(cursor: Cursor) -> String {

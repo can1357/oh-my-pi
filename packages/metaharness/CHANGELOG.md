@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Replay the bundled TypeScript edits offline with `bun adapters/edit/hashline-tokens.ts` to compare token counts and full-diff digests. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+
+### Fixed
+
+- `--guided` now shows valid Hashline patches with a snapshot tag and numbered `PUT` and `CUT` operations. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+
 ## [19.8.0] - 2026-12-17
 
 ### Fixed

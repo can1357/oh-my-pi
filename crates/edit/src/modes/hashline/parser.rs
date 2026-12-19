@@ -846,8 +846,7 @@ fn contamination_message(text: &str) -> Option<String> {
 		&& trimmed.split_whitespace().count() == 1
 	{
 		return Some(format!(
-			"hunk headers need a verb and both endpoints. Use `PUT {0}.={0}:` to replace, or `CUT \
-			 {0}.={0}` to delete.",
+			"hunk headers need a verb. Use `PUT {0}:` to replace or `CUT {0}` to delete.",
 			trimmed.trim()
 		));
 	}

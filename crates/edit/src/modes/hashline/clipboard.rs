@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use super::{
 	apply::EmptyPaste,
+	format::Locator,
 	messages::{
 		EMPTY_PASTE, ambiguous_anonymous_paste_message, empty_register_paste_warning,
 		empty_register_span_paste_message,
@@ -19,11 +20,7 @@ fn describe_cut(edit: &Edit) -> String {
 	let Edit::Cut { range, register, .. } = edit else {
 		unreachable!("cut description requires a cut")
 	};
-	let span = if range.start.line == range.end.line {
-		range.start.line.to_string()
-	} else {
-		format!("{}.={}", range.start.line, range.end.line)
-	};
+	let span = Locator(range.start.line, range.end.line);
 	register
 		.as_ref()
 		.map_or_else(|| format!("CUT {span}"), |register| format!("CUT {span} @{register}"))
@@ -192,10 +189,9 @@ pub fn resolve_clipboard_edits<'e>(
 							return Err(EditError::rejected(
 								Rejection::OutOfRange,
 								format!(
-									"line {line_num}: `PUT {}.={}{}` is out of range (file has {} lines).",
-									range.start.line,
-									range.end.line,
-									register,
+									"line {line_num}: `PUT {}{register}` is out of range (file has {} \
+									 lines).",
+									Locator(range.start.line, range.end.line),
 									file_lines.len()
 								),
 							));

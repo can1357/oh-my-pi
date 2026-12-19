@@ -1,9 +1,9 @@
 //! Model-facing diff rendering and unified-diff hunk parsing.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 use omp_ast::block::{EnclosingBoundaryOptions, LineRange, enclosing_block_boundaries};
-use omp_diff::HunkLine;
+use omp_diff::{HunkLine, LineToken};
 
 use crate::{
 	error::EditError,
@@ -268,8 +268,7 @@ impl<'a> LineDiff<'a> {
 	pub fn within(old: &'a str, new: &'a str, max_edits: usize) -> Option<Self> {
 		let old_tokens = omp_diff::line_tokens_str(old);
 		let new_tokens = omp_diff::line_tokens_str(new);
-		let (old_ids, new_ids) = omp_diff::intern(&old_tokens, &new_tokens);
-		let runs = omp_diff::myers_diff_within(&old_ids, &new_ids, max_edits)?;
+		let runs = omp_diff::diff_line_tokens_within(&old_tokens, &new_tokens, max_edits)?;
 		Some(Self { old, new, old_tokens, new_tokens, runs })
 	}
 
@@ -279,111 +278,62 @@ impl<'a> LineDiff<'a> {
 		context_lines: Option<usize>,
 		source: &BlockContextSource<'_>,
 	) -> DiffOutput {
-		// A run's rows are its line tokens without their `\n` terminators.
-		fn rows<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
-			tokens
-				.iter()
-				.map(|token| token.strip_suffix('\n').unwrap_or(token))
-				.collect()
-		}
-		let (old_rows, new_rows) = (rows(&self.old_tokens), rows(&self.new_tokens));
-		let context_lines = context_lines.unwrap_or(2);
+		let context = context_lines.unwrap_or(2);
 		let mut output = Vec::new();
-		let mut old_line_number = 1_u32;
-		let mut new_line_number = 1_u32;
-		let mut last_was_change = false;
+		let mut diff = String::new();
+		// Only the final pass inserts block context between rows.
+		let mut emit = |prefix: char, number: u32, line: &str| {
+			if source.streaming {
+				if !diff.is_empty() {
+					diff.push('\n');
+				}
+				write!(diff, "{prefix}{number}|{line}").expect("writing to a String cannot fail");
+			} else {
+				output.push(format_numbered_diff_line(prefix, number, line));
+			}
+		};
 		let mut first_changed_line = None;
 		let (mut old_pos, mut new_pos) = (0, 0);
 
 		for (index, run) in self.runs.iter().enumerate() {
 			let count = run.count as usize;
-			let raw = if run.removed {
-				old_pos += count;
-				&old_rows[old_pos - count..old_pos]
-			} else {
-				new_pos += count;
-				if !run.added {
-					old_pos += count;
-				}
-				&new_rows[new_pos - count..new_pos]
-			};
-
 			if run.added || run.removed {
-				first_changed_line.get_or_insert(new_line_number);
-				for &line in raw {
-					if run.added {
-						output.push(format_numbered_diff_line('+', new_line_number, line));
-						new_line_number += 1;
-					} else {
-						output.push(format_numbered_diff_line('-', old_line_number, line));
-						old_line_number += 1;
-					}
-				}
-				last_was_change = true;
-			} else {
-				let next_part_is_change = self
-					.runs
-					.get(index + 1)
-					.is_some_and(|next| next.added || next.removed);
-				if last_was_change || next_part_is_change {
-					let mut leading_skip = 0;
-					let mut middle_skip = 0;
-					let mut trailing_skip = 0;
-					let lines_to_show;
-
-					if last_was_change && next_part_is_change {
-						if raw.len() > context_lines * 2 {
-							middle_skip = raw.len() - context_lines * 2;
-							lines_to_show = raw[..context_lines]
-								.iter()
-								.chain(&raw[raw.len() - context_lines..])
-								.copied()
-								.collect::<Vec<_>>();
-						} else {
-							lines_to_show = raw.to_vec();
-						}
-					} else if next_part_is_change {
-						leading_skip = raw.len().saturating_sub(context_lines);
-						lines_to_show = raw[leading_skip..].to_vec();
-					} else {
-						trailing_skip = raw.len().saturating_sub(context_lines);
-						lines_to_show = raw[..raw.len().min(context_lines)].to_vec();
-					}
-
-					old_line_number += u32::try_from(leading_skip).unwrap_or(u32::MAX);
-					new_line_number += u32::try_from(leading_skip).unwrap_or(u32::MAX);
-					let first_chunk_length = if middle_skip > 0 {
-						context_lines
-					} else {
-						lines_to_show.len()
-					};
-					for line in &lines_to_show[..first_chunk_length] {
-						output.push(format_numbered_diff_line(' ', old_line_number, line));
-						old_line_number += 1;
-						new_line_number += 1;
-					}
-					if middle_skip > 0 {
-						old_line_number += u32::try_from(middle_skip).unwrap_or(u32::MAX);
-						new_line_number += u32::try_from(middle_skip).unwrap_or(u32::MAX);
-						for line in &lines_to_show[first_chunk_length..] {
-							output.push(format_numbered_diff_line(' ', old_line_number, line));
-							old_line_number += 1;
-							new_line_number += 1;
-						}
-					}
-					old_line_number += u32::try_from(trailing_skip).unwrap_or(u32::MAX);
-					new_line_number += u32::try_from(trailing_skip).unwrap_or(u32::MAX);
+				first_changed_line
+					.get_or_insert_with(|| u32::try_from(new_pos + 1).unwrap_or(u32::MAX));
+				let (prefix, tokens, pos) = if run.added {
+					('+', &self.new_tokens, &mut new_pos)
 				} else {
-					let skipped = u32::try_from(raw.len()).unwrap_or(u32::MAX);
-					old_line_number += skipped;
-					new_line_number += skipped;
+					('-', &self.old_tokens, &mut old_pos)
+				};
+				for token in &tokens[*pos..*pos + count] {
+					*pos += 1;
+					let number = u32::try_from(*pos).unwrap_or(u32::MAX);
+					emit(prefix, number, token.strip_lf().0);
 				}
-				last_was_change = false;
+				continue;
 			}
+
+			// Never emit overlapping context twice.
+			let leading = if index > 0 { context.min(count) } else { 0 };
+			let trailing = if index + 1 < self.runs.len() {
+				context.min(count - leading)
+			} else {
+				0
+			};
+			for offset in (0..leading).chain(count - trailing..count) {
+				let number = u32::try_from(old_pos + offset + 1).unwrap_or(u32::MAX);
+				let line = self.new_tokens[new_pos + offset].strip_lf().0;
+				emit(' ', number, line);
+			}
+			old_pos += count;
+			new_pos += count;
 		}
 
-		add_matching_bracket_context_rows(&mut output, self.old, self.new, source);
-		DiffOutput { diff: output.join("\n"), first_changed_line }
+		if !source.streaming {
+			add_matching_bracket_context_rows(&mut output, self.old, self.new, source);
+			diff = output.join("\n");
+		}
+		DiffOutput { diff, first_changed_line }
 	}
 
 	/// Numbered unified hunks without file headers.
@@ -721,33 +671,32 @@ fn parse_compact_diff_line(line: &str) -> Option<ParsedCompactDiffLine<'_>> {
 	Some(ParsedCompactDiffLine { kind, line_number, content: &body[separator + 1..] })
 }
 
-fn append_added_run(output: &mut Vec<String>, run: &[String], edge_lines: usize) {
-	if run.is_empty() {
-		return;
-	}
-	let collapse_threshold = edge_lines * 2 + 1;
-	if run.len() <= collapse_threshold {
-		for line in run {
-			append_preview_line(output, line);
-		}
-		return;
-	}
-	for line in &run[..edge_lines] {
-		append_preview_line(output, line);
-	}
-	append_preview_line(output, PREVIEW_ELISION_MARKER);
-	for line in &run[run.len() - edge_lines..] {
-		append_preview_line(output, line);
+fn append_added_run(
+	output: &mut Vec<String>,
+	run: &[ParsedCompactDiffLine<'_>],
+	edge_lines: usize,
+) {
+	let render = |row: &ParsedCompactDiffLine<'_>| format!("{}:{}", row.line_number, row.content);
+	if run.len() <= edge_lines * 2 + 1 {
+		output.extend(run.iter().map(render));
+	} else {
+		output.extend(run[..edge_lines].iter().map(render));
+		append_preview_line(output, PREVIEW_ELISION_MARKER);
+		output.extend(run[run.len() - edge_lines..].iter().map(render));
 	}
 }
 
 /// Build a compact current-file preview from numbered diff rows.
 pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> CompactDiffPreview {
-	let lines = if diff.is_empty() {
-		Vec::new()
-	} else {
-		diff.split('\n').collect::<Vec<_>>()
-	};
+	build_edit_preview(diff, options, None)
+}
+
+/// Only omit context the reader already has at its current line number.
+pub(crate) fn build_edit_preview(
+	diff: &str,
+	options: &CompactDiffOptions,
+	known: Option<&BTreeSet<u32>>,
+) -> CompactDiffPreview {
 	let added_run_context = options
 		.max_added_run_context
 		.or(options.max_unchanged_run)
@@ -757,8 +706,9 @@ pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> C
 	let mut removed_lines = 0_usize;
 	let mut formatted = Vec::new();
 	let mut added_run = Vec::new();
+	let mut last_omitted = None;
 
-	for line in lines {
+	for line in diff.split('\n') {
 		let Some(parsed) = parse_compact_diff_line(line) else {
 			append_added_run(&mut formatted, &added_run, added_run_context);
 			added_run.clear();
@@ -768,7 +718,7 @@ pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> C
 		match parsed.kind {
 			DiffPrefix::Added => {
 				added_lines += 1;
-				added_run.push(format!("{}:{}", parsed.line_number, parsed.content));
+				added_run.push(parsed);
 			},
 			DiffPrefix::Removed => {
 				append_added_run(&mut formatted, &added_run, added_run_context);
@@ -778,10 +728,19 @@ pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> C
 			DiffPrefix::Context => {
 				append_added_run(&mut formatted, &added_run, added_run_context);
 				added_run.clear();
+				if added_lines == removed_lines
+					&& let Some(known) = known
+					&& let Ok(number) = u32::try_from(parsed.line_number)
+					&& known.contains(&number)
+				{
+					last_omitted = Some(parsed);
+					append_preview_line(&mut formatted, PREVIEW_ELISION_MARKER);
+					continue;
+				}
 				let new_line_number = parsed.line_number
 					+ i64::try_from(added_lines).unwrap_or(i64::MAX)
 					- i64::try_from(removed_lines).unwrap_or(i64::MAX);
-				append_preview_line(&mut formatted, &format!("{new_line_number}:{}", parsed.content));
+				formatted.push(format!("{new_line_number}:{}", parsed.content));
 			},
 		}
 	}
@@ -791,6 +750,13 @@ pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> C
 		.is_some_and(|line| line == PREVIEW_ELISION_MARKER)
 	{
 		formatted.pop();
+	}
+	// A tail cut has no shifted context to show the new end of the file.
+	if formatted.is_empty()
+		&& removed_lines > 0
+		&& let Some(row) = last_omitted
+	{
+		formatted.push(format!("{}:{}", row.line_number, row.content));
 	}
 	CompactDiffPreview { preview: formatted.join("\n"), added_lines, removed_lines }
 }
@@ -1292,6 +1258,15 @@ mod tests {
 
 	fn source(path: &str) -> BlockContextSource<'_> {
 		BlockContextSource { path: Some(path), lang: None, streaming: false }
+	}
+
+	#[test]
+	fn numbered_windows_do_not_repeat_shifted_context() {
+		let source = BlockContextSource { streaming: true, ..Default::default() };
+		let diff = LineDiff::new("a\nb\nc\nd\ne", "α\na\nb\nc\nδ\ne");
+		let visible = diff.numbered(Some(2), &source);
+		assert_eq!(visible.diff, "+1|α\n 1|a\n 2|b\n 3|c\n-4|d\n+5|δ\n 5|e");
+		assert_eq!(diff.numbered(Some(0), &source).diff, "+1|α\n-4|d\n+5|δ");
 	}
 
 	#[test]

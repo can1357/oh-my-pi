@@ -7,7 +7,7 @@
 /// <reference types="./bun-imports.d.ts" />
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { diffLines, EditStore, hashlineCountOps, hashlineFormatHeader } from "@oh-my-pi/pi-natives";
+import { diffLines, hashlineCountOps } from "@oh-my-pi/pi-natives";
 import type { AgentMessage, ResolvedThinkingLevel, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatSessionDumpText, RpcClient } from "@oh-my-pi/pi-coding-agent";
@@ -21,6 +21,7 @@ import {
 } from "@oh-my-pi/typescript-edit-benchmark/in-process-client";
 import { BENCH_SETTINGS, benchSettingsYaml } from "../../src/bench-settings";
 import { conversationDumpRelativePath } from "./dump-path";
+import { guidedHashlinePatch } from "./guided-hashline";
 import benchmarkRetryPrompt from "./prompts/benchmark-retry.md" with { type: "text" };
 import benchmarkSystemPrompt from "./prompts/benchmark-system.md" with { type: "text" };
 import benchmarkTaskPrompt from "./prompts/benchmark-task.md" with { type: "text" };
@@ -541,88 +542,6 @@ async function evaluateMutationIntent(
 	};
 }
 
-/**
- * Build a textual hashline patch (with `¶path#tag` section header) that
- * transforms `actual` into `expected`. Returns null when no changes are
- * needed or the diff isn't expressible as straight insert/replace/delete ops.
- */
-function buildGuidedHashlinePatch(file: string, actual: string, expected: string): string | null {
-	const changes = diffLines(actual, expected);
-	const actualLines = actual.split("\n");
-	// File-trailing newline produces a phantom empty last entry that is not a
-	// real line; the hashline grammar's line numbers count real lines only.
-	const fileLineCount =
-		actualLines.length > 0 && actualLines[actualLines.length - 1] === ""
-			? actualLines.length - 1
-			: actualLines.length;
-
-	const ops: string[] = [];
-	let line = 1;
-	let pendingStart = 1;
-	let pendingRemoved = 0;
-	let pendingAdded: string[] = [];
-
-	const formatPayload = (body: string[]): string => (body.length === 0 ? "" : `\n${body.join("\n")}`);
-
-	const flush = () => {
-		if (pendingRemoved === 0 && pendingAdded.length === 0) return;
-
-		if (pendingRemoved === 0) {
-			// Pure insertion at `pendingStart` (line numbers are 1-indexed and
-			// refer to the pre-edit file).
-			if (pendingAdded.length === 0) return;
-			if (pendingStart <= 1) {
-				ops.push(`BOF↓${formatPayload(pendingAdded)}`);
-			} else if (pendingStart > fileLineCount) {
-				ops.push(`EOF↓${formatPayload(pendingAdded)}`);
-			} else {
-				// Insert above `pendingStart` so the new content lands at that line.
-				ops.push(`${pendingStart}↑${formatPayload(pendingAdded)}`);
-			}
-		} else {
-			const startLine = pendingStart;
-			const endLine = pendingStart + pendingRemoved - 1;
-			const anchor = startLine === endLine ? `${startLine}` : `${startLine}-${endLine}`;
-			if (pendingAdded.length === 0) {
-				ops.push(`${anchor}!`);
-			} else {
-				ops.push(`${anchor}:${formatPayload(pendingAdded)}`);
-			}
-		}
-
-		pendingRemoved = 0;
-		pendingAdded = [];
-	};
-
-	for (const change of changes) {
-		const lines = splitLines(change.value);
-		if (!change.added && !change.removed) {
-			flush();
-			line += lines.length;
-			pendingStart = line;
-			continue;
-		}
-		if (pendingRemoved === 0 && pendingAdded.length === 0) {
-			pendingStart = line;
-		}
-		if (change.removed) {
-			pendingRemoved += lines.length;
-			line += lines.length;
-		}
-		if (change.added) {
-			pendingAdded.push(...lines);
-		}
-	}
-	flush();
-
-	if (ops.length === 0) return null;
-	const normalizedActual = actual.replace(/\r\n?/g, "\n");
-	const snapshots = new EditStore();
-	const tag = snapshots.recordSnapshot(file, normalizedActual);
-	const header = hashlineFormatHeader(file, tag);
-	return `${header}\n${ops.join("\n")}`;
-}
-
 async function buildGuidedContext(
 	task: EditTask,
 	cwd: string,
@@ -645,14 +564,9 @@ async function buildGuidedContext(
 		.catch(() => null);
 	if (actual === null || expected === null) return null;
 
-	const patch = buildGuidedHashlinePatch(file, actual, expected);
-	if (patch === null) return null;
-	// Rough complexity guard: too many ops or too long → skip guidance.
-	const opCount = patch.split("\n").filter(l => /[↑↓→]/.test(l)).length;
-	if (opCount === 0 || opCount > 25) return null;
-
-	const args = { path: file, input: patch };
-	const argsText = JSON.stringify(args, null, 2);
+	const patch = guidedHashlinePatch(file, actual, expected);
+	if (!patch || patch.placements.length > 25) return null;
+	const argsText = JSON.stringify({ input: `*** Begin Patch\n${patch.input}\n*** End Patch` });
 	if (argsText.length > 20_000) return null;
 	const metaParts: string[] = [];
 	if (typeof task.metadata?.lineNumber === "number") metaParts.push(`Line: ${task.metadata.lineNumber}`);

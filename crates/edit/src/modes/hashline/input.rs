@@ -14,6 +14,7 @@ use super::{
 		json_quote,
 	},
 	parser::{ParseFailure, is_unified_hunk_header, parse_section_body},
+	substitute,
 	tokenizer::{Token, Tokenizer, header_path_has_orphan_bracket},
 	types::{Cursor, Edit, FileOp, PasteTarget},
 };
@@ -260,7 +261,7 @@ pub fn contains_recognizable_hashline_operations(input: &str) -> bool {
 	let tokenizer = Tokenizer::new();
 	input
 		.lines()
-		.any(|line| tokenizer.is_op(line.trim_end_matches('\r')))
+		.any(|line| substitute::is_header(line) || tokenizer.is_op(line.trim_end_matches('\r')))
 }
 
 /// Path of the first section header, for input whose headers carry no ops
@@ -508,8 +509,18 @@ fn merge_same_path_sections(sections: Vec<RawSection>) -> Result<Vec<RawSection>
 	let mut positions = HashMap::<String, usize>::new();
 	let mut previous: Option<String> = None;
 	for section in sections {
+		let exact = substitute::starts_section(&section.diff);
+		if !exact && section.diff.lines().any(substitute::is_header) {
+			return Err(EditError::parse("SUB cannot follow numbered operations in one section."));
+		}
+		if exact && (section.file_hash.is_some() || section.placeholder) {
+			return Err(EditError::parse("Use a plain [path] for SUB, not a snapshot tag."));
+		}
 		if let Some(&index) = positions.get(&section.path) {
 			let existing = &mut result[index];
+			if exact || substitute::starts_section(&existing.diff) {
+				return Err(EditError::parse("Group all SUB operations for a file under one [path]."));
+			}
 			if let (Some(first), Some(second)) = (&existing.file_hash, &section.file_hash)
 				&& first != second
 			{

@@ -14,10 +14,13 @@ describe("resolveEditToolDescription", () => {
 		expect(compact).toContain("MV DEST");
 	});
 
-	test("keeps the full prompt for models without the compact policy", () => {
+	test("keeps the native full example for freeform tools after rendering a JSON example", () => {
 		const full = resolveEditToolDescription("hashline", undefined);
 		expect(full).toBe(editDescription("hashline").trimEnd());
-		expect(resolveEditToolDescription("hashline", { editPromptVariant: "full" })).toBe(full);
+		const json = resolveEditToolDescription("hashline", { editPromptVariant: "full" });
+		expect(json).not.toContain("*** Begin Patch");
+		expect(json).not.toContain("*** End Patch");
+		expect(resolveEditToolDescription("hashline", { applyPatchToolType: "freeform" })).toBe(full);
 	});
 
 	test("falls back to the full prompt for modes without a compact variant", () => {

@@ -14,6 +14,7 @@ pub mod patcher;
 pub mod prefixes;
 pub mod preview;
 pub mod recovery;
+mod substitute;
 pub mod syntax;
 pub mod tokenizer;
 pub mod types;

@@ -175,7 +175,7 @@ const JSON_LIST: &str = "{\n  \"a\": [\n    \"x\",\n    \"y\"\n  ]\n}\n";
 fn names_the_trailing_comma_that_keeps_a_one_row_replacement_from_parsing() {
 	for body in [&["    \"z\","][..], &["    \"z\",  ", ""]] {
 		let error = rejection(JSON_LIST, &replacement(4, 4, body, 1), "x.json");
-		assert!(error.contains("`PUT 4.=4:` rejected"), "{error}");
+		assert!(error.contains("`PUT 4:` rejected"), "{error}");
 		assert!(error.contains("ends with a comma"), "{error}");
 		assert!(!error.contains("body indentation"), "{error}");
 	}
@@ -191,7 +191,7 @@ fn keeps_the_placement_rejection_when_dropping_the_comma_does_not_parse() {
 	];
 	for (file, row) in cases {
 		let error = rejection(file, &replacement(4, 4, &[row], 1), "x.json");
-		assert!(error.contains("`PUT 4.=4:` rejected"), "{error}");
+		assert!(error.contains("`PUT 4:` rejected"), "{error}");
 		assert!(error.contains("body indentation does not establish"), "{error}");
 	}
 }
@@ -768,6 +768,35 @@ fn named_register_gap_paste_warns_and_does_nothing_when_empty() {
 		.unwrap();
 	assert!(resolved.is_empty());
 	assert!(warnings[0].starts_with("line 4: `@missing` was empty"));
+}
+
+#[test]
+fn out_of_range_paste_uses_the_shortest_numeric_locator() {
+	for (end, expected) in [(2, "`PUT 2 @clip`"), (3, "`PUT 2.=3 @clip`")] {
+		let paste = Edit::Paste {
+			at:          PasteTarget::Span {
+				range: ParsedRange { start: Anchor { line: 2 }, end: Anchor { line: end } },
+			},
+			register:    Some("clip".into()),
+			line_num:    1,
+			index:       0,
+			block_start: None,
+		};
+		let mut clipboard = Clipboard {
+			named: Some(HashMap::from([("clip".to_owned(), vec!["new".to_owned()])])),
+			..Clipboard::default()
+		};
+		let error = resolve_clipboard_edits(
+			&[paste],
+			&["one"],
+			&mut clipboard,
+			EmptyPaste::Throw,
+			&mut |_| {},
+		)
+		.unwrap_err();
+		assert_eq!(error.kind(), "out_of_range");
+		assert!(error.to_string().contains(expected), "{error}");
+	}
 }
 
 #[test]

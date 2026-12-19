@@ -188,6 +188,8 @@ export function editDescriptionCompact(mode: EditMode): string | undefined {
 	}
 }
 
+const hashlineFunctionPrompts: Partial<Record<"full" | "compact", string>> = {};
+
 /**
  * Tool description for `mode`, at the density the model's catalog policy
  * selects (`edit-prompt-variant`). Models without the compact variant — or
@@ -196,8 +198,18 @@ export function editDescriptionCompact(mode: EditMode): string | undefined {
  */
 export function resolveEditToolDescription(
 	mode: EditMode,
-	model: Pick<Model, "editPromptVariant"> | undefined,
+	model: Pick<Model, "editPromptVariant" | "applyPatchToolType"> | undefined,
 ): string {
+	// Only freeform tools require the Lark envelope. Keep it when the transport is unknown.
+	if (mode === "hashline" && model && model.applyPatchToolType !== "freeform") {
+		const variant = model.editPromptVariant ?? "full";
+		const cached = hashlineFunctionPrompts[variant];
+		if (cached !== undefined) return cached;
+		const source = variant === "compact" ? hashlineCompactPrompt : editDescription(mode);
+		const description = prompt.render(source.replace(/^\*\*\* (?:Begin|End) Patch\r?\n/gm, ""));
+		hashlineFunctionPrompts[variant] = description;
+		return description;
+	}
 	const source =
 		model?.editPromptVariant === "compact"
 			? (editDescriptionCompact(mode) ?? editDescription(mode))

@@ -6,7 +6,8 @@ use omp_edit::modes::hashline::{
 		format_replace_header, split_addressable_file_lines,
 	},
 	input::{Patch, SplitOptions, contains_recognizable_hashline_operations},
-	mismatch::{MismatchDetails, format_mismatch_message},
+	messages::unseen_lines_message,
+	mismatch::{MismatchDetails, format_mismatch_message, mismatch_context_lines, mismatch_error},
 	parser::{AbsoluteRangeOp, ParseFailure, parse_patch, parse_patch_streaming},
 	prefixes::{
 		hashline_parse_text, is_read_metadata_line, is_read_truncation_notice,
@@ -25,6 +26,8 @@ fn formats_hashline_v4_rows_and_headers() {
 	assert_eq!(format_hashline_header("src/a.ts", "1A2B"), "[src/a.ts#1A2B]");
 	assert_eq!(format_replace_header(5, 9), "PUT 5.=9:");
 	assert_eq!(format_cut_header(5, 9), "CUT 5.=9");
+	assert_eq!(format_replace_header(5, 5), "PUT 5:");
+	assert_eq!(format_cut_header(5, 5), "CUT 5");
 	assert_eq!(format_numbered_line(7, "hello"), "7:hello");
 	assert_eq!(format_numbered_lines("a\nb\n", 4), "4:a\n5:b\n6:");
 	assert_eq!(split_addressable_file_lines("a\nb\n"), vec!["a", "b"]);
@@ -784,6 +787,9 @@ fn mismatch_messages_distinguish_stale_and_unrecognized_hashes() {
 		tag_origin_paths:   Vec::new(),
 	};
 	let message = format_mismatch_message(&stale);
+	let rejection = mismatch_error(&stale);
+	assert_eq!(rejection.kind(), "stale_tag");
+	assert_eq!(rejection.to_string(), message);
 	assert!(message.contains("Edit rejected for a.ts: file changed between read and edit."));
 	assert!(message.contains("*2:two"));
 	let unknown = MismatchDetails { hash_recognized: false, ..stale };
@@ -806,12 +812,24 @@ fn mismatch_messages_distinguish_stale_and_unrecognized_hashes() {
 		anchors_relocated:  false,
 		tag_origin_paths:   vec!["/build/x/wt/crates/a/mcp.rs".into()],
 	};
+	assert_eq!(mismatch_error(&known_elsewhere).kind(), "other_file_tag");
 	let message = format_mismatch_message(&known_elsewhere);
 	assert!(message.contains("hash #1A2B is not from this session"));
 	assert!(
 		message.contains("Hash #1A2B was issued in this session for /build/x/wt/crates/a/mcp.rs.")
 	);
 	assert!(message.contains("#3C4D"));
+}
+
+#[test]
+fn mismatch_windows_include_estimates_but_partial_reveals_still_require_a_read() {
+	let rows = mismatch_context_lines(&[1], &[(3, 9), (4, 10)], 10);
+	assert_eq!(rows.into_iter().collect::<Vec<_>>(), [1, 2, 3, 7, 8, 9, 10]);
+	let preview = ["*1:first".to_owned()];
+	let message = unseen_lines_message("a.txt", &[1, 9], "AB12", &preview, Some(1), true);
+	assert!(message.contains("*1:first"));
+	assert!(message.contains("Read `a.txt:1,9:raw`"));
+	assert!(!message.contains("resend"));
 }
 
 /// Rows at the numbers the edit wrote (an unknown tag, or one whose version

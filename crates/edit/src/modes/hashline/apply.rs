@@ -109,8 +109,8 @@ fn with_index(edit: &Edit, index: u32) -> Edit {
 }
 
 /// The empty row a trailing newline leaves after the last line.
-fn phantom_line(lines: &[&str]) -> Option<u32> {
-	(lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty()))
+pub(super) fn phantom_line(lines: &[impl AsRef<str>]) -> Option<u32> {
+	(lines.len() > 1 && lines.last().is_some_and(|line| line.as_ref().is_empty()))
 		.then_some(lines.len() as u32)
 }
 

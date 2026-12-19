@@ -10,6 +10,18 @@ their live progress, scores, token usage, costs, and traces.
 bun run serve --port 4700
 ```
 
+## Offline Hashline token replay
+
+With a locally built native addon, run `bun adapters/edit/hashline-tokens.ts` from this package. It uses `read` and `edit` on temporary copies of the bundled TypeScript fixtures, checks the resulting bytes, and counts the two JSON calls and their model-visible replies. Tool description counts are per request, not part of the totals. No model requests, reasoning tokens, provider framing or cache discounts are included.
+
+By default the read spans the first through last change with three lines of margin. `--ranges` requests separate windows around disjoint hunks. `--long-form` emits `N.=N` instead of `N` for single lines. The expected files supply the locations and replacements: this measures representation cost, not model accuracy.
+
+To check full-diff parity, run the same script with each native addon, saving stdout as `base.json` and `candidate.json`. `diffSha256` maps each task and file to the SHA-256 of `result.details.diff`, not the compact reply. The replay fails on missing diffs. Compare all keys and digests with:
+
+```bash
+jq -es '.[0].diffSha256 as $base | ($base | length) > 0 and $base == .[1].diffSha256' base.json candidate.json
+```
+
 ## How Harbor runs execute
 
 1. **Local omp, not npm.** By default the runner bind-mounts the repo

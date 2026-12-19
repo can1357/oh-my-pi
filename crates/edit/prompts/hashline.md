@@ -1,31 +1,12 @@
-Hashline patches existing files; new files: `write`. Each file: `[PATH#TAG]`, `TAG` required 4-hex snapshot from latest `read`/`grep`. Numbers: original `LINE:TEXT`, never hunk-shifted.
+Quoted old and new (not just desired output)? Use edit FIRST, even for multiple changes. [path] then SUB per original change. Minimize each -/+ pair: use only the changing substring plus enough to match once in file or per listed line (SUB 2,9). SUB *N only to replace all N copies. -/+ each old/new row. Preserve literal backslashes: JSON "\\u1234" matches source "\u1234".
 
-<ops>
-`PUT N.=M:` replace inclusive N–M with `+` body (`N.=N` for one line); `PUT N*:` replace block N.
-`PUT <N:`/`PUT >N:` insert before/after N (`<1` head, `>$` tail). `PUT >N*:` insert after block N at sibling depth; inside, use `PUT >M:` at closer.
-`CUT N.=M`/`CUT N*` delete and capture, optionally as `@name`.
-`PUT <N @name`/`PUT >N @name` paste at gap (omit name for anonymous CUT); `PUT N.=M @name`/`PUT N* @name` paste over range/block (name REQUIRED). Register pastes have NO body; named registers persist across calls.
-`REM` delete file; `MV DEST` rename after prior edits (quote spaced paths).
-</ops>
-
-<rules>
-- `:` ops only: body rows `+TEXT` verbatim incl. indent; lone `+` blank. Literal `- item`/`+ item` → `+- item`/`++ item`. NEVER `-`/bare context. Body length independent of range; delete with CUT, not empty PUT.
-- Touch displayed changed lines only; `…`, `..`, collapsed `N-M:` and out-of-window lines UNSEEN. Re-read first. Tight ranges: split nonadjacent changes; NEVER include keepers or start/end mid-expression/block. Pure addition uses gap PUT.
-- `*` requires multi-line opener, NEVER closer/last/inner statement; use range/gap for one statement. Anchor first decorator/attribute/doc-comment to include it; standalone comments need explicit range.
-- Markdown heading blocks run through deeper headings until next same/higher; after section `PUT >N*:`, end body with blank line.
-- NEVER restyle unrelated code. After EVERY edit tag/numbers change: use edit response or fresh `read`; stale tag/surprise → STOP, re-read.
-</rules>
-
-<example>
+```text
+*** Begin Patch
+[f.ts]
+SUB *2
+-x.value++
++x.value--
+*** End Patch
 ```
-[greet.py#A1B2]
-PUT 1*:
-+@cache
-+def greet(name):
-+    print(name)
-[PLAN.md#3C4D]
-PUT >2:
-+- task
-```
-Cross-file move: `CUT 1* @fn` in source, then `PUT <1 @fn` in destination section.
-</example>
+
+Before any structural edit (including removing wrappers): one numbered read :N+40 per hinted region. No :raw. Grep only unknown unquoted locations. Copy [path#TAG]. Never use -old rows here. PUT N: replace (+TEXT rows, + blank); CUT N delete. N.=M inclusive; N* block opener incl. decorators/docs. PUT <N: before, >N: after, >N*: after block, >$: append. Move: check for a blank before the source. If orphaned CUT it separately, then CUT 3.=5 @x and PUT <7 @x (no body/colon). REM delete, MV DEST last. Batch disjoint original lines. Read unseen rows; write creates.

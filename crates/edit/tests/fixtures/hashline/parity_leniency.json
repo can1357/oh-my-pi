@@ -52,7 +52,7 @@
 			"parse": [
 				{
 					"input": "2\n+B",
-					"error": "Error: line 1: hunk headers need a verb and both endpoints. Use `PUT 2.=2:` to replace, or `CUT 2.=2` to delete."
+					"error": "Error: line 1: hunk headers need a verb. Use `PUT 2:` to replace or `CUT 2` to delete."
 				}
 			]
 		},
@@ -268,7 +268,7 @@
 					"expect": {
 						"editCount": 4,
 						"warnings": [
-							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N.=N:` replacements. Use explicit `PUT` headers for reliable edits."
+							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N:` replacements. Use explicit `PUT` headers for reliable edits."
 						]
 					}
 				},
@@ -277,7 +277,7 @@
 					"expect": {
 						"editCount": 4,
 						"warnings": [
-							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N.=N:` replacements. Use explicit `PUT` headers for reliable edits."
+							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N:` replacements. Use explicit `PUT` headers for reliable edits."
 						]
 					}
 				}
@@ -306,11 +306,11 @@
 			"parse": [
 				{
 					"input": "2:B\n4:first\n4:second",
-					"error": "Error: line 3: two or more pasted `4:TEXT` read-output rows name line 4. Such rows are recovered as single-line `PUT 4.=4:` replacements, so repeating a number would keep only the last row and drop the rest. Write the hunk explicitly: one `PUT 4.=M:` header covering exactly the lines that change, followed by `+TEXT` body rows holding their complete final content."
+					"error": "Error: line 3: two or more pasted `4:TEXT` read-output rows name line 4. Such rows are recovered as single-line `PUT 4:` replacements, so repeating a number would keep only the last row and drop the rest. Write the hunk explicitly: one `PUT 4.=M:` header covering exactly the lines that change, followed by `+TEXT` body rows holding their complete final content."
 				},
 				{
 					"input": "2:B\n4:first\n4:second",
-					"error": "Error: line 3: two or more pasted `4:TEXT` read-output rows name line 4. Such rows are recovered as single-line `PUT 4.=4:` replacements, so repeating a number would keep only the last row and drop the rest. Write the hunk explicitly: one `PUT 4.=M:` header covering exactly the lines that change, followed by `+TEXT` body rows holding their complete final content."
+					"error": "Error: line 3: two or more pasted `4:TEXT` read-output rows name line 4. Such rows are recovered as single-line `PUT 4:` replacements, so repeating a number would keep only the last row and drop the rest. Write the hunk explicitly: one `PUT 4.=M:` header covering exactly the lines that change, followed by `+TEXT` body rows holding their complete final content."
 				}
 			]
 		},
@@ -370,7 +370,7 @@
 					"expect": {
 						"editCount": 4,
 						"warnings": [
-							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N.=N:` replacements. Use explicit `PUT` headers for reliable edits.",
+							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N:` replacements. Use explicit `PUT` headers for reliable edits.",
 							"Ignored copied read-output elision row(s). Re-read elided ranges before editing them."
 						]
 					}
@@ -419,7 +419,7 @@
 					"expect": {
 						"editCount": 2,
 						"warnings": [
-							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N.=N:` replacements. Use explicit `PUT` headers for reliable edits.",
+							"Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N:` replacements. Use explicit `PUT` headers for reliable edits.",
 							"Multiple hunks targeted the same exact range; kept only the last. Issue one `PUT` or `CUT` hunk per range."
 						]
 					}

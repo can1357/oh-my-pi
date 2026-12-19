@@ -1,10 +1,10 @@
 start: begin_patch file_patch+
 begin_patch: "*** Begin Patch" LF
 
-file_patch: file_header hunk+
-file_header: "[" filename "#" file_hash "]" LF
-file_hash: /[0-9A-F]{4}/
-filename: /[^#\r\n]+/
+file_patch: file_header hunk+ | /\[[^#\r\n]+\]/ LF substitution+
+substitution: "SUB" (" " LID ("," LID)* | " *" LID)? LF (/\-[^\r\n]*/ LF)+ body+
+file_header: /\[[^\r\n]+#[0-9A-F]{4}\]/ LF
+filename: /[^\r\n]+/
 
 hunk: put_hunk | cut_hunk | rem_hunk | mv_hunk
 put_hunk: "PUT " put_locator ":" LF body+
@@ -19,8 +19,8 @@ cut_locator: range | LID "*"
 gap_locator: "<" LID | ">" LID | ">" LID "*" | ">$"
 register: " @" /[A-Za-z0-9_-]+/
 
-range: LID ".=" LID
+range: LID (".=" LID)?
 LID: /[1-9]\d*/
-body: "+" /(.*)/ LF
+body: /\+[^\r\n]*/ LF
 
 %import common.LF

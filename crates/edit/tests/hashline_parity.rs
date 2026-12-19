@@ -1165,7 +1165,8 @@ async fn edit_results_register_displayed_lines_as_snapshot_provenance() {
 		.apply_json(&json!({ "input": format!("[a.txt#{edited_tag}]\nPUT 2.=2:\n+line2") }), &writer)
 		.await
 		.expect("reverts through the edited snapshot");
-	assert!(reverted.text.contains("3:line3"), "revert result displays line 3: {}", reverted.text);
+	assert!(reverted.text.contains("2:line2"), "{}", reverted.text);
+	assert!(!reverted.text.contains("3:line3"), "{}", reverted.text);
 
 	workspace
 		.apply_json(
@@ -1173,7 +1174,7 @@ async fn edit_results_register_displayed_lines_as_snapshot_provenance() {
 			&writer,
 		)
 		.await
-		.expect("applies an edit anchored to a line the revert result displayed");
+		.expect("the first reply showed line 3 and the revert kept it at the same number");
 	assert_eq!(
 		workspace.read("a.txt").as_deref(),
 		Some(

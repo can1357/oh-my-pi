@@ -735,9 +735,8 @@ fn carried_seen_lines(parent: &str, child: &str, seen: Option<&BTreeSet<u32>>) -
 	let seen = seen.filter(|seen| !seen.is_empty());
 	let old_lines: Vec<&str> = parent.split('\n').collect();
 	let new_lines: Vec<&str> = child.split('\n').collect();
-	let (old_ids, new_ids) = omp_diff::intern(&old_lines, &new_lines);
 	let mut unshifted = Vec::new();
-	if let Some(runs) = omp_diff::myers_diff_within(&old_ids, &new_ids, CARRY_MAX_EDITS) {
+	if let Some(runs) = omp_diff::diff_line_tokens_within(&old_lines, &new_lines, CARRY_MAX_EDITS) {
 		let (mut old_line, mut new_line) = (1_u32, 1_u32);
 		for run in runs {
 			if run.added {
@@ -753,18 +752,18 @@ fn carried_seen_lines(parent: &str, child: &str, seen: Option<&BTreeSet<u32>>) -
 			}
 		}
 	} else {
-		let prefix = old_ids
+		let prefix = old_lines
 			.iter()
-			.zip(&new_ids)
+			.zip(&new_lines)
 			.take_while(|(old, new)| old == new)
 			.count() as u32;
 		unshifted.push(1..prefix + 1);
-		if old_ids.len() == new_ids.len() {
-			let len = old_ids.len() as u32;
-			let suffix = old_ids
+		if old_lines.len() == new_lines.len() {
+			let len = old_lines.len() as u32;
+			let suffix = old_lines
 				.iter()
 				.rev()
-				.zip(new_ids.iter().rev())
+				.zip(new_lines.iter().rev())
 				.take_while(|(old, new)| old == new)
 				.count() as u32;
 			unshifted.push(len - suffix + 1..len + 1);

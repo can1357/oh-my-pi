@@ -7,7 +7,9 @@ use super::{
 		HL_CUT_KEYWORD, HL_FILE_HASH_EXAMPLES, HL_GAP_AFTER, HL_GAP_BEFORE, HL_HEADER_COLON,
 		HL_PAYLOAD_REPLACE, HL_PUT_KEYWORD,
 	},
-	messages::{anchored_context_lines, format_context_rows, json_quote},
+	messages::{
+		anchored_context_lines, format_context_rows, json_quote, retry_context, retry_selector,
+	},
 };
 use crate::{
 	error::{EditError, Rejection},
@@ -15,11 +17,11 @@ use crate::{
 };
 
 /// Context needed to explain a stale or unrecognized snapshot tag.
-pub struct MismatchDetails {
+pub struct MismatchDetails<S = String> {
 	pub path:               Option<String>,
 	pub expected_file_hash: String,
 	pub actual_file_hash:   String,
-	pub file_lines:         Vec<String>,
+	pub file_lines:         Vec<S>,
 	pub anchor_lines:       Vec<u32>,
 	/// `(authored, current)` numbers of anchors an intervening change moved
 	/// untouched; `anchor_lines` already holds the current numbers.
@@ -99,44 +101,69 @@ pub fn validate_line_ref(line: u32, file_lines: &[String]) -> Result<(), EditErr
 
 /// Format the complete model-facing snapshot mismatch diagnostic.
 pub fn format_mismatch_message(details: &MismatchDetails) -> String {
+	render_mismatch(details).0
+}
+
+/// Return the exact rows the reply showed, not an independently reconstructed
+/// window.
+fn render_mismatch(details: &MismatchDetails<impl AsRef<str>>) -> (String, BTreeSet<u32>) {
 	let path = details
 		.path
 		.as_ref()
 		.map_or_default(|path| format!(" for {path}"));
-	let display_lines = mismatch_context_lines(
-		&details.anchor_lines,
+	let mut centers = details.anchor_lines.clone();
+	centers.extend(
 		details
 			.changed_anchors
 			.iter()
-			.chain(&details.removed_anchors),
-		details.file_lines.len(),
+			.chain(&details.removed_anchors)
+			.map(|&(_, near)| near),
 	);
-	let context = format_context_rows(&display_lines, &details.anchor_lines, &details.file_lines);
+	centers.sort_unstable();
+	centers.dedup();
+	let in_bounds = centers.first() != Some(&0)
+		&& centers
+			.last()
+			.is_none_or(|&n| n as usize <= details.file_lines.len());
+	let display_lines = retry_context(&centers, &details.file_lines);
+	let capped = display_lines.is_none() && in_bounds;
+	let display_lines = display_lines.unwrap_or_default();
 	// A tag this session also issued for another file (often the same rows in
 	// a sibling checkout) must not be resent here: that is the wrong-tree
 	// write the unknown-tag reply's origin lines guard against.
-	let offer_resend = !context.is_empty() && details.tag_origin_paths.is_empty();
+	let offer_resend = !display_lines.is_empty() && details.tag_origin_paths.is_empty();
+	let advice = || {
+		if capped
+			&& details.tag_origin_paths.is_empty()
+			&& let Some(path) = &details.path
+		{
+			let tag = &details.actual_file_hash;
+			let selector = retry_selector(path, &format_line_runs(&centers), true);
+			return format!(
+				"The current file hashes to #{tag}. Read `{path}:{selector}` before retrying; verify \
+				 the targets and use current numbers under [{path}#{tag}]."
+			);
+		}
+		current_tag_advice(&details.actual_file_hash, offer_resend)
+	};
 	let mut lines = if details.hash_recognized {
 		let mut lines = vec![
 			format!("Edit rejected{path}: file changed between read and edit."),
-			if details.anchors_relocated {
+			if details.anchors_relocated && !display_lines.is_empty() {
 				format!(
-					"Section is bound to #{}, but the current file hashes to #{}. If a prior edit in \
-					 this session modified this file, copy the [path#newhash] header from that edit's \
-					 response; otherwise re-read the file with `read` to refresh the tag before \
-					 retrying.",
+					"Section is bound to #{}, but the current file hashes to #{}. Verify the current \
+					 rows and adjust anchors before retrying; re-read if unsure.",
 					details.expected_file_hash, details.actual_file_hash
 				)
 			} else {
 				// Unrelocated rows may not be the ones the edit meant, so the
 				// advice is the unknown-tag reply's: check them before resending.
-				current_tag_advice(&details.actual_file_hash, offer_resend)
+				advice()
 			},
 		];
 		if !details.moved_anchors.is_empty() {
 			lines.push(format!(
-				"Lines moved since #{}: {}. The rows below use the current numbers; anchors at the \
-				 old numbers now name other lines.",
+				"Lines moved since #{}: {}. Do not reuse old numbers.",
 				details.expected_file_hash,
 				format_moves(&details.moved_anchors)
 			));
@@ -172,21 +199,18 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 				details.expected_file_hash
 			));
 		}
-		lines.push(current_tag_advice(&details.actual_file_hash, offer_resend));
+		lines.push(advice());
 		lines
 	};
-	if !context.is_empty() {
+	if !display_lines.is_empty() {
 		lines.push(String::new());
-		lines.extend(context);
+		lines.extend(format_context_rows(&display_lines, &details.anchor_lines, &details.file_lines));
 	}
-	lines.join("\n")
+	(lines.join("\n"), display_lines)
 }
 
-/// Rows a stale-tag reply prints: [`MISMATCH_CONTEXT`] around each current
-/// anchor and around each `(authored, nearest row)` estimate of a changed or
-/// removed anchor.
-///
-/// [`MISMATCH_CONTEXT`]: super::messages::MISMATCH_CONTEXT
+/// Candidate context before byte and row limits. Only rendered rows count as
+/// seen.
 pub fn mismatch_context_lines<'a>(
 	anchor_lines: &[u32],
 	estimates: impl IntoIterator<Item = &'a (u32, u32)>,
@@ -257,9 +281,8 @@ fn format_moves(moves: &[(u32, u32)]) -> String {
 fn current_tag_advice(actual_file_hash: &str, offer_resend: bool) -> String {
 	if offer_resend {
 		format!(
-			"The current file hashes to #{actual_file_hash}. If the rows below are the ones you \
-			 mean, resend the edit under #{actual_file_hash}; otherwise re-read the file with `read` \
-			 and copy its [path#tag] header verbatim."
+			"The current file hashes to #{actual_file_hash}. If `*` marks your targets, resend the \
+			 edit under #{actual_file_hash}; otherwise re-read and copy the [path#tag] header."
 		)
 	} else {
 		format!(
@@ -328,6 +351,13 @@ pub fn tag_from_other_file_error(
 
 /// Construct a tag rejection from mismatch details.
 pub fn mismatch_error(details: &MismatchDetails) -> EditError {
+	mismatch_with_rows(details).0
+}
+
+/// Return the rejection and exactly the rows it displayed in one pass.
+pub(super) fn mismatch_with_rows(
+	details: &MismatchDetails<impl AsRef<str>>,
+) -> (EditError, BTreeSet<u32>) {
 	let reason = if details.hash_recognized {
 		Rejection::StaleTag
 	} else if details.expected_file_hash.is_empty() {
@@ -337,5 +367,6 @@ pub fn mismatch_error(details: &MismatchDetails) -> EditError {
 	} else {
 		Rejection::OtherFileTag
 	};
-	EditError::rejected(reason, format_mismatch_message(details))
+	let (message, displayed) = render_mismatch(details);
+	(EditError::rejected(reason, message), displayed)
 }

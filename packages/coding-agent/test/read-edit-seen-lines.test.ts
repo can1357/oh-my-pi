@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { EditTool, resolveEditToolDescription } from "@oh-my-pi/pi-coding-agent/edit";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
@@ -85,6 +85,96 @@ it("read → edit rejects hunks on lines the read elided and applies ones it dis
 	expect(await Bun.file(file).text()).toBe(source);
 	await put(headerOf(output), 7, "        callout_xy=(0.240, 0.258))");
 	expect(await Bun.file(file).text()).toBe(source.replace("0.230", "0.240"));
+});
+
+it("a quoted change does not grant access to distant unshown rows", async () => {
+	const file = await write("names.txt", lineCount(60).join("\n"));
+	const result = await editTool.execute("rename", { input: "[names.txt]\nSUB 2,9\n-line\n+row" });
+	expect(result.isError).not.toBe(true);
+	const reply = textOutput(result);
+	expect(reply).not.toContain("line 50");
+	expect(await put(headerOf(reply), 50, "unseen")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(
+		lineCount(60)
+			.map((s, i) => (i === 1 || i === 8 ? s.replace("line", "row") : s))
+			.join("\n"),
+	);
+});
+
+it("checks the exact count before replacing and credits only displayed lines", async () => {
+	const source = ["old old", ...lineCount(60), "old"].join("\n");
+	const file = await write("count.txt", source);
+	const wrong = await editTool.execute("wrong", { input: "[count.txt]\nSUB *2\n-old\n+new" });
+	expect(wrong.details?.errorKind).toBe("no_match");
+	expect(await Bun.file(file).text()).toBe(source);
+	const result = await editTool.execute("right", { input: "[count.txt]\nSUB *3\n-old\n+new" });
+	expect(result.isError).not.toBe(true);
+	expect(await put(headerOf(textOutput(result)), 30, "unseen")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(source.replaceAll("old", "new"));
+});
+
+it.each(["function", "freeform"] as const)("applies the compact %s example with a real snapshot", async wire => {
+	const description = resolveEditToolDescription("hashline", {
+		editPromptVariant: "compact",
+		applyPatchToolType: wire,
+	});
+	const example = /```text\n([\s\S]*?)\n```/.exec(description)![1];
+	expect(example.startsWith("*** Begin Patch\n")).toBe(wire === "freeform");
+	expect(example.endsWith("\n*** End Patch")).toBe(wire === "freeform");
+	const file = await write("f.ts", "function id(x: number) {\n  return 0;\n}\n");
+	const header = headerOf(await read("f.ts:2"));
+	const result = await editTool.execute("example", { input: example.replace(/\[f\.ts#[A-F0-9]{4}\]/, header) });
+	expect(result.isError).not.toBe(true);
+	expect(await Bun.file(file).text()).toBe("function id(x: number) {\n  return x;\n}\n");
+});
+
+it.each([
+	["terminated", "\n", 50],
+	["unterminated", "", 51],
+] as const)("retries a capped range in a %s file after one raw read", async (_, ending, physicalLines) => {
+	const original = lineCount(physicalLines).join("\n") + ending;
+	const file = await write("tail.txt", original);
+	const op = "PUT 2.=51:\n+done";
+	const rejected = await editTool.execute("first", { input: `[tail.txt]\n${op}` });
+	expect(rejected.isError).toBe(true);
+	const hint = textOutput(rejected);
+	const selector = /Read `([^`]+)`/.exec(hint)?.[1];
+	expect(selector).toBe(`tail.txt:2-${physicalLines}:raw`);
+	const header = /\[tail\.txt#[0-9A-F]{4}\]/.exec(hint)?.[0];
+	const args = { input: `${header}\n${op}` };
+	const blind = await editTool.execute("blind", args);
+	expect(blind.details?.errorKind).toBe("unseen_lines");
+	expect(textOutput(blind)).toContain(`Read \`tail.txt:2-${physicalLines}\``);
+	expect(await Bun.file(file).text()).toBe(original);
+	expect(await read(selector!)).toBe(original.slice("line 1\n".length));
+	const retry = await editTool.execute("retry", args);
+	expect(retry.isError).not.toBe(true);
+	expect(await Bun.file(file).text()).toBe(`line 1\ndone${ending}`);
+});
+
+it("recovers a capped notebook mismatch by reading the suggested cell range", async () => {
+	const source = Array.from({ length: 42 }, (_, i) => `x = ${i + 1}\n`);
+	const notebook = {
+		cells: [{ cell_type: "code", metadata: {}, source, outputs: [], execution_count: null }],
+		metadata: {},
+		nbformat: 4,
+		nbformat_minor: 5,
+	};
+	const original = JSON.stringify(notebook);
+	const file = await write("book.ipynb", original);
+	const op = "PUT 2.=42:\n+x = 0\n";
+	const rejected = await editTool.execute("edit", { input: `[book.ipynb]\n${op}` });
+	expect(rejected.isError).toBe(true);
+	expect(await Bun.file(file).text()).toBe(original);
+	const selector = /Read `([^`]+)`/.exec(textOutput(rejected))?.[1];
+	expect(selector).toBe("book.ipynb:2-42");
+	const rows = await read(selector!);
+	expect(rows).toContain("2:x = 1\n");
+	expect(rows).toContain("42:x = 41\n");
+	const retry = await editTool.execute("retry", { input: `${headerOf(rows)}\n${op}` });
+	expect(retry.isError).not.toBe(true);
+	const saved = (await Bun.file(file).json()) as typeof notebook;
+	expect(saved.cells[0].source).toEqual(["x = 0\n", "x = 42\n"]);
 });
 
 // Regression: grep printed a cross-line match as one row numbered by its first line, so the continuation line

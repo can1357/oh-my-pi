@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Hashline accepts exact `SUB` replacements without a preliminary read. `SUB *N` replaces all occurrences only when exactly N non-overlapping matches exist. `PUT N:` and `CUT N` work with constrained decoding. Shorter tool instructions and replies omit redundant context and point to oversized retry ranges. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+
+### Fixed
+
+- Hashline previews no longer mark lines as read before the model sees them. Retrying a range through the final newline no longer requires reading a nonexistent extra line. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
