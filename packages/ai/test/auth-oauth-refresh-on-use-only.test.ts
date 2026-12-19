@@ -123,7 +123,7 @@ test("a transient refresh failure of a login that refreshes only on use makes on
 	expect(exchanges).toEqual([`${ON_USE}:pooled`]);
 });
 
-test("a usage probe does not refresh a login that refreshes only on use", async () => {
+test("a usage probe of a login that refreshes only on use reports with its unexpired token", async () => {
 	const probed: string[] = [];
 	const usage: UsageProvider = {
 		id: ON_USE,
@@ -133,12 +133,32 @@ test("a usage probe does not refresh a login that refreshes only on use", async 
 		},
 	};
 	const storage = await openStorage({ usageProviderResolver: provider => (provider === ON_USE ? usage : undefined) });
-	await storage.credentials.set(ON_USE, login("pooled", Date.now() - HOUR_MS));
+	await storage.credentials.set(ON_USE, login("pooled", Date.now() + 30_000));
 
 	await storage.usage.reports({ provider: ON_USE });
 
 	expect(exchanges).toEqual([]);
 	expect(probed).toEqual(["stale-pooled"]);
+});
+
+test("a usage probe does not report an expired login that refreshes only on use as rejected", async () => {
+	const probed: string[] = [];
+	const usage: UsageProvider = {
+		id: ON_USE,
+		async fetchUsage(params) {
+			probed.push(params.credential.accessToken ?? "");
+			throw new AIError.ProviderHttpError("unauthorized", 401);
+		},
+	};
+	const storage = await openStorage({ usageProviderResolver: provider => (provider === ON_USE ? usage : undefined) });
+	await storage.credentials.set(ON_USE, login("pooled", Date.now() - HOUR_MS));
+	const [row] = storage.credentials.list(ON_USE);
+
+	await storage.usage.reports({ provider: ON_USE });
+
+	expect(storage.usage.authRejection(ON_USE, row.id)).toBeUndefined();
+	expect(probed).toEqual([]);
+	expect(exchanges).toEqual([]);
 });
 
 test("a health check without a completion probe does not refresh a login that refreshes only on use", async () => {

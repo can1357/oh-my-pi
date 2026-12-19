@@ -384,12 +384,14 @@ export class UsageService implements UsageApi {
 			signal: timeoutSignal,
 		};
 
-		// A usage probe is not a request: a login that refreshes only on use probes with the token it has.
-		if (
+		// A usage probe is not a request: a login that refreshes only on use probes with the token it has,
+		// and an expired token has nothing to report. A 401 for it would read as a revoked account.
+		if (request.credential.type === "oauth" && refreshesOnUseOnly(request.provider)) {
+			if (request.credential.expiresAt !== undefined && request.credential.expiresAt <= Date.now()) return null;
+		} else if (
 			request.credential.type === "oauth" &&
 			request.credential.expiresAt !== undefined &&
-			Date.now() + oauthRefreshSkewMs(request.provider) >= request.credential.expiresAt &&
-			!refreshesOnUseOnly(request.provider)
+			Date.now() + oauthRefreshSkewMs(request.provider) >= request.credential.expiresAt
 		) {
 			const refreshableCredential = buildRefreshableOauthCredential(request.credential);
 			if (refreshableCredential) {
