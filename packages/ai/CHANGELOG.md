@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Upstream HTTP/2 stream failures (`upstream_http2_stream_error`) retry as transient transport errors ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23466](https://github.com/can1357/oh-my-pi/pull/23466) by [@azharpratama](https://github.com/azharpratama)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
