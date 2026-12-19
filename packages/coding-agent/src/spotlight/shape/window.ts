@@ -206,7 +206,7 @@ interface DiffHeader {
 }
 
 const DIFF_METADATA =
-	/^(?:index |(?:dis)?similarity index |(?:new file|deleted file|old|new) mode |(?:rename|copy) (?:from|to) )/;
+	/^(?:index [\da-f]+\.\.[\da-f]+(?: [0-7]{6})?|(?:dis)?similarity index \d{1,3}%|(?:new file|deleted file|old|new) mode [0-7]{6}|(?:rename|copy) (?:from|to) .+)$/;
 
 /** A Git file's paths belong together, even when a previous call showed them but not the change under them. */
 export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (DiffHeader | undefined)[] | undefined {
@@ -219,7 +219,8 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 	for (let i = first; i < lines.length; i++) {
 		if (lines[i].startsWith("diff --git ")) {
 			let end = i;
-			while (DIFF_METADATA.test(lines[end + 1] ?? "")) end++;
+			// At most two modes, similarity, two rename/copy paths and an index line.
+			while (end - i < 6 && DIFF_METADATA.test(lines[end + 1] ?? "")) end++;
 			// Only a pair before the hunk names files. A deletion and addition inside it can also read `---` / `+++`.
 			if (lines[end + 1]?.startsWith("--- ") && lines[end + 2]?.startsWith("+++ ")) end += 2;
 			if (lines[end + 1]?.startsWith("Binary files ")) end++;
@@ -234,8 +235,11 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 				const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
 				if (hunk) remaining = Number(hunk[1] ?? 1) + Number(hunk[2] ?? 1);
 				else header = undefined;
-			} else if (remaining > 0 && (line[0] === "+" || line[0] === "-" || line[0] === " ")) {
-				remaining -= line[0] === " " ? 2 : 1;
+			} else if (remaining > 0 && (line[0] === "+" || line[0] === "-")) {
+				remaining--;
+			} else if (remaining > 0 && (line[0] === " " || line === "")) {
+				// diff.suppressBlankEmpty omits the space on empty context lines.
+				remaining -= 2;
 			} else if (!line.startsWith("\\ ")) {
 				header = undefined;
 			}
