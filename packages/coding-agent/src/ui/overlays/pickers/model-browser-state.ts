@@ -18,6 +18,7 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { planRateAt } from "@oh-my-pi/pi-catalog/models";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { sanitizeText, formatNumber } from "@oh-my-pi/pi-utils";
@@ -41,6 +42,7 @@ import {
 	measuredPerf,
 	modelIdentityKey,
 	modelSearchText,
+	nextPlanRateNote,
 	nextPriceChange,
 	parseProviderScopedQuery,
 	pickerPrice,
@@ -294,6 +296,8 @@ export class ModelBrowserState {
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
+	/** When the earliest dated plan-rate change of a listed model takes effect (the `free` search word follows it). */
+	#nextPlanRateChange = Number.POSITIVE_INFINITY;
 	/** The rows last sent whole as picker `items`, and the ids patched since. */
 	#pickerBase: readonly TspPickerItem[] | undefined;
 	readonly #pickerPatched = new Set<string>();
@@ -327,6 +331,7 @@ export class ModelBrowserState {
 		batch(() => {
 			const key = this.selected()?.selector;
 			this.#items.set(this.#withSeparator(items));
+			this.#trackPlanRateClock();
 			this.#refilter(key);
 			this.onSelectionChange?.(this.selected());
 			if (key) this.selectSelector(key);
@@ -427,11 +432,13 @@ export class ModelBrowserState {
 
 	/** The rows the list shows now, rule included. */
 	get visible(): readonly BrowserRow[] {
+		this.#syncPlanRateClock();
 		return this.#visible();
 	}
 
 	/** The selected model; undefined when the list is empty. */
 	selected(): ModelBrowserItem | undefined {
+		this.#syncPlanRateClock();
 		const row = this.#visible()[this.#selected()];
 		return row && !isSeparator(row) ? row : undefined;
 	}
@@ -660,6 +667,8 @@ export class ModelBrowserState {
 		} else if (model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
 			facts.push(`~${formatTps(model.tps)}`);
 		}
+		const planRateNote = nextPlanRateNote(model);
+		if (planRateNote) facts.push(planRateNote);
 		if (options.description) {
 			const description = flatDescription(model.description);
 			if (description) facts.push(description);
@@ -704,6 +713,7 @@ export class ModelBrowserState {
 
 	/** The terminal snapshot; `symbol` resolves the theme's glyphs. */
 	view(symbol: (key: string) => string = glyph): ModelBrowserView {
+		this.#syncPlanRateClock();
 		const rows = this.#visible();
 		const max = this.#maxVisible();
 		const start = this.#start();
@@ -912,6 +922,7 @@ export class ModelBrowserState {
 		hits: Record<string, [number, number][]> | undefined;
 		count: number;
 	} {
+		this.#syncPlanRateClock();
 		const visible = this.#visible();
 		const query = this.query.trim();
 		const split = visible.findIndex(isSeparator);
@@ -996,6 +1007,36 @@ export class ModelBrowserState {
 			...idHits.map(([start, end]): [number, number] => [start + offset, end + offset]),
 		];
 		return ranges.length > 0 ? ranges : undefined;
+	}
+
+	/** Note the earliest upcoming dated plan-rate change across every listed model, shown or not. */
+	#trackPlanRateClock(): void {
+		const now = Date.now();
+		let next = Number.POSITIVE_INFINITY;
+		for (const row of this.#items.peek()) {
+			if (isSeparator(row)) continue;
+			const at = planRateAt(row.model, now)?.next?.at;
+			if (at !== undefined && at < next) next = at;
+		}
+		this.#nextPlanRateChange = next;
+	}
+
+	/**
+	 * A dated plan-rate change took effect since the query was ranked: re-rank, so
+	 * the `free` search word follows the rate in force (the selection stays on its
+	 * model when still listed).
+	 */
+	#syncPlanRateClock(): void {
+		if (this.#nextPlanRateChange === Number.POSITIVE_INFINITY || Date.now() < this.#nextPlanRateChange) return;
+		this.#trackPlanRateClock();
+		// The ranker memoizes `provider/model` haystacks, `free` word included.
+		this.#ranker = undefined;
+		if (!this.query.trim()) return;
+		batch(() => {
+			const row = this.#visible.peek()[this.#selected.peek()];
+			this.#refilter(row && !isSeparator(row) ? row.selector : undefined);
+			this.#clampWindow();
+		});
 	}
 
 	#syncAffinity(): void {
