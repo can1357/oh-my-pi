@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` now auto-retry instead of ending the turn ([#23444](https://github.com/can1357/oh-my-pi/issues/23444)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

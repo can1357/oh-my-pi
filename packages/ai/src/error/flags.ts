@@ -1383,13 +1383,14 @@ export function isTransientStreamParseError(error: unknown): boolean {
  *
  * Distinct from {@link STREAM_PARSE_TRUNCATION_PATTERN} (mid-body JSON
  * truncation) — these name the transport itself dropping (proxy/gateway closing
- * the SSE stream, socket dying before the TLS handshake completes). The wording
- * is the statusless twin of a `408 stream disconnected`, which the status path
- * already retries; an identical replay recovers it, so callers under a
- * non-terminal status treat it as transient (#11805).
+ * the SSE stream, a relay's upstream HTTP/2 stream failing, socket dying before
+ * the TLS handshake completes). The wording is the statusless twin of a
+ * `408 stream disconnected`, which the status path already retries; an
+ * identical replay recovers it, so callers under a non-terminal status treat it
+ * as transient (#11805, #23444).
  */
 const STREAM_DROP_PATTERN =
-	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|stream (?:was )?interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|socket disconnected before secure tls connection/i;
+	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|stream (?:was )?interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|socket disconnected before secure tls connection|\bupstream_http2_stream_error\b|upstream http\/2 stream failed/i;
 
 /**
  * Transport stream-drop diagnostic (see {@link STREAM_DROP_PATTERN}). Unlike
