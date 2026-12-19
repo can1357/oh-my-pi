@@ -1405,7 +1405,7 @@ fn tie(ctx: &mut Ctx<'_, '_>, ts: &Ts<'_>, asgs: &[Asg]) -> R {
 	};
 	let svalue: Option<&[u8]> = match &s.value {
 		AsgVal::Scalar(v) => Some(v),
-		_ => oldval.as_deref().map(|v| v.as_slice()),
+		_ => oldval.as_deref().map(Vec::as_slice),
 	};
 	let avalue = match &a.value {
 		AsgVal::Array { elems, kv } => Some((elems.clone(), *kv)),
