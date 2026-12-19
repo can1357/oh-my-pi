@@ -113,6 +113,7 @@ import "./discovery";
 import { LiveImageUrlService } from "./blob-broker/live-service";
 import { resolveProviderFileCredential } from "./blob-broker/provider-file-credential";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
+import { isGeminiFilesUploadEnabled } from "./blob-broker/settings";
 import { initializeWithSettings } from "./discovery";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
@@ -275,6 +276,7 @@ import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
+	clampProviderContextMediaBytes,
 	dropUnreadableContextImages,
 } from "./session/provider-image-budget";
 import {
@@ -421,6 +423,7 @@ import { ttsTool } from "./tools/tts";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus, emitSubagentFrame } from "./utils/event-bus";
+import { normalizeProviderContextMediaForModel } from "./utils/audio";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
 import { formatLocalCalendarDate } from "./utils/local-date";
@@ -5489,6 +5492,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformModel,
 					!cfgImagesNoAutoResize.get(settings),
 				);
+				transformed = await normalizeProviderContextMediaForModel(transformed, transformModel, signal, {
+					sessionManager,
+					allowGeminiFilesUpload: isGeminiFilesUploadEnabled(settings),
+				});
 				// After the model-specific normalizers: they carry better wording for the
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
@@ -5502,10 +5509,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						session?.notePrefixRewrite(transformModel);
 						return session?.sentFormEpochFor(transformModel) ?? 0;
 					},
+					signal,
 				);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
 				transformed = clampProviderContextImageBytes(
-					transformed,
+					clampProviderContextMediaBytes(transformed, transformModel),
 					transformModel,
 					cfgImagesEvictionStep.get(settings),
 				);
@@ -5595,7 +5603,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					currentCostGate,
 				),
 			),
-			() => blobBroker.current,
+			() => blobBroker,
 			() => cfgImagesEvictionStep.get(settings),
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per

@@ -9,7 +9,13 @@
  */
 
 import * as path from "node:path";
-import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
+import {
+	type Context,
+	type ImageContent,
+	type Model,
+	messageImageBlocks,
+	messageMediaBlocks,
+} from "@oh-my-pi/pi-ai/types";
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -23,7 +29,6 @@ import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
 import { isServeKind } from "./destinations";
 import {
-	contextHasImages,
 	contextHasImageUrls,
 	contextHasProviderFiles,
 	decorateContextImages,
@@ -56,6 +61,7 @@ import {
 import { ProviderFileCache } from "./provider-file-types";
 import type { ProviderFileCredentialResolver } from "./provider-file-credential";
 import { ProviderFileManager } from "./provider-files";
+import { createGeminiProviderFileClient } from "./provider-files-gemini";
 import type { BlobPublication } from "./publication";
 import { BlobBrokerSavingsJournal, type BlobBrokerSavingsRecord, blobBrokerSavingsJournalPath } from "./savings";
 import type { LazyBlobFetcher } from "./store";
@@ -598,8 +604,14 @@ export class ImageUrlService {
 		model: Model,
 		sentFormEpoch?: number,
 		onSentFormsMoved?: () => number,
+		signal?: AbortSignal,
 	): Promise<Context> {
-		if (!contextHasImages(context)) return context;
+		let hasMedia = false;
+		for (const _ of messageMediaBlocks(context.messages)) {
+			hasMedia = true;
+			break;
+		}
+		if (!hasMedia) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
 		if (position > 0) {
@@ -610,7 +622,7 @@ export class ImageUrlService {
 				`range:0:${position}`,
 			);
 		}
-		if (this.#providerFiles) decorated = await this.#providerFiles.decorateContext(decorated, model);
+		if (this.#providerFiles) decorated = await this.#providerFiles.decorateContext(decorated, model, { signal });
 		if (position < this.#configs.length) {
 			decorated = await this.#decorateUrls(
 				decorated,
@@ -921,6 +933,11 @@ export class ImageUrlService {
 		}
 	}
 
+	/** Invalidate cached provider-file handles carried by a rejected request without inlining. */
+	async invalidateProviderFiles(context: Context, model: Model): Promise<void> {
+		await this.#providerFiles?.invalidateContext(context, model);
+	}
+
 	/**
 	 * Advance one rejected image source. Provider-file rejection starts the
 	 * URL chain from its beginning. URL rejection resumes strictly after the
@@ -1050,6 +1067,7 @@ export function createImageUrlServiceFromSettings(
 	settings: Settings,
 	projectDir: string,
 	resolveCredential: ProviderFileCredentialResolver,
+	options?: { providerFileCache?: ProviderFileCache },
 ): ImageUrlService | undefined {
 	if (!cfgImagesUrlsEnabled.get(settings)) return undefined;
 	const configs = resolveBlobBrokerConfigs(settings, projectDir);
@@ -1068,7 +1086,7 @@ export function createImageUrlServiceFromSettings(
 		providerFilePosition === undefined
 			? undefined
 			: new ProviderFileManager(
-					new ProviderFileCache(providerFileCachePath(settings, projectDir)),
+					options?.providerFileCache ?? new ProviderFileCache(providerFileCachePath(settings, projectDir)),
 					resolveCredential,
 				);
 	return new ImageUrlService(projectDir, configs, {
@@ -1076,4 +1094,18 @@ export function createImageUrlServiceFromSettings(
 		providerFilePosition: providerFilePosition ?? configs.length,
 		savingsJournal,
 	});
+}
+
+/** Build a Gemini-only {@link ProviderFileManager} for auto-uploading oversized audio/video (>15 MB). */
+export function createGeminiLargeMediaManager(
+	settings: Settings,
+	projectDir: string,
+	resolveCredential: ProviderFileCredentialResolver,
+	options?: { providerFileCache?: ProviderFileCache },
+): ProviderFileManager {
+	return new ProviderFileManager(
+		options?.providerFileCache ?? new ProviderFileCache(providerFileCachePath(settings, projectDir)),
+		resolveCredential,
+		[createGeminiProviderFileClient],
+	);
 }

@@ -452,4 +452,25 @@ describe("ProviderFileManager", () => {
 		expect(deleted).toEqual([]);
 		manager.save();
 	});
+
+	test("reports a cancelled decoration as an abort and deletes the upload it abandoned", async () => {
+		using dir = TempDir.createSync("omp-provider-file-abandoned-");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		// The upload ignores its signal, so it still finishes after the only waiter aborted.
+		const { manager, deleted } = fileManager(dir, async () => {
+			started.resolve();
+			await release.promise;
+		});
+		const controller = new AbortController();
+		const decoration = manager.decorateContext(userImages(image), openAIModel, { signal: controller.signal });
+		await started.promise;
+		controller.abort();
+		await expect(decoration).rejects.toMatchObject({ name: "AbortError" });
+
+		release.resolve();
+		await Bun.sleep(0);
+		expect(deleted).toEqual(["file-1"]);
+		expect(manager.status().entries).toBe(0);
+	});
 });

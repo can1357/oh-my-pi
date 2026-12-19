@@ -151,7 +151,7 @@ describe("composer completion sources", () => {
 		const composer = new Composer({ onSubmit: text => sent.push(text) });
 		composer.setAutocomplete(prompt([{ name: "ultrafast", runInline: () => edits.push(composer.text()) }]));
 		const image = { type: "image", data: "aGk=", mimeType: "image/png" } as const;
-		composer.setRichText(["review ", { type: "image", n: 1 }, "\nkeep  this"], [image]);
+		composer.setRichText(["review ", { type: "image", n: 1 }, "\nkeep  this"], { images: [image] });
 		const draft = composer.text();
 		const caret = draft.indexOf(" this");
 		composer.setCursor(caret);

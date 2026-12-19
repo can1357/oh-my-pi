@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { isFsError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { RichText } from "@oh-my-pi/pi-wire";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
@@ -25,6 +25,7 @@ export interface RewoundUserTurn {
 	text: string;
 	richText: RichText | undefined;
 	images: ImageContent[];
+	audios: AudioContent[];
 }
 
 /**
@@ -33,8 +34,11 @@ export interface RewoundUserTurn {
  */
 export function userTurnForRewind(session: SessionManager, entry: TranscriptEntryLike): RewoundUserTurn {
 	const request = transcriptEntryMessage(entry);
-	const images: ImageContent[] =
-		request?.role === "user" || request?.role === "custom" ? imageContent(request.content) : [];
+	const content = request?.role === "user" || request?.role === "custom" ? request.content : undefined;
+	const images: ImageContent[] = content ? imageContent(content) : [];
+	const audios: AudioContent[] = Array.isArray(content)
+		? content.filter((block): block is AudioContent => block.type === "audio")
+		: [];
 	let parentId = entry.parentId;
 	let cursor = parentId;
 
@@ -81,6 +85,7 @@ export function userTurnForRewind(session: SessionManager, entry: TranscriptEntr
 		text: userTurnDraft(entry) ?? "",
 		richText: request ? readMessageRichText(request) : undefined,
 		images,
+		audios,
 	};
 }
 

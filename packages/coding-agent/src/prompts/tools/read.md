@@ -25,5 +25,8 @@ Sources:
 - Directory: complete root; child listings cap at 12 (`… N more`), read child; page via :N-M/:-N.
 - URLs: reader text/markdown, :raw original HTML; bare host:port needs trailing slash.
 - PDF/DOCX/PPTX/XLSX/EPUB: extracted text; notebooks: editable cells; images: decoded inline.
+{% if NATIVE_AUDIO or NATIVE_VIDEO %}
+- {% if NATIVE_AUDIO and NATIVE_VIDEO %}Audio and video{% elif NATIVE_AUDIO %}Audio{% else %}Video{% endif %} files: sent to you natively, so you hear/see them directly; no frame extraction needed. `path:start-end` (`:90-150`, `:1:30-2:30`) reads a clip, the way to take long recordings.
+{% endif %}
 - Also, with selectors in help://read/sources (read it before first use):
-  - SQLite, archives (ZIP, TAR, 7z, RAR and more), JSON/JSONL by jq filter, executable metadata, video, SVG as image, merge conflicts.
+  - SQLite, archives (ZIP, TAR, 7z, RAR and more), JSON/JSONL by jq filter, executable metadata, audio, video, SVG as image, merge conflicts.

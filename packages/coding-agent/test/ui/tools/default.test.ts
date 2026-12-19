@@ -43,3 +43,34 @@ test("generic card rows use the preset's branch and advertise the rebound expand
 	call.updateResult({ content: [{ type: "text", text: "Light rain" }] }, false);
 	expect(plainToolRows(call, env)).toContain(" [F9: Expand]");
 });
+
+test("renders visible attachment indicators for audio-only and video-only tool results", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
+	const call = new ToolCall({
+		id: "media-1",
+		name: "custom",
+		presenter: defaultPresenter,
+		args: { path: "clip.mp4" },
+	});
+	call.setExecutionStarted();
+	call.updateResult(
+		{
+			content: [
+				{ type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg", durationSeconds: 2.5 },
+				{
+					type: "video_data",
+					data: "VklERU8=",
+					mimeType: "video/mp4",
+					width: 1280,
+					height: 720,
+					durationSeconds: 4,
+				},
+			],
+		},
+		false,
+	);
+	const rows = plainToolRows(call, env).join("\n");
+	expect(rows).not.toContain("(no output)");
+	expect(rows).toContain("[Audio: [audio/mpeg] 2.5s]");
+	expect(rows).toContain("[Video: [video/mp4] 1280x720 4.0s]");
+});

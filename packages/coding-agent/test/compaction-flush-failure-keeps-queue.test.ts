@@ -274,6 +274,27 @@ describe("flushCompactionQueue failure", () => {
 		await promptCustomMessage.mock.results[0]?.value;
 		expect(ctx.compactionQueuedMessages).toEqual(queue);
 	});
+
+	it("takes a queued skill message back when a later delivery fails so it is not delivered twice", async () => {
+		const live = await startStreamingSession();
+		const skillPath = tempDir.join("ship.md");
+		await Bun.write(skillPath, "---\nname: ship\n---\nShip it.\n");
+		const skills = new Map<string, Skill>([
+			[
+				"skill:ship",
+				{ name: "ship", description: "", filePath: skillPath, baseDir: tempDir.path(), source: "test" },
+			],
+		]);
+		failNthSteer(live, 1);
+		const queue = typed("/skill:ship now", "typed second");
+		const ctx = flushContext(live, queue, undefined, skills);
+
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
+
+		// The whole batch waits for the retry; the skill prompt is not also left on the session queue.
+		expect(ctx.compactionQueuedMessages).toEqual(queue);
+		expectQueues(live, [], []);
+	});
 });
 
 // While the agent streams, a flush must deliver through the session steer/follow-up

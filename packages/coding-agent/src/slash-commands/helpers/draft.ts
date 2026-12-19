@@ -1,6 +1,6 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichText } from "@oh-my-pi/pi-wire";
-import { shiftImageAtoms } from "../../atoms";
+import { shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
+import type { DraftAttachments } from "../../ui/composer/attachments";
 import type { Composer } from "../../ui/composer/composer";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
@@ -14,33 +14,28 @@ export function clearSubmittedText(runtime: TuiSlashCommandRuntime): void {
  * typed while it awaited dispatch. Its image slots append after the newer
  * draft's, while its content goes first.
  */
-export function restoreDetachedDraft(
-	composer: Composer,
-	rich: RichText,
-	images: readonly ImageContent[] = [],
-	imageLinks?: readonly (string | undefined)[],
-): void {
+export function restoreDetachedDraft(composer: Composer, rich: RichText, attachments: DraftAttachments = {}): void {
+	const { images = [], imageLinks, audios = [], audioLinks } = attachments;
 	const current = composer.richText();
-	const restored = shiftImageAtoms(rich, composer.pendingImages.length, images.length);
+	const shiftedImages = shiftImageAtoms(rich, composer.pendingImages.length, images.length);
+	const restored = shiftAudioAtoms(shiftedImages, composer.pendingAudios.length, audios.length);
 	const combined: RichText = [restored, restored.length && current.length ? "\n\n" : "", current];
-	composer.setRichText(
-		combined,
-		[...composer.pendingImages, ...images],
-		[...composer.pendingImageLinks, ...images.map((_, i) => imageLinks?.[i])],
-	);
+	composer.setRichText(combined, {
+		images: [...composer.pendingImages, ...images],
+		imageLinks: [...composer.pendingImageLinks, ...images.map((_, i) => imageLinks?.[i])],
+		audios: [...composer.pendingAudios, ...audios],
+		audioLinks: [...composer.pendingAudioLinks, ...audios.map((_, i) => audioLinks?.[i])],
+	});
 }
 
-/** A text-only command gives a draft with images back instead of running without them; returns whether it refused. */
-export function refuseImages(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): boolean {
+/** A text-only command gives a draft with attachments back instead of running without them; returns whether it refused. */
+export function refuseAttachments(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): boolean {
 	const images = runtime.input?.images;
-	if (!images?.length) return false;
-	restoreDetachedDraft(
-		runtime.ctx.composer,
-		runtime.input?.richText ?? command.text,
-		images,
-		runtime.input?.imageLinks,
-	);
-	runtime.ctx.showWarning(`/${command.name} takes text only; remove the images to run it`);
+	const audios = runtime.input?.audios;
+	if (!images?.length && !audios?.length) return false;
+	restoreDetachedDraft(runtime.ctx.composer, runtime.input?.richText ?? command.text, runtime.input);
+	const label = audios?.length ? "attachments" : "images";
+	runtime.ctx.showWarning(`/${command.name} takes text only; remove the ${label} to run it`);
 	return true;
 }
 
@@ -59,25 +54,24 @@ export async function runWithDetachedDraft(
 	if (!runtime.draftDetached) composer.clearDraft();
 	try {
 		const submitted = await run();
-		const hasAttachments = (runtime.input?.images?.length ?? 0) > 0 || (runtime.input?.imageLinks?.length ?? 0) > 0;
+		const hasAttachments =
+			(runtime.input?.images?.length ?? 0) > 0 ||
+			(runtime.input?.imageLinks?.length ?? 0) > 0 ||
+			(runtime.input?.audios?.length ?? 0) > 0 ||
+			(runtime.input?.audioLinks?.length ?? 0) > 0;
 		if (submitted || !(hasAttachments || options?.restoreText)) return;
 		if (runtime.draftDetached || options?.restoreText) {
-			restoreDetachedDraft(
-				composer,
-				runtime.input?.richText ?? command.text,
-				runtime.input?.images,
-				runtime.input?.imageLinks,
-			);
+			restoreDetachedDraft(composer, runtime.input?.richText ?? command.text, runtime.input);
 			return;
 		}
 		const images = runtime.input?.images;
-		if (images?.length) {
-			restoreDetachedDraft(
-				composer,
-				images.flatMap((_, i): RichText[] => [{ type: "image", n: i + 1 }, " "]),
-				images,
-				runtime.input?.imageLinks,
-			);
+		const audios = runtime.input?.audios;
+		if (images?.length || audios?.length) {
+			const chips: RichText[] = [
+				...(images ?? []).flatMap((_, i): RichText[] => [{ type: "image", n: i + 1 }, " "]),
+				...(audios ?? []).flatMap((_, i): RichText[] => [{ type: "audio", n: i + 1 }, " "]),
+			];
+			restoreDetachedDraft(composer, chips, runtime.input);
 		}
 	} catch (error) {
 		if (runtime.draftDetached) {
@@ -88,12 +82,12 @@ export async function runWithDetachedDraft(
 			// merges with it once, instead of being silently dropped here.
 			throw error;
 		}
-		if (!composer.text() && composer.pendingImages.length === 0) {
-			composer.setRichText(
-				runtime.input?.richText ?? command.text,
-				runtime.input?.images ?? [],
-				runtime.input?.imageLinks,
-			);
+		if (!composer.text() && composer.pendingImages.length === 0 && composer.pendingAudios.length === 0) {
+			composer.setRichText(runtime.input?.richText ?? command.text, {
+				...runtime.input,
+				images: runtime.input?.images ?? [],
+				audios: runtime.input?.audios ?? [],
+			});
 		}
 		runtime.ctx.showError(error instanceof Error ? error.message : String(error));
 	}

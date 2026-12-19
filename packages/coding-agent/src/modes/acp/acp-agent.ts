@@ -1626,7 +1626,9 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
+		await record.session.promptCustomMessage(createSkillPromptMessage(built, { images }), {
+			streamingBehavior: "steer",
+		});
 		return true;
 	}
 

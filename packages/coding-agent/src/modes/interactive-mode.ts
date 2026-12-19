@@ -27,7 +27,13 @@ import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
 
 import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
+import {
+	legacyTextToRichText,
+	obfuscateRichText,
+	richTextToPlainCopy,
+	shiftAudioAtoms,
+	shiftImageAtoms,
+} from "../atoms";
 import {
 	$env,
 	$flag,
@@ -490,7 +496,7 @@ import { getAssistantMessageLinkTargets } from "../session/transcript/link-targe
 import { onTranscriptPresentersChanged } from "../session/transcript/transcript-presentation";
 import { followsViewportOnly } from "../session/transcript/tool-execution";
 import type { TurnAct } from "../session/transcript/transcript-actions";
-import type { Composer } from "../ui/composer";
+import type { Composer, DraftAttachments } from "../ui/composer";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import { enabledMagicKeywords } from "../ui/composer/magic-keywords";
 import {
@@ -794,28 +800,46 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
-type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "audios" | "audioLinks">;
 
 function recoveredPrompt(
-	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
-): { richText: RichText; images: readonly ImageContent[]; links?: readonly (string | undefined)[] } {
+	input: Pick<
+		SubmittedUserInput,
+		"text" | "richText" | "followUps" | "images" | "imageLinks" | "audios" | "audioLinks"
+	>,
+): DraftAttachments & { richText: RichText; images: ImageContent[]; audios: AudioContent[] } {
 	const richText = input.richText ?? legacyTextToRichText(input.text);
-	if (!input.followUps?.length) return { richText, images: input.images ?? [], links: input.imageLinks };
+	if (!input.followUps?.length) {
+		return {
+			richText,
+			images: input.images ?? [],
+			imageLinks: input.imageLinks,
+			audios: input.audios ?? [],
+			audioLinks: input.audioLinks,
+		};
+	}
 	const images = [...(input.images ?? [])];
-	const links = images.map((_, i) => input.imageLinks?.[i]);
+	const imageLinks = images.map((_, i) => input.imageLinks?.[i]);
+	const audios = [...(input.audios ?? [])];
+	const audioLinks = audios.map((_, i) => input.audioLinks?.[i]);
 	const messages: RichText[] = [richText];
 	for (const entry of input.followUps) {
 		if (typeof entry === "string") {
 			messages.push(legacyTextToRichText(entry));
 			continue;
 		}
-		messages.push(shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0));
+		const shiftedImages = shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0);
+		messages.push(shiftAudioAtoms(shiftedImages, audios.length, entry.audios?.length ?? 0));
 		for (const image of entry.images ?? []) {
 			images.push(image);
-			links.push(undefined);
+			imageLinks.push(undefined);
+		}
+		for (const audio of entry.audios ?? []) {
+			audios.push(audio);
+			audioLinks.push(undefined);
 		}
 	}
-	return { richText: formatQueuedRichText(messages), images, links };
+	return { richText: formatQueuedRichText(messages), images, imageLinks, audios, audioLinks };
 }
 type PlanPreModelState = {
 	model?: Model;
@@ -2727,11 +2751,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			const draft = await logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
 			if (draft) {
 				const { composer } = this;
-				composer.setRichText(
-					[draft, composer.richText()],
-					[...composer.pendingImages],
-					[...composer.pendingImageLinks],
-				);
+				composer.setRichText([draft, composer.richText()], {
+					images: [...composer.pendingImages],
+					imageLinks: [...composer.pendingImageLinks],
+					audios: [...composer.pendingAudios],
+					audioLinks: [...composer.pendingAudioLinks],
+				});
 				this.updateEditorBorderColor();
 			}
 		} catch (err) {
@@ -3652,6 +3677,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -3666,6 +3692,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images: input.images,
 			imageLinks: input.imageLinks,
 			audios: input.audios,
+			audioLinks: input.audioLinks,
 			customType: input.customType,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
@@ -3714,15 +3741,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			const restored = recoveredPrompt(submission);
 			const later = composer.richText();
 			const images = [...restored.images, ...composer.pendingImages];
-			const links = [...restored.images.map((_, i) => restored.links?.[i]), ...composer.pendingImageLinks];
+			const imageLinks = [...restored.images.map((_, i) => restored.imageLinks?.[i]), ...composer.pendingImageLinks];
+			const audios = [...restored.audios, ...composer.pendingAudios];
+			const audioLinks = [...restored.audios.map((_, i) => restored.audioLinks?.[i]), ...composer.pendingAudioLinks];
 			this.rebuildChatFromMessages();
-			composer.setRichText(
-				later.length
-					? [restored.richText, "\n", shiftImageAtoms(later, restored.images.length)]
-					: restored.richText,
+			const shiftedLater = shiftAudioAtoms(shiftImageAtoms(later, restored.images.length), restored.audios.length);
+			composer.setRichText(later.length ? [restored.richText, "\n", shiftedLater] : restored.richText, {
 				images,
-				links,
-			);
+				imageLinks,
+				audios,
+				audioLinks,
+			});
 		}
 		this.updateEditorBorderColor();
 		return true;
@@ -3781,7 +3810,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
 		if (!this.composer.text().trim()) {
 			const restored = recoveredPrompt(prompt);
-			this.composer.setRichText(restored.richText, restored.images, restored.links);
+			this.composer.setRichText(restored.richText, restored);
 		}
 	}
 
@@ -7548,7 +7577,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: {
+			preserveDraft?: boolean;
+			richText?: readonly RichTextPart[];
+			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
+		},
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -8271,13 +8305,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Queue slash-command input behind the active turn. */
 	handleQueueCommand(
 		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks" | "audios" | "audioLinks">,
 	): Promise<void> {
 		return this.#inputController.handleQueueCommand(message, detached);
 	}
 
-	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
-		return this.#btwController.start(question, images, title);
+	handleBtwCommand(question: string, attachments?: DraftAttachments, title?: string): Promise<boolean> {
+		return this.#btwController.start(question, attachments, title);
 	}
 
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean> {
@@ -8320,8 +8354,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#tangents.dispatch(work, start);
 	}
 
-	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
-		return this.#btwController.submitFollowUp(question, images);
+	submitBtwFollowUp(question: string, attachments?: DraftAttachments): Promise<boolean> {
+		return this.#btwController.submitFollowUp(question, attachments);
 	}
 
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
@@ -8370,10 +8404,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		assistantMessage: AssistantMessage,
 		leafId: string,
 		sessionId: string,
-		images?: ImageContent[],
+		attachments?: DraftAttachments,
 	): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, attachments);
 			if (result.cancelled) return;
 			await this.#disposeSideRequests();
 			await this.renderInitialMessages({ clearTerminalHistory: true });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
@@ -105,6 +105,32 @@ describe("AgentSession branching", () => {
 			videoId: "vid_1",
 		});
 	});
+
+	it.each(["navigateTree", "branch"] as const)(
+		"puts a rewound prompt's audio back into the draft via %s",
+		async mode => {
+			const { session, sessionManager } = harness.create();
+			const kept = sessionManager.appendMessage(userMessage("earlier"));
+			const audio: AudioContent = { type: "audio", data: "YXVkaW8=", mimeType: "audio/mpeg" };
+			const id = sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "listen" }, IMAGE, audio],
+				timestamp: 7,
+			});
+
+			const draft =
+				mode === "branch"
+					? await session
+							.branch(id)
+							.then(result => ({ images: result.selectedImages, audios: result.selectedAudios }))
+					: await session
+							.navigateTree(id)
+							.then(result => ({ images: result.editorImages, audios: result.editorAudios }));
+			if (mode === "navigateTree") expect(sessionManager.getLeafId()).toBe(kept);
+			expect(draft.images).toEqual([IMAGE]);
+			expect(draft.audios).toEqual([audio]);
+		},
+	);
 
 	it("takes older companions back across a catalog update, without adopting a previously orphaned source", async () => {
 		const { session, sessionManager } = harness.create();

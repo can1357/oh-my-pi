@@ -256,6 +256,9 @@ class "gemini" {
 		// Replaces the Gemini 3+ mandatory-reasoning fallback.
 		thinking-requires-effort #true
 	}
+	revision ">=4" {
+		multimodal-function-response-media #true
+	}
 	// Gemini 3+ takes `thinkingLevel` on the native Google transports; Gemini 4
 	// rejects `thinkingBudget` outright (400 "Use thinking level instead").
 	on-api "google-generative-ai" "google-vertex" {
@@ -359,4 +362,24 @@ class "gemini" {
 // leaves the call and its "not executed" result out.
 class "gemini" {
 	drop-unparsed-tool-calls #true
+}
+
+// Gemini chat models natively accept text, image, audio, and video across Gemini transports.
+// OpenRouter is left out: its `architecture.input_modalities` reports each Gemini row
+// accurately (e.g. no video on gemini-2.5-pro-preview), so discovery owns it there.
+class "gemini" {
+	on-api "google-generative-ai" "google-vertex" "google-interactions" {
+		input-modalities "text" "image" "audio" "video"
+		models "*image*" "*banana*" "*computer-use*" {
+			input-modalities "text" "image"
+		}
+		models "*tts*" {
+			input-modalities "text"
+		}
+	}
+	media-tokenization {
+		audio-tokens-per-sec 32
+		video-tokens-per-sec 263
+		video-audio-tokens-per-sec 32
+	}
 }

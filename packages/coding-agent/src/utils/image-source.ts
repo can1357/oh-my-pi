@@ -1,4 +1,4 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 
 /** How an image attachment's backing file entered the session. */
@@ -13,6 +13,8 @@ export interface ImageAttachmentSource {
 	readonly keptPath?: string;
 	/** Optional pre-assigned client video ID (`vid_…`) for `input_video_reference`. */
 	readonly videoId?: string;
+	/** Optional probed stream metadata carried through to native video blocks. */
+	readonly metadata?: VideoReferenceContent["metadata"];
 }
 
 const kImageAttachmentSource = Symbol("image.attachmentSource");
@@ -27,7 +29,11 @@ export function tagImageAttachmentSource(
 	image: ImageContent,
 	path: string,
 	kind: ImageAttachmentSourceKind,
-	extra?: { readonly keptPath?: string; readonly videoId?: string },
+	extra?: {
+		readonly keptPath?: string;
+		readonly videoId?: string;
+		readonly metadata?: VideoReferenceContent["metadata"];
+	},
 ): SourceTaggedImage {
 	return {
 		type: "image",
@@ -38,12 +44,18 @@ export function tagImageAttachmentSource(
 			kind,
 			...(extra?.keptPath ? { keptPath: extra.keptPath } : {}),
 			...(extra?.videoId ? { videoId: extra.videoId } : {}),
+			...(extra?.metadata ? { metadata: extra.metadata } : {}),
 		},
 	};
 }
 
 function isImageAttachmentSource(value: unknown): value is ImageAttachmentSource {
-	return isRecord(value) && typeof value.path === "string" && (value.kind === "image" || value.kind === "video");
+	return (
+		isRecord(value) &&
+		typeof value.path === "string" &&
+		(value.kind === "image" || value.kind === "video") &&
+		(value.metadata === undefined || isRecord(value.metadata))
+	);
 }
 
 /** Return the local file backing an image attachment, or undefined for payloads with no file on disk. */

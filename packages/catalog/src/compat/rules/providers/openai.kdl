@@ -5,6 +5,8 @@ provider "openai" {
 	env "OPENAI_API_KEY"
 	image-count-budget 200
 	on-api "openai-responses" {
+		// The Responses API takes inline `input_audio` data URLs up to 50 MiB.
+		inline-audio-byte-budget 52428800
 		supports-websockets #true
 		// Client-side agentic video inspection (`video_read` + `input_video_reference`)
 		// is an API feature: the Codex backend rejects the tool with

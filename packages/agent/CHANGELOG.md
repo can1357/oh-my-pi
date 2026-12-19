@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Context estimates count audio and video at each model's per-second token rates ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+
 ### Fixed
 
 - Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))

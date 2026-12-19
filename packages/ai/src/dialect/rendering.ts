@@ -222,6 +222,9 @@ export function messageContentText(
 	for (const block of content) {
 		if (block.type === "text" && block.text !== undefined) text += block.text;
 		else if (block.type === "image") text += block.mimeType ? `[Image: ${block.mimeType}]` : "[Image]";
+		else if (block.type === "audio") text += block.mimeType ? `[Audio: ${block.mimeType}]` : "[Audio]";
+		else if (block.type === "video" || block.type === "video_data")
+			text += block.mimeType ? `[Video: ${block.mimeType}]` : "[Video]";
 	}
 	return text;
 }
