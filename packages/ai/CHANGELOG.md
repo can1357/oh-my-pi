@@ -43,6 +43,14 @@
 - Built-in provider streams now report the cancellation reason a caller supplied (such as "Interrupted by user") instead of a generic abort message; a bare cancellation still reports `Request was aborted` ([#20644](https://github.com/can1357/oh-my-pi/pull/20644) by [@eggpeat](https://github.com/eggpeat))
 - Antigravity CLI reports an oversized conversation replay as a context-overflow error, so automatic compaction starts instead of the turn failing ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
 - Antigravity CLI side requests (composer predictions, recaps) stop their `agy` process and delete their forked conversation as soon as they finish, instead of lingering until the idle stop and the conversation sweep ([#22085](https://github.com/can1357/oh-my-pi/pull/22085) by [@eggpeat](https://github.com/eggpeat))
+- Requests offering no tool-call markup to defuse are sent untouched, instead of gaining a zero-width space after every character of the system prompt and of replayed edit calls
+- The delta tunnel names a request's route without the path prefix of a server mounted behind a path-routing proxy, instead of every turn being refused and resent over HTTP.
+- The auth-gateway's `/v1/responses` stream no longer repeats a Gemini tool call's thought signature (often tens of KB) in every argument delta; the finished item still carries it for replay.
+- The auth-gateway's `/v1/responses` completed output keeps each streamed tool call's item ID even when the final message adds parts the stream never sent ahead of it.
+- Cache replays now respect the Responses output minimum and keep adaptive thinking within the replay budget ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- LiteLLM streams now record the proxy's per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Fast support for Anthropic-compatible models follows their resolved compat: a first-party alias supports Fast, while an explicit `firstPartyProvider: false` or a model that always sends Fast does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
+- DeepSeek tool calls written as text run again on third-party OpenAI-compatible providers such as Mistral; the model's own earlier text reaches it as written, so it stops copying an inert zero-width spelling ([#23398](https://github.com/can1357/oh-my-pi/pull/23398) by [@adamant-pwn](https://github.com/adamant-pwn)).
 
 ## [19.8.2] - 2026-12-18
 
