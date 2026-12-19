@@ -801,6 +801,59 @@ describe("spotlight shaping", () => {
 		expect(out.text).toContain('"gen:rpc": "bun scripts/gen-rpc/index.ts"');
 	});
 
+	it("cuts per-case tables to the hot rows, each under its title and column names, within the window", async () => {
+		// Every table repeats the same long column names, which hold every word the intent names.
+		const columns =
+			"| framework | fps | CPU / frame (ms) | CPU (% of a core) | X server CPU / frame (ms) | interval p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | GPU busy (%) | > 1.5× p50 (%) | > 25 ms (%) | peak PSS (MiB) | launch → first frame (ms) | processes | threads | valid / runs | noisy |";
+		const rule = `| --- |${" ---: |".repeat(17)}`;
+		const cases = ["list", "list-idiomatic", "text", "grid", "anim"];
+		const tables = cases.map((name, c) => ({
+			name,
+			rows: ["StencilKit", "Electron", "GPUI", "Rune"].map((framework, k) => {
+				const cells = Array.from({ length: 17 }, (_, v) => {
+					const x = ((c * 131 + k * 17 + v * 7) % 900) + 10;
+					return `${x}.${v % 10} [${x - 1}–${x + 1}]`;
+				});
+				return `| ${framework} | ${cells.join(" | ")} |`;
+			}),
+		}));
+		const text = [
+			"# ui-bench 2026-12-19 on xeon.internal (unthrottled)",
+			"",
+			"Median [p25–p75] over the valid measured runs; warmups excluded.",
+			"",
+			...tables.flatMap(t => [`## ${t.name}`, "", columns, rule, ...t.rows, ""]),
+		].join("\n");
+		const hot = tables[3].rows[3];
+
+		const out = await shape(bash("cat results.md", text), {
+			ctx: {
+				intent: "Pull the results and read the per-case tables (fps, CPU/frame, memory, launch, noisy/valid flags)",
+			},
+			rank: item => (item === hot ? 1 : item === columns ? 0.9 : item.startsWith("| ") ? 0.5 : 0.1),
+		});
+
+		const shown = out.text.split("\n");
+		expect(shown).toContain(hot);
+		let titled = 0;
+		for (const t of tables) {
+			const rows = t.rows.map(row => shown.indexOf(row)).filter(at => at >= 0);
+			if (!rows.length) continue;
+			titled++;
+			for (const at of rows) {
+				const title = shown.lastIndexOf(`## ${t.name}`, at);
+				expect(title).toBeGreaterThanOrEqual(0);
+				const above = shown.slice(title + 1, at);
+				expect(above.filter(line => line.startsWith("## "))).toEqual([]);
+				expect(above).toContain(columns);
+				expect(above).toContain(rule);
+			}
+		}
+		// Column names never show on their own, and what they cost stays inside the window.
+		expect(shown.filter(line => line === columns)).toHaveLength(titled);
+		expect(out.text.length).toBeLessThan(3_200);
+	});
+
 	it("counts the lines that differ in uniform output by their own shapes", async () => {
 		const lines = Array.from({ length: 1500 }, (_, k) => {
 			const i = k + 1;
