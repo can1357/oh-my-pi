@@ -204,10 +204,13 @@ fn strip_rspec_noise(input: &str) -> String {
 	// Gate the strip to OUTSIDE the `Failures:` section so failure diagnostics
 	// survive.
 	let mut in_failures = false;
+	let mut lower = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
-		let lower = trimmed.to_ascii_lowercase();
+		lower.clear();
+		lower.push_str(trimmed);
+		lower.make_ascii_lowercase();
 
 		if trimmed == "Failures:" {
 			in_failures = true;
