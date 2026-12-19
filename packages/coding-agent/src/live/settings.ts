@@ -189,7 +189,7 @@ export const cfgLiveIdleStopMinutes = register({
 		group: "Services",
 		label: "Live Idle Stop",
 		description:
-			"End a live call after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them",
+			"End a live call whose audio runs on this machine or a Tern viewer after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them",
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "2", label: "2 minutes" },

@@ -58,7 +58,14 @@ interface SentMessage {
 /** A started call over a stubbed transport and session; `server` and `emit` feed realtime and session events. */
 async function startCall(
 	history: AgentMessage[] = [],
-	options?: { endpoint?: string; settings?: Record<string, unknown>; connect?: Promise<void> },
+	options?: {
+		endpoint?: string;
+		settings?: Record<string, unknown>;
+		/** Called on each transport connect; the call stays connecting until the promise settles. */
+		connect?: () => Promise<void>;
+		/** `host` runs the call on this machine's audio (which reports levels) instead of a caller-owned peer. */
+		route?: "host";
+	},
 ) {
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
 	let emit: ((event: AgentSessionEvent) => void) | undefined;
@@ -71,7 +78,7 @@ async function startCall(
 	/** `graceful` of each transport close: a graceful one collects the call's final usage. */
 	const closes: boolean[] = [];
 	const ended = Promise.withResolvers<Error | undefined>();
-	/** Holds `connect()` open until it settles; the stub's own `options` parameter would shadow it. */
+	/** The stub's own `options` parameter would shadow `startCall`'s, so the gate is captured here. */
 	const connectGate = options?.connect;
 	const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
 		mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
@@ -82,7 +89,7 @@ async function startCall(
 		onEvent = options.callbacks.onEvent;
 		return {
 			connect: async () => {
-				await connectGate;
+				await connectGate?.();
 			},
 			setMuted: async () => {},
 			send: async (message: SentMessage) => {
@@ -141,7 +148,9 @@ async function startCall(
 	const controller = new LiveSessionController({
 		session,
 		extractAssistantText: message => textOf(message),
-		sdpOffer: "v=0 offer",
+		sdpOffer: options?.route === "host" ? undefined : "v=0 offer",
+		route: options?.route === "host" ? { kind: "host" } : undefined,
+		hostDevices: () => ({ inputs: [], outputs: [] }),
 		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: ended.resolve },
 	});
 	/** With `connect`, the call is still connecting when this returns; await `started` after releasing it. */
@@ -420,9 +429,14 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		vi.useRealTimers();
 	});
 
+	/** Lets a started route switch run up to its gated reconnect. */
+	async function settle(): Promise<void> {
+		for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+	}
+
 	test("an unused call hangs up after the configured minutes and ends cleanly", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 2 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 2 } });
 
 		vi.advanceTimersByTime(2 * MINUTE - 1);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
@@ -434,7 +448,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 
 	test("a muted call still hangs up, one period after the mute", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 2 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 2 } });
 		vi.advanceTimersByTime(MINUTE);
 		call.controller.toggleMute();
 
@@ -446,7 +460,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 
 	test("speech from either side restarts the countdown", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
 
 		vi.advanceTimersByTime(MINUTE - 1_000);
 		call.turn("user", "Are the tests done?");
@@ -458,9 +472,22 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	});
 
+	test("empty transcripts and turns do not restart the countdown", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.server({ type: "input_transcript.added", item: { text: "" } });
+		call.turn("user", " ");
+		vi.advanceTimersByTime(999);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
 	test("an agent run holds the call until one period after it ends", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
 		call.setBusy(true);
 
 		// Mid-period, so the end of the run, not the hold's own re-check, sets the deadline.
@@ -476,7 +503,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 
 	test("a spoken request holds the call until its answer is delivered", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
 		call.delegate("d1", "Run the full test suite");
 
 		vi.advanceTimersByTime(5 * MINUTE + 30_000);
@@ -492,7 +519,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 
 	test("a run paused on background work holds the call until the run ends", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
 		call.delegate("d1", "Run the suite in the background");
 		const reply = assistant("The suite is running in the background.");
 		call.answer(reply);
@@ -512,7 +539,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 
 	test("assistant audio still playing holds the call, which hangs up one period after playback ends", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
 		const levels = call.transportOptions()!.callbacks.onLevels;
 		let now = 50_000;
 		vi.advanceTimersByTime(now);
@@ -531,10 +558,60 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	});
 
+	test("speech the microphone hears as the countdown runs out holds the call until its transcript arrives", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		// Words start just before the deadline; their transcript lands 800 ms after it.
+		let now = MINUTE - 300;
+		vi.advanceTimersByTime(now);
+		for (; now < MINUTE + 800; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+			if (now === MINUTE + 400) expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		}
+		call.server({ type: "input_transcript.added", item: { text: "wait, one more thing" } });
+
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a route switch holds the call, which then gets a full new countdown", async () => {
+		vi.useFakeTimers();
+		const released = Promise.withResolvers<void>();
+		let connects = 0;
+		const call = await startCall([], {
+			route: "host",
+			settings: { "live.idleStopMinutes": 1 },
+			// The first connect goes through; the switch's reconnect waits for `released`.
+			connect: () => (++connects === 1 ? Promise.resolve() : released.promise),
+		});
+		await call.started;
+		vi.advanceTimersByTime(30_000);
+		const switching = call.controller.switchRoute({ kind: "host", inputDevice: "usb-mic" });
+		await settle();
+
+		// Past the old deadline while the new connection is still being made, ending mid-period.
+		vi.advanceTimersByTime(2 * MINUTE + 45_000);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		released.resolve();
+		await switching;
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
 	test("a mute while the call connects does not start the countdown", async () => {
 		vi.useFakeTimers();
 		const connected = Promise.withResolvers<void>();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 }, connect: connected.promise });
+		const call = await startCall([], {
+			route: "host",
+			settings: { "live.idleStopMinutes": 1 },
+			connect: () => connected.promise,
+		});
 		call.controller.toggleMute();
 		vi.advanceTimersByTime(5 * MINUTE);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
@@ -549,7 +626,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 
 	test("setting 0 mid-call keeps the call open", async () => {
 		vi.useFakeTimers();
-		const call = await startCall([], { settings: { "live.idleStopMinutes": 2 } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 2 } });
 		vi.advanceTimersByTime(MINUTE);
 		// `Settings.isolated` seeds its values as overrides, so the change goes there too.
 		cfgLiveIdleStopMinutes.override(call.settings, 0);
@@ -565,10 +642,18 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		vi.useFakeTimers();
 		// About 27.8 days, past setTimeout's limit of about 24.9 days.
 		const minutes = 40_000;
-		const call = await startCall([], { settings: { "live.idleStopMinutes": minutes } });
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": minutes } });
 		vi.advanceTimersByTime(minutes * MINUTE - 1);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);
 		expect(call.controller.endedIdleAfterMinutes).toBe(minutes);
+	});
+
+	test("a call on a caller-owned peer never idles out, because omp cannot hear its playback", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { settings: { "live.idleStopMinutes": 1 } });
+		vi.advanceTimersByTime(60 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		await call.controller.stop();
 	});
 });

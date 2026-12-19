@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
+import { logger, MAX_TIMER_DELAY_MS, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -28,7 +28,7 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
-import { OutputActivity } from "./output-activity";
+import { OUTPUT_RELEASE_MS, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
@@ -59,18 +59,28 @@ const RECONNECT_MAX_TURNS = 40;
 const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
-/** The longest delay `setTimeout` honors; a longer one fires at once. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
-/** Server events that show the call in use: speech from either side, a request, or a control action. */
-const CALL_ACTIVITY_EVENTS: Partial<Record<LiveServerEvent["type"], true>> = {
-	"input_transcript.added": true,
-	"output_transcript.added": true,
-	"output_audio.delta": true,
-	"turn.done": true,
-	"turn.interrupted": true,
-	"delegation.created": true,
-	"control.requested": true,
-};
+
+/**
+ * Whether a server event shows the call in use: speech or a reply with words, a barge-in, assistant
+ * audio, a request, or a control action. Empty transcripts and turns are not use.
+ */
+function isCallActivity(event: LiveServerEvent): boolean {
+	switch (event.type) {
+		case "input_transcript.added":
+		case "output_transcript.added":
+			return event.item.text.trim() !== "";
+		case "turn.done":
+			return event.turn.transcript.trim() !== "";
+		case "output_audio.delta":
+			return event.audio !== "";
+		case "turn.interrupted":
+		case "delegation.created":
+		case "control.requested":
+			return true;
+		default:
+			return false;
+	}
+}
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -277,6 +287,15 @@ export class LiveSessionController {
 	#unlistenIdleStop: (() => void) | undefined;
 	/** Minutes of quiet after which {@link #idleTimer} ended the call. */
 	#endedIdleAfterMinutes: number | undefined;
+	/** `performance.now()` time the running countdown ends at. */
+	#idleDeadline = 0;
+	/** `live.idleStopMinutes` the running countdown was armed with. */
+	#idleMinutes = 0;
+	/**
+	 * The microphone hearing speech (same debounce as the speaker), so a countdown running out does not
+	 * cut off words that are not transcribed yet.
+	 */
+	readonly #inputActivity = new OutputActivity(() => {});
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
@@ -377,8 +396,9 @@ export class LiveSessionController {
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
 			// A changed `live.idleStopMinutes` restarts the countdown with the new value; `0` cancels it. A
-			// callback above may already have stopped the call, which then has nothing left to unsubscribe it.
-			if (!this.#stopped) {
+			// callback above may already have stopped the call, which then has nothing left to unsubscribe it,
+			// and a caller-owned peer never counts down (see #restartIdleTimer).
+			if (!this.#stopped && this.#sdpOffer === undefined) {
 				this.#unlistenIdleStop = cfgLiveIdleStopMinutes.listen(this.#session.settings, () =>
 					this.#guardEvent(() => this.#restartIdleTimer()),
 				);
@@ -624,6 +644,7 @@ export class LiveSessionController {
 		this.#inputLevel = this.#muted ? 0 : clampLevel(input);
 		this.#outputLevel = clampLevel(output);
 		this.#outputActivity.observe(this.#outputLevel);
+		this.#inputActivity.observe(this.#inputLevel);
 		this.#emitLevels();
 		if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
 	}
@@ -661,6 +682,7 @@ export class LiveSessionController {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
+		this.#inputActivity.dispose();
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
 		this.#unlistenIdleStop?.();
@@ -737,7 +759,7 @@ export class LiveSessionController {
 	}
 
 	#handleLiveEvent(event: LiveServerEvent): void {
-		if (CALL_ACTIVITY_EVENTS[event.type]) this.#restartIdleTimer();
+		if (isCallActivity(event)) this.#restartIdleTimer();
 		switch (event.type) {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
@@ -1190,31 +1212,40 @@ export class LiveSessionController {
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}
 
-	/** Restarts the idle countdown after a sign of use; `live.idleStopMinutes` of `0` turns it off. */
+	/**
+	 * Restarts the idle countdown after a sign of use; `live.idleStopMinutes` of `0` turns it off. Only a
+	 * connected call whose audio omp hosts or relays counts down: a caller-owned peer's playback is
+	 * invisible here, so ending it could cut off a reply.
+	 */
 	#restartIdleTimer(): void {
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
-		// Only a connected call counts down: a mute or an agent run ending while it connects must not end it.
-		if (this.#stopped || !this.#callRecorded) return;
+		// A mute or an agent run ending while the call connects must not start it either.
+		if (this.#stopped || !this.#callRecorded || this.#sdpOffer !== undefined) return;
 		const minutes = cfgLiveIdleStopMinutes.get(this.#session.settings);
-		if (minutes > 0) this.#armIdleTimer(minutes, minutes * 60_000);
+		if (!(minutes > 0)) return;
+		this.#idleMinutes = minutes;
+		this.#armIdleTimer(performance.now() + minutes * 60_000);
 	}
 
-	/** Waits out `remainingMs` in steps `setTimeout` can hold, then checks whether the call is idle. */
-	#armIdleTimer(minutes: number, remainingMs: number): void {
-		const delay = Math.min(remainingMs, MAX_TIMER_MS);
+	/** Waits for `deadline` (`performance.now()` time) in steps `setTimeout` can hold, then checks for idleness. */
+	#armIdleTimer(deadline: number): void {
+		this.#idleDeadline = deadline;
+		const remaining = Math.max(0, deadline - performance.now());
 		this.#idleTimer = setTimeout(
-			() => this.#guardEvent(() => this.#idleElapsed(minutes, remainingMs - delay)),
-			delay,
+			() => this.#guardEvent(() => this.#idleElapsed()),
+			Math.min(remaining, MAX_TIMER_DELAY_MS),
 		);
 		this.#idleTimer.unref?.();
 	}
 
-	/** A countdown step ran out: keep waiting, or end the call unless the agent works or the voice speaks or moves. */
-	#idleElapsed(minutes: number, remainingMs: number): void {
+	/** A countdown step woke: keep waiting, or end the call unless the agent works, someone speaks, or the audio moves. */
+	#idleElapsed(): void {
 		this.#idleTimer = undefined;
-		if (remainingMs > 0) {
-			this.#armIdleTimer(minutes, remainingMs);
+		const now = performance.now();
+		// A step that woke early, or one of several for a wait past `setTimeout`'s limit.
+		if (now < this.#idleDeadline) {
+			this.#armIdleTimer(this.#idleDeadline);
 			return;
 		}
 		if (
@@ -1229,8 +1260,14 @@ export class LiveSessionController {
 			this.#restartIdleTimer();
 			return;
 		}
-		this.#endedIdleAfterMinutes = minutes;
-		logger.info("Live call idle; ending it", { minutes });
+		// Words the microphone hears now may not be transcribed yet: look again once they pause. Their
+		// transcript restarts the countdown; noise that never becomes one only delays the hang-up.
+		if (this.#inputActivity.active) {
+			this.#armIdleTimer(now + OUTPUT_RELEASE_MS);
+			return;
+		}
+		this.#endedIdleAfterMinutes = this.#idleMinutes;
+		logger.info("Live call idle; ending it", { minutes: this.#idleMinutes });
 		void this.stop();
 	}
 
