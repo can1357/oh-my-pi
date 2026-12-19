@@ -497,6 +497,31 @@ describe("cogneeBackend", () => {
 		expect(rememberCalls[0]!.form?.find(part => part.name === "datasetName")?.value).toBe(projectDataset);
 	});
 
+	it("hands an alias its parent's recall through the first prompt preparation, once, without a server call", async () => {
+		const cwd = "/work/project-alpha";
+		const settings = cogneeSettings();
+		const parentSession = await startSession(settings, { sessionId: "parent", cwd });
+		getCogneeSessionState(parentSession as never)!.lastRecallSnippet = "INHERITED PARENT RECALL";
+		const parentMemory = getCogneeSessionState(parentSession as never)!.toParentMemory();
+
+		const childSession = await startSession(
+			settings,
+			{ sessionId: "child", cwd },
+			{ parentCogneeMemory: parentMemory },
+		);
+		const childState = getCogneeSessionState(childSession as never)!;
+		const recallCalls = server.requests.filter(req => req.path === "/api/v1/recall").length;
+
+		// The child's first prompt renders before the backend starts, so the block arrives via preparation.
+		const preparation = await childState.beforeAgentStartPrompt("Subagent prompt");
+		expect(preparation?.context).toBe("INHERITED PARENT RECALL");
+		expect(preparation?.commit()).toBe(true);
+		expect(childState.lastRecallSnippet).toBe("INHERITED PARENT RECALL");
+		// Delivered once: later turns keep the prompt as rendered.
+		expect(await childState.beforeAgentStartPrompt("Second prompt")).toBeUndefined();
+		expect(server.requests.filter(req => req.path === "/api/v1/recall").length).toBe(recallCalls);
+	});
+
 	it("enforces global scope in retain and serves recall and reflect tools with a pinned completion search_type", async () => {
 		server.respond("POST /api/v1/recall", req => {
 			const body = req.json as { only_context?: boolean; search_type?: string };

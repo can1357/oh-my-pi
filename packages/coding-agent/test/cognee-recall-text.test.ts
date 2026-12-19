@@ -64,6 +64,18 @@ describe("fitRecallContext", () => {
 		expect(truncated.length).toBeLessThanOrEqual(100);
 		expect(truncated.endsWith("…")).toBe(true);
 	});
+
+	it("keeps a clipped prefix of the last passage when no whole passage fits", () => {
+		const passage = `Only passage ${"z".repeat(400)}`;
+		const fitted = fitRecallContext(`## Relevant passages\n${passage}`, 120);
+
+		// Not the empty string the caller would discard: a real excerpt of the server's match survives.
+		expect(fitted.length).toBeGreaterThan(0);
+		expect(fitted.length).toBeLessThanOrEqual(120);
+		expect(fitted).toContain("## Relevant passages");
+		expect(fitted).toContain("Only passage zzz");
+		expect(fitted.endsWith("…")).toBe(true);
+	});
 });
 
 describe("dataset naming and scoping", () => {

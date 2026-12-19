@@ -78,10 +78,24 @@ export function fitRecallContext(text: string, maxChars: number): string {
 		.map(chunk => chunk.trim())
 		.filter(chunk => chunk.length > 0);
 
+	const everyPassage = [...passages];
 	let rendered = renderContextSections(preamble, passages, otherSections);
 	while (rendered.length > maxChars && passages.length > 0) {
 		passages.pop();
 		rendered = renderContextSections(preamble, passages, otherSections);
+	}
+
+	// No whole passage fits: keep a clipped prefix of the last one rather than return a block
+	// with no passage at all, which the caller would discard as empty.
+	if (passages.length === 0 && everyPassage.length > 0) {
+		const rest = renderContextSections(preamble, [], otherSections);
+		const room = maxChars - rest.length - `${PASSAGES_HEADING}\n\n`.length;
+		if (room > 0)
+			rendered = renderContextSections(
+				preamble,
+				[truncate(everyPassage[everyPassage.length - 1]!, room)],
+				otherSections,
+			);
 	}
 
 	return rendered.length <= maxChars ? rendered : truncate(rendered, maxChars);

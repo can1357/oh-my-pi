@@ -205,6 +205,8 @@ export class CogneeSessionState {
 	#workChain: Promise<void> = Promise.resolve();
 	#captureWorkAbort = new AbortController();
 	#unsubscribe: (() => void) | undefined;
+	/** An alias holds its parent's recall but has not yet handed it to the prompt (once). */
+	#inheritedRecallPending = false;
 
 	constructor(options: CogneeSessionStateOptions) {
 		this.session = options.session;
@@ -215,6 +217,7 @@ export class CogneeSessionState {
 		this.isAlias = options.alias !== undefined;
 		this.hasRecalledForFirstTurn = this.isAlias;
 		this.lastRecallSnippet = options.alias?.lastRecallSnippet;
+		this.#inheritedRecallPending = this.isAlias && !!this.lastRecallSnippet;
 		const stashed = this.isAlias ? undefined : stashedCaptureHandoffs.get(options.session);
 		if (stashed) stashedCaptureHandoffs.delete(options.session);
 		if (stashed && stashed.key === this.#captureHandoffKey()) {
@@ -451,6 +454,16 @@ export class CogneeSessionState {
 		promptText: string,
 		signal?: AbortSignal,
 	): Promise<MemoryPromptPreparation | undefined> {
+		// A subagent's first prompt renders before this backend starts, so the inherited block is
+		// handed over through the same one-time preparation a first-turn recall uses, not stored
+		// and dropped. No server call: the block is the parent's.
+		if (this.#inheritedRecallPending) {
+			this.#inheritedRecallPending = false;
+			const inherited = this.lastRecallSnippet;
+			if (!inherited) return undefined;
+			const generation = ++this.#generation;
+			return { context: inherited, commit: () => this.#commit(generation, inherited, false) };
+		}
 		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 		const trimmed = promptText.trim();
 		if (!trimmed) return undefined;
