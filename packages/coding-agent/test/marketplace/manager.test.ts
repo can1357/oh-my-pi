@@ -98,7 +98,7 @@ function importCachedDependency(cachePath: string): { exitCode: number; value: s
 	const proc = Bun.spawnSync([process.execPath, "-e", "import { value } from 'local-dep'; console.log(value)"], {
 		cwd: cachePath,
 	});
-	return { exitCode: proc.exitCode, value: proc.stdout.toString().trim() };
+	return { exitCode: proc.exitCode ?? -1, value: proc.stdout.toString().trim() };
 }
 
 /** A marketplace plugin whose package.json depends on a local `file:` package, so no network is needed. */
