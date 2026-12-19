@@ -347,8 +347,33 @@ pub fn line_tokens_str(text: &str) -> Vec<&str> {
 /// Myers runs over pre-split line tokens, so callers that also need the token
 /// slices for rendering split each text only once.
 pub fn diff_line_tokens<T: Eq + Hash>(old_tokens: &[T], new_tokens: &[T]) -> Vec<Run> {
-	let (old_ids, new_ids) = intern(old_tokens, new_tokens);
-	myers_diff(&old_ids, &new_ids)
+	// Myers consumes the common prefix before branching. Trimming a matching
+	// suffix could change which occurrence of a repeated line it keeps.
+	let prefix = longest_common_prefix(old_tokens, new_tokens).len();
+	let keep = Run { count: prefix as u32, added: false, removed: false };
+	let old = &old_tokens[prefix..];
+	let new = &new_tokens[prefix..];
+	if old.is_empty() || new.is_empty() {
+		let mut runs = Vec::new();
+		if prefix != 0 {
+			runs.push(keep);
+		}
+		if old.len() != new.len() {
+			runs.push(Run {
+				count:   (old.len() + new.len()) as u32,
+				added:   old.is_empty(),
+				removed: new.is_empty(),
+			});
+		}
+		return runs;
+	}
+
+	let (old_ids, new_ids) = intern(old, new);
+	let mut runs = myers_diff(&old_ids, &new_ids);
+	if prefix != 0 {
+		runs.insert(0, keep);
+	}
+	runs
 }
 
 /// Myers runs for jsdiff line tokens over UTF-16 code units.
@@ -854,7 +879,7 @@ fn word_join(tokens: &[&[u16]]) -> Vec<u16> {
 	out
 }
 
-fn longest_common_prefix<'a>(a: &'a [u16], b: &[u16]) -> &'a [u16] {
+fn longest_common_prefix<'a, T: Eq>(a: &'a [T], b: &[T]) -> &'a [T] {
 	let len = a.iter().zip(b).take_while(|(x, y)| x == y).count();
 	&a[..len]
 }
@@ -1088,6 +1113,26 @@ mod tests {
 			Run { count: 1, added: false, removed: false },
 			Run { count: 1, added: false, removed: true },
 			Run { count: 1, added: true, removed: false },
+		]);
+	}
+
+	#[test]
+	fn line_runs_match_full_myers_across_prefix_boundaries() {
+		let inputs: &[&[u32]] = &[&[], &[1], &[1, 1], &[1, 1, 2], &[1, 2, 1], &[2, 1, 1]];
+		for &old in inputs {
+			for &new in inputs {
+				assert_eq!(diff_line_tokens(old, new), myers_diff(old, new), "{old:?} -> {new:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn line_diff_matches_the_first_of_two_repeated_trailing_lines() {
+		assert_eq!(lines("head\nx\nx\n", "head\ny\nx\n"), vec![
+			("head\n".into(), false, false),
+			("y\n".into(), true, false),
+			("x\n".into(), false, false),
+			("x\n".into(), false, true),
 		]);
 	}
 

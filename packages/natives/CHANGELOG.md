@@ -8,6 +8,10 @@
 
 ## [19.8.3] - 2026-12-19
 
+### Changed
+
+- `diffLines` and `structuredPatchHunks` allocate less memory when files start with many unchanged lines ([#23012](https://github.com/can1357/oh-my-pi/pull/23012) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed repeated macOS alerts about the native module failing to open when the Chrome extension was the first to launch `omp` after an update ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria)).
