@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- In Spotlight experiment sessions, `web_search` shows the most relevant passages of each long source snippet instead of its first 240 characters while the result stays short, so evidence deep in a snippet reaches the model ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
