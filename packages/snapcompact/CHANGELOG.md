@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The archive's reading notes say later turns supersede earlier ones and that imaged pages are as binding as the plain text. Before, they told the reader to rely exactly on the plain text, which in a long session is mostly its first turns, so stale opening instructions could outrank later corrections ([#23552](https://github.com/can1357/oh-my-pi/pull/23552) by [@sharifhh](https://github.com/sharifhh))
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed

@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { pendingRetainedPromptsBlock } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { rejectionOf } from "./helpers/rejection";
@@ -35,6 +36,8 @@ const WINDOW_FIT = 1_000_000 - 16_384;
 const OPUS = pinnedModel("anthropic", "claude-opus-5-5", 1_000_000);
 const OPUS_200K = pinnedModel("anthropic", "claude-opus-5-5");
 const SMALL_TRIGGER = { "compaction.thresholdTokens": 12_000 };
+/** A 100k trigger whose archive keeps no user prompts beside it, so the frames alone fill the room. */
+const FRAMES_ONLY = { "compaction.thresholdTokens": 100_000, "compaction.v2RetainedMessageBudget": 0 };
 // Reads an archive's text in place of its frames (catalog `snapcompact-text-archive`).
 const DEEPSEEK = pinnedModel("opencode-go", "deepseek-v4.1-flash", 1_000_000);
 
@@ -61,6 +64,16 @@ function fixedTokens(session: AgentSession, model: Model): number {
 	const archiveText =
 		Math.ceil((2 * snapcompact.geometry(snapcompact.resolveShape(model)).capacity * 1.15) / 4) + 2000;
 	return storedContextTokens(session) - session.agent.tokenizer.countMessage(summary) + archiveText;
+}
+
+/** The frames' room under the trigger: the archive's room less the retained prompts' reserve (at most half of it). */
+function frameRoom(session: AgentSession, model: Model, thresholdTokens: number): number {
+	const fixed = fixedTokens(session, model);
+	const room = Math.min(SHARE * (thresholdTokens - fixed), TARGET * thresholdTokens - fixed);
+	const firstKeptEntryId = compactions(session).at(-1)?.firstKeptEntryId ?? "";
+	const prompts = pendingRetainedPromptsBlock(session.sessionManager.getModelBranch(), firstKeptEntryId);
+	const promptTokens = prompts ? session.agent.tokenizer.countTokens(prompts.text) : 0;
+	return room - Math.min(promptTokens, Math.floor(SHARE * room));
 }
 
 function expectOnlySummarized(session: AgentSession): void {
@@ -197,6 +210,45 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expect(frames * framePrice(OPUS)).toBeLessThanOrEqual(TARGET * 100_000 - fixed);
 	});
 
+	it("keeps every summarized user prompt beside an archive whose frames would fill the target", async () => {
+		// ~6k tokens of prompts beside long replies, with kept turns large enough that the 60% target, not the
+		// archive share, bounds the room: frames sized first would fill it and leave the prompts a cut remainder.
+		const sessionManager = SessionManager.inMemory();
+		const turns = 200;
+		for (let i = 0; i < turns; i++) {
+			const timestamp = Date.now() - (turns - i) * 1000;
+			sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `decision ${i}: keep rule ${i}. ${FILLER.repeat(2)}` }],
+				timestamp,
+			});
+			sessionManager.appendMessage({
+				...assistant(OPUS_200K, `reply ${i}: ${FILLER.repeat(64)}`, 1000, 1000),
+				timestamp: timestamp + 100,
+			});
+		}
+		const session = harness.create(
+			OPUS_200K,
+			{
+				"compaction.methodOrder": ["snapcompact", "soft"],
+				"compaction.autoContinue": false,
+				"compaction.keepRecentTokens": 8_000,
+				"compaction.thresholdTokens": 100_000,
+			},
+			{ sessionManager },
+		);
+		await session.compact(undefined, { mode: "snapcompact" });
+
+		expect(latestArchive(session)?.frames.length).toBeGreaterThan(1);
+		const summary = session.messages.find(message => message.role === "compactionSummary");
+		const prompts = summary?.role === "compactionSummary" ? summary.retainedPrompts?.[0] : undefined;
+		const retained = prompts?.type === "text" ? prompts.text : "";
+		// The oldest summarized prompt survives, uncut: the frames were sized around the prompts.
+		expect(retained).toContain("decision 0: keep rule 0");
+		expect(retained).not.toContain("The retained budget ran out");
+		expect(storedContextTokens(session)).toBeLessThanOrEqual(TARGET * 100_000);
+	});
+
 	it("sizes the trigger room without the kept turns' opaque reasoning replay bytes", async () => {
 		const frames = async (signature: string): Promise<number> => {
 			const planned = await planFrames(OPUS, { "compaction.thresholdTokens": 100_000 }, session => {
@@ -250,8 +302,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		const thresholdTokens = 102_000;
 		const plan = async (model: Model): Promise<{ frames: number; room: number }> => {
 			const { frames, session } = await planFrames(model, { "compaction.thresholdTokens": thresholdTokens });
-			const fixed = fixedTokens(session, model);
-			return { frames, room: Math.min(SHARE * (thresholdTokens - fixed), TARGET * thresholdTokens - fixed) };
+			return { frames, room: frameRoom(session, model, thresholdTokens) };
 		};
 		const atPrice = await plan(verified);
 		const atCeiling = await plan(unverified);
@@ -265,8 +316,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		// The room for two frames' worth of text; priced as images, the payload cap would decide.
 		const thresholdTokens = 40_000;
 		const { frames, session } = await planFrames(DEEPSEEK, { "compaction.thresholdTokens": thresholdTokens });
-		const fixed = fixedTokens(session, DEEPSEEK);
-		const room = Math.min(SHARE * (thresholdTokens - fixed), TARGET * thresholdTokens - fixed);
+		const room = frameRoom(session, DEEPSEEK, thresholdTokens);
 		expect(frames).toBe(Math.floor(room / textPrice(DEEPSEEK)));
 		expect(frames).toBeLessThan(Math.min(Math.floor(room / framePrice(DEEPSEEK)), payloadCap(DEEPSEEK)));
 	});
@@ -378,7 +428,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 	});
 
 	it("re-renders toward 60% of the trigger, dropping the oldest frames when a render overshoots", async () => {
-		const { session } = createSession(OPUS, { "compaction.thresholdTokens": 100_000 }, 500);
+		const { session } = createSession(OPUS, FRAMES_ONLY, 500);
 		const compact = snapcompact.compact;
 		const calls: number[] = [];
 		vi.spyOn(snapcompact, "compact").mockImplementation((preparation, options) => {
@@ -407,7 +457,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 	)(
 		"cuts a reader of the archive's text back toward 60% by the text each frame holds when a render overshoots: $name",
 		async ({ filler }) => {
-			const { session } = createSession(DEEPSEEK, { "compaction.thresholdTokens": 100_000 }, 500, false, filler);
+			const { session } = createSession(DEEPSEEK, FRAMES_ONLY, 500, false, filler);
 			const compact = snapcompact.compact;
 			const calls: number[] = [];
 			vi.spyOn(snapcompact, "compact").mockImplementation((preparation, options) => {
@@ -428,7 +478,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 	);
 
 	it("lands a real archive under the target, priced as the trigger counts it", async () => {
-		const { session } = createSession(OPUS, { "compaction.thresholdTokens": 100_000 }, 500);
+		const { session } = createSession(OPUS, FRAMES_ONLY, 500);
 		const spy = vi.spyOn(snapcompact, "compact");
 		await session.compact(undefined, { mode: "snapcompact" });
 		expect(spy).toHaveBeenCalledTimes(1);

@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- After a snapcompact compaction, your earlier prompts are kept as text beside the archive before its images are sized, so a correction you gave earlier in a long session is no longer cut to make room for frames. Before, the frames took the room first and the kept prompts often got only a few hundred tokens of their 64K budget. The note above those prompts also now says they were written during the compacted history, not before it ([#23552](https://github.com/can1357/oh-my-pi/pull/23552) by [@sharifhh](https://github.com/sharifhh))
 - After you switch to a model with a different tokenizer (e.g. GPT to Claude), the context meter now shows the history as the new model counts it, instead of the previous model's count until the next reply. A switch that pushes the session past its compaction point no longer looks half-full right before compacting.
 - Spotlight compaction now drops old thinking blocks before it compacts or elides any file reads. Before, it could keep reasoning that Spotlight ranked as relevant while dropping the files that reasoning led to.
 - Importing `@oh-my-pi/pi-coding-agent` no longer overwrites `Buffer.prototype.toBase64` or fails the type-check with TS2345 in `session-move-notice.ts`, so programs that embed it build with Bun 1.5's `bun compile` ([#23507](https://github.com/can1357/oh-my-pi/issues/23507), [#23512](https://github.com/can1357/oh-my-pi/issues/23512)).
