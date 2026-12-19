@@ -112,12 +112,8 @@ interface TurnOutcome {
 const DELIVERY_OUTPUT_LIMIT = 6_000;
 /** Longest agent id `sanitizeAgentId` keeps; a longer allocation label loses its tail. */
 const AGENT_ID_MAX_CHARS = 48;
-/**
- * Worker ids claimed by a pool whose first launch has not settled. `runStructuredSubagent` registers the id in
- * `AgentRegistry.global()` only after it starts, so two same-name pools in different sessions would otherwise
- * both pass the registry check for `<name>-1` and race for it.
- */
-const inFlightWorkerIds = new Set<string>();
+/** Maximum tagged retries when allocating a globally unique worker id. */
+const MAX_WORKER_ID_RETRIES = 4;
 
 /** Dispatches queued items across keep-alive subagents under one aggregate job. */
 export class WorkPool {
@@ -140,6 +136,7 @@ export class WorkPool {
 	#nextAgentIndex = 1;
 	/** Tells this pool's worker ids apart from same-name pools of other sessions: all share one agent registry. */
 	readonly #workerTag = Snowflake.next().slice(-6);
+	readonly #launchReservations = new Map<string, string>();
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
@@ -313,14 +310,26 @@ export class WorkPool {
 
 	async #spawn(item: WorkPoolItem): Promise<void> {
 		const index = this.#nextAgentIndex++;
-		let id = await reserveStructuredSubagentId(this.session, { label: this.#workerLabel(index, false) });
-		// Another session's pool may already hold this id in the process-global registry: disambiguate.
-		if (AgentRegistry.global().get(id) || inFlightWorkerIds.has(id)) {
-			id = await reserveStructuredSubagentId(this.session, { label: this.#workerLabel(index, true) });
+		const registry = AgentRegistry.global();
+		let id = "";
+		let reservation: string | undefined;
+		for (let attempt = 0; attempt <= MAX_WORKER_ID_RETRIES; attempt++) {
+			const candidate = await reserveStructuredSubagentId(this.session, {
+				label: this.#workerLabel(index, attempt > 0),
+			});
+			if (this.closed || item.status !== "queued") return;
+			const token = registry.reserveLaunch(candidate);
+			if (token !== undefined) {
+				id = candidate;
+				reservation = token;
+				break;
+			}
 		}
-		if (this.closed || item.status !== "queued") return;
-		// No await between the check above and this reservation: a concurrent pool sees the id as taken.
-		inFlightWorkerIds.add(id);
+		if (!reservation) {
+			id = await reserveStructuredSubagentId(this.session, { label: this.#workerLabel(index, true) });
+			if (this.closed || item.status !== "queued") return;
+		}
+		if (reservation) this.#launchReservations.set(id, reservation);
 		const agent: WorkPoolAgent = { id, index, state: "running", queue: [item], turns: 0 };
 		item.agentId = id;
 		this.agents.push(agent);
@@ -328,9 +337,16 @@ export class WorkPool {
 		try {
 			this.#drain(agent);
 		} catch (error) {
-			inFlightWorkerIds.delete(id);
+			this.#releaseLaunchReservation(id);
 			throw error;
 		}
+	}
+
+	#releaseLaunchReservation(id: string): void {
+		const token = this.#launchReservations.get(id);
+		if (!token) return;
+		this.#launchReservations.delete(id);
+		AgentRegistry.global().releaseLaunch(id, token);
 	}
 
 	/**
@@ -445,7 +461,7 @@ export class WorkPool {
 							ownWorkerRef = true;
 						} finally {
 							// The registry now holds the id (or the launch failed): the reservation has done its job.
-							inFlightWorkerIds.delete(agent.id);
+							this.#releaseLaunchReservation(agent.id);
 						}
 					} else {
 						result = await runSubagentFollowUpTurn({
@@ -659,7 +675,7 @@ export class WorkPool {
 			if (item.status !== "queued") continue;
 			item.status = "cancelled";
 			dropped.push(item.id);
-			inFlightWorkerIds.delete(item.id);
+			this.#releaseLaunchReservation(item.id);
 		}
 		for (const agent of this.agents) agent.queue.splice(0);
 		this.#freshQueue.splice(0);
