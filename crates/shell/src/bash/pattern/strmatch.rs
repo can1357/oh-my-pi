@@ -94,6 +94,11 @@ impl Unit for u32 {
 		if flags & CASEFOLD == 0 {
 			return self;
 		}
+		// In a UTF-8 locale Bash folds one wide character at a time. The
+		// simple lowercase of İ is i, not Rust's full mapping i + U+0307.
+		if self == Self::from('\u{0130}') {
+			return Self::from('i');
+		}
 		char::from_u32(self)
 			.filter(|c| c.is_uppercase())
 			.and_then(|c| {

@@ -605,4 +605,13 @@ mod tests {
 		// Invalid UTF-8 falls back to bytes.
 		assert!(Pattern::compile(b"a??", u).matches(b"a\xc3\x28"));
 	}
+
+	#[test]
+	fn nocase_folds_dotted_capital_i_only_in_utf8_matching() {
+		let dotted_i = "İ".as_bytes();
+		assert!(Pattern::compile(dotted_i, PatOpts::shell(false, true, true)).matches(b"i"));
+		assert!(!Pattern::compile(dotted_i, PatOpts::shell(false, false, true)).matches(b"i"));
+		assert!(!Pattern::compile(dotted_i, PatOpts::shell(false, true, false)).matches(b"i"));
+		assert!(Pattern::compile("+(İ)".as_bytes(), PatOpts::shell(true, true, true)).matches(b"ii"));
+	}
 }
