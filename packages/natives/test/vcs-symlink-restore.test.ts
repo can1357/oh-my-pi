@@ -126,6 +126,36 @@ describe.skipIf(process.platform === "win32")("worktree symlink materialization"
 		expect(readFileSync(join(repo, "link"), "utf8")).toBe("picked\n");
 	});
 
+	test("cherry-pick replaces a regular file with a symlink", async () => {
+		const { repo } = await fixture();
+		writeFileSync(join(repo, "link"), "plain\n");
+		await git(repo, "add", "link");
+		await git(repo, "commit", "-qm", "file");
+		await git(repo, "checkout", "-qb", "other");
+		rmSync(join(repo, "link"));
+		symlinkSync("target.txt", join(repo, "link"), "file");
+		await git(repo, "add", "link");
+		await git(repo, "commit", "-qm", "symlink");
+		await git(repo, "checkout", "-q", "main");
+
+		await vcsGitDiscover(repo)!.cherryPick("other");
+
+		expect(readlinkSync(join(repo, "link"))).toBe("target.txt");
+	});
+
+	test("restore replaces a regular file with its tracked symlink", async () => {
+		const { repo } = await fixture();
+		symlinkSync("target.txt", join(repo, "link"), "file");
+		await git(repo, "add", "link");
+		await git(repo, "commit", "-qm", "link");
+		rmSync(join(repo, "link"));
+		writeFileSync(join(repo, "link"), "plain\n");
+
+		await vcsGitDiscover(repo)!.restore({ files: ["link"], worktree: true });
+
+		expect(readlinkSync(join(repo, "link"))).toBe("target.txt");
+	});
+
 	test("applying a deletion does not remove a file through a symlinked parent", async () => {
 		const { repo, outside } = await fixture();
 		mkdirSync(join(repo, "dir"));

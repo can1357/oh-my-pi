@@ -2393,6 +2393,13 @@ pub(super) fn write_worktree_blob(
 		#[cfg(unix)]
 		{
 			use std::os::unix::{ffi::OsStrExt, fs::symlink};
+			// A regular file at the leaf (a file -> symlink typechange) would make
+			// symlink() fail.
+			match fs::remove_file(&absolute) {
+				Ok(()) => {},
+				Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+				Err(err) => return Err(err.into()),
+			}
 			symlink(std::ffi::OsStr::from_bytes(&bytes), &absolute)?;
 		}
 		#[cfg(not(unix))]
