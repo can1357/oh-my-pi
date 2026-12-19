@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Composer predictions no longer vanish when a turn you did not start runs, such as a background job result or an IRC message: they stay until the next prediction keeps, drops or replaces them.
+- Composer predictions no longer vanish when a turn you did not start runs, such as a background job result or an IRC message: they stay until the next prediction keeps, drops or replaces them ([#23482](https://github.com/can1357/oh-my-pi/pull/23482) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.4] - 2026-12-19
 
