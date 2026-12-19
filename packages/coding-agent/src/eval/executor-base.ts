@@ -12,7 +12,7 @@ import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../tools/output-meta";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -86,8 +86,6 @@ export interface KernelExecutorBaseOptions {
 	signal?: AbortSignal;
 	onStatus?: (event: JsStatusEvent) => void;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
 	/** Host collector shared by this cell's I/O and bridged writes. */
@@ -570,7 +568,7 @@ export async function executeWithKernelBase<
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});
@@ -627,7 +625,6 @@ export async function executeWithKernelBase<
 					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,
 					emitStatus,
-					onReply: options.onReply,
 					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
 					touchLog: options.touchLog,
