@@ -66,6 +66,8 @@ pub struct Backend {
 	pub api_key:  Option<String>,
 	/// Self-hosted or proxy base URL replacing the service default.
 	pub base_url: Option<String>,
+	/// Extra request headers; a header the request sets itself keeps its value.
+	pub headers:  Vec<(String, String)>,
 }
 
 fn base<'a>(backend: &'a Backend, default: &'a str) -> &'a str {
@@ -150,7 +152,7 @@ fn key(backend: &Backend) -> Option<&str> {
 /// The request asking `backend` to read `target`, or `None` when the backend
 /// lacks a key it needs or the target is not a plain http(s) URL.
 pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
-	match backend.kind {
+	let mut request = match backend.kind {
 		Kind::Jina if plain_target(target) => {
 			let mut headers = vec![
 				("Accept".to_owned(), "text/markdown".to_owned()),
@@ -159,7 +161,7 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 			if let Some(key) = key(backend) {
 				headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
 			}
-			Some(Request {
+			Request {
 				url: format!("{}/{target}", base(backend, JINA_DEFAULT_BASE)),
 				method: "GET".to_owned(),
 				headers,
@@ -167,19 +169,25 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 				max_bytes: JINA_MAX_BYTES,
 				purpose: Purpose::Remote,
 				retry: Retry::None,
-			})
+			}
 		},
-		Kind::Firecrawl if plain_target(target) => Some(json_request(
+		Kind::Firecrawl if plain_target(target) => json_request(
 			firecrawl_endpoint(backend)?,
 			vec![("Authorization".to_owned(), format!("Bearer {}", key(backend)?))],
 			&json!({ "url": target.as_str(), "formats": ["markdown"] }),
 			// Firecrawl marks 408, 429 and 5xx retryable; one quick retry before
 			// the next reader.
 			Retry::Transient,
-		)),
-		Kind::Parallel => parallel_request(backend, target, "Extract the main content"),
-		_ => None,
+		),
+		Kind::Parallel => parallel_request(backend, target, "Extract the main content")?,
+		_ => return None,
+	};
+	for (name, value) in &backend.headers {
+		if header(&request.headers, name).is_none() {
+			request.headers.push((name.clone(), value.clone()));
+		}
 	}
+	Some(request)
 }
 
 /// Ask Parallel for excerpts matching a site-specific extraction objective.
@@ -295,7 +303,12 @@ mod tests {
 	use super::*;
 
 	fn backend(kind: Kind, key: Option<&str>, base: Option<&str>) -> Backend {
-		Backend { kind, api_key: key.map(str::to_owned), base_url: base.map(str::to_owned) }
+		Backend {
+			kind,
+			api_key: key.map(str::to_owned),
+			base_url: base.map(str::to_owned),
+			headers: Vec::new(),
+		}
 	}
 
 	fn reply(body: &str) -> Response {
@@ -365,5 +378,23 @@ mod tests {
 
 		let extract = json!({ "results": [{ "url": "https://x.test/post", "excerpts": ["", PROSE], "full_content": "x" }] });
 		assert_eq!(parse(Kind::Parallel, &reply(&extract.to_string())).as_deref(), Some(PROSE));
+	}
+
+	#[test]
+	fn extra_headers_never_replace_the_requests_own() {
+		let mut jina = backend(Kind::Jina, Some("k"), None);
+		jina.headers = vec![
+			("X-Proxy-Token".to_owned(), "proxy".to_owned()),
+			("authorization".to_owned(), "Bearer configured".to_owned()),
+		];
+		let request = request(&jina, &Url::parse("https://x.test/post").unwrap()).unwrap();
+		assert_eq!(header(&request.headers, "x-proxy-token"), Some("proxy"));
+		let authorizations: Vec<&str> = request
+			.headers
+			.iter()
+			.filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+			.map(|(_, value)| value.as_str())
+			.collect();
+		assert_eq!(authorizations, ["Bearer k"]);
 	}
 }
