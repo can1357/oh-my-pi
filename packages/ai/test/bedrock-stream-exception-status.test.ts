@@ -82,6 +82,6 @@ it.each([
 			fetch: async () => new Response(frame, { headers: { "content-type": "application/vnd.amazon.eventstream" } }),
 		}).result();
 		expect(result.errorStatus).toBe(400);
-		expect(isContextOverflow(result, model.contextWindow)).toBe(overflow);
+		expect(isContextOverflow(result, model.contextWindow ?? undefined)).toBe(overflow);
 	},
 );

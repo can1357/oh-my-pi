@@ -1208,22 +1208,20 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				}
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
+			const contextWindow = model.contextWindow ?? 0;
 			// Converse uses the same diagnostic for unrelated validation failures. Only
 			// turn it into a compaction signal on an opted-in model near its effective window.
 			if (
 				result.stopReason === "error" &&
 				firstTokenTime === undefined &&
-				model.contextWindow > 0 &&
+				contextWindow > 0 &&
 				options.estimatedPromptTokens !== undefined &&
 				sentMaxTokens !== undefined &&
 				isOpaqueModelValidationError(error)
 			) {
 				const headway = outputFitHeadway(model);
 				// Include requests just below the fitted cap: the same estimation error can affect them.
-				if (
-					headway !== undefined &&
-					options.estimatedPromptTokens + sentMaxTokens >= model.contextWindow - headway * 2
-				) {
+				if (headway !== undefined && options.estimatedPromptTokens + sentMaxTokens >= contextWindow - headway * 2) {
 					result.id = AIError.addFlag(result.id, AIError.Flag.ContextOverflow);
 				}
 			}

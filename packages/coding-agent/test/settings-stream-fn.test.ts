@@ -285,7 +285,7 @@ describe("createSettingsAwareStreamFn", () => {
 			},
 		}).result();
 		expect(result.errorStatus).toBe(400);
-		expect(isContextOverflow(result, model.contextWindow)).toBe(true);
+		expect(isContextOverflow(result, model.contextWindow ?? undefined)).toBe(true);
 	});
 
 	it("fits the output cap at the called model's prices, not an earlier model's", () => {
