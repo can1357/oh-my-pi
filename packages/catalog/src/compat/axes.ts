@@ -321,6 +321,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"thinking-default-level": { key: "defaultLevel", set: "thinking", shape: "scalar", values: STANDARD_EFFORTS },
 	"thinking-effort-budgets": { key: "effortBudgets", set: "thinking", shape: "object" },
 	"thinking-effort-map": { key: "effortMap", set: "thinking", shape: "object" },
+	/** Alias-only `thinking-effort-map`: folds an effort the ladder does not serve; never rewrites a served one. */
+	"thinking-effort-aliases": { key: "effortAliases", set: "thinking", shape: "object" },
 	"thinking-efforts": { key: "efforts", set: "thinking", shape: "array", values: THINKING_EFFORTS, emptyArray: true },
 	"thinking-mode": {
 		key: "mode",

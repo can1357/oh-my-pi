@@ -6,6 +6,7 @@ import {
 	clampThinkingLevelForModel,
 	getSupportedEfforts,
 	getSupportedStandardEfforts,
+	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
@@ -389,6 +390,24 @@ export function effortCeilingFor(
 	model: Model | undefined,
 ): Effort | undefined {
 	return typeof ceiling === "function" ? ceiling(model) : ceiling;
+}
+
+/**
+ * `ceiling` further capped at `parent`, the spawning session's effective effort, so a subagent never thinks
+ * harder than the agent that spawned it. On a model whose lowest effort is above `parent` the cap is that floor:
+ * unlike a `task.maxEffort` breach, the child runs as low as its model allows instead of failing or skipping it.
+ */
+export function capEffortCeilingAtParent(
+	ceiling: ThinkingLevelCeiling | undefined,
+	parent: Effort,
+): ThinkingLevelCeiling {
+	return model => {
+		const floor = model && minimumSupportedEffort(model);
+		const cap =
+			floor !== undefined && THINKING_EFFORTS.indexOf(floor) > THINKING_EFFORTS.indexOf(parent) ? floor : parent;
+		const own = effortCeilingFor(ceiling, model);
+		return own !== undefined && THINKING_EFFORTS.indexOf(own) < THINKING_EFFORTS.indexOf(cap) ? own : cap;
+	};
 }
 
 /**

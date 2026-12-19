@@ -8,7 +8,8 @@
  * the final shipped behavior belongs in release notes.
  *
  * For every non-empty `[Unreleased]` section this script hands the whole section
- * to a model (default `openai-codex/gpt-6.2-sol` via `@oh-my-pi/pi-ai`),
+ * to a model (default `openai-codex/gpt-6.2-sol` via `@oh-my-pi/pi-ai`, falling
+ * back to omp's `@smol` role model when it fails),
  * and asks for a complete replacement grouped by changelog category. The model
  * returns structured sections/items; markdown is rendered locally so only the
  * Unreleased section changes and formatting stays deterministic.
@@ -44,7 +45,9 @@ import {
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
 import { discoverAuthStorage } from "@oh-my-pi/pi-ai/auth-broker";
-import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModels, getBundledProviders, resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
+import { expandRoleAlias, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	type ChangelogDocument,
 	changelogPaths,
@@ -59,7 +62,7 @@ import {
 const SOURCE_LABEL = "rewrite-changelog";
 const DEFAULT_MODEL = "openai-codex/gpt-6.2-sol";
 /** Tried in order after the primary model fails (quota exhaustion, auth, hard API errors). */
-const FALLBACK_MODELS: string[] = [];
+const FALLBACK_MODELS: string[] = ["@smol"];
 
 // --------------------------------------------------------------------------
 // Prompts
@@ -112,13 +115,25 @@ interface RewriteModel {
 }
 
 /**
- * Resolves `<provider>/<model-id>` against the bundled catalog and binds it to a
+ * Resolves `<provider>/<model-id>`, or a role alias (`@smol`) through omp's
+ * `modelRoles` setting, against the bundled catalog.
+ */
+function resolveModelSpec(spec: string, roles: Settings): { provider: string; model: Model<Api> } {
+	const configured = expandRoleAlias(spec, roles);
+	if (configured === spec) return resolveBundledModelSpec(spec, "--model");
+	const { model } = parseModelPattern(configured, getBundledProviders().flatMap(getBundledModels));
+	if (!model) throw new Error(`${spec} resolves to "${configured}", which is not in the bundled catalog`);
+	return { provider: model.provider, model };
+}
+
+/**
+ * Resolves `modelSpec` (see {@link resolveModelSpec}) and binds it to a
  * `storage` key resolver. A resolver (not a captured bearer) lets
  * `completeSimple` refresh, disable, and rotate a rejected credential, which
  * also reports revoked tokens back to the auth broker.
  */
-async function openModel(modelSpec: string, storage: AuthStorage): Promise<RewriteModel> {
-	const { provider, model } = resolveBundledModelSpec(modelSpec, "--model");
+async function openModel(modelSpec: string, storage: AuthStorage, roles: Settings): Promise<RewriteModel> {
+	const { provider, model } = resolveModelSpec(modelSpec, roles);
 	if (!(await storage.keys.get(provider))) {
 		throw new Error(
 			`no credentials for provider "${provider}" via ${SOURCE_LABEL} (check broker or run \`omp login\`)`,
@@ -360,6 +375,7 @@ async function run(options: RunOptions): Promise<RunResult> {
 	const specs = [options.model, ...FALLBACK_MODELS.filter(spec => spec !== options.model)];
 	const opened = new Map<string, Promise<RewriteModel>>();
 	let auth: Promise<AuthStorage> | undefined;
+	let roles: Promise<Settings> | undefined;
 	// Once a model spec fails (all requestRewrite retries or open error), later
 	// files skip straight to the next spec instead of re-burning its retries.
 	let activeSpec = 0;
@@ -375,7 +391,8 @@ async function run(options: RunOptions): Promise<RunResult> {
 				let model = opened.get(spec);
 				if (!model) {
 					auth ??= discoverAuthStorage({ sourceLabel: SOURCE_LABEL });
-					model = auth.then(storage => openModel(spec, storage));
+					roles ??= Settings.loadReadOnly();
+					model = Promise.all([auth, roles]).then(([storage, settings]) => openModel(spec, storage, settings));
 					opened.set(spec, model);
 				}
 				return await requestRewrite(await model, packageName, entries);
