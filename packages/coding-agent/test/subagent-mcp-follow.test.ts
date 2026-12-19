@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -10,6 +10,7 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
 import { followMCPTools } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "./fixtures/many-tools-mcp";
@@ -120,5 +121,90 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		expect(await runColliding()).toBe(KERNEL_RESULT);
 		// The rest of alpha's proxies still follow the reload.
 		expect(child.getEnabledToolNames()).toContain(`mcp__alpha_${manyToolName(1)}`);
+	}, 20_000);
+
+	it("forwards a host-installed mcpManager from an enableMCP:false session to subagents and mcp:// (#23390)", async () => {
+		MCPManager.resetForTests();
+		await reload("alpha");
+		const createParent = async (restrictToolNames: boolean, toolNames?: string[]) => {
+			const { session } = await createAgentSession({
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				modelRegistry: new ModelRegistry(authStorage),
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated(),
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableLsp: false,
+				enableMCP: false,
+				restrictToolNames,
+				toolNames,
+				skipPythonPreflight: true,
+			});
+			sessions.push(session);
+			return session;
+		};
+		const readMcp = async (session: AgentSession) => {
+			const readTool = session.getToolByName("read");
+			if (!readTool) throw new Error("read tool missing");
+			const result = await readTool.execute("mcp-list", { path: "mcp://" });
+			return result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+		};
+
+		const parent = await createParent(false);
+		expect(MCPManager.instance()).toBeUndefined();
+		await expect(readMcp(parent)).rejects.toThrow("No MCP manager available");
+
+		parent.setHostMcpManager(manager);
+		expect(MCPManager.instance()).toBeUndefined();
+		expect(await readMcp(parent)).toContain("MCP resources");
+
+		let spawnedDeferred = Promise.withResolvers<taskExecutor.ExecutorOptions>();
+		const runSubprocessSpy = spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
+			spawnedDeferred.resolve(options);
+			return {
+				id: options.id ?? "sub-1",
+				agent: "task",
+				task: "check",
+				exitCode: 0,
+				output: "ok",
+				stderr: "",
+				truncated: false,
+				durationMs: 0,
+				tokens: 0,
+			};
+		});
+		try {
+			const taskTool = parent.getToolByName("task");
+			if (!taskTool) throw new Error("task tool missing");
+			await taskTool.execute("spawn-1", {
+				context: "check",
+				tasks: [{ agent: "task", task: "check", solutionSpace: "check mcp forwarding" }],
+			});
+			const spawnedOptions = await spawnedDeferred.promise;
+			expect(spawnedOptions.enableMCP).toBe(true);
+			expect(spawnedOptions.mcpManager).toBe(manager);
+
+			spawnedDeferred = Promise.withResolvers<taskExecutor.ExecutorOptions>();
+			parent.setHostMcpManager(undefined);
+			await expect(readMcp(parent)).rejects.toThrow("No MCP manager available");
+			await taskTool.execute("spawn-2", {
+				context: "check",
+				tasks: [{ agent: "task", task: "check2", solutionSpace: "check cleared mcp forwarding" }],
+			});
+			const clearedOptions = await spawnedDeferred.promise;
+			expect(clearedOptions.enableMCP).toBe(false);
+			expect(clearedOptions.mcpManager).toBeUndefined();
+		} finally {
+			runSubprocessSpy.mockRestore();
+		}
+
+		const restricted = await createParent(true, ["read"]);
+		restricted.setHostMcpManager(manager);
+		await expect(readMcp(restricted)).rejects.toThrow("No MCP manager available");
 	}, 20_000);
 });

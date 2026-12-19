@@ -3708,7 +3708,10 @@ export class AcpAgent implements Agent {
 
 	async #configureMcpServers(record: ManagedSessionRecord, servers: McpServer[]): Promise<void> {
 		if (record.mcpManager) {
-			await record.mcpManager.disconnectAll();
+			const previous = record.mcpManager;
+			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
+			await previous.disconnectAll();
 		}
 		// Drain any in-flight refresh queued by a previous configuration: a refresh
 		// that already passed its manager guard could otherwise finish applying a
@@ -3746,6 +3749,7 @@ export class AcpAgent implements Agent {
 		}
 		if (Object.keys(configs).length === 0) {
 			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
 			await record.session.refreshMCPTools([]);
 			return;
 		}
@@ -3796,6 +3800,7 @@ export class AcpAgent implements Agent {
 		// reconnect hook retries with the fresh credential. The client is told
 		// through a chunk instead of the session refusing to load.
 		record.mcpManager = manager;
+		record.session.setHostMcpManager(manager);
 		await enqueueMcpToolsRefresh();
 		// The failure chunk is queued, not sent: `#configureMcpServers` runs
 		// inside `#registerPreparedSession`, before the newSession/loadSession
@@ -3870,12 +3875,14 @@ export class AcpAgent implements Agent {
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
 		if (record.mcpManager) {
+			const previous = record.mcpManager;
+			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
 			try {
-				await record.mcpManager.disconnectAll();
+				await previous.disconnectAll();
 			} catch (error) {
 				logger.warn("Failed to disconnect ACP MCP servers", { error });
 			}
-			record.mcpManager = undefined;
 		}
 		try {
 			await record.session.dispose({ reason });
