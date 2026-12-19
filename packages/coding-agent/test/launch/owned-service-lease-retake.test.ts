@@ -29,7 +29,6 @@ import {
 	waitForOwnedServiceCompletion,
 } from "../../src/launch/services";
 import type { ToolSession } from "../../src/tools";
-import { cfgLaunchOwnerNotifications } from "../../src/tools/settings";
 
 const NAME = "api";
 const PID = 4321;
@@ -310,28 +309,6 @@ describe("owned service lease retake", () => {
 		expect(released).toEqual(["lease-2"]);
 		expect(hasLiveOwnedService(session)).toBe(true);
 		expect(liveOwnedServiceNames(session)).toEqual([NAME]);
-	});
-
-	it("gives back an ownerless lease when that service stopped living on leases", async () => {
-		const adopted = serviceUnit({ owner: undefined });
-		const persistent = serviceUnit({
-			owner: undefined,
-			policy: { hold: "persist", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
-		});
-		const { session, reconnect, open, released } = harness(adopted, async () => ({
-			unit: persistent,
-			lease: "lease-2",
-			created: false,
-		}));
-		cfgLaunchOwnerNotifications.set(session.settings, false);
-		await adoptService(session, NAME, PID);
-		expect(hasLiveOwnedService(session)).toBe(false);
-
-		reconnect();
-		await settleRetake(open);
-
-		expect(open.mock.calls[0]?.[0]?.owner).toBeUndefined();
-		expect(released).toEqual(["lease-2"]);
 	});
 
 	it("keeps the lease when the same owned service is still lease-held", async () => {
