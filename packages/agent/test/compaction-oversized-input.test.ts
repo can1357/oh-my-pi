@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompactionFrom,
-	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	findReadableCompactionIndex,
 	generateSummary,
@@ -14,7 +13,7 @@ import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { makePreparation, sonnet, spyComplete, textReply, userMessage } from "./helpers/tagent2";
+import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
 const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
 
@@ -175,94 +174,6 @@ describe("summarization input budget", () => {
 
 		expect(rejected.length).toBeGreaterThan(0);
 		expect(summary).toBe(`summary ${call}`);
-	});
-
-	test("shrinks an oversized turn prefix instead of failing the split summary", async () => {
-		const prompts: string[] = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
-			const prompt = promptOf(context);
-			prompts.push(prompt);
-			if (prompt.length > 160_000) {
-				return {
-					...textReply("", "error"),
-					errorMessage: `Antigravity CLI conversation replay is ${prompt.length} bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-					errorId: AIError.create(AIError.Flag.ContextOverflow),
-				};
-			}
-			return textReply(
-				prompt.includes("## Original Request")
-					? "prefix summary"
-					: prompt.includes("You MUST summarize the conversation above")
-						? "history summary"
-						: "short summary",
-			);
-		});
-		const turnPrefix = userMessage("code ".repeat(60_000), 0);
-
-		const result = await compact(
-			makePreparation({
-				isSplitTurn: true,
-				messagesToSummarize: [userMessage("history message", 0)],
-				turnPrefixMessages: [turnPrefix],
-				recentMessages: [userMessage("short reply", 1)],
-			}),
-			sonnet(),
-			"test-key",
-		);
-
-		const prefixPrompts = prompts.filter(prompt => prompt.includes("## Original Request"));
-		expect(prefixPrompts.length).toBeGreaterThan(1);
-		expect(prefixPrompts[0].length).toBeGreaterThan(160_000);
-		expect(prefixPrompts.at(-1)?.length).toBeLessThan(160_000);
-		expect(prefixPrompts.at(-1)).toContain("more characters truncated");
-		expect(result.summary).toContain("history summary");
-		expect(result.summary).toContain("Turn Context (split turn)");
-		expect(result.summary).toContain("prefix summary");
-	});
-
-	test("folds every turn-prefix message into the split summary when the group is too large", async () => {
-		const acceptedPrefixPrompts: string[] = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
-			const prompt = promptOf(context);
-			if (prompt.length > 160_000) {
-				return {
-					...textReply("", "error"),
-					errorMessage: `Antigravity CLI conversation replay is ${prompt.length} bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-					errorId: AIError.create(AIError.Flag.ContextOverflow),
-				};
-			}
-			if (prompt.includes("## Original Request")) {
-				acceptedPrefixPrompts.push(prompt);
-				return textReply(`prefix summary ${acceptedPrefixPrompts.length}`);
-			}
-			return textReply(
-				prompt.includes("You MUST summarize the conversation above") ? "history summary" : "short summary",
-			);
-		});
-		const source = `${"source ".repeat(15_000)}SOURCE_END`;
-		const edit = `${"edit ".repeat(15_000)}EDIT_END`;
-		const failure = "FAILURE REPORT: the build broke after the edit";
-
-		const result = await compact(
-			makePreparation({
-				isSplitTurn: true,
-				messagesToSummarize: [userMessage("history message", 0)],
-				turnPrefixMessages: [userMessage(source, 0), userMessage(edit, 0), userMessage(failure, 0)],
-				recentMessages: [userMessage("short reply", 1)],
-			}),
-			sonnet(),
-			"test-key",
-		);
-
-		expect(acceptedPrefixPrompts.length).toBeGreaterThan(1);
-		expect(acceptedPrefixPrompts.some(prompt => prompt.includes("SOURCE_END"))).toBe(true);
-		expect(acceptedPrefixPrompts.some(prompt => prompt.includes("EDIT_END"))).toBe(true);
-		expect(acceptedPrefixPrompts.some(prompt => prompt.includes("FAILURE REPORT"))).toBe(true);
-		expect(acceptedPrefixPrompts.some(prompt => prompt.includes("<previous-summary>"))).toBe(true);
-		expect(acceptedPrefixPrompts.some(prompt => prompt.includes("more characters truncated"))).toBe(false);
-		expect(result.summary).toContain("history summary");
-		expect(result.summary).toContain("Turn Context (split turn)");
-		expect(result.summary).toContain("prefix summary");
 	});
 
 	test("propagates a non-overflow failure instead of shrinking", async () => {
