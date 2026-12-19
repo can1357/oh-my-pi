@@ -18,7 +18,7 @@ describe("saved-reset targets", () => {
 	it("lists every reset provider when the provider is unknown", () => {
 		const parsed = parseResetUsageTarget("gemini/1", "/usage reset");
 		expect(parsed).toEqual({
-			error: 'Unknown reset provider "gemini". Use anthropic, openai-codex or stencil.',
+			error: 'Unknown reset provider "gemini". Use anthropic, openai-codex, stencil, or zai.',
 		});
 	});
 });
