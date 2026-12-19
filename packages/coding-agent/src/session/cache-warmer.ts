@@ -156,11 +156,6 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
 			compat !== undefined && "supportsLongCacheRetention" in compat && compat.supportsLongCacheRetention === true
 		);
 	}
-	// Factory Droid resolves long retention per upstream at request time, so
-	// warming starts on the 5m tier and adopts 1h once a response reports it.
-	// A model declaring only a 1h lifetime (a long-only `promptCache` override)
-	// starts on 1h instead, and stops if a response reports a 5m write.
-	if (model.api === "factory-droid-agent") return model.promptCache?.short === undefined;
 	if (model.api === "bedrock-converse-stream") {
 		return (
 			compat !== undefined &&

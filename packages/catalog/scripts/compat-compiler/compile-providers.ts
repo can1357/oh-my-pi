@@ -63,7 +63,6 @@ const KNOWN_APIS = [
 	"cursor-agent",
 	"gitlab-duo-agent",
 	"devin-agent",
-	"factory-droid-agent",
 	"antigravity-acp",
 	"apple-foundation-models",
 ] as const satisfies readonly KnownApi[];

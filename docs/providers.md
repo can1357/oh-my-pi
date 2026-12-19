@@ -184,7 +184,6 @@ The variables below supply credentials after runtime/config overrides and stored
 | `opencode-zen`, `opencode-go`    | `OPENCODE_API_KEY`                                                                  |
 | `cline-pass`                     | `CLINE_API_KEY`                                                                     |
 | `stencil`                        | `STENCIL_API_KEY` (`sk-omp-…`) or `/login stencil`; optional `STENCIL_CLOUD_URL`    |
-| `factory-droid`                  | none — use `/login factory-droid`                                                   |
 | `firepass`                       | `FIREPASS_API_KEY`                                                                  |
 | `wafer-serverless`               | `WAFER_SERVERLESS_API_KEY`                                                          |
 | `xiaomi`                         | `XIAOMI_API_KEY`                                                                    |

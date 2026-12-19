@@ -202,10 +202,8 @@ export function createSettingsAwareStreamFn(
 			...(fallbacks !== undefined ? { fallbacks } : {}),
 			...(storeResponses !== undefined ? { storeResponses } : {}),
 			// A per-call worker never switches models: no fallback chain, including a
-			// caller-supplied one, and Factory drops its own refusal chain.
-			...(slowModeContext?.disableServerSideFallback || cfgOffline.get(settings)
-				? { fallbacks: undefined, disableServerSideFallback: true }
-				: {}),
+			// caller-supplied one.
+			...(slowModeContext?.disableServerSideFallback || cfgOffline.get(settings) ? { fallbacks: undefined } : {}),
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
