@@ -9,7 +9,6 @@
 
 ### Fixed
 
-- `omp auth-broker serve`, `login`, `list` and `omp auth-gateway serve`, `check` load extension providers, so their logins refresh and their models route ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 - `omp auth-broker serve`, `login`, `list` and `omp auth-gateway serve` load extension providers, so their logins refresh and their models route; an extension that cannot be read or loaded is skipped with a warning ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.3] - 2026-12-19
