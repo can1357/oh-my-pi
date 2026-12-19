@@ -2261,7 +2261,21 @@ function buildGitLabDuoWorkflowActionResponse(
 }
 
 function gitLabToolResultToText(toolResult: ToolResultMessage): string {
-	return toolResult.content.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`)).join("\n");
+	return toolResult.content
+		.map(item => {
+			switch (item.type) {
+				case "text":
+					return item.text;
+				case "image":
+					return `[${item.mimeType} image]`;
+				case "audio":
+					return `[${item.mimeType} audio]`;
+				case "video":
+				case "video_data":
+					return `[${item.mimeType} video]`;
+			}
+		})
+		.join("\n");
 }
 
 function buildGitLabMcpToolDefinition(tool: Tool): GitLabMcpToolDefinition {
@@ -2766,7 +2780,21 @@ function gitLabDuoWorkflowMessageContentToText(message: Message): string {
 
 function gitLabDuoWorkflowUserContentToText(message: Exclude<Message, AssistantMessage>): string {
 	if (typeof message.content === "string") return message.content;
-	return message.content.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`)).join("\n");
+	return message.content
+		.map(item => {
+			switch (item.type) {
+				case "text":
+					return item.text;
+				case "image":
+					return `[${item.mimeType} image]`;
+				case "audio":
+					return `[${item.mimeType} audio]`;
+				case "video":
+				case "video_data":
+					return `[${item.mimeType} video]`;
+			}
+		})
+		.join("\n");
 }
 
 export function describeGitLabDuoWorkflowSocketEvent(event: unknown): string {

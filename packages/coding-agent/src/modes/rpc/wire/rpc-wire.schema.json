@@ -1014,6 +1014,14 @@
 				},
 				"sourcePath": {
 					"type": "string"
+				},
+				"url": {
+					"type": "string"
+				},
+				"providerFile": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
 				}
 			},
 			"required": [
@@ -1022,6 +1030,60 @@
 				"mimeType"
 			],
 			"description": "Inline audio attachment carried in user or tool-result messages.",
+			"x-open": true
+		},
+		"VideoDataContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "video_data"
+				},
+				"data": {
+					"type": "string",
+					"description": "Base64-encoded video bytes, or empty when supplied via remote URL or `providerFile`."
+				},
+				"mimeType": {
+					"type": "string"
+				},
+				"durationSeconds": {
+					"type": "number"
+				},
+				"width": {
+					"type": "number"
+				},
+				"height": {
+					"type": "number"
+				},
+				"fps": {
+					"type": "number"
+				},
+				"hasAudio": {
+					"type": "boolean"
+				},
+				"startOffsetSec": {
+					"type": "number"
+				},
+				"endOffsetSec": {
+					"type": "number"
+				},
+				"sourcePath": {
+					"type": "string"
+				},
+				"url": {
+					"type": "string"
+				},
+				"providerFile": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				}
+			},
+			"required": [
+				"type",
+				"data",
+				"mimeType"
+			],
+			"description": "Inline, remote-URL, or provider-uploaded video input block.",
 			"x-open": true
 		},
 		"ToolCall": {
@@ -1120,6 +1182,9 @@
 				},
 				{
 					"$ref": "#/$defs/AudioContent"
+				},
+				{
+					"$ref": "#/$defs/VideoDataContent"
 				}
 			]
 		},

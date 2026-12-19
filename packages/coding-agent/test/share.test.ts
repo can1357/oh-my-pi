@@ -156,6 +156,28 @@ describe("sealToFit", () => {
 		expect(flat).toContain("[image omitted from share]");
 		expect(flat).toContain("see screenshot");
 	});
+
+	test("replaces oversized inline audio and video blocks with placeholders before trimming text", async () => {
+		const key = await makeKey();
+		const entryWithMedia = message("av", {
+			role: "user",
+			content: [
+				{ type: "text", text: "keep description" },
+				{ type: "audio", data: randomHex(2_000), mimeType: "audio/mpeg" },
+				{ type: "video_data", data: randomHex(2_000), mimeType: "video/mp4" },
+			],
+		});
+		const data = sessionData([entryWithMedia], "av");
+
+		const { sealed, truncated } = await sealToFit(key, data, TEST_MAX_SEALED_BYTES);
+
+		expect(truncated).toBe(true);
+		const flat = JSON.stringify(await open(key, sealed));
+		expect(flat).toContain("[audio omitted from share]");
+		expect(flat).toContain("[video omitted from share]");
+		expect(flat).toContain("keep description");
+		expect(flat).not.toContain("…[truncated for share]");
+	});
 });
 
 describe("buildShareSnapshot", () => {

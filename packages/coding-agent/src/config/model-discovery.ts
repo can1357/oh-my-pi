@@ -28,11 +28,14 @@ import {
 	perTokenPricingCost,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { ollamaInputModalitiesFromCapabilities } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import {
 	type AdvertisedReasoning,
 	withAdvertisedEfforts,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
+	INPUT_MODALITIES,
+	type InputModality,
 	type KindApiKind,
 	type ModelKind,
 	type ModelSpec,
@@ -304,26 +307,26 @@ type OllamaDiscoveredModelMetadata = {
 	reasoning?: boolean;
 	/** `/api/show` `tools` capability; `undefined` when the server reports no capabilities. */
 	supportsTools?: boolean;
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	contextWindow?: number;
 };
 
 type LlamaCppDiscoveredServerMetadata = {
 	contextWindow?: number;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	maxTokens?: "contextWindow";
 };
 
 type DiscoveredModelRuntimeMetadata = {
 	contextWindow?: number;
 	maxTokens?: number;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 };
 
 type LlamaCppModelListEntry = {
 	id: string;
 	decision: boolean;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	runtimeContextWindow?: number;
 	/**
 	 * `--ctx-size` extracted from the entry's `status.args` (rendered CLI arg
@@ -493,7 +496,7 @@ function extractLlamaCppModelContextWindows(
 
 function extractLlamaCppModelInputCapabilities(
 	architecture: Record<string, unknown> | undefined,
-): ("text" | "image")[] | undefined {
+): InputModality[] | undefined {
 	if (!Array.isArray(architecture?.input_modalities)) {
 		return undefined;
 	}
@@ -503,7 +506,8 @@ function extractLlamaCppModelInputCapabilities(
 			modalities.add(modality.toLowerCase());
 		}
 	}
-	return modalities.has("image") ? ["text", "image"] : ["text"];
+	const input = INPUT_MODALITIES.filter(modality => modalities.has(modality));
+	return input.length > 0 ? input : ["text"];
 }
 
 function parseLlamaCppModelList(payload: unknown): LlamaCppModelListEntry[] {
@@ -572,12 +576,16 @@ function extractLlamaCppConfiguredContextWindow(item: Record<string, unknown>): 
 	return extractLlamaCppCtxSizeFromIni(status.preset);
 }
 
-function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("text" | "image")[] | undefined {
+function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): InputModality[] | undefined {
 	const modalities = payload.modalities;
 	if (!isRecord(modalities)) {
 		return undefined;
 	}
-	return modalities.vision === true ? ["text", "image"] : ["text"];
+	const input: InputModality[] = ["text"];
+	if (modalities.vision === true) input.push("image");
+	if (modalities.audio === true) input.push("audio");
+	if (modalities.video === true) input.push("video");
+	return input;
 }
 
 /** Build a discovered row under its provider's endpoint type, when the provider has one. */
@@ -696,11 +704,10 @@ async function discoverOllamaModelMetadata(
 			const normalized = new Set(
 				capabilities.flatMap(capability => (typeof capability === "string" ? [capability.toLowerCase()] : [])),
 			);
-			const supportsVision = normalized.has("vision") || normalized.has("image");
 			return {
 				reasoning: normalized.has("thinking"),
 				supportsTools: normalized.has("tools"),
-				input: supportsVision ? ["text", "image"] : ["text"],
+				input: ollamaInputModalitiesFromCapabilities(capabilities) ?? ["text"],
 				contextWindow,
 			};
 		}
@@ -710,11 +717,10 @@ async function discoverOllamaModelMetadata(
 				contextWindow,
 			};
 		}
-		const supportsVision = capabilities.vision === true || capabilities.image === true;
 		return {
 			reasoning: typeof capabilities.thinking === "boolean" ? capabilities.thinking : undefined,
 			supportsTools: typeof capabilities.tools === "boolean" ? capabilities.tools : undefined,
-			input: supportsVision ? ["text", "image"] : ["text"],
+			input: ollamaInputModalitiesFromCapabilities(capabilities) ?? ["text"],
 			contextWindow,
 		};
 	} catch {
@@ -1026,7 +1032,7 @@ function extractOpenAIModelsListInputCapabilities(item: {
 	input_modalities?: unknown;
 	architecture?: unknown;
 	metadata?: unknown;
-}): ("text" | "image")[] | undefined {
+}): InputModality[] | undefined {
 	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 	const modalities = collectModalities([
@@ -1036,7 +1042,8 @@ function extractOpenAIModelsListInputCapabilities(item: {
 		metadata?.input_modalities,
 	]);
 	if (modalities.size === 0) return undefined;
-	return modalities.has("image") ? ["text", "image"] : ["text"];
+	const input = INPUT_MODALITIES.filter(modality => modalities.has(modality));
+	return input.length > 0 ? input : ["text"];
 }
 
 /**
