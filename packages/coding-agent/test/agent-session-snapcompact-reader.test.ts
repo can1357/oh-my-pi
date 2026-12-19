@@ -16,6 +16,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { rejectionOf } from "./helpers/rejection";
 import * as harness from "./helpers/t-agent-session-7";
 import { toolSession } from "./helpers/ucodingagen7";
 
@@ -213,13 +214,14 @@ describe("snapcompact archive read by another model", () => {
 		const read = new ReadTool(tools);
 		await session.prompt("What ran?");
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(url);
-		await expect(read.execute("missing", { path: "lost.txt" })).rejects.not.toThrow(url);
+		expect(String(await rejectionOf(read.execute("missing", { path: "lost.txt" })))).not.toContain(url);
 		grepEnabled = true;
 		await session.prompt("Recover the command.");
 		const sent = mock.calls.at(-1)!.context.messages;
 		expect(JSON.stringify(sent.at(-2))).toContain(url);
-		await expect(read.execute("again", { path: "lost.txt" })).rejects.toThrow(url);
-		await expect(new GrepTool(tools).execute("missing", { path: "lost.txt", pattern: "run" })).rejects.toThrow(url);
+		expect(String(await rejectionOf(read.execute("again", { path: "lost.txt" })))).toContain(url);
+		const miss = new GrepTool(tools).execute("missing", { path: "lost.txt", pattern: "run" });
+		expect(String(await rejectionOf(miss))).toContain(url);
 		await session.prompt("Continue.");
 		expect(mock.calls.at(-1)!.context.messages.filter(m => JSON.stringify(m).includes(url))).toHaveLength(1);
 		expect(JSON.stringify(manager.getBranch())).not.toContain(url);
