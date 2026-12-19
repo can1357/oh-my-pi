@@ -4,11 +4,13 @@
 
 ### Added
 
+- Added the `subq-systemone` judgment API for SubQ Snap, encoding images as `{ mediaType, base64 }` objects, and a `systemone` API-key validation probe for providers whose model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), continued in [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 - `transport: pi-native` providers send session turns through their gateway's delta tunnel (`GET /v1/tunnel`) when the request sets `deltaTunnel`, uploading only what changed since the previous turn; the `x-omp-*` usage attribution rides the upgrade, and a gateway without the route keeps getting HTTP.
 - `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
 
 ### Fixed
 
+- SubQ Savant's encrypted reasoning traces (`rt1.…`) are no longer shown as thinking text: omp stores them as redacted thinking and replays them on the reasoning field, which SubQ decrypts back into its prompt ([#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens))
 - Requests offering no tool-call markup to defuse are sent untouched, instead of gaining a zero-width space after every character of the system prompt and of replayed edit calls
 - The delta tunnel names a request's route without the path prefix of a server mounted behind a path-routing proxy, instead of every turn being refused and resent over HTTP.
 - The auth-gateway's `/v1/responses` stream no longer repeats a Gemini tool call's thought signature (often tens of KB) in every argument delta; the finished item still carries it for replay.
