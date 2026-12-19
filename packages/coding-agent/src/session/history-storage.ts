@@ -5,6 +5,7 @@ import {
 	AsyncDrain,
 	checkpointWal,
 	getHistoryDbPath,
+	isSqliteBusyError,
 	isSqliteCorruptionError,
 	logger,
 	openSqliteDatabaseSync,
@@ -198,13 +199,16 @@ CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
 `;
 
 /**
- * Indexes of the reads filtered by project or by session, walked newest first. Made after the rebuild pass, which
- * gives a store older than `session_id` that column.
+ * Names and statements of the indexes of the reads filtered by project or by session, walked newest first. Made after
+ * the rebuild pass, which gives a store older than `session_id` that column.
  */
-const HISTORY_FILTER_INDEX_DDL = `
-CREATE INDEX IF NOT EXISTS idx_history_cwd_created_at ON history(cwd, created_at);
-CREATE INDEX IF NOT EXISTS idx_history_session_created_at ON history(session_id, created_at);
-`;
+const HISTORY_FILTER_INDEXES = [
+	["idx_history_cwd_created_at", "CREATE INDEX IF NOT EXISTS idx_history_cwd_created_at ON history(cwd, created_at)"],
+	[
+		"idx_history_session_created_at",
+		"CREATE INDEX IF NOT EXISTS idx_history_session_created_at ON history(session_id, created_at)",
+	],
+] as const;
 
 /** Rows {@link HistoryStorage.getRecent} reads first; checked on open for decoded foreign rows. */
 const RECENT_WINDOW = 100;
@@ -303,7 +307,7 @@ ${HISTORY_TABLE_DDL}
 		// the rebuild so the dump below always sees it.
 		this.#ensureColumn("use_count", "INTEGER NOT NULL DEFAULT 1");
 		const rebuilt = this.#rebuildHistory();
-		this.#db.run(HISTORY_FILTER_INDEX_DDL);
+		this.#makeFilterIndexes();
 
 		this.#db.run(`
 CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(prompt, content='history', content_rowid='id');
@@ -347,6 +351,32 @@ ON CONFLICT(prompt) DO UPDATE SET
 			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = ?1 AND ${readableRowClause("")}`,
 		);
 		return { upsertRow, search, sessionMatches, row };
+	}
+
+	/**
+	 * Makes the filter indexes this store lacks, unless another connection holds the write lock: building them over a
+	 * large history holds that lock for longer than a peer waits to write its prompts. Until a later open makes them,
+	 * filtered reads walk `idx_history_created_at`.
+	 */
+	#makeFilterIndexes(): void {
+		const missing = HISTORY_FILTER_INDEXES.filter(
+			([name]) => !this.#db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(name),
+		);
+		if (missing.length === 0) return;
+		const busyTimeout = this.#db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout ?? 0;
+		this.#db.run("PRAGMA busy_timeout = 0");
+		try {
+			this.#db
+				.transaction(() => {
+					for (const [, ddl] of missing) this.#db.run(ddl);
+				})
+				.immediate();
+		} catch (error) {
+			if (!isSqliteBusyError(error)) throw error;
+			logger.debug("HistoryStorage left its filter indexes for a later open: another connection is writing");
+		} finally {
+			this.#db.run(`PRAGMA busy_timeout = ${busyTimeout}`);
+		}
 	}
 
 	/**
@@ -450,6 +480,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (!this.#connected || isSqliteCorruptionError(error))
 			error = this.#reopenRepaired() ?? this.#tryInsertBatch(rows);
 		if (error !== undefined) {
+			// The batch's transaction rolled back whole; the drain runs this between batches, so the rows head the
+			// next batch and keep their order.
+			if (isSqliteBusyError(error)) for (const row of rows) void this.#enqueue(row);
 			logger.error("HistoryStorage add failed", { error: String(error) });
 			if (!this.#writeFailureReported) {
 				this.#writeFailureReported = true;
@@ -547,7 +580,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * by {@link flush}, {@link delete}, {@link HistoryStorage.close}, and the
 	 * exit-only postmortem hook. Resolves once the write is done. Failures are
 	 * logged, not thrown; the error listener is notified once per outage until a
-	 * write succeeds.
+	 * write succeeds. A batch that meets another connection's write lock stays
+	 * queued for the next flush.
 	 */
 	add(prompt: string, cwd?: string, sessionId?: string): Promise<void> {
 		const trimmed = normalizePrompt(prompt);
@@ -559,6 +593,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 			sessionId: session || undefined,
 			createdAt: Math.floor(Date.now() / 1000),
 		};
+		return this.#enqueue(row);
+	}
+
+	#enqueue(row: QueuedPrompt): Promise<void> {
 		this.#queued.push(row);
 		return this.#drain.push(row, rows => this.#write(rows));
 	}

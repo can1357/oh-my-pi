@@ -709,3 +709,69 @@ it("searches a project's prompts of a store made before its index through that i
 	expect(inRepo).toEqual(["run git commit later"]);
 	expect(plans.some(detail => detail.includes("INDEX idx_history_cwd_created_at (cwd=?)"))).toBe(true);
 });
+
+/** The names of the history filter indexes the store at `dbPath` holds. */
+function filterIndexes(dbPath: string): string[] {
+	using reader = new Database(dbPath, { readonly: true });
+	return reader
+		.query<{ name: string }, []>(
+			"SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_history_cwd_created_at', 'idx_history_session_created_at') ORDER BY name",
+		)
+		.all()
+		.map(row => row.name);
+}
+
+// If this regresses, opening the history waits for another process's write lock to build the filter indexes, and
+// fails once that wait passes the busy timeout.
+it("opens without the filter indexes while another process holds the write lock, and makes them at a later open", () => {
+	tempDir = TempDir.createSync("omp-history-storage-index-lock-");
+	const dbPath = tempDir.join("history.db");
+	HistoryStorage.open(dbPath);
+	HistoryStorage.close();
+	const peer = new Database(dbPath);
+	try {
+		peer.run("DROP INDEX idx_history_cwd_created_at");
+		peer.run("DROP INDEX idx_history_session_created_at");
+		peer.run(
+			"INSERT INTO history (prompt, created_at, cwd, session_id) VALUES ('scoped prompt', ?, '/repo', 'session')",
+			[LEGACY_TIMESTAMP],
+		);
+		peer.run("BEGIN IMMEDIATE");
+
+		const locked = HistoryStorage.open(dbPath);
+		expect(locked.getRecent(10, { cwd: "/repo" }).map(entry => entry.prompt)).toEqual(["scoped prompt"]);
+		expect(filterIndexes(dbPath)).toEqual([]);
+
+		peer.run("COMMIT");
+		HistoryStorage.close();
+		HistoryStorage.open(dbPath);
+		expect(filterIndexes(dbPath)).toEqual(["idx_history_cwd_created_at", "idx_history_session_created_at"]);
+	} finally {
+		if (peer.inTransaction) peer.run("ROLLBACK");
+		peer.close();
+	}
+});
+
+// If this regresses, a batch of prompts whose write meets another process's write lock past the busy timeout is
+// lost, and prompts queued after it are written without it.
+it("writes a batch again, ahead of later prompts, once another process releases the write lock", async () => {
+	tempDir = TempDir.createSync("omp-history-storage-busy-write-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	const peer = new Database(dbPath);
+	try {
+		peer.run("BEGIN IMMEDIATE");
+		await storage.add("queued while locked", "/project", "session");
+		peer.run("COMMIT");
+		await storage.add("queued after the lock", "/project", "session");
+
+		using reader = new Database(dbPath, { readonly: true });
+		expect(reader.query<{ prompt: string }, []>("SELECT prompt FROM history ORDER BY id").all()).toEqual([
+			{ prompt: "queued while locked" },
+			{ prompt: "queued after the lock" },
+		]);
+	} finally {
+		if (peer.inTransaction) peer.run("ROLLBACK");
+		peer.close();
+	}
+});
