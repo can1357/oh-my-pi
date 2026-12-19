@@ -100,6 +100,8 @@
 
 - Removed the Factory Droid provider (`factory-droid`), its `/login factory-droid` sign-in, and its credit-rate badges from the model picker ([#23382](https://github.com/can1357/oh-my-pi/pull/23382) by [@Xytronix](https://github.com/Xytronix)).
 
+- Closing an SDK session no longer shuts down subagents owned by another session in the same process ([#21817](https://github.com/can1357/oh-my-pi/pull/21817) by [@jchanghong023](https://github.com/jchanghong023)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
