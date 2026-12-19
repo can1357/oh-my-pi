@@ -115,6 +115,10 @@
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
 
+### Fixed
+
+- `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` (and its `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` fallback) now truncates exported span attribute values; it was ignored before, so captured prompts and tool results could exceed a backend's span size limit ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

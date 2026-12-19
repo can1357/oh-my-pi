@@ -1140,8 +1140,10 @@ export class SessionAdvisors {
 
 		const telemetry = advisor.agent.telemetry;
 		if (telemetry?.agent) {
+			const primary = this.#host.agent.telemetry;
 			advisor.agent.setTelemetry({
 				...telemetry,
+				sessionId: primary?.sessionId ?? primary?.conversationId ?? primaryProviderSessionId,
 				agent: {
 					...telemetry.agent,
 					id: advisor.slug
@@ -1494,6 +1496,10 @@ export class SessionAdvisors {
 							description: formatModelString(advisorModel),
 						},
 						conversationId: undefined,
+						sessionId:
+							this.#host.agent.telemetry.sessionId ??
+							this.#host.agent.telemetry.conversationId ??
+							primaryProviderSessionId,
 					}
 				: undefined;
 			// Mirror the SDK's provider-shaping options (streamFn/onPayload/...,

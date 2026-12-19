@@ -150,6 +150,23 @@ export function createTelemetryExportConfig(
 }
 
 /**
+ * Per-attribute value cap from `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, falling
+ * back to `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` as the spec orders them. The SDK
+ * reads neither itself and defaults to no cap, so captured prompts and tool
+ * results can outgrow a backend's span size limit. An invalid value is ignored,
+ * so an unparsable span-specific limit still leaves the general one in effect.
+ */
+function spanAttributeValueLengthLimit(): number | undefined {
+	for (const name of ["OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"]) {
+		const raw = $otelEnv(name)?.trim();
+		if (!raw) continue;
+		const limit = Number(raw);
+		if (Number.isInteger(limit) && limit >= 0) return limit;
+	}
+	return undefined;
+}
+
+/**
  * Register global trace/log/meter providers for the enabled signals.
  *
  * The OpenTelemetry SDK reads its `OTEL_*` configuration (exporter endpoint,
@@ -172,9 +189,11 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 
 		if (signalConfig.trace) {
 			const exporter = new OTLPTraceExporter();
+			const attributeValueLengthLimit = spanAttributeValueLengthLimit();
 			traceProvider = new TracerProvider({
 				resource,
 				spanProcessors: [new BatchSpanProcessor({ exporter })],
+				...(attributeValueLengthLimit === undefined ? {} : { spanLimits: { attributeValueLengthLimit } }),
 			});
 			trace.setGlobalTracerProvider(traceProvider);
 			context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());

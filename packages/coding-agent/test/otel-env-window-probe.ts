@@ -44,7 +44,9 @@ if (mode === "exporter") {
 	process.stdout.write(`PROBE: ${JSON.stringify({ enabled: isTelemetryExportEnabled() })}\n`);
 } else if (mode === "init" || mode === "init-log-none" || mode === "init-disabled") {
 	await initTelemetryExport(true);
-	trace.getTracer("otel-env-window-probe").startSpan("probe-span").end();
+	const span = trace.getTracer("otel-env-window-probe").startSpan("probe-span");
+	span.setAttribute("probe.long", `trunc-probe-${"Z".repeat(40)}`);
+	span.end();
 	logger.error("probe-log-record-7731");
 	metrics.getMeter("otel-env-window-probe").createCounter("probe.counter").add(1);
 	await flushTelemetryExport();
