@@ -790,7 +790,7 @@ export class ExtensionUiController {
 				form.cards.length > 0
 					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
 					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
-			(host, signal) => this.#runGuestForm(host, form, signal),
+			(host, signal) => this.#runGuestForm(host, form, html, signal),
 		);
 	}
 
@@ -1109,8 +1109,12 @@ export class ExtensionUiController {
 	async #runGuestForm(
 		host: CollabHost,
 		form: HtmlForm,
+		html: string,
 		signal: AbortSignal,
 	): Promise<GuestResult<ExtensionFormDialogResult>> {
+		// Guests answer the form one field per request and would never see its prose context:
+		// mirror the source HTML with every request, dropped when its UTF-8 source is over 64 KiB.
+		const formHtml = Buffer.byteLength(html, "utf8") <= 64 * 1024 ? html : undefined;
 		const questions = fieldQuestions(form);
 		const data: HtmlFormData = Object.fromEntries(form.hidden);
 		for (const field of form.fields) {
@@ -1118,14 +1122,20 @@ export class ExtensionUiController {
 			const question = sanitizeCarriageReturns(questions.get(field) ?? field.name);
 			const result =
 				field.kind === "choice"
-					? await this.#runGuestFormChoice(host, field, question, signal)
-					: await this.#runGuestFormText(host, field, question, signal);
+					? await this.#runGuestFormChoice(host, field, question, formHtml, signal)
+					: await this.#runGuestFormText(host, field, question, formHtml, signal);
 			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[field.name] = result.value;
 		}
 		for (const card of form.cards) {
 			if (!card.name) continue;
-			const result = await this.#runGuestCard(host, card, sanitizeCarriageReturns(cardQuestion(card)), signal);
+			const result = await this.#runGuestCard(
+				host,
+				card,
+				sanitizeCarriageReturns(cardQuestion(card)),
+				formHtml,
+				signal,
+			);
 			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[card.name] = result.value;
 		}
@@ -1137,6 +1147,7 @@ export class ExtensionUiController {
 		host: CollabHost,
 		card: SwipeCard,
 		question: string,
+		formHtml: string | undefined,
 		signal: AbortSignal,
 	): Promise<GuestResult<boolean | undefined>> {
 		const rows = disambiguateDisplayLabels(
@@ -1150,6 +1161,8 @@ export class ExtensionUiController {
 				title: question,
 				options: [...rows, ASK_SKIP_CARD_OPTION],
 				helpText: guestAskHelpText("select"),
+				cardName: card.name,
+				...(formHtml === undefined ? {} : { formHtml }),
 			},
 			signal,
 		);
@@ -1166,6 +1179,7 @@ export class ExtensionUiController {
 		host: CollabHost,
 		field: ChoiceField,
 		question: string,
+		formHtml: string | undefined,
 		signal: AbortSignal,
 	): Promise<GuestResult<HtmlFormValue | undefined>> {
 		const enabled = field.options.flatMap((option, index) => (option.disabled ? [] : [index]));
@@ -1196,6 +1210,7 @@ export class ExtensionUiController {
 						checkedIndices,
 						markableCount: rows.length,
 						helpText: guestToggleHelpText(),
+						...(formHtml === undefined ? {} : { formHtml }),
 					}
 				: {
 						kind: "select",
@@ -1204,6 +1219,7 @@ export class ExtensionUiController {
 						initialIndex: Math.max(0, preselected),
 						selectionMarker: "radio",
 						helpText: guestAskHelpText("select"),
+						...(formHtml === undefined ? {} : { formHtml }),
 					};
 			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
@@ -1216,7 +1232,11 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
+				const typed = await this.#requestGuestAsk(
+					host,
+					{ kind: "editor", title: question, ...(formHtml === undefined ? {} : { formHtml }) },
+					signal,
+				);
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
@@ -1245,6 +1265,7 @@ export class ExtensionUiController {
 		host: CollabHost,
 		field: TextField,
 		question: string,
+		formHtml: string | undefined,
 		signal: AbortSignal,
 	): Promise<GuestResult<HtmlFormValue>> {
 		let text = field.value;
@@ -1256,6 +1277,7 @@ export class ExtensionUiController {
 					kind: "editor",
 					title: error ? `${question} (${error})` : question,
 					prefill: text,
+					...(formHtml === undefined ? {} : { formHtml }),
 				},
 				signal,
 			);

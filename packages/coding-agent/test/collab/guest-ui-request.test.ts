@@ -644,4 +644,76 @@ describe("guest HTML form race", () => {
 		await answer(guest, "editor");
 		expect(await result).toBeUndefined();
 	});
+
+	it("mirrors the form's HTML source with each request a guest answers", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>Deployed 已检查 and checked the staging box.</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+			<label>Workers <input type="number" name="workers" value="3"></label>
+		</form>`;
+		const result = controller.showFormDialog(form);
+		const choice = await answer(guest, "select", "SQLite");
+		expect(choice.formHtml).toBe(form);
+		expect(choice).not.toHaveProperty("cardName");
+		expect((await answer(guest, "editor", "3")).formHtml).toBe(form);
+		expect(await result).toEqual({ data: { db: "sqlite", workers: 3 } });
+	});
+
+	it("identifies each deck card by name when cards share a question", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form><booldeck><card name="fix"><p>Apply this change?</p><pre>- old()</pre></card><card name="docs"><p>Apply this change?</p><pre>+ docs()</pre></card></booldeck></form>`;
+		const result = controller.showFormDialog(form);
+		const first = await answer(guest, "select", "Yes");
+		expect(first.title).toBe("Apply this change?");
+		expect(first.formHtml).toBe(form);
+		expect(first.cardName).toBe("fix");
+		const second = await answer(guest, "select", "No");
+		expect(second.title).toBe("Apply this change?");
+		expect(second.formHtml).toBe(form);
+		expect(second.cardName).toBe("docs");
+		expect(await result).toEqual({ data: { fix: true, docs: false } });
+	});
+
+	it("sends no formHtml for a plain ask dialog", async () => {
+		const { controller, guest } = await openAsk();
+		const result = controller.showAskDialog([{ id: "q1", question: "Proceed?", options: [{ label: "Yes" }] }]);
+		const request = await answerSelect(guest, "Yes");
+		expect(request).not.toHaveProperty("formHtml");
+		expect(request).not.toHaveProperty("cardName");
+		expect(await result).toMatchObject({ kind: "submit", results: [{ id: "q1", selectedOptions: ["Yes"] }] });
+	});
+
+	it("sends no formHtml once the form source is over 64 KiB", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>${"x".repeat(64 * 1024)}</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+		</form>`;
+		const result = controller.showFormDialog(form);
+		expect((await answer(guest, "select", "SQLite")).formHtml).toBeUndefined();
+		expect(await result).toEqual({ data: { db: "sqlite" } });
+	});
+
+	it("measures the 64 KiB formHtml cutoff in UTF-8 bytes", async () => {
+		const { controller, guest } = await openAsk();
+		const form = `<form>
+			<p>${"界".repeat(30_000)}</p>
+			<fieldset><legend>Database</legend>
+				<label><input type="radio" name="db" value="sqlite"> SQLite</label>
+				<label><input type="radio" name="db" value="postgres"> Postgres</label>
+			</fieldset>
+		</form>`;
+		expect(form.length).toBeLessThan(64 * 1024);
+		expect(Buffer.byteLength(form, "utf8")).toBeGreaterThan(64 * 1024);
+		const result = controller.showFormDialog(form);
+		expect((await answer(guest, "select", "SQLite")).formHtml).toBeUndefined();
+		expect(await result).toEqual({ data: { db: "sqlite" } });
+	});
 });
