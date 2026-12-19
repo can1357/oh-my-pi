@@ -75,8 +75,8 @@ const MODULE_OPEN_TIMEOUT_MS = 120_000;
 const CALL_TIMEOUT_MS = 5 * 60_000;
 const UPGRADE_TIMEOUT_MS = 60_000;
 /** Backoff for re-asking a daemon that deferred an `upgrade` while its touch routes were open. */
-const UPGRADE_RETRY_MIN_MS = 5_000;
-const UPGRADE_RETRY_MAX_MS = 5 * 60_000;
+export const UPGRADE_RETRY_MIN_MS = 5_000;
+export const UPGRADE_RETRY_MAX_MS = 5 * 60_000;
 /** Extra time over a server-side timeout before the client gives up on the answer. */
 const TIMEOUT_SLACK_MS = 5_000;
 const RECONNECT_MIN_MS = 50;
@@ -96,6 +96,46 @@ const DAEMON_SHUTTING_DOWN = "Daemon is shutting down";
  */
 function upgradeIsDeferred(reason: DaemonUpgradeRefusal | undefined): boolean {
 	return reason === undefined || reason === "busy";
+}
+
+/**
+ * Busy refusals that capability probes got, by the endpoint each probe dialed and its capability.
+ * A probe closes its link. The backoff a persistent client keeps on its link lives here for the
+ * probes that follow. One entry per endpoint and capability is shared by every probe of this
+ * process. Overlapping probes follow a single backoff. Each doubling comes only from a refusal
+ * that ended the shared wait.
+ */
+const probeUpgradeDeferrals = new Map<string, { daemon: string; delayMs: number; until: number }>();
+/** Probes of this process currently asking `upgrade`, by dialed endpoint and capability. */
+const probeUpgradeInFlight = new Set<string>();
+
+function probeUpgradeKey(endpoint: string, capability: DaemonCapability): string {
+	return `${endpoint}\0${capability.kind}\0${capability.version}`;
+}
+
+function daemonIdentity({ daemon }: DaemonWelcome): string {
+	return `${daemon.pid}\0${daemon.startedAt}\0${daemon.build}`;
+}
+
+/** Whether a probe for `capability` should skip `upgrade` because this daemon declined it recently. */
+function probeUpgradeIsDeferred(endpoint: string, capability: DaemonCapability, welcome: DaemonWelcome): boolean {
+	const key = probeUpgradeKey(endpoint, capability);
+	const deferral = probeUpgradeDeferrals.get(key);
+	if (!deferral) return false;
+	if (deferral.daemon === daemonIdentity(welcome)) return performance.now() < deferral.until;
+	// Another daemon answers on this endpoint now, and the refusal was not its own.
+	probeUpgradeDeferrals.delete(key);
+	return false;
+}
+
+function deferProbeUpgrade(endpoint: string, capability: DaemonCapability, welcome: DaemonWelcome): void {
+	const key = probeUpgradeKey(endpoint, capability);
+	const daemon = daemonIdentity(welcome);
+	const prior = probeUpgradeDeferrals.get(key);
+	// A busy refusal that ends the shared wait doubles it. The callers never ask while the wait
+	// runs. Any refusal inside the wait is a late overlapping reply that replaces nothing.
+	const delayMs = prior?.daemon === daemon ? Math.min(prior.delayMs * 2, UPGRADE_RETRY_MAX_MS) : UPGRADE_RETRY_MIN_MS;
+	probeUpgradeDeferrals.set(key, { daemon, delayMs, until: performance.now() + delayMs });
 }
 
 /** The daemon answered a request with an error. */
@@ -443,6 +483,8 @@ class DaemonConnection implements DaemonClient {
 	#upgradeRetryTimer: NodeJS.Timeout | undefined;
 	#upgradeRetryLink: Link | undefined;
 	#upgradeRetryDelayMs = UPGRADE_RETRY_MIN_MS;
+	/** Where the latest dial went. A later env change moves the next dial and leaves this value. */
+	#endpoint = "";
 	readonly #pending = new Map<string, PendingRequest>();
 	/** `open` requests given up on (timeout, abort): a late answer's lease must be released. */
 	readonly #abandonedOpens = new Set<string>();
@@ -731,13 +773,24 @@ class DaemonConnection implements DaemonClient {
 		}
 		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
 		const { upgrade, onHandoff } = this.#options;
+		// A capability probe keys its backoff by the endpoint it just dialed, never by an address an
+		// env change repoints this process at later. A refused in-flight probe suppresses the ask
+		// from overlapping probes while its answer is on the wire.
+		const probeKey = upgrade && upgrade !== true ? probeUpgradeKey(this.#endpoint, upgrade) : undefined;
+		const probeInFlight = probeKey !== undefined && probeUpgradeInFlight.has(probeKey);
 		if (
 			upgrade &&
 			(upgrade === true || link.welcome.caps[upgrade.kind] !== upgrade.version) &&
-			isOlderBuild(link.welcome.daemon.build)
+			isOlderBuild(link.welcome.daemon.build) &&
+			(upgrade === true || (!probeInFlight && !probeUpgradeIsDeferred(this.#endpoint, upgrade, link.welcome)))
 		) {
-			onHandoff?.(UPGRADE_TIMEOUT_MS + 3 * START_TIMEOUT_MS + HELLO_TIMEOUT_MS);
-			link = await this.#upgrade(link, token);
+			if (probeKey !== undefined) probeUpgradeInFlight.add(probeKey);
+			try {
+				onHandoff?.(UPGRADE_TIMEOUT_MS + 3 * START_TIMEOUT_MS + HELLO_TIMEOUT_MS);
+				link = await this.#upgrade(link, token);
+			} finally {
+				if (probeKey !== undefined) probeUpgradeInFlight.delete(probeKey);
+			}
 		}
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;
@@ -760,6 +813,8 @@ class DaemonConnection implements DaemonClient {
 		for (;;) {
 			let conn: IpcConnection | undefined;
 			try {
+				// Read in the same tick as the dial. Both see one environment.
+				this.#endpoint = daemonAddress();
 				conn = await dial();
 			} catch (error) {
 				lastError = toError(error);
@@ -816,8 +871,13 @@ class DaemonConnection implements DaemonClient {
 			const result = await this.#sendRequest(link.conn, { op: "upgrade" });
 			// The daemon stays, nothing closes: it does not consider this build newer, or it is busy.
 			if (!result.reexec) {
-				// Capability probes close an incompatible link; only a persistent upgrading client retries on it.
-				if (this.#options.upgrade === true && upgradeIsDeferred(result.reason)) this.#deferUpgrade(link);
+				// A capability probe closes an incompatible link, and its backoff has to outlive that link.
+				// A persistent upgrading client retries on its own link.
+				const { upgrade } = this.#options;
+				if (upgradeIsDeferred(result.reason)) {
+					if (upgrade === true) this.#deferUpgrade(link);
+					else if (upgrade) deferProbeUpgrade(this.#endpoint, upgrade, link.welcome);
+				}
 				return link;
 			}
 			accepted = true;
