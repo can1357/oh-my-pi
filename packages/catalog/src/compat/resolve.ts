@@ -58,7 +58,7 @@ import {
 import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
-import type { ModelIdentity, RequestPolicy, ResolvedAxes, ResolveTarget } from "./types";
+import type { ModelIdentity, ResolvedAxes, ResolveTarget } from "./types";
 
 /** Result of resolving one model spec through the compat engine. */
 export interface ResolvedModelPolicy<TApi extends Api = Api> {
@@ -67,25 +67,6 @@ export interface ResolvedModelPolicy<TApi extends Api = Api> {
 	thinking: ThinkingConfig | undefined;
 	/** Catalog-data axis assignments (longContext, priority, …) for generation. */
 	catalog: Record<string, unknown>;
-	/** Request-shaping directives for the selected upstream. */
-	request: RequestPolicy;
-}
-
-/** Request routing context is separate from model identity and deployment. */
-export interface ResolveRoute {
-	upstream?: string;
-}
-
-const REQUEST_AXIS_KEYS = Object.values(AXES)
-	.filter(axis => axis.records?.includes("request"))
-	.map(axis => axis.key);
-
-function resolveRequestPolicy(axes: ResolvedAxes): RequestPolicy {
-	const policy: Record<string, unknown> = {};
-	for (const key of REQUEST_AXIS_KEYS) {
-		if (key in axes.wire) policy[key] = axes.wire[key];
-	}
-	return policy as RequestPolicy;
 }
 
 // ---------------------------------------------------------------------------
@@ -586,7 +567,7 @@ function detectOpenAICompat(
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
-		// Keep the typed sparse override key present for DeepSeek proxy replay.
+		// Present as a key so models.yml `compat` can set it; unset unless configured.
 		syntheticReasoningContentFallback: undefined,
 		replayReasoningContent: d.isLocalOpenAICompatBackend,
 		qwenPreserveThinking:
@@ -619,13 +600,12 @@ function detectOpenAICompat(
 					: undefined,
 		streamFirstEventTimeoutMs: d.isLocalServingBackend ? 0 : undefined,
 		streamIdleTimeoutMs,
-		stripDeepseekSpecialTokens: false,
 		neutralizeDeepseekSpecialTokens: false,
 		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
 		stripThinkingHistory: undefined,
 		// URL-derived like the Responses field; unset off the official OpenAI API.
 		officialEndpoint: endpoint.official || undefined,
-		streamMarkupHealingPattern: detectStreamMarkupHealing(spec.provider, facts, endpoint),
+		streamMarkupHealingPattern: detectStreamMarkupHealing(endpoint),
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
@@ -647,26 +627,13 @@ function detectOpenAICompat(
 }
 
 /**
- * Default leaked-markup healer. Kimi/DeepSeek dedicated grammars are keyed on
- * identity class; official OpenAI heals nothing; everything else defaults to
- * the generic `thinking` healer. DSML is DeepSeek's own tool-call grammar, so
- * every host serving a DeepSeek model gets it — gateways, local backends, and
- * custom providers alike.
+ * Default leaked-markup healer: official OpenAI heals nothing; everything else
+ * heals reasoning only. A tool-call grammar (`dsml`, `kimi`) turns text into
+ * calls, so only a `stream-markup-healing-pattern` rule naming a host without
+ * working tool calls assigns one.
  */
-function detectStreamMarkupHealing(
-	provider: string,
-	facts: IdentityFacts,
-	endpoint: OpenAIEndpoint,
-): ResolvedOpenAISharedCompat["streamMarkupHealingPattern"] {
-	// The dedicated Kimi grammar targets the K2 chat template; K3 and unranked
-	// Kimi ids keep the generic healer, matching the census. The Kimi Code
-	// providers own the pattern in their provider rules instead
-	// (`stream-markup-healing-pattern "kimi"` in rules/providers/kimi-code*.kdl).
-	const isKimiK2 = facts.is("kimi") && facts.identity.family?.startsWith("k2") === true;
-	if (provider === "moonshot" || isKimiK2) return "kimi";
-	if (facts.is("deepseek")) return "dsml";
-	if (endpoint.official) return undefined;
-	return "thinking";
+function detectStreamMarkupHealing(endpoint: OpenAIEndpoint): ResolvedOpenAISharedCompat["streamMarkupHealingPattern"] {
+	return endpoint.official ? undefined : "thinking";
 }
 
 function fixupOpenAICompat(
@@ -852,8 +819,7 @@ function resolveOpenAIResponsesPolicy(
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		cacheControlFormat: isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
-		stripDeepseekSpecialTokens: false,
-		streamMarkupHealingPattern: detectStreamMarkupHealing(provider, facts, endpoint),
+		streamMarkupHealingPattern: detectStreamMarkupHealing(endpoint),
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
@@ -1025,7 +991,12 @@ function resolveBedrockPolicy(spec: ModelSpec<"bedrock-converse-stream">, axes: 
 }
 
 function resolveOllamaPolicy(spec: ModelSpec<"ollama-chat">, axes: ResolvedAxes): ResolvedOllamaCompat {
-	const compat: ResolvedOllamaCompat = { stripThinkingHistory: false, supportsSamplingParams: undefined };
+	const compat: ResolvedOllamaCompat = {
+		stripThinkingHistory: false,
+		supportsSamplingParams: undefined,
+		// Reasoning only; a tool-call grammar is a rule's to assign (see `detectStreamMarkupHealing`).
+		streamMarkupHealingPattern: "thinking",
+	};
 	applyWireAxes(compat, axes.wire, "ollama-chat");
 	applyCompatOverrides(compat, spec.compat);
 	return compat;
@@ -1521,9 +1492,8 @@ export function resolveDiscoveryApi(spec: ModelSpec<Api>, providerType: string):
  * {@link resolveModelPolicy} without resolving the compat and thinking
  * policies, which dominate its cost on catalog-wide scans.
  */
-export function resolveCatalogAxes(spec: CatalogPolicyInputs, route?: ResolveRoute): Record<string, unknown> {
+export function resolveCatalogAxes(spec: CatalogPolicyInputs): Record<string, unknown> {
 	const target = buildResolveTarget(spec, resolveIdentity(spec));
-	target.upstream = route?.upstream;
 	return resolveCascadeCatalog(target);
 }
 
@@ -1542,16 +1512,12 @@ export function resolveCatalogAxis(model: CatalogPolicyInputs, axis: string): un
  * Resolves the full policy surface for one model spec: structured identity,
  * complete compat record, thinking metadata, and catalog-data corrections.
  */
-export function resolveModelPolicy<TApi extends Api>(
-	spec: ModelSpec<TApi>,
-	route?: ResolveRoute,
-): ResolvedModelPolicy<TApi>;
-export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute): ResolvedModelPolicy<Api> {
+export function resolveModelPolicy<TApi extends Api>(spec: ModelSpec<TApi>): ResolvedModelPolicy<TApi>;
+export function resolveModelPolicy(input: ModelSpec<Api>): ResolvedModelPolicy<Api> {
 	const spec = input.thinking?.unverified ? { ...input, reasoning: undefined, thinking: undefined } : input;
 	const identity = resolveIdentity(spec);
 	const facts = new IdentityFacts(identity);
 	const target = buildResolveTarget(spec, identity);
-	target.upstream = route?.upstream;
 	const axes = resolveCascade(target);
 	let compat: CompatOf<Api>;
 	if (specUsesApi(spec, "openrouter")) {
@@ -1596,7 +1562,6 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat,
 		thinking: resolveThinkingPolicy(spec, facts, axes, compat),
 		catalog: axes.catalog,
-		request: resolveRequestPolicy(axes),
 	};
 }
 

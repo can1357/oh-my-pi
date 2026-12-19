@@ -691,6 +691,8 @@ describe("extension transcript presenters", () => {
 		const interval = term.frame.frameInterval.peek();
 		term.frame.frameInterval.set(200);
 		try {
+			// Drain any frame scheduled at the old interval before delivering the three results.
+			await mode.shell.nextFrame();
 			for (const [index, tool] of tools.entries()) {
 				tool.updateResult({ content: [{ type: "text", text: "LATE" }], isError: false }, false, `call${index + 1}`);
 				// The next result lands in a later event-loop turn, as background results do.

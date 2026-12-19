@@ -16,9 +16,12 @@ import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { 
 import agentUpdateTemplate from "./prompts/agent-update.md" with { type: "text" };
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
 import {
+	buildControlResult,
 	buildDelegationContextAppend,
 	buildLiveInitialItems,
+	buildResponseSpeak,
 	buildSessionContextAppend,
+	buildSessionStateUpdate,
 	chunkLiveContext,
 	LIVE_MODEL,
 	type LiveInitialItem,
@@ -29,8 +32,16 @@ import { OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
-import { liveAudioProcessing, liveHostDeviceChoice } from "./settings";
-import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import { STENCIL_LIVE_MODEL } from "./public-protocol";
+import { cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
+import {
+	type LiveEndpoint,
+	type LiveProvider,
+	LiveTransport,
+	liveProviderOf,
+	resolveLiveEndpoint,
+	resolveLiveProvider,
+} from "./transport";
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 
@@ -177,8 +188,10 @@ export class LiveSessionController {
 	readonly #sdpOffer: string | undefined;
 
 	#transport: LiveTransport | undefined;
-	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
+	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #provider}. */
 	#endpoint: LiveEndpoint | undefined;
+	/** The service running the call without a custom endpoint (`live.provider`), resolved at start. */
+	#provider: LiveProvider | undefined;
 	readonly #transportAbort = new AbortController();
 	/**
 	 * Aborts a remote viewer's pending `live-offer` when the call stops. (The native peer's own
@@ -233,6 +246,12 @@ export class LiveSessionController {
 	#callRecorded = false;
 	/** Voice id the call opened with, for logs and the session record; `default` is the account's selection. */
 	#voiceInUse = "default";
+	/** Active tools currently running in the coding agent, for custom-endpoint live state snapshots. */
+	readonly #activeTools = new Map<string, { name: string; intent?: string }>();
+	/** Last few completed tool outcomes (newest last), for custom-endpoint live state snapshots. */
+	readonly #recentTools: string[] = [];
+	/** Last live-state text sent to a custom endpoint, to skip redundant updates. */
+	#lastSentLiveState = "";
 	#userTranscript = "";
 	#assistantTranscript = "";
 	#userTranscriptFinal = false;
@@ -298,6 +317,7 @@ export class LiveSessionController {
 
 		try {
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			if (!this.#endpoint) this.#provider = await this.#resolveProvider();
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
@@ -320,15 +340,15 @@ export class LiveSessionController {
 			this.#voiceInUse = this.#transport?.voice ?? "default";
 			logger.info("Live call started", {
 				voice: this.#voiceInUse,
-				endpoint: this.#endpoint?.baseUrl ?? "codex",
-				model: LIVE_MODEL,
+				endpoint: this.#endpoint?.baseUrl ?? this.#provider,
+				model: this.#model(),
 			});
 			this.#callRecorded = true;
 			this.#persist(LIVE_CALL_ENTRY_TYPE, {
 				event: "start",
 				callId: this.#callRecordId,
 				voice: this.#voiceInUse,
-				model: LIVE_MODEL,
+				model: this.#model(),
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
@@ -459,6 +479,7 @@ export class LiveSessionController {
 		const transport = new LiveTransport({
 			authStorage: this.#session.modelRegistry.authStorage,
 			endpoint: this.#endpoint,
+			provider: this.#provider,
 			sessionId: this.#session.sessionId,
 			instructions: this.#instructions,
 			voice: this.#voice,
@@ -494,7 +515,7 @@ export class LiveSessionController {
 		this.#assertProviderAllowed();
 		if (remoteCall) {
 			const answer = transport.sdpAnswer;
-			if (answer === undefined) throw new Error("Codex returned no SDP answer for the remote viewer");
+			if (answer === undefined) throw new Error("The live server returned no SDP answer for the remote viewer");
 			await this.#remoteAudio.answer(remoteCall, answer);
 			if (this.#muted) await this.#remoteAudio.mute(remoteCall, true);
 		} else if (this.#muted) {
@@ -523,7 +544,7 @@ export class LiveSessionController {
 			const report = transport.usage;
 			if (report) {
 				try {
-					const provider = this.#endpoint ? "custom" : "codex";
+					const provider = this.#endpoint ? "custom" : this.#provider;
 					const estimate = provider === "codex" ? estimateCodexLiveVoiceCost(report.usage.seconds) : undefined;
 					this.#persist(LIVE_CALL_ENTRY_TYPE, {
 						event: "usage",
@@ -554,7 +575,7 @@ export class LiveSessionController {
 			callId: this.#callRecordId,
 			mediaIndex: this.#mediaIndex,
 			voice: this.#voiceInUse,
-			model: LIVE_MODEL,
+			model: this.#model(),
 			route: description,
 			reason,
 			...(route.kind === "remote"
@@ -602,20 +623,14 @@ export class LiveSessionController {
 		this.#stopped = true;
 		this.#connectAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
-		if (
-			this.#phase === "connecting" ||
-			this.#switchingRoute ||
-			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
-		) {
+		if (this.#phase === "connecting" || this.#switchingRoute || !this.#providerAllowed()) {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		await this.#sendChain;
-		const sendClose =
-			!this.#transportAbort.signal.aborted &&
-			(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex");
+		const sendClose = !this.#transportAbort.signal.aborted && this.#providerAllowed();
 		let cleanupError = await this.#closeMedia(sendClose);
 		this.#transportAbort.abort();
 
@@ -627,7 +642,7 @@ export class LiveSessionController {
 					event: "end",
 					callId: this.#callRecordId,
 					voice: this.#voiceInUse,
-					model: LIVE_MODEL,
+					model: this.#model(),
 					...(error ? { error: error.message } : {}),
 				});
 			} catch (cause) {
@@ -686,6 +701,7 @@ export class LiveSessionController {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
 				this.#refreshAudioPhase();
+				this.#pushLiveState();
 				break;
 			case "session.updated":
 			case "output_audio.delta":
@@ -705,10 +721,96 @@ export class LiveSessionController {
 			case "delegation.created":
 				this.#handleDelegation(event);
 				break;
+			case "control.requested":
+				this.#handleControlRequest(event);
+				break;
+			case "turn.interrupted":
+				this.#handleTurnInterrupted(event);
+				break;
 			case "error":
 				this.#reportFailure(new Error(event.message));
 				break;
 		}
+	}
+
+	/** Executes a Thinker-requested control action directly on AgentSession and returns a compact summary. */
+	#handleControlRequest(event: Extract<LiveServerEvent, { type: "control.requested" }>): void {
+		const { call_id: callId, control } = event;
+		logger.info("Live control request", { callId, action: control.action });
+		void (async () => {
+			let output: string;
+			try {
+				switch (control.action) {
+					case "abort": {
+						if (this.#session.isStreaming) {
+							await this.#session.abort();
+							this.#activeTools.clear();
+							this.#pendingDelegations.length = 0;
+							this.#candidate = undefined;
+							this.#answering = undefined;
+							this.#refreshAudioPhase();
+							output = "Aborted the running agent task.";
+						} else {
+							output = "No agent task is currently running.";
+						}
+						break;
+					}
+					case "steer": {
+						await this.#session.steer(control.text);
+						output = `Steered the running task: ${control.text}`;
+						break;
+					}
+					case "follow_up": {
+						await this.#session.followUp(control.text);
+						output = `Queued follow-up after current task: ${control.text}`;
+						break;
+					}
+					case "status": {
+						output = this.#formatLiveState();
+						break;
+					}
+				}
+			} catch (cause) {
+				output = `Control action failed: ${toError(cause).message}`;
+			}
+			this.#pushLiveState();
+			this.#queueSend(buildControlResult(callId, output));
+		})();
+	}
+
+	/** Records the exact prefix of an assistant utterance heard before barge-in. */
+	#handleTurnInterrupted(event: Extract<LiveServerEvent, { type: "turn.interrupted" }>): void {
+		const heard = event.heard_text.trim();
+		if (heard) {
+			this.#storeTranscript("assistant", heard, true);
+			this.#recordTurn("assistant", `${heard} [interrupted]`);
+		}
+	}
+
+	/** Formats a compact replaceable live-state snapshot for custom voice endpoints. */
+	#formatLiveState(): string {
+		const parts: string[] = [];
+		parts.push(`agent: ${this.#session.isStreaming ? "running" : "idle"}`);
+		if (this.#pendingDelegations.length > 0) {
+			parts.push(`pending_requests: ${this.#pendingDelegations.length}`);
+		}
+		if (this.#activeTools.size > 0) {
+			const running = [...this.#activeTools.values()].map(t => (t.intent ? `${t.name}(${t.intent})` : t.name));
+			parts.push(`running_tools: ${running.join(", ")}`);
+		}
+		if (this.#recentTools.length > 0) {
+			parts.push(`recent_tools: ${this.#recentTools.join(" | ")}`);
+		}
+		return parts.join("\n");
+	}
+
+	/** Sends the replaceable live-state snapshot when connected to a custom endpoint and state changed. */
+	#pushLiveState(): void {
+		if (!this.#endpoint || !this.#transport || this.#stopped) return;
+		const state = this.#formatLiveState();
+		if (state === this.#lastSentLiveState) return;
+		this.#lastSentLiveState = state;
+		this.#queueSend(buildSessionStateUpdate(state));
 	}
 
 	#handleDelegation(event: Extract<LiveServerEvent, { type: "delegation.created" }>): void {
@@ -790,16 +892,57 @@ export class LiveSessionController {
 		this.#persist(LIVE_TRANSCRIPT_ENTRY_TYPE, delegationId ? { role, text, delegationId } : { role, text });
 	}
 
+	/**
+	 * `live.provider` resolved. Offline mode reaches only the session's provider, so there `auto` is the session
+	 * provider's own live service (Codex otherwise, which {@link #assertProviderAllowed} then refuses).
+	 */
+	async #resolveProvider(): Promise<LiveProvider> {
+		const choice = cfgLiveProvider.get(this.#session.settings);
+		if (choice === "auto" && cfgOffline.get(this.#session.settings)) {
+			return liveProviderOf(this.#session.model?.provider) ?? "codex";
+		}
+		return await resolveLiveProvider(choice, this.#session.modelRegistry.authStorage);
+	}
+
+	/** The model the call runs: Stencil Cloud names OpenAI's; Codex and custom endpoints are recorded as Codex's. */
+	#model(): string {
+		return this.#provider === "stencil" ? STENCIL_LIVE_MODEL : LIVE_MODEL;
+	}
+
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
+	#providerAllowed(): boolean {
+		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return true;
+		return this.#provider !== undefined && liveProviderOf(this.#session.model?.provider) === this.#provider;
+	}
+
 	#assertProviderAllowed(): void {
-		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return;
-		if (this.#session.model?.provider !== "openai-codex") {
-			throw new Error("Live audio requires the openai-codex session provider or live.endpoint in offline mode.");
+		if (!this.#providerAllowed()) {
+			throw new Error(
+				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud.",
+			);
 		}
 	}
 
 	#handleSessionEvent(event: AgentSessionEvent): void {
 		if (event.type === "model_changed") this.#assertProviderAllowed();
+		if (event.type === "tool_execution_start") {
+			this.#activeTools.set(event.toolCallId, { name: event.toolName, intent: event.intent });
+			this.#pushLiveState();
+			return;
+		}
+		if (event.type === "tool_execution_end") {
+			const started = this.#activeTools.get(event.toolCallId);
+			this.#activeTools.delete(event.toolCallId);
+			const label = started?.intent ? `${event.toolName}(${started.intent})` : event.toolName;
+			this.#recentTools.push(`${label}:${event.isError ? "error" : "ok"}`);
+			if (this.#recentTools.length > 4) this.#recentTools.shift();
+			this.#pushLiveState();
+			return;
+		}
+		if (event.type === "agent_start") {
+			this.#pushLiveState();
+			return;
+		}
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.#startAnswer();
 			return;
@@ -811,6 +954,8 @@ export class LiveSessionController {
 		// A run held open by background work (a subagent, an async job) pauses once the model has
 		// answered; its `agent_end` may come much later, so the voice takes the answer at the pause.
 		if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+			this.#activeTools.clear();
+			this.#pushLiveState();
 			this.#deliverAtEnd(event.messages);
 		}
 	}
@@ -900,9 +1045,15 @@ export class LiveSessionController {
 	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end"): void {
 		if (!this.#deliveredAnswers.has(key)) {
 			this.#deliveredAnswers.add(key);
-			const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-			for (const chunk of chunkLiveContext(finalContext)) {
-				this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+			// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
+			// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
+			if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
+				this.#queueSend(buildResponseSpeak(text, delegationId));
+			} else {
+				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
+				for (const chunk of chunkLiveContext(finalContext)) {
+					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+				}
 			}
 			logger.info("Live delegation answered", { delegationId, chars: text.length, timing });
 		}
