@@ -6,7 +6,12 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import {
+	getEffectiveTokenCost,
+	getModelPricingStatus,
+	getUpstreamPin,
+	routedModelsAreEqual,
+} from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
@@ -71,11 +76,14 @@ function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
 function toModelJson(model: Model<Api>, enabled = true) {
 	// Scalar legs report the card in force now, not the one current when the row was built.
 	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
+	const upstream = getUpstreamPin(model);
 	return {
 		provider: model.provider,
 		kind: modelKind(model),
 		id: model.id,
-		selector: `${model.provider}/${model.id}`,
+		selector: upstream
+			? `${model.provider}/${model.id}@${upstream}`
+			: `${model.provider}/${model.id}`,
 		enabled,
 		name: model.name,
 		contextWindow: model.contextWindow,
@@ -193,11 +201,33 @@ export function renderProviderModels(
 		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);
 		// Annotate, never filter: the full catalog stays listed, as before, but rows the
 		// enabledModels allow-list excludes are flagged so consumers need not guess.
-		const enabled = enabledModelPatterns?.length
-			? new Set(filterAvailableModelsByEnabledPatterns(available, enabledModelPatterns, settings))
+		// Membership resolves against the chat pool the session uses, whatever kind is
+		// displayed, and resolved entries absent from the catalog (upstream pins,
+		// Bedrock profiles) are emitted enabled beside their unpinned catalog row.
+		const enabledModels = enabledModelPatterns?.length
+			? filterAvailableModelsByEnabledPatterns(
+					kind === "chat" ? available : source.getAvailable("chat"),
+					enabledModelPatterns,
+					settings,
+				)
 			: undefined;
+		const enabled = enabledModels ? new Set(enabledModels) : undefined;
+		const extras = enabledModels
+			? enabledModels.filter(
+					model =>
+						(kind === "all" || modelKind(model) === kind) &&
+						(needle === undefined ||
+							(exact.length > 0
+								? model.provider.toLowerCase() === needle
+								: `${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
+									model.name.toLowerCase().includes(needle) ||
+									providerDisplayName(model.provider).toLowerCase().includes(needle))) &&
+						!available.some(row => routedModelsAreEqual(row, model)),
+				)
+			: [];
+		const rows = extras.length ? [...sorted, ...extras].toSorted(byProviderThenId) : sorted;
 		writeLine(
-			JSON.stringify({ models: sorted.map(model => toModelJson(model, !enabled || enabled.has(model))) }),
+			JSON.stringify({ models: rows.map(model => toModelJson(model, !enabled || enabled.has(model))) }),
 		);
 		return;
 	}

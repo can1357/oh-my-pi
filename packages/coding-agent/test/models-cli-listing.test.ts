@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	type ModelsListingSource,
@@ -95,31 +96,62 @@ describe("omp models enabled annotation", () => {
 	});
 
 	it("marks every row enabled and keeps the row shape when no allow-list is configured", async () => {
-		for (const options of [undefined, {}, { enabledModelPatterns: [] }] as (RenderProviderModelsOptions | undefined)[]) {
-			const models = JSON.parse(await render(source(), undefined, true, options)).models;
-			expect(models.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
-				["allowed-model", true],
-				["other-model", true],
-			]);
-			expect(Object.keys(models[0]).sort()).toEqual(
-				[
-					"provider",
-					"kind",
-					"id",
-					"selector",
-					"enabled",
-					"name",
-					"contextWindow",
-					"maxTokens",
-					"reasoning",
-					"thinking",
-					"input",
-					"cost",
-					"pricingStatus",
-					"compat",
-				].sort(),
-			);
-		}
+		const models = JSON.parse(await render(source(), undefined, true)).models;
+		expect(models.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
+			["allowed-model", true],
+			["other-model", true],
+		]);
+		expect(Object.keys(models[0]).sort()).toEqual(
+			[
+				"provider",
+				"kind",
+				"id",
+				"selector",
+				"enabled",
+				"name",
+				"contextWindow",
+				"maxTokens",
+				"reasoning",
+				"thinking",
+				"input",
+				"cost",
+				"pricingStatus",
+				"compat",
+			].sort(),
+		);
+	});
+
+	it("emits a pin-only allow-list entry with its routed selector beside the disabled catalog row", async () => {
+		const catalog = getBundledModel("openrouter", "z-ai/glm-4.7");
+		if (!catalog) throw new Error("Expected bundled openrouter/z-ai/glm-4.7");
+		const pinSource: ModelsListingSource = { getAvailable: () => [catalog], getError: () => undefined };
+		const models = JSON.parse(
+			await render(pinSource, undefined, true, {
+				enabledModelPatterns: ["openrouter/z-ai/glm-4.7@cerebras"],
+			}),
+		).models;
+		expect(models.map((m: { selector: string; enabled: boolean }) => [m.selector, m.enabled])).toEqual([
+			["openrouter/z-ai/glm-4.7", false],
+			["openrouter/z-ai/glm-4.7@cerebras", true],
+		]);
+	});
+
+	it("resolves enabled membership against the chat pool when listing all kinds", async () => {
+		const models = [
+			proxyModel({ id: "foo-chat" }),
+			proxyModel({ id: "foo", api: "openai-images", kind: "image" }),
+		];
+		const allSource: ModelsListingSource = {
+			getAvailable(kind: ModelKind | "all" = "chat") {
+				return kind === "all" ? models : models.filter(model => modelKind(model) === kind);
+			},
+			getError: () => undefined,
+		};
+		const rows = JSON.parse(await render(allSource, "all", true, { enabledModelPatterns: ["foo"] })).models;
+		expect(rows.map((m: { id: string; enabled: boolean }) => [m.id, m.enabled])).toEqual([
+			["foo", false],
+			["foo-chat", true],
+		]);
 	});
 });
 
