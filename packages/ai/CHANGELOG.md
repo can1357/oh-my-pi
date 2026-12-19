@@ -170,6 +170,9 @@
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
 - Fixed relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` ending the turn; they now auto-retry. Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - Fixed in-band tool calls stopping after one is refused as incomplete. The refused call and its parse error are now shown to the model as written, without a zero-width space after `<` that the model previously copied into later calls ([#23472](https://github.com/can1357/oh-my-pi/issues/23472)).
+### Added
+
+- Mid-session reasoning-effort changes on chat-completions models with `compat.midTurnEffortFormat: "deepseek-system"` keep top-level `reasoning_effort` pinned and send mid-conversation `role: "system"` effort directives to preserve the cached prefix ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
 
 ## [19.8.3] - 2026-12-19
 
@@ -184,8 +187,6 @@
 - Added the `subq-systemone` judgment API for SubQ Snap, with image inputs in `{ mediaType, base64 }` format. A `systemone` probe validates API keys even when the provider’s model list is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer), [#22535](https://github.com/can1357/oh-my-pi/pull/22535) by [@abilliontokens](https://github.com/abilliontokens)).
 - Pi-native providers can opt into `deltaTunnel` to upload only what changed since the previous session turn. Usage attribution is preserved, and requests fall back to HTTP if the gateway does not support the tunnel.
 - Added `Tool.editPayload` so tools that accept free-form edits can show models examples of edit headers without copied headers being interpreted as edit instructions.
-- Mid-session reasoning-effort changes on chat-completions models with `compat.midTurnEffortFormat: "deepseek-system"` keep top-level `reasoning_effort` pinned and send mid-conversation `role: "system"` effort directives to preserve the cached prefix ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
-- `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
 
 ### Fixed
 
