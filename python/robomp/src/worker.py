@@ -34,18 +34,18 @@ from omp_rpc import (
     ToolExecutionStartEvent,
 )
 
-from robomp import host_tools, persona, pragmas
+from robomp import git_ops, host_tools, persona, pragmas
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
 from robomp.git_ops import DirtyState, inspect_dirty_state
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
-from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
+from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings
 from robomp.issue_index import duplicate_candidates
 from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
-from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
+from robomp.sandbox import GitTransport, Workspace
 
 log = logging.getLogger(__name__)
 
@@ -129,16 +129,6 @@ def _resolve_pragma_overrides(
     return model_override, thinking_override
 
 
-_SCRUBBED_ENV_KEYS: tuple[str, ...] = (
-    # Secrets that MUST NOT reach the agent subprocess; an agent with the
-    # `bash` tool could otherwise `printenv` them out of roboomp's env.
-    "GITHUB_TOKEN",
-    "GITHUB_WEBHOOK_SECRET",
-    "ROBOMP_REPLAY_TOKEN",
-    "ROBOMP_GH_PROXY_HMAC_KEY",
-)
-
-_AGENT_HOME = Path("/srv/agent-home")
 _AGENT_HOME_STAGE = Path("/srv/agent-home-stage")
 
 
@@ -152,7 +142,7 @@ def _stage_agent_home() -> None:
         if not src.exists():
             continue
 
-        dst = _AGENT_HOME / rel
+        dst = git_ops._AGENT_HOME / rel
         try:
             if os.path.lexists(dst):
                 if dst.is_dir() and not dst.is_symlink():
@@ -164,13 +154,13 @@ def _stage_agent_home() -> None:
         except OSError as exc:
             log.warning("Failed to stage agent home path %s: %s", rel, exc)
 
-    if not _AGENT_HOME.exists():
+    if not git_ops._AGENT_HOME.exists():
         return
 
     chown_to_root = os.geteuid() == 0
-    for root, dirs, files in os.walk(_AGENT_HOME):
+    for root, dirs, files in os.walk(git_ops._AGENT_HOME):
         root_path = Path(root)
-        if root_path == _AGENT_HOME / ".omp":
+        if root_path == git_ops._AGENT_HOME / ".omp":
             # ~/.omp/run is slot-writable daemon presence state, not template
             # config; keep it out of the read-only normalization below.
             dirs[:] = [d for d in dirs if d != "run"]
@@ -211,7 +201,7 @@ def _ensure_agent_run_dir() -> None:
     """
     if os.geteuid() != 0:
         return
-    run_dir = _AGENT_HOME / ".omp" / "run"
+    run_dir = git_ops._AGENT_HOME / ".omp" / "run"
     try:
         gid = grp.getgrnam("omp").gr_gid
     except KeyError:
@@ -231,23 +221,14 @@ def _ensure_agent_run_dir() -> None:
 
 
 def _build_extra_env(settings: Settings) -> dict[str, str]:
-    """Build the env overlay passed to the omp subprocess.
-
-    `omp_rpc` merges this dict on top of `os.environ`, so overlaying empty
-    strings for the sensitive keys is what actually masks them in the
-    child — `del` on the parent's env would not help us here.
-    """
+    """Stage the agent home and return the agent's own additions to `host_tools._launch_env`."""
     del settings  # kept for future hooks (model-specific env, etc.)
     _stage_agent_home()
     _ensure_agent_run_dir()
-    env = dict.fromkeys(_SCRUBBED_ENV_KEYS, "")
     # Usage attribution: the pi-native gateway transport forwards this label
     # (x-omp-app) so broker-side per-client burn tracking shows `robomp`
     # instead of an anonymous gateway client.
-    env["OMP_APP_NAME"] = "robomp"
-    if _AGENT_HOME.is_dir():
-        env["HOME"] = str(_AGENT_HOME)
-    return env
+    return {"OMP_APP_NAME": "robomp"}
 
 
 _TERMINAL_TRIAGE_TOOLS: frozenset[str] = frozenset({"gh_open_pr", "mark_unable_to_reproduce", "abort_task"})
@@ -649,10 +630,22 @@ def _run_rpc_blocking(
         if isinstance(ev, dict) and ev.get("type") == "text_delta":
             log.debug("delta", extra={"issue": bindings.issue_key, "delta": str(ev.get("delta", ""))[:200]})
 
-    rpc_env = _build_extra_env(settings)
-    rpc_env.update(_prepare_slot_runtime_env(inputs.workspace, inputs.slot_uid))
-    rpc_env.update(_safe_directory_env(bindings.workspace.repo_dir))
-    rpc_env.update(_git_identity_env(inputs.settings.resolved_author_name, inputs.settings.git_author_email))
+    # omp_rpc starts the agent with `{**os.environ, **rpc_env}`, less the
+    # variables `rpc_env` maps to None; the repo commands get the same base
+    # without the model credentials `ROBOMP_AGENT_ENV` names
+    # (`host_tools._repo_command_env`). The agent's own additions go last, so a
+    # variable of robomp's env that `_launch_env` removes cannot remove them.
+    agent_additions = _build_extra_env(settings)
+    rpc_env: dict[str, str | None] = {
+        **host_tools._launch_env(
+            inputs.workspace,
+            inputs.slot_uid,
+            settings.resolved_author_name,
+            settings.git_author_email,
+            agent_env_names=settings.agent_env_names,
+        ),
+        **agent_additions,
+    }
     # Bare worktrees have no node_modules; install (idempotently) so the agent
     # can resolve workspace packages (@oh-my-pi/pi-*) and actually run tests.
     host_tools.ensure_workspace_dependencies(bindings)

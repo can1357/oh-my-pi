@@ -137,9 +137,9 @@ def test_repo_command_env_scrubs_secrets_and_uses_workspace_cache(
     finally:
         _stop_loop(loop, thread)
 
-    assert env["GITHUB_TOKEN"] == ""
-    assert env["GITHUB_WEBHOOK_SECRET"] == ""
-    assert env["ROBOMP_GH_PROXY_HMAC_KEY"] == ""
+    assert "GITHUB_TOKEN" not in env
+    assert "GITHUB_WEBHOOK_SECRET" not in env
+    assert "ROBOMP_GH_PROXY_HMAC_KEY" not in env
     assert env["BUN_INSTALL_CACHE_DIR"] == str(bindings.workspace.root / ".omp-xdg" / "cache" / "bun-install")
     assert env["XDG_CACHE_HOME"] == str(bindings.workspace.root / ".omp-xdg" / "cache")
     assert env["TMPDIR"] == str(bindings.workspace.root / ".omp-tmp")
