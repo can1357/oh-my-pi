@@ -234,6 +234,9 @@ mod tests {
 			let rim = pixel(&out, 1.25, (-0.5, 0.0));
 			assert!(rim[..3].iter().all(|&c| c < 40) && rim[3] == 255, "dark rim: {rim:?}");
 			assert_eq!(pixel(&out, 1.25, (-2.0, 0.0)), [0; 4]);
+			if step == 0 {
+				assert_eq!(pixel(&out, 1.25, (8.5, 20.5))[3], 255, "tail at 1.25×");
+			}
 			// Count only the upper blade (first 12 points below the tip);
 			// the heel loses pixels as the entire arrow contracts.
 			let filled = out
