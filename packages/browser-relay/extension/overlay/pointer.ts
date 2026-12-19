@@ -4,11 +4,9 @@
  */
 import type { OverlayInput } from "../messages";
 import { type Gesture, NO_GESTURE, nameInput, placeChip, type Verb } from "./chip";
-import { el, skipMotion, svg } from "./dom";
+import { el, skipMotion } from "./dom";
 import { type Point, planTrip, TRIP, type Trip, tripPointAt } from "./motion";
-
-/** The notched omp pointer in a 26×30 box; its tip, the hotspot, is at (1.5, 1.5). */
-const ARROW_PATH = "M1.5 1.5 L7 28 L12.5 19.5 L20.5 27.5 L24 24 L16 16 L25 13.5 Z";
+import { paintArrow, paintRing } from "./raster";
 
 /** The chip stays this long after the last input, then fades. */
 const CHIP_HOLD_MS = 1000;
@@ -22,6 +20,8 @@ const EXPIRE_AFTER_MS = 30_000;
 const FADE_OUT_MS = 200;
 /** A multi-click press this soon after a press at the same point belongs to the click that already rang. */
 const MULTI_CLICK_MS = 600;
+/** A quick click still shows the full downstroke, even if press and release arrive in the same frame. */
+const MIN_PRESS_MS = 70;
 
 function translate(point: Point): string {
 	return `translate(${point.x.toFixed(2)}px, ${point.y.toFixed(2)}px)`;
@@ -33,6 +33,7 @@ export class Pointer {
 	readonly layer = el("div", "cursors");
 	readonly #cursor = el("div", "cursor");
 	readonly #lean = el("div", "lean");
+	readonly #arrow = el("canvas", "arrow");
 	readonly #chip = el("div", "chip");
 	readonly #onAim: (point: Point | null) => void;
 
@@ -51,6 +52,8 @@ export class Pointer {
 	#trip: { plan: Trip; run: Animation } | null = null;
 	#leaning: Animation | null = null;
 	#chipWidths = new Map<Verb, number>();
+	#spareRing: HTMLCanvasElement | undefined;
+	#releaseTimer: number | undefined;
 	#chipTimer: number | undefined;
 	#restTimer: number | undefined;
 	#expireTimer: number | undefined;
@@ -60,8 +63,8 @@ export class Pointer {
 	constructor(onAim: (point: Point | null) => void) {
 		this.#onAim = onAim;
 		this.layer.setAttribute("aria-hidden", "true");
-		const arrow = svg("svg", { class: "arrow", viewBox: "0 0 26 30" }, svg("path", { d: ARROW_PATH }));
-		this.#lean.append(el("div", "pose", arrow));
+		paintArrow(this.#arrow);
+		this.#lean.append(el("div", "pose", this.#arrow));
 		this.#cursor.append(this.#lean, this.#chip);
 		this.layer.append(this.#cursor);
 	}
@@ -74,8 +77,18 @@ export class Pointer {
 	/** Draw one acknowledged input. */
 	input(input: OverlayInput): void {
 		const { gesture, verb } = nameInput(this.#gesture, input);
-		this.#gesture = gesture;
 		this.#lastInputAt = performance.now();
+		if (gesture.pressedAt && !this.#gesture.pressedAt) {
+			clearTimeout(this.#releaseTimer);
+			this.#arrow.classList.remove("released");
+			this.#arrow.classList.add("pressed");
+		} else if (!gesture.pressedAt && this.#gesture.pressedAt) {
+			const held = this.#lastPress ? this.#lastInputAt - this.#lastPress.at : MIN_PRESS_MS;
+			if (held < MIN_PRESS_MS && !skipMotion()) {
+				this.#releaseTimer = window.setTimeout(() => this.#release(), MIN_PRESS_MS - held);
+			} else this.#release();
+		}
+		this.#gesture = gesture;
 		this.#appear();
 
 		const target = input.kind === "key" ? this.#lastAim : { x: input.x, y: input.y };
@@ -115,6 +128,8 @@ export class Pointer {
 		clearTimeout(this.#restTimer);
 		clearTimeout(this.#expireTimer);
 		clearTimeout(this.#clearTimer);
+		clearTimeout(this.#releaseTimer);
+		this.#arrow.classList.remove("pressed", "released");
 		this.#gesture = NO_GESTURE;
 		this.#lastAim = null;
 		this.#lastPress = null;
@@ -157,6 +172,7 @@ export class Pointer {
 			return;
 		}
 		this.#gesture = NO_GESTURE;
+		this.#arrow.classList.remove("pressed", "released");
 		this.#chip.classList.remove("on");
 		this.#cursor.classList.add("rest");
 		this.#travel(this.#restPoint());
@@ -206,14 +222,28 @@ export class Pointer {
 		this.#leaning = null;
 	}
 
+	#release(): void {
+		this.#arrow.classList.remove("pressed");
+		this.#arrow.classList.add("released");
+	}
+
 	#ring(point: Point): void {
-		const ring = el("div", "ring");
-		// `translate`, not `transform`: the ring's `scale` animation must grow it in place, not scale its offset.
+		const ring = this.#spareRing ?? this.#makeRing();
+		this.#spareRing = undefined;
 		ring.style.setProperty("translate", `${point.x.toFixed(2)}px ${point.y.toFixed(2)}px`);
-		const remove = () => ring.remove();
+		this.layer.prepend(ring);
+	}
+
+	#makeRing(): HTMLCanvasElement {
+		const ring = el("canvas", "ring");
+		paintRing(ring);
+		const remove = () => {
+			ring.remove();
+			this.#spareRing = ring;
+		};
 		ring.addEventListener("animationend", remove);
 		ring.addEventListener("animationcancel", remove);
-		this.layer.append(ring);
+		return ring;
 	}
 
 	/** Show `verb` beside the tip's destination and keep it inside the viewport. */

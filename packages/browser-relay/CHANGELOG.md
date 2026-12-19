@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The Chrome relay cursor now fills toward its tip on press and stays pressed through a drag. A warm ring marks where the click started.
+
 ## [19.8.0] - 2026-12-17
 
 ### Changed
