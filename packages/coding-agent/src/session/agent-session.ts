@@ -1034,6 +1034,8 @@ type ScheduledAgentContinueOptions = {
 	turnRecords?: AgentMessage[];
 	/** An explicit host request (`resume()`, `retry()`, an ask re-answer), which still runs after an accepted refusal. */
 	explicit?: boolean;
+	/** Runs once the start passed its checks, right before its run claims the agent: a blocked start skips it. */
+	prepareRun?: () => Promise<void>;
 };
 
 type ScheduledAgentContinueRequest = {
@@ -1430,6 +1432,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get #authorizedInput(): WeakSet<AgentMessage> {
 		return this.#irc.authorizedInput;
 	}
+	/**
+	 * Explicit input entered that no run carries yet: the run that starts for it releases what refusals held
+	 * ({@link #startExplicitRun}); `refused` records a refusal in force when the input came.
+	 */
+	#explicitRelease: { refused: boolean } | undefined;
+	/** Explicit asides waiting for a wake: an IRC wake that carries one carries the release with it. */
+	readonly #explicitAsides = new WeakSet<AgentMessage>();
 	/** A turn ended on its own since the last run-stopping user interrupt, so background
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
@@ -2065,7 +2074,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#unsubscribeAgent === undefined) return;
 		// After a refused run, asides without authority wait for the next explicit request with the input the refusal
 		// withheld, also out of a turn a queued follow-up or a peer's IRC message starts. Peer IRC records keep their wake.
-		if (this.#latestRunRefused()) {
+		if (this.#refusalInForce()) {
 			for (const record of this.#irc.takeUnauthorizedAsides()) this.agent.followUp(record);
 			this.#withholdUnauthorizedQueuedInput();
 			if (!this.#irc.hasPending()) return;
@@ -2216,6 +2225,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * deliveries along; without any, or when the wake starts no turn, the yield queue's idle
 	 * flush starts it. Input admitted meanwhile goes first instead: its prompt takes everything
 	 * along ({@link #foldIdleDeliveriesIntoPrompt}), and what it leaves is delivered once it settles.
+	 * An abort in progress goes first too: the drain it starts takes the input released for it.
 	 */
 	async #closeIdleDeliveryWindow(): Promise<void> {
 		const flushYield = this.#idleYieldFlush;
@@ -2400,11 +2410,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// refusal withheld.
 				wake = this.#ownBatchForRunStart(records);
 				if (wake.length === 0) return;
+				// An explicit aside in this wake: its run releases what refusals held, and carries it.
+				const holdAgain =
+					this.#explicitRelease && wake.some(record => this.#explicitAsides.has(record))
+						? this.#startExplicitRun()
+						: undefined;
 				observation = this.#startTurnObservation(wake);
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
 				const delivered = delivery.messages;
-				return this.agent.prompt(delivered.length > 0 ? [...wake, ...this.#withPreludeGuide(delivered)] : wake);
+				const run = this.agent.prompt(
+					delivered.length > 0 ? [...wake, ...this.#withPreludeGuide(delivered)] : wake,
+				);
+				// A claim that starts no run takes nothing: what it released is held again.
+				if (holdAgain && !this.agent.state.isStreaming) holdAgain();
+				return run;
 			})
 			.catch(error => {
 				// The loop commits its prompt messages as it starts: deliveries of a turn that never
@@ -2962,6 +2982,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordCacheWarmUsage(message, extensionOverride, refresh);
 			warmer.onRefreshStart = refresh => void this.#emitSessionEvent({ type: "cache_warming_start", ...refresh });
 			warmer.onRefreshEnd = refresh => void this.#emitSessionEvent({ type: "cache_warming_end", ...refresh });
+			warmer.refusalInForce = () => this.#refusalInForce();
 			this.subscribeRunState(state => {
 				if (state === "idle") warmer.onAgentSettled();
 			});
@@ -3200,9 +3221,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					void this.#finishTurnObservation(observation, turnError);
 				}
 			},
-			// After a refused run only a background job's result or notice (an `outside` kind) starts a turn of its own;
-			// MCP notices and late diagnostics wait for the next run's aside poll.
-			insideHeld: () => this.#latestRunRefused(),
 			scheduleIdleFlush: run => {
 				this.#idleYieldFlush = run;
 				this.#openIdleDeliveryWindow();
@@ -3374,7 +3392,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			schedulePostPromptTask: (task, options) => this.#schedulePostPromptTask(task, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
-			latestRunRefused: () => this.#latestRunRefused(),
+			refusalInForce: () => this.#refusalInForce(),
 			promptGeneration: () => this.#promptGeneration,
 			ruleJudge: () => this.ruleJudge(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
@@ -3449,7 +3467,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptSequence: () => this.#promptSequence,
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
-			latestRunRefused: () => this.#latestRunRefused(),
+			refusalInForce: () => this.#refusalInForce(),
 		};
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
@@ -3596,6 +3614,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isDisposed: () => this.#isDisposed,
 			abortInProgress: () => this.#abortInProgress,
 			primaryRefused: () => {
+				if (this.#refusalInForce()) return true;
 				const reply = this.agent.state.messages.findLast(
 					(message): message is AssistantMessage => message.role === "assistant",
 				);
@@ -3934,7 +3953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// After a refused run the session starts no recap or compaction of its own until a new run ends.
 		const maintenance = new IdleMaintenance(this, {
 			...options,
-			isBlocked: () => options.isBlocked?.() === true || this.#latestRunRefused(),
+			isBlocked: () => options.isBlocked?.() === true || this.#refusalInForce(),
 		});
 		this.#idleMaintenance = maintenance;
 		this.addDisposer(() => maintenance.dispose());
@@ -5810,6 +5829,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#activeAgentContinue.turnEnded = true;
 		}
 		if (event.type === "agent_end") {
+			// Background deliveries that are not outside input wait for the next explicit request. Held here, while the
+			// refused run still owns the agent: no other run, and so no other aside poll, can start before this.
+			if (this.#refusalInForce()) this.yieldQueue.hold(this.#runEpoch);
 			this.#endedRunAssistant =
 				this.#lastAssistantMessage ??
 				event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
@@ -6714,15 +6736,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The check a run start makes before its setup, and a post-prompt task before it runs: whether the accepted refusal
-	 * of the run that ended last holds it back. Without authority it does not start. Queued input without authority is
+	 * Whether an accepted refusal holds automatic work: the run in progress accepted one and still unwinds
+	 * ({@link Agent.runRefused}), or the run that ended last ended on one ({@link #latestRunRefused}).
+	 */
+	#refusalInForce(): boolean {
+		return this.agent.runRefused || this.#latestRunRefused();
+	}
+
+	/**
+	 * The check a run start makes before its setup, and a post-prompt task before it runs: whether an accepted refusal
+	 * ({@link #refusalInForce}) holds it back. Without authority it does not start. Queued input without authority is
 	 * withheld first, so a run that starts takes it along only when the run is explicit and releases it.
 	 */
 	#refusalHolds(afterRefusal: AfterRefusal | undefined): boolean {
-		if (afterRefusal === "explicit" || !this.#latestRunRefused()) return false;
+		if (afterRefusal === "explicit" || !this.#refusalInForce()) return false;
 		this.#withholdUnauthorizedQueuedInput();
 		if (afterRefusal === "own") return false;
-		return afterRefusal !== "queued" || !this.agent.hasDeliverableQueuedMessages();
+		// A drain for explicit input releases what was held as its run starts, so it starts with nothing else deliverable.
+		return afterRefusal !== "queued" || (!this.agent.hasDeliverableQueuedMessages() && !this.#explicitRelease);
 	}
 
 	/** Leave queued input without authority ({@link #authorizedInput}) to a later explicit request. */
@@ -6739,7 +6770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * authority leave the batch and wait, withheld, for a later explicit request.
 	 */
 	#ownBatchForRunStart(messages: AgentMessage[]): AgentMessage[] {
-		if (!this.#latestRunRefused()) return messages;
+		if (!this.#refusalInForce()) return messages;
 		const unauthorized = messages.filter(message => !this.#authorizedInput.has(message));
 		for (const message of unauthorized) this.agent.followUp(message);
 		this.#refusalHolds("own");
@@ -6793,7 +6824,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
-				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
+				// A start the usage check blocks or denies carries no explicit input, so it releases nothing held.
+				const dropExplicitRelease = (): void => {
+					if (request.afterRefusal !== undefined) this.#explicitRelease = undefined;
+				};
+				const allowed = await this.#runQueuedUsageAwarePreflight(signal).catch((error: unknown) => {
+					dropExplicitRelease();
+					throw error;
+				});
+				if (!allowed) {
+					dropExplicitRelease();
 					return { status: "skipped", reason: "session-unavailable" };
 				}
 				// A newer hold can land while the check awaits; an older check's success does not lift it, and a queued-only
@@ -6806,10 +6846,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			if (this.#refusalHolds(request.afterRefusal)) return { status: "skipped", reason: "refused" };
+			if (request.options.prepareRun) {
+				await request.options.prepareRun();
+				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+					return { status: "skipped", reason: "session-unavailable" };
+				}
+			}
+			// A continuation for explicit input (a continue, a retry, a drained steer or follow-up) starts its run here.
+			const carriesExplicit = request.afterRefusal !== undefined;
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
-					await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
+					const idle = !this.agent.state.isStreaming;
+					if (idle) onStart?.();
+					const holdAgain =
+						idle && carriesExplicit && this.#explicitRelease ? this.#startExplicitRun() : undefined;
+					const run = this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
+					// A claim that starts no run takes nothing: what it released is held again.
+					if (holdAgain && !this.agent.state.isStreaming) holdAgain();
+					await run;
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -7771,7 +7825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	startBridgeCompaction(): Promise<CacheBridgeOutcome> {
 		// A warmer decision taken while the run streamed can arrive once it settled refused: no compaction starts then.
-		if (this.#latestRunRefused()) return Promise.resolve("failed-unaccepted");
+		if (this.#refusalInForce()) return Promise.resolve("failed-unaccepted");
 		return this.#maintenance.startBridgeCompaction();
 	}
 
@@ -8809,26 +8863,104 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Explicit input lifts the drain's block and releases the input refused requests withheld, which starts a new
-	 * release epoch ({@link Agent.queuedMessageReleaseEpoch}). Automatic input only lifts the block.
+	 * Releases the input refused requests withheld, for the explicit run starting now, which starts a new release epoch
+	 * ({@link Agent.queuedMessageReleaseEpoch}). Called where that run starts, past its setup checks, so input whose
+	 * start is blocked releases nothing. Returns how to hold again exactly what it released and no run took since, with
+	 * the same marks and in the same order, for a start whose run then does not take the queue.
 	 */
-	#releaseQueuedMessagesForExplicitInput(refused = this.#latestRunRefused() || this.agent.runRefused): void {
-		this.#allowQueuedMessageDrainRetry();
+	#releaseQueuedMessagesForExplicitInput(refused = this.#refusalInForce()): () => void {
+		const nextTurn: CustomMessage[] = [];
+		const heldNextTurn: CustomMessage[] = [];
+		const authorized: AgentMessage[] = [];
 		// After a refused run, or while a run that accepted its refusal still unwinds, the explicit request carries the
 		// input that refusal held back once: a later run start's check leaves it deliverable. A run that starts without
 		// a prompt (a drained steer or follow-up, a retry) takes no pending next-turn message, so those join the
 		// follow-up queue; a prompt has already taken them.
 		if (refused) {
-			for (const message of this.#takePendingNextTurnMessages("explicit")) this.agent.followUp(message);
+			heldNextTurn.push(...this.#heldPendingNextTurnMessages());
+			for (const message of this.#takePendingNextTurnMessages("explicit")) {
+				nextTurn.push(message);
+				this.agent.followUp(message);
+			}
 			for (const message of [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()]) {
+				if (this.#authorizedInput.has(message)) continue;
 				this.#authorizedInput.add(message);
+				authorized.push(message);
 			}
 		}
-		this.agent.releaseWithheldQueuedMessages();
+		const holdYieldAgain = this.yieldQueue.release(refused ? this.#runEpoch : undefined);
+		const withheld = this.agent.releaseWithheldQueuedMessages();
+		return () => {
+			this.agent.withholdQueuedMessages(withheld);
+			holdYieldAgain();
+			for (const message of authorized) this.#authorizedInput.delete(message);
+			if (nextTurn.length === 0) return;
+			const queued = new Set(this.agent.peekFollowUpQueue());
+			const back = nextTurn.filter(message => queued.has(message));
+			if (back.length === 0) return;
+			const moved = new Set<AgentMessage>(back);
+			this.agent.replaceQueue(
+				"followUp",
+				this.agent.peekFollowUpQueue().filter(message => !moved.has(message)),
+			);
+			this.#restorePendingNextTurnMessages(back, heldNextTurn);
+		};
+	}
+
+	/** Pending next-turn messages an accepted refusal holds: marked held, or without authority while it holds. */
+	#heldPendingNextTurnMessages(): CustomMessage[] {
+		const refused = this.#refusalInForce();
+		return this.#pendingNextTurnMessages.filter(
+			message => this.#heldNextTurnMessages.has(message) || (refused && !this.#authorizedInput.has(message)),
+		);
+	}
+
+	/** Put next-turn messages a start took back ahead of the pending ones, in order, `held` among them held again. */
+	#restorePendingNextTurnMessages(messages: readonly CustomMessage[], held: readonly CustomMessage[]): void {
+		const pending = new Set(this.#pendingNextTurnMessages);
+		const restored = messages.filter(message => !pending.has(message));
+		if (restored.length === 0) return;
+		this.#pendingNextTurnMessages = [...restored, ...this.#pendingNextTurnMessages];
+		for (const message of held) this.#heldNextTurnMessages.add(message);
+	}
+
+	/**
+	 * The explicit run starts: it releases what refusals held, also for explicit input that entered before it. Returns
+	 * how to hold all of it again, the pending release included, for a start whose run does not take the queue.
+	 */
+	#startExplicitRun(): () => void {
+		const pending = this.#explicitRelease;
+		this.#explicitRelease = undefined;
+		const holdAgain = this.#releaseQueuedMessagesForExplicitInput(
+			pending?.refused === true || this.#refusalInForce(),
+		);
+		return () => {
+			holdAgain();
+			this.#explicitRelease ??= pending;
+		};
+	}
+
+	/**
+	 * Explicit input entered (queued, or a continue whose run is scheduled): it lifts the drain's block, and the run
+	 * that carries it releases what refusals held. A live run that accepted no refusal carries it, so it releases now.
+	 */
+	#acceptExplicitInput(): void {
+		if (this.agent.state.isStreaming && !this.agent.runRefused) {
+			this.#allowQueuedMessageDrainRetry();
+			this.#startExplicitRun();
+			return;
+		}
+		this.#deferExplicitRelease(this.#refusalInForce());
+	}
+
+	/** Leave the release of held input to the run that starts for explicit input that entered now. */
+	#deferExplicitRelease(refused: boolean): void {
+		this.#allowQueuedMessageDrainRetry();
+		this.#explicitRelease = { refused: refused || this.#explicitRelease?.refused === true };
 	}
 
 	#acceptQueuedInput(authority: InputAuthority | undefined): void {
-		if (authority === "explicit") this.#releaseQueuedMessagesForExplicitInput();
+		if (authority === "explicit") this.#acceptExplicitInput();
 		else this.#allowQueuedMessageDrainRetry();
 	}
 
@@ -9645,11 +9777,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether a side request (a compaction, a branch summary, an ephemeral turn) waits: after a refused run only an
-	 * explicit host request (`origin: "outside"`) or a command the user ran, while its handler runs, starts one.
+	 * Whether a side request (a compaction, a branch summary, an ephemeral turn) waits: while an accepted refusal
+	 * holds ({@link #refusalInForce}), only an explicit host request (`origin: "outside"`) or a command the user ran,
+	 * while its handler runs, starts one.
 	 */
 	#sideCallHeld(origin: InputOrigin | undefined, userCommand = this.#userCommandRunning()): boolean {
-		return origin !== "outside" && !userCommand && this.#latestRunRefused();
+		return origin !== "outside" && !userCommand && this.#refusalInForce();
 	}
 
 	/** Cancel active context maintenance, preserving an optional source reason. */
@@ -9690,7 +9823,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// compacts if still needed).
 		if (this.#runActive || this.#wakeSources()) return;
 		// A refused run's history is not compacted on the session's own initiative: only an explicit request does.
-		if (this.#latestRunRefused()) return;
+		if (this.#refusalInForce()) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -10557,7 +10690,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * call of its own. Scheduled continuations, IRC wakes and job results decide at their run start instead.
 	 */
 	#refusalKeepsInput(authority: InputAuthority | undefined): boolean {
-		return authority === undefined && this.#latestRunRefused();
+		return authority === undefined && this.#refusalInForce();
 	}
 
 	/** Keep text as a follow-up, withheld until an explicit request releases it and its run delivers it. */
@@ -10618,7 +10751,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// own drain must resume the run with it rather than a second continuation racing it.
 			const queued =
 				this.hasInterruptibleInput || this.agent.peekDeliveringMessages().some(isDisplayableQueuedMessage);
-			if (queued) this.#releaseQueuedMessagesForExplicitInput();
+			// The drain the abort starts carries the queued input, and releases what was held as its run starts.
+			if (queued) this.#deferExplicitRelease(this.#refusalInForce());
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued, detachTools: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
@@ -10662,8 +10796,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#noteUserTurn();
 		this.#todo.resetCycle();
 		this.#resetPromptMaintenanceState();
-		// The operator's continue is a later explicit request: it takes input a refused request left withheld.
-		this.#releaseQueuedMessagesForExplicitInput();
+		// The operator's continue is a later explicit request: its run takes input a refused request left withheld.
+		this.#acceptExplicitInput();
 		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], explicit: true });
 	}
 
@@ -11698,6 +11832,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		// Held pending next-turn messages an explicit run takes at setup; held again unless its run claims the agent.
+		let heldNextTurn: CustomMessage[] = [];
+		let claimed = false;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
@@ -11808,6 +11945,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const toolCommandMountNoticeIndex = messages.length;
 			messages.push(message);
 			// Pending "nextTurn" messages ride along as context, as far as this run's authority carries them.
+			if (options.authority === "explicit") heldNextTurn = this.#heldPendingNextTurnMessages();
 			messages.push(...this.#takePendingNextTurnMessages(options.authority));
 
 			// Auto-read @filepath mentions
@@ -11970,18 +12108,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#planReferenceSent = true;
 			}
 			try {
-				if (options.authority === "explicit") this.#releaseQueuedMessagesForExplicitInput();
 				// Input without authority queued during setup stays out of a run that only carries its own input.
-				else if (options.authority === "own") this.#refusalHolds("own");
-				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
-					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when THIS
-					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run) — wake steers parked on
-					// the dispatch so they admit into the run they targeted.
-					this.#wakeDispatchLiveWaiters();
-					options?.followUpBatch?.release();
-				});
+				if (options.authority === "own") this.#refusalHolds("own");
+				const run = this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					() => {
+						claimed = true;
+						// `agent.prompt` claims streaming synchronously before its
+						// first await: this callback fires exactly when THIS
+						// client-owned run goes live (never on a busy-retry that
+						// waits behind an autonomous run) — wake steers parked on
+						// the dispatch so they admit into the run they targeted.
+						this.#wakeDispatchLiveWaiters();
+						options?.followUpBatch?.release();
+					},
+					// An explicit run releases what refusals held as it claims the agent, so a start that stops before
+					// it releases nothing.
+					options.authority === "explicit"
+						? () => {
+								this.#allowQueuedMessageDrainRetry();
+								return this.#startExplicitRun();
+							}
+						: undefined,
+				);
 				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -11993,6 +12143,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
+			// A start that stopped before its run claimed the agent leaves what it took held again.
+			if (!claimed) this.#restorePendingNextTurnMessages(heldNextTurn, heldNextTurn);
 			this.#usagePreflightReadyForNextModelCall = false;
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
@@ -12573,7 +12725,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
-			if (authority === "explicit") this.#releaseQueuedMessagesForExplicitInput();
+			if (authority === "explicit") this.#acceptExplicitInput();
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
 			const userMessage: AgentMessage = {
 				role: "user",
@@ -12586,6 +12738,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			if (authority) for (const record of records) this.#authorizedInput.add(record);
+			if (authority === "explicit") for (const record of records) this.#explicitAsides.add(record);
 			this.#irc.queueAside(records);
 			options?.onPromptAdmitted?.();
 			// The awaits above (image normalization) can span the run's
@@ -12668,7 +12821,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return new PromptFollowUps(drafts, released => {
 			this.#advisors.autoResumeSuppressed = false;
 			// The batch inherits the leading input's authority.
-			if (released.length > 0 && authority === "explicit") this.#releaseQueuedMessagesForExplicitInput();
+			if (released.length > 0 && authority === "explicit") this.#acceptExplicitInput();
 			const timestamp = Date.now();
 			for (const item of released) {
 				const authorized = item.richText && this.#authorizeModels(item.richText, this.sessionId);
@@ -12890,11 +13043,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Whether an automatic queue drain may deliver queued input now: some is queued that no refused request withheld
-	 * (`Agent.hasDeliverableQueuedMessages`), and no denial blocked draining ({@link #queuedMessageDrainBlocked}) since new
+	 * (`Agent.hasDeliverableQueuedMessages`), or held input explicit input left for the drain to release as its run
+	 * starts ({@link #explicitRelease}); and no denial blocked draining ({@link #queuedMessageDrainBlocked}) since new
 	 * input last allowed it. A drain reads it when it is scheduled, when it runs and after it waits.
 	 */
 	#queuedInputDrainable(): boolean {
-		return !this.#queuedMessageDrainBlocked && this.agent.hasDeliverableQueuedMessages();
+		return (
+			!this.#queuedMessageDrainBlocked &&
+			(this.agent.hasDeliverableQueuedMessages() ||
+				(this.#explicitRelease !== undefined && this.agent.hasQueuedMessages()))
+		);
 	}
 
 	#scheduleQueuedMessageDrain(): void {
@@ -13068,7 +13226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #promptQueuedHiddenNextTurnMessages(): Promise<void> {
-		const authority = this.#latestRunRefused() ? "own" : undefined;
+		const authority = this.#refusalInForce() ? "own" : undefined;
 		const queuedMessages = this.#takePendingNextTurnMessages(authority);
 		const message = queuedMessages.at(-1);
 		if (!message) return;
@@ -13103,7 +13261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#heldNextTurnMessages = new WeakSet();
 			return taken;
 		}
-		const refused = this.#latestRunRefused();
+		const refused = this.#refusalInForce();
 		const taken: CustomMessage[] = [];
 		const kept: CustomMessage[] = [];
 		for (const message of this.#pendingNextTurnMessages) {
@@ -13296,7 +13454,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (authority) for (const queued of group) this.#authorizedInput.add(queued);
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
-			if (authority === "explicit") this.#releaseQueuedMessagesForExplicitInput();
+			if (authority === "explicit") {
+				this.#acceptExplicitInput();
+				for (const queued of group) this.#explicitAsides.add(queued);
+			}
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
 			// entry, so no drain-retry latch and no idle-queue drain scheduling.
@@ -16243,10 +16404,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
-		// Read before the retry drops the refused reply: the person's retry carries the input that refusal held back.
-		const refused = this.#latestRunRefused();
-		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
-		if (didRetry && refused) this.#releaseQueuedMessagesForExplicitInput(true);
+		const refused = this.#refusalInForce();
+		// A refused reply is the refusal's record: the retry drops it only as its run starts, so a blocked retry leaves
+		// the refusal in force.
+		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, { ...options, dropAtRunStart: refused });
+		// The retry's continuation starts later, past its own checks: that run releases what the refusal held.
+		if (didRetry && refused) this.#deferExplicitRelease(true);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
 		if (didRetry) this.#advisors.autoResumeSuppressed = false;

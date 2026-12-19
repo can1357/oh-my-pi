@@ -87,8 +87,11 @@ export interface TtsrCoordinatorHost {
 		options?: { delayMs?: number; onSkip?: (reason: TtsrContinueSkipReason) => void },
 	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
-	/** Whether the run that ended last ended on a refusal it accepted: nothing continues it automatically. */
-	latestRunRefused(): boolean;
+	/**
+	 * Whether an accepted refusal holds automatic work: the run in progress accepted one, or the run that ended last
+	 * ended on one. Nothing continues it automatically.
+	 */
+	refusalInForce(): boolean;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
@@ -663,8 +666,8 @@ export class TtsrCoordinator {
 		if (!manager) return;
 		const candidates = await manager.judgedCandidates(output.content, output.context);
 		if (candidates.length === 0) return;
-		// A judge request is a model call: none starts while the run that ended last stands refused.
-		if (this.#host.latestRunRefused()) return;
+		// A judge request is a model call: none starts while an accepted refusal holds.
+		if (this.#host.refusalInForce()) return;
 		const judge = this.#host.ruleJudge();
 		if (!judge) return;
 		const flagged = await judgeRules(judge, output, candidates);
@@ -822,7 +825,7 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1 ||
 					// Read before the discard below deletes the refused run's last assistant.
-					this.#host.latestRunRefused()
+					this.#host.refusalInForce()
 				) {
 					this.#dropInterrupt();
 					return;

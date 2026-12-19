@@ -15,6 +15,7 @@ import {
 	type AgentOptions,
 	type AgentState,
 	type AgentTool,
+	type StreamFn,
 } from "@oh-my-pi/pi-agent-core";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import {
@@ -56,6 +57,7 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import {
 	convertToLlm,
 	isUserInterruptAbort,
@@ -235,6 +237,18 @@ function finish(onStart?: () => void): Turn {
 		onStart?.();
 		stream.push({ type: "done", reason: "stop", message });
 	};
+}
+
+/** A side stream that records each side request and answers it: a side call is counted, and none reaches a provider. */
+function recordedSideStream(): { sideStreamFn: StreamFn; requests: Context[] } {
+	const requests: Context[] = [];
+	const sideStreamFn: StreamFn = (_model, context) => {
+		requests.push(context);
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => finish()(stream, undefined, context));
+		return stream;
+	};
+	return { sideStreamFn, requests };
 }
 
 /** Streams a TTSR-matching text delta and ends only when aborted. */
@@ -2186,6 +2200,117 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(agent.state.messages.filter(message => JSON.stringify(message).includes(INSIDE_NOTICE))).toHaveLength(1);
 	});
 
+	const MCP_KIND = "review-mcp";
+	const MCP_MARKER = "Marker of an MCP notice queued after the refusal";
+	const JOB_KIND = "review-job-result";
+	const JOB_RESULT = "Result of a background job that finished after the refusal";
+
+	/** Registers `kind` on the session's yield queue; an `outside` kind stands for a background job's result. */
+	function registerYieldKind(s: AgentSession, kind: string, outside = false): void {
+		s.yieldQueue.register<string>(kind, {
+			build: entries => ({
+				role: "custom",
+				customType: kind,
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+			...(outside ? { outside: true } : {}),
+		});
+	}
+
+	// Failure mode: an MCP notice queued after the refusal is held only where the idle flush takes it, so the run a
+	// peer's IRC message starts (input of its own) drains it at its aside poll before any explicit request.
+	it("keeps an MCP notice queued after the refusal out of a peer's run until the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await scheduler.wait(50);
+		await s.waitForIdle();
+		expect(calls.count).toBe(1);
+
+		await s.deliverIrcMessage(peerMessage("peer-after-held-notice"));
+		await s.waitForIdle();
+		expect(contexts.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		expect(contexts.some(context => mentions(context.messages, MCP_MARKER))).toBe(false);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [MCP_MARKER]).counts).toEqual([1]);
+	});
+
+	// Failure mode: as above, for the run a background job's result starts.
+	it("keeps an MCP notice queued after the refusal out of a job result's run until the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const { agent } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+		registerYieldKind(s, JOB_KIND, true);
+
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT);
+		await s.waitForIdle();
+		expect(contexts.some(context => mentions(context.messages, JOB_RESULT))).toBe(true);
+		expect(contexts.some(context => mentions(context.messages, MCP_MARKER))).toBe(false);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [JOB_RESULT, MCP_MARKER]).counts).toEqual([1, 1]);
+	});
+
+	// Control: a background job's result is outside input, so after the refusal it still starts a run of its own.
+	it("delivers a job result queued after the refusal in a run of its own", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, JOB_KIND, true);
+
+		await run(s, "First request");
+		await s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT);
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, JOB_RESULT)).toBe(true);
+	});
+
+	// Failure mode: a second refused run releases the first refusal's held MCP notice, or the hold reads only the run
+	// that ended last, so an automatic run after the second refusal takes the notice; or a release delivers it twice.
+	// The person's refused request released the hold, but the request was refused before any aside poll took the
+	// notice, so its refusal holds it again.
+	it.each([
+		{
+			name: "a peer's IRC message",
+			second: (s: AgentSession) => s.deliverIrcMessage(peerMessage("peer-refused-too")),
+		},
+		{ name: "the person's prompt", second: (s: AgentSession) => s.prompt("Person's request refused too", PERSON) },
+	])("keeps the first refusal's MCP notice held through a second refused run $name starts", async ({ second }) => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+		registerYieldKind(s, MCP_KIND);
+
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await second(s);
+		await s.waitForIdle();
+		expect(calls.count).toBe(2);
+		expect(s.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+
+		await s.deliverIrcMessage(peerMessage("peer-after-second-refusal"));
+		await s.waitForIdle();
+		expect(contexts.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		expect(contexts.some(context => mentions(context.messages, MCP_MARKER))).toBe(false);
+		expect(s.yieldQueue.has(MCP_KIND)).toBe(true);
+
+		await run(s, "Next request");
+		expect(s.yieldQueue.has(MCP_KIND)).toBe(false);
+		expect(lastRequestCarries(contexts, [MCP_MARKER]).counts).toEqual([1]);
+	});
+
 	const COMMAND_INPUT = "Input a command the user ran sent while it ran";
 
 	// Failure mode: input a running user command sends is attributed to the agent or arrives through a send the hold
@@ -2307,7 +2432,8 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 	it("stops an ephemeral turn whose preparation outlasts a run that ends refused before it sends", async () => {
 		const refuse = Promise.withResolvers<void>();
 		const { agent, calls } = scriptedAgent([refusedOnceQueued(refuse.promise), finish(), finish()]);
-		const s = start({ agent });
+		const side = recordedSideStream();
+		const s = start({ agent, sideStreamFn: side.sideStreamFn });
 		const streaming = nextAssistantStart(s);
 		const running = s.prompt("First request", PERSON);
 		await streaming;
@@ -2323,17 +2449,21 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			await release.promise;
 			return prepare.apply(this, args);
 		});
-		const side = s.runEphemeralTurn({ promptText: "Side question asked while the run streamed", tools: false }).then(
-			() => undefined,
-			(error: unknown) => error,
-		);
+		const sideTurn = s
+			.runEphemeralTurn({ promptText: "Side question asked while the run streamed", tools: false })
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
 		await preparing.promise;
 		refuse.resolve();
 		await running;
 		await s.waitForIdle();
 		release.resolve();
 
-		expect(String(await side)).toContain("Ephemeral turn waits for an explicit request");
+		const result = await sideTurn;
+		expect(side.requests).toHaveLength(0);
+		expect(String(result)).toContain("Ephemeral turn waits for an explicit request");
 		expect(calls.count).toBe(1);
 	});
 
@@ -2449,8 +2579,15 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		}
 	});
 
-	// Failure mode: as above, for a refusal the usage preflight before the run's next request records.
-	it("carries the held input with a person's prompt sent while a run its usage preflight refused unwinds", async () => {
+	/**
+	 * A session whose run makes a tool call (the tool queues the agent's notice), after which the usage preflight
+	 * refuses the run's next request: the refusal is accepted, then the run waits on `unwind` before it ends. The
+	 * first `earlierRuns` runs only answer.
+	 */
+	function startUsageRefusedRun(
+		config: Partial<AgentSessionConfig> = {},
+		{ earlierRuns = 0, armWarming = false }: { earlierRuns?: number; armWarming?: boolean } = {},
+	) {
 		const contexts: Context[] = [];
 		const accepted = Promise.withResolvers<void>();
 		const unwind = Promise.withResolvers<void>();
@@ -2467,7 +2604,19 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			},
 		);
 		const { agent, calls } = scriptedAgent(
-			[toolCallTurn([call("call_probe", "probe")]), recorded(contexts, finish()), recorded(contexts, finish())],
+			[
+				...Array.from({ length: earlierRuns }, () => finish()),
+				(stream, signal, context, options) => {
+					// The request arms the session's cache warmer as the session's stream function does.
+					if (armWarming && live.session) {
+						live.session.startCacheWarming(MODEL, context, options ?? {});
+						live.session.markPromptCacheDispatched(context);
+					}
+					toolCallTurn([call("call_probe", "probe")])(stream, signal, context, options);
+				},
+				recorded(contexts, finish()),
+				recorded(contexts, finish()),
+			],
 			{
 				tools: [
 					makeTool("probe", "probed", () => {
@@ -2477,12 +2626,463 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 				],
 			},
 		);
-		const s = start({ agent, settings: Settings.isolated({ "retry.usageAwareFallback": true }) });
+		const s = start({ agent, settings: Settings.isolated({ "retry.usageAwareFallback": true }), ...config });
 		live.session = s;
+		return { s, calls, contexts, accepted: accepted.promise, unwind };
+	}
 
-		await promptWhileRefusedRunUnwinds(s, accepted.promise, unwind);
+	// Failure mode: as above, for a refusal the usage preflight before the run's next request records.
+	it("carries the held input with a person's prompt sent while a run its usage preflight refused unwinds", async () => {
+		const { s, calls, contexts, accepted, unwind } = startUsageRefusedRun();
+
+		await promptWhileRefusedRunUnwinds(s, accepted, unwind);
 
 		expect(calls.count).toBeGreaterThan(1);
 		expect(lastRequestCarries(contexts, [UNWIND_PROMPT, AGENT_NOTICE]).counts).toEqual([1, 1]);
+	});
+
+	// Failure mode: the side-call hold reads only the run that ended last, so while a run that accepted its refusal
+	// still unwinds an automatic ephemeral turn sends its request.
+	it("holds an ephemeral turn started while a run its usage preflight refused unwinds", async () => {
+		const side = recordedSideStream();
+		const { s, accepted, unwind } = startUsageRefusedRun({ sideStreamFn: side.sideStreamFn });
+		const running = s.prompt("First request", PERSON);
+		await accepted;
+		expect(s.agent.runRefused).toBe(true);
+		expect(s.isStreaming).toBe(true);
+
+		const result = await s
+			.runEphemeralTurn({ promptText: "automatic after accepted usage refusal", tools: false })
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+		unwind.resolve();
+		await running;
+		await s.waitForIdle();
+
+		expect(side.requests).toHaveLength(0);
+		expect(String(result)).toContain("Ephemeral turn waits for an explicit request");
+	});
+
+	// Failure mode: as above, for an automatic compaction request.
+	it("holds a compaction started while a run its usage preflight refused unwinds", async () => {
+		const side = recordedSideStream();
+		const { s, accepted, unwind } = startUsageRefusedRun(
+			{
+				sideStreamFn: side.sideStreamFn,
+				settings: Settings.isolated({ "retry.usageAwareFallback": true, "compaction.keepRecentTokens": 1 }),
+			},
+			{ earlierRuns: 2 },
+		);
+		await run(s, "Earlier request");
+		await run(s, "Another earlier request");
+		const running = s.prompt("First request", PERSON);
+		await accepted;
+
+		const compacting = s.compact().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await scheduler.yield();
+		unwind.resolve();
+		await running;
+		await s.waitForIdle();
+		const result = await compacting;
+
+		expect(side.requests).toHaveLength(0);
+		expect(result).toBeInstanceOf(CompactionCancelledError);
+	});
+
+	// Failure mode: a warm refresh scheduled before the run accepted its refusal fires while the run unwinds; only the
+	// refused route after the run's end stops the warmer, so the refresh, a model call, is sent first.
+	it("sends no cache-warming refresh whose timer fires while a run its usage preflight refused unwinds", async () => {
+		const warmRequests: Context[] = [];
+		const warmer = new CacheWarmer({
+			stream: (_model, context) => {
+				warmRequests.push(context);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => finish()(stream, undefined, context));
+				return stream;
+			},
+			getPromptTokens: () => 100_000,
+			getMode: () => "streaming",
+		});
+		// The armed refresh timer is fired by the test, at the point it chooses; every shorter timer runs as usual.
+		const refreshTimers = new Map<object, () => void>();
+		const setTimer = globalThis.setTimeout;
+		const clearTimer = globalThis.clearTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (typeof handler !== "function" || (delay ?? 0) < 60_000) return setTimer(handler, delay, ...args);
+			const handle = { ref() {}, unref() {}, hasRef: () => false, refresh() {} };
+			refreshTimers.set(handle, () => handler(...args));
+			return handle;
+		}) as unknown as typeof setTimeout);
+		vi.spyOn(globalThis, "clearTimeout").mockImplementation(((handle: Parameters<typeof clearTimeout>[0]) => {
+			if (!(handle && typeof handle === "object" && refreshTimers.delete(handle))) clearTimer(handle);
+		}) as typeof clearTimeout);
+		const { s, accepted, unwind } = startUsageRefusedRun({ cacheWarmer: warmer }, { armWarming: true });
+		const running = s.prompt("First request", PERSON);
+		await accepted;
+		expect(s.cacheWarmingStatus?.state).toBe("scheduled");
+		const armed = [...refreshTimers.values()];
+		expect(armed).toHaveLength(1);
+
+		armed[0]!();
+		for (let tick = 0; tick < 20; tick++) await scheduler.yield();
+		const sentWhileUnwinding = warmRequests.length;
+		unwind.resolve();
+		await running;
+		await s.waitForIdle();
+
+		expect(sentWhileUnwinding).toBe(0);
+		expect(s.cacheWarmingStatus).toMatchObject({ state: "inactive", reason: "agent run refused" });
+	});
+
+	const ABORTED_UNWIND_PROMPT = "Prompt without authority sent after the refused run's unwind was aborted";
+
+	// Failure mode: an abort while the refused run unwinds drops its accepted refusal, so automatic work starts after
+	// it. An abort is no authority: only explicit input, or a new transcript, ends the refusal's hold.
+	it("keeps a refusal the run accepted through an abort while it unwinds", async () => {
+		const side = recordedSideStream();
+		const { s, calls, contexts, accepted, unwind } = startUsageRefusedRun({ sideStreamFn: side.sideStreamFn });
+		registerYieldKind(s, MCP_KIND);
+		const running = s.prompt("First request", PERSON);
+		await accepted;
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		const aborting = s.abort();
+		unwind.resolve();
+		await aborting;
+		await running;
+		await s.waitForIdle();
+		expect(s.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+		const requests = calls.count;
+
+		const result = await s.runEphemeralTurn({ promptText: "automatic after the aborted unwind", tools: false }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(side.requests).toHaveLength(0);
+		expect(String(result)).toContain("Ephemeral turn waits for an explicit request");
+		expect(await s.prompt(ABORTED_UNWIND_PROMPT)).toBe(false);
+		await s.waitForIdle();
+		expect(calls.count).toBe(requests);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [AGENT_NOTICE, ABORTED_UNWIND_PROMPT, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	const BLOCKED_ENTRY = "Explicit request whose start the usage check blocks";
+
+	// Failure mode: explicit input releases what the refusal held when it enters, before the usage check decides whether
+	// its run starts; when that check blocks the start, the released input waits deliverable, and an automatic run
+	// (a queue drain, an unmarked prompt, a peer's IRC message) takes it. Held input is released by the explicit run
+	// that carries it, and a retry drops the refused reply only as its run starts, so the refusal stays in force.
+	it.each<{ name: string; enter: (s: AgentSession) => Promise<unknown> }>([
+		{ name: "a typed prompt", enter: s => s.prompt(BLOCKED_ENTRY, PERSON) },
+		{ name: "a follow-up typed while idle", enter: s => s.followUp(BLOCKED_ENTRY, undefined, PERSON) },
+		{ name: "a steer typed while idle", enter: s => s.steer(BLOCKED_ENTRY, undefined, PERSON) },
+		{ name: "a continue", enter: s => s.resume() },
+		{ name: "a retry", enter: s => s.retry() },
+	])("keeps held input held when the usage check blocks the start of $name", async ({ enter }) => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		let deny = false;
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
+			async (_signal, _confirmer, onDenial) => {
+				if (!deny) return false;
+				deny = false;
+				onDenial?.(REFUSAL);
+				throw REFUSAL;
+			},
+		);
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent, settings: Settings.isolated({ "retry.usageAwareFallback": true }) });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		deny = true;
+		await enter(s).catch(() => undefined);
+		await s.waitForIdle();
+		expect(deny).toBe(false);
+		expect(await s.prompt("Prompt without authority after the blocked entry")).toBe(false);
+		await s.waitForIdle();
+		await s.deliverIrcMessage(peerMessage("peer-after-blocked-entry"));
+		await s.waitForIdle();
+
+		expect(contexts.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		expect(contexts.some(context => mentions(context.messages, AGENT_NOTICE))).toBe(false);
+		expect(contexts.some(context => mentions(context.messages, MCP_MARKER))).toBe(false);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1]);
+	});
+
+	const HELD_NEXT_TURN = "Next-turn context an extension sent after the refusal, without authority";
+
+	// Failure mode: an explicit prompt's setup takes what the refusal held (the pending next-turn messages it folds into
+	// the run) and then stops before its run starts; what it took is lost, or released to the next automatic run.
+	// It is held again, with its marks and in its order, for the next explicit request that runs.
+	it.each<{ name: string; stop: (s: AgentSession) => void }>([
+		{
+			name: "an abort",
+			stop: s => {
+				void s.abort();
+			},
+		},
+		{
+			name: "a compaction failure",
+			stop: () => {
+				throw new Error("pre-prompt compaction failed");
+			},
+		},
+	])("holds again what an explicit prompt's setup took when $name stops it", async ({ stop }) => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		// A turn an extension asks for itself after the refusal waits as a held pending next-turn message.
+		await s.sendCustomMessage(
+			{ customType: "held-next-turn", content: HELD_NEXT_TURN, display: false },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		let stopping = true;
+		const compact = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+		) {
+			if (stopping && live.session) {
+				stopping = false;
+				stop(live.session);
+			}
+			return compact.apply(this, args);
+		});
+
+		await s.prompt("Explicit prompt whose setup stops", PERSON).catch(() => undefined);
+		await s.waitForIdle();
+		expect(stopping).toBe(false);
+		expect(await s.prompt("Prompt without authority after the stopped setup")).toBe(false);
+		await s.waitForIdle();
+		await s.deliverIrcMessage(peerMessage("peer-after-stopped-setup"));
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [HELD_NEXT_TURN, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+		expect(automatic.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		for (const held of [HELD_NEXT_TURN, AGENT_NOTICE, MCP_MARKER]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
+	});
+
+	const SETUP_PROMPT = "Explicit prompt whose setup waits while outside input arrives";
+
+	// Failure mode: while an explicit prompt's setup waits, a peer's IRC message or a job result starts a run of its own
+	// that takes what the refusal held, released for the person's run. Those runs wait for the person's run, which
+	// carries the held input once; it releases it as it claims the agent.
+	it("keeps held input out of runs that outside input starts while an explicit prompt's setup waits", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		registerYieldKind(s, JOB_KIND, true);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendCustomMessage(
+			{ customType: "held-next-turn", content: HELD_NEXT_TURN, display: false },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		const waiting = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const compact = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async function (
+			this: SessionMaintenance,
+			...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+		) {
+			waiting.resolve();
+			await proceed.promise;
+			return compact.apply(this, args);
+		});
+
+		const prompting = s.prompt(SETUP_PROMPT, PERSON);
+		await waiting.promise;
+		await s.deliverIrcMessage(peerMessage("peer-during-setup"));
+		const result = s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT);
+		await scheduler.wait(50);
+		proceed.resolve();
+		await prompting;
+		await result;
+		await s.waitForIdle();
+
+		const personal = contexts.findIndex(context => mentions(context.messages, SETUP_PROMPT));
+		expect(personal).toBeGreaterThanOrEqual(0);
+		for (const held of [HELD_NEXT_TURN, AGENT_NOTICE, MCP_MARKER]) {
+			expect(contexts.slice(0, personal).some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [HELD_NEXT_TURN, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+		expect(contexts.some(context => mentions(context.messages, PEER_MESSAGE))).toBe(true);
+		expect(contexts.some(context => mentions(context.messages, JOB_RESULT))).toBe(true);
+	});
+
+	const KEPT_PROMPT = "Prompt without authority the refusal keeps for an explicit request";
+
+	/**
+	 * After a refused run, the agent's notice and an MCP notice are held and a prompt without authority waits withheld;
+	 * then a peer's run streams until it is aborted. Resolves once that run streams.
+	 */
+	async function startStreamingWithHeldInput(contexts: Context[]): Promise<AgentSession> {
+		const live: { session?: AgentSession } = {};
+		const streaming = Promise.withResolvers<void>();
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, (stream, signal) => {
+				stream.push({ type: "start", partial: msg("") });
+				onAbort(stream, signal, msg("", "aborted"));
+				streaming.resolve();
+			}),
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		registerYieldKind(s, JOB_KIND, true);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		expect(await s.prompt(KEPT_PROMPT)).toBe(false);
+		await s.deliverIrcMessage(peerMessage("peer-streaming"));
+		await streaming.promise;
+		return s;
+	}
+
+	// Failure mode: a resume that interrupts a run to send queued input releases what was held before its abort ends,
+	// for the drain the abort starts; a job result or a peer's IRC message that arrives meanwhile starts a run of its
+	// own first, and that run takes the released input.
+	it("keeps input a resume released for its drain out of runs that start during its abort", async () => {
+		const contexts: Context[] = [];
+		const s = await startStreamingWithHeldInput(contexts);
+
+		const resuming = s.resume();
+		const result = s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT);
+		await s.deliverIrcMessage(peerMessage("peer-during-abort"));
+		await resuming;
+		await result;
+		await s.waitForIdle();
+
+		const drain = contexts.findIndex(context => mentions(context.messages, KEPT_PROMPT));
+		expect(drain).toBeGreaterThanOrEqual(0);
+		for (const held of [AGENT_NOTICE, MCP_MARKER]) {
+			expect(contexts.slice(0, drain).some(context => mentions(context.messages, held))).toBe(false);
+		}
+		expect(lastRequestCarries(contexts, [KEPT_PROMPT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+		expect(contexts.some(context => mentions(context.messages, JOB_RESULT))).toBe(true);
+	});
+
+	// Failure mode: a resume releases what was held for the drain its abort starts, but no drain starts while queue
+	// drains are paused; the released input waits deliverable, and the run a peer's IRC message starts takes it. The
+	// drain that starts once the pause ends releases and carries it.
+	it("keeps input a resume left for its drain out of a peer's run while queue drains are paused", async () => {
+		const contexts: Context[] = [];
+		const s = await startStreamingWithHeldInput(contexts);
+
+		await s.withQueueDrainPaused(async () => {
+			await s.resume();
+			await s.deliverIrcMessage(peerMessage("peer-while-paused"));
+			await s.waitForIdle();
+			for (const held of [KEPT_PROMPT, AGENT_NOTICE, MCP_MARKER]) {
+				expect(contexts.some(context => mentions(context.messages, held))).toBe(false);
+			}
+		});
+		await s.waitForIdle();
+
+		expect(lastRequestCarries(contexts, [KEPT_PROMPT, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+	});
+
+	// Failure mode: an abort resets the in-flight state while an aborted explicit prompt's setup still waits (an await
+	// that ignores the abort) and has not yet put back what it took; a job result's run starts in that gap and takes it,
+	// or it is lost. Own runs wait for that setup to settle; the next explicit prompt carries everything once.
+	it("keeps what an aborted prompt's setup took out of a job result's run until that setup settles", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent } = scriptedAgent([
+			(stream, signal, context, options) => {
+				queueAgentNotice(live.session);
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+		registerYieldKind(s, MCP_KIND);
+		registerYieldKind(s, JOB_KIND, true);
+		await run(s, "First request");
+		s.yieldQueue.enqueue(MCP_KIND, MCP_MARKER);
+		await s.sendCustomMessage(
+			{ customType: "held-next-turn", content: HELD_NEXT_TURN, display: false },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		const waiting = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const compact = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async function (
+			this: SessionMaintenance,
+			...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+		) {
+			// Ignores the abort: the setup goes on waiting after the session aborted.
+			waiting.resolve();
+			await proceed.promise;
+			return compact.apply(this, args);
+		});
+
+		const prompting = s.prompt("Explicit prompt aborted during its setup", PERSON).catch(() => undefined);
+		await waiting.promise;
+		await s.abort();
+		const result = s.yieldQueue.enqueueWithReceipt(JOB_KIND, JOB_RESULT);
+		await scheduler.wait(50);
+		proceed.resolve();
+		await prompting;
+		await result;
+		await s.waitForIdle();
+		const automatic = contexts.slice();
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [HELD_NEXT_TURN, AGENT_NOTICE, MCP_MARKER]).counts).toEqual([1, 1, 1]);
+		expect(automatic.some(context => mentions(context.messages, JOB_RESULT))).toBe(true);
+		for (const held of [HELD_NEXT_TURN, AGENT_NOTICE, MCP_MARKER]) {
+			expect(automatic.some(context => mentions(context.messages, held))).toBe(false);
+		}
 	});
 });

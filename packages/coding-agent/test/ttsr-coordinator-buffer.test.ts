@@ -78,7 +78,7 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 		emitSessionEvent,
 		schedulePostPromptTask,
 		scheduleAgentContinue,
-		latestRunRefused: () => false,
+		refusalInForce: () => false,
 		promptGeneration: () => 0,
 	} as unknown as TtsrCoordinatorHost;
 	return {

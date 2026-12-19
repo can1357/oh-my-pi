@@ -280,7 +280,13 @@ Related APIs:
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
 
-`origin: "outside"` releases input a refused request withheld; `"inside"` and unflagged synthetic, custom or extension input do not; ordinary unflagged prompts, steers, follow-ups and continue requests keep their ordinary release whatever the delivery mode, with attribution and turn accounting unchanged.
+`origin` says where input entered the session. It changes neither attribution nor turn accounting. It decides what input may do while a refusal is in force: from the moment a running turn accepts a refusal (memory admission, transport admission or a usage-preflight denial; `Agent.runRefused`) through the ended refused run, until explicit input:
+
+- `origin: "outside"` on `prompt()`, `steer()`, `followUp()`, `joinActiveTurn()` or `promptCustomMessage()` is explicit, as `resume()` and `retry()` are: it starts a run that carries the input the refusal held back, once.
+- `origin: "outside"` on `sendUserMessage()` or `sendCustomMessage()` relays outside input: it starts a run with its own input only.
+- `"inside"` and unflagged input wait for the next explicit request, whatever their attribution or delivery mode.
+
+[Non-compaction auto-retry policy](./non-compaction-retry-policy.md) covers the rest of the rule: the host turns, IRC messages and job results that also start a run of their own, side requests, and background work.
 
 ## Idle maintenance
 

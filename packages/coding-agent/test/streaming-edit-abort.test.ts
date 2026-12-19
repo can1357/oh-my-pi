@@ -20,7 +20,7 @@ function createGuard(settings = Settings.isolated({ "edit.streamingAbort": true 
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
-		latestRunRefused: () => false,
+		refusalInForce: () => false,
 	});
 	return { guard, aborts };
 }

@@ -543,8 +543,8 @@ export interface PromptOptions {
 	/** Where this input came from; unflagged input is automatic. See {@link InputOrigin}. */
 	origin?: InputOrigin;
 	/**
-	 * Internal: a turn the host sends on the session's own behalf (the task executor's assignment to its subagent, a
-	 * `/compress` round, a `/schedule` prompt its timer fires). After a refused run it starts a fresh run with its own
+	 * Internal: a turn the host sends on the session's own behalf (the task executor's assignment to its subagent, an
+	 * omp compress round, a `/schedule` prompt its timer fires). After a refused run it starts a fresh run with its own
 	 * input only; it carries and releases nothing a refused request held back.
 	 */
 	hostTurn?: boolean;

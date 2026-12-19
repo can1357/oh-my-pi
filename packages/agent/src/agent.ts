@@ -1733,13 +1733,19 @@ export class Agent {
 	/**
 	 * Make the queued input a refused request touched deliverable again, in queue order. The host calls this for a later
 	 * explicit request (a prompt, or new input it queues), whose run then takes it; until then no run dequeues it.
+	 * Returns the queued messages it released, in queue order, so a host whose request stops before its run takes the
+	 * queue can withhold exactly those again ({@link withholdQueuedMessages}).
 	 */
-	releaseWithheldQueuedMessages(): void {
+	releaseWithheldQueuedMessages(): AgentMessage[] {
+		if (!this.#anyWithheld) return [];
 		this.#withheldReleases++;
-		if (!this.#anyWithheld) return;
+		const released = [...this.peekSteeringQueue(), ...this.peekFollowUpQueue()].filter(message =>
+			this.#withheldMessages.has(message),
+		);
 		this.#anyWithheld = false;
 		this.#withheldMessages = new WeakSet();
 		this.#notifySteeringWaiters();
+		return released;
 	}
 
 	/**

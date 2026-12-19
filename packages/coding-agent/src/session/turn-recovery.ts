@@ -345,6 +345,8 @@ export interface TurnRecoveryHost {
 		onError?: (error: unknown) => void;
 		/** An explicit host request, which still runs after an accepted refusal. */
 		explicit?: boolean;
+		/** Runs once the start passed its checks, right before its run claims the agent: a blocked start skips it. */
+		prepareRun?: () => Promise<void>;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
@@ -1035,13 +1037,15 @@ export class TurnRecovery {
 
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. */
+	 *  caller mark the exact moment its own run went live. `release` runs right before each claim
+	 *  of an idle agent; the hold-again it returns runs when that claim starts no run. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
+		release?: () => () => void,
 	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, release);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -3743,6 +3747,7 @@ export class TurnRecovery {
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
+		release?: () => () => void,
 	): Promise<void> {
 		const deadline = Date.now() + 30_000;
 		for (;;) {
@@ -3754,10 +3759,13 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
+				// What the caller releases for its run goes to that run only: a claim that starts no run holds it again.
+				const holdAgain = this.#host.agent.state.isStreaming ? undefined : release?.();
 				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
 					claimFailed = true;
 					throw error;
 				});
+				if (holdAgain && !this.#host.agent.state.isStreaming) holdAgain();
 				// One microtask turn: an already-rejected promise's reaction
 				// job is queued ahead of this await's continuation, so
 				// `claimFailed` is settled by the time we resume.
@@ -3855,13 +3863,46 @@ export class TurnRecovery {
 	 * them.
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
+	 * `dropAtRunStart` drops the failed turn only once the retry's run starts, past its checks, so a retry whose start
+	 * is blocked leaves it (a refused turn's record stands until an explicit run replaces it).
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
+	async retry(
+		prunedTerminalFailure?: AssistantMessage,
+		options?: { replayTools?: boolean; dropAtRunStart?: boolean },
+	): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const replayTools = options?.replayTools !== false;
+		const messages = this.#host.agent.state.messages;
+		if (
+			!prunedTerminalFailure &&
+			retryableAssistantTurnEnd(messages) === undefined &&
+			retryableAssistantTurnEnd(this.#host.sessionManager.buildSessionContext({ transcript: true }).messages) ===
+				undefined
+		) {
+			return false;
+		}
+		const dropFailedTurn = () => this.#dropFailedTurn(prunedTerminalFailure, replayTools);
+		if (!options?.dropAtRunStart) await dropFailedTurn();
+
+		// Reset retry budget for a fresh attempt
+		this.#retryAttempt = 0;
+
+		// Re-attempt the turn
+		this.#host.scheduleAgentContinue({
+			source: "manual-retry",
+			delayMs: 1,
+			explicit: true,
+			...(options?.dropAtRunStart ? { prepareRun: dropFailedTurn } : {}),
+		});
+
+		return true;
+	}
+
+	/** Drops the failed turn a retry re-attempts, or strips only its failed tool results when they can be replayed. */
+	async #dropFailedTurn(prunedTerminalFailure: AssistantMessage | undefined, replayTools: boolean): Promise<void> {
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
 		if (activeTurnEnd !== undefined) {
@@ -3881,21 +3922,11 @@ export class TurnRecovery {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
-			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
-			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
 		}
-
-		// Reset retry budget for a fresh attempt
-		this.#retryAttempt = 0;
-
-		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1, explicit: true });
-
-		return true;
 	}
 	/**
 	 * Ready a bare resume of the prompt the model still owes a reply — an Esc or

@@ -532,6 +532,11 @@ export class CacheWarmer {
 	onRefreshStart?: (refresh: CacheWarmingRefreshStart) => void;
 	/** Called exactly once after each onRefreshStart, unless the host cleared it (dispose) while the refresh was in flight. */
 	onRefreshEnd?: (refresh: CacheWarmingRefreshEnd) => void;
+	/**
+	 * Whether an accepted refusal of the host's run holds every automatic model call: a refresh due meanwhile is not
+	 * sent, and warming stops as `agent run refused`.
+	 */
+	refusalInForce?: () => boolean;
 
 	constructor(deps: CacheWarmerDeps) {
 		this.#deps = deps;
@@ -939,6 +944,10 @@ export class CacheWarmer {
 	async #send(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<boolean> {
 		run.extensionOverride = extensionOverride;
 		run.refreshSentAt = undefined;
+		if (this.refusalInForce?.()) {
+			this.#stop("agent run refused");
+			return false;
+		}
 		const refresh: CacheWarmingRefreshStart = {
 			phase: run.phase,
 			method,
