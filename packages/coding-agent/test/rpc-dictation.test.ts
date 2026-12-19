@@ -456,6 +456,7 @@ describe("dictation over RPC", () => {
 			transcript("a", "hello"),
 			transcript("a", "hello world"),
 		]);
+		expect(h.frames.filter(frame => frame.type === "dictation_levels")).toEqual([level("a", 0.25)]);
 		expect(h.ends("a")).toEqual([end("a", "hello world")]);
 		await h.command("session-capture", start("session-change"));
 		expect(await h.command("new-session", { type: "new_session" })).toMatchObject(ok());
@@ -592,6 +593,7 @@ describe("dictation over RPC", () => {
 			await client.dictationStart("client");
 			expect(await client.dictationStop()).toEqual({ text: "hello world" });
 			expect(frames).toContainEqual(transcript("client", "hello"));
+			expect(frames).toContainEqual(level("client", 0.25));
 			expect(frames).toContainEqual(end("client", "hello world"));
 			unsubscribe();
 			const count = frames.length;
