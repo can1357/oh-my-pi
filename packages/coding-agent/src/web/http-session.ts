@@ -28,6 +28,13 @@ interface HttpRequest {
 	url: string;
 	method?: string;
 	headers?: ReaderHeader[];
+	/**
+	 * Header names supplied by the configured remote-reader backend rather than by the reader
+	 * itself. They are scoped to the origin that receives the first request: a cross-origin
+	 * redirect drops them (like `ORIGIN_HEADERS`), so a credential meant for one origin — a
+	 * proxy token, say — is never forwarded to another.
+	 */
+	originScopedHeaders?: readonly string[];
 	body?: RequestInit["body"];
 	maxBytes?: number;
 	/** Skip a final response body based on its lowercased MIME type, without parameters. */
@@ -214,7 +221,10 @@ export class HttpSession {
 					} else if (url.origin !== next.origin && (body != null || (verb !== "GET" && verb !== "HEAD"))) {
 						throw new Error(`Refusing to forward ${method} on a cross-origin redirect`);
 					}
-					if (url.origin !== next.origin) for (const name of ORIGIN_HEADERS) headers.delete(name);
+					if (url.origin !== next.origin) {
+						for (const name of ORIGIN_HEADERS) headers.delete(name);
+						for (const name of request.originScopedHeaders ?? []) headers.delete(name);
+					}
 					url = next;
 					continue;
 				}
