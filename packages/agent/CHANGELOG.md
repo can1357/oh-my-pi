@@ -11,7 +11,7 @@
 - Compaction and handoff summarization now keep the provider's error classification, so a context-overflow error shrinks the summary window instead of aborting the compaction ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
 ### Fixed
 
-- Fixed continuing a run after a `!!` command or other context-excluded message skipping unanswered tool calls ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed continuing a run after a `!!` command or other context-excluded message skipping unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.0] - 2026-12-15
 
