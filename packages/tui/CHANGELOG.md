@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.3] - 2026-12-19
+
 ### Breaking Changes
 
 - `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`. Import it from `@oh-my-pi/pi-utils` or `@oh-my-pi/pi-utils/format` instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).

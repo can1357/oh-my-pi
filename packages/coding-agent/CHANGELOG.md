@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.3] - 2026-12-19
+
 ### Breaking Changes
 
 - `RpcClient.handoff` now takes an options object (`{ customInstructions?, local? }`). The Python SDK’s `handoff` now accepts keyword arguments only ([#23369](https://github.com/can1357/oh-my-pi/pull/23369) by [@pasquale95](https://github.com/pasquale95)).
