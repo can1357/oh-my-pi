@@ -80,6 +80,18 @@ const MESSAGE_ROLES: Record<string, true> = { user: true, assistant: true, toolR
 const RECENT_TOOLS = 5;
 const RECENT_OUTPUT_LINES = 8;
 
+/** A reported text field as one display line: `null` clears it, and anything but a non-blank string keeps `last`. */
+function reportedText(value: unknown, last: string | undefined): string | undefined {
+	if (value === null) return undefined;
+	return (typeof value === "string" && extensionJobText(value)) || last;
+}
+
+/** A reported epoch: `null` clears it, and anything but a finite number (from an untyped extension) keeps `last`. */
+function reportedTime(value: unknown, last: number | undefined): number | undefined {
+	if (value === null) return undefined;
+	return typeof value === "number" && Number.isFinite(value) ? value : last;
+}
+
 /**
  * - `running`: a turn's job runs; messages go to `onMessage`.
  * - `settling`: a turn is ending; messages are refused.
@@ -106,20 +118,24 @@ export async function startExtensionAgent(
 	/** The model and effort it runs on, from `spec`, then each {@link ExtensionAgentRunContext.setExecution}. */
 	let model = (spec.model && extensionJobText(spec.model)) || undefined;
 	let effort: ThinkingLevel | undefined;
-	/** Where it runs, as the extension reports it; replaced, never mutated, as published progress snapshots share it. */
+	/**
+	 * Where it runs, as the extension reports it: undefined until a report names a field, then an object (empty once
+	 * every field is cleared, so it replaces what history holds). Replaced, never mutated: published progress shares it.
+	 */
 	let execution: AgentExecution | undefined;
 	const takeExecution = (update: ExtensionAgentExecution): void => {
-		const next: AgentExecution = { ...execution };
-		for (const key of ["host", "jobId", "sessionId"] as const) {
-			const value = update[key];
-			const text = value && extensionJobText(value);
-			if (text) next[key] = text;
-		}
-		if (update.startedAt !== undefined) next.startedAt = update.startedAt;
-		if (update.finishedAt !== undefined) next.finishedAt = update.finishedAt;
-		execution = Object.keys(next).length > 0 ? next : undefined;
-		model = (update.model && extensionJobText(update.model)) || model;
-		effort = parseThinkingLevel(update.effort) ?? effort;
+		const next = Object.fromEntries(
+			Object.entries({
+				host: reportedText(update.host, execution?.host),
+				jobId: reportedText(update.jobId, execution?.jobId),
+				sessionId: reportedText(update.sessionId, execution?.sessionId),
+				startedAt: reportedTime(update.startedAt, execution?.startedAt),
+				finishedAt: reportedTime(update.finishedAt, execution?.finishedAt),
+			}).filter(([, value]) => value !== undefined),
+		) as AgentExecution;
+		if (execution || Object.keys(next).length > 0) execution = next;
+		if (typeof update.model === "string") model = extensionJobText(update.model) || model;
+		effort = (typeof update.effort === "string" && parseThinkingLevel(update.effort)) || effort;
 	};
 	if (spec.execution) takeExecution(spec.execution);
 
@@ -594,7 +610,17 @@ export async function startExtensionAgent(
 				const onFollowUp = spec.onFollowUp;
 				if (!onFollowUp) throw new Error(`Agent "${id}" does not accept messages.`);
 				// Recorded as the turn starts, ahead of anything its run appends.
-				startTurn(turn => onFollowUp(incoming, turn), record);
+				startTurn(
+					turn => onFollowUp(incoming, turn),
+					() => {
+						// Running again, it has not finished: the last turn's reported finish no longer holds.
+						if (execution?.finishedAt !== undefined) {
+							takeExecution({ finishedAt: null });
+							progress.execution = execution;
+						}
+						record();
+					},
+				);
 				return;
 			}
 			case "closed":

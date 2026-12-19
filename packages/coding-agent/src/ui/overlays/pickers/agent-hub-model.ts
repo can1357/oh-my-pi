@@ -153,8 +153,8 @@ function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | unde
 
 /** Where and when a row's agent runs elsewhere, as the extension running it reported it (`ctx.startAgent`). */
 export interface HubExecution {
-	/** `gpu-box · job 42 · session s-7`. */
-	readonly host?: string;
+	/** Its reported host, job and session, each labeled, in that order: `Host gpu-box`, `Job 42`. */
+	readonly where: readonly { readonly label: string; readonly value: string }[];
 	/** Its reported start, as {@link localDateTime}. */
 	readonly started?: string;
 	/** Its reported finish, as {@link localDateTime}. */
@@ -162,19 +162,15 @@ export interface HubExecution {
 }
 
 /** A row's {@link HubExecution}: from its progress, else from what its last turn left in history. */
-export function hubExecution(
-	ref: AgentRecordLike,
-	observed: ObservableSession | undefined,
-	sep: string,
-): HubExecution | undefined {
+export function hubExecution(ref: AgentRecordLike, observed: ObservableSession | undefined): HubExecution | undefined {
 	const execution = observed?.progress?.execution ?? ref.history?.execution;
 	if (!execution) return undefined;
-	const where: string[] = [];
-	if (execution.host) where.push(execution.host);
-	if (execution.jobId) where.push(`job ${execution.jobId}`);
-	if (execution.sessionId) where.push(`session ${execution.sessionId}`);
+	const where: { label: string; value: string }[] = [];
+	if (execution.host) where.push({ label: "Host", value: sanitizeDisplaySingleLine(execution.host) });
+	if (execution.jobId) where.push({ label: "Job", value: sanitizeDisplaySingleLine(execution.jobId) });
+	if (execution.sessionId) where.push({ label: "Session", value: sanitizeDisplaySingleLine(execution.sessionId) });
 	return {
-		...(where.length > 0 ? { host: sanitizeDisplaySingleLine(where.join(sep)) } : {}),
+		where,
 		...(execution.startedAt !== undefined ? { started: localDateTime(execution.startedAt) } : {}),
 		...(execution.finishedAt !== undefined ? { finished: localDateTime(execution.finishedAt) } : {}),
 	};

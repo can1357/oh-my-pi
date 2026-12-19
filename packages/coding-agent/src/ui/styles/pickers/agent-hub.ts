@@ -580,7 +580,8 @@ function detailPanel(
 	add(`${theme.fg(STATUS_COLOR[detail.status], detail.status)}${theme.fg("dim", `${pen.sep}${lifecycle}`)}`);
 	const model = modelLine(pen, detail.role, detail.model);
 	if (model) add(model);
-	if (detail.execution?.host) add(theme.fg("dim", `Host ${detail.execution.host}`));
+	const where = detail.execution?.where.map(part => `${part.label} ${part.value}`).join(pen.sep);
+	if (where) add(theme.fg("dim", where));
 	if (detail.task) {
 		section("Task");
 		addWrapped(detail.task);

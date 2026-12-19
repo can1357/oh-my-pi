@@ -735,14 +735,15 @@ export type ExtensionAgentMessage = UserMessage | AssistantMessage | ToolResultM
 /**
  * Where and on what an agent started by {@link ExtensionContext.startAgent} runs, as its host reports it. The Agent
  * Hub inspector shows the host, ids and timings, and RPC subagent progress carries them as `execution`; the model and
- * effort show wherever a subagent's model does.
+ * effort show wherever a subagent's model does. `null` clears a host, id or time reported before; a time that is not a
+ * finite number is ignored.
  */
-export interface ExtensionAgentExecution extends AgentExecution {
+export type ExtensionAgentExecution = { [K in keyof AgentExecution]?: AgentExecution[K] | null } & {
 	/** Model it resolved to; replaces {@link ExtensionAgentSpec.model}. */
 	model?: string;
 	/** Reasoning effort it runs at, a thinking level (`off`, `minimal` to `max`); any other value is ignored. */
 	effort?: string;
-}
+};
 
 /** An agent an extension runs elsewhere, as {@link ExtensionContext.startAgent} takes it. */
 export interface ExtensionAgentSpec {
@@ -812,7 +813,8 @@ export interface ExtensionAgentRunContext {
 	setActivity(text: string): void;
 	/**
 	 * Report where and on what it runs now: its host, ids and timings, or the model and effort it resolved to. Fields
-	 * it names replace the reported ones; the rest are kept. Ignored once this turn ended.
+	 * it names replace the reported ones, `null` clears one, and the rest are kept; a follow-up turn starts without the
+	 * last turn's `finishedAt`. Ignored once this turn ended.
 	 */
 	setExecution(execution: ExtensionAgentExecution): void;
 }

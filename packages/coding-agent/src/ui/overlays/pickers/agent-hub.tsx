@@ -1005,8 +1005,8 @@ export function AgentHub<T extends AgentRecordLike>(
 		const facts: { k: string; v: TspSpan[] | string }[] = [];
 		const task = agentTask(ref, session);
 		if (task) facts.push({ k: "Task", v: taskSummary(task) });
-		const execution = hubExecution(ref, session, SEP);
-		if (execution?.host) facts.push({ k: "Host", v: [span(execution.host, "mono")] });
+		const execution = hubExecution(ref, session);
+		for (const part of execution?.where ?? []) facts.push({ k: part.label, v: [span(part.value, "mono")] });
 		const current = agentCurrent(ref, session, SEP);
 		if (current) {
 			const value = [span(sanitizeDisplaySingleLine(current))];
@@ -1302,7 +1302,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			active: formatAge(Math.max(1, Math.round((at - ref.lastActivity) / 1000))),
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,
 			model: hubModel(ref, session),
-			execution: hubExecution(ref, session, SEP),
+			execution: hubExecution(ref, session),
 			task: agentTask(ref, session),
 			current: agentCurrent(ref, session, SEP),
 			retry: progress?.retryState

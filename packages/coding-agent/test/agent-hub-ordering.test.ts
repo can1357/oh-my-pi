@@ -561,9 +561,27 @@ describe("Agent hub row ordering", () => {
 		);
 
 		const rendered = text(makeHub(agents, { observers }), 140);
-		expect(rendered).toContain("Host gpu-box · job job-7 · session s-7");
+		expect(rendered).toContain("Host gpu-box · Job job-7 · Session s-7");
 		expect(rendered).toContain(`Started ${localDateTime(startedAt)}`);
 		expect(rendered).toContain(`Finished ${localDateTime(finishedAt)}`);
+	});
+
+	it("labels a job and session reported without a host as such, not as the host", () => {
+		setSize(140, 32);
+		const agents = new AgentRegistry();
+		reg(agents, "Queued", { status: "running", runsElsewhere: true });
+		const observers = observersWith(
+			observed("Queued", {
+				status: "running",
+				recentTools: [],
+				recentOutput: [],
+				execution: { jobId: "42", sessionId: "s-7" },
+			}),
+		);
+
+		const rendered = text(makeHub(agents, { observers }), 140);
+		expect(rendered).toContain("Job 42 · Session s-7");
+		expect(rendered).not.toContain("Host");
 	});
 
 	it("shows dense measured usage for running and completed progress with aggregate coverage", () => {
