@@ -35,7 +35,7 @@ behavior {
 	// Llama 4 and Muse share one vocabulary, packed from Glimmer's own release;
 	// Glimmer classifies outside the Muse families and Llama ids carry no revision.
 	// https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/main/tokenizer.json
-	model-tokenizer "llama4" "muse-glimmer-30b" "muse-glimmer-30b:batch" \
+	model-tokenizer "llama4" "muse-glimmer-30b" "muse-glimmer-30b:batch" "muse-glimmer-1.5" \
 		"llama-4-scout" "llama-4-scout-17b-16e-instruct" "llama-4-scout-17b-16e-instruct-maas" \
 		"llama-4-maverick" "llama-4-maverick-17b-128e-instruct" "llama-4-maverick-17b-128e-instruct-maas" \
 		"llama-4-maverick-17b-128e-instruct-fp8"
@@ -318,6 +318,11 @@ behavior {
 	// other namespace stays on chat completions.
 	api-routes provider="zenmux" default="openai-completions" {
 		route "anthropic-messages" prefix="anthropic/"
+	}
+	// SubQ Snap ids answer typed decisions on the System One route; Savant ids
+	// stay on chat completions.
+	api-routes provider="subq" default="openai-completions" {
+		route "subq-systemone" prefix="subq-snap-"
 	}
 	// Bedrock Mantle serves each model on one wire (probed per model in
 	// us-east-1, 2026-12): Claude only at /anthropic/v1/messages; the OpenAI

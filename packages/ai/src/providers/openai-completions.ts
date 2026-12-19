@@ -21,6 +21,8 @@ import {
 	type ReasoningField,
 	reasoningDetailsWithoutThinkingText,
 	signatureReasoningField,
+	isEncryptedReasoningTrace,
+	isEncryptedReasoningTracePrefix,
 } from "../utils/reasoning-source";
 import { StreamingReasoning } from "../utils/streaming-reasoning";
 import { getKimiCommonHeaders } from "../registry/oauth/kimi";
@@ -447,14 +449,17 @@ export function isLiteLLMThinkingSignature(signature: string | undefined): signa
  * signatures and redacted blocks on cross-model replays, so only the issuing
  * model ever receives them back.
  */
-function encodeLiteLLMThinkingBlocks(content: AssistantMessage["content"]): LiteLLMThinkingBlock[] {
+function encodeLiteLLMThinkingBlocks(
+	content: AssistantMessage["content"],
+	skipEncryptedTraces: boolean,
+): LiteLLMThinkingBlock[] {
 	const blocks: LiteLLMThinkingBlock[] = [];
 	for (const block of content) {
 		if (block.type === "thinking") {
 			const signature = block.thinkingSignature;
 			if (!isLiteLLMThinkingSignature(signature)) continue;
 			blocks.push({ type: "thinking", thinking: block.thinking, signature });
-		} else if (block.type === "redactedThinking") {
+		} else if (block.type === "redactedThinking" && !(skipEncryptedTraces && isEncryptedReasoningTrace(block.data))) {
 			blocks.push({ type: "redacted_thinking", data: block.data });
 		}
 	}
@@ -883,10 +888,16 @@ const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 // converts the already-successful response into a timeout error.
 const OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS = 2_500;
 
+/**
+ * In-band error `type` → the HTTP status the host would have answered with. `server_error`
+ * is OpenAI's type for a 500-class fault; gateways relay upstream model failures under it
+ * (stencil: `stream_interrupted` when Gemini emits a malformed answer), which replay can fix.
+ */
 const OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE: Readonly<Record<string, number>> = {
 	SERVICE_UNAVAILABLE: 503,
 	TOO_MANY_REQUESTS: 429,
 	REQUEST_TIMEOUT: 408,
+	SERVER_ERROR: 500,
 };
 
 function parseOpenAICompletionsErrorStatus(value: unknown): number | undefined {
@@ -995,6 +1006,7 @@ const streamOpenAICompletionsOnce = (
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
 			let reasoningOpaqueReplay = false;
+			let encryptedReasoningTrace = false;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1011,6 +1023,7 @@ const streamOpenAICompletionsOnce = (
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
+				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
 				let params = builtParams.params;
 				// Tool-triggered suppression is a hard wire constraint; cached
 				// enabled-effort negotiation must not overwrite its `none`.
@@ -1247,10 +1260,12 @@ const streamOpenAICompletionsOnce = (
 				finishToolCallBlock(block);
 			};
 			finishOpenBlocksOnError = () => {
+				flushHeldEncryptedReasoning();
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
 			};
 			const appendText = (text: string): void => {
+				flushHeldEncryptedReasoning();
 				if (currentBlock?.type !== "text") {
 					// Leave toolCall blocks pending across text transitions: chunks after
 					// the first typically carry only `index`, so a finished (de-registered)
@@ -1354,6 +1369,46 @@ const streamOpenAICompletionsOnce = (
 			const reasoningFields: readonly ReasoningField[] = reasoningOpaqueReplay
 				? ["reasoning_text", "reasoning_content", "reasoning"]
 				: ["reasoning_content", "reasoning", "reasoning_text"];
+			// Encrypted reasoning traces (SubQ's `rt1...` scheme) arrive in the
+			// plain reasoning fields but are opaque ciphertext, not thinking
+			// text. Hold deltas while they can still be a trace so no fragment
+			// renders; a held trace becomes a `redactedThinking` block (the
+			// encoder replays its data), and held plain text flushes as
+			// thinking the moment it stops matching.
+			let heldEncryptedReasoning: string | undefined;
+			let heldEncryptedReasoningField: ReasoningField | undefined;
+			const flushHeldEncryptedReasoning = (): void => {
+				const held = heldEncryptedReasoning;
+				const field = heldEncryptedReasoningField;
+				if (held === undefined || field === undefined) return;
+				heldEncryptedReasoning = undefined;
+				heldEncryptedReasoningField = undefined;
+				if (isEncryptedReasoningTrace(held)) {
+					thinkingStream.boundary();
+					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
+					currentBlock = undefined;
+					output.content.push({ type: "redactedThinking", data: held });
+					return;
+				}
+				thinkingStream.push(field, held);
+			};
+			const pushReasoningField = (field: ReasoningField, delta: string): void => {
+				if (explicitReasoningDeltasMayBeCumulative || !encryptedReasoningTrace) {
+					flushHeldEncryptedReasoning();
+					thinkingStream.push(field, delta);
+					return;
+				}
+				const next = (heldEncryptedReasoning ?? "") + delta;
+				if (isEncryptedReasoningTracePrefix(next)) {
+					if (!firstTokenTime) firstTokenTime = performance.now();
+					heldEncryptedReasoning = next;
+					heldEncryptedReasoningField = field;
+					return;
+				}
+				heldEncryptedReasoning = undefined;
+				heldEncryptedReasoningField = undefined;
+				thinkingStream.push(field, next);
+			};
 
 			const appendProcessedText = (processedText: string): void => {
 				if (processedText.length > 0) appendTextDelta(processedText);
@@ -1665,9 +1720,12 @@ const streamOpenAICompletionsOnce = (
 								if (thinkingStream.source === "details") continue;
 								reasoningDetailsText = "";
 							}
-							thinkingStream.push(field, delta);
+							pushReasoningField(field, delta);
 						}
-						if (reasoningDetailsText) thinkingStream.push("details", reasoningDetailsText);
+						if (reasoningDetailsText) {
+							flushHeldEncryptedReasoning();
+							thinkingStream.push("details", reasoningDetailsText);
+						}
 					}
 					if (mistralParts) {
 						for (const part of mistralParts) {
@@ -1747,6 +1805,7 @@ const streamOpenAICompletionsOnce = (
 
 							if (!block) {
 								if (currentBlock?.type !== "toolCall") {
+									flushHeldEncryptedReasoning();
 									finishCurrentBlock(currentBlock);
 								}
 								block = {
@@ -1922,7 +1981,11 @@ const streamOpenAICompletionsOnce = (
 			// `[DONE]` alone, so finalize those as the default `stop`
 			// (mapStopReason(null)) instead of surfacing a false incomplete-stream
 			// error and retrying every turn.
-			if (streamFinishedAt === undefined && !sawDoneSentinel && output.content.length > 0) {
+			if (
+				streamFinishedAt === undefined &&
+				!sawDoneSentinel &&
+				(output.content.length > 0 || heldEncryptedReasoning !== undefined)
+			) {
 				throw new AIError.ProviderResponseError(
 					"OpenAI completions stream closed before a finish_reason was received",
 					{ provider: model.provider, kind: "incomplete-stream" },
@@ -1939,6 +2002,7 @@ const streamOpenAICompletionsOnce = (
 				abortTracker.getLocalAbortReason() !== undefined ||
 				abortTracker.wasCallerAbort();
 			const persistReasoningOpaque = failedTurn ? undefined : reasoningOpaque;
+			flushHeldEncryptedReasoning();
 			if (receivedReasoningDetails.length > 0 || persistReasoningOpaque !== undefined) {
 				// Bind replay state to the actual reasoning field, not an earlier
 				// inline block that came through the markup healer.
@@ -2272,6 +2336,7 @@ function buildParams(
 	strictToolsApplied: boolean;
 	reasoningEffortFallbackAllowed: boolean;
 	reasoningOpaqueReplay: boolean;
+	encryptedReasoningTrace: boolean;
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
@@ -2475,6 +2540,7 @@ function buildParams(
 		strictToolsApplied,
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",
 		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
+		encryptedReasoningTrace: compat.encryptedReasoningTrace === true,
 	};
 }
 
@@ -2961,8 +3027,22 @@ export function convertMessages(
 				}
 			}
 
-			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(msg.content);
+			const liteLLMThinkingBlocks = encodeLiteLLMThinkingBlocks(
+				msg.content,
+				compat.encryptedReasoningTrace === true,
+			);
 			if (liteLLMThinkingBlocks.length > 0) assistantMsg.thinking_blocks = liteLLMThinkingBlocks;
+			// Replay encrypted traces on the configured reasoning field: the
+			// endpoint decrypts them back into its prompt. They are stored as
+			// redacted thinking, never as visible thinking text, and are
+			// excluded from LiteLLM `thinking_blocks` above.
+			const encryptedReasoningTraces = msg.content.flatMap(block =>
+				block.type === "redactedThinking" && isEncryptedReasoningTrace(block.data) ? [block.data] : [],
+			);
+			if (compat.encryptedReasoningTrace && encryptedReasoningTraces.length > 0) {
+				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
+				if (!assistantMsg[reasoningField]) assistantMsg[reasoningField] = encryptedReasoningTraces.join("\n");
+			}
 
 			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
 			// Replay reasoning_content on assistant turns for backends that validate
