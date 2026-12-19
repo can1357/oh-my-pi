@@ -31,6 +31,7 @@ import type { TranscriptionHandler } from "@oh-my-pi/pi-ai/transcription";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { compileRuleDirectives } from "@oh-my-pi/pi-catalog/compat/axes";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -5968,6 +5969,8 @@ export class ModelRegistry {
 			},
 			"runtime-register",
 		);
+		// Rules install after a source handoff; an invalid directive must fail before it clears the previous owner.
+		if (config.rules) compileRuleDirectives(config.rules);
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
