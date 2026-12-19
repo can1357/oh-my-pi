@@ -41,6 +41,12 @@ export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
 	pty?: BashPtyOptions;
+	/**
+	 * Settings the executor resolves its shell from. Defaults to the runner
+	 * host's session settings ({@link BashRunnerHost.settings}) so the executor
+	 * decides PTY use from the same settings its caller sees.
+	 */
+	settings?: Settings;
 	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
 }
@@ -147,6 +153,7 @@ export class BashRunner {
 					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
+					settings: options?.settings ?? this.#host.settings,
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);

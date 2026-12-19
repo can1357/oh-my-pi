@@ -2114,25 +2114,38 @@ export class CommandController {
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 		let detachInput: (() => void) | undefined;
 		let finished = false;
+		// The executor arms key-forwarding itself, only once it has committed
+		// to a PTY run: after any `user_bash` hook declined, with its own
+		// settings, and just before the native session spawns (#21727). Until
+		// that callback fires nothing is registered here, so a hook-supplied
+		// result, a non-PTY run, or an executor throw (e.g. a missing
+		// shellPath) leaves the composer's draft and this run's presentation
+		// exactly as they were. The writer the executor hands the callback
+		// already queues keys typed before the native session exists and
+		// flushes them in order, so the keys go straight through it.
+		const armPtyKeys = (writeToPty: (data: string) => void): void => {
+			if (finished || detachInput) return;
+			detachInput = this.#forwardKeysToPty(run, writeToPty, () => finished);
+			// A TSP field without a mode handles printable keys itself and sends
+			// `edit` packets instead of raw input. Mark it while the PTY owns
+			// the keyboard so Tern delivers those keys to the interceptor.
+			this.ctx.composer.setKeyPassthrough(true);
+		};
 
 		try {
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
+				settings: this.ctx.settings,
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
-				// bytes render through the run's vterm replay (color-safe).
+				// bytes render through the run's vterm replay (color-safe). The
+				// executor decides authoritatively whether this run is one and
+				// ignores these options otherwise.
 				pty: {
 					...this.#ptyViewport(),
 					onChunk: chunk => void run.appendPtyChunk(chunk),
-					onStdin: write => {
-						if (finished) return;
-						// A TSP field without a mode handles printable keys itself and sends
-						// `edit` packets instead of raw input. Mark it while the PTY owns
-						// the keyboard so Tern delivers those keys to the interceptor.
-						detachInput = this.#forwardKeysToPty(run, write);
-						this.ctx.composer.setKeyPassthrough(true);
-					},
+					onPtyArming: armPtyKeys,
 				},
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
@@ -2179,8 +2192,9 @@ export class CommandController {
 	 * The interrupt key still cancels; focused dialogs and mouse reports keep
 	 * their input. Returns the detach function.
 	 */
-	#forwardKeysToPty(run: ExecRun, write: (data: string) => void): () => void {
+	#forwardKeysToPty(run: ExecRun, write: (data: string) => void, isFinished: () => boolean): () => void {
 		return this.ctx.interceptInput(event => {
+			if (isFinished()) return false;
 			if (this.ctx.shell.focused() !== this.ctx.composer.field) return false;
 			if (event.type === "paste") {
 				write(`\x1b[200~${event.paste.text}\x1b[201~`);
