@@ -28,8 +28,8 @@ const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUND
 // Bun 1.3.14 stopped exposing `--compile` extras through any filesystem-style
 // API: `fs.existsSync`, `Bun.file().exists()`, `Bun.resolveSync`, and even
 // `import("/$bunfs/...")` / `import("file:///$bunfs/...")` all fail for the
-// embedded entries. Bun.plugin `onResolve` also no longer fires for transitive
-// imports inside runtime-loaded extensions.
+// embedded entries. Runtime `onResolve` has not consistently covered transitive
+// imports; the extension graph also rewrites its own import specifiers.
 //
 // Compiled binaries and npm bundles retain lazy loaders for host packages and
 // serve requested surfaces through `omp-legacy-pi-bundled:<key>` synthetic modules.
@@ -2245,6 +2245,7 @@ async function moduleRequiresNativeAddonUncached(sources: ExtensionGraphSources,
 // reloads install supplemental hooks only for modules added to the graph since
 // the previous load.
 const extensionGraphHookModules = new Map<string, Set<string>>();
+const extensionGraphImporterPaths = new Set<string>();
 const extensionGraphCacheBustResolvedImportModules = new Map<string, Set<string>>();
 const commonJsFallbackModulePaths = new Map<string, string>();
 const extensionSynchronousSpecifierTargets = new Map<string, Map<string, string>>();
@@ -2896,6 +2897,7 @@ async function ensureExtensionGraphHook(
 		);
 		for (const modulePath of pendingModules.keys()) {
 			hookedModules.add(modulePath);
+			extensionGraphImporterPaths.add(modulePath);
 		}
 	}
 	return {
@@ -2983,6 +2985,11 @@ function getLoader(path: string): "js" | "jsx" | "ts" | "tsx" {
 	return "js";
 }
 
+function isExtensionGraphImporter(importer: string): boolean {
+	const query = importer.lastIndexOf("?mtime=");
+	return extensionGraphImporterPaths.has(query === -1 ? importer : importer.slice(0, query));
+}
+
 // Set while `resolveLegacyPiSpecifier` is resolving. Every `Bun.resolveSync`
 // below targets a specifier this same hook matches, so Bun re-enters the hook
 // synchronously; the nested call must decline or it recurses.
@@ -2993,6 +3000,11 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 	// natively from the directory that call chose (the host location first, so
 	// canonical imports keep landing on the host copy, not a plugin-local one).
 	if (isResolvingLegacyPiSpecifier) {
+		return undefined;
+	}
+	// Bun 1.5 also dispatches bare package lookups (including Bun.resolveSync).
+	// Host imports, including the shims' own re-exports, must resolve natively.
+	if (!isExtensionGraphImporter(args.importer)) {
 		return undefined;
 	}
 	const remappedSpecifier = remapLegacyPiSpecifier(args.path);
@@ -3054,10 +3066,13 @@ function resolveRemappedLegacyPiSpecifier(
 	}
 }
 
-function resolveTypeBoxSpecifier(): LegacyPiResolveResult | undefined {
-	return TYPEBOX_SHIM_PATH ? toLegacyPiResolveResult(TYPEBOX_SHIM_PATH) : undefined;
+function resolveTypeBoxSpecifier(args: { importer: string }): LegacyPiResolveResult | undefined {
+	return TYPEBOX_SHIM_PATH && isExtensionGraphImporter(args.importer)
+		? toLegacyPiResolveResult(TYPEBOX_SHIM_PATH)
+		: undefined;
 }
 
+/** Register runtime compatibility resolution for loaded extension graphs and bundled virtual modules. */
 export function installLegacyPiSpecifierShim(): void {
 	if (isLegacyPiSpecifierShimInstalled) {
 		return;

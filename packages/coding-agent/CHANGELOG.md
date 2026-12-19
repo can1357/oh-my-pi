@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- Fixed source startup on Bun 1.5 so legacy Pi imports are redirected only inside loaded extensions ([#23416](https://github.com/can1357/oh-my-pi/issues/23416)).
 - Spotlight cuts of Markdown tables in tool output show the rows the call asked about, each under its table's title and column names, instead of filling the window with repeated column-name rows; that structure now counts against the cut's size.
 - Fixed `--mode json` ending the run on a transient provider error after the reply streamed text; the turn now retries ([#22088](https://github.com/can1357/oh-my-pi/pull/22088) by [@abilliontokens](https://github.com/abilliontokens))
 - Long GPT-6.3 Astra sessions on Amazon Bedrock reserve more output headroom and can auto-compact after a near-window validation failure instead of repeating the same 400 ([#23407](https://github.com/can1357/oh-my-pi/issues/23407)).

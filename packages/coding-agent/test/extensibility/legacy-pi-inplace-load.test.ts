@@ -6,6 +6,7 @@ import {
 	__collectLegacyPiExtensionSourcesForTests,
 	__rewriteLegacyExtensionSourceForTests,
 	ensureGraphCommonJsRequireRegistered,
+	installLegacyPiSpecifierShim,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { dep, extEntry, loadLegacy, mainDep, pkgJson, rewrite, src, useFixtureDirs } from "../helpers/tcodingagen27";
 
@@ -866,6 +867,7 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 	});
 
 	it("does not rewrite sibling files outside the loaded extension's import graph", async () => {
+		installLegacyPiSpecifierShim();
 		// `unrelated.ts` is not imported, so its fork-scope import must stay unresolved.
 		const dir = await writePackage({
 			"index.ts": extEntry('export { local } from "./local.ts";'),
