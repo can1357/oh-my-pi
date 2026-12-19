@@ -11,7 +11,7 @@
 
 ### Changed
 
-- On macOS, Windows and X11, the agent's pixel arrow fills on press and leaves a short trail during drags. Its rim stays lit until release.
+- On macOS, Windows and X11, the agent cursor is now a pixel arrow that fills on press and leaves a short trail during drags. Its rim stays lit until release.
 
 ### Fixed
 

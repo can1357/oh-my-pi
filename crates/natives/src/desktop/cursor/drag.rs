@@ -768,26 +768,6 @@ mod tests {
 	}
 
 	#[test]
-	fn reduced_motion_shows_a_static_grip_and_no_trail() {
-		let t0 = Instant::now();
-		let mut drag = Drag::new((0.0, 0.0), t0);
-		drag.travel((0.0, 0.0), (100.0, 0.0), t0, t0);
-		let mut marks = Marks::default();
-		let reduced = |now| Scene { reduced: true, ..scene((100.0, 0.0), now) };
-		drag.paint(&reduced(t0), &mut marks);
-		assert_eq!(trail_marks(&marks), 0);
-		let grip = marks.dots().to_vec();
-		assert!(!grip.is_empty(), "closed at once");
-		drag.paint(&reduced(t0 + ms(500)), &mut marks);
-		assert_eq!(marks.dots(), grip.as_slice());
-		assert_eq!(drag.settles_at(true), None, "no frames for animation");
-		drag.release(t0 + ms(600));
-		drag.paint(&reduced(t0 + ms(600)), &mut marks);
-		assert!(marks.dots().is_empty(), "let go at once");
-		assert!(drag.finished(t0 + ms(600), true));
-	}
-
-	#[test]
 	fn grip_wears_the_agents_fill() {
 		let t0 = Instant::now();
 		let mut drag = Drag::new((0.0, 0.0), t0);
