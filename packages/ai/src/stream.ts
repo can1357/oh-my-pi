@@ -775,7 +775,9 @@ type AuthRetryFailure = {
 };
 
 function extractStatusFromAssistantError(message: AssistantMessage): number | undefined {
-	return AIError.statusFromAssistantError(message);
+	if (message.errorStatus !== undefined) return message.errorStatus;
+	if (!message.errorMessage) return undefined;
+	return AIError.status({ message: message.errorMessage });
 }
 
 function isRetryableUpstreamError(

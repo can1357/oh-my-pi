@@ -585,15 +585,14 @@ export function addFlag(id: number | undefined, flag: Flag): number {
 }
 
 function statusFromId(id: number | undefined): number | undefined {
-	return typeof id === "number" && !isClassified(id) && id >= 100 && id <= 599 ? id : undefined;
+	return id && !isClassified(id) ? id : undefined;
 }
 
-/** HTTP status on an error. `structural` reads status fields and causes only, not status codes named in message text. */
-export function status(error: unknown, opts?: { structural?: boolean }): number | undefined {
-	return statusInternal(error, 0, opts?.structural === true);
+export function status(error: unknown): number | undefined {
+	return statusInternal(error, 0);
 }
 
-function statusInternal(error: unknown, depth: number, structural: boolean): number | undefined {
+function statusInternal(error: unknown, depth: number): number | undefined {
 	if (depth > 2 || error === undefined || error === null) return undefined;
 	if (typeof error === "object") {
 		const errObj = error as Record<string, unknown>;
@@ -615,12 +614,11 @@ function statusInternal(error: unknown, depth: number, structural: boolean): num
 		}
 
 		if ("cause" in errObj) {
-			const nested = statusInternal(errObj.cause, depth + 1, structural);
+			const nested = statusInternal(errObj.cause, depth + 1);
 			if (nested !== undefined) return nested;
 		}
 	}
 
-	if (structural) return undefined;
 	if (error instanceof Error || (typeof error === "object" && error !== null && "message" in error)) {
 		const message = (error as { message: string }).message;
 		if (typeof message === "string") {
@@ -634,30 +632,6 @@ function statusInternal(error: unknown, depth: number, structural: boolean): num
 		}
 	}
 	return undefined;
-}
-
-/**
- * HTTP status on an assistant error: explicit `errorStatus`, else a status named in `errorMessage`.
- * `rawId` also accepts a raw 100-599 `errorId`. `skipMessage` never reads `errorMessage`.
- * `skipAbortedMessage` keeps a cancellation label such as "Stopped after HTTP 404" from becoming a status.
- */
-export function statusFromAssistantError(
-	message: Pick<AssistantMessage, "errorStatus" | "errorId" | "errorMessage" | "stopReason">,
-	opts?: { rawId?: boolean; skipMessage?: boolean; skipAbortedMessage?: boolean },
-): number | undefined {
-	if (message.errorStatus !== undefined) return message.errorStatus;
-	if (opts?.rawId === true) {
-		const raw = statusFromId(message.errorId);
-		if (raw !== undefined) return raw;
-	}
-	if (
-		opts?.skipMessage === true ||
-		!message.errorMessage ||
-		(opts?.skipAbortedMessage === true && message.stopReason === "aborted")
-	) {
-		return undefined;
-	}
-	return status({ message: message.errorMessage });
 }
 
 export function isStreamReadErrorText(text: string): boolean {
@@ -746,7 +720,7 @@ function isOverflowText(text: string, errorStatus: number | undefined): boolean 
  * request replays identically, so a transient signal riding on it (e.g. a
  * truncation phrase in the body) must not flip it to retryable.
  */
-export function isTerminalClientErrorStatus(status: number | undefined): boolean {
+function isTerminalClientErrorStatus(status: number | undefined): boolean {
 	return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 

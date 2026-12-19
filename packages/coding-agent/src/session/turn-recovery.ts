@@ -166,21 +166,6 @@ const GENERIC_ABORT_MESSAGES: Record<string, true> = {
 	"The operation was aborted.": true,
 };
 
-/** Terminal provider rejections stay terminal even if a bare cancellation wins the error race. */
-function hasTerminalProviderStatus(
-	message: Pick<AssistantMessage, "errorStatus" | "errorId" | "errorMessage" | "stopReason">,
-): boolean {
-	// Same precedence as the stream wrapper. Do not read a status out of the cancel text.
-	return AIError.isTerminalClientErrorStatus(
-		AIError.statusFromAssistantError(message, { rawId: true, skipMessage: true }),
-	);
-}
-
-/** Structured classification other than bare `Flag.Abort` (e.g. timeout, auth, user interrupt). */
-function hasNonAbortClassification(id: number): boolean {
-	return AIError.is(id, AIError.Flag.Class) && !AIError.is(id, AIError.Flag.Abort);
-}
-
 function hasNonWhitespace(value: string): boolean {
 	return NON_WHITESPACE_RE.test(value);
 }
@@ -2037,15 +2022,13 @@ export class TurnRecovery {
 			message.content.some(block => block.type !== "fallback") ||
 			this.#host.abortInProgress() ||
 			this.#host.isDisposed() ||
-			this.#host.streamingEditAbortTriggered() ||
-			hasTerminalProviderStatus(message)
+			this.#host.streamingEditAbortTriggered()
 		) {
 			return false;
 		}
 
 		const id = this.#classifyRetryMessage(message);
 		if (message.stopReason === "aborted" && AIError.is(id, AIError.Flag.Abort)) return true;
-		if (hasNonAbortClassification(id)) return false;
 		if (message.errorMessage === undefined || !Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)) {
 			return false;
 		}
@@ -2187,24 +2170,11 @@ export class TurnRecovery {
 	 * unexecuted call must be reissued.
 	 */
 	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
-		const resolvedToolCallIds: string[] = [];
-		for (const block of message.content) {
-			if (block.type !== "toolCall") continue;
-			resolvedToolCallIds.push(block.id);
-		}
-		if (resolvedToolCallIds.length === 0) return undefined;
-
-		// Check raw HTTP status ids before `#classifyRetryMessage` can rewrite them
-		// (e.g. `401` -> `Flag.AuthFailed`) and mask the terminal status guard.
-		const terminalProviderStatus = hasTerminalProviderStatus(message);
 		const id = this.#classifyRetryMessage(message);
 		const genericAbort =
-			!hasNonAbortClassification(id) &&
-			message.errorMessage !== undefined &&
-			Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
+			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
 		const reasonlessAbort =
 			(message.stopReason === "aborted" || message.stopReason === "error") &&
-			!terminalProviderStatus &&
 			!this.#host.abortInProgress() &&
 			!this.#host.isDisposed() &&
 			!this.#host.streamingEditAbortTriggered() &&
@@ -2218,6 +2188,13 @@ export class TurnRecovery {
 		// race, so unmarked MCP/todo blocks can continue once every emitted
 		// call has a matching result. A reasonless abort ends the turn and
 		// the agent loop pairs leftover calls with `executed: false`.
+		const resolvedToolCallIds: string[] = [];
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			resolvedToolCallIds.push(block.id);
+		}
+		if (resolvedToolCallIds.length === 0) return undefined;
+
 		const messages = this.#host.agent.state.messages;
 		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return undefined;

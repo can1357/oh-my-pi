@@ -14,7 +14,6 @@ import {
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
-import { applyFinalizeResult, createInitialAssistantMessage } from "./assistant-stream";
 import type * as BedrockProvider from "./amazon-bedrock";
 import type * as CursorProvider from "./cursor";
 
@@ -48,50 +47,6 @@ function hasFinalResult(
 	source: AsyncIterable<AssistantMessageEvent>,
 ): source is AsyncIterable<AssistantMessageEvent> & { result(): Promise<AssistantMessage> } {
 	return typeof (source as { result?: unknown }).result === "function";
-}
-
-function providerErrorFromSettledMessage(message: AssistantMessage): unknown {
-	if (!message || typeof message !== "object") return undefined;
-	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
-	// The provider's verdict travels with its status: a classification it already reached (a spent
-	// retry budget, an exhausted quota) must outrank the cancellation exactly as its terminal status does.
-	return {
-		status: AIError.statusFromAssistantError(message, { rawId: true, skipAbortedMessage: true }),
-		errorId: message.errorId,
-	};
-}
-
-/**
- * Inspect an already-settled `source.result()` without waiting on a still-running
- * provider. When the watchdog aborts iteration on a caller cancel, this preserves
- * the failure the provider already published while letting a hung stream settle
- * immediately.
- */
-async function peekSettledProviderError(source: AsyncIterable<AssistantMessageEvent>): Promise<unknown> {
-	let resultPromise: Promise<AssistantMessage>;
-	try {
-		if (!hasFinalResult(source)) return undefined;
-		resultPromise = Promise.resolve(source.result());
-	} catch (reason) {
-		return reason;
-	}
-	void resultPromise.catch(() => {});
-	const settled = await Promise.race([
-		resultPromise.then(
-			value => ({ state: "fulfilled" as const, value }),
-			reason => ({ state: "rejected" as const, reason }),
-		),
-		Promise.resolve().then(() => ({ state: "pending" as const })),
-	]);
-	if (settled.state === "rejected") return settled.reason;
-	if (settled.state === "fulfilled") {
-		try {
-			return providerErrorFromSettledMessage(settled.value);
-		} catch (reason) {
-			return reason;
-		}
-	}
-	return undefined;
 }
 
 /**
@@ -145,7 +100,6 @@ function forwardStream<TApi extends Api>(
 	limits?: StreamLimits,
 ): void {
 	(async () => {
-		let abortedByWatchdog = false;
 		// A caller-declared stall fails the request like an idle timeout: abort the
 		// provider locally and stop awaiting it (the iterator races `requestSignal`).
 		const stallSignal = options.stallSignal;
@@ -189,12 +143,6 @@ function forwardStream<TApi extends Api>(
 				onIdle: () => abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_IDLE_TIMEOUT_ERROR)),
 				onFirstItemTimeout: () =>
 					abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_FIRST_EVENT_TIMEOUT_ERROR)),
-				onAbort: () => {
-					// A caller cancel stops the wrapper before the provider's own error settles:
-					// read what the provider already published. A local stall or watchdog abort
-					// throws its own timeout error here, which stays the surfaced error.
-					abortedByWatchdog = abortTracker.wasCallerAbort();
-				},
 				abortSignal: abortTracker.requestSignal,
 				// The synthetic `start` event is yielded immediately by every provider before
 				// the upstream model has emitted any tokens. Treating it as the first "real"
@@ -214,9 +162,9 @@ function forwardStream<TApi extends Api>(
 				target.end();
 			}
 		} catch (error) {
-			const providerError = abortedByWatchdog ? await peekSettledProviderError(source) : error;
-			const message = await createProviderStreamError(model, providerError, abortTracker);
-			target.push({ type: "error", reason: message.stopReason, error: message });
+			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
+			const message = createProviderStreamError(model, error, stopReason, options.signal);
+			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
 		} finally {
 			stallSignal?.removeEventListener("abort", onStall);
@@ -224,22 +172,42 @@ function forwardStream<TApi extends Api>(
 	})();
 }
 
-async function createProviderStreamError<TApi extends Api>(
+function createProviderStreamError<TApi extends Api>(
 	model: Model<TApi>,
 	error: unknown,
-	abortTracker: AbortSourceTracker,
-): Promise<AssistantMessage & { stopReason: "aborted" | "error" }> {
-	const finalized = await AIError.finalize(error, {
+	stopReason: Extract<AssistantMessage["stopReason"], "aborted" | "error"> = "error",
+	callerSignal?: AbortSignal,
+): AssistantMessage {
+	const abortReason = stopReason === "aborted" ? AIError.callerAbortReason(callerSignal) : undefined;
+	let errorId: number | undefined;
+	if (stopReason === "error") errorId = AIError.classify(error, model.api) || undefined;
+	else
+		errorId =
+			AIError.classify(callerSignal?.reason) || (abortReason ? undefined : AIError.create(AIError.Flag.Abort));
+	return {
+		role: "assistant",
+		content: [],
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
-		abortTracker,
-	});
-	const message = createInitialAssistantMessage(model.api, model.provider, model.id);
-	applyFinalizeResult(message, finalized);
-	// A synthesized error with no classification carries no errorId at all.
-	if (finalized.id === 0) message.errorId = undefined;
-	return message as AssistantMessage & { stopReason: "aborted" | "error" };
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		errorId,
+		errorMessage:
+			stopReason === "aborted"
+				? (abortReason ?? "Request was aborted")
+				: error instanceof Error
+					? error.message
+					: String(error),
+		timestamp: Date.now(),
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -260,18 +228,18 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 ): (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => EventStreamImpl {
 	return (model, context, options) => {
 		const outer = new EventStreamImpl();
-		const { signal: callerSignal, ...streamOptions } = options ?? {};
-		const abortTracker = createAbortSourceTracker(callerSignal);
-		const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
+		const streamOptions: OptionsForApi<TApi> = options ?? {};
 
 		load()
 			.then(mod => {
+				const abortTracker = createAbortSourceTracker(streamOptions.signal);
+				const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
 				const inner = pick(mod)(model, context, providerOptions);
 				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
 			})
-			.catch(async error => {
-				const message = await createProviderStreamError(model, error, abortTracker);
-				outer.push({ type: "error", reason: message.stopReason, error: message });
+			.catch(error => {
+				const message = createProviderStreamError(model, error);
+				outer.push({ type: "error", reason: "error", error: message });
 				outer.end(message);
 			});
 

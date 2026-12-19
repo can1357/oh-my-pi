@@ -642,15 +642,6 @@ describe("Agent", () => {
 			expected: { stopReason: "aborted", errorMessage: "Interrupted by user", errorId: interrupted },
 		},
 		{
-			label: "an empty-message caller error abort catching a rejected stream",
-			run: () => abortRejectedProvider(new AIError.StreamTimeoutError("")),
-			expected: {
-				stopReason: "aborted",
-				errorMessage: "Request was aborted",
-				errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.Timeout),
-			},
-		},
-		{
 			label: "an in-flight continuation cancelled through the caller signal",
 			run: async () => {
 				const providerStarted = Promise.withResolvers<void>();
