@@ -2364,8 +2364,8 @@ function buildParams(
 	// OpenAI proprietary reasoning models (o-series, gpt-5+) reject explicit
 	// sampling params with a 400 on every serving host (#5606). The route's
 	// samplingParameters list governs temperature/top_p/top_k; top_k, min_p, and
-	// the penalty/stop group may still send when an authored compat flag asks
-	// for them even while the core group is off.
+	// the penalty group may still send when an authored compat flag asks for
+	// them even while the core group is off.
 	const samplingOn = initialCompat.supportsSamplingParams;
 	const allowedSampling = samplingOn
 		? resolveOpenAISamplingParameters(model, initialCompat.samplingParameters)
@@ -2415,10 +2415,12 @@ function buildParams(
 		if (options?.frequencyPenalty !== undefined) {
 			params.frequency_penalty = options.frequencyPenalty;
 		}
-		if (options?.stopSequences?.length) {
-			const seqs = options.stopSequences;
-			params.stop = seqs.length === 1 ? seqs[0] : seqs.slice(0, 4);
-		}
+	}
+	// `stop` stays governed by resolved capability support rather than the
+	// sampling-extension gate, preserving pre-extension OpenAI reasoning behavior.
+	if (options?.stopSequences?.length && initialCompat.supportsPenaltyAndStopParams) {
+		const seqs = options.stopSequences;
+		params.stop = seqs.length === 1 ? seqs[0] : seqs.slice(0, 4);
 	}
 	applyOpenAIServiceTier(params, options?.serviceTier, model);
 

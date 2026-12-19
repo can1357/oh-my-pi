@@ -1828,7 +1828,7 @@ describe("openai-completions sampling extensions", () => {
 		expect(body.min_p).toBeUndefined();
 		expect(body.presence_penalty).toBeUndefined();
 		expect(body.frequency_penalty).toBeUndefined();
-		expect(body.stop).toBeUndefined();
+		expect(body.stop).toBe("END");
 	});
 
 	it("omits top_k while still sending min_p when only top_k is turned off", async () => {
