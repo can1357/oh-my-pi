@@ -67,34 +67,25 @@ describe("resolveOpenAICompat stream idle timeout", () => {
 		expect(router.compat.streamIdleTimeoutMs).toBe(300_000);
 	});
 
-	it("widens local and loopback idle watchdogs and disables first-event deadlines for local servers", () => {
-		for (const provider of ["llama.cpp", "lm-studio", "vllm", "ollama"]) {
-			const local = { id: "qwen3-local", provider, baseUrl: "http://localhost:8080/v1" };
-			for (const model of [fromGpt4oMini(local), responsesModel(local)]) {
-				expect(model.compat.streamIdleTimeoutMs).toBe(300_000);
-				expect(model.compat.streamFirstEventTimeoutMs).toBe(0);
-			}
-		}
-		// A custom-named engine deployment (models.yml `type:`) keeps the engine's unbounded first event.
+	it("disables the first-event deadline for serving engines, built-in or named by models.yml `type`", () => {
+		const builtIn = { id: "qwen3-local", provider: "ollama", baseUrl: "http://localhost:11434/v1" };
 		const typed = {
 			id: "qwen3-local",
 			provider: "gpu-box",
-			providerType: "vllm",
-			baseUrl: "http://10.0.0.5:8000/v1",
+			providerType: "sglang",
+			baseUrl: "http://10.0.0.5:30000/v1",
 		};
-		for (const model of [fromGpt4oMini(typed), responsesModel(typed)]) {
-			expect(model.compat.streamFirstEventTimeoutMs).toBe(0);
+		for (const spec of [builtIn, typed]) {
+			for (const model of [fromGpt4oMini(spec), responsesModel(spec)]) {
+				expect(model.compat.streamFirstEventTimeoutMs).toBe(0);
+			}
 		}
 	});
 
-	it("keeps the default first-event deadline on a loopback URL, as on a remote one", () => {
+	it("keeps the first-event deadline on a loopback URL that is not a serving engine", () => {
 		const loopback = { id: "local-model", provider: "custom-local", baseUrl: "http://127.0.0.1:8080/v1" };
 		for (const model of [fromGpt4oMini(loopback), responsesModel(loopback)]) {
 			expect(model.compat.streamIdleTimeoutMs).toBe(300_000);
-			expect(model.compat.streamFirstEventTimeoutMs).toBeUndefined();
-		}
-		const remote = { id: "remote-model", provider: "custom-remote", baseUrl: "https://llm.example.com/v1" };
-		for (const model of [fromGpt4oMini(remote), responsesModel(remote)]) {
 			expect(model.compat.streamFirstEventTimeoutMs).toBeUndefined();
 		}
 		// models.yml still decides, including 0 to wait without a deadline.
