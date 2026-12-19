@@ -2,7 +2,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { $env, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
 import {
 	type Answer,
 	type ApiKeyResolveContext,
@@ -23,8 +23,8 @@ import {
 	type TextBackend,
 	TextJudge,
 } from "@oh-my-pi/pi-ai";
-import type { ImageContent } from "@oh-my-pi/pi-ai/types";
-import { ConfigurationError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import type { ImageContent, Usage } from "@oh-my-pi/pi-ai/types";
+import { ConfigurationError, ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
 
@@ -108,6 +108,7 @@ const proxiedClef = model(
 );
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
+const subq = model("subq-snap-1.3", "subq-systemone", "subq", "https://api.subq.ai");
 
 const request = {
 	state: "Help! My payouts have been failing for 3 days.",
@@ -777,6 +778,28 @@ describe("NativeJudge", () => {
 		expect(sent[3].body.state).toEqual([request.state, ...smallParts]);
 	});
 
+	it("posts Stencil Cloud systemone images as OpenRouter media parts, never TypeSafe's refused header", async () => {
+		const { sent, fetch } = recorder();
+		const image = { type: "image" as const, data: JEV_PNG, mimeType: "image/png" };
+		await native({
+			api: "stencil-systemone",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test/v1",
+			model: "jev-latest",
+			supportsImages: true,
+			fetch,
+		}).judge({ ...request, images: [image] });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://cloud.example.test/v1/systemone");
+		expect(sent[0].body.state).toEqual([
+			request.state,
+			{ type: "image_url", image_url: { url: `data:image/png;base64,${JEV_PNG}` } },
+		]);
+		expect(sent[0].body).not.toHaveProperty("assets");
+		expect(imageHeader(sent[0])).toBeNull();
+	});
+
 	it("posts OpenRouter decisions with the model's compat routing and extraBody, carrying the billed cost", async () => {
 		const pin = { only: ["typesafe"], allow_fallbacks: false, data_collection: "deny" };
 		// A relay base URL: the Decisions API is OpenRouter's own, so routing applies off openrouter.ai too.
@@ -863,6 +886,35 @@ describe("NativeJudge", () => {
 		await expect(mismatched.judge(request)).rejects.toThrow(/missing a "noul" answer/);
 	});
 
+	it.each([1.2, -0.1, null])("rejects a noul answer of %p outside [0, 1], reporting the billed usage", async noul => {
+		const onPartialUsage = vi.fn();
+		const judge = native({ fetch: async () => answered({ urgent: { type: "noul", noul } }) });
+		const rejection = await judge.judge(request, { onPartialUsage }).catch((error: unknown) => error);
+		expect(rejection).toBeInstanceOf(ProviderResponseError);
+		expect(rejection).toMatchObject({ kind: "envelope", message: expect.stringMatching(/out-of-range "noul"/) });
+		expect(onPartialUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls[0][0]).toMatchObject({ input: 5, output: 1, totalTokens: 6 });
+	});
+
+	it("prices and reports the usage of a rejected response, and stays silent when none was reported", async () => {
+		const onPartialUsage = vi.fn();
+		const priceUsage = vi.fn((usage: Usage) => {
+			usage.cost.total = 0.25;
+		});
+		const mismatched = native({ fetch: async () => answered({ urgent: { type: "choice", choice: "x" } }) });
+		await expect(mismatched.judge(request, { onPartialUsage, priceUsage })).rejects.toThrow(/missing a "noul"/);
+		expect(priceUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls).toEqual([[expect.objectContaining({ input: 5, output: 1 })]]);
+		expect(onPartialUsage.mock.calls[0][0].cost.total).toBe(0.25);
+
+		onPartialUsage.mockClear();
+		const unbilled = native({
+			fetch: async () => answered({ urgent: { type: "choice", choice: "x" } }, { usage: {} }),
+		});
+		await expect(unbilled.judge(request, { onPartialUsage })).rejects.toThrow(/missing a "noul"/);
+		expect(onPartialUsage).not.toHaveBeenCalled();
+	});
+
 	it("splits a request above maxQuestions into chunks, merging answers and usage", async () => {
 		const questions = manyQuestions(20);
 		const judgeWith = (maxQuestions: number | undefined) => {
@@ -911,6 +963,28 @@ describe("NativeJudge", () => {
 			native({ maxQuestions: 8, fetch }).judge({ state: "s", questions: manyQuestions(20) }),
 		).rejects.toBeInstanceOf(JudgmentApiError);
 		expect(aborted).toBe(2);
+	});
+
+	it("counts a rejected chunk's usage with the answered chunks' in the partial usage", async () => {
+		const { promise: answered1, resolve } = Promise.withResolvers<void>();
+		const { fetch } = recorder(async body => {
+			if ("q1" in body.questions) {
+				// Reply only once the answered chunk is in, so the rejection cannot abort it.
+				await answered1;
+				return answered({ q1: { type: "choice", choice: "x" } }, { usage: { input_tokens: 7, output_tokens: 2 } });
+			}
+			return answered({ q0: { type: "noul", noul: 0.5 } }, { usage: { input_tokens: 10, output_tokens: 1 } });
+		});
+		const onPartialUsage = vi.fn();
+
+		await expect(
+			native({ maxQuestions: 1, fetch }).judge(
+				{ state: "s", questions: manyQuestions(2) },
+				{ onPartialUsage, priceUsage: () => resolve() },
+			),
+		).rejects.toThrow(/missing a "noul" answer for question "q1"/);
+		expect(onPartialUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls[0][0]).toMatchObject({ input: 17, output: 3, totalTokens: 20 });
 	});
 
 	it("keeps a __proto__ question id as an own answer, whole or split", async () => {
@@ -1349,6 +1423,68 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 			await expect(judge.judge(request)).rejects.toBeInstanceOf(ConfigurationError);
 		});
 		expect(sent).toHaveLength(0);
+	});
+
+	it("posts SubQ Snap with its mediaType/base64 image objects and decodes System One answers", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		const result = await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({
+			state,
+			questions: URGENT,
+			images: IMAGE_REFS,
+		});
+
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer subq_sk_test");
+		expect(sent[0].body).toEqual({
+			state,
+			model: "subq-snap-1.3",
+			questions: URGENT,
+			images: [
+				{ mediaType: "image/png", base64: "AQID" },
+				{ mediaType: "image/jpeg", base64: "BAUG" },
+			],
+		});
+		expect(result.answers.urgent.noul).toBe(0.98);
+		expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+	});
+
+	it("omits the SubQ images field for a text-only judgment", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].body).toEqual({ state, model: "subq-snap-1.3", questions: URGENT });
+	});
+
+	it("strips a merged chat /v1 suffix before posting SubQ Snap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const proxied = model("subq-snap-1.3", "subq-systemone", "subq", "https://proxy.example/subq/v1/");
+
+		await createNativeJudge(proxied, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].url).toBe("https://proxy.example/subq/v1/systemone");
+	});
+
+	it("rejects a seventeenth SubQ image before fetching", async () => {
+		const { sent, fetch } = recorder();
+		const images = Array.from({ length: 17 }, () => IMAGE_REFS[0]);
+
+		await expectInvalid(
+			createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images }),
+		);
+
+		expect(sent).toHaveLength(0);
+	});
+
+	it("accepts a SubQ image batch above the retired 8 MiB total cap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const images = [png(3 * 1024 * 1024), png(3 * 1024 * 1024), png(3 * 1024 * 1024)];
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
 	});
 
 	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {
