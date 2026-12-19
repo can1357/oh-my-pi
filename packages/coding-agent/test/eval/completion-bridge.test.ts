@@ -717,6 +717,68 @@ describe("runEvalCompletion", () => {
 		expect(JSON.parse(result.text)).toEqual({ answer: 7 });
 	});
 
+	describe("schema validation of structured results", () => {
+		const answerSchema = {
+			type: "object",
+			properties: { answer: { type: "number" } },
+			required: ["answer"],
+			additionalProperties: false,
+		};
+
+		it("rejects a respond call whose arguments omit a required field", async () => {
+			mockCompletions(0, assistant({ toolCall: { name: "respond", arguments: {} } }));
+			const error = await rejectionOf(complete(makeSession(), { schema: answerSchema }));
+			expect(error).toBeInstanceOf(ToolError);
+			expect((error as ToolError).message).toContain("answer: is required");
+		});
+
+		it("rejects a respond call whose arguments have the wrong type", async () => {
+			mockCompletions(0, assistant({ toolCall: { name: "respond", arguments: { answer: "forty-two" } } }));
+			const error = await rejectionOf(complete(makeSession(), { schema: answerSchema }));
+			expect(error).toBeInstanceOf(ToolError);
+			expect((error as ToolError).message).toContain("answer: expected number, received string");
+		});
+
+		it("rejects JSON in text that violates the schema when the model skips the respond tool", async () => {
+			mockCompletions(0, assistant({ text: 'here: {"answer": 7, "extra": true}' }));
+			const error = await rejectionOf(complete(makeSession(), { schema: answerSchema }));
+			expect(error).toBeInstanceOf(ToolError);
+			expect((error as ToolError).message).toContain("extra: must not be present");
+		});
+
+		it("marks the answering attempt failed with the violation", async () => {
+			mockCompletions(0, assistant({ toolCall: { name: "respond", arguments: {} } }));
+			const { attempts } = await waitWithAttempts(
+				{ prompt: "q", model: "smol", schema: answerSchema },
+				makeSession(),
+			);
+			expect(attempts?.[0]?.outcome).toBe("failed");
+			expect(attempts?.[0]?.error).toContain("answer: is required");
+		});
+
+		it("accepts a respond call unconstrained when the schema is not valid JSON Schema", async () => {
+			const spy = mockCompletions(
+				0,
+				assistant({ toolCall: { name: "respond", arguments: { answer: "anything" } } }),
+			);
+			const result = await complete(makeSession(), { schema: { type: "no-such-type" } });
+			expect(JSON.parse(result.text)).toEqual({ answer: "anything" });
+			expect(result.details.structured).toBe(true);
+			expect(spy).toHaveBeenCalledTimes(1);
+		});
+
+		it("validates a root-typeless schema as JSON Schema, matching what is sent to the model", async () => {
+			const schema = { properties: { answer: { type: "string" } } };
+			const spy = mockCompletions(0, assistant({ toolCall: { name: "respond", arguments: {} } }));
+			const empty = await complete(makeSession(), { schema });
+			expect(JSON.parse(empty.text)).toEqual({});
+
+			spy.mockResolvedValue(assistant({ toolCall: { name: "respond", arguments: { answer: "ok", extra: true } } }));
+			const extra = await complete(makeSession(), { schema });
+			expect(JSON.parse(extra.text)).toEqual({ answer: "ok", extra: true });
+		});
+	});
+
 	it("marks the answering attempt failed when its output is unusable", async () => {
 		mockCompletions(0, assistant({ text: "not json" }));
 		const { attempts } = await waitWithAttempts(
