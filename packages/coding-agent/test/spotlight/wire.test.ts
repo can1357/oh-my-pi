@@ -617,17 +617,14 @@ describe("spotlight access verdicts in agent.db", () => {
 			expect(deny).toHaveBeenCalledTimes(1);
 			expect([...rows.keys()].join(" ")).not.toContain(apiKey);
 
-			const unsent = vi.fn(deny);
 			await expect(
-				client(url, apiKey, storage, asGlobalFetch(unsent)).rank({
+				client(url, apiKey, storage, asGlobalFetch(deny)).rank({
 					state: {},
 					source: "test",
 					items: ["line"],
 					questions: { q: "probe" },
 				}),
 			).rejects.toMatchObject({ status: refusal.status, code: refusal.error });
-			// Bun 1.5's vi.fn(mock) shares the original's recorded calls, so read the
-			// original count rather than the wrapper's.
 			expect(deny).toHaveBeenCalledTimes(1);
 			expect(spotlightAccess(url, apiKey, open())).toBe("denied");
 		},
