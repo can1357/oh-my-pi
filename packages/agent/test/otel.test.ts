@@ -311,6 +311,21 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 	});
 
+	it.each(["none", "summary", "full"] as const)(
+		"includes returned tool error text in span status only with full capture (capture: %s)",
+		async captureMessageContent => {
+			const text = "private tool output";
+			const fail = tool("fail", async () => ({ content: [{ type: "text", text }], details: {}, isError: true }));
+			await run(toolTurns("fail"), { telemetry: { captureMessageContent } }, { tools: [fail] });
+
+			const span = findSpan("execute_tool fail");
+			expect(span?.status).toEqual({
+				code: SpanStatusCode.ERROR,
+				message: captureMessageContent === "full" ? text : "tool_error",
+			});
+		},
+	);
+
 	it("records ERROR status + exception when a tool throws", async () => {
 		const fail = tool("fail", async () => {
 			throw new Error("boom");
