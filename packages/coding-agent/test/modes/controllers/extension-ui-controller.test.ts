@@ -354,6 +354,21 @@ describe("extension sidebar", () => {
 		expect(retired).toEqual(["first", "second"]);
 	});
 
+	it("accepts resize requests only from the current view and leaves fixed sidebars clickable", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const mount = (width: number) =>
+			ui.setSidebar!("agents", () => ({ render: () => [], onResize: mount }), { width });
+		mount(24);
+		const first = h.ctx.shell.sidebar()!;
+		first.onResize?.(36);
+		expect(h.ctx.shell.sidebar()?.width).toBe(36);
+		first.onResize?.(42);
+		expect(h.ctx.shell.sidebar()?.width).toBe(36);
+		ui.setSidebar!("agents", () => ({ render: () => [] }));
+		expect(h.ctx.shell.sidebar()?.onResize).toBeUndefined();
+	});
+
 	it("restores the old view on a cancelled switch and retires it on commit", async () => {
 		const h = makeHarness();
 		let stage!: Parameters<typeof h.ctx.session.onBeforeSessionSwitchHooks>[0];
@@ -458,6 +473,36 @@ describe("ExtensionUiController editor UI", () => {
 		remove();
 		h.term.type("x");
 		expect(seen).toEqual(["x", "y"]);
+	});
+
+	it("lets a focused sidebar take navigation and paste before app shortcuts, then release them", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setEditorText("draft");
+		const appKeys: string[] = [];
+		h.composer.addKeyHandler(key => {
+			appKeys.push(key.id);
+			return true;
+		});
+		const appPastes: string[] = [];
+		h.composer.addPasteHandler(paste => {
+			appPastes.push(paste.text);
+			return true;
+		});
+		const releaseKey = ui.composer!.addKeyHandler(key => key.id === "left", { capture: true });
+		const releasePaste = ui.composer!.addPasteHandler!(() => true, { capture: true });
+		h.press("left");
+		h.press("right");
+		h.term.paste("held");
+		expect(appKeys).toEqual(["right"]);
+		expect(appPastes).toEqual([]);
+		expect(ui.getEditorText()).toBe("draft");
+		releaseKey();
+		releasePaste();
+		h.press("left");
+		h.term.paste("released");
+		expect(appKeys).toEqual(["right", "left"]);
+		expect(appPastes).toEqual(["released"]);
 	});
 
 	it("reports the composer's Vim mode, pending command and Visual selection to extensions (#20861)", async () => {

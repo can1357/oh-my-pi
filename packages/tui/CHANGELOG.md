@@ -4,7 +4,7 @@
 
 ### Added
 
-- Fullscreen terminal hosts can show a mouse-interactive left sidebar that hides when fewer than 60 columns would remain for the transcript and dock.
+- Fullscreen terminal hosts can show a left sidebar with mouse clicks, scrolling and optional drag resizing. It hides when fewer than 60 columns would remain for the transcript and dock.
 
 ## [19.8.3] - 2026-12-19
 

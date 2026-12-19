@@ -301,7 +301,8 @@ export class ExtensionUiController {
 				),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
 			composer: {
-				addKeyHandler: handler => this.ctx.composer.addKeyHandler(key => handler(key)),
+				addKeyHandler: (handler, options) => this.ctx.composer.addKeyHandler(key => handler(key), options),
+				addPasteHandler: (handler, options) => this.ctx.composer.addPasteHandler(paste => handler(paste), options),
 				addDecorator: decorator => this.ctx.composer.addDecorator(decorator),
 				setSubmitTransform: transform => this.ctx.composer.setSubmitTransform(transform),
 				setShape: (id, paddingX) => {
@@ -573,14 +574,24 @@ export class ExtensionUiController {
 		}
 		const report = (error: unknown) => this.#reportRenderError(`sidebar "${key}"`, error);
 		// Detach a broken view outside the paint pass. Never remove a replacement.
-		const fail = (error: unknown) => {
+		const fail = (error: unknown): void => {
 			queueMicrotask(() => {
 				if (slot.peek() !== panel) return;
 				this.#setSidebar(key, undefined);
 				report(error);
 			});
 		};
-		const panel: NonNullable<ReturnType<typeof slot>> = {
+		const guard = <T>(handler: ((value: T) => void) | undefined) =>
+			handler &&
+			((value: T) => {
+				if (slot.peek() !== panel) return;
+				try {
+					handler.call(view, value);
+				} catch (error) {
+					fail(error);
+				}
+			});
+		const panel = {
 			key,
 			width,
 			dispose: () => {
@@ -599,14 +610,8 @@ export class ExtensionUiController {
 					return [];
 				}
 			},
-			onMouse: event => {
-				if (slot.peek() !== panel) return;
-				try {
-					view.onMouse?.(event);
-				} catch (error) {
-					fail(error);
-				}
-			},
+			onMouse: guard(view.onMouse),
+			onResize: guard(view.onResize),
 		};
 		slot.set(panel);
 	}

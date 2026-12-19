@@ -113,9 +113,13 @@ interface ScrollAnchor {
 
 /** A left strip of the fullscreen session. Width includes any separator; mouse cells are zero-based. */
 export interface TermSidebar {
+	/** Keep this key across width changes; change it when another sidebar takes the slot. */
+	readonly key?: string;
 	readonly width: number;
 	render(width: number, height: number): readonly string[];
 	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
+	/** Reserve the last column for dragging. Publish the accepted width through the sidebar accessor. */
+	onResize?(width: number): void;
 }
 
 const MIN_SESSION_COLUMNS = 60;
@@ -577,6 +581,7 @@ export class TermBackend {
 	#window: SessionWindow | undefined;
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
+	#sidebarDrag: { key: string | undefined; width: number } | undefined;
 	#pointerFocused = true;
 	/** Nonmodal sheets and toasts cover transcript cells even where they have no widget hit. */
 	readonly #pointerCovers: { top: number; bottom: number; left: number; right: number; firstHit: number }[] = [];
@@ -634,7 +639,10 @@ export class TermBackend {
 		if (this.#committed.size > 0 || this.#emitted.size > 0) this.#requestReplay();
 		this.#unsubscribe.push(
 			this.#driver.onInput(event => this.#routeInput(event, true)),
-			this.#driver.onResize(() => this.requestRender()),
+			this.#driver.onResize(() => {
+				this.#sidebarDrag = undefined;
+				this.requestRender();
+			}),
 			this.#driver.onCapabilities(capabilities => {
 				this.#hyperlinks.set(capabilities.hyperlinks);
 				this.#textSizing.set(capabilities.textSizing);
@@ -767,6 +775,7 @@ export class TermBackend {
 	openSearch(): boolean {
 		if (!this.#running || !this.#window || !this.#searchable()) return false;
 		if (!this.#search) {
+			this.#sidebarDrag = undefined;
 			this.#pointer?.reset();
 			this.#search = new TranscriptSearch(this.#anchor, this.#surface.focused(), this.#env, field =>
 				this.#widgetContext([field]),
@@ -1192,6 +1201,8 @@ export class TermBackend {
 				node => node.kind === "overlay" && (node.props() as { modal?: boolean }).modal === true,
 			);
 			if (modal) this.#pointer?.blur();
+			if (this.#sidebarDrag && (modal || !sidebar?.onResize || sidebar.key !== this.#sidebarDrag.key))
+				this.#sidebarDrag = undefined;
 			const session = this.#composeSession(width, height, hits, !modal, sidebar);
 			cursor = session.cursor;
 			for (const node of layer) place(session.rows, node);
@@ -1636,6 +1647,7 @@ export class TermBackend {
 	}
 
 	#leavePointerWindow(): void {
+		this.#sidebarDrag = undefined;
 		this.#window = undefined;
 		this.#pointer?.reset();
 		this.#pointer = undefined;
@@ -1850,9 +1862,15 @@ export class TermBackend {
 			event.type === "mouse" &&
 			this.#window &&
 			(!this.#pointerFocused || this.#options.screen?.() !== "fullscreen")
-		)
+		) {
+			this.#sidebarDrag = undefined;
 			return;
-		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		}
+		if (this.#searchInput(event) || (intercept && this.#options.intercept?.(event))) {
+			if (event.type === "mouse") this.#sidebarDrag = undefined;
+			return;
+		}
+		this.#onInput(event);
 	}
 
 	#onInput(event: InputEvent): void {
@@ -1889,6 +1907,36 @@ export class TermBackend {
 		this.#options.onKey?.(key);
 	}
 
+	/** A divider drag owns the pointer across both panes, including the final release cell. */
+	#captureSidebar(report: MouseEvent): boolean {
+		const drag = this.#sidebarDrag;
+		if (!drag || report.button.startsWith("wheel-")) return false;
+		const { action, button, mods, col } = report;
+		// A fresh press or buttonless move also ends a gesture whose release was lost.
+		if (action !== "drag") this.#sidebarDrag = undefined;
+		if (action !== "drag" && action !== "release") return false;
+
+		// A resize callback can remount the view before the next frame. Never call the retired view.
+		const current = this.#options.sidebar?.();
+		const limit = this.#driver.columns - MIN_SESSION_COLUMNS;
+		if (
+			!current?.onResize ||
+			current.key !== drag.key ||
+			current.width > limit ||
+			mods.length ||
+			(button !== "left" && !(action === "release" && button === "none"))
+		) {
+			this.#sidebarDrag = undefined;
+			return true;
+		}
+		const width = Math.max(1, Math.min(col + 1, limit));
+		if (width !== drag.width) {
+			drag.width = width;
+			current.onResize(width);
+		}
+		return true;
+	}
+
 	#onMouse(report: MouseEvent): void {
 		if (this.#surface.layer() !== this.#hitLayer) {
 			this.clearHover();
@@ -1901,17 +1949,22 @@ export class TermBackend {
 		}
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
+		if (!pointer) this.#sidebarDrag = undefined;
+		else if (this.#captureSidebar(report)) return;
 		const sidebar = this.#window?.sidebar;
 		const mouse = sidebar ? { ...report, col: report.col - sidebar.width } : report;
 		// A selection or thumb drag started in the session owns its release even over the strip.
 		if (pointer?.capture(mouse, viewportRow)) return;
 		if (sidebar && mouse.col < 0) {
 			this.#hover.set(null);
-			if (!pointer || report.action !== "press" || !sidebar.onMouse) return;
+			if (!pointer || report.action !== "press") return;
 			const { button, col, mods } = report;
-			if (button === "left" && !mods.length) sidebar.onMouse({ row: viewportRow, col, kind: "click" });
-			else if (button === "wheel-up" || button === "wheel-down")
-				sidebar.onMouse({ row: viewportRow, col, kind: button === "wheel-up" ? "up" : "down" });
+			if (button === "left" && !mods.length) {
+				if (sidebar.onResize && col === sidebar.width - 1) {
+					this.#sidebarDrag = { key: sidebar.key, width: sidebar.width };
+				} else sidebar.onMouse?.({ row: viewportRow, col, kind: "click" });
+			} else if (button === "wheel-up" || button === "wheel-down")
+				sidebar.onMouse?.({ row: viewportRow, col, kind: button === "wheel-up" ? "up" : "down" });
 			return;
 		}
 		const cover =
@@ -1972,6 +2025,7 @@ export class TermBackend {
 
 	/** Forget the hit under the pointer (pointer tracking went off: no report would ever clear it). */
 	clearHover(): void {
+		this.#sidebarDrag = undefined;
 		if (this.#pointer?.blur()) this.requestRender();
 		if (this.#hover.peek() !== null) this.#hover.set(null);
 	}

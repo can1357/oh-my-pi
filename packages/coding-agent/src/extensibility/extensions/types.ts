@@ -80,7 +80,7 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
-import type { KeyEvent } from "@oh-my-pi/pi-tui";
+import type { KeyEvent, PasteEvent } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
@@ -321,7 +321,7 @@ export interface ExtensionWidgetOptions {
 }
 
 /** A non-modal left column in the fullscreen terminal. Coordinates are zero-based cells within the column. */
-export interface ExtensionSidebar extends Omit<TermSidebar, "width"> {
+export interface ExtensionSidebar extends Omit<TermSidebar, "key" | "width"> {
 	dispose?(): void;
 }
 
@@ -374,8 +374,10 @@ export interface ExtensionComposerVimState {
  * components: extensions shape, decorate and intercept the one composer instead of replacing it.
  */
 export interface ExtensionComposerHooks {
-	/** Consult `handler` for every key before the composer's own bindings; returns its removal. */
-	addKeyHandler(handler: ExtensionComposerKeyHandler): () => void;
+	/** Return true to consume a key. Capture runs before app shortcuts while the composer has focus. */
+	addKeyHandler(handler: ExtensionComposerKeyHandler, options?: { capture?: boolean }): () => void;
+	/** Return true to consume a paste. Capture runs before app paste handlers. */
+	addPasteHandler?(handler: (paste: PasteEvent) => boolean, options?: { capture?: boolean }): () => void;
 	/** Style ranges of the draft (re-run on every edit); returns its removal. */
 	addDecorator(decorator: ComposerDecorator): () => void;
 	/** Rewrite what a submission sends, or cancel it (return `undefined`; the draft stays); `undefined` removes it. */

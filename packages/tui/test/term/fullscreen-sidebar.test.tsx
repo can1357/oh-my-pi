@@ -105,6 +105,129 @@ it("routes only sidebar presses to its cells and keeps transcript scrolling, cap
 	expect(events).toEqual(["click:5:11", "up:0:0", "down:1:11"]);
 });
 
+it("captures the divider across both panes, including same-key remounts before repaint and the release cell", () => {
+	const widths: number[] = [];
+	const clicks: string[] = [];
+	const width = signal(10);
+	term = createTestTerminal(
+		() => ({
+			main: (
+				<canvas
+					paint={cols => [`main ${cols}`]}
+					onMouse={event => {
+						clicks.push(event.action);
+						return true;
+					}}
+				/>
+			),
+		}),
+		{
+			columns: 80,
+			rows: 4,
+			screen: () => "fullscreen",
+			sidebar: () => {
+				const mounted = width();
+				return {
+					key: "agents",
+					width: mounted,
+					render: () => [`${mounted}`],
+					onMouse: event => clicks.push(event.kind),
+					onResize: next => {
+						expect(width()).toBe(mounted);
+						widths.push(next);
+						width.set(next);
+					},
+				};
+			},
+		},
+	);
+	mouse(0, 8);
+	mouse(0, 9, "wheel-up");
+	mouse(0, 9);
+	mouse(0, 9, "left", "release");
+	mouse(3, 9);
+	for (const col of [13, 15, 79, 78])
+		term.backend.dispatch({ type: "mouse", mouse: { row: 0, col, button: "left", action: "drag", mods: [] } });
+	term.render();
+	expect(term.screen()[0]).toBe(`20${" ".repeat(18)}main 59`);
+	mouse(2, 6, "left", "drag");
+	mouse(0, 11, "none", "release");
+	mouse(0, 15, "left", "drag");
+	expect(widths).toEqual([14, 16, 20, 7, 12]);
+	expect(clicks).toEqual(["click", "up", "drag"]);
+	expect(term.screen()[0]).toBe(`12${" ".repeat(10)}main 67`);
+});
+
+it("never resizes on modified presses, lost releases, focus loss or terminal clipping", () => {
+	const widths: number[] = [];
+	const copied: string[] = [];
+	term = createTestTerminal(() => ({ main: <rows lines={["hello"]} /> }), {
+		columns: 80,
+		rows: 4,
+		screen: () => "fullscreen",
+		sidebar: () => ({ width: 10, render: () => [], onResize: width => widths.push(width) }),
+		copySelection: text => copied.push(text),
+	});
+	mouse(0, 9, "left", "press", ["ctrl"]);
+	mouse(0, 13, "left", "drag");
+	mouse(0, 9, "right");
+	mouse(0, 14, "right", "drag");
+	mouse(0, 9);
+	mouse(0, 12, "none", "move");
+	mouse(0, 13, "left", "drag");
+	mouse(0, 9);
+	term.backend.dispatch({ type: "focus", focused: false });
+	term.backend.dispatch({ type: "focus", focused: true });
+	mouse(0, 12, "left", "drag");
+	mouse(0, 9);
+	term.resize(69, 4);
+	term.resize(80, 4);
+	mouse(0, 12, "left", "drag");
+	mouse(0, 9);
+	mouse(0, 14);
+	mouse(0, 9, "left", "drag");
+	mouse(0, 9, "left", "release");
+	expect(widths).toEqual([]);
+	expect(copied).toEqual(["hello"]);
+});
+
+it("does not transfer a drag to a replacement sidebar or resume it after a modal", () => {
+	const key = signal("first");
+	const modal = signal(false);
+	const widths: number[] = [];
+	term = createTestTerminal(
+		() => ({
+			main: <rows lines={["top"]} />,
+			layer: () =>
+				modal() ? (
+					<overlay modal>
+						<rows lines={["dialog"]} />
+					</overlay>
+				) : undefined,
+		}),
+		{
+			columns: 80,
+			rows: 4,
+			screen: () => "fullscreen",
+			sidebar: () => ({ key: key(), width: 10, render: () => [], onResize: width => widths.push(width) }),
+		},
+	);
+	mouse(0, 9);
+	key.set("second");
+	mouse(0, 12, "left", "drag"); // queued before repaint
+	mouse(0, 9);
+	modal.set(true);
+	term.render();
+	mouse(0, 9);
+	modal.set(false);
+	term.render();
+	mouse(0, 12, "left", "drag");
+	mouse(0, 9);
+	mouse(0, 0, "left", "drag");
+	mouse(0, 0, "left", "release");
+	expect(widths).toEqual([1]);
+});
+
 it("offsets transcript and dock hits but blocks sidebar and underlying widgets before and during a modal", () => {
 	const modal = signal(false);
 	const hits: string[] = [];
