@@ -128,7 +128,7 @@ export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
 }
 
 async function handleList(json: boolean | undefined): Promise<void> {
-	const entries = orderedSettings().map((setting): [AnySetting, unknown] => [setting, setting.get(settings)]);
+	const entries = orderedSettings().map((setting): [AnySetting, unknown] => [setting, setting.readback(settings)]);
 	if (json) return printEntries(entries, json);
 
 	console.log(chalk.bold("Settings:\n"));
@@ -165,7 +165,7 @@ function requireSetting(key: string | undefined, usage: string): AnySetting {
 /** `get <key>` is an explicit single-value request, so credentials are not redacted. */
 function handleGet(key: string | undefined, json: boolean | undefined): void {
 	const setting = requireSetting(key, "get <key>");
-	const value = setting.get(settings);
+	const value = setting.readback(settings);
 	if (json) {
 		console.log(
 			JSON.stringify(
@@ -228,7 +228,7 @@ async function handleReset(key: string | undefined, json: boolean | undefined): 
 	await writeSetting(() => setting.unset(settings));
 
 	// The effective value may now come from another layer or the environment: never echo a credential.
-	const value = setting.get(settings);
+	const value = setting.readback(settings);
 	const redacted = isRedacted(setting, value);
 	if (json) {
 		console.log(JSON.stringify(redacted ? { key: setting.id, redacted: true } : { key: setting.id, value }));
