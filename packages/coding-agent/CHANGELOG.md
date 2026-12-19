@@ -149,6 +149,11 @@
 
 ### Fixed
 
+- A detached unit whose log file cannot be read no longer fails its own refresh, logs, describe, or stop operations: refresh and log reads degrade to a warning, keep the last known snapshot and output offset, and still serve any readable log files ([#19677](https://github.com/can1357/oh-my-pi/issues/19677), [#19772](https://github.com/can1357/oh-my-pi/pull/19772) by [@thekitaev](https://github.com/thekitaev))
+
+- `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
+- `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
+- Reduced memory use in long sessions by releasing cached copies of older tool results and messages after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch))
 - History search (Ctrl+R) no longer lags while you type in a large history: results update once you pause, and the sheet keeps its height as the matches narrow.
 - Fixed the browser relay cursor lagging during drags and showing “Dragging” after a drag was canceled ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
 - Spawning an `m<N>` agent for a model tagged with `^` no longer silently falls back to the session model when the requested model is unavailable. The error names the model and tells you which `/login` to run if sign-in has expired.
