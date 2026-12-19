@@ -1,31 +1,12 @@
 /**
  * Pure helpers for the `merge://` handler: registering an unmerged checkout's
- * conflict blocks, parsing its write directives, and the `@union` solver.
- *
- * Imports the staging hook from `conflict-uri.ts`; that module must stay
- * independent of this one (the helper that stages a resolution lives next to
- * the code that produces it).
+ * conflict blocks and parsing its write directives.
  */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { VcsUnmergedEntry } from "@oh-my-pi/pi-natives";
 import type { ToolSession } from "./index";
-import {
-	getConflictHistory,
-	scanConflictLines,
-	scanFileForConflicts,
-	spliceConflict,
-	unionLines,
-} from "./conflict-detect";
-import { commitResolution } from "./conflict-uri";
-import {
-	type ConflictEntry,
-	type ResolveChoice,
-	type UnmergedKind,
-	describeKind,
-	kindOptions,
-} from "./conflict-region";
-import { stripBom } from "../edit/normalize";
+import { getConflictHistory, scanFileForConflicts } from "./conflict-detect";
+import { type ResolveChoice, type UnmergedKind, describeKind, kindOptions } from "./conflict-region";
 import { mapWithConcurrencyLimit } from "../task/parallel";
 import { ToolError } from "./tool-errors";
 import { formatPathRelativeToCwd } from "./path-utils";
@@ -131,7 +112,7 @@ export async function registerUnmergedConflicts(
 	});
 }
 
-const MERGE_DIRECTIVE_RE = /^([^:]+):\s*@(ours|theirs|base|rerere|delete|worktree|union)$/;
+const MERGE_DIRECTIVE_RE = /^([^:]+):\s*@(ours|theirs|base|rerere|delete|worktree)$/;
 
 /**
  * Parse `merge://` write content: one `<path or glob>: @<choice>` directive
@@ -186,38 +167,4 @@ export function parseMergeDirectives(
 		throw new ToolError(`Invalid merge:// directive(s):\n${problems.map(problem => `  - ${problem}`).join("\n")}`);
 	}
 	return [...byPath].map(([unmerged, choice]) => ({ path: unmerged, choice }));
-}
-
-/**
- * Resolve every conflict block of `absolutePath` with the `@union` solver:
- * ours and theirs merged line by line, lines common to both kept once. The
- * write goes through the conflict-resolution commit path (read-back
- * verification) and is journaled like any edit.
- */
-export async function resolveWithUnion(
-	session: ToolSession,
-	absolutePath: string,
-	displayPath: string,
-	signal: AbortSignal | undefined,
-): Promise<void> {
-	const { bom, text } = stripBom(await fs.readFile(absolutePath, "utf8"));
-	const blocks = scanConflictLines(text.split("\n"), 1);
-	if (blocks.length === 0) {
-		throw new ToolError(
-			`no conflict block in ${displayPath} (binary or already resolved) — use @ours, @theirs or @worktree`,
-		);
-	}
-	let spliced = text;
-	for (const block of [...blocks].sort((a, b) => b.startLine - a.startLine)) {
-		const entry: ConflictEntry = { id: 0, absolutePath, displayPath, ...block };
-		spliced = spliceConflict(spliced, entry, {
-			lines: unionLines(block.oursLines, block.theirsLines),
-			typedLeading: 0,
-			typedTrailing: 0,
-		}).text;
-	}
-	const failure = await commitResolution(absolutePath, bom + text, bom + spliced, signal);
-	if (failure) throw new ToolError(`${displayPath} was not resolved: ${failure}`);
-	session.bumpFileMutationVersion?.(absolutePath);
-	session.recordFileChange?.({ path: absolutePath, tool: "edit", before: bom + text, after: bom + spliced });
 }

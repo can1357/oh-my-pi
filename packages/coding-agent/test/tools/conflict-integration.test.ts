@@ -35,7 +35,7 @@ const THREE_WAY = lines(
 	"tail",
 );
 
-/** Both sides only added lines over the base: `@union` keeps both. */
+/** Both sides only added lines over the base, so the block classifies additive. */
 const ADDITIVE = lines(
 	"<<<<<<< HEAD",
 	"import a.Base",
@@ -349,20 +349,11 @@ const WRITE_CASES: WriteCase[] = [
 		["Resolved 2 conflicts"],
 	],
 	[
-		"resolves per-id bulk directives with @union",
-		lines(
-			"<<<<<<< A",
-			"import a.Base",
-			"import a.Main",
-			"=======",
-			"import a.Base",
-			"import a.Topic",
-			">>>>>>> A",
-			"tail",
-		),
+		"resolves per-id bulk directives with @both",
+		lines("<<<<<<< A", "import a.Main", "=======", "import a.Topic", ">>>>>>> A", "tail"),
 		"conflict://*",
-		"1: @union\n",
-		"import a.Base\nimport a.Main\nimport a.Topic\ntail\n",
+		"1: @both\n",
+		"import a.Main\nimport a.Topic\ntail\n",
 		["Resolved 1 conflict"],
 	],
 	[
@@ -649,7 +640,8 @@ describe("write resolves conflicts via conflict://N", () => {
 describe("conflict classes and index kinds", () => {
 	it("labels an additive diff3 block, a competing block, and no class without a base", async () => {
 		const { read } = await setup({ "additive.ts": ADDITIVE, "competing.ts": THREE_WAY, "baseless.ts": TWO_WAY });
-		expect(await read("additive.ts")).toContain("· additive (@union keeps both)");
+		expect(await read("additive.ts")).toContain("· additive");
+		expect(await read("additive.ts")).not.toContain("@union");
 		expect(await read("competing.ts")).toContain("· competing");
 		const baseless = await read("baseless.ts");
 		expect(baseless).not.toContain("· additive");

@@ -23,6 +23,7 @@ import {
 	spliceConflict,
 } from "./conflict-detect";
 import type { ToolSession } from "./index";
+import { cfgMergeAutoStage } from "../modes/settings";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
 import { withRepoLock } from "../utils/repo-lock";
@@ -213,11 +214,13 @@ export async function commitResolution(
 
 /**
  * Stage files whose conflicts a resolution just rewrote, when the checkout is
- * in a merge operation. Files that are not unmerged are skipped silently;
+ * in a merge operation and `git.merge.autoStage` is on (off by default, so
+ * staging stays explicit). Files that are not unmerged are skipped silently;
  * files that still hold a conflict block stay unstaged with a note; the rest
  * are staged through one `mergeResolve(worktree)` call, so resolving a file's
- * last block is enough to mark the path resolved. Returns `""` outside a git
- * repository or when nothing is unmerged.
+ * last block is enough to mark the path resolved. With auto-staging off,
+ * resolved files are reported as not staged instead. Returns `""` outside a
+ * git repository or when nothing is unmerged.
  */
 export async function stageResolvedFiles(
 	session: ToolSession,
@@ -244,6 +247,16 @@ export async function stageResolvedFiles(
 		stageable.push({ repoPath, absolutePath: file.absolutePath });
 	}
 	if (stageable.length === 0) return lines.join("\n");
+	if (!cfgMergeAutoStage.get(session.settings)) {
+		for (const file of stageable) {
+			const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
+			lines.push(
+				`Resolved but not staged: ${display} — auto-staging is off (\`git.merge.autoStage\`); stage it explicitly with \`git add ${display}\`.`,
+			);
+		}
+		lines.push(`${state.entries.length} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
+		return lines.join("\n");
+	}
 	const report = await withRepoLock(
 		session.cwd,
 		() =>
@@ -296,7 +309,7 @@ async function recordedConflictCount(repo: VcsGitRepo): Promise<number | undefin
 }
 
 /** `<id>: @side`, optionally behind a copied `LINE:` display prefix (`40:#4 = @ours`). */
-const BULK_DIRECTIVE_RE = /^(?:\d+:)?#?(\d+)\s*[:=]\s*(@ours|@theirs|@base|@both|@union)$/;
+const BULK_DIRECTIVE_RE = /^(?:\d+:)?#?(\d+)\s*[:=]\s*(@ours|@theirs|@base|@both)$/;
 /**
  * The head of a per-id directive line — `<id>:` / `<id>=` (optionally `#`-prefixed,
  * and optionally behind a copied `LINE:` prefix like `BULK_DIRECTIVE_RE`),
@@ -365,7 +378,7 @@ function parseBulkDirectives(content: string, registeredIds: ReadonlySet<number>
 	if (stray.length > 0) {
 		const sample = stray[0]!;
 		const tokenHint = BULK_DIRECTIVE_HEAD_RE.test(sample)
-			? `Per-id bulk only accepts the tokens @ours/@theirs/@base/@both/@union — one side per id, single line. `
+			? `Per-id bulk only accepts the tokens @ours/@theirs/@base/@both — one side per id, single line. `
 			: "";
 		throw new ToolError(
 			`Malformed \`conflict://*\` per-id block: ${stray.length} line(s) are not \`<id>: @side\` directives (first: \`${truncateDirectiveLine(sample)}\`). ` +

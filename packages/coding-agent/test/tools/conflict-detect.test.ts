@@ -15,7 +15,6 @@ import {
 	recoverConflictUriPrefix,
 	scanConflictLines,
 	spliceConflict,
-	unionLines,
 } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
@@ -262,7 +261,7 @@ describe("formatConflictSummary", () => {
 		const warning = formatConflictWarning(entries);
 		expect(summary).toContain('NOTICE: Bulk-resolve with `write({ path: "conflict://*", content })`');
 		expect(warning).toContain("NOTICE: Inspect a block by reading `conflict://<N>`");
-		const tokens = "`content` shorthand: a line that is exactly `@ours` / `@theirs` / `@base` / `@union` / `@both`";
+		const tokens = "`content` shorthand: a line that is exactly `@ours` / `@theirs` / `@base` / `@both`";
 		expect(summary).toContain(tokens);
 		expect(warning).toContain(tokens);
 	});
@@ -284,17 +283,33 @@ describe("classifyConflict", () => {
 	});
 });
 
-describe("unionLines", () => {
-	it("keeps every import once and inserts theirs-only lines in place", () => {
-		const ours = ["import a.Base", "import a.Main"];
-		const theirs = ["import a.Base", "import a.Topic"];
-		expect(unionLines(ours, theirs)).toEqual(["import a.Base", "import a.Main", "import a.Topic"]);
+describe("expandContentTokens: @union removed, @both keeps both sides in full", () => {
+	const block = entry([
+		"<<<<<<< HEAD",
+		"function a() {",
+		"  return 1;",
+		"}",
+		"=======",
+		"function b() {",
+		"  return 2;",
+		"}",
+		">>>>>>> feature",
+	]);
+
+	it("throws on @union instead of line-merging the sides", () => {
+		expect(() => expandContentTokens("@union", block)).toThrow(ToolError);
+		expect(() => expandContentTokens("@union", block)).toThrow(/was removed/);
 	});
 
-	it("unions a registry block: both sides' entries survive", () => {
-		const ours = ["[entries]", 'id = "main"'];
-		const theirs = ["[entries]", 'id = "topic"'];
-		expect(unionLines(ours, theirs)).toEqual(["[entries]", 'id = "main"', 'id = "topic"']);
+	it("@both keeps every line of both sides, including both closing braces", () => {
+		expect(expandContentTokens("@both", block).lines).toEqual([
+			"function a() {",
+			"  return 1;",
+			"}",
+			"function b() {",
+			"  return 2;",
+			"}",
+		]);
 	});
 });
 

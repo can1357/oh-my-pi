@@ -69,7 +69,7 @@ interface MergeTools {
 }
 
 /** Read/write tools of a session working in `root`; `activeRepoRoot` is the child checkout it selected, if any. */
-async function toolsFor(root: string, activeRepoRoot?: string) {
+async function toolsFor(root: string, activeRepoRoot?: string, settingsOverrides: Record<string, unknown> = {}) {
 	const session = {
 		cwd: root,
 		hasUI: false,
@@ -77,7 +77,7 @@ async function toolsFor(root: string, activeRepoRoot?: string) {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getActiveRepoRoot: () => activeRepoRoot,
-		settings: Settings.isolated(),
+		settings: Settings.isolated(settingsOverrides),
 	} as unknown as ToolSession;
 	const [readTool, writeTool] = await createTools(session, ["read", "write"]);
 	if (readTool?.name !== "read" || writeTool?.name !== "write") throw new Error("Missing read/write tools");
@@ -96,7 +96,10 @@ async function toolsFor(root: string, activeRepoRoot?: string) {
  * both add `both.txt`; a diff3 merge of `topic` into `main` conflicts on all
  * five paths without committing.
  */
-async function conflictedRepo(name = "repo"): Promise<{ root: string } & MergeTools> {
+async function conflictedRepo(
+	name = "repo",
+	settingsOverrides: Record<string, unknown> = {},
+): Promise<{ root: string } & MergeTools> {
 	const root = await initRepo(name);
 	await commitFiles(root, "base", {
 		"shared.txt": "a\nb\nc\n",
@@ -124,7 +127,7 @@ async function conflictedRepo(name = "repo"): Promise<{ root: string } & MergeTo
 		"src/deep/nested.txt": "main\n",
 	});
 	await runGit(root, "-c", "merge.conflictStyle=diff3", "merge", "--no-commit", "topic").catch(() => "");
-	return { root, ...(await toolsFor(root)) };
+	return { root, ...(await toolsFor(root, undefined, settingsOverrides)) };
 }
 
 describe("merge://", () => {
@@ -157,7 +160,7 @@ describe("merge://", () => {
 			"theirs vs base: +1 -0",
 			"theirs added lines missing from ours: 1",
 			"+import a.Topic",
-			"· additive (@union keeps both)",
+			"· additive",
 			"merge://imports.kt/base|ours|theirs",
 		]) {
 			expect(text).toContain(part);
@@ -201,17 +204,13 @@ describe("merge://", () => {
 		const { root, write } = await conflictedRepo();
 		const text = await write(
 			"merge://",
-			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union"].join("\n"),
+			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @ours", "*.toml: @ours"].join("\n"),
 		);
 		expect(text).toContain("Resolved 1 path(s): @theirs");
-		expect(text).toContain("Resolved 1 path(s): @ours");
-		expect(text).toContain("Resolved 2 path(s): @union");
+		expect(text).toContain("Resolved 3 path(s): @ours");
 		const imports = await Bun.file(path.join(root, "imports.kt")).text();
-		expect(imports).toBe("import a.Base\nimport a.Main\nimport a.Topic\n");
-		// Valid TOML: independent keys, not the same key twice.
-		expect(await Bun.file(path.join(root, "registry.toml")).text()).toBe(
-			'[entries]\nmain_id = "main"\ntopic_id = "topic"\n',
-		);
+		expect(imports).toBe("import a.Base\nimport a.Main\n");
+		expect(await Bun.file(path.join(root, "registry.toml")).text()).toBe('[entries]\nmain_id = "main"\n');
 		expect(await Bun.file(path.join(root, "both.txt")).text()).toBe("topic\n");
 		expect(await Bun.file(path.join(root, "gone.txt")).text()).toBe("new\n");
 		// The nested content path is untouched by those directives.
@@ -227,12 +226,12 @@ describe("merge://", () => {
 		expect(await runGit(root, "ls-files", "-s")).toBe(before);
 	});
 
-	it("stages the last conflict block and names the continue command", async () => {
-		const { root, read, write, session } = await conflictedRepo();
+	it("stages the last conflict block and names the continue command when auto-staging is on", async () => {
+		const { root, read, write, session } = await conflictedRepo("repo", { "git.merge.autoStage": true });
 		await read("merge://");
 		await write(
 			"merge://",
-			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union", "src/deep/nested.txt: @ours"].join(
+			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @ours", "*.toml: @ours", "src/deep/nested.txt: @ours"].join(
 				"\n",
 			),
 		);
@@ -245,6 +244,26 @@ describe("merge://", () => {
 		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("");
 	});
 
+	it("leaves the last resolved block unstaged by default", async () => {
+		const { root, read, write, session } = await conflictedRepo();
+		await read("merge://");
+		await write(
+			"merge://",
+			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @ours", "*.toml: @ours", "src/deep/nested.txt: @ours"].join(
+				"\n",
+			),
+		);
+		const entry = getConflictHistory(session)
+			.entries()
+			.find(block => block.absolutePath === path.join(root, "shared.txt"));
+		expect(entry).toBeDefined();
+		const text = await write(`conflict://${entry!.id}`, "a\nresolved\nc\n");
+		expect(text).toContain("Resolved but not staged: shared.txt");
+		expect(text).toContain("auto-staging is off");
+		expect(text).toContain("1 unmerged path(s) left in this merge.");
+		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("shared.txt");
+	});
+
 	it("reports leftover markers once every path is resolved", async () => {
 		const { root, read, write } = await conflictedRepo();
 		await write(
@@ -253,8 +272,8 @@ describe("merge://", () => {
 				"shared.txt: @ours",
 				"both.txt: @theirs",
 				"gone.txt: @ours",
-				"*.kt: @union",
-				"*.toml: @union",
+				"*.kt: @ours",
+				"*.toml: @ours",
 				"src/deep/nested.txt: @ours",
 			].join("\n"),
 		);
@@ -428,8 +447,8 @@ describe("merge:// unresolved paths it cannot address", () => {
 				"shared.txt: @ours",
 				"both.txt: @theirs",
 				"gone.txt: @ours",
-				"*.kt: @union",
-				"*.toml: @union",
+				"*.kt: @ours",
+				"*.toml: @ours",
 				"src/deep/nested.txt: @ours",
 			].join("\n"),
 		);

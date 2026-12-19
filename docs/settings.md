@@ -478,6 +478,14 @@ and repository lookups use the session cwd. Sessions started inside a checkout,
 subdirectory, or linked worktree keep normal git detection either way. An
 explicit `/review` with no target still lists child checkouts to pick from.
 
+## Staging merge resolutions
+
+Resolving the last conflict block of a file through `conflict://` writes leaves
+the file unstaged by default, so staging stays an explicit decision (`git add`,
+or a `merge://` directive, which resolves and stages the path it names). Set
+`git.merge.autoStage` (or turn on **Auto-Stage Merge Resolutions** in
+`/settings`) to stage automatically when a resolution empties a file's markers.
+
 ## Settings catalog
 
 The catalog below highlights common settings; it is not the complete schema. `omp config list` is the authoritative reference for every key, current value, type, and description. Defaults and enum values shown here come from the schema. Settings that accept an env or flag override are noted; those overrides are process-local and not persisted.

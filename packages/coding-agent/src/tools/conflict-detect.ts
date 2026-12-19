@@ -1,5 +1,4 @@
 import { type ConflictBlock, type ConflictEntry, type ConflictScope, describeKind } from "./conflict-region";
-import { diffLines } from "@oh-my-pi/pi-natives";
 /**
  * Detect and resolve unresolved git merge conflicts that surface in `read`
  * output.
@@ -703,10 +702,8 @@ function normalizeTrailingNewline(replacement: string): string {
  * - `@theirs`  → expands to the recorded `theirsLines` (in order).
  * - `@base`    → expands to `baseLines`; throws if no base section was
  *               recorded (i.e. the conflict was 2-way, not diff3).
- * - `@union`  → expands to ours and theirs merged line by line (lines
- *               common to both kept once); for import blocks and append-only
- *               registries, never for competing edits of the same lines.
- * - `@both`    → expands to `oursLines` then `theirsLines`.
+ * - `@both`    → expands to `oursLines` then `theirsLines` (git's `--union`
+ *               meaning: both sides in full, nothing deduplicated).
  *
  * One trailing newline ends the last line rather than adding an empty one.
  * The result keeps lines as a list, not joined text, because the two cases
@@ -744,8 +741,9 @@ export function expandContentTokens(content: string, entry: ConflictEntry): Conf
 				pushSection(entry.baseLines);
 				break;
 			case "@union":
-				pushSection(unionLines(entry.oursLines, entry.theirsLines));
-				break;
+				throw new ToolError(
+					`\`@union\` was removed: line-merging the sides can drop a closing line both sides share. Use \`@both\` to keep both sides in full, or write the combined text.`,
+				);
 			case "@both":
 				pushSection(entry.oursLines);
 				pushSection(entry.theirsLines);
@@ -783,21 +781,6 @@ function isSubsequence(needle: readonly string[], haystack: readonly string[]): 
 		if (at < needle.length && needle[at] === line) at++;
 	}
 	return at === needle.length;
-}
-
-/** Ours and theirs merged line by line: lines common to both sides are kept
- * once, ours-only lines stay in place, and theirs-only lines are inserted
- * where they sit in theirs. The solver for import blocks and append-only
- * registries; never for competing edits of the same lines. */
-export function unionLines(ours: readonly string[], theirs: readonly string[]): string[] {
-	if (ours.length === 0) return [...theirs];
-	if (theirs.length === 0) return [...ours];
-	const merged = diffLines(`${ours.join("\n")}\n`, `${theirs.join("\n")}\n`)
-		.map(change => change.value)
-		.join("");
-	const lines = merged.split("\n");
-	if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-	return lines;
 }
 
 const PREVIEW_SIDE_LINES = 6;
@@ -982,5 +965,5 @@ function appendBody(out: string[], section: readonly string[]): void {
 /** The class suffix a block's header or index row carries, if any. */
 function classSuffix(entry: ConflictEntry): string {
 	const cls = classifyConflict(entry);
-	return cls === "additive" ? "  · additive (@union keeps both)" : cls === "competing" ? "  · competing" : "";
+	return cls === "additive" ? "  · additive" : cls === "competing" ? "  · competing" : "";
 }

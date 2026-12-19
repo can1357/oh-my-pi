@@ -9,7 +9,7 @@
  * - `merge://<path>` — one path's kind, stages, and per-side changes.
  * - `merge://<path>/base|ours|theirs` — one stage's full content.
  * - `write merge://` — resolve whole paths (or globs) with directives
- *   (`<path>: @ours|@theirs|@delete|@worktree|@union`).
+ *   (`<path>: @ours|@theirs|@delete|@worktree`).
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -34,14 +34,8 @@ import {
 	type ResolveChoice,
 	type UnmergedKind,
 } from "../tools/conflict-region";
-import {
-	parseMergeDirectives,
-	type RegisteredPath,
-	registerUnmergedConflicts,
-	resolveWithUnion,
-} from "../tools/merge-conflicts";
+import { parseMergeDirectives, type RegisteredPath, registerUnmergedConflicts } from "../tools/merge-conflicts";
 import { ToolError } from "../tools/tool-errors";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { withRepoLock } from "../utils/repo-lock";
 import { resolveCwd } from "./forge-diff";
 import { decodeTargetPath } from "./git-protocol";
@@ -259,7 +253,7 @@ async function inventoryText(
 	const command = continueCommand(state.operation);
 	if (state.entries.length > 0) {
 		lines.push(
-			'Resolve blocks with `conflict://<N>` writes, whole paths with `write({ path: "merge://", content: "<path or glob>: @ours|@theirs|@delete|@worktree|@union" })`; when nothing remains run the continue command named below.',
+			'Resolve blocks with `conflict://<N>` writes, whole paths with `write({ path: "merge://", content: "<path or glob>: @ours|@theirs|@delete|@worktree" })`; when nothing remains run the continue command named below.',
 		);
 	}
 	const registered = session
@@ -339,8 +333,7 @@ async function pathDetailText(
 					const range =
 						block.startLine === block.endLine ? `L${block.startLine}` : `L${block.startLine}-${block.endLine}`;
 					const cls = classifyConflict(block);
-					const suffix =
-						cls === "additive" ? " · additive (@union keeps both)" : cls === "competing" ? " · competing" : "";
+					const suffix = cls === "additive" ? " · additive" : cls === "competing" ? " · competing" : "";
 					return `#${block.id} ${range}${suffix}`;
 				})
 				.join(", ")
@@ -658,24 +651,15 @@ export class MergeProtocolHandler implements ProtocolHandler {
 
 		const root = repo.info().repoRoot;
 		const failures: Array<{ path: string; reason: string }> = [];
-		const requests: Array<{ path: string; choice: Exclude<ResolveChoice, "union"> }> = [];
+		const requests: Array<{ path: string; choice: ResolveChoice }> = [];
 		await withRepoLock(
 			cwd,
 			async () => {
 				for (const directive of plan) {
-					if (directive.choice === "union" || directive.choice === "rerere") {
+					if (directive.choice === "rerere") {
 						const absolutePath = path.join(root, directive.path);
 						try {
-							if (directive.choice === "union") {
-								await resolveWithUnion(
-									session ?? ({ cwd } as ToolSession),
-									absolutePath,
-									formatPathRelativeToCwd(absolutePath, session?.cwd ?? cwd),
-									signal,
-								);
-							} else {
-								await resolveWithRerere(repo, absolutePath, directive.path, signal);
-							}
+							await resolveWithRerere(repo, absolutePath, directive.path, signal);
 							requests.push({ path: directive.path, choice: "worktree" });
 						} catch (error) {
 							failures.push({
