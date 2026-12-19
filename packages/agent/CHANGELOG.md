@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
+
 ## [19.8.3] - 2026-12-19
 
 ### Fixed

@@ -16,16 +16,31 @@ class "deepseek" {
 		}
 	}
 	// DeepSeek V4 ladders are model properties: the wire-exact low/high/max
-	// scale holds on every host (medium/xhigh fold into high). OpenRouter's
-	// non-Flash V4 route exposes only high, except the dated -0813 SKU.
+	// scale holds on every host, and medium/xhigh fold into high instead of
+	// clamping down (medium would otherwise run at low). The folds are
+	// aliases, so a host publishing its own medium/xhigh keeps them.
+	// OpenRouter's non-Flash V4 route exposes only high, except the dated
+	// -0813 SKU.
 	family "pro" {
 		thinking-efforts "low" "high" "max"
+		thinking-effort-aliases {
+			medium "high"
+			xhigh "high"
+		}
 	}
 	family "flash" {
 		thinking-efforts "low" "high" "max"
+		thinking-effort-aliases {
+			medium "high"
+			xhigh "high"
+		}
 	}
 	family "v4" {
 		thinking-efforts "low" "high" "max"
+		thinking-effort-aliases {
+			medium "high"
+			xhigh "high"
+		}
 	}
 	family "r1" {
 		thinking-efforts "high" "max"

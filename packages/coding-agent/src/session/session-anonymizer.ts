@@ -223,6 +223,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"forkTrigger",
 		"thinkingLevel",
 		"perCallThinkingLevel",
+		"parentEffortCeiling",
 		"configured",
 		"serviceTier",
 		"cacheRetention",
