@@ -2381,7 +2381,7 @@
 				},
 				"from": {
 					"type": "string",
-					"description": "Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`."
+					"description": "Id or label of the sending agent, shown to the model as the sender: any non-blank string."
 				}
 			},
 			"required": [

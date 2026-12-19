@@ -406,7 +406,7 @@ export type StreamingBehavior = "steer" | "followUp" | "aside";
 /** Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill. */
 export interface PromptSource {
 	kind: "agent";
-	/** Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`. */
+	/** Id or label of the sending agent, shown to the model as the sender: any non-blank string. */
 	from: string;
 }
 

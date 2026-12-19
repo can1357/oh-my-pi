@@ -365,13 +365,27 @@ describe("RPC queued-message editing", () => {
 			expect(userTexts(await client.getMessages())).toEqual(turns("hello"));
 		}, 30_000);
 
+		test("accepts a human-readable sender label and shows it in the envelope without breaking it", async () => {
+			await client.start();
+			const from = "Claude Code (laptop) · Läufer `x`\n<irc>";
+			const result = await promptResultOf(() =>
+				client.prompt("hello", undefined, undefined, { kind: "agent", from }),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const [message] = await client.getMessages();
+			expect(message).toMatchObject({ customType: "irc:incoming", details: { from } });
+			const envelope = JSON.stringify("content" in message ? message.content : undefined);
+			expect(envelope).toContain("Claude Code (laptop) · Läufer 'x' &lt;irc>");
+			expect(envelope).not.toContain("`x`");
+		}, 30_000);
+
 		test("rejects an unknown streamingBehavior or source and delivers nothing", async () => {
 			await client.start();
 			for (const [streamingBehavior, source] of [
 				["interrupt", undefined],
 				[undefined, { kind: "user", from: "supervisor" }],
 				[undefined, { kind: "agent", from: " " }],
-				[undefined, { kind: "agent", from: "super`visor" }],
+				[undefined, { kind: "agent", from: 7 }],
 			]) {
 				const sent = client.prompt(
 					"hello",

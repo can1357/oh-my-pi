@@ -54,7 +54,7 @@ export type RpcMessageUpdates = "full" | "delta";
  */
 export interface RpcPromptSource {
 	kind: "agent";
-	/** Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`. */
+	/** Id or label of the sending agent, shown to the model as the sender: any non-blank string. */
 	from: string;
 }
 
