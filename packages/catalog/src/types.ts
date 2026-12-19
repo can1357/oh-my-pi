@@ -1678,6 +1678,14 @@ export interface TimeBasedCost {
  */
 export type ModelPromptCache = Partial<Record<"short" | "long", number>>;
 
+/** A model's subscription draw rate: {@link Model.planRate}. */
+export interface ModelPlanRate {
+	/** Rate in force when no dated change applies. */
+	rate: number;
+	/** Dated changes, ascending: the latest at or before a time (Unix ms) is in force from `effectiveFrom`. */
+	changes?: readonly { effectiveFrom: number; rate: number }[];
+}
+
 /** Base token rates plus optional long-context and time-based pricing. */
 export interface ModelCost extends TokenCost {
 	longContext?: LongContextTokenCost;
@@ -1925,6 +1933,12 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * How fast the model draws a subscription's allowance relative to the plan's base rate (`2` draws it twice
+	 * as fast), for plans that meter models by a multiplier rather than a price. Display only: never part of
+	 * cost accounting.
+	 */
+	planRate?: ModelPlanRate;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */

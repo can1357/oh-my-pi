@@ -6623,5 +6623,7 @@ export interface ProviderConfigInput {
 		compactionModel?: string;
 		remoteCompaction?: RemoteCompactionConfig<Api>;
 		premiumMultiplier?: number;
+		/** Subscription draw rate shown beside the price ({@link Model.planRate}). */
+		planRate?: Model<Api>["planRate"];
 	}>;
 }

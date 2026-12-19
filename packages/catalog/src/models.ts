@@ -8,6 +8,7 @@ import type {
 	EffectiveTokenCost,
 	Model,
 	ModelCost,
+	ModelPlanRate,
 	ModelPricingStatus,
 	TimeBasedCost,
 	TokenCost,
@@ -148,6 +149,30 @@ export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingS
 export function getEffectiveTokenCost(cost: ModelCost, timestamp?: number): TokenCost {
 	// Only dated rate cards depend on the time: rows without any skip reading the clock.
 	return resolveTokenCost(cost, 0, cost.timeBased?.effectiveRates?.length ? (timestamp ?? Date.now()) : timestamp);
+}
+
+/** The plan rate in force at a time, and the next dated change to it. */
+export interface PlanRateAt {
+	rate: number;
+	/** The earliest later change that alters `rate`: the rate it sets and when (Unix ms). */
+	next?: { rate: number; at: number };
+}
+
+/**
+ * `model`'s {@link ModelPlanRate} at `timestamp` (Unix ms, default now): the latest dated change at or before
+ * it, else the base rate, with the next change that alters it. Undefined for a model without a plan rate.
+ */
+export function planRateAt(model: Pick<Model, "planRate">, timestamp?: number): PlanRateAt | undefined {
+	const planRate: ModelPlanRate | undefined = model.planRate;
+	if (planRate === undefined) return undefined;
+	const changes = planRate.changes ?? [];
+	// Only dated changes depend on the time: rows without any skip reading the clock.
+	if (changes.length === 0) return { rate: planRate.rate };
+	const at = timestamp ?? Date.now();
+	let rate = planRate.rate;
+	for (const change of changes) if (change.effectiveFrom <= at) rate = change.rate;
+	const next = changes.find(change => change.effectiveFrom > at && change.rate !== rate);
+	return next ? { rate, next: { rate: next.rate, at: next.effectiveFrom } } : { rate };
 }
 
 function resolveTokenCost(cost: ModelCost, promptInputTokens: number, timestamp: number | undefined): TokenCost {
