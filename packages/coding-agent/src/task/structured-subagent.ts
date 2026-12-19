@@ -69,7 +69,7 @@ import {
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
-import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
+import { MISSING_AGENT_ERROR, resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
 import type { AgentDefinition } from "./types";
 import type {
 	AgentProgress,
@@ -502,8 +502,12 @@ export async function resolveEffectiveSubagentPolicy(
 	await request.session.settings.reloadFromDisk({
 		includeParents: request.perCallModel !== undefined,
 	});
-	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
+	const spawnPolicy = resolveSpawnPolicy(
+		request.session.getSessionSpawns(),
+		cfgTaskDisabledAgents.get(request.session.settings),
+	);
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
+	if (!agentName) throw new StructuredSubagentError("preflight", MISSING_AGENT_ERROR);
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	assertPlanControlsAllowed(request, planMode);
 	const denial = spawnDenial(request.session, agentName, request.blockedAgent);
