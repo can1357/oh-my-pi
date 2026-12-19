@@ -23,6 +23,8 @@ const BLADE = [
 	"........#####",
 	".........#####",
 ];
+// Two clear rows between poses keep Chrome from sampling the next tip at fractional zoom.
+const ARROW_STRIDE = 26;
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 const FILL = ["#ffb46e", "#ff929c", "#ff7bef"];
 const HEAT = ["#ffbd71", "#ffa568", "#ff8d85", "#ff829d", "#ff78bd", "#ff79e6"];
@@ -40,7 +42,7 @@ function shade(u: number, v: number): string {
 /** Five poses, each with a one-pixel outline around an 18×22 face. The tip stays at (1, 1). */
 export function paintArrow(canvas: HTMLCanvasElement): void {
 	canvas.width = 20;
-	canvas.height = 24 * 5;
+	canvas.height = 24 + 4 * ARROW_STRIDE;
 	const ctx = canvas.getContext("2d");
 	if (!ctx) return;
 	for (let press = 0; press <= 4; press++) {
@@ -67,7 +69,7 @@ export function paintArrow(canvas: HTMLCanvasElement): void {
 			ctx.fillStyle = front + (0.5 - grain) * 8 >= 0 ? shade(u, v) : "#fffaf2";
 			ctx.fillRect(x + 1, y + 1, 1, 1);
 		}
-		ctx.translate(0, 24);
+		ctx.translate(0, ARROW_STRIDE);
 	}
 }
 
