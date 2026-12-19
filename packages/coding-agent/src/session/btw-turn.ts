@@ -116,5 +116,7 @@ export function runBtwTurn(
 		purpose: "btw",
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,
+		// A `/btw` question (TUI or RPC) is the person's explicit request.
+		origin: "outside",
 	});
 }

@@ -909,8 +909,8 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 		// Failure mode: a turn its own admission refused, worded as a context overflow, waits for the running handoff as
 		// a real overflow does, so it does not end until the handoff does, and a newer prompt during that wait skips the
-		// refused turn's own cleanup and `session_stop`.
-		it("ends a refused overflow-worded turn while the speculative handoff still runs", async () => {
+		// refused turn's own cleanup and `session_stop`. Nor may the handoff, a model call, go on after the refusal.
+		it("ends a refused overflow-worded turn before the speculative handoff settles, cancelling it", async () => {
 			const handoffResult = Promise.withResolvers<string>();
 			const { resume, trigger } = await startSpeculativeHandoff(() => handoffResult.promise);
 			const refused: AssistantMessage = {
@@ -919,11 +919,11 @@ describe("AgentSession auto-compaction progress guard", () => {
 				errorDispatchRefused: true,
 				timestamp: trigger.timestamp + 1,
 			};
-			let endedWhileHandoffRan = false;
+			let speculationAtEnd: string | undefined;
 			const ended = Promise.withResolvers<void>();
 			session.subscribe(event => {
 				if (event.type === "agent_end") {
-					endedWhileHandoffRan = session.compactionSpeculation === "running";
+					speculationAtEnd = session.compactionSpeculation;
 					ended.resolve();
 				}
 			});
@@ -932,7 +932,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 				await scheduler.yield();
 				session.agent.emitExternalEvent({ type: "agent_end", messages: [refused] });
 				await withTimeout(ended.promise, 2_000, "The refused turn did not end while the handoff ran");
-				expect(endedWhileHandoffRan).toBe(true);
+				expect(speculationAtEnd).toBe("idle");
 			} finally {
 				handoffResult.resolve(HANDOFF_DOC);
 			}

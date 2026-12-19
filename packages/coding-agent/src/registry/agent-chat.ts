@@ -24,11 +24,14 @@ export async function sendOperatorMessage<S extends OperatorPromptTarget>(
 		return "receiver";
 	}
 	const session = await options.lifecycle.ensureLive(id);
-	await (options.prompt ?? ((live, body) => live.prompt(body, { streamingBehavior: "steer" })))(session, text);
+	await (options.prompt ?? ((live, body) => live.prompt(body, { streamingBehavior: "steer", origin: "outside" })))(
+		session,
+		text,
+	);
 	return "session";
 }
 
 /** What the default operator prompt steers. */
 export interface OperatorPromptTarget {
-	prompt(text: string, options: { streamingBehavior: "steer" }): Promise<unknown>;
+	prompt(text: string, options: { streamingBehavior: "steer"; origin: "outside" }): Promise<unknown>;
 }

@@ -63,6 +63,9 @@ function onFirstYield(target: AgentSession, fn: () => Promise<void>): void {
 	});
 }
 
+/** Options of a call that stands for the person: their prompt, steer or follow-up. */
+const PERSON = { origin: "outside" } as const;
+
 /**
  * The first response stays open and claims a steer through live steering (like OpenAI Responses `response.steer`);
  * `finish` then ends it without recording the steer, else it stays open until aborted.
@@ -406,7 +409,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		expect(provider.calls).toHaveLength(1);
 		expect(target.getQueuedMessages()).toMatchObject({ steering: ["use tabs"], followUp: [], liveSteered: 0 });
 
-		await target.prompt("next");
+		await target.prompt("next", PERSON);
 		await target.waitForIdle();
 		expect(provider.calls).toHaveLength(2);
 		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
@@ -427,9 +430,9 @@ describe("AgentSession live steering a refused request touched", () => {
 		),
 	])("keeps a live steer %s queued for a later explicit request", async (_, first, refusal, text) => {
 		const { target, provider, opened } = admittedSession(first, { error: refusal });
-		const running = target.prompt("start");
+		const running = target.prompt("start", PERSON);
 		await opened;
-		await target.steer("use tabs");
+		await target.steer("use tabs", undefined, PERSON);
 		await running;
 
 		await expectRetainedUntilExplicitRequest(target, provider, text);
@@ -441,9 +444,9 @@ describe("AgentSession live steering a refused request touched", () => {
 		const { target, provider, opened } = admittedSession(refuseAfterClaim, {
 			error: new RangeError("publication withdrawn"),
 		});
-		await target.steer("first");
+		await target.steer("first", undefined, PERSON);
 		await opened;
-		await target.steer("use tabs");
+		await target.steer("use tabs", undefined, PERSON);
 
 		await expectRetainedUntilExplicitRequest(target, provider, "publication withdrawn");
 		expect(sentCount(provider.calls[1], "first")).toBe(1);
@@ -453,14 +456,14 @@ describe("AgentSession live steering a refused request touched", () => {
 		const { target, provider, opened } = admittedSession(refuseAfterClaim, {
 			error: new RangeError("publication withdrawn"),
 		});
-		const running = target.prompt("start");
+		const running = target.prompt("start", PERSON);
 		await opened;
-		await target.steer("use tabs");
+		await target.steer("use tabs", undefined, PERSON);
 		await running;
 		await target.waitForIdle();
 		expect(refusedTurns(target.agent.state.messages)).toHaveLength(1);
 
-		await target.followUp("unrelated");
+		await target.followUp("unrelated", undefined, PERSON);
 		await target.waitForIdle();
 		expect(sentCount(provider.calls.at(-1), "unrelated")).toBe(1);
 		expect(sentCount(provider.calls.at(-1), "use tabs")).toBe(1);
@@ -487,11 +490,11 @@ describe("AgentSession live steering a refused request touched", () => {
 			},
 			{ error: new RangeError("publication withdrawn") },
 		);
-		const running = target.prompt("start");
+		const running = target.prompt("start", PERSON);
 		await opened;
-		await target.steer("use tabs");
+		await target.steer("use tabs", undefined, PERSON);
 		await refused.promise;
-		await target.steer("also lint");
+		await target.steer("also lint", undefined, PERSON);
 		settle.resolve();
 		await running;
 		await target.waitForIdle();
@@ -617,11 +620,11 @@ describe("AgentSession live steering a refused request touched", () => {
 					streamSimple(provider, context, { ...options, beforeDispatch: admit }),
 			},
 		});
-		const running = target.prompt("start");
+		const running = target.prompt("start", PERSON);
 		await opened.promise;
-		await target.steer("use tabs");
+		await target.steer("use tabs", undefined, PERSON);
 		await accepted.promise;
-		await target.steer("also lint");
+		await target.steer("also lint", undefined, PERSON);
 		await running;
 		await target.waitForIdle();
 
@@ -631,7 +634,7 @@ describe("AgentSession live steering a refused request touched", () => {
 		expect(recordedSteers("use tabs")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject({ steering: ["also lint"], followUp: [], liveSteered: 0 });
 
-		await target.prompt("next");
+		await target.prompt("next", PERSON);
 		await target.waitForIdle();
 		expect(provider.calls).toHaveLength(2);
 		expect(sentCount(provider.calls[1], "also lint")).toBe(1);
@@ -684,9 +687,9 @@ describe("AgentSession queued preparation refused around an interrupt", () => {
 			refusing = false;
 			return refuse(onRefusal);
 		});
-		const running = target.prompt("start");
+		const running = target.prompt("start", PERSON);
 		await held.reached;
-		await target.followUp(QUEUED);
+		await target.followUp(QUEUED, undefined, PERSON);
 		refusing = true;
 		held.release();
 		return { target, calls: mock.calls, running };
@@ -720,7 +723,7 @@ describe("AgentSession queued preparation refused around an interrupt", () => {
 				errorMessage,
 			});
 			expect(target.getQueuedMessages()).toMatchObject({ followUp: [QUEUED] });
-			await target.prompt("next");
+			await target.prompt("next", PERSON);
 			await target.waitForIdle();
 			expect(deliveries(target, QUEUED)).toBe(1);
 		},
@@ -742,7 +745,7 @@ describe("AgentSession queued preparation refused around an interrupt", () => {
 		await target.waitForIdle();
 
 		expect(refusedTurns(target.agent.state.messages)).toEqual([]);
-		await target.prompt("next");
+		await target.prompt("next", PERSON);
 		await target.waitForIdle();
 		expect(deliveries(target, QUEUED)).toBe(1);
 	});
@@ -775,15 +778,15 @@ describe("AgentSession cohort release ownership", () => {
 						throw refusal;
 					},
 				);
-				await target.followUp(RETAINED);
+				await target.followUp(RETAINED, undefined, PERSON);
 				await settlement.reached;
 				// Agent claims streaming during its idle dequeue, before a run or provider call starts.
 				expect(runStarts).toBe(0);
-				if (releaseFirst) await target.followUp(EXPLICIT);
+				if (releaseFirst) await target.followUp(EXPLICIT, undefined, PERSON);
 				settlement.release();
 				await target.waitForIdle();
 				if (!releaseFirst) {
-					await target.followUp(EXPLICIT);
+					await target.followUp(EXPLICIT, undefined, PERSON);
 					await target.waitForIdle();
 				}
 
@@ -811,14 +814,14 @@ describe("AgentSession cohort release ownership", () => {
 						throw refusal;
 					},
 				);
-				await target.followUp(RETAINED);
+				await target.followUp(RETAINED, undefined, PERSON);
 				await settlement.reached;
 				expect(target.agent.state.isStreaming).toBe(false);
-				if (releaseFirst) await target.followUp(EXPLICIT);
+				if (releaseFirst) await target.followUp(EXPLICIT, undefined, PERSON);
 				settlement.release();
 				await target.waitForIdle();
 				if (!releaseFirst) {
-					await target.followUp(EXPLICIT);
+					await target.followUp(EXPLICIT, undefined, PERSON);
 					await target.waitForIdle();
 				}
 
@@ -846,7 +849,7 @@ describe("AgentSession cohort release ownership", () => {
 					throw refusal;
 				},
 			);
-			await target.followUp(RETAINED);
+			await target.followUp(RETAINED, undefined, PERSON);
 			await refusing.reached;
 			// A real interrupt of the pending dequeue holds follow-ups during the later IRC wake.
 			const interrupting = target.abort({ reason: USER_INTERRUPT_LABEL });
@@ -863,11 +866,11 @@ describe("AgentSession cohort release ownership", () => {
 			});
 			await wake.reached;
 			expect(target.agent.peekFollowUpQueue()).toEqual([]);
-			if (releaseFirst) await target.followUp(EXPLICIT);
+			if (releaseFirst) await target.followUp(EXPLICIT, undefined, PERSON);
 			wake.release();
 			await target.waitForIdle();
 			if (!releaseFirst) {
-				await target.followUp(EXPLICIT);
+				await target.followUp(EXPLICIT, undefined, PERSON);
 				await target.waitForIdle();
 			}
 
@@ -888,12 +891,12 @@ describe("AgentSession cohort release ownership", () => {
 			if (++attempts === 1) throw new Error("ordinary preparation failure");
 			return prepare(...args);
 		};
-		await target.followUp(RETAINED);
+		await target.followUp(RETAINED, undefined, PERSON);
 		await target.waitForIdle();
 		expect(attempts).toBe(1);
 		expect(mock.calls).toHaveLength(1);
 		expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
-		await target.followUp(EXPLICIT);
+		await target.followUp(EXPLICIT, undefined, PERSON);
 		await target.waitForIdle();
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(recordedUserMessages(target.messages, EXPLICIT)).toBe(1);
@@ -903,12 +906,12 @@ describe("AgentSession cohort release ownership", () => {
 	it.each([
 		{ label: "inside user-attributed", origin: "inside", attribution: "user", releases: false },
 		{ label: "outside agent-attributed", origin: "outside", attribution: "agent", releases: true },
-		{ label: "unflagged person", origin: undefined, attribution: "user", releases: true },
+		{ label: "person", origin: "outside", attribution: "user", releases: true },
 	] as const)("uses $label steer origin without changing attribution or user-message accounting", async row => {
 		const { session: target, mock } = createTestSession({ mock: { handler: { content: ["answered"] } } });
 		await target.prompt("seed");
 		refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
-		await target.followUp(RETAINED);
+		await target.followUp(RETAINED, undefined, PERSON);
 		await target.waitForIdle();
 		const before = target.getSessionStatsWithoutAiu().userMessages;
 		const instruction = "a new steering instruction";
@@ -931,7 +934,7 @@ describe("AgentSession cohort release ownership", () => {
 		expect(target.getSessionStatsWithoutAiu().userMessages).toBe(before + 1 + (row.releases ? 1 : 0));
 		expect(target.getQueuedMessages()).toMatchObject({ followUp: row.releases ? [] : [RETAINED] });
 
-		await target.followUp(EXPLICIT);
+		await target.followUp(EXPLICIT, undefined, PERSON);
 		await target.waitForIdle();
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(recordedUserMessages(target.messages, EXPLICIT)).toBe(1);
@@ -943,7 +946,7 @@ describe("AgentSession cohort release ownership", () => {
 		const { session: target } = createTestSession({ mock: { handler: { content: ["answered"] } } });
 		await target.prompt("seed");
 		refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
-		await target.followUp(RETAINED);
+		await target.followUp(RETAINED, undefined, PERSON);
 		await target.waitForIdle();
 		await target.followUp("automatic execution directive", undefined, { synthetic: true, attribution: "agent" });
 		await target.waitForIdle();
@@ -957,7 +960,7 @@ describe("AgentSession cohort release ownership", () => {
 			),
 		).toHaveLength(1);
 		expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
-		await target.followUp(EXPLICIT);
+		await target.followUp(EXPLICIT, undefined, PERSON);
 		await target.waitForIdle();
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -976,7 +979,7 @@ describe("AgentSession cohort release ownership", () => {
 			});
 			await target.prompt("seed");
 			refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
-			await target.followUp(RETAINED);
+			await target.followUp(RETAINED, undefined, PERSON);
 			await target.waitForIdle();
 			expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
 			const automatic = { synthetic: true, userInitiated: false, expandPromptTemplates: false } as const;
@@ -994,7 +997,7 @@ describe("AgentSession cohort release ownership", () => {
 			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(AUTOMATIC))).toBe(true);
 			expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
 			expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
-			await target.followUp(EXPLICIT);
+			await target.followUp(EXPLICIT, undefined, PERSON);
 			await target.waitForIdle();
 			expect([
 				recordedUserMessages(target.messages, RETAINED),
@@ -1015,7 +1018,7 @@ describe("AgentSession cohort release ownership", () => {
 			});
 			await target.prompt("seed");
 			refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
-			await target.followUp(RETAINED);
+			await target.followUp(RETAINED, undefined, PERSON);
 			await target.waitForIdle();
 			const explicit = { synthetic: true, userInitiated: true, attribution: "agent", origin: "outside" } as const;
 			if (route === "idle") {
@@ -1037,7 +1040,7 @@ describe("AgentSession cohort release ownership", () => {
 			expect(delivered[0]).toMatchObject({ attribution: "agent" });
 			expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 			expect(target.getQueuedMessages()).toMatchObject(EMPTY);
-			await target.followUp("next explicit request");
+			await target.followUp("next explicit request", undefined, PERSON);
 			await target.waitForIdle();
 			expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		},
@@ -1058,7 +1061,7 @@ describe("AgentSession cohort release ownership", () => {
 				throw refusal;
 			},
 		);
-		await target.followUp(RETAINED);
+		await target.followUp(RETAINED, undefined, PERSON);
 		try {
 			await settlement.reached;
 			await target.prompt(automatic, {
@@ -1072,7 +1075,7 @@ describe("AgentSession cohort release ownership", () => {
 			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(automatic))).toBe(true);
 			expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
 			expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
-			await target.followUp(EXPLICIT);
+			await target.followUp(EXPLICIT, undefined, PERSON);
 			await target.waitForIdle();
 			expect([
 				recordedUserMessages(target.messages, RETAINED),
@@ -1097,7 +1100,7 @@ describe("AgentSession cohort release ownership", () => {
 				});
 				await target.prompt("seed");
 				refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
-				await target.followUp(RETAINED);
+				await target.followUp(RETAINED, undefined, PERSON);
 				await target.waitForIdle();
 				const options = {
 					synthetic: true,
@@ -1125,7 +1128,7 @@ describe("AgentSession cohort release ownership", () => {
 				expect(delivered[0]).toMatchObject({ attribution: "agent" });
 				expect(target.getSessionStatsWithoutAiu().userMessages).toBe(route === "idle" ? 1 : 2);
 				expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
-				await target.followUp(EXPLICIT);
+				await target.followUp(EXPLICIT, undefined, PERSON);
 				await target.waitForIdle();
 				expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 				expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -1141,8 +1144,15 @@ describe("AgentSession cohort release ownership", () => {
 		"idle extension user message",
 		"streaming extension user message",
 	]) {
+		// Outside input through the extension send API starts a run of its own and releases nothing; through a
+		// prompt-family entry it is a person's request.
 		it.each([
-			{ label: "outside agent-written", origin: "outside", attribution: "agent", releases: true },
+			{
+				label: "outside agent-written",
+				origin: "outside",
+				attribution: "agent",
+				releases: route.endsWith("custom prompt"),
+			},
 			{ label: "unflagged user-attributed", origin: undefined, attribution: "user", releases: false },
 			{ label: "inside user-attributed", origin: "inside", attribution: "user", releases: false },
 		] as const)(
@@ -1158,7 +1168,7 @@ describe("AgentSession cohort release ownership", () => {
 				});
 				await target.prompt("seed");
 				refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
-				await target.steer(RETAINED);
+				await target.steer(RETAINED, undefined, PERSON);
 				await target.waitForIdle();
 				const message = { customType: "origin-seam-control", content: automatic, display: true, attribution };
 				let waking: Promise<boolean> | undefined;
@@ -1187,7 +1197,7 @@ describe("AgentSession cohort release ownership", () => {
 					expect(delivered).toHaveLength(1);
 					expect(delivered[0]).toMatchObject({ attribution });
 					expect(target.agent.hasQueuedMessages()).toBe(!releases);
-					await target.followUp(EXPLICIT);
+					await target.followUp(EXPLICIT, undefined, PERSON);
 					await target.waitForIdle();
 					expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 					expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -1203,14 +1213,14 @@ describe("AgentSession cohort release ownership", () => {
 		const { session: target } = createTestSession({ mock: { handler: { content: ["answered"] } } });
 		await target.prompt("seed");
 		refuseFirstPreparation(target.agent, new RangeError("old drain refused"));
-		await target.followUp(RETAINED);
+		await target.followUp(RETAINED, undefined, PERSON);
 		await target.waitForIdle();
 		expect(target.promoteQueuedMessage(RETAINED)).toBe(true);
 		await target.waitForIdle();
 
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
 		expect(target.getQueuedMessages()).toMatchObject({ steering: [RETAINED], followUp: [] });
-		await target.followUp(EXPLICIT);
+		await target.followUp(EXPLICIT, undefined, PERSON);
 		await target.waitForIdle();
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
@@ -1236,7 +1246,7 @@ describe("AgentSession cohort release ownership", () => {
 				throw refusal;
 			},
 		);
-		await target.followUp(RETAINED);
+		await target.followUp(RETAINED, undefined, PERSON);
 		await target.waitForIdle();
 		// This cohort belongs to the session's preflight hold, not Agent's withheld set.
 		expect(target.agent.hasDeliverableQueuedMessages()).toBe(true);
@@ -1253,7 +1263,7 @@ describe("AgentSession cohort release ownership", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(0);
 		expect(target.getQueuedMessages()).toMatchObject({ followUp: [RETAINED] });
-		await target.followUp(EXPLICIT);
+		await target.followUp(EXPLICIT, undefined, PERSON);
 		await target.waitForIdle();
 		expect(recordedUserMessages(target.messages, RETAINED)).toBe(1);
 		expect(recordedUserMessages(target.messages, EXPLICIT)).toBe(1);
@@ -1283,10 +1293,10 @@ describe("AgentSession cohort release ownership", () => {
 				else if (checks === 2) throw value;
 				return false;
 			});
-			await target.followUp(RETAINED);
+			await target.followUp(RETAINED, undefined, PERSON);
 			try {
 				await healthy.reached;
-				await target.followUp(EXPLICIT);
+				await target.followUp(EXPLICIT, undefined, PERSON);
 				// The scheduled preflight has not claimed Agent. An independent queued preflight
 				// installs a newer ordinary-error hold through the session's real error path.
 				await expect(target.agent.continue(undefined, { queuedOnly: true })).rejects.toBe(value);
@@ -1302,7 +1312,7 @@ describe("AgentSession cohort release ownership", () => {
 					],
 				}).toEqual({ queued: [RETAINED, EXPLICIT], delivered: [0, 0] });
 
-				await target.followUp("release newer hold");
+				await target.followUp("release newer hold", undefined, PERSON);
 				await target.waitForIdle();
 				expect([
 					recordedUserMessages(target.messages, RETAINED),
@@ -1333,10 +1343,10 @@ describe("AgentSession cohort release ownership", () => {
 				else if (checks === 2) throw value;
 				return false;
 			});
-			await target.followUp(RETAINED);
+			await target.followUp(RETAINED, undefined, PERSON);
 			try {
 				await healthy.reached;
-				await target.followUp(EXPLICIT);
+				await target.followUp(EXPLICIT, undefined, PERSON);
 				// An ordinary before-model error writes no queued hold: queued input remains deliverable.
 				await target.agent.prompt("independent request");
 				healthy.release();
@@ -1348,7 +1358,7 @@ describe("AgentSession cohort release ownership", () => {
 					recordedUserMessages(target.messages, EXPLICIT),
 				]).toEqual([1, 1]);
 				expect(target.getQueuedMessages()).toMatchObject(EMPTY);
-				await target.followUp("later explicit request");
+				await target.followUp("later explicit request", undefined, PERSON);
 				await target.waitForIdle();
 				expect([
 					recordedUserMessages(target.messages, RETAINED),
@@ -1375,7 +1385,7 @@ describe("AgentSession closure input release boundaries", () => {
 		});
 		await target.prompt("seed");
 		refuseFirstPreparation(target.agent, new RangeError("preparation refused"));
-		await target.followUp(retained);
+		await target.followUp(retained, undefined, PERSON);
 		await target.waitForIdle();
 		const waking = target.sendCustomMessage(
 			{ customType: "closure-wake", content: "unrelated wake", display: false },
@@ -1400,13 +1410,13 @@ describe("AgentSession closure input release boundaries", () => {
 		}
 	});
 
-	// An ordinary unflagged prompt is a person's request whatever its delivery, so its aside releases; unflagged custom
-	// and extension input is automatic and releases nothing.
+	// Through a prompt-family entry outside input is a person's request, so its aside releases; through the extension
+	// send API it starts its own delivery and releases nothing. Unflagged input is automatic and releases nothing.
 	for (const route of ["prompt", "custom prompt", "extension user send"] as const) {
 		it.each([
-			{ label: "outside", origin: "outside", releases: true },
+			{ label: "outside", origin: "outside", releases: route !== "extension user send" },
 			{ label: "inside", origin: "inside", releases: false },
-			{ label: "unflagged", origin: undefined, releases: route === "prompt" },
+			{ label: "unflagged", origin: undefined, releases: false },
 		] as const)(
 			`uses $label origin for a streaming ${route} aside without granting other inputs authority`,
 			async row => {
@@ -1418,7 +1428,7 @@ describe("AgentSession closure input release boundaries", () => {
 				});
 				await target.prompt("seed");
 				refuseFirstPreparation(target.agent, new RangeError("preparation refused"));
-				await target.followUp(retained);
+				await target.followUp(retained, undefined, PERSON);
 				await target.waitForIdle();
 				const waking = target.sendCustomMessage(
 					{ customType: "closure-wake", content: "unrelated wake", display: false },
@@ -1460,19 +1470,19 @@ describe("AgentSession closure input release boundaries", () => {
 		);
 	}
 
-	// Failure mode: aside delivery takes away an ordinary unflagged prompt's release when the prompt runs idle, where
-	// it starts an ordinary turn, so the person's prompt no longer delivers the input a refusal withheld.
-	it("keeps the ordinary release for an unflagged idle prompt that names aside delivery", async () => {
+	// Failure mode: aside delivery takes away a person's prompt's release when the prompt runs idle, where it starts an
+	// ordinary turn, so the person's prompt no longer delivers the input a refusal withheld.
+	it("keeps the release for a person's idle prompt that names aside delivery", async () => {
 		const { session: target, mock } = createTestSession({
 			mock: { handler: { content: ["answered"] } },
 			agent: { convertToLlm },
 		});
 		await target.prompt("seed");
 		refuseFirstPreparation(target.agent, new RangeError("preparation refused"));
-		await target.followUp(retained);
+		await target.followUp(retained, undefined, PERSON);
 		await target.waitForIdle();
 		const request = "closure idle aside request";
-		await target.prompt(request, { streamingBehavior: "aside" });
+		await target.prompt(request, { ...PERSON, streamingBehavior: "aside" });
 		await target.waitForIdle();
 
 		expect(
@@ -1487,7 +1497,7 @@ describe("AgentSession closure input release boundaries", () => {
 
 	it.each([
 		{ label: "inside ordinary", custom: false, origin: "inside", releases: false },
-		{ label: "unflagged person", custom: false, origin: undefined, releases: true },
+		{ label: "person", custom: false, origin: "outside", releases: true },
 		{ label: "inside custom", custom: true, origin: "inside", releases: false },
 		{ label: "unflagged custom", custom: true, origin: undefined, releases: false },
 		{ label: "outside custom", custom: true, origin: "outside", releases: true },
@@ -1498,7 +1508,7 @@ describe("AgentSession closure input release boundaries", () => {
 		});
 		await target.prompt("seed");
 		refuseFirstPreparation(target.agent, new RangeError("preparation refused"));
-		await target.followUp(retained);
+		await target.followUp(retained, undefined, PERSON);
 		await target.waitForIdle();
 		const leading = "closure batch leading input";
 		const next = "closure batch next input";

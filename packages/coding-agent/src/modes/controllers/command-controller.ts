@@ -55,6 +55,7 @@ import { announceSessionMove, isEmptySession } from "../../session/session-move-
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
+import type { InputOrigin } from "../../session/agent-session-types";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import {
@@ -2193,14 +2194,19 @@ export class CommandController {
 		// plan-approval turn it aborted.
 		if (options?.internalGuidance) {
 			return this.executeCompaction(
-				{ internalGuidance: options.internalGuidance, suppressContinuation: true, ...(mode ? { mode } : {}) },
+				{
+					internalGuidance: options.internalGuidance,
+					suppressContinuation: true,
+					origin: "outside",
+					...(mode ? { mode } : {}),
+				},
 				false,
 				beforeFlush,
 				mode,
 				options.readerModel,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel, "outside");
 	}
 
 	/**
@@ -2320,13 +2326,20 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
 		readerModel?: Model,
+		/** `"outside"` for the person's `/compact` (see {@link CompactOptions.origin}). */
+		origin?: InputOrigin,
 	): Promise<CompactionOutcome> {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
 		const options =
-			baseOptions || effectiveMode || readerModel
-				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
+			baseOptions || effectiveMode || readerModel || origin
+				? {
+						...baseOptions,
+						mode: effectiveMode,
+						readerModel: readerModel ?? baseOptions?.readerModel,
+						...(origin ? { origin } : {}),
+					}
 				: undefined;
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;

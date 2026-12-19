@@ -1264,7 +1264,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const fence = markdownFenceFor(command);
 		const text = `Re-run background job ${id} in the background, unchanged (it failed):\n${fence}sh\n${command}\n${fence}`;
-		const send = this.session.isStreaming ? this.session.followUp(text) : this.session.prompt(text);
+		const send = this.session.isStreaming
+			? this.session.followUp(text, undefined, { origin: "outside" })
+			: this.session.prompt(text, { origin: "outside" });
 		Promise.resolve(send).catch((error: unknown) =>
 			this.showError(error instanceof Error ? error.message : String(error)),
 		);
@@ -5495,7 +5497,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#submitViaWaiter(text: string, input: ModePromptInput | undefined): boolean {
 		if (!this.onInputCallback) return false;
-		this.onInputCallback(this.startPendingSubmission({ text, ...input }, { preserveDraft: true }));
+		this.onInputCallback(this.startPendingSubmission({ text, ...input, origin: "outside" }, { preserveDraft: true }));
 		return true;
 	}
 
@@ -5508,6 +5510,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
 					...(input?.richText ? { richText: input.richText } : {}),
+					origin: "outside",
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
 		);
@@ -5882,7 +5885,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#enterGoalMode({ objective, silent: true });
 		if (!this.goalModeEnabled) return;
 		this.#resetGoalContinuationSuppression();
-		await this.session.prompt(objective, { streamingBehavior: "steer" });
+		await this.session.prompt(objective, { streamingBehavior: "steer", origin: "outside" });
 	}
 
 	/** End the `working` hold of `init({ startupRun })` once the command-line prompts are dispatched. */

@@ -39,7 +39,7 @@ function fakeJudge(verdicts: Record<string, number>, gate?: Promise<void>) {
 /** `content` field of a judged `{ output, content }` state. */
 const sentContent = (request: JudgmentRequest) => (request.state as { content: string }).content;
 
-function setup(rules: Rule[], judge: Judge) {
+function setup(rules: Rule[], judge: Judge, latestRunRefused = () => false) {
 	const manager = new TtsrManager({
 		enabled: true,
 		contextMode: "discard",
@@ -58,7 +58,7 @@ function setup(rules: Rule[], judge: Judge) {
 		emitSessionEvent: async () => {},
 		schedulePostPromptTask: vi.fn(),
 		scheduleAgentContinue: vi.fn(),
-		latestRunRefused: () => false,
+		latestRunRefused,
 		promptGeneration: () => 0,
 		ruleJudge: () => judge,
 		deliverRuleWarning: async (content: string, rules: string[]) => void warnings.push({ content, rules }),
@@ -143,6 +143,27 @@ describe("TTSR judged rules", () => {
 
 		expect(requests).toHaveLength(1);
 		expect(warnings).toHaveLength(0);
+	});
+
+	// Failure mode: a judge request is a model call; it starts for output of a run whose last request was refused.
+	it("asks the judge nothing while the run that ended last stands refused", async () => {
+		const { judge, requests } = fakeJudge({ [PROMISES_TESTS]: 1 });
+		let refused = true;
+		const { coordinator, warnings } = setup(
+			[judgedRule("honest-tests", { question: PROMISES_TESTS, scope: ["text"] })],
+			judge,
+			() => refused,
+		);
+
+		coordinator.onAssistantMessageEnd(assistant([{ type: "text", text: "All tests pass." }]));
+		await coordinator.settleJudgments();
+		expect(requests).toHaveLength(0);
+		expect(warnings).toHaveLength(0);
+
+		refused = false;
+		coordinator.onAssistantMessageEnd(assistant([{ type: "text", text: "All tests pass." }]));
+		await coordinator.settleJudgments();
+		expect(requests).toHaveLength(1);
 	});
 
 	it("sends as much output as fits Jev's state budget, measured in Jev tokens", async () => {

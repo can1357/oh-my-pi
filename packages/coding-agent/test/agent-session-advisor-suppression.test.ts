@@ -741,7 +741,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			});
 			await session.prompt("seed");
 			refuseFirstPreparation(session.agent, new RangeError("steering preparation refused"));
-			await session.steer(retained);
+			await session.steer(retained, undefined, { origin: "outside" });
 			await session.waitForIdle();
 			expect(session.agent.hasDeliverableQueuedMessages()).toBe(false);
 			const waking = session.sendCustomMessage(
@@ -804,7 +804,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			expect(session.agent.hasQueuedMessages()).toBe(true);
 			expect(session.agent.hasDeliverableQueuedMessages()).toBe(false);
 			session.setAdvisorEnabled(false);
-			await session.followUp("explicit release");
+			await session.followUp("explicit release", undefined, { origin: "outside" });
 			await session.waitForIdle();
 			expect(recordedUserMessages(session.messages, retained)).toBe(1);
 			expect(customMessages(session, ADVISOR_TYPE)).toHaveLength(1);
@@ -822,7 +822,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		});
 		await session.prompt("seed");
 		refuseFirstPreparation(session.agent, new RangeError("preparation refused"));
-		await session.followUp(retained);
+		await session.followUp(retained, undefined, { origin: "outside" });
 		await session.waitForIdle();
 		await session.withQueueDrainPaused(async () => {
 			if (eligible)
@@ -840,7 +840,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls).toHaveLength(eligible ? 1 : 2);
 		expect(recordedUserMessages(session.messages, retained)).toBe(0);
 		expect(customMessages(session, BACKGROUND_TYPE)).toHaveLength(1);
-		await session.followUp("explicit release");
+		await session.followUp("explicit release", undefined, { origin: "outside" });
 		await session.waitForIdle();
 		expect(recordedUserMessages(session.messages, retained)).toBe(1);
 		if (eligible) expect(recordedUserMessages(session.messages, "eligible idle input")).toBe(1);
@@ -858,7 +858,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		});
 		await session.prompt("seed");
 		refuseFirstPreparation(session.agent, new RangeError("preparation refused"));
-		await session.followUp(retained);
+		await session.followUp(retained, undefined, { origin: "outside" });
 		await session.waitForIdle();
 		await session.withQueueDrainPaused(async () => {
 			if (eligible)
@@ -879,9 +879,57 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(recordedUserMessages(session.messages, retained)).toBe(0);
 		if (eligible) expect(recordedUserMessages(session.messages, "eligible advisor input")).toBe(1);
 		session.setAdvisorEnabled(false);
-		await session.followUp("explicit release");
+		await session.followUp("explicit release", undefined, { origin: "outside" });
 		await session.waitForIdle();
 		expect(recordedUserMessages(session.messages, retained)).toBe(1);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	// Failure mode: an advisor review is a model call; the advisor reviews the work of a run whose next request was
+	// refused, after the refusal, although nobody asked for another request.
+	it("starts no advisor review while the primary's last run stands refused, until the next explicit request", async () => {
+		const noopTool: AgentTool = {
+			name: "noop",
+			label: "Noop",
+			description: "Does nothing",
+			parameters: type({}),
+			execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+		};
+		const { session, mock, advisorMock } = await createSession({
+			mock: {
+				responses: [
+					{ content: [{ type: "toolCall", id: "call_noop", name: "noop", arguments: {} }], stopReason: "toolUse" },
+					{ content: ["answered after the refusal"], stopReason: "stop" },
+				],
+			},
+			advisor: {
+				responses: [{ content: [adviseCall("Review of the tool call", "nit")] }],
+				handler: () => SILENT,
+			},
+			tools: [noopTool],
+			settings: { "advisor.syncBacklog": "off", "advisor.immuneTurns": 0 },
+		});
+		let modelCalls = 0;
+		session.agent.addBeforeModelCallHook(async (_signal, _context, onRefusal) => {
+			// The run's request after its tool call is refused.
+			if (++modelCalls !== 2) return;
+			const refusal = new RangeError("refused before the request");
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+
+		await session.prompt("first request", { origin: "outside" });
+		await session.waitForIdle();
+		await session.waitForAdvisorCatchup(500);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", errorDispatchRefused: true });
+		expect(mock.calls).toHaveLength(1);
+		expect(advisorMock?.calls).toHaveLength(0);
+
+		await session.prompt("next request", { origin: "outside" });
+		await session.waitForIdle();
+		await session.waitForAdvisorCatchup(1000);
+		expect(mock.calls).toHaveLength(2);
+		expect(advisorMock?.calls.length).toBeGreaterThan(0);
 	});
 });

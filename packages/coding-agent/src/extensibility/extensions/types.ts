@@ -630,11 +630,11 @@ export interface CompactOptions {
 	 */
 	readerModel?: Model;
 	/**
-	 * Internal: every host binding of an extension's `ctx.compact()` sets it (`extensionCompactOptions`), carrying the
-	 * instructions a string call gave. After a refused run the session skips a compaction marked this way unless a command
-	 * the user ran asks for it while its handler runs. Explicit callers (`/compact`, RPC) leave it unset.
+	 * Internal: `"outside"` marks an explicit host request (`/compact`, RPC compact or handoff). After a refused run the
+	 * session runs no other compaction, unless a command the user ran asks for it while its handler runs. Every host
+	 * binding of an extension's `ctx.compact()` drops it.
 	 */
-	extensionRequest?: { instructions?: string };
+	origin?: InputOrigin;
 }
 
 /**

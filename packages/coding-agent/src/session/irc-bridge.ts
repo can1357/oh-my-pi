@@ -39,9 +39,11 @@ export class IrcBridge {
 	 *  they inject at the next step boundary like any record but never cut a `wait` short.
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
-	/** Asides the agent or an extension queued on its own (not explicit, not a running user command's): after a
-	 *  refused run they wait for the next explicit request instead of waking a turn. */
-	readonly #automaticAsides = new WeakSet<AgentMessage>();
+	/**
+	 * The session's queued input that carries authority after a refused run, recorded where it is queued. An IRC
+	 * message is outside input and carries it; the session records the rest.
+	 */
+	readonly authorizedInput = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -187,15 +189,14 @@ export class IrcBridge {
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
 	 *  session transition, and extension `deliverAs: "aside"` sends. */
-	queueAside(records: AgentMessage[], options?: { automatic?: boolean }): void {
+	queueAside(records: AgentMessage[]): void {
 		this.#asides.push(...records);
-		if (options?.automatic) for (const record of records) this.#automaticAsides.add(record);
 	}
 
-	/** Takes the queued asides marked `automatic` by {@link queueAside}, in queue order. */
-	takeAutomaticAsides(): AgentMessage[] {
-		const taken = this.#asides.filter(record => this.#automaticAsides.has(record));
-		if (taken.length > 0) this.#asides = this.#asides.filter(record => !this.#automaticAsides.has(record));
+	/** Takes the queued asides without authority ({@link authorizedInput}), in queue order. */
+	takeUnauthorizedAsides(): AgentMessage[] {
+		const taken = this.#asides.filter(record => !this.authorizedInput.has(record));
+		if (taken.length > 0) this.#asides = this.#asides.filter(record => this.authorizedInput.has(record));
 		return taken;
 	}
 
@@ -312,6 +313,7 @@ export class IrcBridge {
 			timestamp: msg.ts,
 		};
 		if (peerMessage) this.#peerMessages.add(record);
+		this.authorizedInput.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (fromParent && !peerMessage) {
@@ -324,6 +326,7 @@ export class IrcBridge {
 					steering: true,
 				};
 				this.#parentSteers.add(steer);
+				this.authorizedInput.add(steer);
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);

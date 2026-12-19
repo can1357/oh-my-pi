@@ -42,7 +42,14 @@ describe("InputController escape behavior", () => {
 		await t.submit("hello");
 
 		expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
-			{ text: "hello", richText: ["hello"], images: undefined, imageLinks: undefined, streamingBehavior: "steer" },
+			{
+				text: "hello",
+				richText: ["hello"],
+				images: undefined,
+				imageLinks: undefined,
+				streamingBehavior: "steer",
+				origin: "outside",
+			},
 			{ clearEditor: false },
 		);
 		expect(t.onInput).toHaveBeenCalledWith(t.fn.startPendingSubmission.mock.results[0]?.value);
@@ -169,7 +176,11 @@ describe("InputController escape behavior", () => {
 			const t = withCommands([sitrep], { session: { extensionRunner } });
 			await t.submit("/sitrep");
 			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", { images: undefined, richText: ["/sitrep"] });
+			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", {
+				images: undefined,
+				richText: ["/sitrep"],
+				origin: "outside",
+			});
 		});
 
 		it("answers Enter and Ctrl+Enter side commands during compaction instead of queueing them", async () => {

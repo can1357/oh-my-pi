@@ -989,7 +989,7 @@ describe("advisor memory context", () => {
 			// The refused turn's installed prompt is still the override exactly as the extension returned it.
 			if (!installed) throw new Error("Expected the extension to install its override");
 			expect(advised.agent.state.systemPrompt).toEqual(installed);
-			await advised.prompt("Recover without an override.");
+			await advised.prompt("Recover without an override.", { origin: "outside" });
 			expect(requests).toHaveLength(1);
 			expect(requests[0]).not.toContain("CLEARED-OVERRIDE-MEMORY");
 			expect(requests[0]).not.toContain("KEEP-OVERRIDE");
@@ -1057,7 +1057,7 @@ describe("advisor memory context", () => {
 				expect(await consume()).toBe(false);
 				expect(requests).toHaveLength(0);
 				const recorded = JSON.stringify(advised.agent.state.messages).split("Wake after clear.").length;
-				await advised.prompt("Next request.");
+				await advised.prompt("Next request.", { origin: "outside" });
 				// The refused wake stays in the transcript; the held one rides the next request, once.
 				expect(requests.at(-1)?.split("Wake after clear.")).toHaveLength(recorded + 1);
 			} else {
@@ -1101,7 +1101,7 @@ describe("advisor memory context", () => {
 		expect(advised.messages.filter(isMemoryRefusal)).toHaveLength(1);
 		expect(advised.agent.hasQueuedMessages()).toBe(true);
 		repair.failing = false;
-		await advised.followUp("Resume after publication.");
+		await advised.followUp("Resume after publication.", undefined, { origin: "outside" });
 		await advised.waitForIdle();
 		const delivered = requests.slice(1);
 		expect(delivered.length).toBeGreaterThan(0);
@@ -1146,7 +1146,7 @@ describe("advisor memory context", () => {
 			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
 			if (lane === "tool loop") expect(advised.messages.some(message => message.role === "toolResult")).toBe(true);
 			repair.failing = false;
-			await advised.prompt("After publication.");
+			await advised.prompt("After publication.", { origin: "outside" });
 			expect(requests).toHaveLength(2);
 			expect(requests[1]).not.toContain("CLEARED-LOOP-MEMORY");
 		},
@@ -1194,7 +1194,7 @@ describe("advisor memory context", () => {
 			expect(repair.refused).toBe(1);
 			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
 			// The explicit next request sends with repaired memory, not as the hook's continuation of the refused one.
-			await advised.prompt("After publication.");
+			await advised.prompt("After publication.", { origin: "outside" });
 			await advised.waitForIdle();
 			expect(requests[1]).not.toContain("CLEARED-STOP-HOOK-MEMORY");
 			expect(requests[1]).not.toContain(continuation);
@@ -1304,7 +1304,7 @@ describe("advisor memory context", () => {
 			expect(advised.model?.id).toBe(served);
 			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
 			repair.failing = false;
-			await advised.prompt("After publication.");
+			await advised.prompt("After publication.", { origin: "outside" });
 			expect(requests).toHaveLength(2);
 			expect(requests[1]).not.toContain("CLEARED-REFUSED-TURN-MEMORY");
 			expect(advised.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
@@ -1369,7 +1369,7 @@ describe("advisor memory context", () => {
 			expect(advised.model?.id).toBe(served);
 			expect(refused).toMatchObject({ role: "assistant", stopReason: "error", errorDispatchRefused: true });
 			expect(isMemoryRefusal(refused)).toBe(text === "as written");
-			await advised.prompt("After publication.");
+			await advised.prompt("After publication.", { origin: "outside" });
 			await advised.waitForIdle();
 			expect(requests).toHaveLength(2);
 			expect(requests[1]).not.toContain("CLEARED-HOOK-REFUSAL-MEMORY");
@@ -1412,7 +1412,7 @@ describe("advisor memory context", () => {
 			stopReason: "error",
 			errorDispatchRefused: true,
 		});
-		await advised.prompt("After publication.");
+		await advised.prompt("After publication.", { origin: "outside" });
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).not.toContain("CLEARED-CAPTURE-MEMORY");
 		expect(requests[0]).toContain("Refused at its request capture.");
@@ -1540,6 +1540,7 @@ describe("advisor memory context", () => {
 				if (event.type === "agent_end") ended.resolve();
 			});
 			const deliveryType = "memory-refusal-background-result";
+			// A background job's result: outside input, which starts a turn of its own after a refused run.
 			advised.yieldQueue.register<string>(deliveryType, {
 				build: entries => ({
 					role: "custom",
@@ -1549,6 +1550,7 @@ describe("advisor memory context", () => {
 					attribution: "agent",
 					timestamp: Date.now(),
 				}),
+				outside: true,
 			});
 			let delivery = 0;
 			const refusedDelivery = "Delivered while memory was stale.";
@@ -1727,7 +1729,9 @@ describe("advisor memory context", () => {
 			const { session: advised } = await startAdvised("local", { inMemory: true, extensions: [payloadHook] });
 			advised.setAdvisorEnabled(false);
 			const send = (text: string) =>
-				lane === "primary" ? advised.prompt(text) : advised.runEphemeralTurn({ promptText: text, tools: false });
+				lane === "primary"
+					? advised.prompt(text, { origin: "outside" })
+					: advised.runEphemeralTurn({ promptText: text, tools: false });
 			clearDuringPayload = () => localBackend.clear(tempDir.path(), tempDir.path(), advised);
 			const outcome = await send("Built before the clear.").then(
 				() => undefined,
@@ -1766,6 +1770,49 @@ describe("advisor memory context", () => {
 		expect(advised.cacheWarmingStatus?.state).toBe("scheduled");
 		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
 		expect(advised.cacheWarmingStatus?.state).toBe("inactive");
+	});
+
+	// Failure mode: the prompt-cache warmer keeps the replay of a request the run answered scheduled after the run's next
+	// request was refused, so the replay, a model call, fires although no request followed the refusal.
+	it("stops warming the cache once a run ends refused", async () => {
+		tempDir = TempDir.createSync("pi-memory-cache-warmer-refused-");
+		const live: { session?: AgentSession } = {};
+		let answered = 0;
+		captureMemoryRequests({
+			respond: async () => {
+				// The person queues a follow-up while the first request is answered, so the run sends a second request.
+				if (++answered === 1) await live.session?.followUp("Continue with this.", undefined, { origin: "outside" });
+				return { content: ["Cached answer."], usage: { input: 10, cacheRead: 0, cacheWrite: 4_096 } };
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "WARMED-MEMORY");
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: {
+				"providers.cacheWarming": "idle",
+			},
+		});
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		advised.setThinkingLevel(ThinkingLevel.Off);
+		let modelCalls = 0;
+		let warmingAtRefusal: string | undefined;
+		advised.agent.addBeforeModelCallHook(async (_signal, _context, onRefusal) => {
+			if (++modelCalls !== 2) return;
+			warmingAtRefusal = advised.cacheWarmingStatus?.state;
+			const refusal = new RangeError("refused before the request");
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+
+		await advised.prompt("Warm this prompt.", { origin: "outside" });
+		await advised.waitForIdle();
+
+		expect(warmingAtRefusal).toBe("scheduled");
+		expect(advised.messages.at(-1)).toMatchObject({ role: "assistant", errorDispatchRefused: true });
+		// Stopped by the refusal, not later by the idle warming decision (which here lacks cache economics).
+		expect(advised.cacheWarmingStatus).toMatchObject({ state: "inactive", reason: "agent run refused" });
 	});
 
 	it.each([

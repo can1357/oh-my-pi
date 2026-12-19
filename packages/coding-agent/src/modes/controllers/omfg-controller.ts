@@ -172,6 +172,7 @@ export class OmfgController {
 					}
 				},
 				signal: request.abortController.signal,
+				origin: "outside",
 			});
 			if (this.#shouldStop(request)) return undefined;
 

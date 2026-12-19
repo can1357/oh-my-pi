@@ -663,6 +663,8 @@ export class TtsrCoordinator {
 		if (!manager) return;
 		const candidates = await manager.judgedCandidates(output.content, output.context);
 		if (candidates.length === 0) return;
+		// A judge request is a model call: none starts while the run that ended last stands refused.
+		if (this.#host.latestRunRefused()) return;
 		const judge = this.#host.ruleJudge();
 		if (!judge) return;
 		const flagged = await judgeRules(judge, output, candidates);

@@ -639,7 +639,7 @@ export class InputController {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, richText }),
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, richText, origin: "outside" }),
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			onForwarded(forwarded);
@@ -1845,7 +1845,7 @@ export class InputController {
 			if (this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text, richText);
 				try {
-					await this.ctx.session.prompt(text, { images: inputImages, richText });
+					await this.ctx.session.prompt(text, { images: inputImages, richText, origin: "outside" });
 				} catch (error) {
 					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
 				}
@@ -1892,7 +1892,7 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{ text, richText, images, imageLinks: inputImageLinks, streamingBehavior: "steer" },
+					{ text, richText, images, imageLinks: inputImageLinks, streamingBehavior: "steer", origin: "outside" },
 					{ clearEditor: false },
 				);
 				this.ctx.onInputCallback(submission);
@@ -2608,6 +2608,7 @@ export class InputController {
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
+							origin: "outside",
 						}),
 					);
 				} else {
@@ -2620,6 +2621,7 @@ export class InputController {
 									richText: first!.richText,
 									streamingBehavior: "followUp",
 									followUps,
+									origin: "outside",
 								}),
 							{ imageCount: first!.images?.length ?? 0, richText: first!.richText },
 						);
@@ -2636,7 +2638,7 @@ export class InputController {
 				const item = messages[queuedCount]!;
 				await this.ctx.withLocalSubmission(
 					item.text,
-					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText }),
+					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText, origin: "outside" }),
 					{
 						imageCount: item.images?.length ?? 0,
 						richText: item.richText,
@@ -2814,7 +2816,12 @@ export class InputController {
 				await this.ctx.withLocalSubmission(
 					text,
 					() => {
-						const pending = this.ctx.session.prompt(text, { streamingBehavior: "followUp", images, richText });
+						const pending = this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							richText,
+							origin: "outside",
+						});
 						admitted();
 						return pending;
 					},
@@ -2833,7 +2840,7 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images, richText });
+					const pending = this.ctx.session.prompt(text, { images, richText, origin: "outside" });
 					admitted();
 					return pending;
 				},

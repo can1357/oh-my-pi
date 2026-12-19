@@ -502,7 +502,10 @@ export interface AgentSessionConfig {
 /**
  * Where input came from, set where it crosses the session's outer boundary. `"outside"` means a person, a harness or
  * RPC client acting for them, or an extension relaying their request. `"inside"` means extensions, loops, job results,
- * queued drains and other agents. Origin does not change attribution, user-turn accounting or cooldowns.
+ * queued drains and other agents. Origin does not change attribution, user-turn accounting or cooldowns. After a run
+ * whose request was refused, only outside input (or a command the user runs, while it runs) starts a model call: a
+ * person's prompt, steer or follow-up carries the input the refusal held back once, while outside input relayed through
+ * the extension send API starts a run of its own. Input without an origin is automatic and waits.
  */
 export type InputOrigin = "outside" | "inside";
 
@@ -537,7 +540,7 @@ export interface PromptOptions {
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
-	/** Where this input came from; unflagged synthetic input is automatic. See {@link InputOrigin}. */
+	/** Where this input came from; unflagged input is automatic. See {@link InputOrigin}. */
 	origin?: InputOrigin;
 	/**
 	 * Internal: a turn the host sends on the session's own behalf (the task executor's assignment to its subagent, a
@@ -613,7 +616,7 @@ export interface FollowUpOptions {
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
-	/** Where this input came from; unflagged synthetic follow-ups are automatic. See {@link InputOrigin}. */
+	/** Where this input came from; unflagged follow-ups are automatic. See {@link InputOrigin}. */
 	origin?: InputOrigin;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -625,7 +628,7 @@ export interface SteerOptions {
 	richText?: readonly RichTextPart[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
-	/** Where this input came from; unflagged steering keeps its legacy release. See {@link InputOrigin}. */
+	/** Where this input came from; unflagged steering is automatic. See {@link InputOrigin}. */
 	origin?: InputOrigin;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -782,6 +785,17 @@ export interface EphemeralTurnOptions {
 	dedupeReply?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
+	/**
+	 * `"outside"` marks an explicit host request (`/btw`, `/omfg`). After a refused run no other side turn starts, unless a
+	 * command the user ran asks for it while its handler runs: it rejects before inference, also when the refusal lands
+	 * before it sends. Extension bindings drop it.
+	 */
+	origin?: InputOrigin;
+	/**
+	 * Internal: a side turn that starts no turn and serves no held continuation (a session title, a subagent completion
+	 * probe), so a refusal does not hold it. Extension bindings drop it.
+	 */
+	offPath?: boolean;
 }
 
 /** A side-turn response that is not appended to session history. */

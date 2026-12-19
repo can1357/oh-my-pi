@@ -753,6 +753,11 @@ export class CacheWarmer {
 		this.#stop("inactive");
 	}
 
+	/** Stop warming the armed request, keeping the confirmed entry its replies left. */
+	stop(reason: string): void {
+		this.#stop(reason);
+	}
+
 	#delayFor(model: Model<Api>, tier: PromptCacheTier): number | undefined {
 		const seconds = model.promptCache?.[tier];
 		return seconds === undefined ? undefined : getCacheWarmingDelayMs(seconds * 1000);

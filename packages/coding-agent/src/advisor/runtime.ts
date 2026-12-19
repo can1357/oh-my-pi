@@ -109,6 +109,8 @@ export interface AdvisorRuntimeHost {
 	watchQuotaRecovery?(resume: () => void): () => void;
 	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
 	getModelIdentity?(): string;
+	/** Whether a review would start a model call the primary's accepted refusal holds back; its batch waits queued. */
+	reviewHeld?(): boolean;
 	/** Called once the runtime finishes draining its review backlog (or
 	 *  hard-stops), so the host can repaint UI that reflects whether the
 	 *  advisor is still going to comment on the current yield. */
@@ -641,6 +643,8 @@ export class AdvisorRuntime {
 			// A paused runtime cannot drain until the transition resumes; release
 			// every waiter, as `pauseForSessionTransition` does for existing ones.
 			this.#sessionTransitionPaused ||
+			// A held review does not drain until the primary runs again.
+			this.host.reviewHeld?.() === true ||
 			// An advisor mid-failure/retry must NEVER gate the primary agent:
 			// its backlog cannot drain until the retry cycle resolves, and the
 			// primary would otherwise park for the full catch-up budget.
@@ -1419,6 +1423,11 @@ export class AdvisorRuntime {
 		try {
 			this.#syncModelIdentity();
 			while (!this.disposed && !this.#sessionTransitionPaused && this.#pending.length) {
+				// A held review waits queued for the primary's next run; no waiter parks on it meanwhile.
+				if (this.host.reviewHeld?.()) {
+					this.#wakeAllWaiters();
+					break;
+				}
 				this.#syncModelIdentity();
 				let popped: PendingDelta[];
 				if (this.#pending[0]?.overflowRecovery) {
@@ -1452,7 +1461,7 @@ export class AdvisorRuntime {
 
 				// Epoch was invalidated during batch collection; restart the loop.
 				if (result === null) continue;
-				if (this.#sessionTransitionPaused) {
+				if (this.#sessionTransitionPaused || this.host.reviewHeld?.()) {
 					this.#restoreSeenContextInFlight();
 					this.#pending.unshift(...popped);
 					continue;

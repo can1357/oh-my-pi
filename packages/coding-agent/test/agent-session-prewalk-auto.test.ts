@@ -635,7 +635,7 @@ describe("AgentSession auto-prewalk", () => {
 						followUp: ["1. inspect sync\n2. fix cursor"],
 					});
 
-					await f.session.prompt("release the retained tasks");
+					await f.session.prompt("release the retained tasks", { origin: "outside" });
 					await f.session.waitForIdle();
 					expect(asked(calls).find(call => call.state.request.includes("inspect sync"))?.state.request).toContain(
 						"fix cursor",

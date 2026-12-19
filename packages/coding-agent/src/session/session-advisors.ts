@@ -559,6 +559,8 @@ export interface SessionAdvisorsHost {
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	isDisposed(): boolean;
 	abortInProgress(): boolean;
+	/** Whether the primary's latest reply is a refusal it accepted: no advisor review starts a model call until it answers again. */
+	primaryRefused(): boolean;
 	planModeState(): PlanModeState | undefined;
 	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
@@ -1779,6 +1781,7 @@ export class SessionAdvisors {
 				withImageDescriptions: message => this.#host.imageDescriptions?.withDescriptions(message) ?? message,
 				includeReasoning: descriptor.config.includeReasoning,
 				getModelIdentity: () => formatModelString(advisorRef.agent.state.model),
+				reviewHeld: () => this.#host.primaryRefused(),
 				beginAdvisorUpdate: inProgress => {
 					advisorRef.recorder.beginTurn();
 					// Flushes the deferred backlog on the in-progress→completed

@@ -2248,6 +2248,9 @@ export class ExtensionRunner {
 								? (delta: string) => this.#ephemeralTurnBlocker.exit(() => onTextDelta(delta))
 								: undefined,
 							signal: signals.length ? AbortSignal.any(signals) : undefined,
+							// An extension's side turn is neither an explicit host request nor off the refusal's path.
+							origin: undefined,
+							offPath: undefined,
 						};
 						return await this.#ephemeralTurnBlocker.run("ephemeral turn", () => runEphemeralTurn(request));
 					}

@@ -101,7 +101,7 @@ it("drops the loop's next iteration after a refused run instead of keeping it fo
 		expect(submitted).toHaveLength(0);
 		expect(mode.loopModePaused).toBe(true);
 
-		await session.prompt("Next request");
+		await session.prompt("Next request", { origin: "outside" });
 		await session.waitForIdle();
 		expect(requests).toHaveLength(2);
 		expect(JSON.stringify(requests[1]?.messages).split(LOOP_BODY)).toHaveLength(2);

@@ -1775,6 +1775,7 @@ export class SelectorController {
 				customInstructions,
 				allowAskReopen: true,
 				requireIdle: true,
+				origin: "outside",
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
 			// becomes a sibling branch (issue #5642).
@@ -1791,6 +1792,7 @@ export class SelectorController {
 					allowAskReopen: true,
 					requireIdle: true,
 					reanswerAskResult: reanswer,
+					origin: "outside",
 				});
 			}
 			if (result.aborted) {

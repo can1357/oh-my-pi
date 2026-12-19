@@ -42,7 +42,7 @@ import type {
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
-import { extensionCompactOptions, runExtensionCompact } from "../../extensibility/extensions/compact-handler";
+import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
@@ -464,10 +464,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await session.navigateTree(targetId, {
-					summarize: options?.summarize,
-					extensionRequest: true,
-				});
+				const result = await session.navigateTree(targetId, { summarize: options?.summarize });
 				if (result.cancelled) return { cancelled: true };
 				await this.#reloadTranscript();
 				if (result.editorText && !this.ctx.composer.text().trim()) {
@@ -477,7 +474,13 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			compact: async instructionsOrOptions => {
-				await this.ctx.executeCompaction(extensionCompactOptions(instructionsOrOptions), false);
+				// An extension's compaction is never an explicit host request.
+				await this.ctx.executeCompaction(
+					typeof instructionsOrOptions === "object"
+						? { ...instructionsOrOptions, origin: undefined }
+						: instructionsOrOptions,
+					false,
+				);
 			},
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();

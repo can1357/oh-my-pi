@@ -21,12 +21,19 @@ export interface YieldDispatcher<P> {
 	build(survivors: P[]): AgentMessage | null;
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
 	skipIdleFlush?: boolean;
+	/**
+	 * Entries are outside input (a background job's result or notice): while {@link YieldQueueOptions.insideHeld}
+	 * holds, a turn about to start still takes them, and entries of other kinds stay queued.
+	 */
+	outside?: boolean;
 }
 
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
 	injectIdle(messages: AgentMessage[]): Promise<void>;
+	/** Whether a turn about to start takes only {@link YieldDispatcher.outside} kinds' entries ({@link YieldQueue.takeIdle}). */
+	insideHeld?(): boolean;
 	scheduleIdleFlush(run: () => Promise<void>): void;
 }
 
@@ -36,6 +43,7 @@ interface StoredDispatcher {
 	isStale?: (entry: unknown) => boolean;
 	build: (survivors: unknown[]) => AgentMessage | null;
 	skipIdleFlush?: boolean;
+	outside?: boolean;
 }
 
 interface StoredEntry {
@@ -77,6 +85,7 @@ export class YieldQueue {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
 			build: survivors => dispatcher.build(survivors as P[]),
 			...(dispatcher.skipIdleFlush ? { skipIdleFlush: true } : {}),
+			...(dispatcher.outside ? { outside: true } : {}),
 		};
 		this.#dispatchers.set(kind, stored);
 		return () => {
@@ -193,8 +202,9 @@ export class YieldQueue {
 	takeIdle(): IdleDelivery {
 		const messages: AgentMessage[] = [];
 		const settlements: Settlement[] = [];
+		const insideHeld = this.#options.insideHeld?.() === true;
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (dispatcher.skipIdleFlush) continue;
+			if (dispatcher.skipIdleFlush || (insideHeld && !dispatcher.outside)) continue;
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
 			const built = this.#build(kind, dispatcher, entries);

@@ -209,6 +209,8 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 					},
 				}),
 				signal,
+				// A progress estimate starts no turn: a refusal of the subagent's run does not hold it.
+				offPath: true,
 				onUsage: message => {
 					if (!message.usage) return;
 					session.sessionManager.appendModelUsage(

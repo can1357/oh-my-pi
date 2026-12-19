@@ -114,7 +114,11 @@ describe("flushCompactionQueue loop parking", () => {
 			const { flush, prompt, pauseLoop, getLoopPrompt } = makeCtx(queued, "/void-cmd");
 			await flush();
 			await tick();
-			expect(prompt).toHaveBeenCalledWith("/void-cmd", { images: undefined, richText: undefined });
+			expect(prompt).toHaveBeenCalledWith("/void-cmd", {
+				images: undefined,
+				richText: undefined,
+				origin: "outside",
+			});
 			expect(pauseLoop).toHaveBeenCalledTimes(1);
 			expect(getLoopPrompt()).toBeUndefined();
 		},

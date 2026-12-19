@@ -1899,7 +1899,7 @@ describe("InteractiveMode plan review rendering", () => {
 					expect(directives[0]).toMatchObject({ attribution: "agent" });
 					if (directives[0]?.role === "developer") expect(directives[0].userInitiated).not.toBe(true);
 					expect(session.getSessionStatsWithoutAiu().userMessages).toBe(userMessages + (releases ? 1 : 0));
-					await session.followUp("release after extension pick");
+					await session.followUp("release after extension pick", undefined, { origin: "outside" });
 					await session.waitForIdle();
 					expect(recordedUserMessages(session.messages, retained)).toBe(1);
 					expect(session.agent.hasQueuedMessages()).toBe(false);
@@ -2028,7 +2028,7 @@ describe("InteractiveMode plan review rendering", () => {
 						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
 							before + (delivery === "pending skill" ? 0 : 1) + (releases ? 1 : 0),
 						);
-						await session.followUp("release after refinement");
+						await session.followUp("release after refinement", undefined, { origin: "outside" });
 						await session.waitForIdle();
 						expect(recordedUserMessages(session.messages, retained)).toBe(1);
 						expect(session.agent.hasQueuedMessages()).toBe(false);

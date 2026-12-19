@@ -281,9 +281,9 @@ export function applied(
 	return { type: "retry_fallback_applied", from, to, role, reason: expect.stringContaining(reason) };
 }
 
-/** Prompt and wait for the session to go idle. */
+/** The person's prompt (outside input), then wait for the session to go idle. */
 export async function turn(session: AgentSession, text = "Continue"): Promise<void> {
-	await session.prompt(text);
+	await session.prompt(text, { origin: "outside" });
 	await session.waitForIdle();
 }
 

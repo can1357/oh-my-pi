@@ -420,6 +420,7 @@ export class BtwController {
 				expandPromptTemplates: false,
 				streamingBehavior: "steer",
 				throwOnDrop: true,
+				origin: "outside",
 				onPromptQueued: () => {
 					queued = true;
 				},

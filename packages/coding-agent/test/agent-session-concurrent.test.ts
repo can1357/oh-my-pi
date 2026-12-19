@@ -42,7 +42,7 @@ import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { TtsrSettings } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionAPI, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -56,6 +56,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -122,8 +123,9 @@ function start(config: Partial<AgentSessionConfig> & Pick<AgentSessionConfig, "a
 	return session;
 }
 
+/** The person's typed prompt: outside input, which after an accepted refusal starts a run and carries held input. */
 async function run(s: AgentSession, text = "First message"): Promise<void> {
-	await s.prompt(text);
+	await s.prompt(text, { origin: "outside" });
 	await s.waitForIdle();
 }
 
@@ -1151,6 +1153,8 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 	const FOLLOW_UP = "Queued by the user before the refusal";
 	/** Text TTSR's deferred notice carries, and no other message. */
 	const NOTICE = "not interrupted by the rule";
+	/** Options of a call that stands for the person: a typed prompt, follow-up or slash command. */
+	const PERSON = { origin: "outside" } as const;
 
 	/** A request its admission refuses: the refusal is recorded first, then the request fails with it. */
 	const refusedTurn: Turn = (stream, _signal, _context, options) => {
@@ -1279,7 +1283,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		const live: { session?: AgentSession } = {};
 		const { agent, calls } = scriptedAgent(
 			[toolCallTurn([call("call_edit", "mock_edit")]), refusedTurn, recorded(contexts, finish())],
-			{ tools: [makeTool("mock_edit", "edit applied", () => live.session?.followUp(FOLLOW_UP))] },
+			{ tools: [makeTool("mock_edit", "edit applied", () => live.session?.followUp(FOLLOW_UP, undefined, PERSON))] },
 		);
 		const s = start({ agent });
 		live.session = s;
@@ -1467,7 +1471,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		});
 
 		await run(s, "First request");
-		await s.prompt("/relay");
+		await s.prompt("/relay", PERSON);
 		await settle();
 
 		expect(calls.count).toBe(2);
@@ -1492,7 +1496,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		});
 
 		await run(s, "First request");
-		await s.prompt("/later");
+		await s.prompt("/later", PERSON);
 		await fired.promise;
 		await settle();
 		expect(calls.count).toBe(1);
@@ -1538,7 +1542,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		});
 
 		await run(s, "First request");
-		await s.prompt("/say");
+		await s.prompt("/say", PERSON);
 		await settle();
 
 		expect(calls.count).toBe(2);
@@ -1612,7 +1616,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		s.subscribe(event => {
 			if (typed || event.type !== "message_start" || event.message.role !== "assistant") return;
 			typed = true;
-			void s.followUp(TYPED_FOLLOW_UP).finally(queued.resolve);
+			void s.followUp(TYPED_FOLLOW_UP, undefined, PERSON).finally(queued.resolve);
 		});
 
 		await run(s, "First request");
@@ -1762,7 +1766,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			s.subscribe(event => {
 				if (ran || event.type !== "message_start" || event.message.role !== "assistant") return;
 				ran = true;
-				void s.prompt("/say").finally(() => queued.resolve());
+				void s.prompt("/say", PERSON).finally(() => queued.resolve());
 			});
 
 			await run(s, "First request");
@@ -1813,7 +1817,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		s.subscribe(event => {
 			if (ran || event.type !== "message_start" || event.message.role !== "assistant") return;
 			ran = true;
-			void s.prompt("/note").then(() => from === "handler" && sent());
+			void s.prompt("/note", PERSON).then(() => from === "handler" && sent());
 		});
 		return { s, calls, settle };
 	}
@@ -2041,7 +2045,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		const s = start({ agent, customCommands: [compactingCommand("compact-later", later)] });
 
 		await run(s, "First request");
-		await s.prompt("/compact-later");
+		await s.prompt("/compact-later", PERSON);
 
 		expect(await later.promise).toBeInstanceOf(CompactionCancelledError);
 		expect(compact).not.toHaveBeenCalled();
@@ -2054,7 +2058,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		const s = start({ agent, customCommands: [compactingCommand("compact-now")] });
 
 		await run(s, "First request");
-		await s.prompt("/compact-now");
+		await s.prompt("/compact-now", PERSON);
 
 		expect(compact).toHaveBeenCalledTimes(1);
 	});
@@ -2096,5 +2100,263 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(mentions(contexts[0]?.messages, "Peer message.")).toBe(true);
 		expect(mentions(contexts[0]?.messages, NOTICE)).toBe(false);
 		expect(agent.peekFollowUpQueue().filter(isTtsrInjection)).toHaveLength(1);
+	});
+
+	const AGENT_NOTICE = "Notice the agent queued while the refused request streamed";
+
+	// Failure mode: the host withholds nothing the agent queued during the refused run, so the run a peer's IRC message
+	// starts (input of its own) delivers the agent's notice before any explicit request.
+	it("keeps a notice the agent queued during the refused run out of a peer's run until the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent, calls } = scriptedAgent([
+			(stream, signal, context, options) => {
+				live.session?.agent.followUp({
+					role: "custom",
+					customType: "agent-notice",
+					content: AGENT_NOTICE,
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				});
+				refusedTurn(stream, signal, context, options);
+			},
+			recorded(contexts, finish()),
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		live.session = s;
+
+		await run(s, "First request");
+		await s.deliverIrcMessage({
+			id: "peer-after-refusal",
+			from: "peer",
+			to: "main",
+			body: "Peer message.",
+			ts: Date.now(),
+		});
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, "Peer message.")).toBe(true);
+		expect(mentions(contexts[0]?.messages, AGENT_NOTICE)).toBe(false);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [AGENT_NOTICE]).counts).toEqual([1]);
+	});
+
+	const INSIDE_KIND = "inside-notice";
+	const INSIDE_NOTICE = "Notice an MCP server or a language server sent after the refusal";
+
+	// Failure mode: an MCP notice or a late diagnostic queued after the refused run starts a turn of its own through the
+	// idle yield flush; it waits until an explicit request ends the hold.
+	it("keeps an MCP notice or late diagnostic queued after the refusal for the next explicit request", async () => {
+		const { agent, calls } = scriptedAgent([refusedTurn, finish(), finish()]);
+		const s = start({ agent });
+		s.yieldQueue.register<string>(INSIDE_KIND, {
+			build: entries => ({
+				role: "custom",
+				customType: INSIDE_KIND,
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+
+		await run(s, "First request");
+		s.yieldQueue.enqueue(INSIDE_KIND, INSIDE_NOTICE);
+		await scheduler.wait(50);
+		await s.waitForIdle();
+		expect(calls.count).toBe(1);
+		expect(s.yieldQueue.has(INSIDE_KIND)).toBe(true);
+
+		await run(s, "Next request");
+		await s.waitForIdle();
+		expect(s.yieldQueue.has(INSIDE_KIND)).toBe(false);
+		expect(agent.state.messages.filter(message => JSON.stringify(message).includes(INSIDE_NOTICE))).toHaveLength(1);
+	});
+
+	const COMMAND_INPUT = "Input a command the user ran sent while it ran";
+
+	// Failure mode: input a running user command sends is attributed to the agent or arrives through a send the hold
+	// reads by attribution, so after the refusal it waits although the person asked for it by running the command.
+	it.each<{ name: string; send: (pi: ExtensionAPI, s: AgentSession) => Promise<unknown> }>([
+		{
+			name: "a custom prompt with a follow-up",
+			send: (_pi, s) =>
+				s.promptCustomMessage(
+					{ customType: "command-prompt", content: "Command prompt", display: false },
+					{ followUps: [COMMAND_INPUT] },
+				),
+		},
+		{
+			name: "agent-attributed user text",
+			send: pi => pi.sendUserMessage(COMMAND_INPUT, { attribution: "agent" }),
+		},
+		{
+			name: "a next-turn custom message with triggerTurn",
+			send: async pi =>
+				pi.sendMessage(
+					{ customType: "command-next-turn", content: COMMAND_INPUT, display: false },
+					{ deliverAs: "nextTurn", triggerTurn: true },
+				),
+		},
+	])("starts a run for $name a user command sends while it runs after the refusal", async ({ send }) => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { s, calls, settle } = await startWithExtension([refusedTurn, recorded(contexts, finish())], pi => {
+			pi.registerCommand("send", {
+				handler: async () => {
+					if (live.session) await send(pi, live.session);
+				},
+			});
+		});
+		live.session = s;
+
+		await run(s, "First request");
+		await s.prompt("/send", PERSON);
+		await settle();
+
+		expect(calls.count).toBeGreaterThan(1);
+		expect(contexts.some(context => mentions(context.messages, COMMAND_INPUT))).toBe(true);
+	});
+
+	const OUTSIDE_FOLLOW_UP = "Follow-up an outside caller sent, attributed to the agent";
+
+	// Failure mode: the refused route withholds a follow-up by its attribution, so an outside caller's agent-attributed
+	// custom follow-up sent while the refused run streamed waits for another request.
+	it("delivers an outside agent-attributed custom follow-up sent while the refused run streams as a fresh run", async () => {
+		const contexts: Context[] = [];
+		const queued = Promise.withResolvers<void>();
+		const { agent, calls } = scriptedAgent([refusedOnceQueued(queued.promise), recorded(contexts, finish())]);
+		const s = start({ agent });
+		let sent = false;
+		s.subscribe(event => {
+			if (sent || event.type !== "message_start" || event.message.role !== "assistant") return;
+			sent = true;
+			void s
+				.sendCustomMessage(
+					{ customType: "outside-follow-up", content: OUTSIDE_FOLLOW_UP, display: false, attribution: "agent" },
+					{ deliverAs: "followUp", origin: "outside" },
+				)
+				.finally(queued.resolve);
+		});
+
+		await run(s, "First request");
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, OUTSIDE_FOLLOW_UP)).toBe(true);
+	});
+
+	/** Resolves on the next assistant `message_start` the session publishes. */
+	function nextAssistantStart(s: AgentSession): Promise<void> {
+		const started = Promise.withResolvers<void>();
+		const unsubscribe = s.subscribe(event => {
+			if (event.type !== "message_start" || event.message.role !== "assistant") return;
+			unsubscribe();
+			started.resolve();
+		});
+		return started.promise;
+	}
+
+	const RACED_WORK = "Inside work submitted while a peer's run streamed";
+
+	// Failure mode: inside input passes the entry check while a peer's run streams, waits that run out, and then starts
+	// a model call of its own although the peer's run ended refused while it waited.
+	it("keeps inside input that waited out a run which ended refused for the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const refuse = Promise.withResolvers<void>();
+		const { agent, calls } = scriptedAgent([
+			finish(),
+			refusedOnceQueued(refuse.promise),
+			recorded(contexts, finish()),
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		const streaming = nextAssistantStart(s);
+		await s.deliverIrcMessage(peerMessage("peer-before-race"));
+		await streaming;
+		const prompting = s.prompt(RACED_WORK, { origin: "inside" });
+		await scheduler.yield();
+		refuse.resolve();
+		expect(await prompting).toBe(false);
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(s.getLastAssistantMessage()).toMatchObject({ stopReason: "error", errorDispatchRefused: true });
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [RACED_WORK]).counts).toEqual([1]);
+	});
+
+	// Failure mode: a side turn checks the refusal only at its entry, so one that started while the run streamed sends
+	// its request after that run ended refused.
+	it("stops an ephemeral turn whose preparation outlasts a run that ends refused before it sends", async () => {
+		const refuse = Promise.withResolvers<void>();
+		const { agent, calls } = scriptedAgent([refusedOnceQueued(refuse.promise), finish(), finish()]);
+		const s = start({ agent });
+		const streaming = nextAssistantStart(s);
+		const running = s.prompt("First request", PERSON);
+		await streaming;
+
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const prepare = SessionMemory.prototype.prepareMemoryRequest;
+		vi.spyOn(SessionMemory.prototype, "prepareMemoryRequest").mockImplementationOnce(async function (
+			this: SessionMemory,
+			...args: Parameters<SessionMemory["prepareMemoryRequest"]>
+		) {
+			preparing.resolve();
+			await release.promise;
+			return prepare.apply(this, args);
+		});
+		const side = s.runEphemeralTurn({ promptText: "Side question asked while the run streamed", tools: false }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await preparing.promise;
+		refuse.resolve();
+		await running;
+		await s.waitForIdle();
+		release.resolve();
+
+		expect(String(await side)).toContain("Ephemeral turn waits for an explicit request");
+		expect(calls.count).toBe(1);
+	});
+
+	const STREAMED_MAIN = "Inside prompt queued while the refused run streamed";
+	const STREAMED_COMPANION = "Follow-up of the inside prompt queued while the refused run streamed";
+
+	// Failure mode: a streaming inside prompt's leading message is withheld after the refusal, but its follow-ups are
+	// queued without its origin and start a model call of their own.
+	it("keeps a streaming inside prompt's follow-ups with it for the next explicit request", async () => {
+		const contexts: Context[] = [];
+		const queued = Promise.withResolvers<void>();
+		const { agent, calls } = scriptedAgent([
+			refusedOnceQueued(queued.promise),
+			recorded(contexts, finish()),
+			recorded(contexts, finish()),
+			recorded(contexts, finish()),
+		]);
+		const s = start({ agent });
+		let sent = false;
+		s.subscribe(event => {
+			if (sent || event.type !== "message_start" || event.message.role !== "assistant") return;
+			sent = true;
+			void s
+				.prompt(STREAMED_MAIN, { origin: "inside", streamingBehavior: "followUp", followUps: [STREAMED_COMPANION] })
+				.finally(queued.resolve);
+		});
+
+		await run(s, "First request");
+		await s.waitForIdle();
+		expect(calls.count).toBe(1);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [STREAMED_MAIN, STREAMED_COMPANION]).counts).toEqual([1, 1]);
 	});
 });

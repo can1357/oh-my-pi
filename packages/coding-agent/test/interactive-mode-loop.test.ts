@@ -350,7 +350,7 @@ describe("interactive loop origin release authority", () => {
 		try {
 			await session.prompt("seed");
 			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
-			await session.followUp(retained);
+			await session.followUp(retained, undefined, { origin: "outside" });
 			await session.waitForIdle();
 			expect(recordedUserMessages(session.messages, retained)).toBe(0);
 
@@ -369,7 +369,7 @@ describe("interactive loop origin release authority", () => {
 			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
 			expect(recordedUserMessages(session.messages, marker)).toBe(1);
 			expect(recordedUserMessages(session.messages, retained)).toBe(0);
-			await session.followUp("later explicit request");
+			await session.followUp("later explicit request", undefined, { origin: "outside" });
 			await session.waitForIdle();
 			expect(recordedUserMessages(session.messages, retained)).toBe(1);
 			expect(session.agent.hasQueuedMessages()).toBe(false);

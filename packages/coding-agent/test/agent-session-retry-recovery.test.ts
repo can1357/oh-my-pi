@@ -107,8 +107,9 @@ describe("AgentSession retry recovery", () => {
 		created.session.subscribe(event => {
 			if (event.type === "auto_retry_end") retryEndEvents.push(event);
 		});
+		/** The person's prompt: outside input, which after an accepted refusal still starts a run. */
 		const prompt = async (text: string) => {
-			await created.session.prompt(text);
+			await created.session.prompt(text, { origin: "outside" });
 			await created.session.waitForIdle();
 			await sessionManager.flush();
 		};

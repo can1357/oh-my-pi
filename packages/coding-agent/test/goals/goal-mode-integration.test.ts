@@ -178,7 +178,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 		await mode.startGoalAtStartup(objective);
 
-		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
+		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer", origin: "outside" });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
 	});
 
@@ -217,7 +217,7 @@ describe("InteractiveMode goal mode integration", () => {
 				expect(session.getGoalModeState()?.goal.objective).toBe(attachedText);
 			}
 			expect(sendContext).toHaveBeenCalledWith({ deliverAs: "steer" });
-			expect(prompt).toHaveBeenCalledWith(attachedText, { streamingBehavior: "steer", images });
+			expect(prompt).toHaveBeenCalledWith(attachedText, { streamingBehavior: "steer", images, origin: "outside" });
 		});
 
 		it(`carries the submitted attachment snapshot through ${name}`, async () => {

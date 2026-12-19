@@ -1500,6 +1500,7 @@ describe("AgentSession retry fallback", () => {
 			{
 				route: "an idle background delivery",
 				wake: session => {
+					// A background job's result: outside input, which starts a turn of its own after a refused run.
 					session.yieldQueue.register<string>(BACKGROUND, {
 						build: entries => ({
 							role: "custom",
@@ -1509,6 +1510,7 @@ describe("AgentSession retry fallback", () => {
 							attribution: "agent",
 							timestamp: Date.now(),
 						}),
+						outside: true,
 					});
 					return session.yieldQueue.enqueueWithReceipt(BACKGROUND, "Background result.");
 				},

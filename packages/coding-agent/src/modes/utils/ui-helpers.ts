@@ -1250,6 +1250,7 @@ export class UiHelpers {
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
 				onPromptQueued: onQueued,
+				origin: "outside",
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
@@ -1267,11 +1268,15 @@ export class UiHelpers {
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				origin: "outside",
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, origin: "outside" as const };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>

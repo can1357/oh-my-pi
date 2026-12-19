@@ -28,7 +28,8 @@ describe("/compact dispatch (ACP)", () => {
 	] as const)("compacts %j with focus %p and options %p", async (input, focus, options) => {
 		const h = acp();
 		await h.run(input);
-		expect(h.compact.mock.calls).toEqual([[focus, options]]);
+		// The person's `/compact` is an explicit host request.
+		expect(h.compact.mock.calls).toEqual([[focus, { ...options, origin: "outside" }]]);
 	});
 
 	it("rejects focus text on snapcompact without compacting", async () => {

@@ -1090,7 +1090,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 		emitRefusedRun();
 		await session.waitForIdle();
-		await session.prompt("/compact-now");
+		await session.prompt("/compact-now", { origin: "outside" });
 		expect(hooks.signals).toContain("before_compact:enter");
 	});
 
@@ -1099,7 +1099,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		seedCompactableBranch();
 		emitRefusedRun();
 		await session.waitForIdle();
-		await session.compact();
+		await session.compact(undefined, { origin: "outside" });
 		expect(hooks.signals).toContain("before_compact:enter");
 	});
 
@@ -1110,7 +1110,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 		emitRefusedRun();
 		await session.waitForIdle();
-		await session.prompt("/compact-custom");
+		await session.prompt("/compact-custom", { origin: "outside" });
 		expect(hooks.signals).toContain("before_compact:enter");
 	});
 
@@ -1131,7 +1131,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	it("starts no branch summary a command's leftover timer asks for after a refused run", async () => {
 		const summary = await refusedRunBeforeTreeNavigation();
 		hooks.treeLater = Promise.withResolvers<unknown>();
-		await session.prompt("/tree-later");
+		await session.prompt("/tree-later", { origin: "outside" });
 		expect(await hooks.treeLater.promise).toEqual({ cancelled: true });
 		expect(summary).not.toHaveBeenCalled();
 	});
@@ -1139,7 +1139,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	// Failure mode: holding extension branch summaries after a refusal also holds one a command the user ran asks for.
 	it("runs a branch summary a user-invoked command asks for after a refused run", async () => {
 		const summary = await refusedRunBeforeTreeNavigation();
-		await session.prompt("/tree-now");
+		await session.prompt("/tree-now", { origin: "outside" });
 		expect(summary).toHaveBeenCalled();
 	});
 
