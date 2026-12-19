@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Fixed `renderHtml` and `Reader` crashing or dropping text on nested emphasis around a symbol, such as Telegram's `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
+- Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
 
 ## [19.8.3] - 2026-12-19
 
