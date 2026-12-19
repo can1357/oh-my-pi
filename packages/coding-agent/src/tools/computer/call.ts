@@ -1,4 +1,4 @@
-import { renderCallChain } from "../run-code";
+import { containsFnMarker, renderCallChain } from "../run-code";
 import { ToolError } from "../tool-errors";
 
 /** One allowlisted method invocation in a computer call chain. */
@@ -110,6 +110,13 @@ function validateChain(chain: readonly ComputerCallStep[]): void {
 	}
 	if (chain.length > 2) {
 		throw new ToolError("Call chains support one handle hop at most; use computer.run(fn) for longer sequences.");
+	}
+	for (const step of chain) {
+		if (containsFnMarker(step.args)) {
+			throw new ToolError(
+				"Computer direct helper calls accept plain data arguments only; use computer.run(fn) for callbacks.",
+			);
+		}
 	}
 	const root = chain[0]!;
 	if (!Object.hasOwn(DESKTOP_METHODS, root.method)) {

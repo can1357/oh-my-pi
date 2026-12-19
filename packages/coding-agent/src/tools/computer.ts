@@ -163,7 +163,7 @@ interface SecureInputShown {
 /** Creates the session-scoped controller used by the computer prelude. */
 export type ComputerControllerFactory = (session: ToolSession) => ComputerController;
 
-/** Capability inspection, explicitly read-only runs, and inspection-only direct calls use read approval. */
+/** Capability inspection and inspection-only direct calls use read approval; arbitrary JS runs require exec. */
 export function computerApproval(args: unknown): ToolApprovalDecision {
 	if (args === null || typeof args !== "object" || Array.isArray(args) || !("action" in args)) return "exec";
 	if (args.action === "capabilities") return "read";
@@ -177,7 +177,7 @@ export function computerApproval(args: unknown): ToolApprovalDecision {
 	}
 	if (args.action === "expect") return "read";
 	if (args.action === "act") return "dry_run" in args && args.dry_run === true ? "read" : "exec";
-	return args.action === "run" && "read_only" in args && args.read_only === true ? "read" : "exec";
+	return "exec";
 }
 
 /**
