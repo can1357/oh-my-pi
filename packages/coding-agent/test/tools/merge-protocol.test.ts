@@ -436,6 +436,55 @@ describe("merge:// extensions", () => {
 		await commitFiles(root, "clean", { "other.txt": "other\n" });
 		expect(await read("merge://preview/main..clean")).toContain("is clean — no conflicts");
 	});
+
+	it("previews without writing objects into the user's repository", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "s.txt": "one\ntwo\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "first", { "s.txt": "one\ntopic\n" });
+		await commitFiles(root, "second", { "t.txt": "topic only\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", { "s.txt": "one\nmain\n" });
+		await runGit(root, "checkout", "-q", "topic");
+		const { read } = await toolsFor(root);
+		const objects = async () => Number((await runGit(root, "count-objects", "-v")).match(/^count: (\d+)$/m)?.[1]);
+
+		const before = await objects();
+		expect(await read("merge://preview/rebase/main")).toContain("stops at commit 1/2");
+		expect(await read("merge://preview/main")).toContain("would conflict");
+		expect(await objects()).toBe(before);
+	});
+
+	it("previews a rebase whose range starts at a root commit instead of throwing", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "main root", { "s.txt": "one\nmain\n" });
+		await runGit(root, "checkout", "-q", "--orphan", "side");
+		await runGit(root, "rm", "-q", "-rf", ".");
+		await commitFiles(root, "side root", { "s.txt": "one\nside\n" });
+		await commitFiles(root, "side second", { "t.txt": "side\n" });
+		const { read } = await toolsFor(root);
+		const text = await read("merge://preview/rebase/main");
+		expect(text).toContain("stops at commit 1/2");
+		expect(text).toContain("side root");
+	});
+
+	it("names a merge commit in the rebase range as unsupported instead of replaying it wrongly", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "s.txt": "one\ntwo\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic work", { "t.txt": "topic\n" });
+		await runGit(root, "checkout", "-q", "-b", "side", "HEAD~1");
+		await commitFiles(root, "side work", { "u.txt": "side\n" });
+		await runGit(root, "checkout", "-q", "topic");
+		await runGit(root, "merge", "-q", "--no-ff", "-m", "merge side into topic", "side");
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main work", { "v.txt": "main\n" });
+		await runGit(root, "checkout", "-q", "topic");
+		const { read } = await toolsFor(root);
+		const text = await read("merge://preview/rebase/main");
+		expect(text).toContain("merge side into topic");
+		expect(text).toContain("is a merge commit");
+	});
 });
 
 describe("merge:// target selection", () => {

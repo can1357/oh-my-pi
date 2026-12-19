@@ -1425,6 +1425,11 @@ export declare class VcsGitRepo {
    */
   mergePreview(theirs: string, ours?: string | undefined | null, mergeBase?: string | undefined | null, signal?: unknown | undefined | null): Promise<VcsMergePreview>
   /**
+   * What replaying HEAD's commits onto `onto` would do, without touching
+   * the checkout or the repository's object store.
+   */
+  mergePreviewRebase(onto: string, signal?: unknown | undefined | null): Promise<VcsRebasePreview>
+  /**
    * Files staged in an in-progress operation whose content still holds
    * conflict markers, with the block count of each.
    */
@@ -6664,7 +6669,10 @@ export interface VcsMergePreview {
   clean: boolean
   entries: Array<VcsUnmergedEntry>
   notes: Array<string>
-  /** Tree written by `git merge-tree`, for chaining previews. */
+  /**
+   * Tree `git merge-tree` wrote into a deleted quarantine; names the
+   * would-be tree, which is not stored in the repository.
+   */
   tree?: string
 }
 
@@ -6710,6 +6718,31 @@ export interface VcsPushOptions {
   remote?: string
   refspec?: string
   forceWithLease?: boolean
+}
+
+/**
+ * What replaying HEAD's commits onto a revision would do, without touching
+ * the checkout or the repository's object store.
+ */
+export interface VcsRebasePreview {
+  outcome: VcsRebasePreviewOutcome
+  onto: string
+  base?: string
+  total: number
+  stopIndex?: number
+  stopCommit?: string
+  stopSubject?: string
+  entries: Array<VcsUnmergedEntry>
+  notes: Array<string>
+}
+
+/** How a rebase preview ended. */
+export declare enum VcsRebasePreviewOutcome {
+  Clean = 'clean',
+  Stop = 'stop',
+  UnsupportedMerge = 'unsupported-merge',
+  NothingToReplay = 'nothing-to-replay',
+  UnbornHead = 'unborn-head',
 }
 
 /** Published private-index commit and any shared-index entries left staged. */

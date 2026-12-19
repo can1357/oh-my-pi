@@ -688,8 +688,52 @@ pub struct MergePreview {
 	/// describe (rename/delete, modify/delete, file/directory).
 	pub notes:   Vec<String>,
 	/// The tree `git merge-tree` wrote: the merge result when clean, the
-	/// partially merged tree when conflicted. Lets a caller chain previews.
+	/// partially merged tree when conflicted. Previews run against a
+	/// quarantined temporary object directory that is deleted before this
+	/// returns, so the id names the would-be tree but no object lands in the
+	/// repository; chain steps through
+	/// [`crate::git::GitRepo::merge_preview_rebase`], not this field.
 	pub tree:    Option<String>,
+}
+
+/// How a rebase preview ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebasePreviewOutcome {
+	/// Every replayed commit applied cleanly.
+	Clean,
+	/// A replayed commit conflicted; `entries`/`notes` describe it.
+	Stop,
+	/// The range contains a merge commit, which a plain rebase drops rather
+	/// than replays; the preview stops before it instead of guessing.
+	UnsupportedMerge,
+	/// HEAD already contains `onto`; nothing would be replayed.
+	NothingToReplay,
+	/// HEAD is unborn, so there is nothing to replay.
+	UnbornHead,
+}
+
+/// What replaying HEAD's commits onto another revision would do, without
+/// touching the checkout or the repository's object store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebasePreview {
+	/// How the replay ended.
+	pub outcome:       RebasePreviewOutcome,
+	/// The revision HEAD would be rebased onto, as passed in.
+	pub onto:          String,
+	/// The merge base of `onto` and HEAD, when they share history.
+	pub base:          Option<String>,
+	/// Commits a rebase would replay, oldest first.
+	pub total:         usize,
+	/// Index (0-based) of the commit the replay stopped at, when it did.
+	pub stop_index:    Option<usize>,
+	/// Full id of the commit the replay stopped at, when it did.
+	pub stop_commit:   Option<String>,
+	/// Subject of the commit the replay stopped at, when it did.
+	pub stop_subject:  Option<String>,
+	/// Conflicting paths when the outcome is [`RebasePreviewOutcome::Stop`].
+	pub entries:       Vec<UnmergedEntry>,
+	/// git's informational messages for the stop, when it conflicted.
+	pub notes:         Vec<String>,
 }
 
 /// A staged file that still holds conflict markers.

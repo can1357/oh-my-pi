@@ -540,29 +540,28 @@ async function resolveWithRerere(repo: VcsGitRepo, absolutePath: string, pathNam
 
 /** `merge://preview/rebase/<onto>`: replay each commit a rebase would replay. */
 async function rebasePreviewText(repo: VcsGitRepo, onto: string, signal: AbortSignal | undefined): Promise<string> {
-	if (!(await repo.headSha(signal))) return "Preview: nothing to replay onto HEAD (unborn HEAD).";
-	const base = await repo.mergeBase(onto, "HEAD", signal);
-	if (!base) return `Preview: ${onto} shares no history with HEAD.`;
-	// HEAD's commits not on onto, oldest first: what the rebase replays.
-	const commits = await repo.revListRange(onto, "HEAD", signal);
-	if (commits.length === 0) return `Preview: rebasing onto ${onto} replays nothing (HEAD already contains it).`;
-	const replay = [...commits];
-	const baseLabel = base.slice(0, 7);
-	// Replay onto the upstream tip, carrying each simulated result forward as an
-	// unreachable commit object (merge-tree merges commits, not trees). The
-	// merge base stays the original one, as a rebase's does for the whole run.
-	let current = onto;
-	for (const [index, commit] of replay.entries()) {
-		const subject = await repo
-			.commitDetails(commit, signal)
-			.then(details => details.message.split("\n")[0] ?? "")
-			.catch(() => "");
-		// A rebase step is one commit's patch: its parent is the merge base.
-		const preview = await repo.mergePreview(commit, current, `${commit}~1`, signal);
-		if (!preview.clean) {
+	// The replay runs in the vcs crate against one quarantined object
+	// directory, so this read creates no objects in the user's repository:
+	// carried-forward trees, a root commit's empty-tree base, and merge
+	// commits (which a plain rebase drops) are handled there.
+	const preview = await repo.mergePreviewRebase(onto, signal);
+	const baseLabel = preview.base ? preview.base.slice(0, 7) : "none";
+	switch (preview.outcome) {
+		case "unborn-head":
+			return "Preview: nothing to replay onto HEAD (unborn HEAD).";
+		case "nothing-to-replay":
+			return `Preview: rebasing onto ${onto} replays nothing (HEAD already contains it).`;
+		case "clean":
+			return `Preview: rebasing ${preview.total} commit(s) onto ${onto} (merge base ${baseLabel}) is clean — no conflicts.`;
+		case "unsupported-merge": {
+			const at = `${(preview.stopIndex ?? 0) + 1}/${preview.total}`;
+			const commit = `${preview.stopCommit?.slice(0, 7) ?? "?"} ${preview.stopSubject ?? ""}`.trimEnd();
+			return `Preview: rebasing ${preview.total} commit(s) onto ${onto} (merge base ${baseLabel}) cannot be previewed past commit ${at}: ${commit} is a merge commit — a plain rebase drops merges instead of replaying them, so preview the commits after it separately.`;
+		}
+		case "stop": {
 			const rows = preview.entries.map(entry => ({ path: entry.path, kind: entry.kind as UnmergedKind }));
 			const lines = [
-				`Preview: rebasing ${replay.length} commit(s) onto ${onto} (merge base ${baseLabel}) stops at commit ${index + 1}/${replay.length}: ${commit.slice(0, 7)} ${subject}`.trimEnd(),
+				`Preview: rebasing ${preview.total} commit(s) onto ${onto} (merge base ${baseLabel}) stops at commit ${(preview.stopIndex ?? 0) + 1}/${preview.total}: ${preview.stopCommit?.slice(0, 7) ?? "?"} ${preview.stopSubject ?? ""}`.trimEnd(),
 				`${preview.entries.length} path(s) would conflict:`,
 				"",
 				...groupLines(rows, false),
@@ -573,11 +572,7 @@ async function rebasePreviewText(repo: VcsGitRepo, onto: string, signal: AbortSi
 			}
 			return lines.join("\n");
 		}
-		if (preview.tree) {
-			current = await repo.commitTree(preview.tree, [current], `rebase preview: ${commit}`).catch(() => current);
-		}
 	}
-	return `Preview: rebasing ${replay.length} commit(s) onto ${onto} (merge base ${baseLabel}) is clean — no conflicts.`;
 }
 
 /**

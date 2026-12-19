@@ -23,8 +23,8 @@ use crate::{
 	error::{Error, Result},
 	types::{
 		DiffOptions, MERGE_STAGE_BYTES, MarkerHit, MergePreview, MergeResolveReport,
-		MergeStageContent, MergeState, ResolveChoice, ResolveOutcome, ResolveRequest, ResolveStatus,
-		UnmergedEntry, UnmergedKind, UnmergedStage,
+		MergeStageContent, MergeState, RebasePreview, RebasePreviewOutcome, ResolveChoice,
+		ResolveOutcome, ResolveRequest, ResolveStatus, UnmergedEntry, UnmergedKind, UnmergedStage,
 	},
 };
 
@@ -37,6 +37,43 @@ const PREVIEW_NOTE_LIMIT: usize = 200;
 /// Width of git's conflict markers unless `conflict-marker-size` says
 /// otherwise.
 const DEFAULT_MARKER_SIZE: usize = 7;
+
+/// The empty tree: a root commit's patch is its diff against this.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// A temporary object directory previews write into instead of the
+/// repository's own store, so a read leaves no unreachable objects behind.
+/// `GIT_OBJECT_DIRECTORY` points here and the repository's real store is the
+/// alternate, so reads fall through to packed and loose objects as usual.
+/// The directory is removed on drop.
+struct ObjectQuarantine {
+	/// The temporary directory holding `objects/`.
+	dir:      PathBuf,
+	/// `<dir>/objects`, the object directory git writes new objects into.
+	objects:  PathBuf,
+	/// The repository's real object directory, read through the alternate.
+	alternate: PathBuf,
+}
+
+impl ObjectQuarantine {
+	fn new(common_dir: &Path) -> Result<Self> {
+		use std::sync::atomic::{AtomicU64, Ordering};
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+		let dir = std::env::temp_dir().join(format!("omp-merge-preview-{}-{serial}", std::process::id()));
+		let objects = dir.join("objects");
+		std::fs::create_dir_all(objects.join("pack"))
+			.and_then(|()| std::fs::create_dir_all(objects.join("info")))
+			.map_err(|err| Error::backend("git merge-tree", err))?;
+		Ok(Self { dir, objects, alternate: common_dir.join("objects") })
+	}
+}
+
+impl Drop for ObjectQuarantine {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_dir_all(&self.dir);
+	}
+}
 
 /// What the index holds above stage 0.
 #[derive(Default)]
@@ -247,20 +284,36 @@ impl GitRepo {
 	}
 
 	/// The conflicts merging `theirs` into `ours` (default `HEAD`) would
-	/// produce, without touching the checkout. An explicit `merge_base`
-	/// replays one commit's patch instead of merging whole histories (a rebase
-	/// step is `merge-base = commit^`).
+	/// produce, without touching the checkout or the object store. An explicit
+	/// `merge_base` replays one commit's patch instead of merging whole
+	/// histories (a rebase step is `merge-base = commit^`).
 	///
 	/// A preview is a read, so it runs none of the repository's custom merge
 	/// drivers (`merge.<name>.driver` is a shell command): each is replaced by
 	/// a command that reports a conflict. A path such a driver would merge
 	/// therefore previews as conflicting when both sides changed it, and a
-	/// note says so.
+	/// note says so. `git merge-tree --write-tree` writes its result tree
+	/// somewhere: into a quarantined temporary object directory (the
+	/// repository's store as alternate) that is deleted on return, so the
+	/// preview leaves no unreachable objects behind.
 	pub fn merge_preview(
 		&self,
 		ours: Option<&str>,
 		theirs: &str,
 		merge_base: Option<&str>,
+	) -> Result<MergePreview> {
+		let quarantine = ObjectQuarantine::new(&self.info().common_dir)?;
+		self.merge_preview_quarantined(ours.unwrap_or("HEAD"), theirs, merge_base, &quarantine)
+	}
+
+	/// One `git merge-tree --write-tree` against `quarantine`: new objects
+	/// land there, reads fall through to the repository's store.
+	fn merge_preview_quarantined(
+		&self,
+		ours: &str,
+		theirs: &str,
+		merge_base: Option<&str>,
+		quarantine: &ObjectQuarantine,
 	) -> Result<MergePreview> {
 		let drivers = self.custom_merge_drivers()?;
 		let mut args: Vec<String> = Vec::new();
@@ -276,9 +329,18 @@ impl GitRepo {
 		if let Some(base) = merge_base {
 			args.push(format!("--merge-base={base}"));
 		}
-		args.push(ours.unwrap_or("HEAD").to_owned());
+		args.push(ours.to_owned());
 		args.push(theirs.to_owned());
-		let output = super::cli::run_sync(self.root(), &args, super::cli::COMMAND_TIMEOUT)?;
+		let env: [(&str, &std::ffi::OsStr); 2] = [
+			("GIT_OBJECT_DIRECTORY", quarantine.objects.as_os_str()),
+			("GIT_ALTERNATE_OBJECT_DIRECTORIES", quarantine.alternate.as_os_str()),
+		];
+		let output = super::cli::run_sync_write(
+			self.root(),
+			&args,
+			super::cli::COMMAND_TIMEOUT,
+			&super::cli::SyncWrite { stdin: &[], env: &env },
+		)?;
 		let mut preview = match output.exit_code {
 			0 => MergePreview { clean: true, tree: first_tree(&output.stdout), ..Default::default() },
 			1 => parse_merge_tree(&output.stdout)?,
@@ -299,6 +361,69 @@ impl GitRepo {
 			));
 		}
 		Ok(preview)
+	}
+
+	/// What replaying HEAD's commits onto `onto` would do, step by step,
+	/// without creating objects in the repository: every step merges against
+	/// one shared quarantine, carrying the previous step's tree forward as
+	/// the next step's ours (merge-tree accepts a tree there). A root
+	/// commit's patch is diffed against the empty tree; a merge commit in
+	/// the range stops the preview
+	/// ([`RebasePreviewOutcome::UnsupportedMerge`]) because a plain rebase
+	/// drops merges rather than replaying them.
+	pub fn merge_preview_rebase(&self, onto: &str) -> Result<RebasePreview> {
+		let blank = RebasePreview {
+			outcome: RebasePreviewOutcome::Clean,
+			onto: onto.to_owned(),
+			base: None,
+			total: 0,
+			stop_index: None,
+			stop_commit: None,
+			stop_subject: None,
+			entries: Vec::new(),
+			notes: Vec::new(),
+		};
+		if self.head_sha()?.is_none() {
+			return Ok(RebasePreview { outcome: RebasePreviewOutcome::UnbornHead, ..blank });
+		}
+		let base = self.merge_base(onto, "HEAD")?;
+		let commits = self.rev_list_range(onto, "HEAD")?;
+		if commits.is_empty() {
+			return Ok(RebasePreview { outcome: RebasePreviewOutcome::NothingToReplay, base, ..blank });
+		}
+		let total = commits.len();
+		let quarantine = ObjectQuarantine::new(&self.info().common_dir)?;
+		let mut current = onto.to_owned();
+		for (index, commit) in commits.iter().enumerate() {
+			let details = self.commit_details(commit)?;
+			let subject = details.message.lines().next().unwrap_or_default().to_owned();
+			let stop = |outcome| RebasePreview {
+				outcome,
+				base: base.clone(),
+				total,
+				stop_index: Some(index),
+				stop_commit: Some(commit.clone()),
+				stop_subject: Some(subject),
+				..blank.clone()
+			};
+			if details.parents.len() > 1 {
+				return Ok(stop(RebasePreviewOutcome::UnsupportedMerge));
+			}
+			// A rebase step is one commit's patch: its parent is the merge
+			// base (the empty tree for a root commit, which has none).
+			let step_base = details.parents.first().map_or(EMPTY_TREE, String::as_str);
+			let preview = self.merge_preview_quarantined(&current, commit, Some(step_base), &quarantine)?;
+			if !preview.clean {
+				let mut stopped = stop(RebasePreviewOutcome::Stop);
+				stopped.entries = preview.entries;
+				stopped.notes = preview.notes;
+				return Ok(stopped);
+			}
+			current = preview.tree.ok_or_else(|| {
+				Error::backend("git merge-tree", "clean preview reported no result tree")
+			})?;
+		}
+		Ok(RebasePreview { outcome: RebasePreviewOutcome::Clean, base, total, ..blank })
 	}
 
 	/// Names of the custom merge drivers (`merge.<name>.*`) git's configuration
@@ -1348,6 +1473,83 @@ mod tests {
 				.unwrap()
 				.clean
 		);
+	}
+
+	/// Loose objects in the repository's own store (`git count-objects` count).
+	fn loose_objects(dir: &Path) -> usize {
+		let out = git(dir, &["count-objects", "-v"]);
+		out.lines()
+			.find_map(|line| line.strip_prefix("count: "))
+			.and_then(|count| count.trim().parse().ok())
+			.expect("count-objects reports a count")
+	}
+
+	#[test]
+	fn preview_writes_no_objects_into_the_repository() {
+		let (temp, repo) = fixture();
+		let dir = temp.path();
+		git(dir, &["checkout", "-q", "-b", "topic"]);
+		std::fs::write(dir.join("base.txt"), "one\ntopic\nthree\n").unwrap();
+		git(dir, &["commit", "-qam", "topic"]);
+		std::fs::write(dir.join("second.txt"), "topic\n").unwrap();
+		git(dir, &["add", "-A"]);
+		git(dir, &["commit", "-qm", "topic second"]);
+		git(dir, &["checkout", "-q", "main"]);
+		std::fs::write(dir.join("base.txt"), "one\nmain\nthree\n").unwrap();
+		git(dir, &["commit", "-qam", "main"]);
+		git(dir, &["checkout", "-q", "topic"]);
+
+		let before = loose_objects(dir);
+		let preview = repo.merge_preview(None, "main", None).unwrap();
+		assert!(!preview.clean);
+		let rebase = repo.merge_preview_rebase("main").unwrap();
+		assert_eq!(rebase.outcome, RebasePreviewOutcome::Stop);
+		assert_eq!(loose_objects(dir), before);
+	}
+
+	#[test]
+	fn rebase_preview_handles_root_and_merge_commits() {
+		let (temp, repo) = fixture();
+		let dir = temp.path();
+		// Unrelated histories: replaying onto main starts at side's root.
+		git(dir, &["checkout", "-q", "--orphan", "side"]);
+		git(dir, &["rm", "-q", "-rf", "."]);
+		std::fs::write(dir.join("base.txt"), "one\nside\nthree\n").unwrap();
+		git(dir, &["add", "-A"]);
+		git(dir, &["commit", "-qm", "side root"]);
+		std::fs::write(dir.join("second.txt"), "side\n").unwrap();
+		git(dir, &["add", "-A"]);
+		git(dir, &["commit", "-qm", "side second"]);
+
+		let preview = repo.merge_preview_rebase("main").unwrap();
+		assert_eq!(preview.outcome, RebasePreviewOutcome::Stop);
+		assert_eq!(preview.total, 2);
+		assert_eq!(preview.stop_index, Some(0));
+		assert_eq!(preview.stop_subject.as_deref(), Some("side root"));
+		assert_eq!(preview.base, None);
+
+		// A merge commit in the range stops the preview as unsupported, even
+		// when every earlier step replays cleanly.
+		let (temp, repo) = fixture();
+		let dir = temp.path();
+		git(dir, &["checkout", "-q", "-b", "topic"]);
+		std::fs::write(dir.join("topic.txt"), "topic\n").unwrap();
+		git(dir, &["add", "-A"]);
+		git(dir, &["commit", "-qm", "topic work"]);
+		git(dir, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+		std::fs::write(dir.join("side.txt"), "side\n").unwrap();
+		git(dir, &["add", "-A"]);
+		git(dir, &["commit", "-qm", "side work"]);
+		git(dir, &["checkout", "-q", "topic"]);
+		git(dir, &["merge", "-q", "--no-ff", "-m", "merge main side", "side"]);
+		git(dir, &["checkout", "-q", "main"]);
+		std::fs::write(dir.join("main.txt"), "main\n").unwrap();
+		git(dir, &["add", "-A"]);
+		git(dir, &["commit", "-qm", "main work"]);
+		git(dir, &["checkout", "-q", "topic"]);
+		let preview = repo.merge_preview_rebase("main").unwrap();
+		assert_eq!(preview.outcome, RebasePreviewOutcome::UnsupportedMerge);
+		assert_eq!(preview.stop_subject.as_deref(), Some("merge main side"));
 	}
 
 	#[test]

@@ -288,8 +288,38 @@ pub struct VcsMergePreview {
 	pub clean:   bool,
 	pub entries: Vec<VcsUnmergedEntry>,
 	pub notes:   Vec<String>,
-	/// Tree written by `git merge-tree`, for chaining previews.
+	/// Tree `git merge-tree` wrote into a deleted quarantine; names the
+	/// would-be tree, which is not stored in the repository.
 	pub tree:    Option<String>,
+}
+/// How a rebase preview ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum VcsRebasePreviewOutcome {
+	#[napi(value = "clean")]
+	Clean,
+	#[napi(value = "stop")]
+	Stop,
+	#[napi(value = "unsupported-merge")]
+	UnsupportedMerge,
+	#[napi(value = "nothing-to-replay")]
+	NothingToReplay,
+	#[napi(value = "unborn-head")]
+	UnbornHead,
+}
+/// What replaying HEAD's commits onto a revision would do, without touching
+/// the checkout or the repository's object store.
+#[napi(object)]
+pub struct VcsRebasePreview {
+	pub outcome:      VcsRebasePreviewOutcome,
+	pub onto:         String,
+	pub base:         Option<String>,
+	pub total:        u32,
+	pub stop_index:   Option<u32>,
+	pub stop_commit:  Option<String>,
+	pub stop_subject: Option<String>,
+	pub entries:      Vec<VcsUnmergedEntry>,
+	pub notes:        Vec<String>,
 }
 /// A staged file that still holds conflict markers.
 #[napi(object)]
@@ -618,6 +648,27 @@ impl From<core::MergePreview> for VcsMergePreview {
 			entries: v.entries.into_iter().map(Into::into).collect(),
 			notes:   v.notes,
 			tree:    v.tree,
+		}
+	}
+}
+impl From<core::RebasePreview> for VcsRebasePreview {
+	fn from(v: core::RebasePreview) -> Self {
+		Self {
+			outcome:      match v.outcome {
+				core::RebasePreviewOutcome::Clean => VcsRebasePreviewOutcome::Clean,
+				core::RebasePreviewOutcome::Stop => VcsRebasePreviewOutcome::Stop,
+				core::RebasePreviewOutcome::UnsupportedMerge => VcsRebasePreviewOutcome::UnsupportedMerge,
+				core::RebasePreviewOutcome::NothingToReplay => VcsRebasePreviewOutcome::NothingToReplay,
+				core::RebasePreviewOutcome::UnbornHead => VcsRebasePreviewOutcome::UnbornHead,
+			},
+			onto:         v.onto,
+			base:         v.base,
+			total:        v.total as u32,
+			stop_index:   v.stop_index.map(|index| index as u32),
+			stop_commit:  v.stop_commit,
+			stop_subject: v.stop_subject,
+			entries:      v.entries.into_iter().map(Into::into).collect(),
+			notes:        v.notes,
 		}
 	}
 }
@@ -1888,6 +1939,19 @@ impl VcsGitRepo {
 		blocking("vcs.mergePreview", self.inner.clone(), signal, move |r| {
 			r.merge_preview(ours.as_deref(), &theirs, merge_base.as_deref())
 				.map(Into::into)
+		})
+	}
+
+	/// What replaying HEAD's commits onto `onto` would do, without touching
+	/// the checkout or the repository's object store.
+	#[napi]
+	pub fn merge_preview_rebase(
+		&self,
+		onto: String,
+		signal: Option<Unknown>,
+	) -> Promise<VcsRebasePreview> {
+		blocking("vcs.mergePreviewRebase", self.inner.clone(), signal, move |r| {
+			r.merge_preview_rebase(&onto).map(Into::into)
 		})
 	}
 
