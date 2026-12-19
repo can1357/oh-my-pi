@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed DeepSeek V4 thinking-level mapping on hosts that use the low/high/max effort scale: Medium now runs at `high` instead of `low`, and XHigh runs at `high`. Hosts that publish their own medium or xhigh levels keep them.
+- OpenAI discovery no longer lists the Chat-Completions-only audio models (`gpt-audio`, `gpt-audio-mini` and their snapshots) as Responses models; OpenAI rejects them there with "not supported with the Responses API" ([#23548](https://github.com/can1357/oh-my-pi/pull/23548) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.3] - 2026-12-19
 
