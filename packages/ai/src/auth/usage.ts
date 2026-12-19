@@ -161,6 +161,8 @@ export class UsageService implements UsageApi {
 	#runtimeUsageProviderOverrides: Map<Provider, { provider: UsageProvider; apiKey?: string }> = new Map();
 	/** Configuration-sourced providers (models.yml gateways); above the resolver, below runtime overrides. */
 	#configuredUsageProviders: Map<Provider, UsageProvider> = new Map();
+	/** Whether reports read a provider's saved-reset inventory; see {@link UsageApi.setResetInventory}. */
+	#resetInventory = false;
 	/** One probe per credential report key, tagged with the refresh epoch it can answer. */
 	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageReport | null> }> = new Map();
 	#usageHeaderIngestAt: Map<string, number> = new Map();
@@ -244,10 +246,15 @@ export class UsageService implements UsageApi {
 		this.#runtimeUsageProviderOverrides = previous.#runtimeUsageProviderOverrides;
 		this.#configuredUsageProviders = previous.#configuredUsageProviders;
 		this.#refreshIntervalMs = previous.#refreshIntervalMs;
+		this.#resetInventory = previous.#resetInventory;
 	}
 
 	setRefreshInterval(intervalMs: number | null): void {
 		this.#refreshIntervalMs = intervalMs;
+	}
+
+	setResetInventory(enabled: boolean): void {
+		this.#resetInventory = enabled;
 	}
 
 	/**
@@ -450,6 +457,7 @@ export class UsageService implements UsageApi {
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
+				resetInventory: this.#resetInventory,
 			});
 			// Attribute the report to the credential's organization. The orgId and
 			// orgName fallbacks apply independently: Claude's usage endpoint stamps

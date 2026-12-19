@@ -38,8 +38,8 @@ export interface ResetSpendAttempt {
 	 * fell), `left_pool` (the session may no longer use the account).
 	 */
 	code: string;
-	/** Planner rule behind an automatic spend. */
-	reason?: "blocked-account" | "expiring-credit";
+	/** Planner rule behind an automatic spend: `blocked-account` or `expiring-credit` for Codex and Claude, `blocked`, `salvage` or `last-chance` for Z.AI. */
+	reason?: "blocked-account" | "expiring-credit" | "blocked" | "salvage" | "last-chance";
 	/** Window whose consent governed an automatic spend. */
 	window?: string;
 	creditId?: string;

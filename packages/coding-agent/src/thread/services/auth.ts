@@ -299,6 +299,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"usage.setProvider": (storage, provider, usageProvider, apiKey) =>
 			storage.usage.setProvider(provider, usageProvider, apiKey),
 		"usage.setRefreshInterval": (storage, intervalMs) => storage.usage.setRefreshInterval(intervalMs),
+		"usage.setResetInventory": (storage, enabled) => storage.usage.setResetInventory(enabled),
 		"usage.removeProvider": (storage, provider) => storage.usage.removeProvider(provider),
 		"usage.replaceConfiguredProviders": (storage, providers) =>
 			storage.usage.replaceConfiguredProviders(new Map(providers)),
@@ -330,6 +331,10 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"resets.redeem": (storage, options) => {
 			const { baseUrls, ...rest } = options;
 			return storage.resets.redeem({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
+		},
+		"resets.claimOpportunity": (storage, options) => {
+			const { baseUrls, ...rest } = options;
+			return storage.resets.claimOpportunity({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
 		},
 
 		"blocks.list": (storage, credentialIds) => storage.blocks.list(credentialIds),
