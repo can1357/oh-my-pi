@@ -227,66 +227,78 @@ export async function stageResolvedFiles(
 	files: ReadonlyArray<{ absolutePath: string; text: string }>,
 	signal: AbortSignal | undefined,
 ): Promise<string> {
-	const repo = vcs.git(session.cwd);
-	if (!repo) return "";
-	const state = await repo.mergeState(signal);
-	if (state.entries.length === 0) return "";
-	const unmergedPaths = new Set(state.entries.map(entry => entry.path));
-	const root = repo.info().repoRoot;
-	const lines: string[] = [];
-	const stageable: Array<{ repoPath: string; absolutePath: string }> = [];
+	// Each file is staged in the repository that owns its path — in a child
+	// checkout the session cwd's repository is a different one, and staging
+	// there would miss (or worse, misname) the resolved path.
+	const groups = new Map<string, { repo: VcsGitRepo; root: string; files: Array<{ absolutePath: string; text: string }> }>();
 	for (const file of files) {
-		const repoPath = path.relative(root, file.absolutePath).split(path.sep).join("/");
-		if (!unmergedPaths.has(repoPath)) continue;
-		const blocks = scanConflictLines(file.text.split("\n"), 1).length;
-		if (blocks > 0) {
-			const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
-			lines.push(`Left unstaged: ${blocks} conflict block(s) remain in ${display} — read \`${display}:conflicts\``);
-			continue;
-		}
-		stageable.push({ repoPath, absolutePath: file.absolutePath });
+		const repo = vcs.git(path.dirname(file.absolutePath));
+		if (!repo) continue;
+		const root = repo.info().repoRoot;
+		const group = groups.get(root) ?? { repo, root, files: [] };
+		group.files.push(file);
+		groups.set(root, group);
 	}
-	if (stageable.length === 0) return lines.join("\n");
-	if (!cfgMergeAutoStage.get(session.settings)) {
-		for (const file of stageable) {
-			const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
-			lines.push(
-				`Resolved but not staged: ${display} — auto-staging is off (\`git.merge.autoStage\`); stage it explicitly with \`git add ${display}\`.`,
-			);
+	const allLines: string[] = [];
+	for (const { repo, root, files: groupFiles } of groups.values()) {
+		const state = await repo.mergeState(signal);
+		if (state.entries.length === 0) continue;
+		const unmergedPaths = new Set(state.entries.map(entry => entry.path));
+		const lines: string[] = [];
+		const stageable: Array<{ repoPath: string; absolutePath: string }> = [];
+		for (const file of groupFiles) {
+			const repoPath = path.relative(root, file.absolutePath).split(path.sep).join("/");
+			if (!unmergedPaths.has(repoPath)) continue;
+			const blocks = scanConflictLines(file.text.split("\n"), 1).length;
+			if (blocks > 0) {
+				const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
+				lines.push(`Left unstaged: ${blocks} conflict block(s) remain in ${display} — read \`${display}:conflicts\``);
+				continue;
+			}
+			stageable.push({ repoPath, absolutePath: file.absolutePath });
 		}
-		lines.push(`${state.entries.length} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
-		return lines.join("\n");
-	}
-	const report = await withRepoLock(
-		session.cwd,
-		() =>
-			repo.mergeResolve(
-				stageable.map(file => ({ path: file.repoPath, choice: "worktree" })),
+		if (stageable.length > 0 && !cfgMergeAutoStage.get(session.settings)) {
+			for (const file of stageable) {
+				const display = formatPathRelativeToCwd(file.absolutePath, session.cwd);
+				lines.push(
+					`Resolved but not staged: ${display} — auto-staging is off (\`git.merge.autoStage\`); stage it explicitly with \`git add ${display}\`.`,
+				);
+			}
+			lines.push(`${state.entries.length} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
+		} else if (stageable.length > 0) {
+			const report = await withRepoLock(
+				root,
+				() =>
+					repo.mergeResolve(
+						stageable.map(file => ({ path: file.repoPath, choice: "worktree" })),
+						signal,
+					),
 				signal,
-			),
-		signal,
-	);
-	const absoluteOf = new Map(stageable.map(file => [file.repoPath, file.absolutePath]));
-	for (const outcome of report.outcomes) {
-		if (outcome.status === "refused") {
-			lines.push(`Left unstaged: ${outcome.reason}`);
-		} else if (outcome.status === "resolved") {
-			const absolutePath = absoluteOf.get(outcome.path)!;
-			lines.push(`Staged ${formatPathRelativeToCwd(absolutePath, session.cwd)}.`);
+			);
+			const absoluteOf = new Map(stageable.map(file => [file.repoPath, file.absolutePath]));
+			for (const outcome of report.outcomes) {
+				if (outcome.status === "refused") {
+					lines.push(`Left unstaged: ${outcome.reason}`);
+				} else if (outcome.status === "resolved") {
+					const absolutePath = absoluteOf.get(outcome.path)!;
+					lines.push(`Staged ${formatPathRelativeToCwd(absolutePath, session.cwd)}.`);
+				}
+			}
+			const totalPaths = (await recordedConflictCount(repo)) ?? state.entries.length;
+			if (report.remaining === 0) {
+				const command = continueCommand(state.operation);
+				lines.push(
+					command
+						? `All ${totalPaths} paths of this ${describeOperation(state.operation)} are resolved — continue with \`${command}\`.`
+						: "All conflicted paths are resolved; no git operation is waiting.",
+				);
+			} else {
+				lines.push(`${report.remaining} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
+			}
 		}
+		allLines.push(...lines);
 	}
-	const totalPaths = (await recordedConflictCount(repo)) ?? state.entries.length;
-	if (report.remaining === 0) {
-		const command = continueCommand(state.operation);
-		lines.push(
-			command
-				? `All ${totalPaths} paths of this ${describeOperation(state.operation)} are resolved — continue with \`${command}\`.`
-				: "All conflicted paths are resolved; no git operation is waiting.",
-		);
-	} else {
-		lines.push(`${report.remaining} unmerged path(s) left in this ${describeOperation(state.operation)}.`);
-	}
-	return lines.join("\n");
+	return allLines.join("\n");
 }
 
 /** Paths git recorded as this merge's conflicts (`# Conflicts:` in

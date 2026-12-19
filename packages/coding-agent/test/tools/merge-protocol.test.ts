@@ -277,6 +277,26 @@ describe("merge://", () => {
 		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("");
 	});
 
+	it("auto-stages in the repository that owns the resolved file, not the session cwd's", async () => {
+		const selected = await conflictedRepo("selected");
+		const held = await conflictedRepo("held");
+		const { read, write, session } = await toolsFor(held.root, selected.root, { "git.merge.autoStage": true });
+		await read("merge://");
+		await write(
+			"merge://",
+			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @ours", "*.toml: @ours", "src/deep/nested.txt: @ours"].join(
+				"\n",
+			),
+		);
+		const entry = getConflictHistory(session)
+			.entries()
+			.find(block => block.absolutePath === path.join(selected.root, "shared.txt"));
+		expect(entry).toBeDefined();
+		const text = await write(`conflict://${entry!.id}`, "a\nresolved\nc\n");
+		expect(text).toContain("All 6 paths of this merge are resolved — continue with `git merge --continue`.");
+		expect(await runGit(selected.root, "diff", "--name-only", "--diff-filter=U")).toBe("");
+	});
+
 	it("leaves the last resolved block unstaged by default", async () => {
 		const { root, read, write, session } = await conflictedRepo();
 		await read("merge://");
