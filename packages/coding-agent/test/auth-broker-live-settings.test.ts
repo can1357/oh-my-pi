@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cfgAuthBrokerUrl, cfgAuthUnpausedProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgZaiResetsAutoRedeem } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { saveEnv, type TestBroker, startTestBroker } from "./helpers/t-coding-agen-41";
 
 const PROVIDER = "live-broker-test";
@@ -198,5 +199,32 @@ describe("auth broker settings take effect live", () => {
 		const authStorage = await discover(agentDir, { settings });
 
 		expect(await authStorage.keys.get(paused)).toBe(expected);
+	});
+
+	it("asks usage for Z.AI reset inventory only while auto-claim is explicitly yes", async () => {
+		const agentDir = tempDir.join("agent");
+		const settings = await Settings.loadIsolated({ cwd: tempDir.path(), agentDir });
+		const authStorage = new AuthStorage(await SqliteAuthCredentialStore.open(tempDir.join("zai-inventory.db")));
+		cleanups.push(() => authStorage.close());
+		const setResetInventory = vi.spyOn(authStorage.usage, "setResetInventory");
+		const sync = createAuthStorageSettingsSync(settings, authStorage);
+		cleanups.push(() => sync.stop());
+		const enabledCalls = () => setResetInventory.mock.calls.map(([enabled]) => enabled);
+
+		// Unset (the default) makes no zcode inventory call on usage reports:
+		// only an explicit yes opts in, and no/unset switch it back off live.
+		expect(enabledCalls()).toEqual([false]);
+		cfgZaiResetsAutoRedeem.set(settings, "yes");
+		await Promise.resolve();
+		await sync.settled();
+		expect(enabledCalls()).toEqual([false, true]);
+		cfgZaiResetsAutoRedeem.set(settings, "no");
+		await Promise.resolve();
+		await sync.settled();
+		expect(enabledCalls()).toEqual([false, true, false]);
+		cfgZaiResetsAutoRedeem.set(settings, "unset");
+		await Promise.resolve();
+		await sync.settled();
+		expect(enabledCalls()).toEqual([false, true, false, false]);
 	});
 });

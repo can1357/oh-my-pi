@@ -555,7 +555,7 @@ describe("ResetCredits zai integration", () => {
 });
 
 describe("zai usage report resetCredits", () => {
-	function usageCtx(offers: unknown, failStatus?: number): UsageFetchContext {
+	function usageCtx(offers: unknown, failStatus?: number, resetInventory?: boolean): UsageFetchContext {
 		const fetch: FetchImpl = async input => {
 			const url = String(input);
 			if (url.includes("/api/v1/coding-plan/reset/status")) {
@@ -573,7 +573,7 @@ describe("zai usage report resetCredits", () => {
 				},
 			});
 		};
-		return { fetch };
+		return { fetch, ...(resetInventory === undefined ? {} : { resetInventory }) };
 	}
 
 	it("surfaces live banked resets on the usage report when the credential carries the JWTs", async () => {
@@ -589,10 +589,11 @@ describe("zai usage report resetCredits", () => {
 				},
 				signal: undefined,
 			},
-			{
-				...usageCtx({ available_five_hour_resets: [{ expire_at: expireAt }], available_week_resets: [] }),
-				resetInventory: true,
-			},
+			usageCtx(
+				{ available_five_hour_resets: [{ expire_at: expireAt }], available_week_resets: [] },
+				undefined,
+				true,
+			),
 		);
 		expect(report?.resetCredits?.availableCount).toBe(1);
 		expect(report?.resetCredits?.nextCreditId).toBe(`five_hour:${expireAt}`);
@@ -606,7 +607,7 @@ describe("zai usage report resetCredits", () => {
 				credential: { type: "oauth", accessToken: "key.secret", zcodeJwt: "zcode-jwt", zaiOauthJwt: "maas-jwt" },
 				signal: undefined,
 			},
-			{ ...usageCtx([], 500), resetInventory: true },
+			usageCtx([], 500, true),
 		);
 		expect(withJwt?.resetCredits).toBeUndefined();
 		// An unauthorized listing degrades the same way: the report never fails.
@@ -616,12 +617,16 @@ describe("zai usage report resetCredits", () => {
 				credential: { type: "oauth", accessToken: "key.secret", zcodeJwt: "zcode-jwt", zaiOauthJwt: "maas-jwt" },
 				signal: undefined,
 			},
-			{ ...usageCtx([], 401), resetInventory: true },
+			usageCtx([], 401, true),
 		);
 		expect(unauthorized?.resetCredits).toBeUndefined();
 		const withoutJwt = await zaiUsageProvider.fetchUsage!(
 			{ provider: "zai", credential: { type: "oauth", accessToken: "key.secret" }, signal: undefined },
-			usageCtx([{ expire_at: Date.now() + HOUR }]),
+			usageCtx(
+				{ available_five_hour_resets: [{ expire_at: Date.now() + HOUR }], available_week_resets: [] },
+				undefined,
+				true,
+			),
 		);
 		// Without JWTs the reset route is never asked, so no stale offers appear.
 		expect(withoutJwt?.resetCredits).toBeUndefined();
@@ -629,7 +634,7 @@ describe("zai usage report resetCredits", () => {
 
 	it("makes no zcode call while the reset inventory is off, even when the credential carries the JWTs", async () => {
 		const asked: string[] = [];
-		const ctx = usageCtx([]);
+		const ctx = usageCtx([], undefined, false);
 		const fetch: UsageFetchContext["fetch"] = async (input, init) => {
 			asked.push(String(input));
 			return ctx.fetch(input, init);
@@ -640,7 +645,7 @@ describe("zai usage report resetCredits", () => {
 				credential: { type: "oauth", accessToken: "key.secret", zcodeJwt: "zcode-jwt", zaiOauthJwt: "maas-jwt" },
 				signal: undefined,
 			},
-			{ fetch },
+			{ ...ctx, fetch },
 		);
 
 		// The quota and model-usage routes still answer; the control plane is never asked.

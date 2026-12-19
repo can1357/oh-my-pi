@@ -317,8 +317,9 @@ export function createAuthStorageSettingsSync(
 	if (!sameBrokerSettings(observedSettings, initialSettings)) queueBrokerCheck();
 
 	authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
-	// The Z.AI control plane is asked for reset offers only while the reset feature is not off.
-	authStorage.usage.setResetInventory(cfgZaiResetsAutoRedeem.get(settings) !== "no");
+	// Usage reports ask the Z.AI control plane for reset offers only on an explicit yes:
+	// unset (the default) and no make no such call (the unset consent prompt lists directly).
+	authStorage.usage.setResetInventory(cfgZaiResetsAutoRedeem.get(settings) === "yes");
 	const stopPolicies = cfgAuthStorageSettings.listen(settings, (next, previous) => {
 		const policiesChanged =
 			next.usageReservePct !== previous.usageReservePct ||
@@ -329,7 +330,7 @@ export function createAuthStorageSettingsSync(
 			authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
 		}
 		if (next.zaiResetsAutoRedeem !== previous.zaiResetsAutoRedeem) {
-			authStorage.usage.setResetInventory(next.zaiResetsAutoRedeem !== "no");
+			authStorage.usage.setResetInventory(next.zaiResetsAutoRedeem === "yes");
 		}
 		pending = pending.then(async () => {
 			if (policiesChanged) await applyPolicies();
