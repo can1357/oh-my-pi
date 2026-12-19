@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `getDocsCacheDir()` to locate the materialized `omp://` documentation cache directory, honoring the `OMP_DOCS_CACHE_DIR` override ([#18647](https://github.com/can1357/oh-my-pi/pull/18647) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.8.3] - 2026-12-19
 
 ### Added
