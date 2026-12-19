@@ -646,18 +646,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#statements.push(stmt);
 			return stmt;
 		};
-		this.#dataVersionStmt = prepare<{ data_version: number }, []>("PRAGMA data_version");
-		this.#authRevisionStmt = prepare<{ revision: number }, []>(
-			"SELECT revision FROM auth_change_revision WHERE id = 1",
-		);
-		this.#localAuthRevisionStmt = prepare<{ revision: number }, []>(
-			"SELECT revision FROM auth_local_change_revision WHERE id = 1",
-		);
-		this.#dataVersion = this.#readDataVersion();
-		this.#authRevision = this.#readAuthRevision();
-		this.#localAuthRevision = this.#readLocalAuthRevision();
-
 		try {
+			this.#dataVersionStmt = prepare<{ data_version: number }, []>("PRAGMA data_version");
+			this.#authRevisionStmt = prepare<{ revision: number }, []>(
+				"SELECT revision FROM auth_change_revision WHERE id = 1",
+			);
+			this.#localAuthRevisionStmt = prepare<{ revision: number }, []>(
+				"SELECT revision FROM auth_local_change_revision WHERE id = 1",
+			);
+			this.#dataVersion = this.#readDataVersion();
+			this.#authRevision = this.#readAuthRevision();
+			this.#localAuthRevision = this.#readLocalAuthRevision();
 			this.#listActiveStmt = prepare<AuthRow, []>(
 				"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC",
 			);
