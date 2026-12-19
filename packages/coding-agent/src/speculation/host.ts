@@ -94,12 +94,12 @@ export function createSpeculativeToolExecutionConfig(
 	settings: Settings,
 	toolSession: ToolSession,
 	extensionRunner: SpeculationLifecycle,
-): SpeculativeToolExecutionConfig {
+) {
 	const host = new CodingAgentSpeculativeExecutionHost(settings, toolSession, extensionRunner);
 	return {
 		get enabled() {
 			return cfgTaskSpeculativeLaunch.get(settings);
 		},
 		host,
-	};
+	} satisfies SpeculativeToolExecutionConfig;
 }
