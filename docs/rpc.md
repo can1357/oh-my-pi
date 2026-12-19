@@ -507,6 +507,18 @@ remain `true` while `fastModeActive` is `false`. An explicit `set_fast_mode`
 enable expresses retry intent and clears that fallback so the provider attempt
 is re-armed.
 
+`planModeEnabled` reports whether plan mode is on. Prompting `/plan on` or
+`/plan off` sets it and does nothing when it already has that value; a bare
+`/plan` toggles it, and `/plan <task>` turns it on and prompts the task.
+Entering is refused while `plan.enabled` is off, in a `--no-tools` or
+`--plan-yolo` session, for a `--no-ui` host (which cannot show the plan
+approval), or while a goal is set. Plan mode belongs to one transcript: a new,
+switched, forked or reopened session starts outside it.
+
+`fastModeSupported` reports whether turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support while `fastModeActive` stays `true` until the endpoint rejects Fast. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Hosts that predate the field omit it, and support is then unknown.
+
+`extendedContextEnabled` reports whether larger context windows are on, from settings or `/extended-context`. `computerActive` reports whether computer use is loaded in the session, from settings or `/computer`. Neither says whether the mode could be turned on; `/computer on` still reports when computer use is unavailable in the session.
+
 `slowModeSupported` reports whether `/slow` applies to the active model: the
 `flex` service tier on OpenAI- and Google-family models, or the low-priority
 lane on direct Anthropic models. `slowModeEnabled` reports whether it is on for
@@ -527,6 +539,8 @@ may also report `allowanceLeftPercent`, while wrap-up reports whether
 field is absent outside both stages. No event carries it, so re-read
 `get_state` while a run is active, after `agent_end`, and after slash commands.
 
+`advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
+
 ```json
 {
 	"model": { "provider": "...", "id": "..." },
@@ -544,6 +558,10 @@ field is absent outside both stages. No event carries it, so re-read
 	"fastModeEnabled": false,
 	"tokensPerSecond": null,
 	"fastModeActive": false,
+	"planModeEnabled": false,
+	"fastModeSupported": true,
+	"extendedContextEnabled": false,
+	"computerActive": false,
 	"slowModeSupported": true,
 	"slowModeEnabled": true,
 	"slowModeScope": "global",
@@ -552,6 +570,8 @@ field is absent outside both stages. No event carries it, so re-read
 		"resetsAtSec": 1770000000,
 		"allowanceLeftPercent": 62
 	},
+	"advisorEnabled": true,
+	"advisors": [{ "name": "advisor", "status": "running", "model": { "provider": "...", "id": "..." } }],
 	"autoCompactionEnabled": true,
 	"messageCount": 0,
 	"queuedMessageCount": 0,
@@ -1034,7 +1054,7 @@ is active** to observe complete refresh lifecycles:
 {
   type: "cache_warming_start";
   phase: "streaming" | "idle";
-  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay under a one-token output cap
+  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a replay capped at 16 tokens on Responses and one on Messages or Converse
   provider: string;
   model: string; // model id
 }
@@ -1210,13 +1230,7 @@ transcript; they are checkpointed in the session's BTW history sidecar, which
 the TUI `/btw` history reads too. With `recordId`, the question is a follow-up
 in that topic and its earlier turns are replayed as context.
 
-With `inject: true`, the turn asks the model, like the TUI's `btw.inject`
-setting, to draft a steering prompt for the main session in one
-`<inject>…</inject>` block when the question calls for one. The flag applies
-to that `btw` call only; set it on each follow-up that should keep asking.
-When such a turn completes with a closed, non-blank block, its `btw_record`
-frame carries the block's text in `inject`, formatted exactly as the TUI sends
-it; send it to the main session with `prompt` or `steer`.
+An inject turn asks the model, like the TUI, to draft a steering prompt for the main session in one `<inject>…</inject>` block when the question calls for one. Omitting `inject` follows the user's `btw.inject` setting, read on each call; `true` or `false` overrides it for that `btw` call only, so a follow-up that omits it falls back to the setting again. When such a turn completes with a closed, non-blank block, its `btw_record` frame carries the block's text in `inject`, formatted exactly as the TUI sends it; send it to the main session with `prompt` or `steer`.
 
 ```json
 { "type": "btw_record", "record": { "id": "1596…", "answer": "Fix the build first.\n<inject>Pause the refactor and fix the failing build first.</inject>", "status": "complete", … }, "inject": "Pause the refactor and fix the failing build first." }
@@ -1394,6 +1408,16 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      `toolCallId` is the inner call's id, which has no `tool_execution_start`
      of its own, so hosts show the prompt on the `parentToolCallId` call. A
      direct call's `toolCallId` is the one on its `tool_execution_start`.
+     A plan approval (sent when the agent calls `propose` in plan mode) is an
+     approval select whose title previews the plan's first lines and whose
+     options are `Approve and execute` and `Refine plan`. It also carries
+     `planFilePath`, the plan file's absolute path, so hosts can open the
+     whole plan. Only the approve option approves; the agent then receives
+     the plan file as it is at that moment, including edits the host made
+     while the approval was open. Any other
+     answer, a dismissal, or a cancellation keeps plan mode on, and the agent
+     ends its turn and waits for the user's next message before revising the
+     plan.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support
@@ -1628,11 +1652,14 @@ process exits.
 
 ### Custom live endpoint
 
-Live sessions signal Codex with the session's ChatGPT (Codex) sign-in. Set
-`live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
-to run every live session (`/live`, `live_start`, `live_connect`, extension
-`startLive`) on that server instead; no Codex sign-in is needed, and offline mode
-(`models.offline`) allows it. Empty uses Codex. The server speaks the public
+Live sessions run on the service `live.provider` picks: Codex with the session's
+ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
+omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
+Stencil Cloud). Set `live.endpoint` to a server's base URL (for example
+`http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
+`live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
+sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
+`live.provider`. The server speaks the public
 OpenAI Realtime WebRTC API relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body

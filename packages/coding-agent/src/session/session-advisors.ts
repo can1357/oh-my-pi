@@ -43,6 +43,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
 	type AdvisorReviewMode,
@@ -145,7 +146,7 @@ import {
 	cfgAdvisorReviewMode,
 	cfgAdvisorSyncBacklog,
 } from "../advisor/settings";
-import { cfgCompaction, cfgContextPromotionEnabled } from "./context-settings";
+import { cfgCompaction, cfgContextPromotionEnabled, cfgToolsTextToolCalls } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
 
@@ -486,8 +487,11 @@ export interface AdvisorToolSlate {
 export interface AdvisorToolFactory {
 	/** Every tool name a slate can hold. */
 	names(): readonly string[];
-	/** Build the granted `names` against a new tool session. */
-	create(names: ReadonlySet<string>): AdvisorToolSlate;
+	/**
+	 * Build the granted `names` against a new tool session. `agent` names who calls them for extension hooks and
+	 * approvals (default: the advisor).
+	 */
+	create(names: ReadonlySet<string>, agent?: ExtensionAgentIdentity): AdvisorToolSlate;
 }
 
 /** Inputs that configure the advisor roster owned by a session. */
@@ -619,11 +623,15 @@ export interface SessionAdvisorsHost {
 /**
  * One advisor's status-line slice: runtime status, whether it has finished
  * reviewing the current yield, its queued or in-flight review backlog, and
- * whether the live runtime is parked at the pause boundary.
+ * whether the live runtime is parked at the pause boundary. `model` names the
+ * live runtime's model by provider and id only, so transport fields such as
+ * credential headers never reach RPC clients or mirrored peers; absent while
+ * no runtime is attached.
  */
 export interface AdvisorStatusOverviewEntry {
 	name: string;
 	status: AdvisorRuntimeStatus;
+	model?: Pick<Model, "provider" | "id">;
 	yielded: boolean;
 	backlog: number;
 	isPaused: boolean;
@@ -1604,6 +1612,7 @@ export class SessionAdvisors {
 				getToolContext: getAdvisorScopedToolContext,
 				getApiKey: requestModel => this.#host.modelRegistry.resolver(requestModel, advisorProviderSessionId),
 				streamFn: advisorStreamFn,
+				textToolCalls: cfgToolsTextToolCalls.get(this.#host.settings),
 				// Maintenance installs compactionSummary messages; the core Agent's
 				// default converter drops custom roles and would discard their replay.
 				convertToLlm: (messages, reader) => this.#host.convertToLlmForSideRequest(messages, reader),
@@ -3286,10 +3295,18 @@ export class SessionAdvisors {
 		// clear on reset() but #advisorStatuses lags until the next build.
 		const liveStatusBySlug = new Map<
 			string,
-			{ status: AdvisorRuntimeStatus; yielded: boolean; canReview: boolean; backlog: number; isPaused: boolean }
+			{
+				status: AdvisorRuntimeStatus;
+				model: Pick<Model, "provider" | "id">;
+				yielded: boolean;
+				canReview: boolean;
+				backlog: number;
+				isPaused: boolean;
+			}
 		>();
 		for (const a of this.#advisors) {
 			liveStatusBySlug.set(a.slug, {
+				model: { provider: a.model.provider, id: a.model.id },
 				status: a.runtime.quotaExhausted ? "quota_exhausted" : a.runtime.failureNotified ? "error" : "running",
 				backlog: a.runtime.backlog,
 				yielded: a.runtime.yielded,
@@ -3302,6 +3319,7 @@ export class SessionAdvisors {
 			return {
 				name,
 				status: live?.status ?? status,
+				model: live?.model,
 				backlog: live?.backlog ?? 0,
 				isPaused: live?.isPaused ?? false,
 				// The eye only closes after the primary itself has yielded: while it

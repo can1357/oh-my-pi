@@ -529,6 +529,8 @@ export class Composer {
 	readonly #afterLoads: (() => void)[] = [];
 	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
 	#attached: PromiseWithResolvers<void> | undefined;
+	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}). */
+	#reservations = 0;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -549,7 +551,11 @@ export class Composer {
 	#typedRichText: ParseTypedRichTextOptions | undefined;
 	#autocomplete: AutocompleteProvider | undefined;
 	readonly #actionHandlers: ComposerActionHandler[] = [];
-	#spaceHold: SpaceHoldGesture | undefined;
+	readonly #spaceHold = signal<SpaceHoldGesture | undefined>(undefined);
+	/** What the last key typed as a push-to-talk candidate, while the draft and caret stay as it left them. */
+	#holdTyped:
+		| { readonly key: string; readonly length: number; readonly revision: number; readonly cursor: number }
+		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
 	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
@@ -1195,15 +1201,22 @@ export class Composer {
 		}
 	}
 
+	/** Whether the draft has an attachment still loading, or a paste still preparing its parts ({@link reserveAttachments}). */
+	#hasPendingLoad(): boolean {
+		return (
+			this.#reservations > 0 ||
+			this.#document
+				.peek()
+				.atoms.some(
+					atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+				)
+		);
+	}
+
 	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
 	#settled(): void {
 		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) this.#releaseHeld(true);
+		if (!this.#hasPendingLoad()) this.#releaseHeld(true);
 	}
 
 	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
@@ -1215,16 +1228,26 @@ export class Composer {
 	}
 
 	/**
+	 * Hold submissions for a paste that has not placed its parts yet, as for a loading chip, until
+	 * the returned release runs (once). Covers the Send action, which no input hold sees.
+	 */
+	reserveAttachments(): () => void {
+		this.#reservations++;
+		let reserved = true;
+		return () => {
+			if (!reserved) return;
+			reserved = false;
+			this.#reservations--;
+			this.#settled();
+		};
+	}
+
+	/**
 	 * Hold `run` (a submission) until the draft's attachments still loading are in or gone. False
 	 * when none loads: the caller goes ahead now. A new draft drops what is held.
 	 */
 	afterAttachments(run: () => void): boolean {
-		const hasPendingLoad = this.#document
-			.peek()
-			.atoms.some(
-				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
-			);
-		if (!hasPendingLoad) return false;
+		if (!this.#hasPendingLoad()) return false;
 		this.#afterLoads.push(run);
 		return true;
 	}
@@ -1542,10 +1565,16 @@ export class Composer {
 		this.#predictions.set(predictions);
 	}
 
+	/** A selection can end at the caret too, but inserting a suffix would replace it. */
+	#hasSelection(): boolean {
+		const range = this.field.fieldSelection!.range(this.#cursor()) ?? this.#vim?.selection();
+		return !!range && range.from < range.to;
+	}
+
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
 	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
 		const choices = this.#predictions()?.choices();
-		if (!choices?.length || this.#completion() !== null) return undefined;
+		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
 		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
@@ -1584,7 +1613,7 @@ export class Composer {
 	/** The word completion shown as ghost text at the end of the caret's line (never over a prediction). */
 	readonly #shownWord = computed((): string | undefined => {
 		const source = this.#words();
-		if (!source || this.#completion() !== null || this.#shownPrediction()) return undefined;
+		if (!source || this.#completion() !== null || this.#shownPrediction() || this.#hasSelection()) return undefined;
 		source.revision();
 		const at = this.#wordQuery();
 		if (!at) return undefined;
@@ -1640,7 +1669,7 @@ export class Composer {
 		if (prediction) return prediction.suffix;
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
-		if (choices && choices.length > 1 && !typed.includes("\n") && choices.includes(typed)) {
+		if (choices && choices.length > 1 && !this.#hasSelection() && !typed.includes("\n") && choices.includes(typed)) {
 			const tab = actionKey("tui.input.tab");
 			if (tab) return ` ${tab} ${choices.length - 1} more`;
 		}
@@ -1655,21 +1684,31 @@ export class Composer {
 	}
 
 	/**
-	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held by their auto-repeat
-	 * cadence start `handler`; `undefined` turns it off.
+	 * Push-to-talk on a held key: `keys` (KeyEvent ids) recognized as held start `handler`, by their
+	 * auto-repeat cadence or, where the terminal reports holds (Tern), by its `hold` events;
+	 * `undefined` turns it off.
 	 */
 	setSpaceHold(keys: readonly string[], handler: SpaceHoldHandler | undefined): void {
+		this.#spaceHold.peek()?.dispose();
 		if (!handler) {
-			this.#spaceHold?.dispose();
-			this.#spaceHold = undefined;
+			this.#spaceHold.set(undefined);
 			return;
 		}
-		this.#spaceHold ??= new SpaceHoldGesture(
+		const hold = new SpaceHoldGesture(
 			count => this.deleteBeforeCursor(count),
 			() => !this.#jump && !this.completing() && (this.vimMode() === null || this.vimMode() === "insert"),
 		);
-		this.#spaceHold.keys = keys;
-		this.#spaceHold.handler = handler;
+		hold.keys = keys;
+		hold.handler = handler;
+		this.#spaceHold.set(hold);
+	}
+
+	/** A terminal-reported hold of `key` starts: take back what its press typed, if nothing changed since. */
+	#untypeHeld(key: string): void {
+		const typed = this.#holdTyped;
+		this.#holdTyped = undefined;
+		if (typed?.key === key && typed.revision === this.#revision && typed.cursor === this.#cursor())
+			this.deleteBeforeCursor(typed.length);
 	}
 
 	// ─── Dictation target ───────────────────────────────────────────────────
@@ -2054,9 +2093,12 @@ export class Composer {
 			!signal.aborted &&
 			revision === this.#revision &&
 			cursor === this.#cursor();
+		// Providers read the flattened draft, where a chip is only its label: a token reaching into
+		// one (the `#1` of `📷 #1`) is the chip's text, not the user's, and could never be replaced.
+		const inChip = (prefix: string) => this.#document.peek().overlapsAtom(cursor - prefix.length, cursor);
 		const show = (result: AutocompleteSuggestions | null) => {
 			if (!current()) return;
-			if (!result?.items.length) {
+			if (!result?.items.length || inChip(result.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
@@ -2074,7 +2116,7 @@ export class Composer {
 
 		const showMention = (snapshot: UnifiedMentionSnapshot | null, isFinal: boolean) => {
 			if (!current()) return;
-			if (!snapshot) {
+			if (!snapshot || inChip(snapshot.prefix)) {
 				this.#completion.set(null);
 				return;
 			}
@@ -2548,7 +2590,8 @@ export class Composer {
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
-		const hold = this.#spaceHold;
+		this.#holdTyped = undefined;
+		const hold = this.#spaceHold.peek();
 		if (hold) {
 			const typed = holdText(key);
 			const step = hold.process(key.id, typed?.length ?? 0);
@@ -2561,6 +2604,13 @@ export class Composer {
 				const len = this.#text().length;
 				const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
 				hold.recordTyped(took ? typed.length : 0);
+				if (took)
+					this.#holdTyped = {
+						key: key.id,
+						length: typed.length,
+						revision: this.#revision,
+						cursor: this.#cursor(),
+					};
 				return true;
 			}
 		}
@@ -2577,9 +2627,24 @@ export class Composer {
 	handleDraftKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#finishJump(key)) return true;
+		const bindings = getKeybindings();
+		const open = this.#completion();
+		// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
+		const up = open?.mention !== undefined && nativeRendering();
+		const completionNav = open?.items.length
+			? bindings.matches(key, up ? "tui.select.down" : "tui.select.up")
+				? "prev"
+				: bindings.matches(key, up ? "tui.select.up" : "tui.select.down")
+					? "next"
+					: bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp")
+						? "pagePrev"
+						: bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown")
+							? "pageNext"
+							: undefined
+			: undefined;
 		const vim = this.#vim;
 		if (vim) {
-			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && this.#completion() !== null) {
+			if (vim.mode() === "insert" && (key.id === "escape" || key.id === "ctrl+[") && open) {
 				this.#closeCompletion();
 				return true;
 			}
@@ -2587,13 +2652,13 @@ export class Composer {
 				this.#typingAt = -1;
 				this.#provisionalSpace = undefined;
 			}
-			if (vim.handle(key)) {
+			// A menu reopened with Tab owns its navigation keys before Vim treats them as motions.
+			if (!completionNav && vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
 			}
 		}
 		if (this.#backslashSubmit(key)) return true;
-		const bindings = getKeybindings();
 		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
 		if (this.#handleKill(key, bindings)) return true;
 		if (!vim && bindings.matches(key, "tui.editor.redo")) {
@@ -2603,7 +2668,8 @@ export class Composer {
 		const submit = bindings.matches(key, "tui.input.submit");
 		const tab = bindings.matches(key, "tui.input.tab");
 		const right = bindings.matches(key, "tui.editor.cursorRight");
-		const open = this.#completion();
+		// Tab leaves the selection intact; the field handles Right by collapsing it.
+		if ((tab || right) && this.#hasSelection()) return tab;
 		if (open) {
 			if (bindings.matches(key, "tui.select.cancel")) {
 				this.#closeCompletion();
@@ -2631,16 +2697,11 @@ export class Composer {
 				}
 			}
 			const count = open.items.length;
-			// Drawn natively, a mention's list reads up from its bar (`flow: "up"`): up walks away from it.
-			const up = open.mention !== undefined && nativeRendering();
 			let selected: number;
-			if (bindings.matches(key, up ? "tui.select.down" : "tui.select.up"))
-				selected = (open.selected + count - 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.up" : "tui.select.down"))
-				selected = (open.selected + 1) % count;
-			else if (bindings.matches(key, up ? "tui.select.pageDown" : "tui.select.pageUp"))
-				selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
-			else if (bindings.matches(key, up ? "tui.select.pageUp" : "tui.select.pageDown"))
+			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
+			else if (completionNav === "next") selected = (open.selected + 1) % count;
+			else if (completionNav === "pagePrev") selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
+			else if (completionNav === "pageNext")
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
 			else {
 				if (submit || key.raw === "\n") {
@@ -2650,7 +2711,6 @@ export class Composer {
 				const atEnd =
 					right &&
 					open.items[open.selected]?.inlineAction?.accept !== "pick" &&
-					!this.field.fieldSelection?.range(this.#cursor()) &&
 					(this.#cursor() === this.#text().length || this.#text()[this.#cursor()] === "\n");
 				if (tab || atEnd) {
 					this.#accept(open, "complete");
@@ -2670,8 +2730,7 @@ export class Composer {
 			void this.#complete(true);
 			return true;
 		}
-		if (right && this.field.fieldSelection!.anchor === null)
-			return this.#acceptPrediction() || this.#acceptWord(false);
+		if (right) return this.#acceptPrediction() || this.#acceptWord(false);
 		if (bindings.matches(key, "tui.editor.cursorUp")) return this.#historyUp();
 		if (bindings.matches(key, "tui.editor.cursorDown")) return this.#historyDown();
 		if (bindings.matches(key, "tui.editor.jumpForward")) this.#jump = "forward";
@@ -3448,12 +3507,14 @@ export class Composer {
 					return kind === "btw" ? undefined : kind;
 				}}
 				sendable={() => this.#nativeSendable()}
+				hold={() => this.#spaceHold()?.holdKeys()}
 				term={fieldTerm}
 				onEdit={event => this.#onEdit(event)}
 				onUndo={() => this.undo()}
 				onKey={key => this.#onKey(key)}
 				onPaste={paste => this.#onPaste(paste)}
 				onSend={text => this.#send(text)}
+				onHold={event => this.#spaceHold.peek()?.hold(event.held, event.on, key => this.#untypeHeld(key))}
 			/>
 		);
 

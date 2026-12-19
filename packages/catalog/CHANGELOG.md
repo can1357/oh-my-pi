@@ -4,7 +4,63 @@
 
 ### Added
 
-- Added Xiaomi MiMo TTS (`mimo-v2.5-tts`) on the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
+- Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
+
+### Changed
+
+- Google AI Ultra now defaults to Gemini Helium instead of Gemini 4 Neon
+
+### Fixed
+
+- LiteLLM's reported USD cost now takes precedence over static model pricing, including for free requests ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.8.2] - 2026-12-18
+
+### Breaking Changes
+
+- Removed the `stripDeepseekSpecialTokens` compatibility flag and the `strip-deepseek-special-tokens` catalog rule axis. DeepSeek replies now have these special tokens stripped automatically on all hosts.
+
+### Added
+
+- Claude and OpenAI models used through omp pass (`stencil`) now support native context compaction when Stencil Cloud advertises the `compaction` capability.
+
+### Changed
+
+- Providers that use the native Ollama API, including custom providers, can now recover text-formatted tool calls using catalog rules for DeepSeek, Kimi, and Qwen. The Ollama adapter also supports `compat.streamMarkupHealingPattern`.
+
+## [19.8.1] - 2026-12-18
+
+### Changed
+
+- omp pass (`stencil`) models now carry their list prices and are marked included in the pass
+- The omp pass (`stencil`) default model is now DeepSeek V4.1 Flash instead of Gemini 4 Neon
+
+### Fixed
+
+- Fixed the omp pass DeepSeek V4.1 Flash context window: 1M tokens instead of 128K
+- Dynamically routed LiteLLM models now use the gateway’s reported cost for streaming Chat Completions, even when the routing alias has no catalog price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23279](https://github.com/can1357/oh-my-pi/pull/23279) by [@callmejie6](https://github.com/callmejie6)).
+
+## [19.8.0] - 2026-12-17
+
+### Added
+
+- Added jev-1.16 to the catalog, served through Stencil and OpenRouter
+- Added the `stencil` provider for the omp pass. It discovers models from Stencil Cloud, uses each vendor’s native API, and supports `jev-*` judge models. Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment.
+- GPT-6.3 Astra on the omp pass now advertises audio input support, even when using the bundled catalog offline.
+- Added the `supports-delta-tunnel` provider rule to indicate support for the WebSocket delta tunnel at `/v1/tunnel`. Stencil enables this rule.
+
+### Changed
+
+- Default model selection for the smol, slow, and judge roles now prefers Stencil-hosted models
+- Stencil now appears first in `/login`, without the “invite only” label.
+- New sessions reuse the previously downloaded model catalog when it hasn’t changed, avoiding another download.
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Added support for Xiaomi MiMo text-to-speech (`mimo-v2.5-tts`) through the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
 
 ## [19.7.0] - 2026-12-15
 

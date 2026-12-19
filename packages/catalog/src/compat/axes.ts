@@ -202,9 +202,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-steering": wire("supportsSteering", ["openai-responses"]),
 	"uncached-instructions": wire("uncachedInstructions", ["openai-responses"]),
 	"supports-additional-tools": wire("supportsAdditionalTools", ["openai-responses"]),
-	"strip-deepseek-special-tokens": wire("stripDeepseekSpecialTokens", OAI),
 	"neutralize-deepseek-special-tokens": wire("neutralizeDeepseekSpecialTokens", ["openai"]),
-	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", OAI, "scalar", [
+	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", [...OAI, "ollama"], "scalar", [
 		"kimi",
 		"dsml",
 		"qwen",
@@ -375,6 +374,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 
 	// ── catalog metadata ──
 	"supports-websockets": { key: "supportsWebsockets", set: "catalog", shape: "scalar", values: [true, false] },
+	/** The provider serves the `omp-tunnel.v1` WebSocket tunnel at `/v1/tunnel` of its origin; enablement is the client's. */
+	"supports-delta-tunnel": { key: "supportsDeltaTunnel", set: "catalog", shape: "scalar", values: [true, false] },
 	"apply-patch-tool-type": {
 		key: "applyPatchToolType",
 		set: "catalog",
@@ -685,7 +686,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * How the provider's endpoint refreshes a prompt-cache entry without a real
 	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
 	 * the cache, and bills no output (first-party endpoint only). "replay":
-	 * re-send with a one-token output cap the wire enforces, read to terminal
+	 * re-send with the wire API's minimum output cap, read to terminal
 	 * usage. The coding agent's cache warmer reads it through
 	 * `compat/prompt-cache-refresh.ts`. Unassigned: no refresh, the entry
 	 * expires.
@@ -706,6 +707,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"remote-image-urls": { key: "remoteImageUrls", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
+	/** Chat Completions usage.cost is the authoritative USD charge when valid. */
+	"reports-completions-cost": {
+		key: "reportsCompletionsCost",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
 	"max-context-window": { key: "maxContextWindow", set: "catalog", shape: "scalar" },
 	/**

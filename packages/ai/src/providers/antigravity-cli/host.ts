@@ -64,6 +64,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+// agy accepts a steer by settling its in-flight prompt, which waits out the whole model call.
+const STEER_TIMEOUT_MS = 120_000;
 // An idle, turn-free ACP process can always be relaunched and reload its disk history.
 const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
@@ -129,6 +131,13 @@ export interface AgyHostOptions {
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
 	cancelTimeoutMs?: number;
+	/**
+	 * How long a steering prompt may wait for agy to settle its in-flight prompt; accepting a
+	 * steer waits out the entire previous model call. Independent of the parked tool's hold
+	 * limit: the hold-limit expiry timer is cancelled before the steer is sent, so it cannot
+	 * backstop this wait.
+	 */
+	steerTimeoutMs?: number;
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
@@ -221,6 +230,8 @@ export class AgyHost implements ProviderSessionState {
 	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
+	/** Calls that ran before their announcement; each late announcement is absorbed instead of credited to a later call. */
+	#unannounced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
 	constructor(options: AgyHostOptions = {}) {
@@ -228,6 +239,7 @@ export class AgyHost implements ProviderSessionState {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
+			steerTimeoutMs: options.steerTimeoutMs ?? STEER_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
@@ -236,6 +248,7 @@ export class AgyHost implements ProviderSessionState {
 		if (
 			this.#options.holdLimitMs <= 0 ||
 			this.#options.cancelTimeoutMs <= 0 ||
+			this.#options.steerTimeoutMs <= 0 ||
 			this.#options.holdLimitMs + this.#options.cancelTimeoutMs >= 180_000
 		) {
 			throw new Error("Antigravity CLI cancellation must finish before its 180s MCP deadline");
@@ -387,15 +400,7 @@ export class AgyHost implements ProviderSessionState {
 						const previous = this.#turn;
 						this.#prompt(model.id, steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
-						if (previous)
-							await this.#setup(
-								withTimeout(
-									previous.response.promise,
-									this.#options.cancelTimeoutMs,
-									"Antigravity CLI did not accept steering",
-									this.#options.schedule,
-								),
-							);
+						if (previous) await this.#awaitSteerAcceptance(previous);
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (delivery) {
@@ -452,6 +457,24 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI setup timed out",
 			this.#options.schedule,
 		);
+	}
+
+	/**
+	 * Steer acceptance waits out the whole previous model call, so it uses its own
+	 * `steerTimeoutMs` instead of the `startupTimeoutMs` cap that #setup enforces.
+	 */
+	async #awaitSteerAcceptance(previous: Turn): Promise<void> {
+		const step = this.#step;
+		if (!step) throw new Error("Antigravity CLI request ended during setup");
+		await Promise.race([
+			withTimeout(
+				previous.response.promise,
+				this.#options.steerTimeoutMs,
+				"Antigravity CLI did not accept steering",
+				this.#options.schedule,
+			),
+			step.interrupted.promise,
+		]);
 	}
 
 	#requireProcess(): AgyProcess {
@@ -568,8 +591,7 @@ export class AgyHost implements ProviderSessionState {
 		const cancelled = errorOutput("Tool call cancelled: the host stopped this turn.");
 		this.#releasePending()?.settle(cancelled);
 		this.#dropQueued(cancelled);
-		for (const waiter of this.#announcementWaiters) waiter.finish(false);
-		this.#announced.clear();
+		this.#resetAnnouncements();
 		if (this.#conversation) this.#conversation.loaded = false;
 		if (agy) {
 			agy.connection.signal.removeEventListener("abort", agy.onClosed);
@@ -802,7 +824,7 @@ export class AgyHost implements ProviderSessionState {
 			if (response.stopReason !== "cancelled" || this.#turn !== turn)
 				throw new Error("Antigravity CLI cancellation was not acknowledged");
 			this.#turn = undefined;
-			this.#announced.clear();
+			this.#resetAnnouncements();
 		})();
 		return turn.cancellation;
 	}
@@ -831,22 +853,31 @@ export class AgyHost implements ProviderSessionState {
 			this.#fail(new Error(`Antigravity CLI requested an unknown tool: ${shownName}`));
 			return errorOutput(`Unknown tool: ${shownName}; no execution occurred.`);
 		}
+		const turn = this.#turn;
+		// The announcement orders the call after the text agy streamed before it; ACP and MCP are separate channels.
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
 		const live = step && !step.writer.done && !step.aborted ? step : undefined;
-		const conversationId = this.#conversation?.id;
-		if (
-			!announced ||
-			this.#process !== agy ||
-			!conversationId ||
-			(callerId !== undefined && callerId !== conversationId) ||
-			!this.#turn ||
-			this.#turn.cancelling ||
-			// A sibling from the parked call's response waits its turn; any other call needs a live step.
-			(this.#pending ? this.#pending.state !== "parked" : !live)
-		) {
-			if (this.#process === agy) this.#fail(new Error("Antigravity CLI requested a tool outside the active step"));
+		const rejection = this.#rejectCall(agy, callerId, turn, step);
+		if (rejection) {
+			logger.warn("Antigravity CLI tool call rejected", {
+				reason: rejection,
+				tool: name,
+				announced,
+				callerId: callerId?.slice(0, MAX_DIAGNOSTIC_TOOL_NAME),
+				conversationId: this.#conversation?.id,
+				pendingState: this.#pending?.state,
+				queued: this.#queued.length,
+			});
+			if (this.#process === agy)
+				this.#fail(new Error(`Antigravity CLI requested a tool outside the active step (${rejection})`));
 			return errorOutput("Tool call rejected; no execution occurred.");
+		}
+		if (!announced) {
+			logger.warn("Antigravity CLI tool call arrived before its announcement", {
+				tool: name,
+				timeoutMs: this.#options.announcementTimeoutMs,
+			});
 		}
 		const validation = validateJsonSchemaValue(tool.inputSchema, args);
 		if (!validation.success) return errorOutput(describeToolArguments(tool, args, validation));
@@ -864,6 +895,31 @@ export class AgyHost implements ProviderSessionState {
 		if (live && !this.#pending) this.#park(pending, live);
 		else this.#queued.push(pending);
 		return result.promise;
+	}
+
+	/**
+	 * Why an MCP call from `agy`, received during `turn`, cannot run now, or undefined when it can park or queue.
+	 * A call whose turn ended while it awaited its announcement belongs to no live prompt.
+	 */
+	#rejectCall(
+		agy: AgyProcess,
+		callerId: string | undefined,
+		turn: Turn | undefined,
+		step: ActiveStep | undefined,
+	): string | undefined {
+		if (this.#process !== agy) return "process replaced";
+		const conversationId = this.#conversation?.id;
+		if (!conversationId) return "no conversation";
+		if (callerId !== undefined && callerId !== conversationId) return "foreign conversation";
+		if (!this.#turn) return "no turn";
+		if (this.#turn.cancelling) return "turn cancelling";
+		// A sibling from the parked call's response waits its turn; any other call needs a live step.
+		if (this.#pending) return this.#pending.state === "parked" ? undefined : `pending call ${this.#pending.state}`;
+		if (this.#turn !== turn) return "turn replaced";
+		if (!step) return "no step";
+		if (step.aborted) return "step aborted";
+		if (step.writer.done) return "step finished";
+		return undefined;
 	}
 
 	/** Publish `pending` as the step's tool call and hold its MCP request until omp returns the result. */
@@ -891,6 +947,14 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	/** A finished prompt owes no announcements; dropping them keeps one turn's misses from delaying the next. */
+	#resetAnnouncements(): void {
+		for (const waiter of this.#announcementWaiters) waiter.finish(false);
+		this.#announced.clear();
+		this.#unannounced.clear();
+	}
+
+	/** Resolves false when agy's announcement misses the timeout or the turn stops first. */
 	#awaitAnnouncement(name: string): Promise<boolean> {
 		const count = this.#announced.get(name) ?? 0;
 		if (count > 0) {
@@ -906,7 +970,10 @@ export class AgyHost implements ProviderSessionState {
 				result.resolve(announced);
 			},
 		};
-		const timer = this.#options.schedule(this.#options.announcementTimeoutMs, () => waiter.finish(false));
+		const timer = this.#options.schedule(this.#options.announcementTimeoutMs, () => {
+			this.#unannounced.set(name, (this.#unannounced.get(name) ?? 0) + 1);
+			waiter.finish(false);
+		});
 		this.#announcementWaiters.add(waiter);
 		return result.promise;
 	}
@@ -933,6 +1000,11 @@ export class AgyHost implements ProviderSessionState {
 			case "tool_call": {
 				const name = MCP_TOOL_NAME.exec(update.title)?.[1];
 				if (!name) return;
+				const late = this.#unannounced.get(name) ?? 0;
+				if (late > 0) {
+					this.#unannounced.set(name, late - 1);
+					return;
+				}
 				const waiter = [...this.#announcementWaiters].find(candidate => candidate.name === name);
 				if (waiter) waiter.finish(true);
 				else this.#announced.set(name, (this.#announced.get(name) ?? 0) + 1);
@@ -981,6 +1053,7 @@ export class AgyHost implements ProviderSessionState {
 	#turnEnded(turn: Turn, response: PromptResponse): void {
 		if (this.#turn !== turn || turn.cancelling) return;
 		this.#turn = undefined;
+		this.#resetAnnouncements();
 		const step = this.#step;
 		if (!step || step.writer.done || this.#pending) {
 			this.#fail(new Error("Antigravity CLI ended a turn while its tool was still parked"));

@@ -394,6 +394,7 @@ export const usageReportSchema = type({
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
 	"notes?": "string[]",
+	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
 	// `raw` is provider-specific and may be anything; the broker strips it before
 	// sending the report over the wire, so accept-but-ignore here.

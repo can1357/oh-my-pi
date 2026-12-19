@@ -15,6 +15,7 @@ import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usa
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
+import { stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 
 const claude = claudeUsage.claudeUsageProvider;
@@ -751,6 +752,64 @@ describe("AuthStorage usage cache: provider failure policy", () => {
 });
 
 describe("AuthStorage usage cache: header ingestion", () => {
+	it("shows Stencil response gauges without delaying revalidation or polling before Cloud's hint", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const provider = stencilUsageProvider.id;
+		const origin = "https://cloud.example.test";
+		let calls = 0;
+		const { storage } = await setup(
+			{
+				provider: stencilUsageProvider,
+				usageFetch: routedFetch(() => {
+					if (++calls > 1) return new Response(null, { status: 304, headers: { etag: '"usage"' } });
+					return Response.json(
+						{
+							plan: { status: "active", name: "omp pass Pro" },
+							windows: {
+								rolling5h: { usedFraction: 0.25 },
+								weekly7d: { usedFraction: 0.1 },
+							},
+							pollAfter: 90,
+						},
+						{ headers: { etag: '"usage"' } },
+					);
+				}),
+			},
+			[{ ...oauthRow(1, "stencil@example.com"), provider }],
+		);
+
+		const poll = () => storage.usage.reports({ provider, baseUrlResolver: () => `${origin}/v1` });
+		storage.usage.setRefreshInterval(30_000);
+		expect((await poll())?.[0].limits.map(limit => limit.amount.used)).toEqual([25, 10]);
+
+		clock.mockReturnValue(start + 20_000);
+		await storage.usage.invalidate(provider);
+		await poll();
+		expect(calls).toBe(1);
+
+		clock.mockReturnValue(start + 89_999);
+		expect(
+			storage.usage.ingestHeaders(
+				provider,
+				{ "stencil-limit-5h-used": "0.5", "stencil-limit-5h-reset": "1900000000" },
+				{ baseUrl: origin, responseStatus: 200 },
+			),
+		).toBe(true);
+		const [passive] = (await poll()) ?? [];
+		expect(passive?.limits.map(limit => limit.amount.used)).toEqual([50, 10]);
+		expect(passive?.metadata?.subscriptionPlan).toBe("omp pass Pro");
+		expect(calls).toBe(1);
+
+		clock.mockReturnValue(start + 90_000);
+		const [revalidated] = (await poll()) ?? [];
+		expect(calls).toBe(2);
+		expect(revalidated?.limits.map(limit => limit.amount.used)).toEqual([50, 10]);
+		clock.mockReturnValue(start + 120_000);
+		await poll();
+		expect(calls).toBe(2);
+	});
+
 	/** Storage bound to session "s" with a controllable clock (`at(offsetMs)`). */
 	async function setupHeaders() {
 		const start = Date.now();

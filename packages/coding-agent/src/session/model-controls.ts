@@ -2,6 +2,7 @@ import { type Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, ProviderSessionState, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from "@oh-my-pi/pi-ai";
 import {
 	Effort,
+	anthropicForcesFastMode,
 	realizesPriorityServiceTier,
 	resolveModelServiceTier,
 	serviceTierFamily,
@@ -35,6 +36,7 @@ import {
 	type FastServiceTier,
 	MODEL_SPEED_TIERS,
 	type ModelSpeed,
+	realizesServiceTierSetting,
 	serviceTierSettingToTier,
 	supportedModelSpeeds,
 } from "../config/service-tier";
@@ -844,9 +846,21 @@ export class ModelControls {
 	 * {@link isFastModeActive} instead.
 	 */
 	isFastModeEnabled(): boolean {
-		const family = this.#model ? serviceTierFamily(this.#model) : undefined;
+		const model = this.#model;
+		if (!model) return false;
+		const family = serviceTierFamily(model);
 		const tier = family ? this.#serviceTierByFamily[family] : undefined;
+		if (model.provider === "stencil" && !shouldSendServiceTier(tier, model)) return false;
 		return tier === "priority" || tier === "ultrafast";
+	}
+
+	/**
+	 * True when `setFastMode(true)` can select `priority` for the active model and
+	 * that tier reaches its requests, by the same rule as the `:fast` speed suffix.
+	 * Turning Fast off does not depend on it.
+	 */
+	isFastModeSupported(): boolean {
+		return this.#model !== undefined && realizesServiceTierSetting("priority", this.#model);
 	}
 
 	/** True when the active model's OpenAI family is set to `ultrafast`. */
@@ -855,7 +869,8 @@ export class ModelControls {
 		return (
 			model !== undefined &&
 			serviceTierFamily(model) === "openai" &&
-			this.#serviceTierByFamily.openai === "ultrafast"
+			this.#serviceTierByFamily.openai === "ultrafast" &&
+			(model.provider !== "stencil" || shouldSendServiceTier("ultrafast", model))
 		);
 	}
 
@@ -868,12 +883,14 @@ export class ModelControls {
 	 */
 	isFastModeActive(): boolean {
 		const model = this.#model;
-		if (!model || !this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
-		const family = serviceTierFamily(model);
-		if (family && this.#withheldTierFamilies.has(family)) return false;
-		return (
-			model.provider !== "anthropic" || !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model)
-		);
+		if (!model) return false;
+		// A fast-mode SKU sends Fast whatever the tier, so only the endpoint's fallback latch turns it off.
+		if (!anthropicForcesFastMode(model)) {
+			if (!this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
+			const family = serviceTierFamily(model);
+			if (family && this.#withheldTierFamilies.has(family)) return false;
+		}
+		return !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model);
 	}
 
 	/**
@@ -955,10 +972,9 @@ export class ModelControls {
 	/**
 	 * Sets the active model family's tier to `priority`, or clears its fast tier
 	 * (`priority` or `ultrafast`) when disabling.
-	 * Returns `false` when the model has no service-tier family, or when it is an
-	 * OpenAI-family model that cannot take `priority` (a Codex model whose
-	 * discovered tier list omits it), so callers can report that fast mode is
-	 * unavailable instead of claiming success.
+	 * Returns `false` when the model has no service-tier family, or when enabling
+	 * would not change its requests ({@link isFastModeSupported}), so callers can
+	 * report that fast mode is unavailable instead of claiming success.
 	 */
 	setFastMode(enabled: boolean): boolean {
 		const model = this.#model;
@@ -969,7 +985,7 @@ export class ModelControls {
 			if (tier === "priority" || tier === "ultrafast") this.setServiceTierFamily(family, undefined);
 			return true;
 		}
-		if (family === "openai" && !shouldSendServiceTier("priority", model)) return false;
+		if (!this.isFastModeSupported()) return false;
 		if (family === "anthropic" && this.#serviceTierByFamily.anthropic === "priority") {
 			clearAnthropicFastModeFallback(this.#host.providerSessionState);
 		}
@@ -991,10 +1007,8 @@ export class ModelControls {
 			if (this.#serviceTierByFamily.openai === "ultrafast") this.setServiceTierFamily("openai", undefined);
 			return true;
 		}
-		if (!model || serviceTierFamily(model) !== "openai") return false;
-		const realizesUltrafast = shouldSendServiceTier("ultrafast", model);
-		if (!realizesUltrafast && !realizesPriorityServiceTier("priority", model)) return false;
-		this.#rearmServiceTier(model, realizesUltrafast ? "ultrafast" : "priority");
+		if (!model || !realizesServiceTierSetting("ultrafast", model)) return false;
+		this.#rearmServiceTier(model, shouldSendServiceTier("ultrafast", model) ? "ultrafast" : "priority");
 		this.setServiceTierFamily("openai", "ultrafast");
 		return true;
 	}

@@ -30,18 +30,33 @@ import { flattenRichText, type RichText, type RichTextPart, type TspText } from 
 import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
 import {
 	$env,
+	$flag,
 	errorMessage,
 	formatDuration,
 	formatNumber,
 	getActiveProfile,
 	getProjectDir,
 	isEnoent,
+	isInteractiveHost,
 	logger,
 	postmortem,
 	prompt,
 	sanitizeText,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
+import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
+import { loadWrappedReport } from "../stats/activity-client";
+import { showWrappedOffer } from "../ui/overlays/panels/wrapped";
+import {
+	claimWrappedOffer,
+	defaultWrappedYear,
+	isWrappedEligible,
+	notEnoughActivityMessage,
+	spendWrappedOffer,
+	wrappedOfferClaimed,
+	wrappedSeasonYear,
+} from "../wrapped/offer";
+import { playWrapped } from "../wrapped/play";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
@@ -168,7 +183,7 @@ import {
 	resolveConfiguredThinkingLevel,
 } from "../thinking/levels";
 
-import { isMCPToolName } from "../tools/builtin-names";
+import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../plan-mode/plan-tools";
 import type { LspStartupServerInfo } from "../tools";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
 import { resolveToCwd } from "../tools/path-utils";
@@ -252,7 +267,7 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { BtwController } from "./controllers/btw-controller";
+import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -622,6 +637,8 @@ const STILL_CLOSING_DELAY_MS = 3_000;
 /** Status-line row of the `/schedule`d prompts' countdown. */
 const SCHEDULED_PROMPTS_STATUS_KEY = "omp.schedule";
 const STARTUP_BACKGROUND_QUIET_MS = 150;
+/** How often a ready Wrapped offer re-checks for an idle session. */
+const WRAPPED_OFFER_RETRY_MS = 2_000;
 const STARTUP_BACKGROUND_MAX_DELAY_MS = 1_000;
 const JUDGMENT_BATCH_PROGRESS_RETAIN_MS = 1_000;
 /** A transcript action naming an agent to view (a live task card's agent row). */
@@ -1422,6 +1439,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Leaving restored the local transcript while the guest held it, so its blocks re-ask the presenters. */
 	setCollabGuest(guest: CollabGuestLink | undefined): void {
 		this.#collabGuest = guest;
+		// The host runs every turn of a joined room: this process sends none while it is a guest. Marked
+		// from the claim on, so the host's scheduled prompts the replica switch re-arms can never fire.
+		this.session.setCollabReplica(guest !== undefined);
 		if (!guest) this.#syncTranscriptPresenters();
 	}
 	#streamPublisher: StreamPublisher | undefined;
@@ -1448,7 +1468,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#headerBlocks: TranscriptBlock[] = [];
 	/** The theme load failure last warned about, so a repeated fallback does not warn again. */
 	#warnedThemeLoadError: string | undefined;
-	#planModePreviousToolPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
+	#planModePreviousToolPresentation: PlanToolSnapshot | undefined;
 	/** Goal mode owns the `goal` tool in the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
 	// From `/guided-goal` kickoff until the interview ends; while set, short replies like "c" are answers.
@@ -1504,6 +1524,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	mcpManager?: MCPManager;
 	readonly #toolUiContextSetter: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	#fireworks: OverlayHandle | undefined;
+	/** Wrapped report load in flight (startup offer or `/wrapped`); aborted on replacement and `stop()`. */
+	#wrappedLoad: AbortController | undefined;
+	/** Re-checks idleness for a ready startup offer. */
+	#wrappedOfferTimer: NodeJS.Timeout | undefined;
+	/** The open Wrapped offer or presentation (closing it stops the music); closed by `stop()`. */
+	#wrappedOverlay: OverlayHandle | undefined;
 	readonly #btwController: BtwController;
 	readonly #tanCommandController: TanCommandController;
 	readonly #omfgController: OmfgController;
@@ -2730,6 +2756,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
 
 		this.#eventBusUnsubscribers.push(
+			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
+			// abandoned without `agent_end` must not carry into this one.
+			this.session.subscribeRunState(state => {
+				if (state === "running") this.#btwController.beginWorkingRun();
+			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
@@ -2737,6 +2768,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
+					// The run closed: its /btw side topic hands back what it has not judged.
+					if (!this.session.isRunActive)
+						// A stop or a provider failure gives its unjudged messages back, rather than sending them
+						// into the same failure.
+						this.#btwController.endWorkingSpan(
+							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
+						);
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
@@ -2817,6 +2855,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.statusLine.finishStartup();
 			this.#predictStatusForNextLaunch();
 			work?.();
+			// Only main's interactive entrypoint hands over startup work; `omp render` and other
+			// headless constructions of this mode never offer Wrapped.
+			if (work) this.#startWrappedOffer();
 			this.composer.warmAutocomplete();
 			this.session.prewarmModelConnection();
 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
@@ -4676,10 +4717,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}): Promise<void> {
 		if (this.planModeEnabled) {
 			const previousModel = this.#planModePreviousModelState;
-			this.session.setPlanModeState(undefined);
 			try {
 				await this.#restorePrePlanToolPresentation();
 			} finally {
+				this.session.setPlanModeState(undefined);
 				this.session.setPlanProposalHandler?.(null);
 				this.planModeEnabled = false;
 				this.planModePlanFilePath = undefined;
@@ -4842,40 +4883,32 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		const planFilePath = options?.planFilePath ?? (await this.#getPlanFilePath());
-		const previousTools = this.session.getEnabledToolNames();
-		const previousMountedTools = this.session.getMountedToolCommandNames();
-		// The plan is drafted with `write`: activate it only as the built-in (#3165); an extension `write` would
-		// break plan mode's read-only guard, so it is dropped (#14030).
-		const builtInWrite = this.session.hasBuiltInTool("write");
-		if (!builtInWrite && previousTools.includes("write")) {
+		// The plan is drafted with the built-in `write` (#3165); an extension `write` would break plan mode's
+		// read-only guard, so it is dropped (#14030).
+		if (!this.session.hasBuiltInTool("write") && this.session.getEnabledToolNames().includes("write")) {
 			this.showWarning("Plan mode: the `write` tool is provided by an extension and stays disabled while planning.");
 		}
-		const uniquePlanTools = [
-			...new Set([...previousTools.filter(name => name !== "write"), ...(builtInWrite ? ["write"] : [])]),
-		];
 
-		this.#planModePreviousToolPresentation = {
-			enabled: previousTools.filter(name => !isMCPToolName(name)),
-			mounted: previousMountedTools.filter(name => !isMCPToolName(name)),
-			registered: this.session.getAllToolNames(),
-		};
 		this.planModePlanFilePath = planFilePath;
 		this.planModeEnabled = true;
 		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
 		this.lastAssistantUsage = undefined;
-
-		// Plan mode state lands before the tool partition (it decides how `propose` is presented).
-		const previousPlanModeState = this.session.getPlanModeState();
-		this.session.setPlanModeState({
-			enabled: true,
-			planFilePath,
-			workflow: options?.workflow ?? "parallel",
-			reentry: this.#planModeHasEntered,
-		});
+		// Recorded before the switch, so a teardown racing it still has the selection to restore.
+		const snapshot = snapshotPlanTools(this.session);
+		this.#planModePreviousToolPresentation = snapshot;
 		try {
-			await this.session.setActiveToolsByName(uniquePlanTools);
+			await enterPlanTools(
+				this.session,
+				{
+					enabled: true,
+					planFilePath,
+					workflow: options?.workflow ?? "parallel",
+					reentry: this.#planModeHasEntered,
+				},
+				snapshot,
+			);
 		} catch (error) {
-			this.session.setPlanModeState(previousPlanModeState);
+			this.#planModePreviousToolPresentation = undefined;
 			this.planModeEnabled = false;
 			throw error;
 		}
@@ -4916,11 +4949,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/** Restores the tools plan mode replaced and clears plan state; a failed restore keeps both. */
 	async #restorePrePlanToolPresentation(): Promise<void> {
 		const previous = this.#planModePreviousToolPresentation;
-		if (previous) {
-			await this.session.restoreNonMCPToolPresentation(previous.enabled, previous.mounted, previous.registered);
-		}
+		if (previous) await leavePlanTools(this.session, previous);
+		else this.session.setPlanModeState(undefined);
 	}
 
 	async #exitPlanMode(): Promise<void> {
@@ -4945,7 +4978,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const planModeModelState = this.session.model
 			? { model: this.session.model, thinkingLevel: this.session.configuredThinkingLevel() }
 			: undefined;
-		this.session.setPlanModeState(undefined);
 		try {
 			await this.#restorePrePlanToolPresentation();
 			if (this.#planModePreviousModelState && !approval?.deferModelRestore) {
@@ -5515,11 +5547,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
-		const previousPresentation = this.#planModePreviousToolPresentation ?? {
-			enabled: this.session.getEnabledToolNames().filter(name => !isMCPToolName(name)),
-			mounted: this.session.getMountedToolCommandNames().filter(name => !isMCPToolName(name)),
-			registered: this.session.getAllToolNames(),
-		};
+		const previousPresentation = this.#planModePreviousToolPresentation ?? snapshotPlanTools(this.session);
 
 		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
 		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
@@ -6687,6 +6715,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	stop(): void {
 		this.#cancelStartupBackground?.();
+		this.#wrappedLoad?.abort();
+		this.#wrappedLoad = undefined;
+		clearTimeout(this.#wrappedOfferTimer);
+		this.#wrappedOfferTimer = undefined;
+		this.#closeWrapped();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
 		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
@@ -7669,6 +7702,107 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleUsageCommand(reports);
 	}
 
+	/** `/wrapped [year]`: load `year`'s recap (default: the season's year, else this year) and present it. */
+	async handleWrappedCommand(year: number | undefined): Promise<void> {
+		const now = new Date();
+		const target = year ?? defaultWrappedYear(now);
+		const load = this.#beginWrappedLoad();
+		const loading = loadWrappedReport(target, load.signal);
+		this.showStatus(`Wrapping up your ${target} in omp…`, { key: "wrapped", until: loading });
+		let report: WrappedReport | null;
+		try {
+			report = await loading;
+		} catch (error) {
+			if (!load.signal.aborted) this.showError(`omp Wrapped failed: ${errorMessage(error)}`);
+			return;
+		} finally {
+			if (this.#wrappedLoad === load) this.#wrappedLoad = undefined;
+		}
+		if (load.signal.aborted) return;
+		if (!report || !isWrappedEligible(report)) {
+			this.showStatus(notEnoughActivityMessage(target));
+			return;
+		}
+		const storage = this.settings.getStorage();
+		if (storage) spendWrappedOffer(storage, target, now);
+		this.#playWrapped(report);
+	}
+
+	/**
+	 * Startup offer of the season's Wrapped, once per year across omp processes: only for an
+	 * interactive host (not print/RPC/ACP) on a real terminal or Tern, outside CI. Unclaimed
+	 * years load the report on the stats worker; an eligible one waits for an idle session.
+	 */
+	#startWrappedOffer(): void {
+		if (!isInteractiveHost() || $flag("CI")) return;
+		if (!this.shell.native() && !(process.stdin.isTTY && process.stdout.isTTY)) return;
+		const year = wrappedSeasonYear(new Date());
+		const storage = this.settings.getStorage();
+		if (year === undefined || !storage || wrappedOfferClaimed(storage, year)) return;
+		const load = this.#beginWrappedLoad();
+		loadWrappedReport(year, load.signal).then(
+			report => {
+				if (this.#wrappedLoad === load) this.#wrappedLoad = undefined;
+				if (!load.signal.aborted && report && isWrappedEligible(report)) this.#offerWrappedWhenIdle(report);
+			},
+			(error: unknown) => {
+				if (this.#wrappedLoad === load) this.#wrappedLoad = undefined;
+				if (!load.signal.aborted) logger.warn("omp Wrapped report failed", { year, error: String(error) });
+			},
+		);
+	}
+
+	/** Abort any Wrapped load in flight (and a pending offer) and start a new one. */
+	#beginWrappedLoad(): AbortController {
+		this.#wrappedLoad?.abort();
+		clearTimeout(this.#wrappedOfferTimer);
+		this.#wrappedOfferTimer = undefined;
+		const load = new AbortController();
+		this.#wrappedLoad = load;
+		return load;
+	}
+
+	/**
+	 * Show the startup offer once the session is idle — no run streaming, no overlay open, the
+	 * composer focused and empty — re-checking every {@link WRAPPED_OFFER_RETRY_MS} while busy.
+	 * The claim happens only here, so of several omp windows exactly one shows it.
+	 */
+	#offerWrappedWhenIdle(report: WrappedReport): void {
+		this.#wrappedOfferTimer = undefined;
+		if (this.session.isDisposed) return;
+		const idle =
+			!this.session.isStreaming &&
+			!this.shell.overlays.open() &&
+			this.shell.focused() === this.composer.field &&
+			untrack(this.composer.text).trim() === "";
+		if (!idle) {
+			this.#wrappedOfferTimer = setTimeout(() => this.#offerWrappedWhenIdle(report), WRAPPED_OFFER_RETRY_MS).unref();
+			return;
+		}
+		const storage = this.settings.getStorage();
+		if (!storage || !claimWrappedOffer(storage, report.year)) return;
+		this.#wrappedOverlay = showWrappedOffer(this.shell, report, {
+			onAccept: () => this.#playWrapped(report),
+			onDecline: () => logger.debug("omp Wrapped offer declined", { year: report.year }),
+		});
+	}
+
+	/** Present `report` with the keygen music, which stops when the presentation closes. */
+	#playWrapped(report: WrappedReport): void {
+		this.#closeWrapped();
+		const overlay = playWrapped(this.shell, report, () => {
+			if (this.#wrappedOverlay === overlay) this.#wrappedOverlay = undefined;
+		});
+		this.#wrappedOverlay = overlay;
+	}
+
+	/** Close the Wrapped offer or presentation (and with it the music). */
+	#closeWrapped(): void {
+		const overlay = this.#wrappedOverlay;
+		this.#wrappedOverlay = undefined;
+		if (overlay && !overlay.closed) overlay.close();
+	}
+
 	async handleChangelogCommand(args = ""): Promise<void> {
 		await this.#commandController.handleChangelogCommand(args);
 	}
@@ -7823,7 +7957,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler {
 		return {
-			enabled: () => cfgSttEnabled.get(settings),
+			// Reactive (a field's `hold` prop follows it): the frame's dictation state is set exactly while stt.enabled is.
+			enabled: () => this.#frame.dictation() !== undefined,
+			hosted: () => this.shell.host?.feature("hold") === true,
 			onStart: () => void this.#readySTTController()?.start(target, this.#dictationCallbacks(target)),
 			onEnd: () => void this.#sttController?.stop(),
 		};
@@ -7916,7 +8052,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			: undefined;
 	}
 
-	/** Start or stop the Codex-backed realtime voice surface. */
+	/** Start or stop the realtime voice surface. */
 	async handleLiveCommand(): Promise<void> {
 		const blocker = this.#liveStartBlocker();
 		if (blocker) {
@@ -8186,6 +8322,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
 		return this.#btwController.submitFollowUp(question, images);
+	}
+
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
+		return this.#btwController.askWhileWorking(message);
 	}
 
 	canBranchBtw(): boolean {
