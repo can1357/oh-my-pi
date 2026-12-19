@@ -149,8 +149,8 @@ function propNumber(node: KdlNodeView, name: string): number | undefined {
 	return prop.value;
 }
 
-function singleBoolean(node: KdlNodeView): boolean {
-	validateProps(node, []);
+function singleBoolean(node: KdlNodeView, props: readonly string[] = []): boolean {
+	validateProps(node, props);
 	if (node.args.length !== 1 || typeof node.args[0] !== "boolean" || node.children) malformed(node);
 	return node.args[0];
 }
@@ -436,7 +436,11 @@ function parseProvider(node: KdlNodeView): ParsedProvider | undefined {
 			}
 			case "dynamic-models-authoritative":
 				if (provider.dynamicModelsAuthoritative !== undefined) malformed(child);
-				provider.dynamicModelsAuthoritative = singleBoolean(child);
+				provider.dynamicModelsAuthoritative = singleBoolean(child, ["runners"]);
+				if (propBool(child, "runners")) {
+					if (!provider.dynamicModelsAuthoritative) malformed(child);
+					provider.dynamicRunnersAuthoritative = true;
+				}
 				break;
 			case "skip-cross-provider-reference-fills":
 				if (provider.skipCrossProviderReferenceFills !== undefined) malformed(child);
