@@ -159,6 +159,10 @@
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
 
+### Fixed
+
+- Steer and follow-up messages still queued when a session closes (`/exit`, `/restart`, RPC stdin close, ACP `session/close`) are saved in its transcript instead of being dropped after they were acknowledged; a send after that point is refused with `PromptDroppedError` ([#23153](https://github.com/can1357/oh-my-pi/pull/23153) by [@mttzzz](https://github.com/mttzzz)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

@@ -497,6 +497,7 @@ import {
 	lastBatchStarted,
 	recordSessionActivation,
 	restoreTerminatedBashJobs,
+	SAVED_QUEUE_CUSTOM_TYPE,
 	SESSION_EXIT_CUSTOM_TYPE,
 	type SessionExitData,
 	summarizeToolArguments,
@@ -573,12 +574,14 @@ import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
+	isRecordableQueuedMessage,
 	isUserAuthoredQueuedMessage,
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
 	queuedSubmissionQuery,
 	readMessageRichText,
+	selectQueuedMessagesToRecord,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
@@ -1415,6 +1418,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#settledAgentEnd: AgentEndEvent | undefined;
 	/** A run is open: from its first `agent_start` until its `agent_end` (see {@link isRunActive}). */
 	#runActive = false;
+	/** Whether a run was open when the close began: a subagent that had finished keeps nothing it never delivered. */
+	#runActiveAtClose = false;
 	/** The open run's latest loop end; undefined while that loop is live or still routing. */
 	#loopEnd: LoopEnd | undefined;
 	/** Settles when the open run ends or is abandoned; see {@link waitForRunEnd}. */
@@ -1657,6 +1662,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
+	/** Dispose took what the steer and follow-up queues held ({@link #recordQueuedMessagesForClose}); a message queued after it would be lost unrecorded, so it is refused. */
+	#queuesClosed = false;
+	/** The close is between its queue save and its completion: a prompt dispatched now would be dropped. */
+	#closing = false;
 	#modelDiscoveryAbortController = new AbortController();
 	/** Process-wide by default (double-spend safety across sessions); injectable for tests. */
 	#resetCoordinator: CodexAutoRedeemCoordinator;
@@ -8677,6 +8686,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
+		if (!this.#isDisposed) this.#runActiveAtClose = this.#runActive;
 		this.#isDisposed = true;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
@@ -8709,6 +8719,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Remove all listeners, flush pending writes, and disconnect from agent.
 	 * Call this when completely done with the session.
 	 *
+	 * Steer and follow-up messages still queued once the run has stopped are
+	 * recorded in the transcript ({@link #recordQueuedMessagesForClose}); one
+	 * queued after that is refused with {@link PromptDroppedError}.
+	 *
 	 * Idempotent: concurrent or repeated calls share one settled promise. The
 	 * keypress `InteractiveMode.shutdown()` path and the postmortem
 	 * `SIGTERM`/`SIGHUP`/`uncaughtException` callback can both target this
@@ -8718,7 +8732,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disposeCall?: Promise<void>;
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(() => this.dispose(options));
-		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
+		if (!this.#disposeCall) {
+			this.#disposeCall = this.#doDispose(options).finally(() => {
+				this.#closing = false;
+			});
+		}
 		return this.#disposeCall;
 	}
 
@@ -8883,6 +8901,52 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Records what the steer and follow-up queues still hold once the run has stopped: no turn of this session delivers
+	 * it any more, and the queues are emptied with the session's memory right after the transcript is sealed. As an
+	 * interrupt records the extension and agent messages it withdraws, the messages shown to the user are recorded
+	 * without a turn, steering first, so the next prompt carries them; hidden context and synthetic directives are
+	 * dropped as an interrupt drops them. An interrupt hands what the user typed back to the editor; a closing session
+	 * has none, so those are recorded too.
+	 */
+	async #recordQueuedMessagesForClose(timeoutMs: number): Promise<void> {
+		// A subagent that had finished has no turn the messages belong to, and a restore would revive it for them.
+		if (this.#agentKind === "sub" && !this.#runActiveAtClose) return;
+		// A session transition or compaction detached the agent: nothing emitted now would reach the transcript.
+		if (this.#unsubscribeAgent === undefined) return;
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		const recorded = selectQueuedMessagesToRecord([steering, followUp], isRecordableQueuedMessage);
+		if (recorded.size === 0) return;
+		// What stays queued is released with the session's memory; a recorded message must not be released with it.
+		this.agent.replaceQueues(
+			steering.filter(message => !recorded.has(message)),
+			followUp.filter(message => !recorded.has(message)),
+		);
+		const records = [...steering, ...followUp].filter(message => recorded.has(message));
+		this.#recordWithoutTurn(records);
+		const savedUsers = records.filter(message => message.role === "user").length;
+		// The transcript is sealed next: wait for the records to reach it, mark the saved user messages after them, and
+		// make sure the file exists (a session whose run produced no assistant message has none). The marker is postfix,
+		// so a branch cut inside the saved records leaves them as ordinary prompts rather than stripping a later one.
+		try {
+			await withTimeout(
+				(async () => {
+					await this.#messageEndPersistenceTail;
+					this.sessionManager.appendCustomEntry(SAVED_QUEUE_CUSTOM_TYPE, { count: savedUsers });
+					await this.sessionManager.flush();
+					await this.sessionManager.ensureOnDisk();
+				})(),
+				timeoutMs,
+				"Timed out saving queued messages during dispose",
+			);
+		} catch (error) {
+			logger.warn("Queued messages may not have reached the transcript before it was sealed", {
+				error: String(error),
+			});
+		}
+	}
+
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
 		// Stop cache warming before the drain windows below: an armed tick firing
@@ -9010,6 +9074,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
 		// After the drain, so a turn the dispose cut off is retained with its last message.
 		await this.#retainHindsightRemainder(hindsightState, options.mnemopiConsolidateTimeoutMs);
+		// The queues are emptied with the session's memory below: what they hold is recorded now (once the run has
+		// stopped), and a message queued from here on would be acknowledged and lost, so it is refused.
+		this.#queuesClosed = true;
+		this.#closing = true;
+		if (drained) await this.#recordQueuedMessagesForClose(options.drainTimeoutMs ?? POST_PROMPT_DRAIN_TIMEOUT_MS);
 		// Forwarding stays connected through the drain above so a tool that
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
@@ -11215,6 +11284,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
 		const submittedAt = options?.submittedAt ?? Date.now();
+		// A prompt submitted while the session is closing is refused at dispatch even if the close settles while its
+		// preparation was awaited.
+		const closingAtSubmission = this.#closing;
 		// Client-ownership reservation: claimed before the first await so a
 		// steer landing anywhere in dispatch preprocessing (maintenance wait,
 		// command expansion, image normalization) parks instead of being
@@ -11237,9 +11309,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release)
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, closingAtSubmission);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, closingAtSubmission);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -11401,11 +11474,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		closingAtSubmission: boolean,
 	): Promise<boolean> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
+		// The queues were recorded at close: a prompt queued or started then would be lost, so it is dropped
+		// and its host told, as one an abort superseded.
+		if (this.#closing || closingAtSubmission) {
+			this.#reportDroppedPrompt(typedText, options, followUps);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -11577,10 +11658,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// abort() bumps #promptGeneration and can land while waiting or while image
 		// normalization above is still in flight. #promptWithMessage below
 		// captures its own generation fresh at entry, so it cannot see this race and
-		// would dispatch a brand-new turn as if the abort never happened. Drop the
-		// prompt here instead — same contract as #promptWithMessage's own
-		// generation-race checks further down.
-		if (this.#promptGeneration !== preflightGeneration) {
+		// would dispatch a brand-new turn as if the abort never happened. Disposal
+		// leaves the generation unchanged, so recheck closing here too: preprocessing
+		// may have outlived queue recording and disconnected persistence. Drop the
+		// prompt instead — same contract as #promptWithMessage's generation-race checks.
+		if (this.#closing || closingAtSubmission || this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -12761,7 +12843,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Queue a steering message to interrupt the agent mid-run.
+	 * Queue a steering message to interrupt the agent mid-run. Rejects with {@link PromptDroppedError} once a closing
+	 * session has recorded its queues.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
 		if (text.startsWith("/")) {
@@ -12787,11 +12870,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			() => {},
 		);
 		this.#preparingSteers.add(tracked);
+		let queued: boolean;
 		try {
-			await preparing;
+			queued = await preparing;
 		} finally {
 			this.#preparingSteers.delete(tracked);
 		}
+		if (!queued && this.#queuesClosed) throw new PromptDroppedError();
 	}
 
 	/**
@@ -12827,7 +12912,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Set `options.synthetic` to enqueue a hidden developer message (agent-attributed
 	 * by default) instead of a user-attributed follow-up; the plan-approval flow
 	 * uses this to land its execution directive behind a queued user turn without
-	 * flipping advisor auto-resume.
+	 * flipping advisor auto-resume. Rejects with {@link PromptDroppedError} once a
+	 * closing session has recorded its queues.
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
 		if (text.startsWith("/")) {
@@ -12841,7 +12927,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const submittedAt = Date.now();
 		if (!options?.synthetic) {
 			const expanded = this.#expandKeepingAtoms(text, text, options?.richText, expand);
-			await this.#queueUserMessage(expanded.text, images, "followUp", {
+			const queued = await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
 				richText: expanded.richText,
@@ -12849,6 +12935,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
 			});
+			if (!queued && this.#queuesClosed) throw new PromptDroppedError();
 			return;
 		}
 		// Synthetic branch: agent-initiated hidden developer message. Bypass
@@ -13089,7 +13176,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content.push(...options.audios);
 		}
 		if (
-			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
+			(mode !== "aside" && (this.#sessionGeneration !== sessionGeneration || this.#queuesClosed)) ||
 			(options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration)
 		) {
 			return false;
@@ -14089,25 +14176,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
 		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
 		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
-		const recordable = (m: AgentMessage): boolean =>
-			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
-		const recordedOnInterrupt = new Set<AgentMessage>();
-		if (options?.forInterrupt) {
-			for (const queue of [steeringAll, followUpAll]) {
-				let companionOfRecorded = false;
-				for (let i = queue.length - 1; i >= 0; i--) {
-					const message = queue[i]!;
-					if (recordable(message)) {
-						recordedOnInterrupt.add(message);
-						companionOfRecorded = true;
-					} else if (companionOfRecorded && isHiddenUserCompanion(message)) {
-						recordedOnInterrupt.add(message);
-					} else {
-						companionOfRecorded = false;
-					}
-				}
-			}
-		}
+		const recordedOnInterrupt = options?.forInterrupt
+			? selectQueuedMessagesToRecord(
+					[steeringAll, followUpAll],
+					m => isRecordableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m),
+				)
+			: new Set<AgentMessage>();
 		const keep: (m: AgentMessage) => boolean = options?.forInterrupt
 			? m => recordedOnInterrupt.has(m)
 			: m => !isUserAuthoredQueuedMessage(m) && !isHiddenUserCompanion(m);
