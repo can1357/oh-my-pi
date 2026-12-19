@@ -609,7 +609,7 @@ describe("spotlight access verdicts in agent.db", () => {
 		async refusal => {
 			const url = `http://denied-db-${refusal.status}.test/v1/spotlight`;
 			const apiKey = "sk-stencil-denied-db";
-			const { rows, storage } = agentDb();
+			const { rows, storage, open } = agentDb();
 			const deny = vi.fn(async () =>
 				Response.json({ error: refusal.error, message: refusal.message }, { status: refusal.status }),
 			);
@@ -626,8 +626,10 @@ describe("spotlight access verdicts in agent.db", () => {
 					questions: { q: "probe" },
 				}),
 			).rejects.toMatchObject({ status: refusal.status, code: refusal.error });
-			expect(unsent).not.toHaveBeenCalled();
-			expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
+			// Bun 1.5's vi.fn(mock) shares the original's recorded calls, so read the
+			// original count rather than the wrapper's.
+			expect(deny).toHaveBeenCalledTimes(1);
+			expect(spotlightAccess(url, apiKey, open())).toBe("denied");
 		},
 	);
 });
