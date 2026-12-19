@@ -1049,6 +1049,10 @@ describe("AgentSession retry delay cap", () => {
 			failure: { throw: "upstream_error: Upstream request failed" },
 		},
 		{
+			name: "upstream HTTP/2 stream failures",
+			failure: { throw: "Error Code upstream_http2_stream_error: Upstream HTTP/2 stream failed" },
+		},
+		{
 			name: "Bun HTTP/2 stream interruptions",
 			failure: {
 				throw: 'HTTP2StreamReset fetching "https://chatgpt.com/backend-api/codex/responses". For more information, pass `verbose: true` in the second argument to fetch()',
