@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthStorage, getOAuthProviders, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -14,17 +14,21 @@ import {
 import { Settings } from "../../src/config/settings";
 
 const PROVIDER = "acme-login";
+const CONFIGURED_PROVIDER = "acme-configured";
 const BEARER = "broker-ext-token";
 
-afterEach(() => unregisterOAuthProvider(PROVIDER));
+afterEach(() => {
+	unregisterOAuthProvider(PROVIDER);
+	unregisterOAuthProvider(CONFIGURED_PROVIDER);
+});
 
 /** An extension provider with one chat model and an OAuth login whose refresh posts the refresh token to `tokenUrl`. */
-async function writeProviderExtension(dir: TempDir, tokenUrl: string): Promise<string> {
-	const file = dir.join("acme-login.ts");
+async function writeProviderExtension(dir: TempDir, tokenUrl: string, provider = PROVIDER): Promise<string> {
+	const file = dir.join(`${provider}.ts`);
 	await Bun.write(
 		file,
 		`export default function (pi) {
-	pi.registerProvider(${JSON.stringify(PROVIDER)}, {
+	pi.registerProvider(${JSON.stringify(provider)}, {
 		baseUrl: "http://127.0.0.1:9/v1",
 		api: "openai-completions",
 		models: [{
@@ -72,10 +76,7 @@ test("the broker refreshes the login of an extension provider", async () => {
 		expires: Date.now() - 60_000,
 	} as OAuthCredential);
 	const id = storage.credentials.list(PROVIDER)[0].id;
-	await loadBrokerExtensionProviders(storage, Settings.isolated(), {
-		disableExtensionDiscovery: true,
-		additionalExtensionPaths: [extension],
-	});
+	await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [extension], noExtensions: true }, storage);
 	const handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [BEARER], disableRefresher: true });
 	try {
 		await new AuthBrokerClient({ url: handle.url, token: BEARER }).refreshCredential(id);
@@ -96,8 +97,8 @@ test("the gateway serves the models of an extension provider it holds a login fo
 		await storage.credentials.set(PROVIDER, { type: "api_key", key: "sk-acme" });
 		const settings = Settings.isolated();
 		const registry = await createGatewayModelRegistry(storage, settings, {
-			disableExtensionDiscovery: true,
-			additionalExtensionPaths: [extension],
+			extensions: [extension],
+			noExtensions: true,
 		});
 		const index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
@@ -110,4 +111,17 @@ test("the gateway serves the models of an extension provider it holds a login fo
 	} finally {
 		storage.close();
 	}
+});
+
+test("the broker skips configured extensions with --no-extensions but loads --extension files", async () => {
+	using dir = TempDir.createSync("omp-broker-no-ext-");
+	const configured = await writeProviderExtension(dir, "http://127.0.0.1:9/token", CONFIGURED_PROVIDER);
+	const explicit = await writeProviderExtension(dir, "http://127.0.0.1:9/token");
+	await loadBrokerExtensionProviders(Settings.isolated({ extensions: [configured] }), {
+		extensions: [explicit],
+		noExtensions: true,
+	});
+	const ids = getOAuthProviders().map(provider => provider.id);
+	expect(ids).toContain(PROVIDER);
+	expect(ids).not.toContain(CONFIGURED_PROVIDER);
 });

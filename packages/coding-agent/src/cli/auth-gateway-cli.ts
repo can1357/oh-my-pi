@@ -46,7 +46,6 @@ import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-set
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
-import type { ExtensionDiscoveryOptions } from "../extensibility/extensions/session-discovery";
 import { loadCliExtensionProviders } from "../sdk";
 import {
 	type AuthBrokerClientConfig,
@@ -56,6 +55,7 @@ import {
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
 import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
+import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { untilShutdownSignal } from "./shutdown-signal";
 import { ensureTokenFile, printTokenFile, readTokenFile } from "./token-file";
 
@@ -63,7 +63,8 @@ export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check"
 
 export interface AuthGatewayCommandArgs {
 	action: AuthGatewayAction;
-	flags: {
+	/** `serve` also takes the extension flags. */
+	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
 		regenerate?: boolean;
@@ -191,17 +192,20 @@ export function createAuthGatewayClientsReloader(
 /**
  * The registry `serve` routes through. `ignoreLocalModelConfig` keeps the host's `models.yml` out of the
  * picture: client-side provider overrides (baseUrl/apiKey/headers/transport) and custom models must never
- * route a broker-backed gateway or shadow broker credentials. Installed extensions' providers register as in a
- * session: they are the provider itself, not an override, and their logins live in the broker like any other.
- * The catalog rebuild discovers their models.
+ * route a broker-backed gateway or shadow broker credentials. Installed extensions' providers (and `--extension`
+ * files') register as in a session: they are the provider itself, not an override, and their logins live in the
+ * broker like any other. The catalog rebuild discovers their models.
  */
 export async function createGatewayModelRegistry(
 	storage: AuthStorage,
 	settings: Settings,
-	extensions?: ExtensionDiscoveryOptions,
+	flags: AuthServiceExtensionFlags,
 ): Promise<ModelRegistry> {
 	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-	await loadCliExtensionProviders(registry, settings, getProjectDir(), { ...extensions, discoverModels: false });
+	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
+		...authServiceExtensionDiscovery(flags),
+		discoverModels: false,
+	});
 	return registry;
 }
 
@@ -399,7 +403,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// a client-requested `model` field into a pi-ai `Model<Api>` before dispatch;
 	// `listModels` powers `/v1/models`. `settings` carries `disabledProviders`, so
 	// discovery skips disabled providers too.
-	const registry = await createGatewayModelRegistry(storage, settings);
+	const registry = await createGatewayModelRegistry(storage, settings, flags);
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force

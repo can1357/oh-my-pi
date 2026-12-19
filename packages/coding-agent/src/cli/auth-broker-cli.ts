@@ -37,7 +37,7 @@ import {
 	openLocalAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { refreshProviderOAuthToken } from "@oh-my-pi/pi-ai/oauth";
+import { refreshProviderOAuthToken, registerOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
 import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -54,17 +54,17 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
-import { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import type { ExtensionDiscoveryOptions } from "../extensibility/extensions/session-discovery";
+import { loadSessionExtensions } from "../extensibility/extensions/session-discovery";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
 import { isManagedMCPOAuthCredentialId, mcpOAuthServerUrlFromCredentialId } from "../mcp/oauth-flow";
-import { loadCliExtensionProviders } from "../sdk";
 import {
 	applyUnpausedProviders,
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
+import { EventBus } from "../utils/event-bus";
+import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 import { untilShutdownSignal } from "./shutdown-signal";
 import { ensureTokenFile, printTokenFile } from "./token-file";
@@ -73,7 +73,8 @@ export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status"
 
 export interface AuthBrokerCommandArgs {
 	action: AuthBrokerAction;
-	flags: {
+	/** `serve`, `login` and `list` also take the extension flags. */
+	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
 		trustProxyHeaders?: boolean;
@@ -148,27 +149,26 @@ export function createBrokerAuthStorage(store: SqliteAuthCredentialStore): AuthS
 }
 
 /**
- * Registers the providers of installed extensions (plugins, `extensions/` directories) on `storage` as a
- * session registers them, so this process can list, log in to and refresh their OAuth logins and report their
- * usage. Without them the broker fails every refresh of an extension provider's login ("Unknown OAuth
- * provider"), and its clients lose the provider once the access tokens expire.
+ * Registers the OAuth logins of installed extensions' providers (plugins, `extensions/` directories, `--extension`
+ * files) as a session registers them, and given the vault `storage` their usage hooks, so this process can list, log in
+ * to and refresh those logins and report their usage. Without them the broker fails every refresh of an extension
+ * provider's login ("Unknown OAuth provider"), and its clients lose the provider once the access tokens expire.
+ * No model registry: one on the vault would discover catalogs and write the model cache as its credentials change.
  */
 export async function loadBrokerExtensionProviders(
-	storage: AuthStorage,
 	settings: Settings,
-	options?: ExtensionDiscoveryOptions,
+	flags: AuthServiceExtensionFlags,
+	storage?: AuthStorage,
 ): Promise<void> {
-	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-	await loadCliExtensionProviders(registry, settings, getProjectDir(), { ...options, discoverModels: false });
-}
-
-/** {@link loadBrokerExtensionProviders} on the local store, for commands that only list or log in to providers. */
-async function loadExtensionLogins(settings: Settings): Promise<void> {
-	const store = await openLocalAuthCredentialStore();
-	try {
-		await loadBrokerExtensionProviders(new AuthStorage(store), settings);
-	} finally {
-		store.close();
+	const { runtime } = await loadSessionExtensions(
+		authServiceExtensionDiscovery(flags),
+		getProjectDir(),
+		settings,
+		new EventBus(),
+	);
+	for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
+		if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
+		if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
 	}
 }
 
@@ -189,7 +189,7 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const storage = createBrokerAuthStorage(store);
 	await storage.credentials.reload();
 	// Before the background refresher's first sweep, which refreshes their logins too.
-	await loadBrokerExtensionProviders(storage, settings);
+	await loadBrokerExtensionProviders(settings, flags, storage);
 	const handle = startAuthBroker({
 		storage,
 		bind,
@@ -220,7 +220,7 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	}
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
-	await loadExtensionLogins(settings);
+	await loadBrokerExtensionProviders(settings, flags);
 	const providers = getOAuthProviders();
 	// One interface for picker + login prompts; closed before `--via` hands
 	// stdin to ssh.
@@ -338,7 +338,7 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
-	await loadExtensionLogins(settings);
+	await loadBrokerExtensionProviders(settings, flags);
 	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);

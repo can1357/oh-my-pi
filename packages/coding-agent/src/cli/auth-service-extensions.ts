@@ -1,0 +1,21 @@
+import type { ExtensionDiscoveryOptions } from "../extensibility/extensions/session-discovery";
+
+/** Extension flags of `omp auth-broker` and `omp auth-gateway`, as `omp usage` takes them. */
+export interface AuthServiceExtensionFlags {
+	/** CLI `-e <path>` extension paths to load. */
+	extensions?: string[];
+	/** Skip extension discovery; only load explicit `extensions`. */
+	noExtensions?: boolean;
+}
+
+/**
+ * The extensions the broker and the gateway load: installed and project ones as a session discovers them, plus
+ * `--extension` files. Ambient hooks stay out, as in `omp usage`: they wrap tool calls, and neither service runs any.
+ */
+export function authServiceExtensionDiscovery(flags: AuthServiceExtensionFlags): ExtensionDiscoveryOptions {
+	return {
+		additionalExtensionPaths: flags.extensions,
+		disableExtensionDiscovery: flags.noExtensions,
+		includeAmbientHooks: false,
+	};
+}
