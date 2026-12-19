@@ -9,6 +9,10 @@
 
 ## [19.8.5] - 2026-12-20
 
+### Changed
+
+- On macOS, Windows and X11, the agent's pixel arrow fills on press and leaves a short trail during drags. Its rim stays lit until release.
+
 ### Fixed
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).

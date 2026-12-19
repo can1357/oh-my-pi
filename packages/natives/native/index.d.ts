@@ -225,6 +225,11 @@ export declare class DesktopSession {
    * lock gives up shortly before it.
    */
   setRunDeadline(remainingMs: number): void
+  /**
+   * Select the dark or light agent cursor from the next frame on.
+   * Omit the three 0xRRGGBB stops to restore the Pass palette.
+   */
+  setAgentCursorAppearance(dark: boolean, fill?: readonly [number, number, number] | undefined | null): void
   capture(target: string, caps?: CaptureCaps | undefined | null): Promise<DesktopCapture>
   /**
    * Capture a fresh native-detail region without replacing the full input
