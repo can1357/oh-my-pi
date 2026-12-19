@@ -7,10 +7,11 @@ export interface MemoryThread {
 	rolloutPath: string;
 	cwd: string;
 	sourceKind: string;
-	/** The rollout file's change time in milliseconds, at full precision, when its header was read. */
-	rolloutCtimeMs?: number;
-	/** The rollout file's size in bytes when its header was read. */
-	rolloutSize?: number;
+	/**
+	 * The rollout file's device, inode, change time in nanoseconds and size when its header was read; unset when the
+	 * change was too close to that read to trust the change time.
+	 */
+	rolloutStamp?: string;
 }
 
 export interface Stage1OutputRow {
@@ -76,8 +77,7 @@ CREATE TABLE IF NOT EXISTS threads (
 	rollout_path TEXT NOT NULL,
 	cwd TEXT NOT NULL,
 	source_kind TEXT NOT NULL,
-	rollout_ctime_ms REAL,
-	rollout_size INTEGER
+	rollout_stamp TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stage1_outputs (
@@ -126,12 +126,11 @@ export function openMemoryDb(dbPath: string): Database {
 		initializeSqliteSchema(db, () => {
 			db.exec(MEMORY_SCHEMA);
 			// A store made before the startup scan reused thread rows gains their file stamps; its rows hold none, so
-			// each session's header is read once more and its row then records them.
-			const threadColumns = new Set(
-				(db.query("PRAGMA table_info(threads)").all() as Array<{ name: string }>).map(column => column.name),
-			);
-			if (!threadColumns.has("rollout_ctime_ms")) db.exec("ALTER TABLE threads ADD COLUMN rollout_ctime_ms REAL");
-			if (!threadColumns.has("rollout_size")) db.exec("ALTER TABLE threads ADD COLUMN rollout_size INTEGER");
+			// each session's header is read once more and its row then records one.
+			const threadColumns = db.query<{ name: string }, []>("PRAGMA table_info(threads)").all();
+			if (!threadColumns.some(column => column.name === "rollout_stamp")) {
+				db.exec("ALTER TABLE threads ADD COLUMN rollout_stamp TEXT");
+			}
 			db.exec(MEMORY_INDEXES);
 		});
 	} catch (error) {
@@ -171,22 +170,20 @@ export function clearMemoryData(db: Database, cwd: string): void {
 export function upsertThreads(db: Database, threads: MemoryThread[]): void {
 	if (threads.length === 0) return;
 	const stmt = db.prepare(`
-INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, rollout_ctime_ms, rollout_size)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, rollout_stamp)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	updated_at = excluded.updated_at,
 	rollout_path = excluded.rollout_path,
 	cwd = excluded.cwd,
 	source_kind = excluded.source_kind,
-	rollout_ctime_ms = excluded.rollout_ctime_ms,
-	rollout_size = excluded.rollout_size
+	rollout_stamp = excluded.rollout_stamp
 -- Startup upserts every past session; an unchanged row is left alone, so its index entries are not rewritten.
 WHERE updated_at IS NOT excluded.updated_at
 	OR rollout_path IS NOT excluded.rollout_path
 	OR cwd IS NOT excluded.cwd
 	OR source_kind IS NOT excluded.source_kind
-	OR rollout_ctime_ms IS NOT excluded.rollout_ctime_ms
-	OR rollout_size IS NOT excluded.rollout_size
+	OR rollout_stamp IS NOT excluded.rollout_stamp
 `);
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
@@ -196,8 +193,7 @@ WHERE updated_at IS NOT excluded.updated_at
 				row.rolloutPath,
 				normalizeScopeCwd(row.cwd),
 				row.sourceKind,
-				row.rolloutCtimeMs ?? null,
-				row.rolloutSize ?? null,
+				row.rolloutStamp ?? null,
 			);
 		}
 	});
@@ -213,10 +209,9 @@ export interface ThreadIdentity {
 	cwd: string;
 }
 
-/** A thread row's identity of a rollout, with the rollout file's change time and size its row recorded. */
+/** A thread row's identity of a rollout, with the stamp of the rollout file its row recorded. */
 export interface StoredThreadIdentity extends ThreadIdentity {
-	rolloutCtimeMs: number | null;
-	rolloutSize: number | null;
+	rolloutStamp: string | null;
 }
 
 /**
@@ -230,22 +225,11 @@ export function findThreadIdentitiesByRolloutPath(
 ): Map<string, StoredThreadIdentity> {
 	if (rolloutPaths.length === 0) return new Map();
 	const rows = db
-		.prepare(
-			"SELECT rollout_path, id, cwd, rollout_ctime_ms, rollout_size FROM threads WHERE rollout_path IN (SELECT value FROM json_each(?)) GROUP BY rollout_path HAVING COUNT(*) = 1 AND MAX(cwd) <> ''",
+		.prepare<{ rollout_path: string; id: string; cwd: string; rollout_stamp: string | null }, [string]>(
+			"SELECT rollout_path, id, cwd, rollout_stamp FROM threads WHERE rollout_path IN (SELECT value FROM json_each(?)) GROUP BY rollout_path HAVING COUNT(*) = 1 AND MAX(cwd) <> ''",
 		)
-		.all(JSON.stringify(rolloutPaths)) as Array<{
-		rollout_path: string;
-		id: string;
-		cwd: string;
-		rollout_ctime_ms: number | null;
-		rollout_size: number | null;
-	}>;
-	return new Map(
-		rows.map(row => [
-			row.rollout_path,
-			{ id: row.id, cwd: row.cwd, rolloutCtimeMs: row.rollout_ctime_ms, rolloutSize: row.rollout_size },
-		]),
-	);
+		.all(JSON.stringify(rolloutPaths));
+	return new Map(rows.map(row => [row.rollout_path, { id: row.id, cwd: row.cwd, rolloutStamp: row.rollout_stamp }]));
 }
 
 /**
@@ -363,19 +347,22 @@ export function claimStage1Jobs(
 	} = params;
 	const maxAgeSec = maxRolloutAgeDays * 24 * 60 * 60;
 	const minIdleSec = minRolloutIdleHours * 60 * 60;
-	const claim = db.transaction((): Stage1Claim[] => {
-		const runningCountRow = db
-			.prepare(
-				"SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?",
-			)
-			.get(STAGE1_KIND, nowSec) as { count?: number } | undefined;
-		const runningCount = runningCountRow?.count ?? 0;
+	const claimable = (): Array<{ id: string; updated_at: number; rollout_path: string; cwd: string }> => {
+		const runningCount =
+			db
+				.prepare<{ count: number }, [string, number]>(
+					"SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?",
+				)
+				.get(STAGE1_KIND, nowSec)?.count ?? 0;
 		// Claiming stops once the claims reach the startup bound or fill the concurrency cap; a fractional bound
 		// still admits the claim that crosses it.
 		const budget = Math.ceil(Math.min(maxRolloutsPerStartup, runningConcurrencyCap - runningCount));
 		if (budget <= 0) return [];
-		const candidates = db
-			.prepare(STAGE1_CANDIDATES_SQL)
+		return db
+			.prepare<
+				{ id: string; updated_at: number; rollout_path: string; cwd: string },
+				[number, number, string, string, number, number, number, number]
+			>(STAGE1_CANDIDATES_SQL)
 			.all(
 				nowSec - maxAgeSec,
 				threadScanLimit,
@@ -385,7 +372,13 @@ export function claimStage1Jobs(
 				maxAgeSec,
 				minIdleSec,
 				budget,
-			) as Array<{ id: string; updated_at: number; rollout_path: string; cwd: string }>;
+			);
+	};
+	// With nothing to claim, the claim stays a read and never waits for a peer's write lock. Otherwise the count and
+	// the candidates are read again under the lock: a peer may have claimed in between.
+	if (claimable().length === 0) return [];
+	const claim = db.transaction((): Stage1Claim[] => {
+		const candidates = claimable();
 		if (candidates.length === 0) return [];
 		const tokens = candidates.map(() => crypto.randomUUID());
 		db.prepare(ENSURE_STAGE1_JOBS_SQL).run(

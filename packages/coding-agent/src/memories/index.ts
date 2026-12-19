@@ -748,11 +748,18 @@ function markPhase2FailureWithFallback(
 }
 
 /**
- * With the memory store `db`, a session whose thread row records the file's current change time, at full precision,
- * and size takes its id and cwd from that row (its cwd in normalized scope form); any other session has its header
- * read. The change time, not the modification time: a project move writes a copy of the file whose header is padded to
- * the same size, puts the old modification time on it and renames it into place, while every write, rename or time
- * change moves the change time, which nothing sets back.
+ * Past sessions within this many nanoseconds of a startup's stamps, or after them, get no stamp: a file system clock
+ * ticks at a coarse rate, so a same-size rewrite within one tick of the read leaves the change time as it was. The
+ * next startup reads such a session's header again (git's racily clean rule).
+ */
+const RACY_STAMP_WINDOW_NS = 2_000_000_000n;
+
+/**
+ * With the memory store `db`, a session whose thread row records the file's current stamp (device, inode, change time
+ * in nanoseconds and size) takes its id and cwd from that row (its cwd in normalized scope form); any other session
+ * has its header read. The change time, not the modification time: a project move writes a copy of the file whose
+ * header is padded to the same size, puts the old modification time on it and renames it into place, while every
+ * write, rename or time change moves the change time, which nothing sets back.
  *
  * @internal Exported for unit-testing.
  */
@@ -761,6 +768,7 @@ export async function collectThreads(
 	currentThreadId?: string,
 	db?: Database,
 ): Promise<MemoryThread[]> {
+	const stampedAtNs = BigInt(Date.now()) * 1_000_000n;
 	const sessionDir = session.sessionManager.getSessionDir();
 	const rolloutPaths = (await fs.readdir(sessionDir))
 		.filter(name => name.endsWith(".jsonl"))
@@ -768,32 +776,30 @@ export async function collectThreads(
 	const known = db ? findThreadIdentitiesByRolloutPath(db, rolloutPaths) : undefined;
 	const threads: MemoryThread[] = [];
 	for (const fullPath of rolloutPaths) {
-		let stat: fsNode.Stats;
+		let stat: fsNode.BigIntStats;
 		try {
-			stat = await fs.stat(fullPath);
+			stat = await fs.stat(fullPath, { bigint: true });
 		} catch {
 			continue;
 		}
+		const stamp = `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}`;
 		const stored = known?.get(fullPath);
 		const { id, cwd } =
-			stored?.rolloutCtimeMs === stat.ctimeMs && stored.rolloutSize === stat.size
-				? stored
-				: await readSessionIdentity(fullPath, stat);
+			stored?.rolloutStamp === stamp ? stored : await readSessionIdentity(fullPath, Number(stat.size));
 		if (currentThreadId && id === currentThreadId) continue;
 		threads.push({
 			id,
-			updatedAt: Math.floor(stat.mtimeMs / 1000),
+			updatedAt: Number(stat.mtimeMs / 1000n),
 			rolloutPath: fullPath,
 			cwd,
 			sourceKind: "cli",
-			rolloutCtimeMs: stat.ctimeMs,
-			rolloutSize: stat.size,
+			rolloutStamp: stampedAtNs - stat.ctimeNs < RACY_STAMP_WINDOW_NS ? undefined : stamp,
 		});
 	}
 	return threads;
 }
 
-async function readSessionIdentity(fullPath: string, stat: fsNode.Stats): Promise<ThreadIdentity> {
+async function readSessionIdentity(fullPath: string, size: number): Promise<ThreadIdentity> {
 	let cwd = "";
 	let id = path.basename(fullPath, ".jsonl");
 	try {
@@ -803,7 +809,7 @@ async function readSessionIdentity(fullPath: string, stat: fsNode.Stats): Promis
 		// allocations on startup for every past session. If the candidate line
 		// falls on the slice boundary, fall back to a full read.
 		const HEAD_CAP = 64 * 1024;
-		let isLarge = stat.size > HEAD_CAP;
+		let isLarge = size > HEAD_CAP;
 		let fileText = isLarge
 			? await peekFile(fullPath, HEAD_CAP, bytes => new TextDecoder().decode(bytes))
 			: await Bun.file(fullPath).text();

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,8 +29,20 @@ describe("collectThreads", () => {
 	});
 
 	afterEach(async () => {
+		setSystemTime();
 		await fs.rm(tempDir, { recursive: true, force: true });
 	});
+
+	/** Runs `act` with the clock `offsetMs` past the change time of `file`: the moment a startup takes its stamps. */
+	async function stampedAt<T>(file: string, offsetMs: number, act: () => Promise<T>): Promise<T> {
+		const { ctimeMs } = await fs.stat(file, { bigint: true });
+		setSystemTime(new Date(Number(ctimeMs) + offsetMs));
+		try {
+			return await act();
+		} finally {
+			setSystemTime();
+		}
+	}
 
 	it("parses session headers, skips the active thread and non-jsonl files, and degrades malformed entries", async () => {
 		await Bun.write(
@@ -86,7 +98,7 @@ describe("collectThreads", () => {
 		await Bun.write(lateFile, "");
 		const db = openMemoryDb(path.join(tempDir, "state.db"));
 		try {
-			upsertThreads(db, await collectThreads(session, undefined, db));
+			upsertThreads(db, await stampedAt(knownFile, 3_000, () => collectThreads(session, undefined, db)));
 			await Bun.write(lateFile, header("late-id", "/late"));
 			const reads = spyOn(Bun, "file");
 			let threads: MemoryThread[];
@@ -120,7 +132,7 @@ describe("collectThreads", () => {
 		await fs.utimes(movedFile, wholeSecond, wholeSecond);
 		const db = openMemoryDb(path.join(tempDir, "state.db"));
 		try {
-			upsertThreads(db, await collectThreads(session, undefined, db));
+			upsertThreads(db, await stampedAt(movedFile, 3_000, () => collectThreads(session, undefined, db)));
 			const before = await fs.stat(movedFile);
 			// File times advance at the clock's granularity; past it, the rewrite gets a later change time.
 			await Bun.sleep(20);
@@ -132,6 +144,38 @@ describe("collectThreads", () => {
 
 			expect([after.mtimeMs, after.size]).toEqual([before.mtimeMs, before.size]);
 			expect(threads.map(thread => [thread.id, thread.cwd])).toEqual([["moved-id", "/after_"]]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	// If this regresses, a session rewritten at the same size within the file system's clock tick of the startup that
+	// read it keeps the old header's project: the rewrite leaves its stamp as it was.
+	it("reads again a session whose stamps were taken within 2 s of its change time, or before it", async () => {
+		const session = {
+			sessionManager: { getSessionDir: () => tempDir, getCwd: () => tempDir, getSessionId: () => "current" },
+		} as unknown as AgentSession;
+		const file = path.join(tempDir, "racy.jsonl");
+		await Bun.write(file, header("racy-id", "/work"));
+		const db = openMemoryDb(path.join(tempDir, "state.db"));
+		try {
+			const readAgainAfter = async (offsetMs: number) => {
+				upsertThreads(db, await stampedAt(file, offsetMs, () => collectThreads(session, undefined, db)));
+				const reads = spyOn(Bun, "file");
+				try {
+					await collectThreads(session, undefined, db);
+					const readPaths: unknown[] = reads.mock.calls.map(call => call[0]);
+					return readPaths.includes(file);
+				} finally {
+					reads.mockRestore();
+				}
+			};
+
+			expect([await readAgainAfter(1_000), await readAgainAfter(-10_000), await readAgainAfter(3_000)]).toEqual([
+				true,
+				true,
+				false,
+			]);
 		} finally {
 			closeMemoryDb(db);
 		}
