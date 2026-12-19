@@ -1020,6 +1020,26 @@ describe("spotlight shaping", () => {
 		);
 	});
 
+	it("keeps a selected binary patch payload under its own file header", async () => {
+		const lines = rows(100).flatMap((_, i) => [
+			`diff --git a/${i}.dat b/${i}.dat`,
+			"index 1111111..2222222 100644",
+			"GIT binary patch",
+			"literal 6",
+			"Fkcm1(_>BMn",
+			"",
+			"delta 5",
+			`Fkcm1(_${String(i).padStart(4, "0")}`,
+			"",
+		]);
+		const hot = "Fkcm1(_0050";
+		const out = await shape(bash("git diff --binary", lines.join("\n")), { rank: item => (item === hot ? 1 : 0.1) });
+		expect(out.text).toContain(hot);
+		const file = out.text.split(hot)[0].split("diff --git ").at(-1);
+		expect(file).toStartWith("a/50.dat b/50.dat\n");
+		expect(file).toContain("GIT binary patch");
+	});
+
 	it("reserves the following command's output before fitting complete rename headers", async () => {
 		const patch = (path: string) => [
 			`diff --git a/${path}old b/${path}new`,
@@ -1039,6 +1059,9 @@ describe("spotlight shaping", () => {
 			const lines = [...first, ...patch(path), status];
 			const out = await shape(bash("git diff; git status --short", lines.join("\n")), { rank: 0.1 });
 			expect(out.text).toContain(status);
+			expect(out.text).toMatch(/^rename from nested\/.*\/old$/m);
+			expect(out.text).toMatch(/^rename to nested\/.*\/new$/m);
+			expect(out.lines?.map.slice(0, 6)).toEqual([1, 2, 3, 4, 5, 6]);
 			const rank = out.lines?.rank;
 			if (!rank) throw new Error("expected a windowed diff");
 			expect(rank.used).toBeLessThanOrEqual(rank.budget ?? 0);

@@ -152,7 +152,7 @@ const SHORT_LINES = 40;
 export const MIN_SAVED_TOKENS = 100;
 /** Higher floor for `read` window/outline cuts: small read cuts trigger re-reads that outweigh minor token savings. */
 const READ_MIN_SAVED_TOKENS = 250;
-/** Lines longer than this keep their first {@link LINE_KEEP} characters. */
+/** Lines longer than this keep {@link LINE_KEEP} characters plus a marker for the omitted text. */
 const MAX_LINE = 400;
 const LINE_KEEP = 280;
 /** A numpy scalar's repr (`np.float64(103.6)`), printed as its number. */
@@ -705,9 +705,11 @@ async function shapeSubject(
 			const l = lines[i];
 			if (capLines && l.length > MAX_LINE) {
 				const at = target.spans?.[i]?.[0] ?? i + 1;
-				out.push(
-					`${l.slice(0, LINE_KEEP)} …[+${(l.length - LINE_KEEP).toLocaleString("en-US")} chars: line ${at}]`,
-				);
+				// Leave room for a slash and a 255-character filename after a long shared directory.
+				const header = headers?.[i];
+				const head = header && i <= header.end ? LINE_KEEP - 256 : LINE_KEEP;
+				const gap = l.length - LINE_KEEP;
+				out.push(`${l.slice(0, head)} …[+${gap.toLocaleString("en-US")} chars: line ${at}]${l.slice(head + gap)}`);
 				shortened++;
 			} else out.push(l);
 			outSpans.push(spans?.[i] ?? null);
