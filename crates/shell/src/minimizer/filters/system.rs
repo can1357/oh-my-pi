@@ -503,24 +503,25 @@ fn compact_failure_output(
 }
 
 fn is_err_signal_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("error:")
-		|| lower.starts_with("fatal:")
-		|| lower.starts_with("failed:")
-		|| lower.starts_with("panic:")
-		|| lower.starts_with("exception:")
-		|| lower.starts_with("traceback ")
-		|| lower.starts_with("assertionerror")
-		|| lower.starts_with("timeouterror")
-		|| lower.starts_with("caused by:")
-		|| lower.starts_with("warning:")
-		|| lower.starts_with("warn:")
-		|| lower.contains(": error:")
-		|| lower.contains(": warning:")
-		|| lower.contains(" fatal error")
-		|| lower.contains(" failed")
-		|| lower.contains(" panic")
-		|| lower.contains(" exception")
+	primitives::with_ascii_lowercase(trimmed, |lower| {
+		lower.starts_with("error:")
+			|| lower.starts_with("fatal:")
+			|| lower.starts_with("failed:")
+			|| lower.starts_with("panic:")
+			|| lower.starts_with("exception:")
+			|| lower.starts_with("traceback ")
+			|| lower.starts_with("assertionerror")
+			|| lower.starts_with("timeouterror")
+			|| lower.starts_with("caused by:")
+			|| lower.starts_with("warning:")
+			|| lower.starts_with("warn:")
+			|| lower.contains(": error:")
+			|| lower.contains(": warning:")
+			|| lower.contains(" fatal error")
+			|| lower.contains(" failed")
+			|| lower.contains(" panic")
+			|| lower.contains(" exception")
+	})
 }
 
 fn is_err_summary_line(trimmed: &str) -> bool {
