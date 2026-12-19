@@ -28,6 +28,7 @@ import {
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
 	type OAuthCredential,
+	type OAuthRefreshReason,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -36,16 +37,29 @@ import {
 	openLocalAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
+import { refreshProviderOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
 import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
-import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	$which,
+	APP_NAME,
+	getAgentDbPath,
+	getConfigRootDir,
+	getProjectDir,
+	logger,
+	postmortem,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
+import { ModelRegistry } from "../config/model-registry";
+import type { Settings } from "../config/settings";
+import type { ExtensionDiscoveryOptions } from "../extensibility/extensions/session-discovery";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
 import { isManagedMCPOAuthCredentialId, mcpOAuthServerUrlFromCredentialId } from "../mcp/oauth-flow";
+import { loadCliExtensionProviders } from "../sdk";
 import {
 	applyUnpausedProviders,
 	resolveAuthBrokerConfig,
@@ -99,7 +113,9 @@ function getTokenFilePath(): string {
  * OAuth refresh handler for `omp auth-broker serve`'s {@link AuthStorage}.
  *
  * The vault holds provider OAuth rows AND OMP-managed `mcp_oauth:*` rows.
- * Provider rows refresh through the per-provider registry. MCP rows are
+ * Provider rows refresh through the login that owns them: an extension's
+ * OAuth provider ({@link loadBrokerExtensionProviders}), else the built-in
+ * one. MCP rows are
  * self-describing — the embedded token endpoint and client credentials are the
  * only refresh material — so they refresh with a generic `refresh_token` grant.
  * The serve process never loads the MCP manager, so this is the only place that
@@ -111,6 +127,7 @@ export function refreshBrokerOAuthCredential(
 	provider: string,
 	credential: OAuthCredential,
 	signal?: AbortSignal,
+	reason?: OAuthRefreshReason,
 ): Promise<OAuthCredentials> {
 	if (isManagedMCPOAuthCredentialId(provider)) {
 		return refreshManagedMcpOAuthCredential(credential, {
@@ -118,18 +135,41 @@ export function refreshBrokerOAuthCredential(
 			signal,
 		});
 	}
-	// Non-MCP rows: same per-provider path AuthStorage would take by default
-	// (the serve process registers no custom OAuth providers).
-	return refreshOAuthToken(provider, credential, signal);
+	return refreshProviderOAuthToken(provider, credential, signal, reason);
 }
 
 /** The `omp auth-broker serve` vault: tokens refresh in this process through {@link refreshBrokerOAuthCredential}. */
 export function createBrokerAuthStorage(store: SqliteAuthCredentialStore): AuthStorage {
 	return new AuthStorage(store, {
-		refreshOAuthCredential: (provider, _credentialId, credential, signal) =>
-			refreshBrokerOAuthCredential(provider, credential, signal),
+		refreshOAuthCredential: (provider, _credentialId, credential, signal, reason) =>
+			refreshBrokerOAuthCredential(provider, credential, signal, reason),
 		refreshOAuthCredentialMints: true,
 	});
+}
+
+/**
+ * Registers the providers of installed extensions (plugins, `extensions/` directories) on `storage` as a
+ * session registers them, so this process can list, log in to and refresh their OAuth logins and report their
+ * usage. Without them the broker fails every refresh of an extension provider's login ("Unknown OAuth
+ * provider"), and its clients lose the provider once the access tokens expire.
+ */
+export async function loadBrokerExtensionProviders(
+	storage: AuthStorage,
+	settings: Settings,
+	options?: ExtensionDiscoveryOptions,
+): Promise<void> {
+	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	await loadCliExtensionProviders(registry, settings, getProjectDir(), { ...options, discoverModels: false });
+}
+
+/** {@link loadBrokerExtensionProviders} on the local store, for commands that only list or log in to providers. */
+async function loadExtensionLogins(settings: Settings): Promise<void> {
+	const store = await openLocalAuthCredentialStore();
+	try {
+		await loadBrokerExtensionProviders(new AuthStorage(store), settings);
+	} finally {
+		store.close();
+	}
 }
 
 async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
@@ -143,10 +183,13 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 	const bind = flags.bind ?? DEFAULT_AUTH_BROKER_BIND;
 	const token = await ensureTokenFile(getTokenFilePath());
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
 	const store = await openLocalAuthCredentialStore();
 	const storage = createBrokerAuthStorage(store);
 	await storage.credentials.reload();
+	// Before the background refresher's first sweep, which refreshes their logins too.
+	await loadBrokerExtensionProviders(storage, settings);
 	const handle = startAuthBroker({
 		storage,
 		bind,
@@ -175,7 +218,9 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	if (flags.via && !flags.provider) {
 		throw new Error("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)");
 	}
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
+	await loadExtensionLogins(settings);
 	const providers = getOAuthProviders();
 	// One interface for picker + login prompts; closed before `--via` hands
 	// stdin to ssh.
@@ -291,7 +336,9 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 }
 
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
+	await loadExtensionLogins(settings);
 	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);

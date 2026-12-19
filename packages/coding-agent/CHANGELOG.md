@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- `omp auth-broker serve`, `login` and `list` and `omp auth-gateway serve` load the providers of installed extensions, as a session does: the broker refreshes their logins, which used to fail with "Unknown OAuth provider" so that every broker client lost the provider once its access tokens expired, and the gateway lists and routes their models instead of answering "Unknown model".
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
