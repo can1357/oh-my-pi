@@ -525,17 +525,17 @@ fn is_err_signal_line(trimmed: &str) -> bool {
 }
 
 fn is_err_summary_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("build failed")
-		|| lower.starts_with("failures!")
-		|| lower.starts_with("failed")
-		|| lower.starts_with("errors:")
-		|| lower.starts_with("warnings:")
-		|| lower.starts_with("play recap")
-		|| lower.starts_with("summary")
-		|| lower.starts_with("test result")
-		|| lower.starts_with("test files")
-		|| lower.starts_with("tests:")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	starts_with(trimmed, "build failed")
+		|| starts_with(trimmed, "failures!")
+		|| starts_with(trimmed, "failed")
+		|| starts_with(trimmed, "errors:")
+		|| starts_with(trimmed, "warnings:")
+		|| starts_with(trimmed, "play recap")
+		|| starts_with(trimmed, "summary")
+		|| starts_with(trimmed, "test result")
+		|| starts_with(trimmed, "test files")
+		|| starts_with(trimmed, "tests:")
 		|| is_count_summary(trimmed)
 }
 
