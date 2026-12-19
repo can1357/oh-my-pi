@@ -51,6 +51,10 @@ dependency here through `[patch.crates-io]`. MIT licensed; see `LICENSE`.
   passes a fresh signal; passing null lets the runtime delete its own reference
   after `async_task_abort_controller_finalize` runs. Drop the patch when the
   vendored napi-rs release passes a null `result` there.
+- `src/tokio_runtime.rs`: defer first Windows Tokio initialization until
+  the loader can install its bounded runtime outside the loader lock.
+  See `patches/0004-defer-windows-tokio.patch`. Drop when registration no
+  longer initializes the default pool before the post-load hook.
 - `Cargo.toml`: `publish = false`, `rust-version` inherited from the
   workspace (upstream's 1.88 would cap cargo's MSRV-aware resolution of every
   workspace dependency at 1.88), and a `[lints.clippy]` block that keeps the
@@ -66,8 +70,9 @@ Everything else is byte-identical to the 3.16.3 release.
 Copy the new release's `src/`, `build.rs`, `Cargo.toml` and `CHANGELOG.md`
 over this directory, then from here run
 `patch -p1 < patches/0001-release-superseded-env-handles.patch`,
-`patch -p1 < patches/0002-external-release-hook.patch`, and
-`patch -p1 < patches/0003-abort-signal-wrap-reference.patch` (drop a patch if
+`patch -p1 < patches/0002-external-release-hook.patch`,
+`patch -p1 < patches/0003-abort-signal-wrap-reference.patch`, and
+`patch -p1 < patches/0004-defer-windows-tokio.patch` (drop a patch if
 upstream covers it) and regenerate them against the new release.
 Restore the `Cargo.toml` and `CHANGELOG.md` edits above, bump `version` in
 `BUILD.bazel` and sync its `crate_features` with

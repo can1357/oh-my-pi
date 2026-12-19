@@ -10,6 +10,8 @@
 - Fixed a Linux issue where running many `omp` processes slowed file locking system-wide and could delay startup by minutes ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed restore, checkout, and patch application writing or deleting through a symlink in the worktree: a symlink at the path or a parent directory is now replaced instead of followed, removals no longer follow a symlinked parent, and restore no longer runs symlink targets through smudge filters ([#19315](https://github.com/can1357/oh-my-pi/pull/19315) by [@eggpeat](https://github.com/eggpeat)).
 
+- Windows startup no longer creates an extra Tokio worker per logical processor before installing the bounded thread pool ([#23310](https://github.com/can1357/oh-my-pi/pull/23310) by [@jchanghong023](https://github.com/jchanghong023)).
+
 ## [19.8.1] - 2026-12-18
 
 ### Added

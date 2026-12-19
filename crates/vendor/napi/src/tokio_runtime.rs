@@ -1,9 +1,6 @@
 #[cfg(all(
   not(feature = "noop"),
-  any(
-    all(feature = "async-runtime", feature = "tokio_rt"),
-    target_family = "wasm"
-  )
+  any(feature = "tokio_rt", target_family = "wasm")
 ))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(feature = "noop"))]
@@ -1342,12 +1339,11 @@ fn create_runtime() -> Runtime {
 /// construction — it can never trigger a fresh one). Lets the combined-build shutdown path
 /// drain a lazily-created runtime without forcing `RT`'s construction. (`LazyLock::get` would
 /// express this directly, but it is stable only since Rust 1.89 and MSRV is 1.88.)
-#[cfg(all(feature = "async-runtime", feature = "tokio_rt", not(feature = "noop")))]
+#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 static RT_CONSTRUCTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
-  #[cfg(feature = "async-runtime")]
   RT_CONSTRUCTED.store(true, Ordering::SeqCst);
   RwLock::new(Some(create_runtime()))
 });
@@ -1459,6 +1455,13 @@ pub fn start_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
+  // OMP installs its bounded Windows runtime after dlopen. Forcing RT at first
+  // registration would allocate a default pool before that install can run.
+  // A drained, previously constructed slot still needs the normal refill.
+  #[cfg(all(windows, feature = "tokio_rt"))]
+  if LazyLock::get(&RT).is_none() {
+    return;
+  }
   #[cfg(feature = "tokio_rt")]
   fill_empty_tokio_runtime();
 }
@@ -1519,9 +1522,24 @@ pub fn shutdown_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
-  #[cfg(feature = "tokio_rt")]
-  if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
-    shutdown_tokio_runtime(rt);
+  #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+  {
+    // Drain a custom runtime the install hook parked but dispatch never adopted
+    // (its slot is empty once `create_runtime` has taken it into `RT`).
+    if let Some(rt) = USER_DEFINED_RT
+      .get()
+      .and_then(|rt| rt.write().ok().and_then(|mut rt| rt.take()))
+    {
+      shutdown_tokio_runtime(rt);
+    }
+    // Constructing `RT` just to drain it would start the default pool only to
+    // shut it down (the deferred-registration case on Windows); skip it when
+    // no runtime was ever constructed.
+    if RT_CONSTRUCTED.load(Ordering::SeqCst) {
+      if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
+        shutdown_tokio_runtime(rt);
+      }
+    }
   }
 }
 

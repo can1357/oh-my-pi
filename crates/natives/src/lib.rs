@@ -96,7 +96,7 @@ pub mod workspace;
 
 #[cfg(target_os = "windows")]
 use std::sync::{
-	Arc,
+	Arc, Once,
 	atomic::{AtomicBool, Ordering},
 };
 
@@ -248,8 +248,12 @@ fn configure_rayon_pool() {
 /// [`desired_worker_threads`] to whatever the probe allows, and falls back to a
 /// current-thread runtime (which spawns no workers at build time, so it can't
 /// abort under commit-limit pressure) when not even one worker is available.
-/// Returns `None` only if even that fails, in which case we leave napi-rs to
-/// construct its own default.
+/// That fallback is driven by a parked driver thread: napi-rs only spawns onto
+/// the installed runtime, so an undriven current-thread scheduler would leave
+/// every async export's promise pending forever. Returns `None` when no driven
+/// runtime can be built (not even the driver thread starts), in which case we
+/// install nothing and leave napi-rs to surface its own initialization failure
+/// instead of accepting work that can never settle.
 #[cfg(target_os = "windows")]
 fn create_windows_napi_tokio_runtime() -> Option<tokio::runtime::Runtime> {
 	let workers = probe_spawnable_workers(desired_worker_threads());
@@ -263,12 +267,18 @@ fn create_windows_napi_tokio_runtime() -> Option<tokio::runtime::Runtime> {
 				.ok()
 		})
 		.flatten();
-	multi_thread.or_else(|| {
-		tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.ok()
-	})
+	if multi_thread.is_some() {
+		return multi_thread;
+	}
+	let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+	let handle = runtime.handle().clone();
+	std::thread::Builder::new()
+		.name("omp-napi-tokio-driver".into())
+		.spawn(move || {
+			handle.block_on(std::future::pending::<()>());
+		})
+		.ok()?;
+	Some(runtime)
 }
 
 /// Size of the post-link version stamp slot, including magic and NUL padding.
@@ -342,11 +352,6 @@ fn init_native_module() {
 	omp_builtins::oom::enable();
 }
 
-/// Guards [`omp_install_tokio_runtime`] so the runtime is built at most once
-/// per process even if the loader invokes it more than once.
-#[cfg(target_os = "windows")]
-static TOKIO_RUNTIME_INSTALLED: AtomicBool = AtomicBool::new(false);
-
 /// Install the bounded Tokio runtime napi-rs adopts for async exports and the
 /// bounded Rayon global pool used by native parallel iterators.
 ///
@@ -374,15 +379,17 @@ static TOKIO_RUNTIME_INSTALLED: AtomicBool = AtomicBool::new(false);
 #[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
 pub fn omp_install_tokio_runtime() {
 	#[cfg(target_os = "windows")]
-	if TOKIO_RUNTIME_INSTALLED.swap(true, Ordering::SeqCst) {
-		return;
+	{
+		// Concurrent loaders must not reach an async export before installation
+		// finishes.
+		static INSTALL: Once = Once::new();
+		INSTALL.call_once(|| {
+			if let Some(runtime) = create_windows_napi_tokio_runtime() {
+				create_custom_tokio_runtime(runtime);
+			}
+			configure_rayon_pool();
+		});
 	}
-	#[cfg(target_os = "windows")]
-	if let Some(runtime) = create_windows_napi_tokio_runtime() {
-		create_custom_tokio_runtime(runtime);
-	}
-	#[cfg(target_os = "windows")]
-	configure_rayon_pool();
 }
 
 #[cfg(test)]
@@ -390,6 +397,86 @@ mod tests {
 	use super::{
 		RAYON_MAX_THREADS, RayonPoolPlan, clamped_rayon_threads, rayon_pool_plan, rayon_probe_target,
 	};
+
+	#[cfg(windows)]
+	fn process_thread_count() -> u32 {
+		use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+		use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+			CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD,
+		};
+		use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+		// SAFETY: process snapshots require no process id or caller-owned pointers.
+		let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+		assert!(!snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE);
+		// SAFETY: querying the current process id cannot fail.
+		let pid = unsafe { GetCurrentProcessId() };
+		let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+		let mut count = 0;
+		// SAFETY: entry has the required size and the snapshot remains owned here.
+		let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+		while more {
+			if entry.th32OwnerProcessID == pid {
+				count += 1;
+			}
+			// SAFETY: entry has the required size and the snapshot remains owned here.
+			more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+		}
+		// SAFETY: the snapshot handle is ours and closed exactly once.
+		let _ = unsafe { CloseHandle(snapshot) };
+		count
+	}
+
+	// Registration (vendored `start_async_runtime`) must defer construction so the
+	// post-load install can substitute the bounded pool; the install must then be
+	// driven (a spawned task settles, within the bound). Runs in a fresh child
+	// process so registration state is pristine; the parent bounds the wait.
+	#[cfg(windows)]
+	#[test]
+	fn windows_fresh_process_registration_defers_then_installs_bounded_driven_runtime() {
+		use napi::bindgen_prelude::{start_async_runtime, within_runtime_if_available};
+
+		const CHILD_ENV: &str = "PI_NATIVES_TOKIO_FRESH_CHILD";
+		if std::env::var_os(CHILD_ENV).is_some() {
+			let threads_before = process_thread_count();
+			start_async_runtime();
+			assert_eq!(
+				process_thread_count(),
+				threads_before,
+				"registration must not start Tokio workers before the bounded runtime is installed"
+			);
+			super::omp_install_tokio_runtime();
+			let host = within_runtime_if_available(tokio::runtime::Handle::current);
+			let workers = host.metrics().num_workers();
+			assert!(
+				(1..=super::NAPI_TOKIO_MAX_WORKER_THREADS).contains(&workers),
+				"installed pool must be bounded and driven, got {workers} workers"
+			);
+			let settled = host.block_on(async {
+				tokio::time::timeout(std::time::Duration::from_secs(5), host.spawn(async { 42 })).await
+			});
+			assert_eq!(settled.expect("spawned task must settle within the bound").unwrap(), 42);
+			return;
+		}
+		let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["windows_fresh_process_registration_defers_then_installs_bounded_driven_runtime", "--nocapture"])
+			.env(CHILD_ENV, "1")
+			.spawn()
+			.unwrap();
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+		loop {
+			match child.try_wait().unwrap() {
+				Some(status) => {
+					assert!(status.success(), "fresh-process child failed: {status}");
+					break;
+				},
+				None => {
+					assert!(std::time::Instant::now() < deadline, "fresh-process child timed out");
+					std::thread::sleep(std::time::Duration::from_millis(50));
+				},
+			}
+		}
+	}
 
 	#[test]
 	fn rayon_threads_are_capped_for_windows_commit_pressure() {
