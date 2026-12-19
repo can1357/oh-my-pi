@@ -3918,7 +3918,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? availableModels
 				: allEnabledModels;
 			// A role's primary need not be the first selector the preflight skipped.
-			let usageSkips: Map<string, { from: string; health: ModelUsageHealth }> | undefined;
+			type UsageSkip = {
+				from: string;
+				thinkingLevel: ConfiguredThinkingLevel | undefined;
+				health: ModelUsageHealth;
+			};
+			let usageSkips: Map<string, UsageSkip> | undefined;
 			const noteUsageFallback = (
 				pattern: string,
 				model: Model,
@@ -3928,6 +3933,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				usageSkips ??= new Map();
 				usageSkips.set(pattern, {
 					from: formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel),
+					thinkingLevel,
 					health,
 				});
 			};
@@ -4067,7 +4073,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const primarySkip = retryFallback && usageSkips?.get(retryFallback.originalSelector);
 				initialRetryFallback =
 					retryFallback && primarySkip
-						? { ...retryFallback, usageHold: { checkAfter: earliestUsageReset(primarySkip.health, Date.now()) } }
+						? {
+								...retryFallback,
+								originalSelector: primarySkip.from,
+								originalThinkingLevel: primarySkip.thinkingLevel ?? retryFallback.originalThinkingLevel,
+								usageHold: { checkAfter: earliestUsageReset(primarySkip.health, Date.now()) },
+							}
 						: retryFallback;
 				const usageFallbackReason = primarySkip ?? usageSkips?.values().next().value;
 				modelFallbackMessage = undefined;
