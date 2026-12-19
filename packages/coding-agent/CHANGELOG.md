@@ -4,7 +4,7 @@
 
 ### Added
 
-- Extensions can display a left sidebar in fullscreen terminals with `ctx.ui.setSidebar`, enable drag resizing with `onResize` and navigate local subagents with `ctx.ui.focusAgent`.
+- Extensions can display a left sidebar in fullscreen terminals with `ctx.ui.setSidebar`, enable drag resizing with `onResize` and navigate local subagents with `ctx.ui.focusAgent` ([#23488](https://github.com/can1357/oh-my-pi/pull/23488) by [@SnakeO](https://github.com/SnakeO)).
 
 ## [19.8.4] - 2026-12-19
 
