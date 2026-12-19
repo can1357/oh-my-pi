@@ -236,9 +236,16 @@ mod platform {
 
 	impl AssertionInner {
 		pub fn start(what: Option<&str>, display: bool, reason: &str) -> Result<Self> {
-			// The login1 inhibitor is the only real sleep prevention here, so
-			// acquire it first and propagate any failure.
+			// Propagate login1 failure when sleep prevention was requested;
+			// display-only (`"idle"`) degrades to `ScreenSaver`.
 			let login1_inhibitor = match what {
+				Some("idle") => match Self::start_login1("idle", reason) {
+					Ok(fd) => Some(fd),
+					Err(error) => {
+						debug!("Unable to acquire login1 idle display inhibitor: {error}");
+						None
+					},
+				},
 				Some(what) => Some(Self::start_login1(what, reason)?),
 				None => None,
 			};
@@ -272,14 +279,18 @@ mod platform {
 						.map_err(|error| failure("Unable to connect to the system bus", &error))?,
 				),
 			};
-			let reply = match run(connection.call_method(
-				Some(LOGIN1_DESTINATION),
-				LOGIN1_PATH,
-				Some(LOGIN1_MANAGER),
-				"Inhibit",
-				&(what, INHIBIT_WHO, reason, INHIBIT_MODE),
-			)) {
+			let reply = match Self::call_inhibit(connection, what, reason) {
 				Ok(reply) => reply,
+				Err(error) if matches!(what, "sleep" | "idle:sleep") && is_polkit_denial(&error) => {
+					debug!("login1 {what} inhibit denied by polkit ({error}); falling back to idle");
+					match Self::call_inhibit(connection, "idle", reason) {
+						Ok(reply) => reply,
+						Err(fallback_error) => {
+							*system_bus = None;
+							return Err(failure("login1 Inhibit failed", &fallback_error));
+						},
+					}
+				},
 				Err(error) => {
 					*system_bus = None;
 					return Err(failure("login1 Inhibit failed", &error));
@@ -288,6 +299,20 @@ mod platform {
 			reply.body().deserialize::<OwnedFd>().map_err(|error| {
 				Error::from_reason(format!("Invalid login1 inhibitor response: {error}"))
 			})
+		}
+
+		fn call_inhibit(
+			connection: &Connection,
+			what: &str,
+			reason: &str,
+		) -> zbus::Result<zbus::Message> {
+			run(connection.call_method(
+				Some(LOGIN1_DESTINATION),
+				LOGIN1_PATH,
+				Some(LOGIN1_MANAGER),
+				"Inhibit",
+				&(what, INHIBIT_WHO, reason, INHIBIT_MODE),
+			))
 		}
 
 		fn start_screensaver(reason: &str) -> Result<u32> {
@@ -373,27 +398,79 @@ mod platform {
 		Error::from_reason(format!("{code}: {context}: {error}"))
 	}
 
+	fn is_polkit_denial(error: &zbus::Error) -> bool {
+		matches!(
+			error,
+			zbus::Error::MethodError(name, ..)
+				if matches!(
+					name.as_str(),
+					"org.freedesktop.DBus.Error.AccessDenied"
+						| "org.freedesktop.DBus.Error.AuthFailed"
+						| "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+				)
+		)
+	}
+
 	#[cfg(test)]
 	mod tests {
 		use std::{
+			fs::File,
 			os::{
+				fd,
 				linux::net::SocketAddrExt,
 				unix::net::{SocketAddr, UnixListener},
 			},
-			sync::mpsc,
+			sync::{
+				Mutex as StdMutex, MutexGuard as StdMutexGuard,
+				atomic::{AtomicUsize, Ordering},
+				mpsc,
+			},
 			thread,
 		};
 
 		use futures::StreamExt;
-		use zbus::{Guid, MessageStream};
+		use zbus::{Guid, Message, MessageStream, zvariant::Fd};
 
 		use super::*;
+		use crate::power::{PowerAssertion, PowerAssertionOptions};
 
-		/// Serve a bus that answers `Hello` and swallows every other call, like
-		/// a `systemd-logind` stuck in uninterruptible sleep. Returns its
-		/// D-Bus address.
-		fn hung_bus() -> String {
-			let name = format!("omp-power-hung-bus-{}", std::process::id());
+		static TEST_SERIAL: StdMutex<()> = StdMutex::new(());
+
+		struct BusGuard(
+			#[expect(dead_code, reason = "held for test serialization")] StdMutexGuard<'static, ()>,
+		);
+
+		impl BusGuard {
+			fn acquire() -> Self {
+				let guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+				*SYSTEM_BUS.lock() = None;
+				*SESSION_BUS.lock() = None;
+				Self(guard)
+			}
+		}
+
+		impl Drop for BusGuard {
+			fn drop(&mut self) {
+				*SYSTEM_BUS.lock() = None;
+				*SESSION_BUS.lock() = None;
+			}
+		}
+
+		enum BusAction {
+			Hang,
+			ReplyFd(fd::OwnedFd),
+			ReplyCookie(u32),
+			Ack,
+			Error(&'static str),
+		}
+
+		fn fake_bus(respond: impl Fn(&Message) -> BusAction + Send + 'static) -> String {
+			static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+			let name = format!(
+				"omp-power-fake-bus-{}-{}",
+				std::process::id(),
+				NEXT_ID.fetch_add(1, Ordering::Relaxed)
+			);
 			let listener =
 				UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
 			thread::spawn(move || {
@@ -417,6 +494,25 @@ mod platform {
 						let header = message.header();
 						if header.member().is_some_and(|member| member == "Hello") {
 							server.reply(&header, &":1.1").await.unwrap();
+							continue;
+						}
+						match respond(&message) {
+							BusAction::Hang => {},
+							BusAction::ReplyFd(inhibitor) => {
+								server.reply(&header, &Fd::from(inhibitor)).await.unwrap();
+							},
+							BusAction::ReplyCookie(cookie) => {
+								server.reply(&header, &cookie).await.unwrap();
+							},
+							BusAction::Ack => {
+								server.reply(&header, &()).await.unwrap();
+							},
+							BusAction::Error(error_name) => {
+								server
+									.reply_error(&header, error_name, &"denied")
+									.await
+									.unwrap();
+							},
 						}
 					}
 				});
@@ -426,10 +522,12 @@ mod platform {
 
 		#[test]
 		fn an_unanswered_login1_inhibit_fails_as_unresponsive_and_drops_the_bus() {
-			*SYSTEM_BUS.lock() = Some(connect(Builder::address(hung_bus().as_str())).unwrap());
+			let _guard = BusGuard::acquire();
+			*SYSTEM_BUS.lock() =
+				Some(connect(Builder::address(fake_bus(|_| BusAction::Hang).as_str())).unwrap());
 			let (sender, receiver) = mpsc::channel();
 			thread::spawn(move || {
-				let result = AssertionInner::start(Some("idle"), false, "test");
+				let result = AssertionInner::start(Some("sleep"), false, "test");
 				sender
 					.send(result.map(drop).map_err(|error| error.reason))
 					.unwrap();
@@ -440,6 +538,108 @@ mod platform {
 			let reason = result.expect_err("a swallowed Inhibit cannot yield an inhibitor");
 			assert!(reason.starts_with("PowerBackendUnresponsive: login1 Inhibit failed"), "{reason}");
 			assert!(SYSTEM_BUS.lock().is_none(), "the hung system bus stays cached");
+		}
+
+		#[test]
+		fn default_assertion_inhibits_only_sleep_while_display_adds_idle() {
+			let _guard = BusGuard::acquire();
+			*SESSION_BUS.lock() = Some(
+				connect(Builder::address(
+					fake_bus(|_| BusAction::Error("org.freedesktop.DBus.Error.ServiceUnknown")).as_str(),
+				))
+				.unwrap(),
+			);
+			let (sender, receiver) = mpsc::channel();
+			let address = fake_bus(move |message| {
+				let (what, ..): (String, String, String, String) =
+					message.body().deserialize().unwrap();
+				let _ = sender.send(what);
+				BusAction::ReplyFd(File::open("/dev/null").unwrap().into())
+			});
+			*SYSTEM_BUS.lock() = Some(connect(Builder::address(address.as_str())).unwrap());
+
+			let options = |idle, system, display, user| {
+				Some(PowerAssertionOptions {
+					reason:  None,
+					idle:    Some(idle),
+					system:  Some(system),
+					user:    Some(user),
+					display: Some(display),
+				})
+			};
+			for (opts, expected) in [
+				(None, Some("sleep")),
+				(options(false, true, false, false), Some("sleep")),
+				(options(true, false, true, false), Some("idle:sleep")),
+				(options(false, true, true, false), Some("idle:sleep")),
+				(options(false, false, true, false), Some("idle")),
+				(options(false, false, false, true), None),
+			] {
+				let assertion = PowerAssertion::start(opts).unwrap();
+				assert_eq!(receiver.try_recv().ok().as_deref(), expected);
+				drop(assertion);
+			}
+		}
+
+		#[test]
+		fn sleep_polkit_denial_falls_back_to_idle_inhibitor() {
+			let _guard = BusGuard::acquire();
+			let (sender, receiver) = mpsc::channel();
+			let address = fake_bus(move |message| {
+				let (what, ..): (String, String, String, String) =
+					message.body().deserialize().unwrap();
+				let _ = sender.send(what.clone());
+				if what.contains("sleep") {
+					BusAction::Error("org.freedesktop.DBus.Error.InteractiveAuthorizationRequired")
+				} else {
+					BusAction::ReplyFd(File::open("/dev/null").unwrap().into())
+				}
+			});
+			*SYSTEM_BUS.lock() = Some(connect(Builder::address(address.as_str())).unwrap());
+
+			let assertion = PowerAssertion::start(None).unwrap();
+			let calls: Vec<String> = receiver.try_iter().collect();
+			assert_eq!(calls, vec!["sleep", "idle"]);
+			drop(assertion);
+
+			let display_assertion = AssertionInner::start(Some("idle:sleep"), false, "test").unwrap();
+			let display_calls: Vec<String> = receiver.try_iter().collect();
+			assert_eq!(display_calls, vec!["idle:sleep", "idle"]);
+			drop(display_assertion);
+		}
+
+		#[test]
+		fn display_only_falls_back_to_screensaver_when_login1_fails() {
+			let _guard = BusGuard::acquire();
+			*SYSTEM_BUS.lock() = Some(
+				connect(Builder::address(
+					fake_bus(|_| BusAction::Error("org.freedesktop.DBus.Error.ServiceUnknown")).as_str(),
+				))
+				.unwrap(),
+			);
+			let (sender, receiver) = mpsc::channel();
+			let session = fake_bus(move |message| {
+				let member = message.header().member().unwrap().to_string();
+				let _ = sender.send(member.clone());
+				if member == "Inhibit" {
+					BusAction::ReplyCookie(42)
+				} else {
+					BusAction::Ack
+				}
+			});
+			*SESSION_BUS.lock() = Some(connect(Builder::address(session.as_str())).unwrap());
+
+			let assertion = PowerAssertion::start(Some(PowerAssertionOptions {
+				reason:  None,
+				idle:    Some(false),
+				system:  Some(false),
+				user:    Some(false),
+				display: Some(true),
+			}))
+			.unwrap();
+			assert_eq!(receiver.try_recv().as_deref(), Ok("Inhibit"));
+			drop(assertion);
+			assert_eq!(receiver.try_recv().as_deref(), Ok("UnInhibit"));
 		}
 	}
 }
@@ -571,7 +771,8 @@ impl PowerAssertion {
 		#[cfg(target_os = "linux")]
 		{
 			let _ = user;
-			let what = match (effective_idle, system) {
+			// Wayland/KDE idle daemons treat `"idle"` as screen-blank inhibit.
+			let what = match (display, effective_idle || system) {
 				(true, true) => Some("idle:sleep"),
 				(true, false) => Some("idle"),
 				(false, true) => Some("sleep"),
