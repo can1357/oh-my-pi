@@ -407,27 +407,34 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 		return [];
 	}
 	// An empty phase name cannot be explicitly targeted, so it gets the default.
-	// Duplicate phase names / task contents would be permanently unaddressable
-	// too (every targeting op resolves the first match), so reject them up front.
+	// A phase name repeated across entries is the ordinary shape for a multi-step
+	// plan written one step per entry, so the entries merge into one phase in list
+	// order. Duplicate task contents stay refused: task targeting resolves the
+	// first match, so the repeat would be permanently ambiguous. One message per
+	// distinct repeated task, with the remedy, keeps a fix to a single round.
 	const phases: TodoPhase[] = [];
-	const seenPhases = new Set<string>();
+	const phasesByName = new Map<string, TodoPhase>();
 	const seenTasks = new Set<string>();
+	const reportedTaskDuplicates = new Set<string>();
 	for (const listEntry of list) {
 		if (rejectNonTextTasks(listEntry.items, errors)) continue;
 		const name = listEntry.phase || DEFAULT_INIT_PHASE;
-		if (seenPhases.has(name)) {
-			errors.push(`Duplicate phase "${name}" in init list`);
+		let phase = phasesByName.get(name);
+		if (!phase) {
+			phase = { name, tasks: [] };
+			phasesByName.set(name, phase);
+			phases.push(phase);
 		}
-		seenPhases.add(name);
-		const tasks: TodoItem[] = [];
 		for (const content of listEntry.items) {
-			if (seenTasks.has(content)) {
-				errors.push(`Duplicate task "${content}" in init list`);
+			if (seenTasks.has(content) && !reportedTaskDuplicates.has(content)) {
+				reportedTaskDuplicates.add(content);
+				errors.push(
+					`Duplicate task "${content}" in init list; remove the repeat and retry init with unique task contents`,
+				);
 			}
 			seenTasks.add(content);
-			tasks.push({ content, status: "pending" });
+			phase.tasks.push({ content, status: "pending" });
 		}
-		phases.push({ name, tasks });
 	}
 	return phases;
 }
