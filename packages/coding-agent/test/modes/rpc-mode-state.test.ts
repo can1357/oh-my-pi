@@ -19,26 +19,19 @@ function clientFor(directory: string, defaultOn: string[] = []): RpcClient {
 
 it("get_state reports modes that settings turn on by default, and follows the slash commands that turn them off", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-");
-	const client = clientFor(dir.path(), ["extended-context", "computer"]);
+	const client = clientFor(dir.path(), ["extended-context", "computer", "stt"]);
 	try {
 		await client.start();
-		expect(await client.getState()).toMatchObject({ extendedContextEnabled: true, computerActive: true });
+		expect(await client.getState()).toMatchObject({
+			extendedContextEnabled: true,
+			computerActive: true,
+			dictationAvailable: true,
+		});
 
 		for (const command of ["/extended-context off", "/computer off"]) {
 			await client.promptAndWait(command);
 		}
 		expect(await client.getState()).toMatchObject({ extendedContextEnabled: false, computerActive: false });
-	} finally {
-		await client.stop();
-	}
-}, 30_000);
-
-it("get_state reports dictation as available while stt.enabled is on", async () => {
-	using dir = TempDir.createSync("omp-rpc-mode-state-stt-");
-	const client = clientFor(dir.path(), ["stt"]);
-	try {
-		await client.start();
-		expect(await client.getState()).toMatchObject({ dictationAvailable: true });
 	} finally {
 		await client.stop();
 	}

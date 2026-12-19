@@ -86,6 +86,7 @@ if (defaultOn.has("stt-session-model")) {
 	const sttModel = {
 		...getBundledModel("anthropic", "claude-sonnet-4-5")!,
 		id: "test-dictation",
+		api: "openai-transcriptions" as const,
 		kind: "stt" as const,
 	};
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);

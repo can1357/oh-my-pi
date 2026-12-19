@@ -14,7 +14,7 @@ import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
 
-import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
+import { cfgSttEnabled, cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
 
 export type SttState = "idle" | "recording" | "transcribing";
 
@@ -70,14 +70,8 @@ export interface STTControllerDependencies {
 	getSessionProvider?: () => string | undefined;
 }
 
-/**
- * Picks the first `modelRoles.dictation` candidate, keeping only the session provider's models in offline mode.
- * @param settings Settings holding the dictation role and offline mode.
- * @param registry Registry that lists the candidate models.
- * @param sessionProvider Provider of the active session model, if any.
- * @returns The candidate dictation would start with, or `undefined` when none matches.
- */
-export function resolveDictationCandidate(
+/** First `modelRoles.dictation` candidate; offline mode keeps only the session provider's models. */
+function resolveDictationCandidate(
 	settings: Settings,
 	registry: ModelBrowserRegistry,
 	sessionProvider: string | undefined,
@@ -86,6 +80,19 @@ export function resolveDictationCandidate(
 	return resolveRoleChain("dictation", settings, pool).find(
 		candidate => !cfgOffline.get(settings) || candidate.model.provider === sessionProvider,
 	);
+}
+
+/**
+ * Whether dictation can start: `stt.enabled` is on and, in offline mode, a dictation model matches the session
+ * provider. Online without a candidate, the built-in local model runs.
+ */
+export function isDictationAvailable(
+	settings: Settings,
+	registry: ModelBrowserRegistry,
+	sessionProvider: string | undefined,
+): boolean {
+	if (!cfgSttEnabled.get(settings)) return false;
+	return !cfgOffline.get(settings) || resolveDictationCandidate(settings, registry, sessionProvider) !== undefined;
 }
 
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
