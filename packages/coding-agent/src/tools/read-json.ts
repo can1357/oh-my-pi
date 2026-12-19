@@ -409,7 +409,7 @@ export type ResolvedJsonReadResource = {
 export async function resolveJsonReadPath(
 	session: ToolSession,
 	readPath: string,
-	suffixCache: SuffixMatchCache,
+	suffixCache: SuffixMatchCache | null,
 	signal?: AbortSignal,
 ): Promise<ResolvedJsonReadPath | null> {
 	const target = splitJsonQueryTarget(readPath);

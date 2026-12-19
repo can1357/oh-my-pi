@@ -17,13 +17,15 @@ export type SuffixMatchCache = Map<string, { absolutePath: string; displayPath: 
 /**
  * Memoized {@link findUniqueWorkspaceSuffix} for a single read call: a missing path probes the workspace once
  * per stage (archive, sqlite, plain), and each glob carries a 5s timeout, so repeats would stack into a stall.
+ * A `null` cache never probes the workspace (a `singlePathOnly` read).
  */
 export async function findSuffixMatchCached(
 	session: ToolSession,
-	cache: SuffixMatchCache,
+	cache: SuffixMatchCache | null,
 	rawPath: string,
 	signal?: AbortSignal,
 ): Promise<{ absolutePath: string; displayPath: string } | null> {
+	if (cache === null) return null;
 	const hit = cache.get(rawPath);
 	if (hit !== undefined) return hit;
 	const result = await findUniqueWorkspaceSuffix(rawPath, session.cwd, signal);

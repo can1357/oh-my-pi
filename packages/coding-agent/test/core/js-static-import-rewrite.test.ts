@@ -1,7 +1,15 @@
 import { describe, expect, it } from "bun:test";
 
+import { parse } from "@babel/parser";
 import { rewriteImports, wrapCode } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { indirectEval } from "@oh-my-pi/pi-coding-agent/eval/js/shared/indirect-eval";
+import {
+	assertValidSandboxedModuleSyntax,
+	ensureBunNoMacroSupported,
+	stripTypeScriptSyntax,
+	transformModuleSourceSpecifiers,
+	wrapSandboxedCellCode,
+} from "@oh-my-pi/pi-coding-agent/eval/js/shared/rewrite-imports";
 
 // Test fixtures embed user-supplied `import(...)` syntax that the rewriter must
 // transform. The strings are split so static-analysis heuristics don't read them
@@ -131,6 +139,227 @@ describe("rewriteImports", () => {
 		expect(wrapped.finalExpressionReturned).toBe(true);
 		expect(wrapped.source).toContain(expected);
 		expect(wrapped.source).not.toContain(`${IMPORT} type`);
+	});
+});
+
+type AstNode = { type: string; [key: string]: unknown };
+
+/** Every node of `type` under `root`, so assertions read the emitted code's structure rather than its text. */
+function nodesOfType(root: unknown, type: string): AstNode[] {
+	const found: AstNode[] = [];
+	const visit = (value: unknown): void => {
+		if (typeof value !== "object" || value === null) return;
+		if (Array.isArray(value)) {
+			for (const item of value) visit(item);
+			return;
+		}
+		// Babel nodes are plain objects keyed by field name; only fields whose presence is checked are read.
+		const node = value as AstNode;
+		if (node.type === type) found.push(node);
+		for (const [key, child] of Object.entries(node)) {
+			if (key !== "loc" && key !== "extra") visit(child);
+		}
+	};
+	visit(root);
+	return found;
+}
+
+/** The string `value` of a literal node, or `undefined` when `node` is not one. */
+function literalValue(node: unknown): string | undefined {
+	if (typeof node !== "object" || node === null || !("value" in node)) return undefined;
+	return typeof node.value === "string" ? node.value : undefined;
+}
+
+const SANDBOX_CELL_CASES: Array<[string, string, boolean, string[], string[]]> = [
+	[
+		"JavaScript",
+		"const answer = 40 + 2;\nanswer",
+		false,
+		["var answer = 40 + 2;", "__omp_set_final_expr__((answer))"],
+		[],
+	],
+	[
+		"TypeScript",
+		`${IMPORT} { join } from "node:path";\nconst base: string = "a";\njoin(base, "b")`,
+		true,
+		['await import("node:path")'],
+		[": string", "__omp_import__"],
+	],
+];
+
+describe("wrapSandboxedCellCode", () => {
+	it("fails closed on a recovered parse error instead of skipping import validation", async () => {
+		// `with` is a recovered (not thrown) Babel error in module mode; it alone must reject the cell.
+		await expect(wrapSandboxedCellCode("with (o) {}")).rejects.toBeInstanceOf(SyntaxError);
+	});
+
+	it("rejects dynamic import options other than json on otherwise valid syntax", async () => {
+		const cell = `${dyn('("x", { with: { type: "css" } })')}.then(() => 1)`;
+		await expect(wrapSandboxedCellCode(cell)).rejects.toThrow(/Dynamic import\(\) options/);
+	});
+
+	it("reports a TSX syntax error on its own line instead of misdiagnosing earlier valid JSX", async () => {
+		const error = await assertValidSandboxedModuleSyntax("const view = <Box />;\nconst broken = ;", {
+			jsx: true,
+		}).then(
+			() => undefined,
+			(e: unknown) => e,
+		);
+		expect(error).toBeInstanceOf(SyntaxError);
+		expect((error as SyntaxError).message).toContain("(line 2,");
+	});
+
+	it.each(SANDBOX_CELL_CASES)(
+		"emits a %s cell as script code that imports natively",
+		async (_label, cell, asyncWrapped, present, absent) => {
+			const wrapped = await wrapSandboxedCellCode(cell);
+			expect(wrapped.asyncWrapped).toBe(asyncWrapped);
+			expect(wrapped.finalExpressionReturned).toBe(true);
+			for (const text of present) expect(wrapped.source).toContain(text);
+			for (const text of absent) expect(wrapped.source).not.toContain(text);
+		},
+	);
+
+	it.each([
+		["sandboxed", wrapSandboxedCellCode, 'await import("./a.json", { with: { type: "json" } })'],
+		["standard", wrapCode, `${H}("./a.json", { with: { type: "json" } })`],
+	])(
+		"keeps the JSON attribute of a static import that TypeScript stripping drops (%s cell)",
+		async (_mode, wrap, call) => {
+			const wrapped = await wrap(
+				`${IMPORT} data from "./a.json" with { type: "json" };\nconst n: number = 1;\ndata`,
+			);
+			expect(wrapped.source).toContain(call);
+		},
+	);
+
+	it.each([
+		["sandboxed", wrapSandboxedCellCode, "await import"],
+		["standard", wrapCode, "await __omp_import__"],
+	])(
+		"restores a stripped JSON attribute only on the import that declared it (%s cell)",
+		async (_mode, wrap, callee) => {
+			const wrapped = await wrap(
+				`${IMPORT} first from "./document.json" with { type: "json" };\n` +
+					`${IMPORT} second from "./document.json";\nconst n: number = 1;\n[first, second]`,
+			);
+			expect(wrapped.source).toContain(
+				`this["first"] = ((${callee}("./document.json", { with: { type: "json" } })).default);`,
+			);
+			expect(wrapped.source).toContain(`this["second"] = ((${callee}("./document.json")).default);`);
+		},
+	);
+
+	it("accepts a dynamic import carrying the JSON `with` attribute", async () => {
+		const wrapped = await wrapSandboxedCellCode(
+			`const m = await ${dyn('("./a.json", { with: { type: "json" } })')};\nm`,
+		);
+		expect(wrapped.source).toContain('await import("./a.json", { with: { type: "json" } })');
+	});
+
+	it.each([
+		["a macro: static import", `${IMPORT} { cwd } from "macro:node:process";\ncwd()`, /"macro:" imports/],
+		["a macro: dynamic import", `${dyn('("macro:node:process")')}.then(() => 1)`, /"macro:" imports/],
+		[
+			"a macro import attribute",
+			`${IMPORT} x from "./m.js" with { type: "macro" };\nx`,
+			/Import attribute "type: macro"/,
+		],
+		[
+			"the legacy assert spelling of the JSON import option",
+			`${dyn('("./a.json", { assert: { type: "json" } })')}.then(() => 1)`,
+			/Dynamic import\(\) options/,
+		],
+	])("rejects %s", async (_label, cell, message) => {
+		await expect(wrapSandboxedCellCode(cell)).rejects.toThrow(message);
+	});
+
+	it("rejects an import hidden by Annex B comment syntax that only the script grammar reads", async () => {
+		// Module parsing reads `<!--y; \`` as operators plus the start of a template, so the import() on the next line
+		// looks like template text. The engine compiles a script, where `<!--` opens a line comment and that import() runs.
+		const cell = `let y = 1; let x = 0; x <!--y; \`\n${dyn("('node:fs', { with: { type: 'text' } })")} <!-- \`\nx`;
+		await expect(wrapSandboxedCellCode(cell)).rejects.toThrow(/Dynamic import\(\) options/);
+	});
+});
+
+describe("string-literal import names", () => {
+	const quotedNameCell = `${IMPORT} { "foo-bar" as x } from "./a.json" with { type: "json" };`;
+
+	it("destructures a quoted ES2022 export name under its own key", async () => {
+		expect(await rewriteImports(quotedNameCell, { callee: "native", rewriteDynamic: false })).toBe(
+			'const { "foo-bar": x } = await import("./a.json", { with: { type: "json" } });',
+		);
+		expect((await wrapSandboxedCellCode(`${quotedNameCell}\nx`)).source).toContain('"foo-bar": x');
+	});
+
+	it("keeps a name that looks like code as a property key, so it cannot add an import() call", async () => {
+		const name = `a } = await ${dyn("('evil', { with: { type: 'css' } })")}; const { b`;
+		const wrapped = await wrapSandboxedCellCode(
+			`${IMPORT} { "${name}" as c } from "./m.json" with { type: "json" };\nc`,
+		);
+		const script = parse(wrapped.source, { sourceType: "script" });
+		const imported = nodesOfType(script, "ImportExpression").map(node => literalValue(node.source));
+		expect(imported).toEqual(["./m.json"]);
+		const keys = nodesOfType(script, "ObjectProperty").map(node => literalValue(node.key));
+		expect(keys).toContain(name);
+	});
+});
+
+describe("assertValidSandboxedModuleSyntax exports", () => {
+	it.each([
+		["export { a } from", 'if (true) { export { a } from "evil"; }'],
+		["export * from", 'if (true) { export * from "evil"; }'],
+		["export default", "if (true) { export default 1; }"],
+	])("rejects a nested %s even when module exports are allowed", async (_label, code) => {
+		await expect(assertValidSandboxedModuleSyntax(code, { allowExports: true })).rejects.toThrow(/Nested export/);
+	});
+
+	it("still accepts top-level exports and TypeScript namespace members when module exports are allowed", async () => {
+		const ast = await assertValidSandboxedModuleSyntax(
+			"export const a = 1;\nnamespace N { export const b = 2; }\nexport default N;",
+			{ allowExports: true },
+		);
+		expect(ast.program.body.map(node => node.type)).toEqual([
+			"ExportNamedDeclaration",
+			"TSModuleDeclaration",
+			"ExportDefaultDeclaration",
+		]);
+	});
+});
+
+describe("transformModuleSourceSpecifiers", () => {
+	const resolve = (specifiers: string[]) =>
+		new Map(specifiers.map((specifier): [string, string] => [specifier, `/abs/${specifier.slice(2)}.ts`]));
+	const tsx = `${IMPORT} { Box } from "./box";\nexport const view = <Box />;`;
+
+	it("rewrites the specifiers of TSX source when JSX parsing is enabled", async () => {
+		expect(await transformModuleSourceSpecifiers(tsx, resolve, { jsx: true })).toBe(
+			`${IMPORT} { Box } from "/abs/box.ts";\nexport const view = <Box />;`,
+		);
+	});
+
+	it("throws on source that does not parse instead of returning its specifiers unresolved", async () => {
+		await expect(transformModuleSourceSpecifiers(tsx, resolve)).rejects.toBeInstanceOf(SyntaxError);
+	});
+
+	it("throws on a recovered parse error instead of resolving the specifiers around it", async () => {
+		let resolved = false;
+		const spy = (specifiers: string[]) => {
+			resolved = true;
+			return resolve(specifiers);
+		};
+		await expect(transformModuleSourceSpecifiers(`${IMPORT} "./a"; break;`, spy)).rejects.toBeInstanceOf(SyntaxError);
+		expect(resolved).toBe(false);
+	});
+});
+
+describe("ensureBunNoMacroSupported", () => {
+	it.each(["ts", "tsx"] as const)("lets the %s loader refuse a macro import instead of running it", loader => {
+		ensureBunNoMacroSupported();
+		const cell = 'import { cwd } from "macro:node:process";\nexport const x: number = cwd();';
+		expect(() => stripTypeScriptSyntax(cell, { force: true, loader, noMacros: true })).toThrow(
+			/macros are not supported/,
+		);
 	});
 });
 

@@ -1,5 +1,6 @@
 import {
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	validateAgentToolArguments,
@@ -62,6 +63,10 @@ export interface ToolBridgeOptions {
 	onFileChange?: (change: FileChange) => void;
 	/** Share one directory policy across bridged writes and mid-cell journal reads. */
 	touchLog?: CellTouchLog;
+	/** Optional byte limit enforced by ReadTool on programmatic `:raw` reads. */
+	maxRawBytes?: number;
+	/** Disable multi-path delimiter splitting (`;`/`,`/whitespace) in ReadTool. */
+	singlePathOnly?: boolean;
 }
 
 type ToolValue =
@@ -88,7 +93,8 @@ function toolResultHasError(result: AgentToolResult): boolean {
 	return isRecord(result.details) && result.details.isError === true;
 }
 
-function getTool(session: ToolSession, name: string): AgentTool {
+/** Look up a session tool by name, throwing if absent. */
+export function getTool(session: ToolSession, name: string): AgentTool {
 	const tool = session.getToolForEvalBridge ? session.getToolForEvalBridge(name) : session.getToolByName?.(name);
 	if (tool) return tool;
 	// A registry hit means the tool exists, but the session does not expose it here.
@@ -274,60 +280,144 @@ async function withinCallBudget<T>(
 	}
 }
 
-export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
-	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
+/** Per-runtime gates applied to bridged tool dispatch. */
+export interface SessionToolDispatchPolicy {
+	/** When set, any synthetic `__*` bridge not in this set fails closed. */
+	allowedBridges?: ReadonlySet<string>;
+	/** Optional runtime-specific error message when a synthetic bridge is disallowed. */
+	disallowedBridgeMessage?: (name: string) => string | undefined;
+	/**
+	 * Authorize an agent or workpool launch; resolves to the (possibly rewritten) args. It also gates the session's
+	 * `task` tool as an `"agent"` launch, where the verdict only allows or denies: `task` takes its own argument
+	 * shape, so a rewrite meant for `agent()` args is not applied.
+	 */
+	authorizeSubagent?: (kind: "agent" | "workpool", args: unknown) => Promise<unknown>;
+	/** Sanitize `judge`/`judge_batch` args before dispatch. */
+	sanitizeJudgmentArgs?: (kind: "judge" | "judge_batch", args: unknown) => Promise<unknown>;
+	/** Throw or reject to stop a prelude call before anything of it runs. */
+	validatePreludeCall?: (name: string, parameters: unknown) => Promise<void> | void;
 }
 
-async function dispatchSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
-	if (name === "__prelude__") {
-		const request = parsePreludeRequest(args);
-		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
-		const info = describePreludeCall(options.session, request.name, request.parameters, options.cellTimeoutMs);
-		try {
-			// Browser/computer operations own their deadlines. Charging their host
-			// wait to Eval as well can kill its kernel during a first-use browser
-			// install or an explicitly longer navigation. Caller abort still flows
-			// through; only the runtime-work watchdog is paused.
-			const result = await withBridgeTimeoutPause(options.emitStatus, () =>
-				withinCallBudget(info, options.signal, signal =>
-					invokeEvalPrelude(request.name, request.parameters, {
-						session: options.session,
-						toolCallId,
-						parentToolCallId: options.parentToolCallId,
-						signal,
-						cellTimeoutMs: options.cellTimeoutMs,
-						context: options.session.getToolContext?.(),
-						syncFileChanges: options.touchLog?.sync,
-						print: options.onText,
-					}),
-				),
+/**
+ * Build the tool context for bridged calls from the session context, or undefined if none. The read restrictions
+ * (`maxRawBytes`, `singlePathOnly`) ride on that context, and a context cannot be made up without the session's
+ * own, so a call that asks for them without one fails closed instead of running unrestricted.
+ */
+export function buildBridgeToolContext(
+	options: Pick<ToolBridgeOptions, "session" | "parentToolCallId" | "maxRawBytes" | "singlePathOnly">,
+): AgentToolContext | undefined {
+	const baseContext = options.session.getToolContext?.();
+	if (!baseContext) {
+		if (options.maxRawBytes !== undefined || options.singlePathOnly) {
+			throw new ToolError(
+				"Cannot apply the requested read restrictions (maxRawBytes, singlePathOnly): the session exposes no tool context to carry them.",
 			);
-			return bridgeValueFromToolResult(
-				request.name,
-				request.parameters,
-				result,
-				options.emitStatus,
-				summarizePreludeResult(options.session),
-			);
-		} catch (error) {
-			options.emitStatus?.({
-				op: request.name,
-				error: error instanceof Error ? error.message : String(error),
-			});
-			throw error;
 		}
+		return undefined;
+	}
+	// A bridge may tighten the session's read restrictions, never loosen them.
+	const maxRawBytes =
+		baseContext.maxRawBytes !== undefined && options.maxRawBytes !== undefined
+			? Math.min(baseContext.maxRawBytes, options.maxRawBytes)
+			: options.maxRawBytes;
+	return {
+		...baseContext,
+		programmatic: true,
+		parentToolCallId: options.parentToolCallId,
+		...(maxRawBytes !== undefined ? { maxRawBytes } : {}),
+		...(options.singlePathOnly ? { singlePathOnly: true } : {}),
+	};
+}
+
+export function callSessionTool(
+	name: string,
+	args: unknown,
+	options: ToolBridgeOptions,
+	policy?: SessionToolDispatchPolicy,
+): Promise<ToolValue> {
+	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options, policy));
+}
+
+async function runEvalPreludeCall(
+	args: unknown,
+	options: ToolBridgeOptions,
+	policy?: SessionToolDispatchPolicy,
+): Promise<ToolValue> {
+	const request = parsePreludeRequest(args);
+	const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
+	try {
+		// The runtime's verdict comes before anything of the prelude runs, its `describeCall` included.
+		if (policy?.validatePreludeCall) {
+			await policy.validatePreludeCall(request.name, request.parameters);
+		}
+		// Drop the call if the cell was aborted while the policy (an approval prompt) was deciding.
+		options.signal?.throwIfAborted();
+		const info = describePreludeCall(options.session, request.name, request.parameters, options.cellTimeoutMs);
+		// Browser/computer operations own their deadlines. Charging their host
+		// wait to Eval as well can kill its kernel during a first-use browser
+		// install or an explicitly longer navigation. Caller abort still flows
+		// through; only the runtime-work watchdog is paused.
+		const result = await withBridgeTimeoutPause(options.emitStatus, () =>
+			withinCallBudget(info, options.signal, signal =>
+				invokeEvalPrelude(request.name, request.parameters, {
+					session: options.session,
+					toolCallId,
+					parentToolCallId: options.parentToolCallId,
+					signal,
+					cellTimeoutMs: options.cellTimeoutMs,
+					context: options.session.getToolContext?.(),
+					syncFileChanges: options.touchLog?.sync,
+					print: options.onText,
+				}),
+			),
+		);
+		return bridgeValueFromToolResult(
+			request.name,
+			request.parameters,
+			result,
+			options.emitStatus,
+			summarizePreludeResult(options.session),
+		);
+	} catch (error) {
+		options.emitStatus?.({
+			op: request.name,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		throw error;
+	}
+}
+
+async function dispatchSessionTool(
+	name: string,
+	args: unknown,
+	options: ToolBridgeOptions,
+	policy?: SessionToolDispatchPolicy,
+): Promise<ToolValue> {
+	if (name.startsWith("__") && policy?.allowedBridges && !policy.allowedBridges.has(name)) {
+		throw new ToolError(policy.disallowedBridgeMessage?.(name) ?? `Bridge ${name} is not enabled in this runtime.`);
+	}
+	if (name === "__prelude__") {
+		return await runEvalPreludeCall(args, options, policy);
 	}
 	if (name === EVAL_COMPLETION_BRIDGE_NAME) {
 		return await runEvalCompletion(args, options);
 	}
 	if (name === EVAL_JUDGMENT_BRIDGE_NAME) {
-		return await runEvalJudgment(args, options);
+		const effectiveArgs = policy?.sanitizeJudgmentArgs ? await policy.sanitizeJudgmentArgs("judge", args) : args;
+		options.signal?.throwIfAborted();
+		return await runEvalJudgment(effectiveArgs, options);
 	}
 	if (name === EVAL_JUDGMENT_BATCH_BRIDGE_NAME) {
-		return await runEvalJudgmentBatch(args, options);
+		const effectiveArgs = policy?.sanitizeJudgmentArgs
+			? await policy.sanitizeJudgmentArgs("judge_batch", args)
+			: args;
+		options.signal?.throwIfAborted();
+		return await runEvalJudgmentBatch(effectiveArgs, options);
 	}
 	if (name === EVAL_AGENT_BRIDGE_NAME) {
-		return await runEvalAgent(args, options);
+		const effectiveArgs = policy?.authorizeSubagent ? await policy.authorizeSubagent("agent", args) : args;
+		options.signal?.throwIfAborted();
+		return await runEvalAgent(effectiveArgs, options);
 	}
 	if (name === EVAL_BUDGET_BRIDGE_NAME) {
 		return await runEvalBudget(args, options);
@@ -348,12 +438,24 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return runEvalCancel(args, options);
 	}
 	if (name === EVAL_WORKPOOL_BRIDGE_NAME) {
-		return await runEvalWorkpool(args, options);
+		const effectiveArgs = policy?.authorizeSubagent ? await policy.authorizeSubagent("workpool", args) : args;
+		options.signal?.throwIfAborted();
+		return await runEvalWorkpool(effectiveArgs, options);
 	}
 	if (name === EVAL_MCP_BRIDGE_NAME) {
 		return await runEvalMcpCall(args, options);
 	}
-	const call = await runSessionTool(getTool(options.session, name), args, options);
+	if (name.startsWith("__")) {
+		throw new ToolError(`Unknown eval bridge operation: ${name}`);
+	}
+	const tool = getTool(options.session, name);
+	// `tool.task(...)` launches subagents as `agent()` does, so the runtime's launch policy gates it too; the
+	// canonical name covers a wire alias. The verdict only allows or denies (see `authorizeSubagent`).
+	if (tool.name === "task" && policy?.authorizeSubagent) {
+		await policy.authorizeSubagent("agent", args);
+		options.signal?.throwIfAborted();
+	}
+	const call = await runSessionTool(tool, args, options);
 	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
 }
 
@@ -378,7 +480,7 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
  * would; reports failures as status events. Returns the canonical name and the
  * validated args with the result.
  */
-async function runSessionTool(
+export async function runSessionTool(
 	tool: AgentTool,
 	args: unknown,
 	options: ToolBridgeOptions,
@@ -431,14 +533,8 @@ async function runSessionTool(
 		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
-				const context = options.session.getToolContext?.();
-				return await tool.execute(
-					toolCallId,
-					validatedArgs,
-					options.signal,
-					onUpdate,
-					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
-				);
+				const bridgeContext = buildBridgeToolContext(options);
+				return await tool.execute(toolCallId, validatedArgs, options.signal, onUpdate, bridgeContext);
 			} finally {
 				settled = true;
 			}

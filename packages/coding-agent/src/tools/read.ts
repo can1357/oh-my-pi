@@ -2525,11 +2525,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const programmatic = toolContext?.programmatic === true;
 		let { path: readPath } = params;
 		readPath = recoverConflictUriPrefix(readPath).path;
+		const singlePathOnly = toolContext?.singlePathOnly === true;
 		// Treat file:// URIs as a single resource before delimiter splitting so %3B/%20 stay filename data,
 		// and apply recoverConflictUriPrefix identically to #approvalParts so approval and execution never diverge.
 		if (/^file:\/\//i.test(readPath)) {
 			readPath = expandPath(readPath);
-		} else if (!skipDelimitedSplit) {
+		} else if (!singlePathOnly && !skipDelimitedSplit) {
 			const approvalParts = this.#approvalParts(readPath);
 			if (approvalParts.length > 1) {
 				return this.#readDelimitedParts(approvalParts, signal, toolContext);
@@ -2715,6 +2716,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let { question } = options;
 		const rawImages = toolContext?.rawImages === true;
 		const programmatic = toolContext?.programmatic === true;
+		const singlePathOnly = toolContext?.singlePathOnly === true;
+		const maxRawBytes = toolContext?.maxRawBytes;
 		const restrictions = approvalRestrictions(this.session.settings, this.session.cwd);
 		const immutable = located?.spec.immutable === true;
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
@@ -2727,7 +2730,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		// One suffix-glob memo per read call — archive, sqlite, and plain-path
 		// resolution share misses instead of re-globbing the workspace.
-		const suffixCache: SuffixMatchCache = new Map();
+		const suffixCache: SuffixMatchCache | null = singlePathOnly ? null : new Map();
 
 		// Prefer a literal filesystem match over selector interpretation so real
 		// POSIX filenames containing selector-looking suffixes win over structured
@@ -2750,12 +2753,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				throw new ToolError(`Refusing ${label} into restricted path: ${restricted}`);
 			}
 		};
+		// A single-path read skips the delimiter split approval used, so a spelling like `x;/../restricted/f.json?q=.a`
+		// can approve as different parts than it executes as: re-check every resolved filesystem target here.
+		const assertResolvedNotRestricted = (resolvedAbsolutePath: string): void => {
+			if (singlePathOnly && restrictions) assertNotRestricted(resolvedAbsolutePath, "read");
+		};
 		if (located && extractUriScheme(located.url) === "skill") {
 			await this.#assertSkillPathNotRestricted(located.path, restrictions);
 		}
 
 		if (!rawPathIsLiteral) {
 			const archivePath = await resolveArchiveReadPath(this.session, readPath, suffixCache, signal);
+			if (archivePath) assertResolvedNotRestricted(archivePath.absolutePath);
 			if (archivePath?.suffixResolution) {
 				assertNotRestricted(archivePath.absolutePath, "suffix resolution");
 				markRawSuffixResolution(archivePath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
@@ -2783,6 +2792,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			}
 
 			const sqlitePath = await resolveSqliteReadPath(this.session, readPath, suffixCache, signal);
+			if (sqlitePath) assertResolvedNotRestricted(sqlitePath.absolutePath);
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
@@ -2802,6 +2812,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					? null
 					: await resolveJsonReadPath(this.session, jsonReadPath, suffixCache, signal);
 			if (jsonPath) {
+				assertResolvedNotRestricted(jsonPath.absolutePath);
 				if (jsonPath.suffixResolution) {
 					assertNotRestricted(jsonPath.absolutePath, "suffix resolution");
 					markRawSuffixResolution(jsonPath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
@@ -2829,6 +2840,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				if (!isRawSelector(binaryParsed)) {
 					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
 					if (binaryView) {
+						assertResolvedNotRestricted(binaryView.absolutePath);
 						return readBinary(this.session, binaryView, binaryParsed, signal);
 					}
 				}
@@ -2854,6 +2866,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				: parseSel(localTarget.sel);
 
 		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
+		assertResolvedNotRestricted(absolutePath);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		let isDirectory = false;
@@ -2872,7 +2885,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (isNotFoundError(error)) {
 				// Attempt unique suffix resolution before falling back to the approved-plan
 				// alias or fuzzy suggestions. Existing workspace files retain precedence.
-				if (!isRemoteMountPath(absolutePath)) {
+				if (!singlePathOnly && !isRemoteMountPath(absolutePath)) {
 					const suffixMatch = await findSuffixMatchCached(this.session, suffixCache, localReadPath, signal);
 					if (suffixMatch) {
 						assertNotRestricted(suffixMatch.absolutePath, "suffix resolution");
@@ -2891,7 +2904,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 
 				let recoveredApprovedPlan = false;
-				if (!suffixResolution) {
+				if (!singlePathOnly && !suffixResolution) {
 					const approvedPlanPath = await this.#approvedPlanAlias(absolutePath, signal);
 					if (approvedPlanPath) {
 						assertNotRestricted(approvedPlanPath, "approved-plan alias");
@@ -3011,6 +3024,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const ext = path.extname(absolutePath).toLowerCase();
 		const resolvedDisplayPath = located?.url ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const assertWithinMaxRawBytes = (size: number): void => {
+			if (maxRawBytes !== undefined && size > maxRawBytes) {
+				throw new ToolError(
+					`File '${resolvedDisplayPath}' (${formatBytes(size)}) exceeds the ${formatBytes(maxRawBytes)} read limit.`,
+				);
+			}
+		};
+		// Whole-file reads (unbounded schemes, a program's `:raw`) are capped before any byte is buffered.
+		if (located?.spec.unbounded || (programmatic && isRawSelector(parsed))) assertWithinMaxRawBytes(fileSize);
 		// Buffer once for every consumer below: the image sniff, the binary sniff,
 		// the structural summary, the rendered window, bracket context, and the
 		// snapshot hash all want the same bytes. Magic bytes come from the
@@ -3958,8 +3980,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const ignoreResultLimits =
 			(resource.unbounded ?? spec.unbounded === true) || (programmatic && isRawSelector(parsedSel));
+		const maxRawBytes = toolContext?.maxRawBytes;
+		const assertVirtualMaxRawBytes = (text: string): void => {
+			if (!ignoreResultLimits || maxRawBytes === undefined) return;
+			const size = Buffer.byteLength(text, "utf8");
+			if (size > maxRawBytes) {
+				throw new ToolError(
+					`Resource '${url}' (${formatBytes(size)}) exceeds the ${formatBytes(maxRawBytes)} read limit.`,
+				);
+			}
+		};
 
 		if (resource.linePage) {
+			assertVirtualMaxRawBytes(resource.content);
 			details.totalLines = resource.linePage.totalLines;
 			if (isRawSelector(parsedSel)) details.raw = true;
 			const parts = resource.content ? [resource.content, ...(resource.notes ?? [])] : (resource.notes ?? []);
@@ -3974,6 +4007,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				throw new ToolError("Cannot combine query extraction with line selectors");
 			}
 			if (parsedSel.kind === "raw") details.raw = true;
+			assertVirtualMaxRawBytes(resource.content);
 			return toolResult(details).text(resource.content).sourceInternal(url).done();
 		}
 
@@ -3994,6 +4028,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			new URL(canonical).pathname.toLowerCase().endsWith(".ipynb") &&
 			!isRawSelector(parsedSel);
 		const text = notebook ? notebookToEditableText(resource.content, canonical) : resource.content;
+		assertVirtualMaxRawBytes(text);
 		return buildInMemorySelectorResult(this.session, text, parsedSel, {
 			details,
 			sourcePath: mirror ?? resource.sourcePath,

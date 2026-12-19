@@ -34,7 +34,7 @@ async function isSqliteRegularFile(absolutePath: string): Promise<boolean> {
 export async function resolveSqliteReadPath(
 	session: ToolSession,
 	readPath: string,
-	suffixCache: SuffixMatchCache,
+	suffixCache: SuffixMatchCache | null,
 	signal?: AbortSignal,
 ): Promise<ResolvedSqliteReadPath | null> {
 	for (const { sqlitePath, subPath, queryString } of sqlite.parseSqlitePathCandidates(readPath)) {

@@ -65,8 +65,16 @@ import type { PreparedEvalSource } from "./input";
 import { formatCellError } from "./js/error-text";
 import { sliceLines } from "./js/shared/helpers";
 import { JAVASCRIPT_ORCHESTRATION_EXPORTS, JAVASCRIPT_ORCHESTRATION_PRELUDE } from "./js/shared/prelude";
+import {
+	assertValidSandboxedModuleSyntax,
+	diagnoseCellSyntaxError,
+	ensureBunNoMacroSupported,
+	stripTypeScriptSyntax,
+	transformModuleSourceSpecifiers,
+	wrapSandboxedCellCode,
+} from "./js/shared/rewrite-imports";
 import { NUMERIC_CELL_RE, surfaceBridgedToolImages, unquoteCell } from "./js/shared/runtime";
-import { callSessionTool } from "./js/tool-bridge";
+import { buildBridgeToolContext, callSessionTool, getTool, runSessionTool } from "./js/tool-bridge";
 import { EVAL_JUDGMENT_BATCH_BRIDGE_NAME, parseJudgmentBatchRetries } from "./judgment-batch-bridge";
 import { EVAL_JUDGMENT_BRIDGE_NAME } from "./judgment-bridge";
 import { isTimeoutReason } from "./kernel-base";
@@ -114,7 +122,10 @@ export interface EvalBackendPromptContext {
 /** Host capability facade handed to extension-registered eval backends so plugins avoid runtime `@oh-my-pi/*` imports. */
 export interface EvalBackendHost {
 	readonly tools: {
+		readonly getTool: typeof getTool;
+		readonly runSessionTool: typeof runSessionTool;
 		readonly callSessionTool: typeof callSessionTool;
+		readonly buildBridgeToolContext: typeof buildBridgeToolContext;
 		readonly authorizeBridgeSubject: typeof authorizeBridgeSubject;
 		readonly approvalRestrictions: typeof approvalRestrictions;
 		readonly resolveApprovalFromContext: typeof resolveApprovalFromContext;
@@ -160,6 +171,14 @@ export interface EvalBackendHost {
 		readonly isEvalTimeoutControlEvent: typeof isEvalTimeoutControlEvent;
 		readonly surfaceBridgedToolImages: typeof surfaceBridgedToolImages;
 		readonly formatCellError: typeof formatCellError;
+		readonly transform: {
+			readonly wrapSandboxedCellCode: typeof wrapSandboxedCellCode;
+			readonly diagnoseCellSyntaxError: typeof diagnoseCellSyntaxError;
+			readonly assertValidSandboxedModuleSyntax: typeof assertValidSandboxedModuleSyntax;
+			readonly ensureBunNoMacroSupported: typeof ensureBunNoMacroSupported;
+			readonly stripTypeScriptSyntax: typeof stripTypeScriptSyntax;
+			readonly transformModuleSourceSpecifiers: typeof transformModuleSourceSpecifiers;
+		};
 		readonly tableHelpers: {
 			readonly NUMERIC_CELL_RE: typeof NUMERIC_CELL_RE;
 			readonly unquoteCell: typeof unquoteCell;
@@ -270,6 +289,7 @@ let cachedHost: EvalBackendHost | undefined;
 /** Freezes the host and its namespaces so one plugin cannot replace methods another plugin calls. */
 function freezeEvalBackendHost(host: EvalBackendHost): EvalBackendHost {
 	Object.freeze(host.eval.bridgeNames);
+	Object.freeze(host.eval.transform);
 	Object.freeze(host.eval.tableHelpers);
 	for (const namespace of [
 		host.tools,
@@ -291,7 +311,10 @@ export function getEvalBackendHost(): EvalBackendHost {
 	if (cachedHost) return cachedHost;
 	const host: EvalBackendHost = {
 		tools: {
+			getTool,
+			runSessionTool,
 			callSessionTool,
+			buildBridgeToolContext,
 			authorizeBridgeSubject,
 			approvalRestrictions,
 			resolveApprovalFromContext,
@@ -339,6 +362,14 @@ export function getEvalBackendHost(): EvalBackendHost {
 			isEvalTimeoutControlEvent,
 			surfaceBridgedToolImages,
 			formatCellError,
+			transform: {
+				wrapSandboxedCellCode,
+				diagnoseCellSyntaxError,
+				assertValidSandboxedModuleSyntax,
+				ensureBunNoMacroSupported,
+				stripTypeScriptSyntax,
+				transformModuleSourceSpecifiers,
+			},
 			tableHelpers: {
 				NUMERIC_CELL_RE,
 				unquoteCell,

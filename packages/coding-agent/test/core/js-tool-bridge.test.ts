@@ -1,17 +1,29 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterAll, describe, expect, it, vi } from "bun:test";
+import * as vm from "node:vm";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	EVAL_TIMEOUT_PAUSE_OP,
 	EVAL_TIMEOUT_RESUME_OP,
 	isEvalTimeoutControlEvent,
 } from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
-import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import {
+	buildBridgeToolContext,
+	callSessionTool,
+	type SessionToolDispatchPolicy,
+} from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { JAVASCRIPT_ORCHESTRATION_PRELUDE } from "../../src/eval/js/shared/prelude";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { loadPrelude } from "../helpers/prelude-sandbox";
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
 
@@ -484,5 +496,351 @@ describe("callSessionTool", () => {
 			"registered but not available in this session",
 		);
 		expect(rawExecute).not.toHaveBeenCalled();
+	});
+});
+
+const contextAuthStorage = createInMemoryAuthStorage();
+const contextModelRegistry = new ModelRegistry(contextAuthStorage);
+const contextSessionManager = SessionManager.inMemory();
+afterAll(() => contextAuthStorage.close());
+
+/** A base session context: the bridge layers its own fields over it and reads none of the rest. */
+function sessionContext(overrides: Partial<AgentToolContext> = {}): AgentToolContext {
+	return {
+		sessionManager: contextSessionManager,
+		modelRegistry: contextModelRegistry,
+		model: undefined,
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+		...overrides,
+	};
+}
+
+describe("SessionToolDispatchPolicy", () => {
+	describe("allowedBridges", () => {
+		it("runs a listed bridge and fails closed on any other without running it", async () => {
+			const getTurnBudget = vi.fn(() => ({ total: 100, spent: 40, hard: true }));
+			const { session } = harness([createTool("read", async () => text("contents"))], { getTurnBudget });
+			const call = (name: string, allowed: string[]) =>
+				callSessionTool(name, {}, { session }, { allowedBridges: new Set(allowed) });
+
+			expect(await call("__budget__", ["__budget__"])).toEqual({ total: 100, spent: 40, hard: true });
+			getTurnBudget.mockClear();
+			await expect(call("__budget__", ["__status__"])).rejects.toThrow(
+				"Bridge __budget__ is not enabled in this runtime.",
+			);
+			expect(getTurnBudget).not.toHaveBeenCalled();
+			// Only synthetic `__*` bridges are gated; ordinary session tools still run.
+			expect(await call("read", [])).toBe("contents");
+		});
+
+		it("words the rejection with disallowedBridgeMessage, falling back to the default text", async () => {
+			const { session } = harness([]);
+			const policy: SessionToolDispatchPolicy = {
+				allowedBridges: new Set(),
+				disallowedBridgeMessage: name => (name === "__shell__" ? "Use tool.bash(...) instead." : undefined),
+			};
+			await expect(callSessionTool("__shell__", { command: "true" }, { session }, policy)).rejects.toThrow(
+				"Use tool.bash(...) instead.",
+			);
+			await expect(callSessionTool("__budget__", {}, { session }, policy)).rejects.toThrow(
+				"Bridge __budget__ is not enabled in this runtime.",
+			);
+		});
+
+		it("rejects an unknown __* bridge name even when the runtime lists it", async () => {
+			const { session } = harness([]);
+			await expect(callSessionTool("__nope__", {}, { session })).rejects.toThrow(
+				"Unknown eval bridge operation: __nope__",
+			);
+			await expect(
+				callSessionTool("__nope__", {}, { session }, { allowedBridges: new Set(["__nope__"]) }),
+			).rejects.toThrow("Unknown eval bridge operation: __nope__");
+		});
+	});
+
+	describe("authorizeSubagent", () => {
+		const taskArgs = { agent: "explore", task: "look around" };
+		const taskTool = (execute: AgentTool["execute"]) =>
+			createTool("task", execute, type({ agent: "string", task: "string" }));
+
+		// Each bridge rejects `rewritten` with the message beside it, which tells a launch that was dispatched
+		// from one the policy stopped.
+		const LAUNCHES: Array<[string, "agent" | "workpool", Record<string, unknown>, Record<string, unknown>, string]> =
+			[
+				["__agent__", "agent", { prompt: "go" }, {}, "agent() received invalid arguments"],
+				[
+					"__workpool__",
+					"workpool",
+					{ op: "create" },
+					{ op: "status" },
+					"workpool operation requires a non-empty name",
+				],
+			];
+
+		it.each(LAUNCHES)(
+			"authorizes a %s launch and dispatches the args it returns",
+			async (name, kind, args, rewritten, message) => {
+				const { session } = harness([]);
+				const authorizeSubagent = vi.fn(
+					async (_kind: "agent" | "workpool", _args: unknown): Promise<unknown> => rewritten,
+				);
+				await expect(callSessionTool(name, args, { session }, { authorizeSubagent })).rejects.toThrow(message);
+				expect(authorizeSubagent).toHaveBeenCalledWith(kind, args);
+			},
+		);
+
+		it.each(LAUNCHES)("denies a %s launch the policy rejects", async (name, _kind, args) => {
+			const { session } = harness([]);
+			const authorizeSubagent = vi.fn(async (_kind: "agent" | "workpool", _args: unknown): Promise<unknown> => {
+				throw new ToolError("subagents are disabled here");
+			});
+			await expect(callSessionTool(name, args, { session }, { authorizeSubagent })).rejects.toThrow(
+				"subagents are disabled here",
+			);
+		});
+
+		it("authorizes the session's task tool as an agent launch before it runs, through a wire alias too", async () => {
+			const order: string[] = [];
+			const tool = {
+				...taskTool(async () => {
+					order.push("execute");
+					return text("spawned");
+				}),
+				customWireName: "delegate",
+			};
+			const session = {
+				...createSession([tool]),
+				getToolForEvalBridge: (name: string) => (name === "task" || name === "delegate" ? tool : undefined),
+			};
+			const authorizeSubagent = vi.fn(async (kind: "agent" | "workpool", args: unknown): Promise<unknown> => {
+				order.push(`authorize ${kind}`);
+				return args;
+			});
+			for (const name of ["task", "delegate"]) {
+				expect(await callSessionTool(name, taskArgs, { session }, { authorizeSubagent })).toBe("spawned");
+			}
+			expect(authorizeSubagent).toHaveBeenCalledWith("agent", taskArgs);
+			expect(order).toEqual(["authorize agent", "execute", "authorize agent", "execute"]);
+		});
+
+		it("never runs the task tool once the policy denies it, and leaves other tools ungated", async () => {
+			const execute = vi.fn(async () => text("spawned"));
+			const { session } = harness([taskTool(execute), createTool("read", async () => text("contents"))]);
+			const authorizeSubagent = vi.fn(async (_kind: "agent" | "workpool", _args: unknown): Promise<unknown> => {
+				throw new ToolError("subagents are disabled here");
+			});
+			await expect(callSessionTool("task", taskArgs, { session }, { authorizeSubagent })).rejects.toThrow(
+				"subagents are disabled here",
+			);
+			expect(execute).not.toHaveBeenCalled();
+			expect(await callSessionTool("read", {}, { session }, { authorizeSubagent })).toBe("contents");
+			expect(authorizeSubagent).toHaveBeenCalledTimes(1);
+		});
+
+		it.each([
+			["__agent__", { prompt: "go" }, {}],
+			["__workpool__", { op: "create" }, { op: "status" }],
+			["task", taskArgs, taskArgs],
+		])("drops a %s launch whose cell aborts while the policy is deciding", async (name, args, dispatched) => {
+			const execute = vi.fn(async () => text("spawned"));
+			const { session } = harness([taskTool(execute)]);
+			const controller = new AbortController();
+			const reason = new Error("cell cancelled");
+			const authorizeSubagent = vi.fn(async (_kind: "agent" | "workpool", _args: unknown): Promise<unknown> => {
+				controller.abort(reason);
+				return dispatched;
+			});
+			await expect(
+				callSessionTool(name, args, { session, signal: controller.signal }, { authorizeSubagent }),
+			).rejects.toBe(reason);
+			expect(execute).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("sanitizeJudgmentArgs", () => {
+		// Each bridge rejects the sanitized args with the message beside them, which shows they replaced the original.
+		const JUDGMENTS: Array<
+			[string, "judge" | "judge_batch", Record<string, unknown>, Record<string, unknown>, string]
+		> = [
+			["__judge__", "judge", { state: "ship it", questions: {} }, { state: "" }, "state must not be empty"],
+			[
+				"__judge_batch__",
+				"judge_batch",
+				{ op: "status", id: "none" },
+				{ op: "sanitized" },
+				'unknown op "sanitized"',
+			],
+		];
+
+		it.each(JUDGMENTS)("hands %s the args its sanitizer returns", async (name, kind, args, sanitized, message) => {
+			const { session } = harness([]);
+			const sanitizeJudgmentArgs = vi.fn(
+				async (_kind: "judge" | "judge_batch", _args: unknown): Promise<unknown> => sanitized,
+			);
+			await expect(callSessionTool(name, args, { session }, { sanitizeJudgmentArgs })).rejects.toThrow(message);
+			expect(sanitizeJudgmentArgs).toHaveBeenCalledWith(kind, args);
+		});
+
+		it.each(JUDGMENTS)(
+			"drops a %s call whose cell aborts while the sanitizer runs",
+			async (name, _kind, args, sanitized) => {
+				const { session } = harness([]);
+				const controller = new AbortController();
+				const reason = new Error("cell cancelled");
+				const sanitizeJudgmentArgs = async (): Promise<unknown> => {
+					controller.abort(reason);
+					return sanitized;
+				};
+				await expect(
+					callSessionTool(name, args, { session, signal: controller.signal }, { sanitizeJudgmentArgs }),
+				).rejects.toBe(reason);
+			},
+		);
+	});
+
+	describe("validatePreludeCall", () => {
+		it("blocks a prelude call while an async check rejects, and runs it once the check passes", async () => {
+			const invoke = vi.fn(async () => text("ran"));
+			const prelude: EvalPreludeDefinition = {
+				name: "probe",
+				documentation: "",
+				javascript: "",
+				python: "",
+				exports: [],
+				invoke,
+			};
+			const { session } = harness([], { getEvalPreludes: () => [prelude] });
+			const request = { name: "probe", parameters: { action: "run" } };
+			const rejecting = vi.fn(async (name: string, _parameters: unknown): Promise<void> => {
+				throw new ToolError(`${name}.run() is not allowed here`);
+			});
+
+			await expect(
+				callSessionTool("__prelude__", request, { session }, { validatePreludeCall: rejecting }),
+			).rejects.toThrow("probe.run() is not allowed here");
+			expect(rejecting).toHaveBeenCalledWith("probe", request.parameters);
+			expect(invoke).not.toHaveBeenCalled();
+
+			expect(
+				await callSessionTool("__prelude__", request, { session }, { validatePreludeCall: async () => {} }),
+			).toBe("ran");
+			expect(invoke).toHaveBeenCalledTimes(1);
+		});
+	});
+});
+
+describe("buildBridgeToolContext", () => {
+	it("layers the program's restrictions over the session context without touching it", async () => {
+		const received: Array<AgentToolContext | undefined> = [];
+		const base = sessionContext({ hasUI: true });
+		const probe = createTool("probe", async (_id, _args, _signal, _onUpdate, context) => {
+			received.push(context);
+			return text("ok");
+		});
+		const { session } = harness([probe], { getToolContext: () => base });
+
+		await callSessionTool(
+			"probe",
+			{},
+			{ session, parentToolCallId: "eval-1", maxRawBytes: 1024, singlePathOnly: true },
+		);
+		await callSessionTool("probe", {}, { session });
+
+		expect(received[0]).toMatchObject({
+			hasUI: true,
+			programmatic: true,
+			parentToolCallId: "eval-1",
+			maxRawBytes: 1024,
+			singlePathOnly: true,
+		});
+		expect(received[0]?.sessionManager).toBe(contextSessionManager);
+		expect(received[0]?.modelRegistry).toBe(contextModelRegistry);
+		expect(received[1]).toMatchObject({ hasUI: true, programmatic: true });
+		expect(received[1]).not.toHaveProperty("maxRawBytes");
+		expect(received[1]).not.toHaveProperty("singlePathOnly");
+		expect(base).not.toHaveProperty("programmatic");
+	});
+
+	it("never loosens a tighter session cap: the smaller maxRawBytes wins, and a session singlePathOnly stays", () => {
+		const build = (base: Partial<AgentToolContext>, maxRawBytes: number | undefined) =>
+			buildBridgeToolContext({
+				session: harness([], { getToolContext: () => sessionContext(base) }).session,
+				maxRawBytes,
+			});
+
+		expect(build({ maxRawBytes: 512 }, 1024)?.maxRawBytes).toBe(512);
+		expect(build({ maxRawBytes: 2048 }, 1024)?.maxRawBytes).toBe(1024);
+		expect(build({ maxRawBytes: 512 }, undefined)?.maxRawBytes).toBe(512);
+		expect(build({}, 1024)?.maxRawBytes).toBe(1024);
+		expect(build({ singlePathOnly: true }, 1024)?.singlePathOnly).toBe(true);
+	});
+
+	it.each<[string, ToolSession["getToolContext"]]>([
+		["omitted", undefined],
+		["returning nothing", () => undefined],
+	])(
+		"fails closed on a restriction when getToolContext is %s, and still runs unrestricted calls",
+		async (_shape, getToolContext) => {
+			const execute = vi.fn(async () => text("read"));
+			const { session } = harness([createTool("read", execute)], getToolContext ? { getToolContext } : undefined);
+
+			for (const restriction of [{ maxRawBytes: 1024 }, { singlePathOnly: true }]) {
+				await expect(callSessionTool("read", {}, { session, ...restriction })).rejects.toThrow("no tool context");
+				expect(() => buildBridgeToolContext({ session, ...restriction })).toThrow("no tool context");
+			}
+			expect(execute).not.toHaveBeenCalled();
+
+			expect(await callSessionTool("read", {}, { session })).toBe("read");
+			expect(buildBridgeToolContext({ session })).toBeUndefined();
+		},
+	);
+});
+
+describe("orchestration prelude", () => {
+	it("returns the write tool's result from AgentHandle.send, receipts and error envelopes alike", async () => {
+		const replies: unknown[] = [
+			{ text: "Queued for a-1 (not started yet; delivered when it starts).", details: { message: { op: "send" } } },
+			{ text: "No such agent.", hasError: true },
+		];
+		const writes: unknown[] = [];
+		const sandbox = loadPrelude(async (name, args) => {
+			if (name === "__agent__") return { id: "a-1", agent: "task" };
+			if (name !== "write") throw new Error(`unexpected bridge call ${name}`);
+			writes.push(args);
+			return replies[writes.length - 1];
+		});
+
+		const sent = await vm.runInContext(
+			'agent("go").then(async handle => [await handle.send("ping"), await handle.send("pong")])',
+			sandbox,
+		);
+
+		expect(sent).toEqual(replies);
+		expect(writes).toEqual([
+			{ path: "agent://a-1", content: "ping", i: "Messaging agent" },
+			{ path: "agent://a-1", content: "pong", i: "Messaging agent" },
+		]);
+	});
+
+	it("loads without prelude.txt and parses options by the same rules", async () => {
+		const sandbox: Record<string, unknown> = {
+			__omp_call_tool__: async (name: string) => {
+				if (name === "__judge__") return { answers: { ok: { type: "bool", bool: 1 } } };
+				throw new Error(`unexpected bridge call ${name}`);
+			},
+		};
+		vm.createContext(sandbox);
+		vm.runInContext(JAVASCRIPT_ORCHESTRATION_PRELUDE, sandbox);
+		const questions = { ok: { type: "bool", instructions: "Is it ready?" } };
+
+		expect(await vm.runInContext(`judge("ship it", ${JSON.stringify(questions)})`, sandbox)).toEqual({
+			ok: { type: "bool", bool: 1 },
+		});
+		// The sandbox has its own TypeError constructor, so match on the message.
+		await expect(Promise.resolve(vm.runInContext("wait([], { timeout: 1 }, true)", sandbox))).rejects.toThrow(
+			/do not mix both forms/,
+		);
 	});
 });

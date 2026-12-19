@@ -66,7 +66,7 @@ async function resolveZipDocumentMember(
 export async function resolveArchiveReadPath(
 	session: ToolSession,
 	readPath: string,
-	suffixCache: SuffixMatchCache,
+	suffixCache: SuffixMatchCache | null,
 	signal?: AbortSignal,
 ): Promise<ResolvedArchiveReadPath | null> {
 	for (const { archivePath, subPath } of parseArchivePathCandidates(readPath)) {

@@ -41,7 +41,7 @@ export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunEr
 
 /** Rebuilds a {@link RunErrorPayload} as a thrown error on the receiving side: a {@link ToolError} when flagged, else an Error. */
 export function errorFromRunPayload(payload: RunErrorPayload): Error {
-	const ctor = payload.isToolError ? ToolError : Error;
+	const ctor = payload.isToolError || payload.name === "ToolError" ? ToolError : Error;
 	const error = new ctor(payload.message);
 	if (payload.name) error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
