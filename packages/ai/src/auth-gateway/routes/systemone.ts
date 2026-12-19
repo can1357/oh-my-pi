@@ -102,7 +102,7 @@ export async function handleSystemOne(
 		const result = await judge.judge(parsed.request, {
 			signal: controller.signal,
 			imageAssets: parsed.imageAssets,
-			// A split judgment that fails still billed the chunks that succeeded.
+			// A rejected judgment still billed its rejected response and any chunks that answered.
 			onPartialUsage: usage => {
 				if (usage.cost.total === 0) calculateCost(model, usage);
 				recordGatewayUsage(bootOpts.storage, model, client, usage);
