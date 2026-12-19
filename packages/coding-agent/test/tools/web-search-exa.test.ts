@@ -311,6 +311,35 @@ describe("Exa without an environment key", () => {
 		]);
 	});
 
+	it("keeps snippets and dates from the current Highlights format without reading page text as metadata", async () => {
+		// Shape returned by https://mcp.exa.ai/mcp web_search_exa as of 2026-12.
+		const content = [
+			{
+				type: "text",
+				text: [
+					`Title: Dated Result\nURL: ${url}/a\nPublished: 2026-11-27T00:00:00.000Z\nAuthor: The Release Team\nHighlights:\n## Heading\n\n...\n\nBody line`,
+					`Title: Undated Result\nURL: ${url}/b\nPublished: N/A\nAuthor: N/A\nHighlights:\nChangelog\nPublished Date: 2019-01-01\nAuthor: Quoted Person`,
+				].join("\n\n"),
+			},
+		];
+		const result = await searchExa({ query: "q", fetch: fixture(mcpReply({ content })).fetch });
+		expect(result.sources).toEqual([
+			{
+				title: "Dated Result",
+				url: `${url}/a`,
+				snippet: "## Heading\n\n...\n\nBody line",
+				publishedDate: "2026-11-27T00:00:00.000Z",
+				ageSeconds: expect.any(Number),
+				author: "The Release Team",
+			},
+			{
+				title: "Undated Result",
+				url: `${url}/b`,
+				snippet: "Changelog\nPublished Date: 2019-01-01\nAuthor: Quoted Person",
+			},
+		]);
+	});
+
 	it("prefers an auth-storage key to public MCP", async () => {
 		const f = fixture(() => Response.json(payload));
 		await withAuth(async authStorage => {

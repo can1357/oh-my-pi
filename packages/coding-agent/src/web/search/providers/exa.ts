@@ -159,11 +159,13 @@ function parseOptionalField(section: string, label: string): string | null | und
 	const match = section.match(regex);
 	if (!match) return undefined;
 	const value = match[1].trim();
-	return value.length > 0 ? value : null;
+	// The public MCP prints `N/A` for absent authors and dates.
+	return value.length > 0 && value !== "N/A" ? value : null;
 }
 
+/** Body of a result: `Highlights:` in the current public MCP format, `Text:` in the older one. */
 function parseTextField(section: string): string | null | undefined {
-	const match = section.match(/(?:^|\n)Text:\s*([\s\S]*)$/);
+	const match = section.match(/(?:^|\n)(?:Highlights|Text):\s*([\s\S]*)$/);
 	if (!match) return undefined;
 	const value = match[1].trim();
 	return value.length > 0 ? value : null;
@@ -188,16 +190,19 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 
 	const sections = textBlocks
 		.join("\n\n")
-		.split(/\n{2,}(?=Title:\s*[^\n]*(?:\n(?:URL|Author|Published Date|Text):))/)
+		.split(/\n{2,}(?=Title:\s*[^\n]*(?:\n(?:URL|Author|Published Date|Published|Highlights|Text):))/)
 		.map(section => section.trim())
 		.filter(section => section.startsWith("Title:"));
 
 	const results: ExaSearchResult[] = [];
 	for (const section of sections) {
-		const title = parseOptionalField(section, "Title");
-		const url = parseOptionalField(section, "URL");
-		const author = parseOptionalField(section, "Author");
-		const publishedDate = parseOptionalField(section, "Published Date");
+		// Metadata lines precede the body; page text inside the body must not be read as metadata.
+		const bodyStart = section.search(/(?:^|\n)(?:Highlights|Text):/);
+		const header = bodyStart === -1 ? section : section.slice(0, bodyStart);
+		const title = parseOptionalField(header, "Title");
+		const url = parseOptionalField(header, "URL");
+		const author = parseOptionalField(header, "Author");
+		const publishedDate = parseOptionalField(header, "Published Date") ?? parseOptionalField(header, "Published");
 		const text = parseTextField(section);
 
 		if (!title && !url && !text) continue;
