@@ -167,10 +167,18 @@ export class GithubMentionPart implements MentionPart {
 		this.#getCwd = getCwd;
 	}
 
+	/**
+	 * Forge lookups address the whole repository, not the directory open in the composer.
+	 * On Windows a background `gh` process otherwise keeps that directory from being removed.
+	 */
+	#repositoryRoot(): string | undefined {
+		return vcs.git(this.#getCwd())?.info().repoRoot;
+	}
+
 	/** Kick off non-blocking repo resolution and SQLite index SWR warm. */
 	warm(): void {
-		const cwd = this.#getCwd();
-		if (!vcs.git(cwd) || !github.available()) return;
+		const cwd = this.#repositoryRoot();
+		if (!cwd || !github.available()) return;
 		void this.#ensureRepo(cwd).then(repo => {
 			if (repo) void this.#refreshIndexIfStale(cwd, repo);
 		});
@@ -329,13 +337,13 @@ export class GithubMentionPart implements MentionPart {
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {
-		const cwd = this.#getCwd();
 		if (!wantsGithub(q.subKind)) {
 			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
+		const cwd = this.#repositoryRoot();
 		const explicit = q.syntaxLock === "vcs";
-		const knownRepo = this.#repoByCwd.get(cwd);
-		if (!explicit && (knownRepo === null || !vcs.git(cwd))) {
+		const knownRepo = cwd ? this.#repoByCwd.get(cwd) : undefined;
+		if (!explicit && (knownRepo === null || !cwd)) {
 			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
 
@@ -345,7 +353,7 @@ export class GithubMentionPart implements MentionPart {
 		const stale = knownRepo === undefined || freshness === null || Date.now() - freshness >= SWR_TTL_MS;
 
 		// Kick off background SWR without blocking frame 0.
-		if (stale && github.available() && vcs.git(cwd)) {
+		if (stale && cwd && github.available()) {
 			void this.#ensureRepo(cwd).then(repo => {
 				if (repo) void this.#refreshIndexIfStale(cwd, repo);
 			});
@@ -359,8 +367,9 @@ export class GithubMentionPart implements MentionPart {
 		signal: AbortSignal,
 		onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null> {
-		const cwd = this.#getCwd();
-		if (!wantsGithub(q.subKind) || signal.aborted || !github.available() || !vcs.git(cwd)) return null;
+		if (!wantsGithub(q.subKind) || signal.aborted || !github.available()) return null;
+		const cwd = this.#repositoryRoot();
+		if (!cwd) return null;
 		const explicit = q.syntaxLock === "vcs";
 
 		const repo = await this.#ensureRepo(cwd, signal);

@@ -10,6 +10,7 @@
 - The subagent tray and the Tape list running and queued agents newest first; rows still never move as agents work.
 
 ### Fixed
+- On Windows, GitHub `@` mention lookups now run from the Git workspace root instead of the subdirectory OMP was opened in, so background `gh` queries no longer keep that subdirectory busy when it is deleted or moved. ([#21708](https://github.com/can1357/oh-my-pi/pull/21708) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - `omp browser-relay chill` now always restarts the browser: one that does not quit within 15s is force-quit and its tabs restored, instead of failing with "did not quit within 20s".
 - In Tern, links in the `ask` card's option labels and descriptions are clickable: bare `http(s)://` and `tern://` URLs as well as Markdown links.
