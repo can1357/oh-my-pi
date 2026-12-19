@@ -1,7 +1,7 @@
 /**
  * Lossless compaction of data dumps: JSON (including pretty JSON cut mid-value) and Python reprs as `key: value`
- * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width padding collapsed. Every transform applies only
- * where it makes the text shorter.
+ * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width columns as `|`-delimited cells when the columns
+ * line up (their padding collapsed otherwise). Every transform applies only where it makes the text shorter.
  */
 
 /** A number whose source spelling `JSON.stringify` would not preserve (`9007199254740993`, `1.0`), kept as-is. */
@@ -381,6 +381,78 @@ function alignedBlock(lines: readonly string[]): LineBlock | undefined {
 	return run;
 }
 
+/** Printable ASCII: one character per display column, so string indices are columns. */
+const ASCII_LINE = /^[\x20-\x7e]*$/;
+
+/** `[start, end)` columns of `line`'s non-space runs. */
+function tokenRuns(line: string): [number, number][] {
+	const runs: [number, number][] = [];
+	for (let i = 0; i < line.length; i++) {
+		if (line[i] === " ") continue;
+		const start = i;
+		while (i < line.length && line[i] !== " ") i++;
+		runs.push([start, i]);
+	}
+	return runs;
+}
+
+/**
+ * The rows of a printable-ASCII fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told
+ * apart without moving a value out of its column (or it holds other characters, whose display width varies). A boundary
+ * is a run of 2+ columns blank on every row, so each row gets one separator per boundary and an empty cell stays in its
+ * column (`02||bb|cc`); padding blank on every row before the first value is every row's empty first cell
+ * (`|aa|bb|cc`). A row's first value may start inside its cell, but only when it is left-aligned there or right-aligned
+ * against the cell's edge; every later value must start at a cell edge, and one row must fill every cell but a leading
+ * empty one: a row that overflows its column, or padding that only some rows share, would otherwise put values in the
+ * wrong cells.
+ */
+function alignedCells(block: readonly string[]): string[] | undefined {
+	let width = 0;
+	for (const line of block) {
+		if (!ASCII_LINE.test(line)) return undefined;
+		width = Math.max(width, line.length);
+	}
+	const blank = new Uint8Array(width).fill(1);
+	for (const line of block) for (let i = 0; i < line.length; i++) if (line[i] !== " ") blank[i] = 0;
+	const boundaries: [number, number][] = [];
+	for (let c = 0; c < width; c++) {
+		if (!blank[c]) continue;
+		const start = c;
+		while (c < width && blank[c]) c++;
+		if (c < width && c - start >= 2) boundaries.push([start, c]);
+	}
+	if (!boundaries.length) return undefined;
+	// Leading padding is every row's empty first cell, so no row can have a value in that cell.
+	const leading = boundaries[0][0] === 0;
+	const edges = new Set(boundaries.map(([, end]) => end));
+	const cellStarts = [0, ...boundaries.map(([, end]) => end)];
+	const cellEnds = boundaries.map(([start]) => start);
+	let fullest = 0;
+	for (let i = 0; i < block.length; i++) {
+		const runs = tokenRuns(block[i]);
+		for (let k = 1; k < runs.length; k++) if (!edges.has(runs[k][0])) return undefined;
+		if (runs.length) {
+			// The first value has no separator before it: anchor it to its cell's left or right edge, so padding that
+			// puts it in a later cell (`aa|bb|cc`, an empty first cell) cannot be read as the first cell's own value.
+			const [start, end] = runs[0];
+			let cell = cellStarts.length - 1;
+			while (cell > 0 && cellStarts[cell] > start) cell--;
+			if (start !== cellStarts[cell] && end !== cellEnds[cell]) return undefined;
+		}
+		fullest = Math.max(fullest, runs.length);
+	}
+	if (fullest !== boundaries.length + (leading ? 0 : 1)) return undefined;
+	return block.map(line => {
+		let row = "";
+		let from = 0;
+		for (const [start, end] of boundaries) {
+			row += `${line.slice(from, start).trim()}|`;
+			from = end;
+		}
+		return row + line.slice(from).trim();
+	});
+}
+
 /** numpy array body: ≥ 5 lines of only digits, brackets, dots and padding. */
 function numarrayBlock(lines: readonly string[]): LineBlock | undefined {
 	const run = longestRun(
@@ -400,7 +472,8 @@ const csvFields = (line: string, delim: string) =>
 
 /**
  * The lossless view of an output: truncated JSON salvaged, JSON/reprs densified, CSV quotes stripped, fixed-width
- * padding to `|` (when it saves ≥ 20% of the block and > 100 chars), numeric-array padding to one space (> 100 chars).
+ * columns to `|`-delimited cells when they line up (their padding collapsed otherwise; when it saves ≥ 20% of the block
+ * and > 100 chars), numeric-array padding to one space (> 100 chars).
  */
 export function losslessView(output: string): string {
 	const lines = densify(salvageTruncated(output), false).text.split("\n");
@@ -415,10 +488,10 @@ export function losslessView(output: string): string {
 	const aligned = alignedBlock(lines);
 	if (aligned && (!csv || aligned.start >= csv.end || csv.start >= aligned.end)) {
 		const block = lines.slice(aligned.start, aligned.end);
-		const collapsed = block.map(l => l.trimEnd().replace(/ {2,}/g, "|"));
+		const compacted = alignedCells(block) ?? block.map(l => l.trimEnd().replace(/ {2,}/g, "|"));
 		const before = block.join("\n").length;
-		const saved = before - collapsed.join("\n").length;
-		if (saved >= 0.2 * before && saved > 100) collapsed.forEach((l, k) => (lines[aligned.start + k] = l));
+		const saved = before - compacted.join("\n").length;
+		if (saved >= 0.2 * before && saved > 100) compacted.forEach((l, k) => (lines[aligned.start + k] = l));
 	}
 	const num = numarrayBlock(lines);
 	if (num) {
