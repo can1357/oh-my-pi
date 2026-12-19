@@ -833,7 +833,9 @@ export class CollabGuestLink {
 	 * Apply the host's real model/thinking state to the replica agent so model
 	 * display and context-window math are native (no display-string overrides).
 	 * Pure agent-state mutation: session.setModel/setThinkingLevel would
-	 * persist entries and clamp to local credentials.
+	 * persist entries and clamp to local credentials. Display only: the session
+	 * is a collab replica while this guest holds it, so no local request ever
+	 * reaches the host's endpoint with this process's credentials.
 	 */
 	#applyHostState(state: CollabSessionState): void {
 		const session = this.#ctx.session;
