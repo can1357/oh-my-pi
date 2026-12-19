@@ -524,6 +524,50 @@ describe("usage policy diagnostics", () => {
 		expect(actual).toEqual(policy);
 		if (line) expect(breakdown([report], [], { policy: options })).toContain(line);
 	});
+
+	it("lists configured caps in the policy line and marks a reached cap with its lift time", () => {
+		const policy = {
+			provider: "anthropic",
+			account: { email: "dev@example.test" },
+			maxUsedPct: { "7d": 60 },
+		};
+		const options: UsagePolicyDiagnosticsOptions = {
+			globalReservePct: 10,
+			getAccountPolicy: () => policy,
+		};
+		const weekly = (used: number) =>
+			makeReport("anthropic", "dev@example.test", [
+				{
+					...makeLimit("anthropic:7d", used, { window: "7d", shared: true }),
+					window: { id: "7d", label: "7d", durationMs: SEVEN_DAYS, resetsAt: NOW + 2 * DAY },
+				},
+			]);
+
+		const breached = breakdown([weekly(0.61)], [], { now: NOW, policy: options });
+		expect(breached).toContain("caps 7d≤60%");
+		expect(breached).toMatch(/⛔ capped 7d 61\.0% >= 60% until \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(in 2d\)/);
+		// The badge uses the shared formatter (`(usedFraction * 100).toFixed(1)`), like the usage rows.
+		expect(breakdown([weekly(0.9005)], [], { now: NOW, policy: options })).toContain("capped 7d 90.0% >= 60%");
+
+		const calm = breakdown([weekly(0.5)], [], { now: NOW, policy: options });
+		expect(calm).toContain("caps 7d≤60%");
+		expect(calm).not.toContain("capped");
+
+		const unreported = breakdown([], [{ provider: "anthropic", type: "oauth", email: "dev@example.test" }], {
+			now: NOW,
+			policy: options,
+		});
+		expect(unreported).toContain("caps 7d≤60%");
+
+		const [annotated] = annotateUsagePolicy([weekly(0.61)], [], [], options, NOW).reports;
+		expect(annotated?.policy).toMatchObject({
+			maxUsedPct: { "7d": 60 },
+			capped: [{ window: "7d", limitId: "anthropic:7d", capPct: 60, usedFraction: 0.61, resetsAt: NOW + 2 * DAY }],
+		});
+		const [calmAnnotated] = annotateUsagePolicy([weekly(0.5)], [], [], options, NOW).reports;
+		expect(calmAnnotated?.policy?.maxUsedPct).toEqual({ "7d": 60 });
+		expect(calmAnnotated?.policy).not.toHaveProperty("capped");
+	});
 });
 
 describe("formatUsageBreakdown", () => {
@@ -605,6 +649,25 @@ describe("formatUsageBreakdown", () => {
 		expect(text.match(/Gemini \(/g)).toHaveLength(2);
 		expect(text).not.toContain("Usage (Anthropic)");
 		expect(text).not.toContain("Usage (OpenAI)");
+	});
+
+	it("evaluates caps on shared quota copies hidden by display collapse", () => {
+		const shared = { provider: "google", windowId: "5h", durationMs: FIVE_HOURS, sharedGroup: "3p-5h" };
+		const report = makeReport("google", "user@example.test", [
+			makeLimit("google:anthropic:default:3p-5h", 0.25, shared),
+			makeLimit("google:openai:default:3p-5h", 0.25, shared),
+		]);
+		const options: UsagePolicyDiagnosticsOptions = {
+			globalReservePct: 10,
+			getAccountPolicy: () => ({
+				provider: "google",
+				account: { email: "user@example.test" },
+				maxUsedPct: { "google:openai:default:3p-5h": 20 },
+			}),
+		};
+		const text = breakdown([report], [], { now: NOW, policy: options });
+		expect(text).toContain("caps google:openai:default:3p-5h≤20%");
+		expect(text).toContain("⛔ capped google:openai:default:3p-5h 25.0% >= 20%");
 	});
 
 	it("keeps near-exhausted capacity fractional instead of rounding it to an exact need", () => {
