@@ -367,7 +367,9 @@ describe("BlobRegistry persistence", () => {
 		);
 
 		const registry = new BlobRegistry({ persist, now: () => clock });
-		clock += 1_000;
+		// Advance past the hourly sweep interval too, so the load-time sweep
+		// actually runs instead of being rate-limited away.
+		clock += 3_600_000;
 		const plan = await registry.purge();
 		expect(plan.purgedBlobs).toBe(1);
 		expect(plan.remoteDeletes).toEqual([remoteDelete]);

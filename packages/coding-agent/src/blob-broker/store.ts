@@ -249,6 +249,18 @@ export class BlobRegistry {
 		this.#saveTimer.unref?.();
 	}
 
+	/**
+	 * Persist a publication receipt (url, remote id, delete action). Unlike
+	 * ordinary index writes, a receipt is written even after stop(): an upload
+	 * that was in flight at shutdown still produced a remote object, and
+	 * losing its record would orphan the object with no way to purge it.
+	 */
+	#schedulePublicationSave(): void {
+		if (!this.#persist) return;
+		if (this.#stopped) this.#saveIndexSync(this.#persist);
+		else this.#scheduleSave();
+	}
+
 	#serializeIndex(): string {
 		const entries: PersistedEntry[] = [];
 		for (const [key, token] of this.#tokenByKey) {
@@ -465,7 +477,7 @@ export class BlobRegistry {
 		const entry = this.#insert(key, mimeType, false);
 		entry.bytesCount = publication.bytes;
 		entry.publication = publication;
-		this.#scheduleSave();
+		this.#schedulePublicationSave();
 		return this.#describe(entry);
 	}
 
@@ -477,7 +489,7 @@ export class BlobRegistry {
 		if (!entry) return;
 		entry.publication = publication;
 		if (publication.bytes > 0) entry.bytesCount = publication.bytes;
-		this.#scheduleSave();
+		this.#schedulePublicationSave();
 	}
 
 	#describe(entry: StoredBlob): BlobRegistryEntry {
@@ -539,6 +551,8 @@ export class BlobRegistry {
 		let diskBytes = 0;
 		const diskShas = new Set<string>();
 		for (const entry of this.#entries.values()) {
+			// Expired entries retained only for their remote delete are not active.
+			if (this.#expired(entry)) continue;
 			if (entry.lazy) lazyBlobs++;
 			else eagerBlobs++;
 			if (entry.sha) diskShas.add(entry.sha);
@@ -553,7 +567,7 @@ export class BlobRegistry {
 			}
 		}
 		const metrics: BlobBrokerMetrics = {
-			activeBlobs: this.#entries.size,
+			activeBlobs: eagerBlobs + lazyBlobs,
 			eagerBlobs,
 			lazyBlobs,
 			residentBytes: this.#residentBytes,
