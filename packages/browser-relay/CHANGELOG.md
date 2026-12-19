@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The Chrome relay now shows a pixel arrow that fills toward its tip on press and stays pressed through a drag. A warm ring marks the press point.
+- The Chrome relay now shows a pixel arrow that fills toward its tip on press and stays pressed through a drag. A warm ring marks the press point ([#23436](https://github.com/can1357/oh-my-pi/pull/23436) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.0] - 2026-12-17
 
