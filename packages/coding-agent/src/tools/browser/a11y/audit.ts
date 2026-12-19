@@ -1,5 +1,4 @@
 import type { Frame, Page } from "puppeteer-core";
-import axeSource from "axe-core/axe.min.js" with { type: "text" };
 
 /** Options accepted by the browser accessibility audit helper. */
 export interface BrowserA11yOptions {
@@ -82,7 +81,12 @@ const MAX_HTML_LENGTH = 300;
  * built from `request`. The bundle assigns `window.axe`, so the property is shadowed
  * for the load and restored after. `iframes` is off where the worker walks frames itself.
  */
-function buildEvaluator(params: string[], workerFrames: boolean, body: string): (...args: unknown[]) => unknown {
+function buildEvaluator(
+	params: string[],
+	workerFrames: boolean,
+	body: string,
+	axeSource: string,
+): (...args: unknown[]) => unknown {
 	return new Function(
 		...params,
 		`const previousAxe = Object.getOwnPropertyDescriptor(window, "axe");
@@ -121,21 +125,50 @@ if (request.frameContext !== undefined) {
 	context = request.selector;
 }`;
 
-const evaluatePartial = buildEvaluator(
-	["request"],
-	true,
-	`${RESOLVE_CONTEXT}
+/** Page-side evaluators that embed the axe-core bundle. */
+interface AxeEvaluators {
+	partial: (...args: unknown[]) => unknown;
+	finish: (...args: unknown[]) => unknown;
+	standalone: (...args: unknown[]) => unknown;
+}
+
+let axeEvaluators: Promise<AxeEvaluators> | undefined;
+
+/**
+ * Load the axe-core bundle and build the page-side evaluators that embed it.
+ *
+ * axe-core ships ~567 KB of JavaScript that is only needed once an accessibility
+ * audit actually runs, so it is imported here rather than at module load to keep
+ * it out of the boot module graph.
+ */
+async function loadAxeEvaluators(): Promise<AxeEvaluators> {
+	const axeSource = (await import("axe-core/axe.min.js", { with: { type: "text" } })).default;
+	return {
+		partial: buildEvaluator(
+			["request"],
+			true,
+			`${RESOLVE_CONTEXT}
 const frameContexts = agentAxe.utils.getFrameContexts(context).map(entry => entry.frameContext);
 return agentAxe.runPartial(context, options).then(partial => ({ partial, frameContexts }));`,
-);
+			axeSource,
+		),
+		finish: buildEvaluator(["partials", "request"], true, "return agentAxe.finishRun(partials, options);", axeSource),
+		standalone: buildEvaluator(
+			["request"],
+			false,
+			`${RESOLVE_CONTEXT}\nreturn agentAxe.run(context, options);`,
+			axeSource,
+		),
+	};
+}
 
-const evaluateFinish = buildEvaluator(["partials", "request"], true, "return agentAxe.finishRun(partials, options);");
-
-const evaluateStandalone = buildEvaluator(
-	["request"],
-	false,
-	`${RESOLVE_CONTEXT}\nreturn agentAxe.run(context, options);`,
-);
+function getAxeEvaluators(): Promise<AxeEvaluators> {
+	axeEvaluators ??= loadAxeEvaluators().catch((error: unknown) => {
+		axeEvaluators = undefined;
+		throw error;
+	});
+	return axeEvaluators;
+}
 
 function serializeOptions(options: BrowserA11yOptions): { tags: string[]; rules: string[]; selector?: string } {
 	return {
@@ -201,6 +234,7 @@ export function normalizeA11yResult(url: string, raw: unknown, includeIncomplete
 
 /** Run axe-core through Puppeteer's isolated-world evaluator for every frame and merge the partial reports. */
 export async function runA11yAudit(page: Page, options: BrowserA11yOptions = {}): Promise<BrowserA11yResult> {
+	const { partial: evaluatePartial, finish: evaluateFinish } = await getAxeEvaluators();
 	const request = serializeOptions(options);
 	// axe's finishRun expects partials in depth-first frame order, `false` for frames it could not reach.
 	const partials: Array<AxePartial | false> = [];
@@ -231,8 +265,9 @@ export async function runA11yAudit(page: Page, options: BrowserA11yOptions = {})
 }
 
 /** Build a standalone page-world axe audit script for the cmux backend. */
-export function buildA11yPageScript(options: BrowserA11yOptions = {}): string {
-	return `(${evaluateStandalone.toString()})(${JSON.stringify(serializeOptions(options))})`;
+export async function buildA11yPageScript(options: BrowserA11yOptions = {}): Promise<string> {
+	const { standalone } = await getAxeEvaluators();
+	return `(${standalone.toString()})(${JSON.stringify(serializeOptions(options))})`;
 }
 
 function renderTarget(target: string[] | string[][]): string {
