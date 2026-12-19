@@ -51,7 +51,7 @@ describe("AgentSession advisor toggle", () => {
 	beforeAll(() => {
 		authStorage = createInMemoryAuthStorage();
 		for (const provider of ["anthropic", "openai", "openrouter"]) authStorage.keys.setRuntime(provider, "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		replacementModel = getBundledModel("openai", "gpt-4o-mini")!;
 		advisorRole = `${model.provider}/${model.id}`;
@@ -401,7 +401,7 @@ describe("AgentSession advisor toggle", () => {
 	it("activates the default advisor when discovery starts after session construction", async () => {
 		const settings = Settings.isolated({ "compaction.enabled": false, "advisor.enabled": true });
 		settings.setModelRole("advisor", replacementRole);
-		const registry = new ModelRegistry(authStorage);
+		const registry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const fullCatalog = registry.getAvailable();
 		const withoutAdvisorModel = fullCatalog.filter(m => `${m.provider}/${m.id}` !== replacementRole);
 		let discovered = false;
@@ -984,7 +984,7 @@ describe("AgentSession advisor toggle", () => {
 		const live = newSession({
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			modelRegistry: new ModelRegistry(auth, tempDir.join("models.yml"), {
-				cacheDbPath: tempDir.join("models.db"),
+				cacheDbPath: ":memory:",
 			}),
 			settings,
 			streamFn: primary.stream,

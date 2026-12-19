@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Api, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -46,7 +47,11 @@ async function writeModelsYml(dir: TempDir, providers: Record<string, boolean>):
 async function gatewayIndex(providers: string[], settingsOverrides: Record<string, unknown> = {}) {
 	const storage = await createAuthStorage(...providers);
 	const settings = Settings.isolated(settingsOverrides);
-	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	const registry = new ModelRegistry(storage, undefined, {
+		ignoreLocalModelConfig: true,
+		settings,
+		cacheDbPath: ":memory:",
+	});
 	const routable = gatewayRoutableProviders(storage, settings);
 	return { routable, index: indexModelsByRequestId(gatewayRoutableModels(registry), routable) };
 }
@@ -54,7 +59,9 @@ async function gatewayIndex(providers: string[], settingsOverrides: Record<strin
 describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	test("resolves a discovery-only model absent from the bundled catalog", async () => {
 		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
-		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"));
+		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 		// Simulate a model reached via provider discovery but not compiled into
 		// the bundle (e.g. a post-release id). registerProvider merges it into
 		// getAll() exactly as runtime discovery does.
@@ -91,7 +98,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 
 		// A normal client registry applies the overrides and installs config API keys into AuthStorage.
 		const clientAuthStorage = await createAuthStorage();
-		const clientRegistry = new ModelRegistry(clientAuthStorage, modelsPath);
+		const clientRegistry = new ModelRegistry(clientAuthStorage, modelsPath, { cacheDbPath: ":memory:" });
 		expect(clientRegistry.find("anthropic", "claude-sonnet-4-5")?.baseUrl).toBe("http://127.0.0.1:18899");
 		expect(clientRegistry.getAll().find(model => model.provider === "openai")?.transport).toBe("pi-native");
 		expect(await clientAuthStorage.keys.get("anthropic")).toBe("gateway-token");
@@ -100,6 +107,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 		const gatewayAuthStorage = await createAuthStorage();
 		const gatewayRegistry = new ModelRegistry(gatewayAuthStorage, modelsPath, {
 			ignoreLocalModelConfig: true,
+			cacheDbPath: ":memory:",
 		});
 		const gatewayModel = gatewayRegistry.find("anthropic", "claude-sonnet-4-5");
 		const bundledModel = getBundledModels("anthropic").find(model => model.id === "claude-sonnet-4-5");
@@ -122,6 +130,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 				requests.push(String(input));
 				return new Response("{}", { status: 404 });
 			},
+			cacheDbPath: ":memory:",
 		});
 
 		await registry.refreshProvider("google", "online");
@@ -133,6 +142,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	});
 
 	test("a pi-native provider keeps its gateway roster when reloaded from the model cache", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
 		using tempDir = TempDir.createSync("omp-pi-native-cache-");
 		const modelsPath = await writeModelsYml(tempDir, { google: true });
 		const bundled = getBundledModels("google").find(model => model.id === "gemini-2.5-flash");
@@ -140,19 +150,21 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 		const body = JSON.stringify({ models: [toPiNativeModelSpec(bundled)] });
 		const fetch = async () => new Response(body, { headers: { "content-type": "application/json" } });
 
-		const registry = new ModelRegistry(await createAuthStorage(), modelsPath, { fetch });
+		const registry = new ModelRegistry(await createAuthStorage(), modelsPath, { fetch, cacheDbPath: ":memory:" });
 		await registry.refreshProvider("google", "online");
 		expect(registry.find("google", "gemini-2.5-flash")?.transport).toBe("pi-native");
 
 		// A fresh registry over the populated cache must not filter the gateway roster
 		// as an additive models.dev cache and then prune the bundled fallback.
-		const reloaded = new ModelRegistry(await createAuthStorage(), modelsPath, { fetch });
+		const reloaded = new ModelRegistry(await createAuthStorage(), modelsPath, { fetch, cacheDbPath: ":memory:" });
 		expect(reloaded.find("google", "gemini-2.5-flash")?.transport).toBe("pi-native");
 	});
 
 	test("scopes the catalog to providers with credentials", async () => {
 		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
-		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"));
+		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 		const all = registry.getAll();
 		const anthropicModel = all.find(m => m.provider === "anthropic");
 		const foreignModel = all.find(m => m.provider !== "anthropic");
@@ -176,7 +188,9 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 
 	test("serves judge-kind models alongside chat and keeps unrouted kinds out", async () => {
 		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
-		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"));
+		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 		const routable = gatewayRoutableModels(registry);
 		// `getAll()` alone is chat-only, which is what left `/v1/systemone` with
 		// "Unknown model: jev-latest" for a credentialed TypeSafe account.

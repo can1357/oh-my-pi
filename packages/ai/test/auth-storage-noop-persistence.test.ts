@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 const PROVIDER = "unit-noop-persist-oauth";
 const SOURCE = "auth-storage-noop-persistence-test";
@@ -12,7 +12,7 @@ function farExpiry(): number {
 }
 
 describe("AuthStorage skips no-op agent.db writes", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 	let minted = 0;
 	beforeEach(() => {
 		minted = 0;
@@ -37,44 +37,50 @@ describe("AuthStorage skips no-op agent.db writes", () => {
 		unregisterOAuthProviders(SOURCE);
 	});
 
-	/** Reads the cross-process change counter and the row's write stamp through a separate connection. */
-	function readPersistedState(id: number): { revision: number; updatedAt: number; data: string } {
-		using db = new Database(fixture.dbPath, { readonly: true });
-		const revision = db.query<{ revision: number }, []>("SELECT revision FROM auth_change_revision").get();
-		const row = db
-			.query<{ updated_at: number; data: string }, [number]>(
-				"SELECT updated_at, data FROM auth_credentials WHERE id = ?",
-			)
-			.get(id);
-		if (!revision || !row) throw new Error("expected persisted credential state");
-		return { revision: revision.revision, updatedAt: row.updated_at, data: row.data };
-	}
+	describe("read through a second connection", () => {
+		// The row's write stamp and the change counter are read and rewritten through other connections, so this test
+		// keeps the store in a file.
+		const fixture = authFixture({ disk: true });
 
-	test("resolving an unchanged token leaves the credential row and revision untouched; a real refresh bumps both", async () => {
-		await fixture.auth.credentials.set(PROVIDER, {
-			type: "oauth",
-			access: "cached-access",
-			refresh: "cached-refresh",
-			expires: farExpiry(),
+		/** Reads the cross-process change counter and the row's write stamp through a separate connection. */
+		function readPersistedState(id: number): { revision: number; updatedAt: number; data: string } {
+			using db = new Database(fixture.dbPath, { readonly: true });
+			const revision = db.query<{ revision: number }, []>("SELECT revision FROM auth_change_revision").get();
+			const row = db
+				.query<{ updated_at: number; data: string }, [number]>(
+					"SELECT updated_at, data FROM auth_credentials WHERE id = ?",
+				)
+				.get(id);
+			if (!revision || !row) throw new Error("expected persisted credential state");
+			return { revision: revision.revision, updatedAt: row.updated_at, data: row.data };
+		}
+
+		test("resolving an unchanged token leaves the credential row and revision untouched; a real refresh bumps both", async () => {
+			await fixture.auth.credentials.set(PROVIDER, {
+				type: "oauth",
+				access: "cached-access",
+				refresh: "cached-refresh",
+				expires: farExpiry(),
+			});
+			const [row] = fixture.store.listAuthCredentials(PROVIDER);
+			if (!row) throw new Error("expected stored OAuth row");
+			// Backdate the write stamp so a same-second rewrite is still observable.
+			using writer = new Database(fixture.dbPath);
+			writer.run("UPDATE auth_credentials SET updated_at = 1 WHERE id = ?", [row.id]);
+			await fixture.auth.credentials.reload();
+			const before = readPersistedState(row.id);
+
+			expect(await fixture.auth.keys.get(PROVIDER, "session-a")).toBe("cached-access");
+			expect(await fixture.auth.keys.get(PROVIDER, "session-b")).toBe("cached-access");
+			expect(minted).toBe(0);
+			expect(readPersistedState(row.id)).toEqual(before);
+
+			expect(await fixture.auth.keys.get(PROVIDER, "session-c", { forceRefresh: true })).toBe("minted-1");
+			const after = readPersistedState(row.id);
+			expect(after.revision).toBeGreaterThan(before.revision);
+			expect(after.updatedAt).toBeGreaterThan(1);
+			expect(JSON.parse(after.data)).toMatchObject({ access: "minted-1", refresh: "refresh-1" });
 		});
-		const [row] = fixture.store.listAuthCredentials(PROVIDER);
-		if (!row) throw new Error("expected stored OAuth row");
-		// Backdate the write stamp so a same-second rewrite is still observable.
-		using writer = new Database(fixture.dbPath);
-		writer.run("UPDATE auth_credentials SET updated_at = 1 WHERE id = ?", [row.id]);
-		await fixture.auth.credentials.reload();
-		const before = readPersistedState(row.id);
-
-		expect(await fixture.auth.keys.get(PROVIDER, "session-a")).toBe("cached-access");
-		expect(await fixture.auth.keys.get(PROVIDER, "session-b")).toBe("cached-access");
-		expect(minted).toBe(0);
-		expect(readPersistedState(row.id)).toEqual(before);
-
-		expect(await fixture.auth.keys.get(PROVIDER, "session-c", { forceRefresh: true })).toBe("minted-1");
-		const after = readPersistedState(row.id);
-		expect(after.revision).toBeGreaterThan(before.revision);
-		expect(after.updatedAt).toBeGreaterThan(1);
-		expect(JSON.parse(after.data)).toMatchObject({ access: "minted-1", refresh: "refresh-1" });
 	});
 
 	test("repeated requests in one session rewrite the persisted sticky only after the persist window", async () => {

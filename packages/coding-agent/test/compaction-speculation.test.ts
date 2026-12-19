@@ -221,7 +221,7 @@ describe("async speculative compaction", () => {
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected built-in model");
 		defaultModel = { ...bundled, contextWindow: CONTEXT_WINDOW };

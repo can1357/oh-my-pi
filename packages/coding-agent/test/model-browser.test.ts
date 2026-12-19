@@ -516,7 +516,7 @@ describe("serviceTierFor", () => {
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model: astra, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
-			modelRegistry: new ModelRegistry(auth),
+			modelRegistry: new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }),
 			settings,
 		});
 		onTestFinished(async () => {

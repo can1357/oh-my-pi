@@ -38,7 +38,7 @@ describe("ACP session/close with several queued prompts", () => {
 		tempDir = TempDir.createSync("@pi-acp-queued-close-");
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

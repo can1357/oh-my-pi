@@ -68,7 +68,7 @@ async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promi
 		agent,
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		inheritedSessionAgents: sessionAgents,
 		agentId: id,
 	});

@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { basetenModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
+import { fixtureModel } from "./helpers/ucatalog1";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const baseUrl = "https://inference.baseten.co/v1";
 const apiKey = "baseten-test-key";
@@ -78,39 +78,38 @@ describe("Baseten provider discovery", () => {
 	);
 
 	test("invalidates cached GLM-5.3 reasoning metadata on upgrade", async () => {
-		await withTempDir(async dir => {
-			const options = { ...basetenModelManagerOptions({ apiKey }), cacheDbPath: path.join(dir, "models.db") };
-			const models = glmIds.map(id => fixtureModel(id, "openai-completions", "baseten", { baseUrl }));
-			await resolveProviderModels(
-				{
-					...options,
-					dropCachedModelIdsOnStaticMismatch: undefined,
-					fetchDynamicModels: async () => models.map(model => ({ ...model, reasoning: false })),
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = { ...basetenModelManagerOptions({ apiKey }), cacheDbPath: ":memory:" };
+		const models = glmIds.map(id => fixtureModel(id, "openai-completions", "baseten", { baseUrl }));
+		await resolveProviderModels(
+			{
+				...options,
+				dropCachedModelIdsOnStaticMismatch: undefined,
+				fetchDynamicModels: async () => models.map(model => ({ ...model, reasoning: false })),
+			},
+			"online",
+		);
+		let fetches = 0;
+		const upgraded = await resolveProviderModels(
+			{
+				...options,
+				fetchDynamicModels: async () => {
+					fetches++;
+					return models;
 				},
-				"online",
-			);
-			let fetches = 0;
-			const upgraded = await resolveProviderModels(
-				{
-					...options,
-					fetchDynamicModels: async () => {
-						fetches++;
-						return models;
-					},
-				},
-				"online-if-uncached",
-			);
-			expect(fetches).toBe(1);
-			for (const id of glmIds) {
-				const model = upgraded.models.find(candidate => candidate.id === id);
-				expect(model?.reasoning).toBe(true);
-				expect(model?.thinking).toEqual({
-					mode: "effort",
-					efforts: fullLadder,
-					defaultLevel: Effort.Max,
-					requiresEffort: true,
-				});
-			}
-		});
+			},
+			"online-if-uncached",
+		);
+		expect(fetches).toBe(1);
+		for (const id of glmIds) {
+			const model = upgraded.models.find(candidate => candidate.id === id);
+			expect(model?.reasoning).toBe(true);
+			expect(model?.thinking).toEqual({
+				mode: "effort",
+				efforts: fullLadder,
+				defaultLevel: Effort.Max,
+				requiresEffort: true,
+			});
+		}
 	});
 });

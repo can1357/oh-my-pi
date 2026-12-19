@@ -51,7 +51,10 @@ function fixture({
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
 	authStorage.keys.setRuntime(provider, key);
-	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+	const modelRegistry = new ModelRegistry(authStorage, undefined, {
+		ignoreLocalModelConfig: true,
+		cacheDbPath: ":memory:",
+	});
 	const spec = {
 		id,
 		name: `Selected ${id}`,

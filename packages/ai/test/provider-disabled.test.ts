@@ -10,13 +10,13 @@ import {
 	setUnpausedProviders,
 	unregisterOAuthProviders,
 } from "@oh-my-pi/pi-ai/registry/oauth";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 const PROVIDER = "anthropic";
 const REASON = "paused for now";
 
 describe("a provider disabled in its auth rules", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 	beforeEach(() => fixture.auth.credentials.set(PROVIDER, [{ type: "api_key", key: "sk-stored" }]));
 	afterEach(() => vi.restoreAllMocks());
 

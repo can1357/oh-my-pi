@@ -104,7 +104,7 @@ export async function mockModelSession(
 	}: { settings: Record<string, unknown>; tools?: AgentTool[]; sessionManager?: SessionManager },
 ) {
 	const dir = TempDir.createSync("pi-print-mode-");
-	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+	const auth = await AuthStorage.create(":memory:");
 	auth.keys.setRuntime(model.provider, "test-key");
 	const session = new AgentSession({
 		agent: new Agent({
@@ -114,7 +114,7 @@ export async function mockModelSession(
 		}),
 		sessionManager: sessionManager ?? SessionManager.inMemory(dir.path()),
 		settings: Settings.isolated(settings),
-		modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml")),
+		modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { cacheDbPath: ":memory:" }),
 	});
 	return {
 		session,

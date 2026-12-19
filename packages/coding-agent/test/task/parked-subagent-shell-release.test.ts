@@ -25,7 +25,7 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 	let checked: string | undefined;
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	// First prompt: export a marker into the persistent shell, then yield. After the revive,
 	// CHECK_PROMPT: echo the marker back, record what the shell answered, then yield.
 	const mock = createMockModel({

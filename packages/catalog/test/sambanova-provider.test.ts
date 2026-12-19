@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { sambanovaModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { listFetch, spec, withTempDir } from "./helpers/ucatalog2";
+import { listFetch, spec } from "./helpers/ucatalog2";
 
 const BASE_URL = "https://api.sambanova.ai/v1";
 const DEEPSEEK = { id: "DeepSeek-V3.1", pricing: { prompt: "0.00000300", completion: "0.00000450" } };
@@ -57,24 +56,22 @@ describe("SambaNova discovery", () => {
 	});
 
 	test("the seed shows without a key and the live roster replaces it", async () => {
-		await withTempDir(async dir => {
-			// No staticModels: resolution falls back to the committed bundle, which must carry the seed row.
-			const keyless = await resolveProviderModels(
-				{ ...sambanovaModelManagerOptions({}), cacheDbPath: path.join(dir, "keyless.db") },
-				"online-if-uncached",
-			);
-			const seed = keyless.models.find(model => model.id === "gpt-oss-120b");
-			expect(seed && getModelPricingStatus(seed)).toBe("fixed");
+		// No staticModels: resolution falls back to the committed bundle, which must carry the seed row.
+		const keyless = await resolveProviderModels(
+			{ ...sambanovaModelManagerOptions({}), cacheDbPath: ":memory:" },
+			"online-if-uncached",
+		);
+		const seed = keyless.models.find(model => model.id === "gpt-oss-120b");
+		expect(seed && getModelPricingStatus(seed)).toBe("fixed");
 
-			const live = await resolveProviderModels(
-				{
-					...sambanovaModelManagerOptions({ apiKey: "k", fetch: listFetch([DEEPSEEK]).fetch }),
-					cacheDbPath: path.join(dir, "live.db"),
-				},
-				"online",
-			);
-			expect(live.models.map(model => model.id)).toEqual(["DeepSeek-V3.1"]);
-		});
+		const live = await resolveProviderModels(
+			{
+				...sambanovaModelManagerOptions({ apiKey: "k", fetch: listFetch([DEEPSEEK]).fetch }),
+				cacheDbPath: ":memory:",
+			},
+			"online",
+		);
+		expect(live.models.map(model => model.id)).toEqual(["DeepSeek-V3.1"]);
 	});
 });
 

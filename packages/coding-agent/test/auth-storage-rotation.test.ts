@@ -67,7 +67,9 @@ describe("AuthStorage account rotation", () => {
 			sessionId ? { sessionId } : undefined,
 		);
 	const registryResolver = () =>
-		new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true }).resolver("openai-codex");
+		new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true, cacheDbPath: ":memory:" }).resolver(
+			"openai-codex",
+		);
 
 	beforeEach(async () => {
 		usageExhausted = false;
@@ -143,7 +145,10 @@ describe("AuthStorage account rotation", () => {
 			getApiKey: credential => credential.access,
 		});
 		await authStorage.credentials.set(targetProvider, [cred("initial")]);
-		const registry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+		const registry = new ModelRegistry(authStorage, undefined, {
+			ignoreLocalModelConfig: true,
+			cacheDbPath: ":memory:",
+		});
 		const resolver = registry.resolver(targetProvider, { sessionId: "intent" });
 		expect(await registry.getApiKeyForProvider(targetProvider, "intent", { forceRefresh: true })).toBe("mint-1");
 		expect(await registry.getApiKeyForProvider(targetProvider, "intent", { forceRefresh: true })).toBe("mint-2");

@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as path from "node:path";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 
-import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
+import { authFixture, oauthCredential } from "./helpers/uai1";
 
 const PROVIDER = "unit-oauth-restrict";
 
@@ -12,7 +11,7 @@ function account(suffix: string) {
 }
 
 describe("AuthStorage session account restrictions", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 	const exchanged: string[] = [];
 	beforeEach(() => {
 		exchanged.length = 0;
@@ -130,9 +129,7 @@ describe("AuthStorage session account restrictions", () => {
 
 	test("keeps restrictions across a credential store replacement", async () => {
 		fixture.auth.sessions.restrict(PROVIDER, "session", ["account:acc-b"]);
-		const replacement = await SqliteAuthCredentialStore.open(
-			path.join(path.dirname(fixture.dbPath), "replacement.db"),
-		);
+		const replacement = await SqliteAuthCredentialStore.open(":memory:");
 		await fixture.auth.replaceStore(replacement);
 		await fixture.auth.credentials.set(PROVIDER, [account("a"), account("b")]);
 		const [accountA] = fixture.auth.oauth.accounts(PROVIDER);

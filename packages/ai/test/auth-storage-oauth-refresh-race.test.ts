@@ -103,17 +103,22 @@ describe("AuthStorage OAuth refresh race", () => {
 	let events: CredentialDisabledEvent[] = [];
 	let peers: AuthStorage[] = [];
 
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-oauth-race-"));
-		dbPath = path.join(tempDir, "agent.db");
-		store = await SqliteAuthCredentialStore.open(dbPath);
-		events = [];
-		peers = [];
+	/** Opens the store the tests drive at `location`; the default is `:memory:`. */
+	async function openMain(location: string): Promise<void> {
+		dbPath = location;
+		store = await SqliteAuthCredentialStore.open(location);
 		authStorage = new AuthStorage(store, {
 			onCredentialDisabled: event => {
 				events.push(event);
 			},
 		});
+	}
+
+	beforeEach(async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-oauth-race-"));
+		events = [];
+		peers = [];
+		await openMain(":memory:");
 	});
 
 	afterEach(async () => {
@@ -523,20 +528,6 @@ describe("AuthStorage OAuth refresh race", () => {
 			rejectedAccessToken: "access-0",
 		});
 
-	test("a forced or provider-401 refresh adopts a row another process rotated instead of exchanging", async () => {
-		const { exchanges, credentialId } = await singleUseLogin();
-		const { peer } = await openPeer();
-		// The peer's own 401 rotates the row, which revokes access-0 everywhere.
-		expect(await recover401(peer, "peer-session")).toMatchObject({ accessToken: "access-1" });
-		// This process still holds access-0 / refresh-0 in memory: a forced refresh adopts the rotated row.
-		const forced = await authStorage.oauth.refresh(credentialId);
-		expect(forced.credential).toMatchObject({ type: "oauth", access: "access-1" });
-		// Its own in-flight request then fails with a 401 on access-0: adopt access-1 rather than exchange.
-		expect(await recover401(authStorage, "own-session")).toMatchObject({ accessToken: "access-1" });
-		expect(exchanges()).toBe(1);
-		expect(events).toHaveLength(0);
-	});
-
 	test("keeps an exchanged token when the store is busy at save time", async () => {
 		const singleUse = registerSingleUseProvider();
 		await seed(expired("access-0", "refresh-0"));
@@ -559,54 +550,6 @@ describe("AuthStorage OAuth refresh race", () => {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-
-	test.skipIf(process.platform === "win32")("SIGTERM waits for a rotated token to reach SQLite", async () => {
-		const release = path.join(tempDir, "release-response");
-		const child = spawnFixture("oauth-sigterm-child.ts", release);
-		try {
-			const first = await Promise.race([
-				child.stdout.getReader().read(),
-				child.exited.then(() => {
-					throw new Error("OAuth child exited before the provider rotated its token");
-				}),
-			]);
-			expect(new TextDecoder().decode(first.value)).toContain("rotated");
-			child.kill("SIGTERM");
-			await Bun.write(release, "complete");
-			expect(await child.exited).toBe(143);
-			expect(stored("anthropic")).toMatchObject({ type: "oauth", access: "new", refresh: "new-refresh" });
-		} finally {
-			if (child.exitCode === null) child.kill();
-			await child.exited;
-		}
-	});
-
-	for (const stage of ["during-pass", "after-pass"] as const) {
-		test.skipIf(process.platform === "win32")(
-			`a refresh that starts once exit has begun never leaves a spent token (${stage})`,
-			async () => {
-				const marker = path.join(tempDir, "exchanged");
-				await seedAs("anthropic", oauth("old", "old-refresh", 0));
-				// `during-pass`: the refresh starts in another owner's cleanup; `after-pass`: just before the real exit.
-				const child = spawnFixture("oauth-refresh-during-exit-child.ts", marker, stage);
-				try {
-					expect(await child.exited).toBe(0);
-					// Nothing was left to save, so the quit printed no wait line.
-					expect(await new Response(child.stderr).text()).not.toContain("Waiting for the login refresh");
-					expect(await Bun.file(`${marker}.started`).exists()).toBe(true);
-					// Either no exchange started, or the token it got was saved before exit.
-					const exchanged = await Bun.file(marker).exists();
-					expect(stored("anthropic")).toMatchObject(
-						exchanged ? { access: "new", refresh: "new-refresh" } : { access: "old", refresh: "old-refresh" },
-					);
-				} finally {
-					if (child.exitCode === null) child.kill();
-					await child.exited;
-				}
-			},
-			30_000,
-		);
-	}
 
 	test("a 401 names the token of the request that failed, not of the last request started", async () => {
 		const { exchanges } = await singleUseLogin();
@@ -733,255 +676,6 @@ describe("AuthStorage OAuth refresh race", () => {
 			await expect(transient).rejects.toThrow("503");
 		},
 	};
-	test.each(Object.entries(takeovers))("%s", async (_name, takeover) => {
-		const credentialId = await seedLogin();
-		const { peer, peerStore } = await openPeer();
-		const { peer: later } = await openPeer();
-		stallLease(credentialId);
-		await takeover(peer, peerStore, credentialId);
-		expect(leaseHolder(credentialId)).toBe("stalled-peer");
-		expect(await refreshSpent(later, credentialId)).toContain("stalled refresher");
-		expect(stored()).toMatchObject({ refresh: "refresh-0" });
-	});
-
-	test("saves an exchanged token when a peer holds the lease handed back to the stalled refresher", async () => {
-		const credentialId = await seedLogin();
-		const { peer, peerStore } = await openPeer();
-		const save = store.tryUpdateAuthCredentialIfMatches.bind(store);
-		// The lease the third refresher gives back once its own exchange is rejected.
-		let thirdHandsBackTo: { owner: string; expiresAtMs: number } | undefined;
-		vi.spyOn(store, "tryUpdateAuthCredentialIfMatches").mockImplementation((...args) => {
-			const saved = save(...args);
-			if (!saved && thirdHandsBackTo) {
-				peerStore.handBackCredentialRefreshLease(credentialId, "third", thirdHandsBackTo);
-				thirdHandsBackTo = undefined;
-			}
-			return saved;
-		});
-
-		const result = await authStorage.oauth.refreshStored(PROVIDER, {
-			credentialId,
-			...FORCED,
-			refresh: async current => {
-				// This exchange stalls past its lease. A peer takes it over, has the spent refresh-0 rejected
-				// and hands the lease back; a third refresher holds it when this exchange's save lands.
-				const holder = peerStore.getCredentialRefreshLeaseHolder(credentialId);
-				if (!holder) throw new Error("the refreshing process holds no lease");
-				expect(peerStore.renewCredentialRefreshLease(credentialId, holder.owner, Date.now() - 1_000)).toBe(true);
-				expect(await refreshSpent(peer, credentialId)).toContain("stalled refresher");
-				thirdHandsBackTo = peerStore.getCredentialRefreshLeaseHolder(credentialId);
-				expect(thirdHandsBackTo?.owner).toBe(holder.owner);
-				expect(peerStore.tryAcquireCredentialRefreshLease(credentialId, "third", Date.now() + 15_000)).toBe(true);
-				return rotate(current, "access-1", "refresh-1");
-			},
-			isDefinitiveFailure: () => false,
-		});
-
-		expect(result).toMatchObject({ refreshed: true, credential: { access: "access-1" } });
-		expect(stored()).toMatchObject({ type: "oauth", access: "access-1", refresh: "refresh-1" });
-		expect(events).toHaveLength(0);
-	});
-
-	test("waits for a stalled refresher's save instead of replaying the refresh token it spent", async () => {
-		const credentialId = await seedLogin();
-		const opened = await Promise.all([openPeer(), openPeer()]);
-		let invalidGrants = 0;
-		const options = refreshSpentToken(credentialId, () => {
-			invalidGrants += 1;
-		});
-		stallLease(credentialId);
-		for (const { peer } of opened) {
-			expect(await settle(peer.oauth.refreshStored(PROVIDER, options))).toContain("stalled refresher");
-		}
-		expect(invalidGrants).toBe(2);
-
-		// Every process retries while that refresher still saves; let each retry re-read the row twice first.
-		const rereads = Promise.withResolvers<void>();
-		let reads = 0;
-		for (const { peerStore } of opened) {
-			const list = peerStore.listAuthCredentials.bind(peerStore);
-			vi.spyOn(peerStore, "listAuthCredentials").mockImplementation(listed => {
-				reads += 1;
-				if (reads >= 8) rereads.resolve();
-				return list(listed);
-			});
-		}
-		const retries = opened.flatMap(({ peer }) => [0, 1].map(() => peer.oauth.refreshStored(PROVIDER, options)));
-		await rereads.promise;
-		expect(invalidGrants).toBe(2);
-		store.updateAuthCredential(credentialId, fresh("access-1", "refresh-1"));
-		for (const retry of await Promise.all(retries)) {
-			expect(retry).toMatchObject({ credential: { access: "access-1" }, refreshed: false });
-		}
-		expect(invalidGrants).toBe(2);
-		expect(events).toHaveLength(0);
-	});
-
-	test("a 401 recovery that joins another request's refresh does not get back the token it was refused", async () => {
-		const { exchanges } = await singleUseLogin();
-		const resolver = authStorage.keys.resolver(PROVIDER, { sessionId: "shared" });
-		expect(await resolver(FIRST_TRY)).toMatchObject({ apiKey: "access-0" });
-		const { peer } = await openPeer();
-		// Another process's 401 rotates access-0 to access-1, and a later request here sends access-1.
-		await recover401(peer, "peer-session");
-		await authStorage.credentials.reload();
-		expect(await resolver(FIRST_TRY)).toMatchObject({ apiKey: "access-1" });
-
-		// Both fail at once: the one that sent access-0 adopts access-1; the one that sent
-		// access-1 must not get access-1 back from that refresh.
-		const [, current] = await Promise.all([resolver(retry401("access-0")), resolver(retry401("access-1"))]);
-		expect(current).toMatchObject({ apiKey: "access-2" });
-		expect(exchanges()).toBe(2);
-	});
-
-	test("persists refreshed token and compacts row when auth_credentials.data has non-compact JSON", async () => {
-		if (!authStorage || !store || !tempDir) throw new Error("test setup failed");
-		const provider = "unit-oauth-noncompact-json";
-		const dbPath = path.join(tempDir, "agent.db");
-		const expiredAt = Date.now() - 60_000;
-		const spacedJson = `{"expires": ${expiredAt}, "access": "access-0", "refresh": "refresh-0", "type": "oauth"}`;
-
-		const rawDb = new Database(dbPath);
-		let credentialId: number;
-		try {
-			const inserted = rawDb
-				.prepare(
-					"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
-				)
-				.get(provider, spacedJson) as { id: number };
-			credentialId = inserted.id;
-		} finally {
-			rawDb.close();
-		}
-
-		const result = await authStorage.oauth.refreshStored(provider, {
-			credentialId,
-			credentialFromRow: row => row,
-			forceRefresh: true,
-			refreshTimeoutMs: 2_000,
-			refresh: async current => ({
-				...current,
-				access: "access-1",
-				refresh: "refresh-1",
-				expires: Date.now() + 3_600_000,
-			}),
-		});
-
-		expect(result).toMatchObject({
-			refreshed: true,
-			removed: false,
-			credential: { access: "access-1", refresh: "refresh-1" },
-		});
-
-		// Stored JSON should now be canonical compact JSON.
-		const verifyDb = new Database(dbPath, { readonly: true });
-		try {
-			const row = verifyDb.prepare("SELECT data FROM auth_credentials WHERE id = ?").get(credentialId) as {
-				data: string;
-			};
-			expect(row.data).toBe(JSON.stringify(JSON.parse(row.data)));
-			expect(JSON.parse(row.data)).toMatchObject({ access: "access-1", refresh: "refresh-1" });
-		} finally {
-			verifyDb.close();
-		}
-	});
-
-	test("matches non-compact row with different key order and rejects when peer rewrites it", () => {
-		if (!store || !tempDir) throw new Error("test setup failed");
-		const provider = "unit-oauth-noncompact-key-order";
-		const dbPath = path.join(tempDir, "agent.db");
-		const expiredAt = Date.now() - 60_000;
-		const spacedReorderedJson = `{"expires": ${expiredAt}, "refresh": "refresh-0", "access": "access-0"}`;
-		const canonicalExpected = JSON.stringify({ access: "access-0", refresh: "refresh-0", expires: expiredAt });
-
-		const rawDb = new Database(dbPath);
-		let idMatch: number;
-		let idRewritten: number;
-		try {
-			idMatch = (
-				rawDb
-					.prepare(
-						"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
-					)
-					.get(provider, spacedReorderedJson) as { id: number }
-			).id;
-			idRewritten = (
-				rawDb
-					.prepare(
-						"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
-					)
-					.get(provider, spacedReorderedJson) as { id: number }
-			).id;
-			// Simulate a peer rewriting the non-compact row with a newer token before CAS runs.
-			rawDb
-				.prepare("UPDATE auth_credentials SET data = ? WHERE id = ?")
-				.run(
-					`{"expires": ${expiredAt + 600_000}, "refresh": "refresh-peer", "access": "access-peer"}`,
-					idRewritten,
-				);
-		} finally {
-			rawDb.close();
-		}
-
-		// Different key order + spacing still matches semantically via Bun.deepEquals.
-		expect(
-			store.tryUpdateAuthCredentialIfMatches?.(idMatch, canonicalExpected, {
-				type: "oauth",
-				access: "access-1",
-				refresh: "refresh-1",
-				expires: expiredAt + 3_600_000,
-			}),
-		).toBe(true);
-		// A peer rewrite with different content must still fail CAS and keep the peer's token.
-		expect(
-			store.tryUpdateAuthCredentialIfMatches?.(idRewritten, canonicalExpected, {
-				type: "oauth",
-				access: "stale-overwrite",
-				refresh: "stale-refresh",
-				expires: expiredAt + 1_000,
-			}),
-		).toBe(false);
-
-		const rows = store.listAuthCredentials(provider);
-		expect(rows.find(row => row.id === idMatch)?.credential).toMatchObject({ access: "access-1" });
-		expect(rows.find(row => row.id === idRewritten)?.credential).toMatchObject({ access: "access-peer" });
-	});
-
-	test("disables a definitively dead credential when auth_credentials.data has non-compact JSON", async () => {
-		if (!authStorage || !store || !tempDir) throw new Error("test setup failed");
-		const provider = "unit-oauth-noncompact-disable";
-		const dbPath = path.join(tempDir, "agent.db");
-		const spacedJson = `{"access": "access-dead", "refresh": "refresh-dead", "expires": ${Date.now() - 60_000}}`;
-
-		const rawDb = new Database(dbPath);
-		let credentialId: number;
-		try {
-			const inserted = rawDb
-				.prepare(
-					"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
-				)
-				.get(provider, spacedJson) as { id: number };
-			credentialId = inserted.id;
-		} finally {
-			rawDb.close();
-		}
-
-		const result = await authStorage.oauth.refreshStored(provider, {
-			credentialId,
-			credentialFromRow: row => row,
-			forceRefresh: true,
-			refresh: async () => {
-				throw new Error('HTTP 400 {"error":"invalid_grant"}');
-			},
-			isDefinitiveFailure: error => error instanceof Error && error.message.includes("invalid_grant"),
-			disabledCause: () => "oauth refresh failed: invalid_grant",
-		});
-
-		expect(result).toEqual({ credential: undefined, refreshed: false, removed: true });
-		expect(store.listAuthCredentials(provider)).toEqual([]);
-		expect(events).toHaveLength(1);
-	});
-
 	test("persists refreshed token when credentialFromRow returns a transformed credential", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 		const provider = "unit-oauth-transformed-row";
@@ -1104,6 +798,327 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(store.listAuthCredentials(provider)[0]?.credential).toMatchObject({
 			access: "access-1",
 			refresh: "refresh-1",
+		});
+	});
+
+	describe("sharing the database file with peers and child processes", () => {
+		// Peer stores, child processes and raw connections open the same file, so these tests keep the store there.
+		beforeEach(async () => {
+			store.close();
+			await openMain(path.join(tempDir, "agent.db"));
+		});
+
+		test("a forced or provider-401 refresh adopts a row another process rotated instead of exchanging", async () => {
+			const { exchanges, credentialId } = await singleUseLogin();
+			const { peer } = await openPeer();
+			// The peer's own 401 rotates the row, which revokes access-0 everywhere.
+			expect(await recover401(peer, "peer-session")).toMatchObject({ accessToken: "access-1" });
+			// This process still holds access-0 / refresh-0 in memory: a forced refresh adopts the rotated row.
+			const forced = await authStorage.oauth.refresh(credentialId);
+			expect(forced.credential).toMatchObject({ type: "oauth", access: "access-1" });
+			// Its own in-flight request then fails with a 401 on access-0: adopt access-1 rather than exchange.
+			expect(await recover401(authStorage, "own-session")).toMatchObject({ accessToken: "access-1" });
+			expect(exchanges()).toBe(1);
+			expect(events).toHaveLength(0);
+		});
+
+		test.skipIf(process.platform === "win32")("SIGTERM waits for a rotated token to reach SQLite", async () => {
+			const release = path.join(tempDir, "release-response");
+			const child = spawnFixture("oauth-sigterm-child.ts", release);
+			try {
+				const first = await Promise.race([
+					child.stdout.getReader().read(),
+					child.exited.then(() => {
+						throw new Error("OAuth child exited before the provider rotated its token");
+					}),
+				]);
+				expect(new TextDecoder().decode(first.value)).toContain("rotated");
+				child.kill("SIGTERM");
+				await Bun.write(release, "complete");
+				expect(await child.exited).toBe(143);
+				expect(stored("anthropic")).toMatchObject({ type: "oauth", access: "new", refresh: "new-refresh" });
+			} finally {
+				if (child.exitCode === null) child.kill();
+				await child.exited;
+			}
+		});
+
+		for (const stage of ["during-pass", "after-pass"] as const) {
+			test.skipIf(process.platform === "win32")(
+				`a refresh that starts once exit has begun never leaves a spent token (${stage})`,
+				async () => {
+					const marker = path.join(tempDir, "exchanged");
+					await seedAs("anthropic", oauth("old", "old-refresh", 0));
+					// `during-pass`: the refresh starts in another owner's cleanup; `after-pass`: just before the real exit.
+					const child = spawnFixture("oauth-refresh-during-exit-child.ts", marker, stage);
+					try {
+						expect(await child.exited).toBe(0);
+						// Nothing was left to save, so the quit printed no wait line.
+						expect(await new Response(child.stderr).text()).not.toContain("Waiting for the login refresh");
+						expect(await Bun.file(`${marker}.started`).exists()).toBe(true);
+						// Either no exchange started, or the token it got was saved before exit.
+						const exchanged = await Bun.file(marker).exists();
+						expect(stored("anthropic")).toMatchObject(
+							exchanged ? { access: "new", refresh: "new-refresh" } : { access: "old", refresh: "old-refresh" },
+						);
+					} finally {
+						if (child.exitCode === null) child.kill();
+						await child.exited;
+					}
+				},
+				30_000,
+			);
+		}
+
+		test.each(Object.entries(takeovers))("%s", async (_name, takeover) => {
+			const credentialId = await seedLogin();
+			const { peer, peerStore } = await openPeer();
+			const { peer: later } = await openPeer();
+			stallLease(credentialId);
+			await takeover(peer, peerStore, credentialId);
+			expect(leaseHolder(credentialId)).toBe("stalled-peer");
+			expect(await refreshSpent(later, credentialId)).toContain("stalled refresher");
+			expect(stored()).toMatchObject({ refresh: "refresh-0" });
+		});
+
+		test("saves an exchanged token when a peer holds the lease handed back to the stalled refresher", async () => {
+			const credentialId = await seedLogin();
+			const { peer, peerStore } = await openPeer();
+			const save = store.tryUpdateAuthCredentialIfMatches.bind(store);
+			// The lease the third refresher gives back once its own exchange is rejected.
+			let thirdHandsBackTo: { owner: string; expiresAtMs: number } | undefined;
+			vi.spyOn(store, "tryUpdateAuthCredentialIfMatches").mockImplementation((...args) => {
+				const saved = save(...args);
+				if (!saved && thirdHandsBackTo) {
+					peerStore.handBackCredentialRefreshLease(credentialId, "third", thirdHandsBackTo);
+					thirdHandsBackTo = undefined;
+				}
+				return saved;
+			});
+
+			const result = await authStorage.oauth.refreshStored(PROVIDER, {
+				credentialId,
+				...FORCED,
+				refresh: async current => {
+					// This exchange stalls past its lease. A peer takes it over, has the spent refresh-0 rejected
+					// and hands the lease back; a third refresher holds it when this exchange's save lands.
+					const holder = peerStore.getCredentialRefreshLeaseHolder(credentialId);
+					if (!holder) throw new Error("the refreshing process holds no lease");
+					expect(peerStore.renewCredentialRefreshLease(credentialId, holder.owner, Date.now() - 1_000)).toBe(true);
+					expect(await refreshSpent(peer, credentialId)).toContain("stalled refresher");
+					thirdHandsBackTo = peerStore.getCredentialRefreshLeaseHolder(credentialId);
+					expect(thirdHandsBackTo?.owner).toBe(holder.owner);
+					expect(peerStore.tryAcquireCredentialRefreshLease(credentialId, "third", Date.now() + 15_000)).toBe(
+						true,
+					);
+					return rotate(current, "access-1", "refresh-1");
+				},
+				isDefinitiveFailure: () => false,
+			});
+
+			expect(result).toMatchObject({ refreshed: true, credential: { access: "access-1" } });
+			expect(stored()).toMatchObject({ type: "oauth", access: "access-1", refresh: "refresh-1" });
+			expect(events).toHaveLength(0);
+		});
+
+		test("waits for a stalled refresher's save instead of replaying the refresh token it spent", async () => {
+			const credentialId = await seedLogin();
+			const opened = await Promise.all([openPeer(), openPeer()]);
+			let invalidGrants = 0;
+			const options = refreshSpentToken(credentialId, () => {
+				invalidGrants += 1;
+			});
+			stallLease(credentialId);
+			for (const { peer } of opened) {
+				expect(await settle(peer.oauth.refreshStored(PROVIDER, options))).toContain("stalled refresher");
+			}
+			expect(invalidGrants).toBe(2);
+
+			// Every process retries while that refresher still saves; let each retry re-read the row twice first.
+			const rereads = Promise.withResolvers<void>();
+			let reads = 0;
+			for (const { peerStore } of opened) {
+				const list = peerStore.listAuthCredentials.bind(peerStore);
+				vi.spyOn(peerStore, "listAuthCredentials").mockImplementation(listed => {
+					reads += 1;
+					if (reads >= 8) rereads.resolve();
+					return list(listed);
+				});
+			}
+			const retries = opened.flatMap(({ peer }) => [0, 1].map(() => peer.oauth.refreshStored(PROVIDER, options)));
+			await rereads.promise;
+			expect(invalidGrants).toBe(2);
+			store.updateAuthCredential(credentialId, fresh("access-1", "refresh-1"));
+			for (const retry of await Promise.all(retries)) {
+				expect(retry).toMatchObject({ credential: { access: "access-1" }, refreshed: false });
+			}
+			expect(invalidGrants).toBe(2);
+			expect(events).toHaveLength(0);
+		});
+
+		test("a 401 recovery that joins another request's refresh does not get back the token it was refused", async () => {
+			const { exchanges } = await singleUseLogin();
+			const resolver = authStorage.keys.resolver(PROVIDER, { sessionId: "shared" });
+			expect(await resolver(FIRST_TRY)).toMatchObject({ apiKey: "access-0" });
+			const { peer } = await openPeer();
+			// Another process's 401 rotates access-0 to access-1, and a later request here sends access-1.
+			await recover401(peer, "peer-session");
+			await authStorage.credentials.reload();
+			expect(await resolver(FIRST_TRY)).toMatchObject({ apiKey: "access-1" });
+
+			// Both fail at once: the one that sent access-0 adopts access-1; the one that sent
+			// access-1 must not get access-1 back from that refresh.
+			const [, current] = await Promise.all([resolver(retry401("access-0")), resolver(retry401("access-1"))]);
+			expect(current).toMatchObject({ apiKey: "access-2" });
+			expect(exchanges()).toBe(2);
+		});
+
+		test("persists refreshed token and compacts row when auth_credentials.data has non-compact JSON", async () => {
+			if (!authStorage || !store || !tempDir) throw new Error("test setup failed");
+			const provider = "unit-oauth-noncompact-json";
+			const dbPath = path.join(tempDir, "agent.db");
+			const expiredAt = Date.now() - 60_000;
+			const spacedJson = `{"expires": ${expiredAt}, "access": "access-0", "refresh": "refresh-0", "type": "oauth"}`;
+
+			const rawDb = new Database(dbPath);
+			let credentialId: number;
+			try {
+				const inserted = rawDb
+					.prepare(
+						"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
+					)
+					.get(provider, spacedJson) as { id: number };
+				credentialId = inserted.id;
+			} finally {
+				rawDb.close();
+			}
+
+			const result = await authStorage.oauth.refreshStored(provider, {
+				credentialId,
+				credentialFromRow: row => row,
+				forceRefresh: true,
+				refreshTimeoutMs: 2_000,
+				refresh: async current => ({
+					...current,
+					access: "access-1",
+					refresh: "refresh-1",
+					expires: Date.now() + 3_600_000,
+				}),
+			});
+
+			expect(result).toMatchObject({
+				refreshed: true,
+				removed: false,
+				credential: { access: "access-1", refresh: "refresh-1" },
+			});
+
+			// Stored JSON should now be canonical compact JSON.
+			const verifyDb = new Database(dbPath, { readonly: true });
+			try {
+				const row = verifyDb.prepare("SELECT data FROM auth_credentials WHERE id = ?").get(credentialId) as {
+					data: string;
+				};
+				expect(row.data).toBe(JSON.stringify(JSON.parse(row.data)));
+				expect(JSON.parse(row.data)).toMatchObject({ access: "access-1", refresh: "refresh-1" });
+			} finally {
+				verifyDb.close();
+			}
+		});
+
+		test("matches non-compact row with different key order and rejects when peer rewrites it", () => {
+			if (!store || !tempDir) throw new Error("test setup failed");
+			const provider = "unit-oauth-noncompact-key-order";
+			const dbPath = path.join(tempDir, "agent.db");
+			const expiredAt = Date.now() - 60_000;
+			const spacedReorderedJson = `{"expires": ${expiredAt}, "refresh": "refresh-0", "access": "access-0"}`;
+			const canonicalExpected = JSON.stringify({ access: "access-0", refresh: "refresh-0", expires: expiredAt });
+
+			const rawDb = new Database(dbPath);
+			let idMatch: number;
+			let idRewritten: number;
+			try {
+				idMatch = (
+					rawDb
+						.prepare(
+							"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
+						)
+						.get(provider, spacedReorderedJson) as { id: number }
+				).id;
+				idRewritten = (
+					rawDb
+						.prepare(
+							"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
+						)
+						.get(provider, spacedReorderedJson) as { id: number }
+				).id;
+				// Simulate a peer rewriting the non-compact row with a newer token before CAS runs.
+				rawDb
+					.prepare("UPDATE auth_credentials SET data = ? WHERE id = ?")
+					.run(
+						`{"expires": ${expiredAt + 600_000}, "refresh": "refresh-peer", "access": "access-peer"}`,
+						idRewritten,
+					);
+			} finally {
+				rawDb.close();
+			}
+
+			// Different key order + spacing still matches semantically via Bun.deepEquals.
+			expect(
+				store.tryUpdateAuthCredentialIfMatches?.(idMatch, canonicalExpected, {
+					type: "oauth",
+					access: "access-1",
+					refresh: "refresh-1",
+					expires: expiredAt + 3_600_000,
+				}),
+			).toBe(true);
+			// A peer rewrite with different content must still fail CAS and keep the peer's token.
+			expect(
+				store.tryUpdateAuthCredentialIfMatches?.(idRewritten, canonicalExpected, {
+					type: "oauth",
+					access: "stale-overwrite",
+					refresh: "stale-refresh",
+					expires: expiredAt + 1_000,
+				}),
+			).toBe(false);
+
+			const rows = store.listAuthCredentials(provider);
+			expect(rows.find(row => row.id === idMatch)?.credential).toMatchObject({ access: "access-1" });
+			expect(rows.find(row => row.id === idRewritten)?.credential).toMatchObject({ access: "access-peer" });
+		});
+
+		test("disables a definitively dead credential when auth_credentials.data has non-compact JSON", async () => {
+			if (!authStorage || !store || !tempDir) throw new Error("test setup failed");
+			const provider = "unit-oauth-noncompact-disable";
+			const dbPath = path.join(tempDir, "agent.db");
+			const spacedJson = `{"access": "access-dead", "refresh": "refresh-dead", "expires": ${Date.now() - 60_000}}`;
+
+			const rawDb = new Database(dbPath);
+			let credentialId: number;
+			try {
+				const inserted = rawDb
+					.prepare(
+						"INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, 'oauth', ?) RETURNING id",
+					)
+					.get(provider, spacedJson) as { id: number };
+				credentialId = inserted.id;
+			} finally {
+				rawDb.close();
+			}
+
+			const result = await authStorage.oauth.refreshStored(provider, {
+				credentialId,
+				credentialFromRow: row => row,
+				forceRefresh: true,
+				refresh: async () => {
+					throw new Error('HTTP 400 {"error":"invalid_grant"}');
+				},
+				isDefinitiveFailure: error => error instanceof Error && error.message.includes("invalid_grant"),
+				disabledCause: () => "oauth refresh failed: invalid_grant",
+			});
+
+			expect(result).toEqual({ credential: undefined, refreshed: false, removed: true });
+			expect(store.listAuthCredentials(provider)).toEqual([]);
+			expect(events).toHaveLength(1);
 		});
 	});
 });

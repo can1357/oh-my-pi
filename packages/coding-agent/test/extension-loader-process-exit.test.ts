@@ -139,7 +139,6 @@ try {
 
 	it("exits cleanly on Ctrl+D while deferred extension loading guards process.exit", async () => {
 		const { exitCode, stdout, stderr } = await runProbe(`
-import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -154,8 +153,8 @@ import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 const dir = TempDir.createSync("omp-deferred-quit-");
 await Settings.init({ inMemory: true, cwd: dir.path() });
 initTheme();
-const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
-const registry = new ModelRegistry(auth);
+const auth = await AuthStorage.create(":memory:");
+const registry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 const model = registry.find("anthropic", "claude-sonnet-4-5");
 if (!model) throw new Error("expected bundled model");
 const session = new AgentSession({

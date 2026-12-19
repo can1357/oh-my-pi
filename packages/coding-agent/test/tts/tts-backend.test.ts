@@ -42,7 +42,7 @@ const pinned = (role: string, chain: string[] = []) =>
 	Settings.isolated({ modelRoles: { speech: role }, "retry.fallbackChains": { speech: chain } });
 
 function registry(settings: Settings, modelsPath = path.join(tempDir, "models.yml")): ModelRegistry {
-	return new ModelRegistry(authStorage, modelsPath, { settings });
+	return new ModelRegistry(authStorage, modelsPath, { settings, cacheDbPath: ":memory:" });
 }
 
 /** Run the tts tool; `bodies` collects each JSON request body sent through `respond`. */

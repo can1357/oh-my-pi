@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
-import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -153,7 +152,7 @@ describe("outer startup collaboration gate", () => {
 			return testSession.session;
 		});
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-		const authStorage = await AuthStorage.create(path.join(testSession.tempDir, "startup-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		beginStartupComposer({
 			driver: memoryTerminal({ columns: 80, rows: 24 }).options,
 			version: "test",

@@ -8,7 +8,7 @@ import { parseSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search/query";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const catalogAuthStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(catalogAuthStorage);
+const modelRegistry = new ModelRegistry(catalogAuthStorage, undefined, { cacheDbPath: ":memory:" });
 const ollamaModel = modelRegistry.find("web", "ollama")!;
 
 afterAll(() => {

@@ -258,7 +258,7 @@ describe("collab host guest asks", () => {
 		async transition => {
 			const auth = await AuthStorage.create(":memory:");
 			auth.keys.setRuntime("anthropic", "test-key");
-			const models = new ModelRegistry(auth);
+			const models = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 			const manager = SessionManager.create(tmp, tmp);
 			manager.appendMessage({ role: "user", content: "Retained", timestamp: 1 });
 			const abandoned = manager.appendMessage({ role: "user", content: "Abandoned", timestamp: 2 });

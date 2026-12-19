@@ -80,7 +80,7 @@ describe("provider hard-timeout wiring", () => {
 	it("hands Anthropic's fetch a composed signal, with or without a caller signal", async () => {
 		const storage = authStorage();
 		storage.keys.setRuntime("anthropic", "sk-test");
-		const modelRegistry = new ModelRegistry(storage);
+		const modelRegistry = new ModelRegistry(storage, undefined, { cacheDbPath: ":memory:" });
 		const context = {
 			authStorage: storage,
 			modelRegistry,
@@ -150,7 +150,7 @@ describe("executeSearch abort propagation", () => {
 		cfgRetryFallbackChains.set(config, { web: providers.slice(1).map(candidate => `web/${candidate.id}`) });
 		if (timeoutSeconds !== undefined) cfgProvidersWebSearchTimeoutSeconds.set(config, timeoutSeconds);
 		const storage = authStorage();
-		const modelRegistry = new ModelRegistry(storage, undefined, { settings: config });
+		const modelRegistry = new ModelRegistry(storage, undefined, { settings: config, cacheDbPath: ":memory:" });
 		const getProvider = vi.spyOn(provider, "getSearchProvider").mockImplementation(async id => {
 			const match = providers.find(candidate => candidate.id === id);
 			if (!match) throw new Error(`Unexpected provider: ${id}`);

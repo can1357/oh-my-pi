@@ -1,7 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -28,7 +25,6 @@ const model = modelFixture({
 });
 
 describe("OpenCode Zen free-tier client gate (#12306)", () => {
-	let dir: string;
 	let store: SqliteAuthCredentialStore;
 	let storage: AuthStorage;
 	let previousKey: string | undefined;
@@ -36,8 +32,7 @@ describe("OpenCode Zen free-tier client gate (#12306)", () => {
 	beforeEach(async () => {
 		previousKey = process.env.OPENCODE_API_KEY;
 		delete process.env.OPENCODE_API_KEY;
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-zen-free-tier-"));
-		store = await SqliteAuthCredentialStore.open(path.join(dir, "auth.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
 		await storage.credentials.set(
 			"opencode-zen",
@@ -45,11 +40,10 @@ describe("OpenCode Zen free-tier client gate (#12306)", () => {
 		);
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		if (previousKey === undefined) delete process.env.OPENCODE_API_KEY;
 		else process.env.OPENCODE_API_KEY = previousKey;
 		storage.close();
-		await fs.rm(dir, { recursive: true, force: true });
 	});
 
 	async function turn(authorizations: string[]): Promise<AssistantMessage> {

@@ -227,12 +227,17 @@ describe("task spawn routing", () => {
 		const { session, settle } = await setup();
 		const auth = createInMemoryAuthStorage();
 		try {
-			const deps = createAgentsHubDeps(session.cwd, session.settings, new ModelRegistry(auth), () => ({
-				explicit: [],
-				configured: [],
-				configuredLevel: "user",
-				mode: "explicit-only",
-			}));
+			const deps = createAgentsHubDeps(
+				session.cwd,
+				session.settings,
+				new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }),
+				() => ({
+					explicit: [],
+					configured: [],
+					configuredLevel: "user",
+					mode: "explicit-only",
+				}),
+			);
 			cfgTaskAgentModelOverrides.override(session.settings, { task: "anthropic/claude-opus-5" });
 			await settle("Old");
 			deps.setAgentOverride("model", "task", "anthropic/claude-opus-5-5");

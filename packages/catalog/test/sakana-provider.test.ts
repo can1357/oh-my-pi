@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
@@ -8,7 +7,8 @@ import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER, PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { sakanaModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { listFetch, restoreEnvAfterEach, spec, withTempDir } from "./helpers/ucatalog2";
+import { listFetch, restoreEnvAfterEach, spec } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 restoreEnvAfterEach("SAKANA_API_KEY", "FUGU_API_KEY", "SAKANA_BASE_URL", "FUGU_BASE_URL");
 
@@ -79,25 +79,24 @@ describe("Sakana AI provider support", () => {
 			reasoning: true,
 			contextWindow: 272_000,
 		});
-		await withTempDir(async dir => {
-			const cacheDbPath = path.join(dir, "models.db");
-			const seedCache = {
-				providerId: "sakana",
-				staticModels: [stale],
-				fetchDynamicModels: async () => [stale],
-				cacheDbPath,
-			};
-			await resolveProviderModels({ ...seedCache, dynamicModelsAuthoritative: true }, "online");
+		using _cache = retainModelCacheConnection(":memory:");
+		const cacheDbPath = ":memory:";
+		const seedCache = {
+			providerId: "sakana",
+			staticModels: [stale],
+			fetchDynamicModels: async () => [stale],
+			cacheDbPath,
+		};
+		await resolveProviderModels({ ...seedCache, dynamicModelsAuthoritative: true }, "online");
 
-			const unavailable = sakanaModelManagerOptions({
-				apiKey: "k",
-				fetch: async () => new Response(null, { status: 503 }),
-			});
-			const offline = await resolveProviderModels(
-				{ ...unavailable, staticModels: [{ ...stale, contextWindow: 1_000_000 }], cacheDbPath },
-				"offline",
-			);
-			expect(offline.models.find(model => model.id === "fugu")?.contextWindow).toBe(1_000_000);
+		const unavailable = sakanaModelManagerOptions({
+			apiKey: "k",
+			fetch: async () => new Response(null, { status: 503 }),
 		});
+		const offline = await resolveProviderModels(
+			{ ...unavailable, staticModels: [{ ...stale, contextWindow: 1_000_000 }], cacheDbPath },
+			"offline",
+		);
+		expect(offline.models.find(model => model.id === "fugu")?.contextWindow).toBe(1_000_000);
 	});
 });

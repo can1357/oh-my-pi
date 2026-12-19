@@ -47,7 +47,7 @@ function createRuntime(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		autoTitle: true,
 	});
 	if (topic !== null) {

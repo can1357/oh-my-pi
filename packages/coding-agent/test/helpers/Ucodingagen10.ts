@@ -20,7 +20,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { __resetDirsFromEnvForTests, setAgentDir, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -302,6 +302,10 @@ export async function openMockSession(dir: TempDir, authStorage: AuthStorage, op
 		cwd: dir.path(),
 		agentDir: dir.path(),
 		authStorage,
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml"), {
+			settings: options.settings,
+			cacheDbPath: ":memory:",
+		}),
 		model: muse,
 		toolNames: [],
 		disableExtensionDiscovery: true,

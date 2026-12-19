@@ -239,7 +239,7 @@ describe("buildSessionOptions --models scope selection", () => {
 		await tempDir.remove();
 	});
 
-	const registry = () => new ModelRegistry(authStorage, tempDir.join("models.yml"));
+	const registry = () => new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 	const anthropic = (id: string) => getBundledModel("anthropic", id);
 
 	/** `--models` resolved against `available` (empty when the scope resolved nothing), then session options built. */

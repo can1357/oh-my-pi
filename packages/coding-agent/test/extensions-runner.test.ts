@@ -218,8 +218,8 @@ describe("ExtensionRunner", () => {
 
 	beforeAll(async () => {
 		sharedTempDir = TempDir.createSync("pi-runner-shared-");
-		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

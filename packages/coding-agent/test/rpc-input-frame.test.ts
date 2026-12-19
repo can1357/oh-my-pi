@@ -335,7 +335,7 @@ describe("RpcInputDispatcher", () => {
 			}),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		});
 		// Gate normalizeModelContextImages so admission spans time, like a slow vision-model description call.
 		const normalizeStarted = Promise.withResolvers<void>();

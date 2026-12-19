@@ -148,7 +148,9 @@ describe("AgentSession memory backend lifecycle", () => {
 			}),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+				cacheDbPath: ":memory:",
+			}),
 			memoryAgentDir: tempDir.path(),
 			memoryTaskDepth: 0,
 			createMemoryTools,

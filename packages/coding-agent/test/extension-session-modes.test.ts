@@ -37,7 +37,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 
 	beforeAll(() => {
 		initTheme();
-		registry = new ModelRegistry(createInMemoryAuthStorage());
+		registry = new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" });
 		registry.authStorage.keys.setRuntime("openai", "test-key");
 	});
 	beforeEach(() => {

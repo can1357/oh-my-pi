@@ -6,7 +6,7 @@ import { buildRequestBody, searchTavily } from "@oh-my-pi/pi-coding-agent/web/se
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const catalogAuthStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(catalogAuthStorage);
+const modelRegistry = new ModelRegistry(catalogAuthStorage, undefined, { cacheDbPath: ":memory:" });
 const tavilyModel = modelRegistry.find("web", "tavily")!;
 
 afterAll(() => {

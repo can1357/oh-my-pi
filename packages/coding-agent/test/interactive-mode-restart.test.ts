@@ -32,7 +32,7 @@ describe("InteractiveMode restart", () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("omp-restart-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		originalProjectDir = getProjectDir();
 		sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "persona sessions"));
 	});
@@ -59,7 +59,7 @@ describe("InteractiveMode restart", () => {
 
 	/** Restart with `argv` and parse the replacement command's arguments after its launcher. */
 	async function restart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
 		// The agent holds the journal's history, as a resumed session does: /move announces only moves of non-empty sessions.

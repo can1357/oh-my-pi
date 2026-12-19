@@ -33,7 +33,7 @@ export function recordingFetch(respond: (url: URL, init?: RequestInit) => unknow
 
 /** Search params for a bundled `web/<provider>` model resolved through `authStorage`. */
 export function webSearchParams(provider: string, authStorage: AuthStorage, query: string, sessionId: string) {
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const model = modelRegistry.find("web", provider);
 	if (!model) throw new Error(`Expected bundled web/${provider} model`);
 	return { query, authStorage, model, modelRegistry, systemPrompt: `${provider} test prompt`, sessionId } as const;

@@ -168,7 +168,9 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+				cacheDbPath: ":memory:",
+			}),
 			settings,
 			sessionManager: SessionManager.inMemory(),
 			rules: [],

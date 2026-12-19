@@ -1,9 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as http2 from "node:http2";
 import * as net from "node:net";
-import * as os from "node:os";
-import * as path from "node:path";
 import { buildModel } from "../src/build";
 import { collapseBuiltVariants, getVariantAliasSources, resolveVariantSelector } from "../src/compat/collapse";
 // Import from source, not the package specifier: the workspace `node_modules`
@@ -31,6 +28,7 @@ import {
 } from "../src/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "../src/discovery/protobuf";
 import { Effort } from "../src/effort";
+import { retainModelCacheConnection } from "../src/model-cache";
 import { resolveProviderModels } from "../src/model-manager";
 import { calculateUncachedInputCost, getModelPricingStatus } from "../src/models";
 import { cursorModelManagerOptions } from "../src/provider-models/special";
@@ -113,11 +111,9 @@ const richVariant = (
 	});
 
 const stops: (() => void)[] = [];
-const tempDirs: string[] = [];
 
-afterEach(async () => {
+afterEach(() => {
 	for (const stop of stops.splice(0)) stop();
-	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
 
 type Route = Uint8Array | number;
@@ -148,12 +144,6 @@ const discoverUsable = (rows: UsableRow[]) => discover({ [USABLE]: usableBody(ro
 async function discoverAvailable(models: AvailableModelsResponse_ModelDetails[]): Promise<Map<string, CursorSpec>> {
 	const specs = await discover({ [AVAILABLE]: availableBody(models) });
 	return new Map((specs ?? []).map(spec => [spec.id, spec]));
-}
-
-async function createTempCachePath(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-cache-"));
-	tempDirs.push(dir);
-	return path.join(dir, "models.db");
 }
 
 function requireTcpPort(address: string | net.AddressInfo | null): number {
@@ -522,7 +512,8 @@ describe("fetchCursorUsableModels", () => {
 	});
 
 	it("ignores Cursor cache rows written before 1M context windows were persisted", async () => {
-		const cacheDbPath = await createTempCachePath();
+		using _cache = retainModelCacheConnection(":memory:");
+		const cacheDbPath = ":memory:";
 		const staleSpec = modelSpec("claude-opus-4-8-high-fast", "cursor-agent", "cursor", {
 			contextWindow: 200_000,
 			cursorMaxMode: true,
@@ -728,7 +719,7 @@ describe("cursor rich discovery review regressions", () => {
 			const result = await resolveProviderModels(
 				{
 					...cursorModelManagerOptions({ apiKey: "t", baseUrl }),
-					cacheDbPath: await createTempCachePath(),
+					cacheDbPath: ":memory:",
 					staticModels: [],
 				},
 				"online",
@@ -751,7 +742,8 @@ describe("cursor rich discovery review regressions", () => {
 				}),
 			]),
 		};
-		const cacheDbPath = await createTempCachePath();
+		using _cache = retainModelCacheConnection(":memory:");
+		const cacheDbPath = ":memory:";
 		// One endpoint for every pass: the cache namespace is keyed on the base URL.
 		const { baseUrl } = serveRpc(routes);
 		const resolveIds = async (strategy: "online" | "offline", now: number) => {

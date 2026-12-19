@@ -159,7 +159,7 @@ describe("path-pasted image source path (#12244)", () => {
 			}),
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		});
 	}
 

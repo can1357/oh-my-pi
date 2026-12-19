@@ -339,7 +339,7 @@ describe("interactive collaboration startup", () => {
 		spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
 		const isTTY = process.stdin.isTTY;
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-		const authStorage = await AuthStorage.create(path.join(tmp, "startup-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
 			const parsed = parseArgs(rawArgs);

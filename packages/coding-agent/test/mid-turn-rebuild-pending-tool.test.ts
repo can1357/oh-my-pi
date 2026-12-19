@@ -223,7 +223,7 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 		settingsDir = TempDir.createSync("pi-rebuild-tool-once-settings-");
 		await Settings.init({ inMemory: true, cwd: settingsDir.path() });
 		authStorage = await AuthStorage.create(":memory:");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	beforeEach(() => {

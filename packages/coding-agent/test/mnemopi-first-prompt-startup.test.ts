@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
@@ -73,6 +74,7 @@ describe("Mnemopi startup and a session's first prompt", () => {
 					cwd: dir.path(),
 					agentDir: dir.path(),
 					authStorage: auth,
+					modelRegistry: new ModelRegistry(auth, dir.join("models.yml"), { settings, cacheDbPath: ":memory:" }),
 					model,
 					settings,
 					sessionManager: SessionManager.create(dir.path(), dir.join(name)),

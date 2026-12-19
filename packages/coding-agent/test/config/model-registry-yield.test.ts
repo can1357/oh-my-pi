@@ -41,9 +41,13 @@ describe("ModelRegistry sliced discovery merge", () => {
 		tempDirs.push(tempDir);
 		const modelsPath = path.join(tempDir.path(), "models.yml");
 		await Bun.write(modelsPath, MODELS_YML);
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
-		return new ModelRegistry(authStorage, modelsPath, { fetch: fetchBulkModels, settings: Settings.isolated({}) });
+		return new ModelRegistry(authStorage, modelsPath, {
+			fetch: fetchBulkModels,
+			settings: Settings.isolated({}),
+			cacheDbPath: ":memory:",
+		});
 	}
 
 	/**

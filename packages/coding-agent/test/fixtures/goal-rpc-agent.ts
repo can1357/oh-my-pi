@@ -38,9 +38,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // /goaltest-hook-turn: the next session_switch hook starts a turn with a triggerTurn message; that turn's model call
 // stalls until /goaltest-release-hook.
 const cwd = process.cwd();
-const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 const settings = await Settings.init({ inMemory: true, cwd });
 cfgGoalContinuationModes.set(settings, Bun.env.GOAL_RPC_CONTINUATION === "1" ? ["rpc"] : ["interactive"]);
 if (Bun.env.GOAL_RPC_MEMORY === "mnemopi") {

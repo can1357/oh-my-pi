@@ -166,7 +166,7 @@ describe("write tool batch flush under lsp.formatOnWrite", () => {
 		};
 		const context: AgentToolContext = {
 			sessionManager,
-			modelRegistry: new ModelRegistry(authStorage, path.join(root, ".models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(root, ".models.yml"), { cacheDbPath: ":memory:" }),
 			model: undefined,
 			isIdle: () => true,
 			hasQueuedMessages: () => false,
@@ -366,7 +366,9 @@ describe.skipIf(process.platform === "win32")("write tool shebang execute bits u
 		useModeCheckingLinter();
 		const first = await existingScript("first.py");
 		const last = await existingScript("last.py");
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 		const context: AgentToolContext = {
 			sessionManager,
 			modelRegistry,

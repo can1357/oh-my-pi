@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -19,7 +18,7 @@ import {
 import type { Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { type FetchImpl, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { mergePreviousSnapshotModels } from "../scripts/generate-models";
-import { modelSpec, withTempDir } from "./helpers/tcatalog2";
+import { modelSpec } from "./helpers/tcatalog2";
 
 const LIVE_FREE_MODEL_IDS = [
 	"deepseek-v4-flash-free",
@@ -134,77 +133,76 @@ describe("Shared models.dev catalog fallback", () => {
 	});
 
 	test("adds newly published models for a bundled provider and reuses the cached snapshot", async () => {
-		await withTempDir(async dir => {
-			const bundledModels = getBundledModels("zai");
-			const bundled = zaiBundled();
-			// Must stay un-bundled: models.dev publishing a model the bundled catalog does not carry yet.
-			const newId = "glm-experimental-probe";
-			expect(bundledModels.some(model => model.id === newId)).toBe(false);
-			let fetches = 0;
-			const modelsDev = {
-				...zaiFallback(),
-				fetch: async () => {
-					fetches++;
-					return {
-						zai: {
-							models: {
-								[newId]: rawModel(newId, {
-									name: "GLM Experimental Probe",
-									limit: { context: 1_000_000, output: 131_072 },
-									modalities: { input: ["text", "image"], output: ["text"] },
-								}),
-								[bundled.id]: rawModel(bundled.id, {
-									name: "Untrusted remote override",
-									tool_call: false,
-									reasoning: false,
-									limit: { context: 1, output: 1 },
-								}),
-							},
+		using _cache = retainModelCacheConnection(":memory:");
+		const bundledModels = getBundledModels("zai");
+		const bundled = zaiBundled();
+		// Must stay un-bundled: models.dev publishing a model the bundled catalog does not carry yet.
+		const newId = "glm-experimental-probe";
+		expect(bundledModels.some(model => model.id === newId)).toBe(false);
+		let fetches = 0;
+		const modelsDev = {
+			...zaiFallback(),
+			fetch: async () => {
+				fetches++;
+				return {
+					zai: {
+						models: {
+							[newId]: rawModel(newId, {
+								name: "GLM Experimental Probe",
+								limit: { context: 1_000_000, output: 131_072 },
+								modalities: { input: ["text", "image"], output: ["text"] },
+							}),
+							[bundled.id]: rawModel(bundled.id, {
+								name: "Untrusted remote override",
+								tool_call: false,
+								reasoning: false,
+								limit: { context: 1, output: 1 },
+							}),
 						},
-					};
-				},
-			};
-			const options = {
-				providerId: "zai" as const,
-				cacheDbPath: path.join(dir, "models.db"),
-				staticModels: bundledModels,
-				modelsDev,
-			};
+					},
+				};
+			},
+		};
+		const options = {
+			providerId: "zai" as const,
+			cacheDbPath: ":memory:",
+			staticModels: bundledModels,
+			modelsDev,
+		};
 
-			const online = await resolveProviderModels(options, "online");
-			expect(online).toMatchObject({ stale: false, source: "models.dev" });
-			expect(online.updatedAt).toBeNumber();
-			expect(online.models.find(model => model.id === bundled.id)).toMatchObject({
-				name: bundled.name,
-				contextWindow: bundled.contextWindow,
-				maxTokens: bundled.maxTokens,
-				reasoning: bundled.reasoning,
-				input: bundled.input,
-			});
-			expect(online.models.find(model => model.id === newId)).toMatchObject({
-				api: "anthropic-messages",
-				baseUrl: "https://api.z.ai/api/anthropic",
-				contextWindow: 1_000_000,
-				maxTokens: 131_072,
-				reasoning: true,
-				input: ["text", "image"],
-			});
-
-			const cached = await resolveProviderModels(options, "online-if-uncached");
-			expect(cached).toMatchObject({ stale: false, source: "cache", updatedAt: online.updatedAt });
-			expect(cached.models.some(model => model.id === newId)).toBe(true);
-
-			const unavailable = async () => {
-				throw new Error("models.dev unavailable");
-			};
-			const staleFallback = await resolveProviderModels(
-				{ ...options, now: () => Date.now() + 3 * 60 * 60 * 1000, modelsDev: { ...modelsDev, fetch: unavailable } },
-				"online",
-			);
-			expect(staleFallback).toMatchObject({ stale: true, source: "cache", updatedAt: online.updatedAt });
-			expect(staleFallback.models.some(model => model.id === newId)).toBe(true);
-			expect(fetches).toBe(1);
+		const online = await resolveProviderModels(options, "online");
+		expect(online).toMatchObject({ stale: false, source: "models.dev" });
+		expect(online.updatedAt).toBeNumber();
+		expect(online.models.find(model => model.id === bundled.id)).toMatchObject({
+			name: bundled.name,
+			contextWindow: bundled.contextWindow,
+			maxTokens: bundled.maxTokens,
+			reasoning: bundled.reasoning,
+			input: bundled.input,
 		});
+		expect(online.models.find(model => model.id === newId)).toMatchObject({
+			api: "anthropic-messages",
+			baseUrl: "https://api.z.ai/api/anthropic",
+			contextWindow: 1_000_000,
+			maxTokens: 131_072,
+			reasoning: true,
+			input: ["text", "image"],
+		});
+
+		const cached = await resolveProviderModels(options, "online-if-uncached");
+		expect(cached).toMatchObject({ stale: false, source: "cache", updatedAt: online.updatedAt });
+		expect(cached.models.some(model => model.id === newId)).toBe(true);
+
+		const unavailable = async () => {
+			throw new Error("models.dev unavailable");
+		};
+		const staleFallback = await resolveProviderModels(
+			{ ...options, now: () => Date.now() + 3 * 60 * 60 * 1000, modelsDev: { ...modelsDev, fetch: unavailable } },
+			"online",
+		);
+		expect(staleFallback).toMatchObject({ stale: true, source: "cache", updatedAt: online.updatedAt });
+		expect(staleFallback.models.some(model => model.id === newId)).toBe(true);
+		expect(fetches).toBe(1);
 	});
 
 	test.each([
@@ -213,173 +211,168 @@ describe("Shared models.dev catalog fallback", () => {
 	] as const)(
 		"filters %s generation-rejected rows before runtime resolution and caching",
 		async (providerId, invalidId, validId, npm) => {
-			await withTempDir(async dir => {
-				const fallback = modelsDevCatalogFallback(providerId);
-				if (!fallback) throw new Error(`${providerId} did not configure a models.dev fallback`);
-				const options = {
-					providerId,
-					cacheDbPath: path.join(dir, "models.db"),
-					staticModels: [],
-					modelsDev: {
-						...fallback,
-						fetch: async () => ({
-							[providerId]: {
-								models: {
-									[invalidId]: rawModel(invalidId, { provider: { npm } }),
-									[validId]: rawModel(validId, { provider: { npm } }),
-								},
+			using _cache = retainModelCacheConnection(":memory:");
+			const fallback = modelsDevCatalogFallback(providerId);
+			if (!fallback) throw new Error(`${providerId} did not configure a models.dev fallback`);
+			const options = {
+				providerId,
+				cacheDbPath: ":memory:",
+				staticModels: [],
+				modelsDev: {
+					...fallback,
+					fetch: async () => ({
+						[providerId]: {
+							models: {
+								[invalidId]: rawModel(invalidId, { provider: { npm } }),
+								[validId]: rawModel(validId, { provider: { npm } }),
 							},
-						}),
-					},
-				};
-				for (const strategy of ["online", "offline"] as const) {
-					const resolved = ids((await resolveProviderModels(options, strategy)).models);
-					expect(resolved).not.toContain(invalidId);
-					expect(resolved).toContain(validId);
-				}
-			});
+						},
+					}),
+				},
+			};
+			for (const strategy of ["online", "offline"] as const) {
+				const resolved = ids((await resolveProviderModels(options, strategy)).models);
+				expect(resolved).not.toContain(invalidId);
+				expect(resolved).toContain(validId);
+			}
 		},
 	);
 
 	test("keeps upgraded bundled metadata authoritative over an older same-id cache row", async () => {
-		await withTempDir(async dir => {
-			const bundled = zaiBundled();
-			const cacheDbPath = path.join(dir, "models.db");
-			const staticV1 = { ...bundled, name: "Bundled before upgrade" };
-			const override = { ...staticV1, name: "Untrusted cached override", contextWindow: 1, maxTokens: 1 };
-			const legacy = legacyModelsDev([override]);
-			const seeded = await resolveProviderModels(
-				{ providerId: "zai" as const, cacheDbPath, staticModels: [staticV1], modelsDev: legacy },
-				"online",
-			);
-			expect(seeded.models.find(model => model.id === bundled.id)).toMatchObject({
-				name: override.name,
-				contextWindow: 1,
-				maxTokens: 1,
-			});
-
-			const staticV2 = { ...bundled, name: "Bundled after upgrade", contextWindow: 1_000_001, maxTokens: 131_073 };
-			const offline = async () => {
-				throw new Error("offline");
-			};
-			const upgraded = await resolveProviderModels(
-				{
-					providerId: "zai" as const,
-					cacheDbPath,
-					staticModels: [staticV2],
-					modelsDev: { ...legacy, additiveOnly: true, fetch: offline },
-				},
-				"offline",
-			);
-			expect(upgraded.models.find(model => model.id === bundled.id)).toMatchObject({
-				name: staticV2.name,
-				contextWindow: staticV2.contextWindow,
-				maxTokens: staticV2.maxTokens,
-			});
-			expect(upgraded.source).toBe("bundled");
-			expect(upgraded.updatedAt).toBeUndefined();
+		using _cache = retainModelCacheConnection(":memory:");
+		const bundled = zaiBundled();
+		const cacheDbPath = ":memory:";
+		const staticV1 = { ...bundled, name: "Bundled before upgrade" };
+		const override = { ...staticV1, name: "Untrusted cached override", contextWindow: 1, maxTokens: 1 };
+		const legacy = legacyModelsDev([override]);
+		const seeded = await resolveProviderModels(
+			{ providerId: "zai" as const, cacheDbPath, staticModels: [staticV1], modelsDev: legacy },
+			"online",
+		);
+		expect(seeded.models.find(model => model.id === bundled.id)).toMatchObject({
+			name: override.name,
+			contextWindow: 1,
+			maxTokens: 1,
 		});
+
+		const staticV2 = { ...bundled, name: "Bundled after upgrade", contextWindow: 1_000_001, maxTokens: 131_073 };
+		const offline = async () => {
+			throw new Error("offline");
+		};
+		const upgraded = await resolveProviderModels(
+			{
+				providerId: "zai" as const,
+				cacheDbPath,
+				staticModels: [staticV2],
+				modelsDev: { ...legacy, additiveOnly: true, fetch: offline },
+			},
+			"offline",
+		);
+		expect(upgraded.models.find(model => model.id === bundled.id)).toMatchObject({
+			name: staticV2.name,
+			contextWindow: staticV2.contextWindow,
+			maxTokens: staticV2.maxTokens,
+		});
+		expect(upgraded.source).toBe("bundled");
+		expect(upgraded.updatedAt).toBeUndefined();
 	});
 
 	test("sanitizes a fresh matching cache when additive mode is enabled", async () => {
-		await withTempDir(async dir => {
-			const bundled = zaiBundled();
-			const base = { providerId: "zai" as const, cacheDbPath: path.join(dir, "models.db"), staticModels: [bundled] };
-			const legacy = legacyModelsDev([
-				{ ...bundled, name: "Untrusted cached override", contextWindow: 1, maxTokens: 1 },
-			]);
-			await resolveProviderModels({ ...base, modelsDev: legacy }, "online");
+		using _cache = retainModelCacheConnection(":memory:");
+		const bundled = zaiBundled();
+		const base = { providerId: "zai" as const, cacheDbPath: ":memory:", staticModels: [bundled] };
+		const legacy = legacyModelsDev([
+			{ ...bundled, name: "Untrusted cached override", contextWindow: 1, maxTokens: 1 },
+		]);
+		await resolveProviderModels({ ...base, modelsDev: legacy }, "online");
 
-			let additiveFetches = 0;
-			const resolved = await resolveProviderModels(
-				{
-					...base,
-					modelsDev: {
-						...legacy,
-						additiveOnly: true,
-						fetch: async () => {
-							additiveFetches++;
-							return [];
-						},
+		let additiveFetches = 0;
+		const resolved = await resolveProviderModels(
+			{
+				...base,
+				modelsDev: {
+					...legacy,
+					additiveOnly: true,
+					fetch: async () => {
+						additiveFetches++;
+						return [];
 					},
 				},
-				"online-if-uncached",
-			);
-			expect(additiveFetches).toBe(0);
+			},
+			"online-if-uncached",
+		);
+		expect(additiveFetches).toBe(0);
+		expect(resolved.models.find(model => model.id === bundled.id)).toMatchObject({
+			name: bundled.name,
+			contextWindow: bundled.contextWindow,
+			maxTokens: bundled.maxTokens,
+		});
+		expect(resolved.source).toBe("bundled");
+		expect(resolved.updatedAt).toBeUndefined();
+	});
+
+	test("sanitizes an authoritative resolver's fallback cache when additive mode is enabled", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
+		const bundled = zaiBundled();
+		const legacyOptions = {
+			providerId: "zai" as const,
+			cacheDbPath: ":memory:",
+			staticModels: [bundled],
+			dynamicModelsAuthoritative: true,
+			// The authoritative endpoint fails, so the snapshot is the non-authoritative models.dev merge
+			// carrying the override.
+			fetchDynamicModels: async () => {
+				throw new Error("endpoint down");
+			},
+			modelsDev: legacyModelsDev([
+				{ ...bundled, name: "Untrusted cached override", contextWindow: 1, maxTokens: 1 },
+			]),
+		};
+		await resolveProviderModels(legacyOptions, "online");
+		const additiveOptions = { ...legacyOptions, modelsDev: { ...legacyOptions.modelsDev, additiveOnly: true } };
+		for (const strategy of ["online-if-uncached", "offline"] as const) {
+			const resolved = await resolveProviderModels(additiveOptions, strategy);
 			expect(resolved.models.find(model => model.id === bundled.id)).toMatchObject({
 				name: bundled.name,
 				contextWindow: bundled.contextWindow,
 				maxTokens: bundled.maxTokens,
 			});
-			expect(resolved.source).toBe("bundled");
-			expect(resolved.updatedAt).toBeUndefined();
-		});
-	});
-
-	test("sanitizes an authoritative resolver's fallback cache when additive mode is enabled", async () => {
-		await withTempDir(async dir => {
-			const bundled = zaiBundled();
-			const legacyOptions = {
-				providerId: "zai" as const,
-				cacheDbPath: path.join(dir, "models.db"),
-				staticModels: [bundled],
-				dynamicModelsAuthoritative: true,
-				// The authoritative endpoint fails, so the snapshot is the non-authoritative models.dev merge
-				// carrying the override.
-				fetchDynamicModels: async () => {
-					throw new Error("endpoint down");
-				},
-				modelsDev: legacyModelsDev([
-					{ ...bundled, name: "Untrusted cached override", contextWindow: 1, maxTokens: 1 },
-				]),
-			};
-			await resolveProviderModels(legacyOptions, "online");
-			const additiveOptions = { ...legacyOptions, modelsDev: { ...legacyOptions.modelsDev, additiveOnly: true } };
-			for (const strategy of ["online-if-uncached", "offline"] as const) {
-				const resolved = await resolveProviderModels(additiveOptions, strategy);
-				expect(resolved.models.find(model => model.id === bundled.id)).toMatchObject({
-					name: bundled.name,
-					contextWindow: bundled.contextWindow,
-					maxTokens: bundled.maxTokens,
-				});
-			}
-		});
+		}
 	});
 
 	test("retains one source's cached slice when the other source refreshes", async () => {
-		await withTempDir(async dir => {
-			const existing = zaiBundled();
-			const sharedModel = { ...existing, id: "shared-only", name: "Shared only", requestModelId: undefined };
-			let endpointModel = { ...existing, id: "endpoint-only", name: "Endpoint v1", requestModelId: undefined };
-			let sharedCatalogAvailable = true;
-			const options = {
-				providerId: "zai" as const,
-				cacheDbPath: path.join(dir, "models.db"),
-				staticModels: [existing],
-				modelsDev: {
-					additiveOnly: true,
-					fetch: async () => {
-						if (!sharedCatalogAvailable) throw new Error("models.dev unavailable");
-						return [sharedModel];
-					},
-					map: (payload: (typeof sharedModel)[]) => payload,
+		using _cache = retainModelCacheConnection(":memory:");
+		const existing = zaiBundled();
+		const sharedModel = { ...existing, id: "shared-only", name: "Shared only", requestModelId: undefined };
+		let endpointModel = { ...existing, id: "endpoint-only", name: "Endpoint v1", requestModelId: undefined };
+		let sharedCatalogAvailable = true;
+		const options = {
+			providerId: "zai" as const,
+			cacheDbPath: ":memory:",
+			staticModels: [existing],
+			modelsDev: {
+				additiveOnly: true,
+				fetch: async () => {
+					if (!sharedCatalogAvailable) throw new Error("models.dev unavailable");
+					return [sharedModel];
 				},
-				fetchDynamicModels: async () => [endpointModel],
-			};
-			const expected = [existing.id, "shared-only", "endpoint-only"].sort();
-			expect(ids((await resolveProviderModels(options, "online")).models)).toEqual(expected);
+				map: (payload: (typeof sharedModel)[]) => payload,
+			},
+			fetchDynamicModels: async () => [endpointModel],
+		};
+		const expected = [existing.id, "shared-only", "endpoint-only"].sort();
+		expect(ids((await resolveProviderModels(options, "online")).models)).toEqual(expected);
 
-			sharedCatalogAvailable = false;
-			endpointModel = { ...endpointModel, name: "Endpoint v2" };
-			const partial = await resolveProviderModels(options, "online");
-			expect(ids(partial.models)).toEqual(expected);
-			expect(partial.models.find(model => model.id === "endpoint-only")?.name).toBe("Endpoint v2");
-			expect(partial).toMatchObject({ source: "provider", stale: true });
+		sharedCatalogAvailable = false;
+		endpointModel = { ...endpointModel, name: "Endpoint v2" };
+		const partial = await resolveProviderModels(options, "online");
+		expect(ids(partial.models)).toEqual(expected);
+		expect(partial.models.find(model => model.id === "endpoint-only")?.name).toBe("Endpoint v2");
+		expect(partial).toMatchObject({ source: "provider", stale: true });
 
-			const cached = await resolveProviderModels(options, "offline");
-			expect(ids(cached.models)).toEqual(expected);
-			expect(cached.stale).toBe(true);
-		});
+		const cached = await resolveProviderModels(options, "offline");
+		expect(ids(cached.models)).toEqual(expected);
+		expect(cached.stale).toBe(true);
 	});
 
 	test("isolates conditional catalog sessions by fetch context", async () => {
@@ -400,43 +393,42 @@ describe("Shared models.dev catalog fallback", () => {
 	});
 
 	test("reports a stale cache when conditional catalog revalidation fails", async () => {
-		await withTempDir(async dir => {
-			let catalogAvailable = true;
-			let fetches = 0;
-			const fallback = zaiFallback(async () => {
-				fetches++;
-				if (!catalogAvailable) throw new Error("models.dev unavailable");
-				return Response.json(
-					{
-						zai: {
-							models: {
-								"shared-only": rawModel("shared-only", {
-									reasoning: false,
-									limit: { context: 128_000, output: 8_192 },
-								}),
-							},
+		using _cache = retainModelCacheConnection(":memory:");
+		let catalogAvailable = true;
+		let fetches = 0;
+		const fallback = zaiFallback(async () => {
+			fetches++;
+			if (!catalogAvailable) throw new Error("models.dev unavailable");
+			return Response.json(
+				{
+					zai: {
+						models: {
+							"shared-only": rawModel("shared-only", {
+								reasoning: false,
+								limit: { context: 128_000, output: 8_192 },
+							}),
 						},
 					},
-					{ headers: { etag: '"catalog-v1"' } },
-				);
-			});
-			const options = {
-				providerId: "zai" as const,
-				cacheDbPath: path.join(dir, "models.db"),
-				staticModels: getBundledModels("zai"),
-				modelsDev: fallback,
-			};
-
-			const initial = await resolveProviderModels(options, "online");
-			expect(initial).toMatchObject({ source: "models.dev", stale: false });
-			expect(ids(initial.models)).toContain("shared-only");
-
-			catalogAvailable = false;
-			const failed = await resolveProviderModels(options, "online");
-			expect(failed).toMatchObject({ source: "cache", stale: true, updatedAt: initial.updatedAt });
-			expect(ids(failed.models)).toContain("shared-only");
-			expect(fetches).toBe(2);
+				},
+				{ headers: { etag: '"catalog-v1"' } },
+			);
 		});
+		const options = {
+			providerId: "zai" as const,
+			cacheDbPath: ":memory:",
+			staticModels: getBundledModels("zai"),
+			modelsDev: fallback,
+		};
+
+		const initial = await resolveProviderModels(options, "online");
+		expect(initial).toMatchObject({ source: "models.dev", stale: false });
+		expect(ids(initial.models)).toContain("shared-only");
+
+		catalogAvailable = false;
+		const failed = await resolveProviderModels(options, "online");
+		expect(failed).toMatchObject({ source: "cache", stale: true, updatedAt: initial.updatedAt });
+		expect(ids(failed.models)).toContain("shared-only");
+		expect(fetches).toBe(2);
 	});
 
 	test("applies subscriber deadlines without aborting a joined catalog request", async () => {
@@ -534,18 +526,16 @@ describe("OpenCode provider discovery", () => {
 		expect(await options.fetchDynamicModels?.()).toBeNull();
 	});
 
-	/** Seeds a cache under a binary that predates the drop-listed `id`, then refreshes it under the current one. */
-	async function upgradeCache(
-		dir: string,
-		id: string,
-		priorRows: ModelSpec[],
-		refresh: () => Promise<readonly ModelSpec[]>,
-	) {
+	/**
+	 * Seeds a cache under a binary that predates the drop-listed `id`, then refreshes it under the current one. The
+	 * caller holds the in-memory cache open across both resolutions.
+	 */
+	async function upgradeCache(id: string, priorRows: ModelSpec[], refresh: () => Promise<readonly ModelSpec[]>) {
 		const options = opencodeGoModelManagerOptions({
 			apiKey: "go-account-key",
 			fetch: async () => modelListResponse([id]),
 		});
-		const cacheDbPath = path.join(dir, "models.db");
+		const cacheDbPath = ":memory:";
 		const priorDropIds = options.dropCachedModelIdsOnStaticMismatch?.filter(dropped => dropped !== id);
 		const base = { ...options, cacheDbPath, modelsDev: undefined };
 		await resolveProviderModels(
@@ -568,110 +558,106 @@ describe("OpenCode provider discovery", () => {
 	}
 
 	test("invalidates cached GLM-5.3 Flash effort metadata on upgrade (issue #9960)", async () => {
-		await withTempDir(async dir => {
-			// Multimodal: image input coexists with the effort ladder (`glm.vision` matches only the `…v` shape).
-			const flash = modelSpec("glm-5.3-flash", "openai-completions", "opencode-go", {
-				name: "GLM-5.3-Flash",
-				baseUrl: "https://opencode.ai/zen/go/v1",
-				thinking: {
-					mode: "effort",
-					efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-				},
-				input: ["text", "image"],
-				contextWindow: 1_000_000,
-				maxTokens: 131_072,
-			});
-			const { options, cacheDbPath, upgrade } = await upgradeCache(dir, flash.id, [flash], async () => [flash]);
-			const cacheProviderId = options.cacheProviderId!;
-			const prior = readModelCache(cacheProviderId, Number.POSITIVE_INFINITY, Date.now, cacheDbPath)!;
-			// Rebuild under the pre-fix identity, persisted with the prior migration-policy fingerprint.
-			const staleFlash = { ...buildModel({ ...flash, id: "glm-5.2-flash" }), id: flash.id, name: flash.name };
-			writeModelCache(cacheProviderId, prior.updatedAt, [staleFlash], true, prior.staticFingerprint, cacheDbPath);
-
-			const { result, fetches } = await upgrade();
-			const upgraded = result.models.find(model => model.id === flash.id);
-			expect(fetches).toBe(1);
-			expect(upgraded?.input).toEqual(["text", "image"]);
-			expect(upgraded?.thinking).toEqual({
+		using _cache = retainModelCacheConnection(":memory:");
+		// Multimodal: image input coexists with the effort ladder (`glm.vision` matches only the `…v` shape).
+		const flash = modelSpec("glm-5.3-flash", "openai-completions", "opencode-go", {
+			name: "GLM-5.3-Flash",
+			baseUrl: "https://opencode.ai/zen/go/v1",
+			thinking: {
 				mode: "effort",
 				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-				defaultLevel: Effort.Max,
-				requiresEffort: true,
-			});
+			},
+			input: ["text", "image"],
+			contextWindow: 1_000_000,
+			maxTokens: 131_072,
+		});
+		const { options, cacheDbPath, upgrade } = await upgradeCache(flash.id, [flash], async () => [flash]);
+		const cacheProviderId = options.cacheProviderId!;
+		const prior = readModelCache(cacheProviderId, Number.POSITIVE_INFINITY, Date.now, cacheDbPath)!;
+		// Rebuild under the pre-fix identity, persisted with the prior migration-policy fingerprint.
+		const staleFlash = { ...buildModel({ ...flash, id: "glm-5.2-flash" }), id: flash.id, name: flash.name };
+		writeModelCache(cacheProviderId, prior.updatedAt, [staleFlash], true, prior.staticFingerprint, cacheDbPath);
+
+		const { result, fetches } = await upgrade();
+		const upgraded = result.models.find(model => model.id === flash.id);
+		expect(fetches).toBe(1);
+		expect(upgraded?.input).toEqual(["text", "image"]);
+		expect(upgraded?.thinking).toEqual({
+			mode: "effort",
+			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
+			defaultLevel: Effort.Max,
+			requiresEffort: true,
 		});
 	});
 
 	test("replaces a cached $0 Go Flash alias with the reviewed rate card on upgrade (#15357)", async () => {
-		await withTempDir(async dir => {
-			// The alias row carries the gateway defaults, under the older binary's cache identity.
-			const gatewayDefaults = modelSpec("deepseek-flash", "openai-completions", "opencode-go", {
-				baseUrl: "https://opencode.ai/zen/go/v1",
-				reasoning: false,
-				contextWindow: null,
-				maxTokens: null,
-			});
-			const live = gateway("opencode-go", ["deepseek-flash"], { apiKey: "go-account-key" });
-			const { upgrade } = await upgradeCache(
-				dir,
-				"deepseek-flash",
-				[gatewayDefaults],
-				async () => (await live.fetchDynamicModels?.()) ?? [],
-			);
-			const { result, fetches } = await upgrade();
-			const alias = result.models.find(model => model.id === "deepseek-flash")!;
-			expect(fetches).toBe(1);
-			expect(alias.cost).toMatchObject({ input: 0.15, output: 0.6, cacheRead: 0.003 });
-			expect(alias.contextWindow).toBe(1_000_000);
-			expect(getSupportedEfforts(alias)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+		using _cache = retainModelCacheConnection(":memory:");
+		// The alias row carries the gateway defaults, under the older binary's cache identity.
+		const gatewayDefaults = modelSpec("deepseek-flash", "openai-completions", "opencode-go", {
+			baseUrl: "https://opencode.ai/zen/go/v1",
+			reasoning: false,
+			contextWindow: null,
+			maxTokens: null,
 		});
+		const live = gateway("opencode-go", ["deepseek-flash"], { apiKey: "go-account-key" });
+		const { upgrade } = await upgradeCache(
+			"deepseek-flash",
+			[gatewayDefaults],
+			async () => (await live.fetchDynamicModels?.()) ?? [],
+		);
+		const { result, fetches } = await upgrade();
+		const alias = result.models.find(model => model.id === "deepseek-flash")!;
+		expect(fetches).toBe(1);
+		expect(alias.cost).toMatchObject({ input: 0.15, output: 0.6, cacheRead: 0.003 });
+		expect(alias.contextWindow).toBe(1_000_000);
+		expect(getSupportedEfforts(alias)).toEqual([Effort.Low, Effort.High, Effort.Max]);
 	});
 
 	test("drops cached Gemini 3.7 Flash effort metadata but keeps bundled drop-listed rows when refresh fails (#10543)", async () => {
-		await withTempDir(async dir => {
-			const options = opencodeZenModelManagerOptions({ apiKey: "zen-account-key" });
-			const bundledModels = getBundledModels("opencode-zen");
-			const gemini = bundledModels.find(model => model.id === "gemini-3.7-flash")!;
-			const pickle = bundledModels.find(model => model.id === "big-pickle")!;
-			const staleGemini = {
-				...gemini,
-				thinking: { ...gemini.thinking!, efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
-			};
-			let fetches = 0;
-			const managerOptions = {
-				...options,
-				staticModels: bundledModels,
-				cacheDbPath: path.join(dir, "models.db"),
-				modelsDev: undefined,
-				fetchDynamicModels: async (): Promise<never> => {
-					fetches++;
-					throw new Error("offline");
-				},
-			};
-			// A single-row cache and a multi-row authoritative cache, both written before the fix.
-			for (const [rows, strategy] of [
-				[[staleGemini], "online-if-uncached"],
-				[[staleGemini, pickle], "online-if-uncached"],
-				[[staleGemini, pickle], "offline"],
-			] as const) {
-				fetches = 0;
-				writeModelCache(
-					options.cacheProviderId!,
-					Date.now(),
-					[...rows],
-					true,
-					"merge-v3:pre-10543",
-					managerOptions.cacheDbPath,
-				);
-				const resolved = await resolveProviderModels(managerOptions, strategy);
-				expect(fetches).toBe(strategy === "offline" ? 0 : 1);
-				expect(resolved.models.find(model => model.id === gemini.id)?.thinking?.efforts).toEqual([
-					Effort.Low,
-					Effort.Medium,
-					Effort.High,
-				]);
-				if (rows.length === 2) expect(ids(resolved.models)).toContain("big-pickle");
-			}
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = opencodeZenModelManagerOptions({ apiKey: "zen-account-key" });
+		const bundledModels = getBundledModels("opencode-zen");
+		const gemini = bundledModels.find(model => model.id === "gemini-3.7-flash")!;
+		const pickle = bundledModels.find(model => model.id === "big-pickle")!;
+		const staleGemini = {
+			...gemini,
+			thinking: { ...gemini.thinking!, efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
+		};
+		let fetches = 0;
+		const managerOptions = {
+			...options,
+			staticModels: bundledModels,
+			cacheDbPath: ":memory:",
+			modelsDev: undefined,
+			fetchDynamicModels: async (): Promise<never> => {
+				fetches++;
+				throw new Error("offline");
+			},
+		};
+		// A single-row cache and a multi-row authoritative cache, both written before the fix.
+		for (const [rows, strategy] of [
+			[[staleGemini], "online-if-uncached"],
+			[[staleGemini, pickle], "online-if-uncached"],
+			[[staleGemini, pickle], "offline"],
+		] as const) {
+			fetches = 0;
+			writeModelCache(
+				options.cacheProviderId!,
+				Date.now(),
+				[...rows],
+				true,
+				"merge-v3:pre-10543",
+				managerOptions.cacheDbPath,
+			);
+			const resolved = await resolveProviderModels(managerOptions, strategy);
+			expect(fetches).toBe(strategy === "offline" ? 0 : 1);
+			expect(resolved.models.find(model => model.id === gemini.id)?.thinking?.efforts).toEqual([
+				Effort.Low,
+				Effort.Medium,
+				Effort.High,
+			]);
+			if (rows.length === 2) expect(ids(resolved.models)).toContain("big-pickle");
+		}
 	});
 
 	// models.dev omits or mislabels these ids; the gateways serve them only at the routes below.
@@ -833,131 +819,121 @@ describe("OpenCode provider discovery", () => {
 	});
 
 	test("enriches gateway-first ids from stencil without changing their route", async () => {
-		await withTempDir(async dir => {
-			const options = gateway("opencode-zen", ["brand-new-stencil-model"], { apiKey: "zen-account-key" });
-			const modelsDev = options.modelsDev!;
-			const catalog = {
-				opencode: {
-					models: {
-						"brand-new-stencil-model": {
-							id: "brand-new-stencil-model",
-							name: "Gateway First Test Model",
-							tool_call: true,
-							reasoning: true,
-							limit: { context: 1_000_000, output: 131_072 },
-							modalities: { input: ["text", "image", "video"], output: ["text"] },
-							provider: { npm: "@ai-sdk/anthropic" },
-						},
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = gateway("opencode-zen", ["brand-new-stencil-model"], { apiKey: "zen-account-key" });
+		const modelsDev = options.modelsDev!;
+		const catalog = {
+			opencode: {
+				models: {
+					"brand-new-stencil-model": {
+						id: "brand-new-stencil-model",
+						name: "Gateway First Test Model",
+						tool_call: true,
+						reasoning: true,
+						limit: { context: 1_000_000, output: 131_072 },
+						modalities: { input: ["text", "image", "video"], output: ["text"] },
+						provider: { npm: "@ai-sdk/anthropic" },
 					},
 				},
-			};
-			const managerOptions = {
-				...options,
-				cacheDbPath: path.join(dir, "models.db"),
-				modelsDev: { ...modelsDev, fetch: async () => catalog },
-			};
-			const limits = { contextWindow: 1_000_000, maxTokens: 131_072, reasoning: true };
-			const online = await resolveProviderModels(managerOptions, "online");
-			const model = online.models.find(candidate => candidate.id === "brand-new-stencil-model")!;
-			expect(model).toMatchObject({
-				name: "Gateway First Test Model",
-				api: "openai-completions",
-				baseUrl: ZEN_V1,
-				input: ["text", "image"],
-				...limits,
-			});
-			expect(getSupportedEfforts(model)).toEqual([
-				Effort.Minimal,
-				Effort.Low,
-				Effort.Medium,
-				Effort.High,
-				Effort.XHigh,
-			]);
-			const cached = await resolveProviderModels(managerOptions, "online-if-uncached");
-			expect(cached.models.find(candidate => candidate.id === model.id)).toMatchObject(limits);
+			},
+		};
+		const managerOptions = {
+			...options,
+			cacheDbPath: ":memory:",
+			modelsDev: { ...modelsDev, fetch: async () => catalog },
+		};
+		const limits = { contextWindow: 1_000_000, maxTokens: 131_072, reasoning: true };
+		const online = await resolveProviderModels(managerOptions, "online");
+		const model = online.models.find(candidate => candidate.id === "brand-new-stencil-model")!;
+		expect(model).toMatchObject({
+			name: "Gateway First Test Model",
+			api: "openai-completions",
+			baseUrl: ZEN_V1,
+			input: ["text", "image"],
+			...limits,
 		});
+		expect(getSupportedEfforts(model)).toEqual([
+			Effort.Minimal,
+			Effort.Low,
+			Effort.Medium,
+			Effort.High,
+			Effort.XHigh,
+		]);
+		const cached = await resolveProviderModels(managerOptions, "online-if-uncached");
+		expect(cached.models.find(candidate => candidate.id === model.id)).toMatchObject(limits);
 	});
 
 	test("keeps the pruned authoritative Zen catalog across strategies, failed refreshes, and backoff", async () => {
-		await withTempDir(async dir => {
-			let fetchFails = false;
-			const base = opencodeZenModelManagerOptions({
-				apiKey: "free-account-key",
-				fetch: async input => {
-					if (fetchFails) throw new Error("offline");
-					if (String(input).includes("catalog.stencil.so")) return Response.json({});
-					return modelListResponse(LIVE_FREE_MODEL_IDS);
-				},
-			});
-			const managerOptions = {
-				...base,
-				cacheDbPath: path.join(dir, "models.db"),
-				modelsDev: base.modelsDev ? { ...base.modelsDev, additiveOnly: true } : undefined,
-			};
-			const expected = [...LIVE_FREE_MODEL_IDS, ...ZEN_SEED_IDS].sort();
-			for (const strategy of ["online", "online-if-uncached", "offline"] as const) {
-				const resolved = await resolveProviderModels(managerOptions, strategy);
-				expect(resolved.stale, strategy).toBe(false);
-				expect(ids(resolved.models)).toEqual(expected);
-			}
-			// A failed refresh re-persists the snapshot as non-authoritative so the short retry window applies;
-			// that demotion must not drop the retention keeping the retired bundled Zen models out.
-			fetchFails = true;
-			const failed = await resolveProviderModels(managerOptions, "online");
-			expect(failed.stale).toBe(true);
-			expect(ids(failed.models)).toEqual(expected);
-			for (const strategy of ["online-if-uncached", "offline", "online"] as const) {
-				expect(ids((await resolveProviderModels(managerOptions, strategy)).models), strategy).toEqual(expected);
-			}
+		using _cache = retainModelCacheConnection(":memory:");
+		let fetchFails = false;
+		const base = opencodeZenModelManagerOptions({
+			apiKey: "free-account-key",
+			fetch: async input => {
+				if (fetchFails) throw new Error("offline");
+				if (String(input).includes("catalog.stencil.so")) return Response.json({});
+				return modelListResponse(LIVE_FREE_MODEL_IDS);
+			},
 		});
+		const managerOptions = {
+			...base,
+			cacheDbPath: ":memory:",
+			modelsDev: base.modelsDev ? { ...base.modelsDev, additiveOnly: true } : undefined,
+		};
+		const expected = [...LIVE_FREE_MODEL_IDS, ...ZEN_SEED_IDS].sort();
+		for (const strategy of ["online", "online-if-uncached", "offline"] as const) {
+			const resolved = await resolveProviderModels(managerOptions, strategy);
+			expect(resolved.stale, strategy).toBe(false);
+			expect(ids(resolved.models)).toEqual(expected);
+		}
+		// A failed refresh re-persists the snapshot as non-authoritative so the short retry window applies;
+		// that demotion must not drop the retention keeping the retired bundled Zen models out.
+		fetchFails = true;
+		const failed = await resolveProviderModels(managerOptions, "online");
+		expect(failed.stale).toBe(true);
+		expect(ids(failed.models)).toEqual(expected);
+		for (const strategy of ["online-if-uncached", "offline", "online"] as const) {
+			expect(ids((await resolveProviderModels(managerOptions, strategy)).models), strategy).toEqual(expected);
+		}
 	});
 
 	test("recovers muse-spark thinking levels from live OpenCode Go discovery", async () => {
-		await withTempDir(async dir => {
-			const options = gateway("opencode-go", ["muse-spark-1.2", "muse-spark-1.2-contributor"], {
-				apiKey: "go-account-key",
-			});
-			const result = await resolveProviderModels(
-				{ ...options, cacheDbPath: path.join(dir, "models.db") },
-				"online-if-uncached",
-			);
-			for (const id of ["muse-spark-1.2", "muse-spark-1.2-contributor"]) {
-				const model = result.models.find(item => item.id === id);
-				expect(model).toMatchObject({
-					api: "openai-responses",
-					reasoning: true,
-					thinking: { efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] },
-				});
-				expect(model?.thinking?.requiresEffort).toBeUndefined();
-			}
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = gateway("opencode-go", ["muse-spark-1.2", "muse-spark-1.2-contributor"], {
+			apiKey: "go-account-key",
 		});
+		const result = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online-if-uncached");
+		for (const id of ["muse-spark-1.2", "muse-spark-1.2-contributor"]) {
+			const model = result.models.find(item => item.id === id);
+			expect(model).toMatchObject({
+				api: "openai-responses",
+				reasoning: true,
+				thinking: { efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] },
+			});
+			expect(model?.thinking?.requiresEffort).toBeUndefined();
+		}
 	});
 
 	test("replaces stale bundled Zen models with each credential's live endpoint list", async () => {
-		await withTempDir(async dir => {
-			const resolveFor = async (apiKey: string, rows: readonly string[]) => {
-				let fetches = 0;
-				const options = opencodeZenModelManagerOptions({
-					apiKey,
-					fetch: async input => {
-						if (String(input).includes("catalog.stencil.so")) return Response.json({});
-						fetches++;
-						return modelListResponse(rows);
-					},
-				});
-				const result = await resolveProviderModels(
-					{ ...options, cacheDbPath: path.join(dir, "models.db") },
-					"online-if-uncached",
-				);
-				expect(result.stale).toBe(false);
-				expect(ids(result.models)).toEqual([...rows, ...ZEN_SEED_IDS].sort());
-				expect(fetches).toBe(1);
-				return options.cacheProviderId;
-			};
-			const free = await resolveFor("free-account-key", LIVE_FREE_MODEL_IDS);
-			const paid = await resolveFor("paid-account-key", LIVE_PAID_MODEL_IDS);
-			expect(free).not.toBe(paid);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const resolveFor = async (apiKey: string, rows: readonly string[]) => {
+			let fetches = 0;
+			const options = opencodeZenModelManagerOptions({
+				apiKey,
+				fetch: async input => {
+					if (String(input).includes("catalog.stencil.so")) return Response.json({});
+					fetches++;
+					return modelListResponse(rows);
+				},
+			});
+			const result = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online-if-uncached");
+			expect(result.stale).toBe(false);
+			expect(ids(result.models)).toEqual([...rows, ...ZEN_SEED_IDS].sort());
+			expect(fetches).toBe(1);
+			return options.cacheProviderId;
+		};
+		const free = await resolveFor("free-account-key", LIVE_FREE_MODEL_IDS);
+		const paid = await resolveFor("paid-account-key", LIVE_PAID_MODEL_IDS);
+		expect(free).not.toBe(paid);
 	});
 
 	test("hydrates the Go bare Flash alias like its V4.1 Flash sibling (#15357)", async () => {

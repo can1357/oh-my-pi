@@ -231,7 +231,9 @@ export function useSessionHarness(): SessionHarness {
 		harness.tempDir = TempDir.createSync("pi-session-8-");
 		harness.authStorage = createInMemoryAuthStorage();
 		harness.authStorage.keys.setRuntime("anthropic", "test-key");
-		harness.modelRegistry = new ModelRegistry(harness.authStorage, path.join(harness.cwd, "models.yml"));
+		harness.modelRegistry = new ModelRegistry(harness.authStorage, path.join(harness.cwd, "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 	afterEach(async () => {
 		await harness.disposeAll();

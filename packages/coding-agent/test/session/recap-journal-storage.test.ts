@@ -158,14 +158,14 @@ async function scopedSession(storage: SessionStorage) {
 		SessionManager.getDefaultSessionDir(dirs.cwd, agentDir, storage),
 		storage,
 	);
-	const authStorage = await AuthStorage.create(path.join(dirs.dir, "auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("managed-primary", "test-key");
 	const { session } = await createAgentSession({
 		cwd: dirs.cwd,
 		agentDir,
 		sessionManager,
 		authStorage,
-		modelRegistry: new ModelRegistry(authStorage, path.join(dirs.dir, "models.yml")),
+		modelRegistry: new ModelRegistry(authStorage, path.join(dirs.dir, "models.yml"), { cacheDbPath: ":memory:" }),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		model: buildModel({
 			id: "recap-journal-model",

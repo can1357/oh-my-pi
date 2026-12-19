@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
-import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { testModel } from "./helpers/uai7";
@@ -137,6 +137,8 @@ describe("model cache migrations", () => {
 
 describe("model cache with authoritative provider discovery", () => {
 	it("prunes static-only models when provider discovery is authoritative", async () => {
+		// The resolver writes the cache that the assertion reads back; both use this one connection.
+		using _cache = retainModelCacheConnection(":memory:");
 		const deprecatedModel = syntheticModel("hf:moonshotai/Kimi-K2.5");
 		const supportedModel = syntheticModel("hf:zai-org/GLM-5.1");
 
@@ -146,14 +148,14 @@ describe("model cache with authoritative provider discovery", () => {
 				staticModels: [deprecatedModel],
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => [supportedModel],
-				cacheDbPath: dbPath,
+				cacheDbPath: ":memory:",
 			},
 			"online",
 		);
 
 		expect(result.stale).toBe(false);
 		expect(result.models.map(model => model.id)).toEqual(["hf:zai-org/GLM-5.1"]);
-		expect(readModelCache("synthetic", TTL_MS, Date.now, dbPath)?.models.map(model => model.id)).toEqual([
+		expect(readModelCache("synthetic", TTL_MS, Date.now, ":memory:")?.models.map(model => model.id)).toEqual([
 			"hf:zai-org/GLM-5.1",
 		]);
 	});

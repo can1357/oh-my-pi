@@ -38,9 +38,9 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // - SETTLE_HOLD_PROVIDER_SESSION_ID=<id>: pin AgentSession's providerSessionId;
 // - SETTLE_HOLD_SLOW_LOAD_MS=<ms>: delay every session-file load (a switch's target load) by that long.
 const cwd = process.cwd();
-const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 const sessionManager =
 	Bun.env.SETTLE_HOLD_PERSIST === "1" ? SessionManager.create(cwd, cwd) : SessionManager.inMemory(cwd);
 const runtime = new ExtensionRuntime();

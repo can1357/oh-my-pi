@@ -33,7 +33,6 @@ async function seedLocal(provider: string, ...rows: OAuthRow[]): Promise<void> {
 
 describe("auth-broker migrate", () => {
 	let agentDir = "";
-	let brokerDir = "";
 	let restoreEnv: () => void;
 	let broker: TestBroker;
 
@@ -46,9 +45,8 @@ describe("auth-broker migrate", () => {
 	beforeEach(async () => {
 		restoreEnv = saveEnv(["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"]);
 		agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-migrate-client-"));
-		brokerDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-migrate-broker-"));
 		setAgentDir(agentDir);
-		broker = await startTestBroker(path.join(brokerDir, "agent.db"), TOKEN);
+		broker = await startTestBroker(TOKEN);
 		process.env.OMP_AUTH_BROKER_URL = broker.url;
 		process.env.OMP_AUTH_BROKER_TOKEN = TOKEN;
 	});
@@ -56,7 +54,6 @@ describe("auth-broker migrate", () => {
 	afterEach(async () => {
 		await broker[Symbol.asyncDispose]();
 		await removeWithRetries(agentDir);
-		await removeWithRetries(brokerDir);
 		restoreEnv();
 	});
 

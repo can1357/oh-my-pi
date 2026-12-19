@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
-import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { arkaneCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { withTempDir } from "./helpers/ucatalog1";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const baseUrl = "https://console.arkanecloud.com/api/v2";
 const flash = "deepseek-ai/DeepSeek-V4-Flash";
@@ -91,25 +90,24 @@ test("disables discovery without a key and returns null on an unauthorized key",
 });
 
 test("switching credentials refreshes both model access and prices within the cache TTL", async () => {
-	await withTempDir(async dir => {
-		const cacheDbPath = path.join(dir, "catalog.db");
-		const shared = { id: flash, type: "text", reasoning: { can_disable: true, supported_efforts: flashEfforts } };
-		const team = host(
-			[
-				{ ...shared, pricing: { input: 0 } },
-				{ id: "restricted", type: "text" },
-			],
-			"team",
-		);
-		const personal = host([{ ...shared, pricing: { input: 2 } }], "personal");
-		const first = await resolveProviderModels({ ...team.options, cacheDbPath }, "online");
-		expect(first.models.find(model => model.id === flash)?.cost.input).toBe(0);
-		expect(first.models.map(model => model.id)).toContain("restricted");
-		const options = { ...personal.options, cacheDbPath };
-		const second = await resolveProviderModels(options, "online-if-uncached");
-		expect(personal.calls).toEqual([[`${baseUrl}/models`, "Bearer personal"]]);
-		expect(second.models.map(model => [model.id, model.cost.input])).toEqual([[flash, 2]]);
-		const cached = await resolveProviderModels(options, "offline");
-		expect(cached.models[0]?.thinking?.efforts).toEqual(flashEfforts);
-	});
+	using _cache = retainModelCacheConnection(":memory:");
+	const cacheDbPath = ":memory:";
+	const shared = { id: flash, type: "text", reasoning: { can_disable: true, supported_efforts: flashEfforts } };
+	const team = host(
+		[
+			{ ...shared, pricing: { input: 0 } },
+			{ id: "restricted", type: "text" },
+		],
+		"team",
+	);
+	const personal = host([{ ...shared, pricing: { input: 2 } }], "personal");
+	const first = await resolveProviderModels({ ...team.options, cacheDbPath }, "online");
+	expect(first.models.find(model => model.id === flash)?.cost.input).toBe(0);
+	expect(first.models.map(model => model.id)).toContain("restricted");
+	const options = { ...personal.options, cacheDbPath };
+	const second = await resolveProviderModels(options, "online-if-uncached");
+	expect(personal.calls).toEqual([[`${baseUrl}/models`, "Bearer personal"]]);
+	expect(second.models.map(model => [model.id, model.cost.input])).toEqual([[flash, 2]]);
+	const cached = await resolveProviderModels(options, "offline");
+	expect(cached.models[0]?.thinking?.efforts).toEqual(flashEfforts);
 });

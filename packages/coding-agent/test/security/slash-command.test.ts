@@ -98,7 +98,9 @@ describe("/security", () => {
 				getSessionSpawns: () => null,
 				settings,
 				authStorage,
-				modelRegistry: new ModelRegistry(authStorage, path.join(temporaryRoot, "models.yml")),
+				modelRegistry: new ModelRegistry(authStorage, path.join(temporaryRoot, "models.yml"), {
+					cacheDbPath: ":memory:",
+				}),
 			});
 			const request = { action: "status", operation_id: "missing-operation" } as const;
 			cfgSecurityEnabled.override(settings, false);

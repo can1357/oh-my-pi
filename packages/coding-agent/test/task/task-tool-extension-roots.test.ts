@@ -113,9 +113,9 @@ describe("a session's task tool after another session in its directory discovere
 			);
 		}
 		await Bun.write(tempDir.join("project/README.md"), "The shared directory.\n");
-		authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 		// The first task tool built in the directory: merge mode, with the explicit root.
 		first = await build({ additionalExtensionPaths: [tempDir.join("explicit-root")] });
 	}, 60_000);

@@ -6,7 +6,7 @@ import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("zai", "zai-test-key");
-const modelRegistry = new ModelRegistry(authStorage);
+const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 const zaiModel = modelRegistry.find("web", "zai")!;
 
 afterAll(() => {

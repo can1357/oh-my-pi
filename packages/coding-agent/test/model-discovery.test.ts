@@ -13,7 +13,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -203,6 +203,7 @@ describe("ModelRegistry runtime discovery", () => {
 	let tempDir: string;
 	let modelsJsonPath: string;
 	let cacheDbPath: string;
+	let cacheHold: Disposable;
 	let authStorage: AuthStorage;
 	let savedEnv: [string, string | undefined][];
 
@@ -214,7 +215,9 @@ describe("ModelRegistry runtime discovery", () => {
 		tempDir = path.join(os.tmpdir(), `pi-test-model-registry-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		modelsJsonPath = path.join(tempDir, "models.json");
-		cacheDbPath = path.join(tempDir, "models.db");
+		// One in-memory cache per test, held open so later registries read what earlier ones wrote.
+		cacheDbPath = ":memory:";
+		cacheHold = retainModelCacheConnection(cacheDbPath);
 		// In-memory auth DB: isolated per test without the disk-open cost.
 		authStorage = await AuthStorage.create(":memory:");
 	});
@@ -224,11 +227,12 @@ describe("ModelRegistry runtime discovery", () => {
 		resetSettingsForTest();
 		for (const [name, value] of savedEnv) setEnv(name, value);
 		authStorage.close();
+		cacheHold[Symbol.dispose]();
 		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
 	function newRegistry(fetch?: FetchImpl) {
-		return new ModelRegistry(authStorage, modelsJsonPath, fetch && { fetch });
+		return new ModelRegistry(authStorage, modelsJsonPath, { fetch, cacheDbPath });
 	}
 
 	function writeRawModelsJson(providers: Record<string, unknown>) {
@@ -318,7 +322,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const credentials = { ["api" + "Key"]: "vertex-token" };
 		writeRawModelsJson({ "google-vertex": { ...credentials } });
 		const newRegistry = () =>
-			new ModelRegistry(authStorage, modelsJsonPath, { fetch: async () => Response.json({}) });
+			new ModelRegistry(authStorage, modelsJsonPath, { fetch: async () => Response.json({}), cacheDbPath });
 
 		using _project = withEnv("GOOGLE_CLOUD_PROJECT", undefined);
 		using _gcpProject = withEnv("GCP_PROJECT", undefined);
@@ -3011,6 +3015,8 @@ describe("ModelRegistry runtime discovery", () => {
 	test("startup restores a legacy stale-marked Copilot -1m variant via requestModelId (#6037, #6284)", async () => {
 		// The cache omits headers, and legacy id-only writes flag the variant unrestorable (its base is a different
 		// id); the startup loader must still recover the headers from the bundled base and keep it selectable.
+		// A raw connection rewrites the row, so this test keeps the cache in a file.
+		cacheDbPath = path.join(tempDir, "models.db");
 		const base = copilotBase();
 		authStorage.keys.setRuntime("github-copilot", "ghp_test_token");
 		const cacheProviderId = resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_test_token" });
@@ -3047,6 +3053,8 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {
+		// An independent SQLite writer rewrites the row below, so this test keeps the cache in a file.
+		cacheDbPath = path.join(tempDir, "models.db");
 		const key = encodeKiroCredential({ kind: "api_key", token: "ksk_initial", region: "us-east-1" });
 		authStorage.keys.setRuntime("kiro", key);
 		authStorage.keys.setRuntime("github-copilot", "gho_copilot");

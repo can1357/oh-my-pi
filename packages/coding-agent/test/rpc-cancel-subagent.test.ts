@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { handleRpcCancelSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
@@ -19,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { createSessionDefaults } from "./helpers/session-defaults";
 
 describe("handleRpcCancelSubagent", () => {
@@ -213,8 +215,18 @@ describe("handleRpcCancelSubagent", () => {
 		registry.setSubscriptionLevel("progress");
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 
-		// Foreground: awaited directly, with no async job behind it.
-		const run = runSubprocess({ cwd: artifactsDir, agent, task: "work", index: 0, id, eventBus, artifactsDir });
+		// Foreground: awaited directly, with no async job behind it. The caller's registry keeps the executor
+		// from discovering <agentDir>/agent.db and building one over models.db.
+		const run = runSubprocess({
+			cwd: artifactsDir,
+			agent,
+			task: "work",
+			index: 0,
+			id,
+			eventBus,
+			artifactsDir,
+			modelRegistry: new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" }),
+		});
 		await promptEntered.promise;
 
 		await expect(handleRpcCancelSubagent(registry, id)).resolves.toBe(true);

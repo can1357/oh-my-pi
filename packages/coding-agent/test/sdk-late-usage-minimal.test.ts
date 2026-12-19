@@ -26,7 +26,8 @@ describe("SDK delayed quota error after a provider switch", () => {
 		const settings = Settings.isolated({ ...retry, "compaction.enabled": false, "todo.enabled": false });
 		kit = new LeanSessionKit("pi-sdk-late-usage-", {
 			keys: ["openai-codex", "anthropic"],
-			registry: (authStorage, modelsPath) => new ModelRegistry(authStorage, modelsPath, { settings }),
+			registry: (authStorage, modelsPath) =>
+				new ModelRegistry(authStorage, modelsPath, { settings, cacheDbPath: ":memory:" }),
 		});
 		const session = await kit.start({ model, getApiKey: async () => "test-key", settings, cacheWarming: "off" });
 		const mark = vi.spyOn(kit.authStorage.limits, "markReached").mockResolvedValue({ switched: false });

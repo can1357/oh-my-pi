@@ -136,7 +136,7 @@ describe("AgentSession Anthropic native compaction", () => {
 				return respond(requests.length, ctx);
 			}),
 		);
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "sk-ant-test");
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		const { session } = await createAgentSession({
@@ -144,7 +144,7 @@ describe("AgentSession Anthropic native compaction", () => {
 			agentDir: tempDir.path(),
 			sessionManager,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			// Intent tracing is off by default outside the interactive TUI; the prefix check needs its field.
 			settings: Settings.isolated({
 				"compaction.methodOrder": ["remote"],

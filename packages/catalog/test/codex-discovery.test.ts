@@ -5,7 +5,12 @@ import { shouldSendServiceTier } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { fetchCodexModels } from "@oh-my-pi/pi-catalog/discovery/codex";
 import { Effort, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
-import { readModelCache, writeModelCache, writeModelCacheAsync } from "@oh-my-pi/pi-catalog/model-cache";
+import {
+	readModelCache,
+	retainModelCacheConnection,
+	writeModelCache,
+	writeModelCacheAsync,
+} from "@oh-my-pi/pi-catalog/model-cache";
 import { createModelManager, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getSupportedEfforts, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -59,15 +64,13 @@ function resolveCodex(
 		staticModels,
 	}: { accounts?: OpenAICodexAccount[]; staticModels?: CodexSpec[] } = {},
 ) {
-	return withTempDir(dir =>
-		resolveProviderModels(
-			{
-				...openaiCodexModelManagerOptions({ resolveAccounts: async () => accounts, fetch: fetchFn }),
-				...(staticModels ? { staticModels } : {}),
-				cacheDbPath: path.join(dir, "models.db"),
-			},
-			"online",
-		),
+	return resolveProviderModels(
+		{
+			...openaiCodexModelManagerOptions({ resolveAccounts: async () => accounts, fetch: fetchFn }),
+			...(staticModels ? { staticModels } : {}),
+			cacheDbPath: ":memory:",
+		},
+		"online",
 	);
 }
 
@@ -581,103 +584,100 @@ describe("Codex model discovery", () => {
 	});
 
 	it("does not overwrite models.db when discovery aborts before a slow fetch settles", async () => {
-		await withTempDir(async dir => {
-			const dbPath = path.join(dir, "models.db");
-			const controller = new AbortController();
-			const staleGood = codexSpec("gpt-6.2-sol", { contextWindow: 500_000 });
-			writeModelCache(
-				"openai-codex",
-				Date.now() - 3 * 60 * 60 * 1000,
-				[buildModel(staleGood)],
-				true,
-				"merge-v5:19.1.1:authoritative:empty",
-				dbPath,
-			);
-			const lateResponse = Promise.withResolvers<void>();
-			const base = {
-				providerId: "openai-codex",
-				staticModels: [],
-				dynamicModelsAuthoritative: true,
-				cacheDbPath: dbPath,
-			};
-			const refresh = resolveProviderModels<"openai-codex-responses">(
-				{
-					...base,
-					fetchDynamicModels: async signal => {
-						expect(signal).toBe(controller.signal);
-						await lateResponse.promise;
-						return [{ ...staleGood, id: "gpt-6.2-sol-wm" }];
-					},
+		using _cache = retainModelCacheConnection(":memory:");
+		const dbPath = ":memory:";
+		const controller = new AbortController();
+		const staleGood = codexSpec("gpt-6.2-sol", { contextWindow: 500_000 });
+		writeModelCache(
+			"openai-codex",
+			Date.now() - 3 * 60 * 60 * 1000,
+			[buildModel(staleGood)],
+			true,
+			"merge-v5:19.1.1:authoritative:empty",
+			dbPath,
+		);
+		const lateResponse = Promise.withResolvers<void>();
+		const base = {
+			providerId: "openai-codex",
+			staticModels: [],
+			dynamicModelsAuthoritative: true,
+			cacheDbPath: dbPath,
+		};
+		const refresh = resolveProviderModels<"openai-codex-responses">(
+			{
+				...base,
+				fetchDynamicModels: async signal => {
+					expect(signal).toBe(controller.signal);
+					await lateResponse.promise;
+					return [{ ...staleGood, id: "gpt-6.2-sol-wm" }];
 				},
-				"online",
-				undefined,
-				controller.signal,
-			);
-			controller.abort(new Error(TIMEOUT_MESSAGE));
-			lateResponse.resolve();
-			await expect(refresh).rejects.toThrow(TIMEOUT_MESSAGE);
+			},
+			"online",
+			undefined,
+			controller.signal,
+		);
+		controller.abort(new Error(TIMEOUT_MESSAGE));
+		lateResponse.resolve();
+		await expect(refresh).rejects.toThrow(TIMEOUT_MESSAGE);
 
-			const offline = await resolveProviderModels<"openai-codex-responses">(base, "offline");
-			expect(offline.models.map(model => model.id)).toEqual(["gpt-6.2-sol"]);
-		});
+		const offline = await resolveProviderModels<"openai-codex-responses">(base, "offline");
+		expect(offline.models.map(model => model.id)).toEqual(["gpt-6.2-sol"]);
 	});
 
 	it("cancels the in-flight Codex model request when the refresh signal aborts", async () => {
-		await withTempDir(async dir => {
-			const controller = new AbortController();
-			const timeout = new Error(TIMEOUT_MESSAGE);
-			const requested = Promise.withResolvers<void>();
-			let requestCancelled = false;
-			const fetchFn = stubFetch((_input, init) => {
-				requested.resolve();
-				const signal = init?.signal;
-				if (!signal) throw new Error("Codex model request carried no abort signal");
-				const response = Promise.withResolvers<Response>();
-				signal.addEventListener("abort", () => {
-					requestCancelled = true;
-					response.reject(signal.reason);
-				});
-				return response.promise;
+		using _cache = retainModelCacheConnection(":memory:");
+		const controller = new AbortController();
+		const timeout = new Error(TIMEOUT_MESSAGE);
+		const requested = Promise.withResolvers<void>();
+		let requestCancelled = false;
+		const fetchFn = stubFetch((_input, init) => {
+			requested.resolve();
+			const signal = init?.signal;
+			if (!signal) throw new Error("Codex model request carried no abort signal");
+			const response = Promise.withResolvers<Response>();
+			signal.addEventListener("abort", () => {
+				requestCancelled = true;
+				response.reject(signal.reason);
 			});
-			const manager = createModelManager({
-				...openaiCodexModelManagerOptions({
-					resolveAccounts: async () => [{ accessToken: "test-token" }],
-					fetch: fetchFn,
-				}),
-				cacheDbPath: path.join(dir, "models.db"),
-			});
-			const refresh = manager.refresh("online", controller.signal);
-			await requested.promise;
-			controller.abort(timeout);
-			expect(requestCancelled).toBe(true);
-			await expect(refresh).rejects.toBe(timeout);
+			return response.promise;
 		});
+		const manager = createModelManager({
+			...openaiCodexModelManagerOptions({
+				resolveAccounts: async () => [{ accessToken: "test-token" }],
+				fetch: fetchFn,
+			}),
+			cacheDbPath: ":memory:",
+		});
+		const refresh = manager.refresh("online", controller.signal);
+		await requested.promise;
+		controller.abort(timeout);
+		expect(requestCancelled).toBe(true);
+		await expect(refresh).rejects.toBe(timeout);
 	});
 
 	it("refetches instead of serving a Web roster cached under the unversioned official namespace", async () => {
-		await withTempDir(async dir => {
-			const cacheDbPath = path.join(dir, "models.db");
-			const requestedUrls: string[] = [];
-			const options = (slug: string) =>
-				openaiCodexModelManagerOptions({
-					resolveAccounts: async () => [{ accessToken: "test-token" }],
-					fetch: stubFetch(input => {
-						requestedUrls.push(requestUrl(input));
-						return Response.json({ models: [{ slug, supported_in_api: true }] });
-					}),
-				});
-			// Earlier builds fell back to `/models` and cached its Web roster here as authoritative.
-			await resolveProviderModels(
-				{ ...options("gpt-6.2-sol-wm"), cacheProviderId: `openai-codex:${getCodexClientVersion()}`, cacheDbPath },
-				"online",
-			);
-			requestedUrls.length = 0;
-			const result = await resolveProviderModels({ ...options("gpt-6.2-sol"), cacheDbPath }, "online-if-uncached");
-			expect(requestedUrls).toHaveLength(1);
-			const ids = result.models.map(model => model.id);
-			expect(ids).toContain("gpt-6.2-sol");
-			expect(ids).not.toContain("gpt-6.2-sol-wm");
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const cacheDbPath = ":memory:";
+		const requestedUrls: string[] = [];
+		const options = (slug: string) =>
+			openaiCodexModelManagerOptions({
+				resolveAccounts: async () => [{ accessToken: "test-token" }],
+				fetch: stubFetch(input => {
+					requestedUrls.push(requestUrl(input));
+					return Response.json({ models: [{ slug, supported_in_api: true }] });
+				}),
+			});
+		// Earlier builds fell back to `/models` and cached its Web roster here as authoritative.
+		await resolveProviderModels(
+			{ ...options("gpt-6.2-sol-wm"), cacheProviderId: `openai-codex:${getCodexClientVersion()}`, cacheDbPath },
+			"online",
+		);
+		requestedUrls.length = 0;
+		const result = await resolveProviderModels({ ...options("gpt-6.2-sol"), cacheDbPath }, "online-if-uncached");
+		expect(requestedUrls).toHaveLength(1);
+		const ids = result.models.map(model => model.id);
+		expect(ids).toContain("gpt-6.2-sol");
+		expect(ids).not.toContain("gpt-6.2-sol-wm");
 	});
 
 	describe("refresh aborted while its cache write waits behind another connection's write lock", () => {

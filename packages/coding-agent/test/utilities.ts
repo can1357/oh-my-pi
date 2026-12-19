@@ -111,8 +111,8 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		: SessionManager.create(tempDir, SessionManager.getDefaultSessionDir(tempDir, path.join(tempDir, "agent")));
 	const settings = Settings.isolated(settingsOverrides);
 
-	const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
-	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const authStorage = await AuthStorage.create(":memory:");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { cacheDbPath: ":memory:" });
 	const session = new AgentSession({
 		agent,
 		sessionManager,

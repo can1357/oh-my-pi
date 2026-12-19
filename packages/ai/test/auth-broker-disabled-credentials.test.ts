@@ -12,7 +12,6 @@ import {
 	RemoteAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { TempDir } from "@oh-my-pi/pi-utils";
 
 const DISABLE_CAUSE =
 	'oauth refresh failed: OAuthError: Anthropic token refresh request failed. url=https://api.anthropic.com/v1/oauth/token; body={"error": "invalid_grant", "error_description": "Refresh token expired"}';
@@ -30,7 +29,6 @@ function mintOAuth(email?: string, tag = email): OAuthCredential {
 }
 
 describe("disabled credential tombstones", () => {
-	let temp: TempDir;
 	let store: SqliteAuthCredentialStore;
 	let storage: AuthStorage;
 	let handle: AuthBrokerServerHandle | undefined;
@@ -58,8 +56,7 @@ describe("disabled credential tombstones", () => {
 	}
 
 	beforeEach(async () => {
-		temp = await TempDir.create("auth-disabled-creds-");
-		store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		storage = new AuthStorage(store);
 		await storage.credentials.reload();
 	});
@@ -71,7 +68,6 @@ describe("disabled credential tombstones", () => {
 		clientStorage = undefined;
 		handle = undefined;
 		storage.close();
-		await temp.remove();
 	});
 
 	test("tombstones list identity + cause + disabledAtMs, never token material, locally and via the broker", async () => {

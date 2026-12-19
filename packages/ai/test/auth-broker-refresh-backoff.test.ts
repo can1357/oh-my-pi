@@ -18,7 +18,6 @@ import { buildGatewayApiKeyResolver } from "@oh-my-pi/pi-ai/auth-gateway/dispatc
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
-import { TempDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER = "unit-broker-refresh-backoff";
 const SOURCE = "auth-broker-refresh-backoff-test";
@@ -31,7 +30,6 @@ const resolveAfter = (resolve: ApiKeyResolver, status: number) =>
 	resolve({ lastChance: false, error: httpError(`HTTP ${status}`, status) });
 
 describe("auth broker OAuth refresh backoff", () => {
-	let temp: TempDir;
 	let store: SqliteAuthCredentialStore;
 	let brokerStorage: AuthStorage;
 	let handle: AuthBrokerServerHandle;
@@ -53,8 +51,7 @@ describe("auth broker OAuth refresh backoff", () => {
 			},
 			getApiKey: credentials => credentials.access,
 		});
-		temp = await TempDir.create("auth-broker-refresh-backoff-");
-		store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		await store.saveOAuth(PROVIDER, {
 			access: "access-0",
 			refresh: "refresh-0",
@@ -76,7 +73,6 @@ describe("auth broker OAuth refresh backoff", () => {
 		await handle.close();
 		brokerStorage.close();
 		store.close();
-		await temp.remove();
 	});
 
 	/** Has the broker mint once (as another client would) and returns the credential id. */

@@ -14,7 +14,10 @@ const BUNDLED_BASE_URL = "https://api.x.ai/v1";
 const ENV_BASE_URL = "https://xai-env.example.test/v1";
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("xai", "selected-xai-key");
-const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+const modelRegistry = new ModelRegistry(authStorage, undefined, {
+	ignoreLocalModelConfig: true,
+	cacheDbPath: ":memory:",
+});
 const model = buildModel({
 	id: SELECTED_MODEL_ID,
 	name: "Selected xAI Grounding",
@@ -384,7 +387,10 @@ describe("XAI_BASE_URL credential routing agrees across chat, images, and search
 		try {
 			routingAuth.keys.setRuntime(provider, bearer);
 			if (origin) vi.spyOn(routingAuth.keys, "source").mockReturnValue({ kind: origin, concrete: true });
-			const registry = new ModelRegistry(routingAuth, undefined, { ignoreLocalModelConfig: true });
+			const registry = new ModelRegistry(routingAuth, undefined, {
+				ignoreLocalModelConfig: true,
+				cacheDbPath: ":memory:",
+			});
 			if (commandBacked) vi.spyOn(registry, "hasCommandBackedApiKey").mockReturnValue(true);
 			const searched = capture({ id: "resp-routing", model: SELECTED_MODEL_ID, output_text: "Answer." });
 			await searchXAI(

@@ -63,7 +63,7 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 			convertToLlm,
 		});
 		authStorage = await AuthStorage.create(":memory:");
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		let apiKey = async (): Promise<string | undefined> => "test-key";
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(() => apiKey());
 		const sessionManager = SessionManager.inMemory();

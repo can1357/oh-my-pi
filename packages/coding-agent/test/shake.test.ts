@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG, Tokenizer } from "@oh-my-pi/pi-agent-core";
@@ -133,7 +132,7 @@ describe("AgentSession shake", () => {
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("pi-shake-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		events = [];
@@ -142,7 +141,7 @@ describe("AgentSession shake", () => {
 			agent,
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": true, "compaction.autoContinue": false }),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		});
 		session.subscribe(event => events.push(event));
 	});

@@ -235,7 +235,7 @@ describe("AgentSession synthetic follow-up marking", () => {
 		dir = TempDir.createSync("pi-turn-time-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"), { cacheDbPath: ":memory:" });
 	});
 	afterAll(async () => {
 		authStorage.close();

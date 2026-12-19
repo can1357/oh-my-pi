@@ -154,9 +154,9 @@ describe("restricted folder wrapper gate", () => {
 	afterEach(() => setAgentDir(originalAgentDir));
 
 	it("asks with only Approve/Deny on every call in yolo mode", async () => {
-		const authStorage = await AuthStorage.create(path.join(cwd, "testauth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const modelRegistry = new ModelRegistry(authStorage);
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 			const session = SessionManager.inMemory(cwd);
 			const select = vi.fn(async () => "Approve");
 			const runner = new ExtensionRunner([], new ExtensionRuntime(), getAgentDir(), session, modelRegistry);

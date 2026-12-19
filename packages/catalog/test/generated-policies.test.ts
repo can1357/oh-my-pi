@@ -469,7 +469,10 @@ describe("generated model policies", () => {
 	});
 
 	it("resolves documented Cursor context windows offline", async () => {
-		const resolved = await resolveProviderModels(cursorModelManagerOptions(), "offline");
+		const resolved = await resolveProviderModels(
+			{ ...cursorModelManagerOptions(), cacheDbPath: ":memory:" },
+			"offline",
+		);
 		const windows = Object.fromEntries(resolved.models.map(model => [model.id, model.contextWindow]));
 		expect(windows).toMatchObject({
 			"cursor-grok-4.5": 256_000,

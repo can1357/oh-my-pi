@@ -33,7 +33,7 @@ it.each([false, true])(
 
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("mock", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		if (routeOnly) {
 			authStorage.keys.setRuntime("openrouter", "test-key");
 			vi.spyOn(globalThis, "fetch").mockRejectedValue(
@@ -122,7 +122,7 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const [exact, switched] = [prewalkPlanner, prewalkTarget].map(id =>
 		Object.assign(
 			createMockModel({

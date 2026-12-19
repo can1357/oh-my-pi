@@ -176,7 +176,7 @@ describe("omp models extension loading", () => {
 	async function listModels(options: Omit<RunModelsListingOptions, "modelRegistry" | "cwd">, modelsPath?: string) {
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
-			const modelRegistry = new ModelRegistry(authStorage, modelsPath);
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath, { cacheDbPath: ":memory:" });
 			return await captureStdout(() =>
 				runModelsListing({ modelRegistry, cwd: tmp.path(), action: "ls", ...options }),
 			);

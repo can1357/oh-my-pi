@@ -23,7 +23,7 @@ async function withAuthStorage<T>(
 	run: (authStorage: AuthStorage) => Promise<T>,
 ): Promise<T> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "web-search-kimi-auth-"));
-	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	try {
 		for (const provider in credentials) await authStorage.credentials.set(provider, credentials[provider]);
 		return await run(authStorage);

@@ -35,7 +35,7 @@ describe("/tan prompt-cache tool presentation", () => {
 				cwd,
 				agentDir: cwd,
 				model: getBundledModel("openai", "gpt-4o-mini"),
-				modelRegistry: new ModelRegistry(auth),
+				modelRegistry: new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }),
 				skills: [],
 				contextFiles: [],
 				promptTemplates: [],

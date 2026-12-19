@@ -24,8 +24,8 @@ describe("settings-gated tools in a live session", () => {
 
 	beforeAll(async () => {
 		fs.mkdirSync(registryDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(registryDir, "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(registryDir, "models.yml"));
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, path.join(registryDir, "models.yml"), { cacheDbPath: ":memory:" });
 	});
 
 	afterEach(async () => {

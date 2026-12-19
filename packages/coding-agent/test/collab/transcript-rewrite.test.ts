@@ -58,7 +58,7 @@ beforeAll(() => {
 	refreshDirsFromEnv();
 	installInMemoryRelay();
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	modelRegistry = new ModelRegistry(authStorage);
+	modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 });
 

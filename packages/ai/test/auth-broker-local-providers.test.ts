@@ -98,7 +98,10 @@ describe("logins an auth broker stores but does not serve", () => {
 			{ preconnect: fetch.preconnect },
 		);
 		const storage = new AuthStorage(
-			new HybridAuthCredentialStore({ broker: await brokerClientStore(), local: await openAgentDb() }),
+			new HybridAuthCredentialStore({
+				broker: await brokerClientStore(),
+				local: new SqliteAuthCredentialStore(new Database(":memory:")),
+			}),
 			{ usageFetch },
 		);
 		try {

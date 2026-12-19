@@ -73,16 +73,22 @@ async function spawnRuntime(temp: TempDir, extensions: string, rpcOptions = "") 
 		fixturePath,
 		`
 import { createAgentSession, Settings } from ${JSON.stringify(path.join(SRC, "sdk.ts"))};
+import { ModelRegistry } from ${JSON.stringify(path.join(SRC, "config/model-registry.ts"))};
+import { AuthStorage } from ${JSON.stringify(path.join(SRC, "session/auth-storage.ts"))};
 import { runRpcMode } from ${JSON.stringify(path.join(SRC, "modes/rpc/rpc-mode.ts"))};
 globalThis.fetch = async () => { throw new Error("Offline UI fixture refuses network"); };
 let extensionState;
+const settings = Settings.isolated({ "compaction.enabled": false });
+const authStorage = await AuthStorage.create(":memory:");
 const { session } = await createAgentSession({
   cwd: process.cwd(),
   toolNames: [],
   enableMCP: false,
   enableLsp: false,
   disableExtensionDiscovery: true,
-  settings: Settings.isolated({ "compaction.enabled": false }),
+  settings,
+  authStorage,
+  modelRegistry: new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" }),
   extensions: [${extensions}],
 });
 await runRpcMode(session${rpcOptions ? `, ${rpcOptions}` : ""});

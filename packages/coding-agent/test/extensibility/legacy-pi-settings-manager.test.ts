@@ -53,13 +53,13 @@ describe("legacy pi SettingsManager shim (issue #10397)", () => {
 		const singleton = await Settings.init({ cwd: projectDir, agentDir });
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(factory, projectDir, new EventBus(), runtime);
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		const runner = new ExtensionRunner(
 			[extension],
 			runtime,
 			projectDir,
 			SessionManager.inMemory(projectDir),
-			new ModelRegistry(authStorage),
+			new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			undefined,
 			sdkSettings,
 		);

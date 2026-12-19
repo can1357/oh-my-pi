@@ -814,7 +814,7 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			await fs.promises.mkdir(artifactsDir, { recursive: true });
 			const authStorage = createInMemoryAuthStorage();
 			authStorage.keys.setRuntime("mock", "test-key");
-			const modelRegistry = new ModelRegistry(authStorage);
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 			let woken = false;
 			let spawned = false;
 			const wakeRequested = Promise.withResolvers<void>();

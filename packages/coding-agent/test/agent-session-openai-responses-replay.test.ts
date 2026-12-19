@@ -243,10 +243,10 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 
 	beforeAll(async () => {
 		registryDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-responses-replay-registry-${Snowflake.next()}-`));
-		const authStorage = await AuthStorage.create(path.join(registryDir, "auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "test-key");
 		authStorage.keys.setRuntime("openai-codex", "test-key");
-		registry = new ModelRegistry(authStorage);
+		registry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

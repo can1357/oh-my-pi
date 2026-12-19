@@ -135,7 +135,7 @@ async function startRun(options: {
 	await Bun.write(path.join(cwd, "notes.txt"), "notes\n");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	let request = 0;
 	const mock = createMockModel({
 		handler: async context => {

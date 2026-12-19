@@ -23,7 +23,10 @@ describe("disabledProviders takes effect live", () => {
 		cfgDisabledProviders.set(settings, disabledProviders);
 		fx.auth.keys.setRuntime("anthropic", "test-key");
 		fx.auth.keys.setRuntime("openai", "test-key");
-		const modelRegistry = new ModelRegistry(fx.auth, fx.dir.join("models.yml"), { settings });
+		const modelRegistry = new ModelRegistry(fx.auth, fx.dir.join("models.yml"), {
+			settings,
+			cacheDbPath: ":memory:",
+		});
 		const agent = new Agent({
 			initialState: {
 				model: scopedModels[0],

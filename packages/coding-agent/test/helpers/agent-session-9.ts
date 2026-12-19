@@ -123,7 +123,7 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 		return auth;
 	};
 	const getRegistry = (): ModelRegistry => {
-		registry ??= new ModelRegistry(getAuth(), getDir().join("models.yml"));
+		registry ??= new ModelRegistry(getAuth(), getDir().join("models.yml"), { cacheDbPath: ":memory:" });
 		return registry;
 	};
 

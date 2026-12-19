@@ -383,7 +383,7 @@ describe("annotations API: open", () => {
 			new ExtensionRuntime(),
 			process.cwd(),
 			SessionManager.inMemory(process.cwd()),
-			new ModelRegistry(await AuthStorage.create(":memory:")),
+			new ModelRegistry(await AuthStorage.create(":memory:"), undefined, { cacheDbPath: ":memory:" }),
 			undefined,
 			undefined,
 			undefined,

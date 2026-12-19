@@ -38,7 +38,7 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 	const cwd = workspace.join("home", "work");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	let failing = false;
 	const primary = Object.assign(
 		createMockModel({

@@ -11,7 +11,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
+const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 
 afterAll(() => {
 	authStorage.close();

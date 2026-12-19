@@ -270,7 +270,7 @@ describe("AgentSession auto-titling", () => {
 			});
 		}
 		const storage = new AuthStorage(store);
-		const modelRegistry = new ModelRegistry(storage);
+		const modelRegistry = new ModelRegistry(storage, undefined, { cacheDbPath: ":memory:" });
 		await storage.credentials.reload();
 		storage.keys.clearConfig();
 		const providerSessionId = "provider-session";

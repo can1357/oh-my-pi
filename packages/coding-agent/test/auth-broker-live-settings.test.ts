@@ -31,9 +31,7 @@ describe("auth broker settings take effect live", () => {
 	let restoreEnv: () => void;
 
 	async function startBroker(apiKey: string): Promise<TestBroker> {
-		const broker = await startTestBroker(tempDir.join(`${apiKey}.db`), TOKEN, store =>
-			store.saveApiKey(PROVIDER, apiKey),
-		);
+		const broker = await startTestBroker(TOKEN, store => store.saveApiKey(PROVIDER, apiKey));
 		brokers.push(broker);
 		return broker;
 	}

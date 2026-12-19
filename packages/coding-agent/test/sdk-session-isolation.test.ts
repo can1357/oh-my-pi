@@ -81,7 +81,7 @@ describe("createAgentSession session storage isolation", () => {
 
 	beforeAll(async () => {
 		sharedAuthStorage = await AuthStorage.create(":memory:");
-		sharedModelRegistry = new ModelRegistry(sharedAuthStorage);
+		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

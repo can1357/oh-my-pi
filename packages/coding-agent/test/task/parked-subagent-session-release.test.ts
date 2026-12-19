@@ -49,7 +49,7 @@ async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const mock = createMockModel({
 		handler: context =>
 			(context.tools ?? []).some(tool => tool.name === "yield")

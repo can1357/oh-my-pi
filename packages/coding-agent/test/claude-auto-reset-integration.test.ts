@@ -140,7 +140,10 @@ describe("Claude saved-reset trigger integration", () => {
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
-		modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+		modelRegistry = new ModelRegistry(authStorage, undefined, {
+			ignoreLocalModelConfig: true,
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	beforeEach(() => {

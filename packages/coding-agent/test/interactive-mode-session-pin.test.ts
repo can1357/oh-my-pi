@@ -29,7 +29,7 @@ describe("InteractiveMode session pin indicator", () => {
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		if (band) cfgComposerShape.set(settings, "band");
-		const registry = new ModelRegistry(createInMemoryAuthStorage());
+		const registry = new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" });
 		cleanups.push(() => registry.authStorage.close());
 		const { session } = await createAgentSession({
 			cwd: dir.path(),

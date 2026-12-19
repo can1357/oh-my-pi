@@ -35,8 +35,8 @@ describe("HookToolWrapper", () => {
 
 	beforeAll(async () => {
 		temp = TempDir.createSync("pi-hook-wrapper-shared-");
-		auth = await AuthStorage.create(temp.join("testauth.db"));
-		registry = new ModelRegistry(auth);
+		auth = await AuthStorage.create(":memory:");
+		registry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

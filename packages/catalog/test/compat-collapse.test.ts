@@ -1,8 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import {
 	collapseBuiltVariants,
 	collapseVariants,
@@ -649,13 +647,10 @@ describe("resolveWireModelId", () => {
 });
 
 describe("merge-point collapsing (resolveProviderModels)", () => {
-	async function tempDb(): Promise<string> {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "variant-collapse-"));
-		return path.join(dir, "models.db");
-	}
-
 	it("converges stale static raw ids with collapsed dynamic results", async () => {
-		const cacheDbPath = await tempDb();
+		// The offline resolve reads the snapshot the first one cached.
+		using _cache = retainModelCacheConnection(":memory:");
+		const cacheDbPath = ":memory:";
 		const staticModels = ["claude-opus-5-low", "claude-opus-5-high", "standalone-model"].map(id =>
 			devinMemberSpec(id),
 		);
@@ -678,7 +673,7 @@ describe("merge-point collapsing (resolveProviderModels)", () => {
 			{
 				providerId: "venice",
 				staticModels: [pairSpec("kimi-k2"), thinkingTwin("kimi-k2-thinking")],
-				cacheDbPath: await tempDb(),
+				cacheDbPath: ":memory:",
 			},
 			"offline",
 		);

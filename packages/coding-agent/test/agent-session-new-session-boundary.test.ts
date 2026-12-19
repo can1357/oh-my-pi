@@ -110,8 +110,10 @@ function texts(messages: readonly AgentMessage[]): Array<string | undefined> {
 describe("AgentSession.newSession boundary", () => {
 	beforeAll(async () => {
 		sharedDir = TempDir.createSync("pi-new-session-boundary-shared-");
-		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 	afterAll(() => {
 		authStorage.close();

@@ -30,7 +30,7 @@ test("each advisor's repeat-read warning counts only its own reads", async () =>
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			settings: Settings.isolated(),
 			sessionManager: SessionManager.inMemory(),
 			disableExtensionDiscovery: true,

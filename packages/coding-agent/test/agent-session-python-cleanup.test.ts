@@ -133,7 +133,7 @@ function skipSleeps(): () => void {
 // Shared in-memory auth and registry: per-session discovery opens <agentDir>/auth.db and rebuilds the model
 // cache (~1s each). A separate agentDir per session keeps per-agent SQLite handles off the project dir on Windows.
 const authStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
+const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 
 describe("AgentSession python cleanup", () => {
 	const tempDirs: TempDir[] = [];

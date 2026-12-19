@@ -46,10 +46,11 @@ async function withSession(
 	options: CreateAgentSessionOptions,
 	check: (session: AgentSession) => void | Promise<void>,
 ): Promise<void> {
-	const authStorage = await AuthStorage.create(tempDir.join("sdk-auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("openai", "test-key");
 	const cwd = options.cwd ?? tempDir.path();
 	const isFork = options.sessionManager?.getHeader()?.parentSession !== undefined;
+	const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
 	let session: AgentSession | undefined;
 	try {
 		({ session } = await createAgentSession({
@@ -57,8 +58,12 @@ async function withSession(
 			cwd,
 			agentDir: tempDir.path(),
 			authStorage,
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+				settings,
+				cacheDbPath: ":memory:",
+			}),
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			settings,
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
@@ -124,14 +129,14 @@ describe("provider prompt-cache key session affinity", () => {
 	it("does not pre-pin parent prompt-cache affinity when a scoped model selects the startup route", async () => {
 		using tempDir = TempDir.createSync("omp-prompt-cache-scoped-model-");
 		const { cwd, manager } = await forkFixture(tempDir);
-		const authStorage = await AuthStorage.create(tempDir.join("scoped-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime(OPENAI_TEST_MODEL.provider, "test-key");
 		try {
 			const options = await buildSessionOptions(
 				parseArgs(["--cwd", cwd, "--models", `${OPENAI_TEST_MODEL.provider}/${OPENAI_TEST_MODEL.id}`]),
 				[{ model: OPENAI_TEST_MODEL, explicitThinkingLevel: false }],
 				manager,
-				new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 				Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			);
 			expect(options.model).toBe(OPENAI_TEST_MODEL);
@@ -144,13 +149,13 @@ describe("provider prompt-cache key session affinity", () => {
 	it("does not pre-pin parent prompt-cache affinity when --output-schema adds the yield tool", async () => {
 		using tempDir = TempDir.createSync("omp-prompt-cache-output-schema-");
 		const { cwd, manager } = await forkFixture(tempDir);
-		const authStorage = await AuthStorage.create(tempDir.join("schema-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const options = await buildSessionOptions(
 				parseArgs(["--cwd", cwd]),
 				[],
 				manager,
-				new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 				Settings.isolated({ "marketplace.autoUpdate": "off" }),
 				undefined,
 				undefined,

@@ -13,7 +13,7 @@ describe("legacy models.json migration", () => {
 		await Bun.write(fx.dir.join("models.json"), JSON.stringify({ models: [] }));
 		expect(fs.existsSync(yml)).toBe(false);
 
-		new ModelRegistry(fx.auth, yml);
+		new ModelRegistry(fx.auth, yml, { cacheDbPath: ":memory:" });
 		expect(fs.existsSync(yml)).toBe(true);
 	});
 

@@ -41,7 +41,7 @@ it("emits agent_end when the usage report never settles", async () => {
 		mock: { responses: [{ throw: "429 quota exceeded. retry-after-ms=11180000" }] },
 		settings: { "compaction.enabled": false, "retry.enabled": false },
 		defaultRole: true,
-		modelRegistry: new ModelRegistry(storage, h.dir.join("models.yml")),
+		modelRegistry: new ModelRegistry(storage, h.dir.join("models.yml"), { cacheDbPath: ":memory:" }),
 	});
 	let agentEnds = 0;
 	session.subscribe(event => {

@@ -91,7 +91,9 @@ describe("AgentSession bash session ownership", () => {
 			agent,
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+				cacheDbPath: ":memory:",
+			}),
 			extensionRunner,
 		});
 		return session;

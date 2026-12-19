@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -35,7 +34,7 @@ afterAll(() => {
 
 beforeEach(async () => {
 	tempDir = TempDir.createSync("pi-idle-initial-render-");
-	authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("openai", "openai-test-key");
 });
 
@@ -64,7 +63,7 @@ function createInteractiveTranscript(history: Message[] = []) {
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		toolRegistry: new Map(),
 	});
 	const ctx = createInteractiveModeContext({

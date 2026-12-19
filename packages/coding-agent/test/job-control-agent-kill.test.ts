@@ -40,7 +40,7 @@ describe("proc://<id>/kill of a running subagent", () => {
 			}),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 		});
 		child.agent.subscribe(event => {
 			if (event.type === "message_end" && event.message.role === "assistant") endedAssistants.push(event.message);

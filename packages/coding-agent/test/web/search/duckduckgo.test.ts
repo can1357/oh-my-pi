@@ -6,7 +6,7 @@ import { parseSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search/query";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
+const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 const duckDuckGoModel = modelRegistry.find("web", "duckduckgo")!;
 
 afterAll(() => {

@@ -1,9 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { verdaModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
@@ -40,13 +38,6 @@ function rosterFetch(ids: string[], calls?: Array<{ url: string; authorization: 
 	}) as FetchImpl;
 }
 
-let tempDir: string | undefined;
-
-afterEach(async () => {
-	if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
-	tempDir = undefined;
-});
-
 describe("Verda provider support", () => {
 	test("Kimi K3.1 Pro resolves as K3 revision 3.1 with the low/high/max ladder", () => {
 		const model = buildModel(spec("kimi-k3-1-pro", { reasoning: true, input: ["text", "image"] }));
@@ -70,12 +61,11 @@ describe("Verda provider support", () => {
 	});
 
 	test("live discovery is the project's roster and merges the documented rows", async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-verda-"));
 		const calls: Array<{ url: string; authorization: string | null }> = [];
 		const { models } = await resolveProviderModels(
 			{
 				...verdaModelManagerOptions({ apiKey: "verda-key", fetch: rosterFetch(["kimi-k3-1-pro"], calls) }),
-				cacheDbPath: path.join(tempDir, "models.db"),
+				cacheDbPath: ":memory:",
 			},
 			"online",
 		);
@@ -93,8 +83,8 @@ describe("Verda provider support", () => {
 	});
 
 	test("a second project key never reads the first project's cached roster", async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-verda-"));
-		const cacheDbPath = path.join(tempDir, "shared.db");
+		using _cache = retainModelCacheConnection(":memory:");
+		const cacheDbPath = ":memory:";
 		const projectA = await resolveProviderModels(
 			{ ...verdaModelManagerOptions({ apiKey: "key-a", fetch: rosterFetch(["kimi-k3-1-pro"]) }), cacheDbPath },
 			"online",

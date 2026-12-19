@@ -65,7 +65,7 @@ async function mainRegistry(): Promise<ModelRegistry> {
 		authStorage.close();
 		await fs.rm(dir, { recursive: true, force: true });
 	});
-	return new ModelRegistry(authStorage, modelsPath, { cacheDbPath: path.join(dir, "models.db") });
+	return new ModelRegistry(authStorage, modelsPath, { cacheDbPath: ":memory:" });
 }
 
 async function startWorker(): Promise<FocusProbe> {

@@ -12,6 +12,7 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -42,7 +43,7 @@ describe("ModelRegistry runtime provider registration", () => {
 		fs.mkdirSync(tempDir, { recursive: true });
 		modelsJsonPath = path.join(tempDir, "models.json");
 		authStorage = await AuthStorage.create(":memory:");
-		registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
+		registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch, cacheDbPath: ":memory:" });
 	});
 
 	afterEach(() => {
@@ -103,7 +104,7 @@ describe("ModelRegistry runtime provider registration", () => {
 	}
 	const withConfig = (providers: Record<string, unknown>, fetch = offlineFetch) => {
 		fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers }));
-		return new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		return new ModelRegistry(authStorage, modelsJsonPath, { fetch, cacheDbPath: ":memory:" });
 	};
 	const getProviderModels = (target: ModelRegistry, provider: string) =>
 		target.getAll().filter(model => model.provider === provider);
@@ -225,6 +226,7 @@ describe("ModelRegistry runtime provider registration", () => {
 	});
 
 	test("refreshRuntimeProviders refetches an extension catalog once it is past the TTL", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
 		const served = ["old-model"];
 		register("ttl-gateway", runtime({ fetchDynamicModels: async () => served.map(id => spec(id)) }));
 		const startedAt = Date.now();
@@ -280,6 +282,8 @@ describe("ModelRegistry runtime provider registration", () => {
 	});
 
 	test("fixed gateway re-registration keeps the URL, bearer and roster from the same registration", async () => {
+		// The reopened registry reads the roster the first one cached.
+		using _cache = retainModelCacheConnection(":memory:");
 		const provider = "runtime-gateway";
 		const requests: Array<[string, string | null]> = [];
 		const fetch: FetchImpl = async (input, init) => {
@@ -296,7 +300,7 @@ describe("ModelRegistry runtime provider registration", () => {
 			);
 		const secondUrl = "https://second-gateway.example";
 
-		const first = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		const first = new ModelRegistry(authStorage, modelsJsonPath, { fetch, cacheDbPath: ":memory:" });
 		registerGateway(first, "https://first-gateway.example", "first-key");
 		registerGateway(first, secondUrl, "second-key");
 		const fixed = first.find(provider, baseModel.id);
@@ -307,7 +311,7 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(requests).toEqual([[`${secondUrl}/v1/pi/models`, "Bearer second-key"]]);
 		expect(first.find(provider, "account-only")).toBeDefined();
 
-		const reopened = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		const reopened = new ModelRegistry(authStorage, modelsJsonPath, { fetch, cacheDbPath: ":memory:" });
 		registerGateway(reopened, secondUrl, "second-key");
 		await reopened.refreshProvider(provider, "offline");
 		expect(reopened.find(provider, "account-only")).toBeDefined();
@@ -407,7 +411,7 @@ describe("ModelRegistry runtime provider registration", () => {
 				.getAll()
 				.filter(model => model.provider.endsWith("-runtime-provider"))
 				.map(model => model.id);
-		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry, cacheDbPath: ":memory:" });
 		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
 		try {
 			mirror.applyMirrorBatch(snapshot);
@@ -439,9 +443,10 @@ describe("ModelRegistry runtime provider registration", () => {
 				}
 				throw new Error("network disabled in model-registry runtime test");
 			},
+			cacheDbPath: ":memory:",
 		});
 		await owner.refresh("online");
-		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner });
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner, cacheDbPath: ":memory:" });
 		const { snapshot, unsubscribe } = owner.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
 		mirror.applyMirrorBatch(snapshot);
 		unsubscribe();
@@ -503,12 +508,13 @@ describe("ModelRegistry runtime provider registration", () => {
 	});
 
 	test("runtime-discovered models retain their extended context window across offline policy reload", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
 		const provider = "runtime-extended-context";
 		const settings = Settings.isolated();
 		cfgExtendedContext.set(settings, false);
 		const policyRegistry = new ModelRegistry(authStorage, modelsJsonPath, {
 			settings,
-			cacheDbPath: path.join(tempDir, "models.db"),
+			cacheDbPath: ":memory:",
 			fetch: offlineFetch,
 		});
 		const discover = vi.fn(async () => [{ ...baseModel, contextWindow: 272_000, maxContextWindow: 872_000 }]);
@@ -537,7 +543,10 @@ describe("ModelRegistry runtime provider registration", () => {
 		const catalogFetch = vi.fn<FetchImpl>(async input => {
 			throw new Error(`Unexpected built-in catalog fetch: ${String(input)}`);
 		});
-		const overrideRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: catalogFetch });
+		const overrideRegistry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: catalogFetch,
+			cacheDbPath: ":memory:",
+		});
 		const runtimeFetch = vi.fn(async () => [spec("runtime-anthropic-model")]);
 		register(
 			"anthropic",
@@ -577,7 +586,10 @@ describe("ModelRegistry runtime provider registration", () => {
 			else signal.addEventListener("abort", onAbort, { once: true });
 			return promise;
 		};
-		const stalledRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: stalledFetch });
+		const stalledRegistry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: stalledFetch,
+			cacheDbPath: ":memory:",
+		});
 
 		const firstRefresh = stalledRegistry.refreshProvider("anthropic", "online");
 		await drainMicrotasksUntil(() => catalogFetches === 1, "first shared-catalog fetch did not start");
@@ -802,7 +814,7 @@ describe("ModelRegistry runtime provider registration", () => {
 		const gated: ModifyModels = models =>
 			models.map(model => (model.provider === "anthropic" ? { ...model, name: `${model.name} (gated)` } : model));
 		register("gated-provider", oauthConfig("gated-provider", gated), "ext://oauth");
-		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry, cacheDbPath: ":memory:" });
 		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
 		mirror.applyMirrorBatch(snapshot);
 		const names = (catalog: ModelRegistry) => catalog.getProviderModels("anthropic").map(model => model.name);
@@ -1038,6 +1050,8 @@ describe("ModelRegistry runtime provider registration", () => {
 		});
 
 		test("model cache does not serialize provider credentials", async () => {
+			// Reads the cache file's bytes, so this test keeps the cache beside models.json.
+			registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
 			register(
 				provider,
 				runtime({ apiKey: fakeKey, authHeader: true, fetchDynamicModels: async () => [gatedModel] }),

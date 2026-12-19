@@ -4,7 +4,7 @@ import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import * as kimiOauth from "@oh-my-pi/pi-ai/registry/oauth/kimi";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
+import { authFixture, oauthCredential } from "./helpers/uai1";
 
 const provider = "kimi-code";
 const hour = 60 * 60_000;
@@ -34,7 +34,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("AuthStorage Kimi OAuth ranking", () => {
 	const byAccount = new Map<string, UsageReport>();
-	const fixture = diskAuthFixture({
+	const fixture = authFixture({
 		usageProviderResolver: candidate =>
 			candidate === provider
 				? {
@@ -121,7 +121,7 @@ test("maps the JWT identity and schedules token expiry five minutes early", asyn
 });
 
 describe("Kimi OAuth refresh through AuthStorage", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 	test("refreshes and persists tokens while the stored credential is still nominally valid", async () => {
 		const expires = issuedAt + hour - expirySkew;
 		vi.spyOn(Date, "now").mockReturnValue(expires - 60_000);

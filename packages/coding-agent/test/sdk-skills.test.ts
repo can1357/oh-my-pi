@@ -95,8 +95,10 @@ describe("createAgentSession skills option", () => {
 
 	beforeAll(async () => {
 		sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sdk-skills-shared-"));
-		sharedAuthStorage = await AuthStorage.create(path.join(sharedDir, "auth.db"));
-		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir, "models.yml"));
+		sharedAuthStorage = await AuthStorage.create(":memory:");
+		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir, "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	afterAll(() => {

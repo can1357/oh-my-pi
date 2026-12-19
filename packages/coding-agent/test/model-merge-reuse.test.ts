@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
-import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { EARLIEST_EFFECTIVE_FROM, NO_RECURRING_TARIFF } from "@oh-my-pi/pi-catalog/pricing";
@@ -85,7 +85,8 @@ describe("model merge reuse", () => {
 		const flags = { omitMaxOutputTokens: true, supportsTools: true };
 		const existing = ["fallback", "explicit"].map(id => ({ ...fixtureModel(id), ...flags }));
 		spyOn(catalogModels, "getBundledModels").mockImplementation(provider => (provider === "openai" ? existing : []));
-		const cachePath = fx.dir.join("models.db");
+		const cachePath = ":memory:";
+		using _cache = retainModelCacheConnection(cachePath);
 		const explicit = { contextWindow: 4096, maxTokens: 512, omitMaxOutputTokens: false, supportsTools: false };
 		writeModelCache(
 			"openai",
@@ -99,7 +100,7 @@ describe("model merge reuse", () => {
 			cachePath,
 		);
 		const cached = readModelCache("openai", 60_000, Date.now, cachePath);
-		const registry = new ModelRegistry(fx.auth, fx.dir.join("models.yml"));
+		const registry = new ModelRegistry(fx.auth, fx.dir.join("models.yml"), { cacheDbPath: cachePath });
 
 		const available = registry.getAvailableForProviders(new Set(["openai"]));
 		expect(available.map(model => model.id)).toEqual(["fallback", "explicit"]);

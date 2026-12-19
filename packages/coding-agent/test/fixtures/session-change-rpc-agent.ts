@@ -27,9 +27,9 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // - A model call whose last user message contains "long turn" stays open until aborted; others reply at once.
 // SESSION_CHANGE_PROVIDER_SESSION_ID=<id> pins AgentSession's providerSessionId.
 const cwd = process.cwd();
-const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 const sessionManager = SessionManager.create(cwd, cwd);
 const runtime = new ExtensionRuntime();
 

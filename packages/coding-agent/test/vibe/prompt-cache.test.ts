@@ -31,11 +31,12 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 	// retry a failed request with backoff; fail the classification outright, as offline, so each
 	// worker falls back to its provisional level at once.
 	vi.spyOn(autoThinking, "classifyDifficulty").mockRejectedValue(new Error("Network is disabled in this test"));
-	const authStorage = await AuthStorage.create(directory.join("auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("muse-code", JSON.stringify({ oauthAccessToken: "test-oauth", apiKey: "test-key" }));
 	const modelId = "muse-spark-1.3-contributor";
 	const modelRegistry = new ModelRegistry(authStorage, directory.join("models.yml"), {
 		fetch: async () => Response.json({ data: [{ id: modelId, object: "model", created: 0, owned_by: "meta" }] }),
+		cacheDbPath: ":memory:",
 	});
 	await modelRegistry.refreshProvider("muse-code", "online");
 	const settings = Settings.isolated({

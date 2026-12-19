@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { scalewayModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { listFetch, spec, withTempDir } from "./helpers/ucatalog2";
+import { listFetch, spec } from "./helpers/ucatalog2";
 
 /** A row as `/v1/models` reports it with no bundled reference: no capabilities, limits, or prices. */
 const bare = (id: string) =>
@@ -62,13 +61,8 @@ describe("Scaleway provider support", () => {
 				"llama-3.3-70b-instruct",
 			].map(id => ({ id, object: "model" })),
 		);
-		const models = await withTempDir(async dir => {
-			const options = {
-				...scalewayModelManagerOptions({ apiKey: "scw-key", fetch }),
-				cacheDbPath: path.join(dir, "models.db"),
-			};
-			return (await resolveProviderModels(options, "online")).models;
-		});
+		const options = { ...scalewayModelManagerOptions({ apiKey: "scw-key", fetch }), cacheDbPath: ":memory:" };
+		const { models } = await resolveProviderModels(options, "online");
 
 		expect(calls).toMatchObject([{ url: "https://api.scaleway.ai/v1/models", authorization: "Bearer scw-key" }]);
 		expect(models.map(model => model.id).sort()).toEqual(["glm-5.3", "llama-3.3-70b-instruct"]);

@@ -4,7 +4,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTtsrEnabled } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
 import { cfgInterruptMode, cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgToolsFormat } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as cfg from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -14,7 +15,9 @@ const TREE_MARKER = "live-settings-tree-marker/";
 
 it("applies code-driven settings to the running agent and rebuilds the prompt once per batch", async () => {
 	using dir = TempDir.createSync("pi-live-settings-");
-	const modelRegistry = new ModelRegistry(await discoverAuthStorage(dir.path()));
+	const modelRegistry = new ModelRegistry(await AuthStorage.create(":memory:"), undefined, {
+		cacheDbPath: ":memory:",
+	});
 	const settings = Settings.isolated();
 	let builds = 0;
 	const { session: live } = await createAgentSession({
@@ -86,7 +89,6 @@ it("applies code-driven settings to the running agent and rebuilds the prompt on
 		expect(live.systemPrompt.join("\n")).toContain(TREE_MARKER);
 	} finally {
 		await live.dispose();
-		// The discovered auth DB lives in dir; Windows cannot delete it while open.
 		modelRegistry.authStorage.close();
 	}
 });

@@ -37,7 +37,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 
 	beforeEach(async () => {
 		dir = await TempDir.create("omp-subagent-mcp-follow-");
-		authStorage = await AuthStorage.create(dir.join("auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "test-key");
 		manager = new MCPManager(dir.path(), async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 	});
@@ -60,7 +60,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated(),
 			model: getBundledModel("openai", "gpt-4o-mini"),

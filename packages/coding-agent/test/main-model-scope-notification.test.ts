@@ -132,7 +132,7 @@ describe("startup model fallback notice after first-run setup", () => {
 		});
 		const originalIsTTY = process.stdin.isTTY;
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-		const authStorage = await AuthStorage.create(tmp.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
 			await expect(

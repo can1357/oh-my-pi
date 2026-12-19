@@ -59,7 +59,7 @@ function isTestGlobals(value: unknown): value is MemoryTestGlobals {
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 if (!model) throw new Error("memory fixture: bundled anthropic/claude-sonnet-4-5 missing");
-const modelRegistry = new ModelRegistry(createInMemoryAuthStorage());
+const modelRegistry = new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" });
 
 function childSession(settings: Settings): AgentSession {
 	return new AgentSession({

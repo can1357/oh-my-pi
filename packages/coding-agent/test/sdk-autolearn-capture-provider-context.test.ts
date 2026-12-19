@@ -23,7 +23,7 @@ it("runs the primary's snapcompact transform on the auto-learn capture request",
 		registry: (authStorage, modelsPath) => {
 			// The registry reads its config as it is built, before any await could write it.
 			fs.writeFileSync(modelsPath, Bun.YAML.stringify({ providers: { "capture-proxy": PROXY } }));
-			return new ModelRegistry(authStorage, modelsPath);
+			return new ModelRegistry(authStorage, modelsPath, { cacheDbPath: ":memory:" });
 		},
 	});
 	const captured = Promise.withResolvers<void>();
