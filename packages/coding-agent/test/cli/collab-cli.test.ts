@@ -149,6 +149,20 @@ describe("Collab CLI", () => {
 		expectNoUrls(text);
 	});
 
+	it("shows how many background jobs a host waits on only while it waits on some", async () => {
+		const hosts = [
+			host("one", { backgroundJobs: 1 }),
+			host("none", { backgroundJobs: 0 }),
+			host("older", {}),
+			host("two", { backgroundJobs: 2 }),
+		];
+		const text = plain(await runCommand(["list"], await registryWith(...hosts)));
+		expect(text.match(/waiting on \d+ background jobs?/g)?.sort()).toEqual([
+			"waiting on 1 background job",
+			"waiting on 2 background jobs",
+		]);
+	});
+
 	it("renders no activity token for a host that does not report busy", async () => {
 		const text = plain(await runCommand(["list"], await registryWith(host("charlie", { busy: null }))));
 		expect(text).toContain("host-charlie");

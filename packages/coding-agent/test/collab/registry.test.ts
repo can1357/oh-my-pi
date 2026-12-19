@@ -278,6 +278,17 @@ describe("collab registry", () => {
 		expect((await listCollabHosts({ dir })).map(host => [host.sessionId, host.busy])).toEqual([["older-host", null]]);
 	});
 
+	it("lists a host that omits backgroundJobs without a count and drops one that reports a bad count", async () => {
+		const dir = await tempDir();
+		// An omp older than the `backgroundJobs` field: same protocol version, the key is simply absent.
+		await publish(dir, makeFixture({ sessionId: "older-host" }));
+		await publish(dir, makeFixture({ sessionId: "broken-host", backgroundJobs: -1 }));
+		const [host, ...rest] = await listCollabHosts({ dir });
+		expect(rest).toEqual([]);
+		expect(host?.sessionId).toBe("older-host");
+		expect(host).not.toHaveProperty("backgroundJobs");
+	});
+
 	it("keeps a legacy host's unclassified input distinct from no input", async () => {
 		const dir = await tempDir();
 		await publish(dir, makeFixture({ inputRequired: true }));
