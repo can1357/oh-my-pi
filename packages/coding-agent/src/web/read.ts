@@ -50,6 +50,10 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 	const http = session ?? (fetchOverride ? new HttpSession(fetchOverride) : sharedHttpSession);
 	const callerHeaders = new Headers(headers?.map(({ name, value }) => [name, value]));
 	const userAgent = callerHeaders.get("user-agent");
+	// Backend-supplied extra headers are scoped to their origin: names only, values stay in the native reader.
+	const originScopedHeaders = [
+		...new Set((readerOptions.remote ?? []).flatMap(backend => (backend.headers ?? []).map(header => header.name))),
+	];
 	callerHeaders.delete("user-agent");
 	const reader = new Reader({
 		...readerOptions,
@@ -84,6 +88,7 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 				maxBytes: cap,
 				skipBody,
 				retry: step.retry,
+				originScopedHeaders,
 				timeoutMs,
 				signal,
 			});

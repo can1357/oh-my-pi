@@ -182,12 +182,26 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 		Kind::Parallel => parallel_request(backend, target, "Extract the main content")?,
 		_ => return None,
 	};
+	append_backend_headers(&mut request, backend);
+	Some(request)
+}
+
+/// Append `backend`'s configured extra headers to `request`. A header is added
+/// unless the request already sets that name itself (compared against the
+/// request's own headers only, so repeated custom names keep every value, as
+/// `ReaderHeader` documents). Shared by [`request`] and the site paths that
+/// build a backend request directly, so both honor the same headers.
+pub(crate) fn append_backend_headers(request: &mut Request, backend: &Backend) {
+	let own: Vec<String> = request
+		.headers
+		.iter()
+		.map(|(name, _)| name.to_lowercase())
+		.collect();
 	for (name, value) in &backend.headers {
-		if header(&request.headers, name).is_none() {
+		if !own.iter().any(|existing| existing == &name.to_lowercase()) {
 			request.headers.push((name.clone(), value.clone()));
 		}
 	}
-	Some(request)
 }
 
 /// Ask Parallel for excerpts matching a site-specific extraction objective.
@@ -385,10 +399,19 @@ mod tests {
 		let mut jina = backend(Kind::Jina, Some("k"), None);
 		jina.headers = vec![
 			("X-Proxy-Token".to_owned(), "proxy".to_owned()),
+			("X-Custom".to_owned(), "one".to_owned()),
+			("x-custom".to_owned(), "two".to_owned()),
 			("authorization".to_owned(), "Bearer configured".to_owned()),
 		];
 		let request = request(&jina, &Url::parse("https://x.test/post").unwrap()).unwrap();
 		assert_eq!(header(&request.headers, "x-proxy-token"), Some("proxy"));
+		let customs: Vec<&str> = request
+			.headers
+			.iter()
+			.filter(|(name, _)| name.eq_ignore_ascii_case("x-custom"))
+			.map(|(_, value)| value.as_str())
+			.collect();
+		assert_eq!(customs, ["one", "two"]);
 		let authorizations: Vec<&str> = request
 			.headers
 			.iter()

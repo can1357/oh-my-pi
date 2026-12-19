@@ -133,6 +133,41 @@ it("does not forward a POST body to another origin on a 307", async () => {
 	expect(received).toBe(false);
 });
 
+it("drops origin-scoped backend headers on a cross-origin redirect but keeps them same-origin", async () => {
+	const seen: Record<string, string | null> = {};
+	using outside = serve(request => {
+		seen.proxy = request.headers.get("x-proxy-token");
+		seen.keep = request.headers.get("x-keep");
+		return new Response("outside");
+	});
+	using server = serve(request => {
+		if (new URL(request.url).pathname === "/start") return redirect(outside.url.href);
+		if (new URL(request.url).pathname === "/same") return redirect("/done");
+		return new Response(
+			`${request.headers.get("x-proxy-token") ?? "absent"}:${request.headers.get("x-keep") ?? "absent"}`,
+		);
+	});
+	const headers = [
+		{ name: "x-proxy-token", value: "secret" },
+		{ name: "x-keep", value: "yes" },
+	];
+	const crossOrigin = await new HttpSession().request({
+		url: new URL("/start", server.url).href,
+		headers,
+		originScopedHeaders: ["x-proxy-token"],
+	});
+	expect(crossOrigin.status).toBe(200);
+	expect(seen.proxy).toBeNull();
+	expect(seen.keep).toBe("yes");
+
+	const sameOrigin = await new HttpSession().request({
+		url: new URL("/same", server.url).href,
+		headers,
+		originScopedHeaders: ["x-proxy-token"],
+	});
+	expect(sameOrigin.body?.toString()).toBe("secret:yes");
+});
+
 it("does not dispatch an HTTPS-to-HTTP redirect", async () => {
 	let dispatched = 0;
 	using server = serve(() => {
