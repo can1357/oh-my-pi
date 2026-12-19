@@ -61,22 +61,22 @@ bun install -g @oh-my-pi/pi-coding-agent
 
 ```sh
 # 直接运行预编译版本，支持 Linux 和 macOS（x86_64 和 ARM64）
-nix run https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
+nix run github:can1357/oh-my-pi/nix-release
 
 # 或安装到当前配置（Nix < 2.30 使用 `nix profile install`）
-nix profile add https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
+nix profile add github:can1357/oh-my-pi/nix-release
 
 # 从源码编译。可将 main 替换为测试版标签或提交哈希。
 nix run github:can1357/oh-my-pi/main
 ```
 
-在 flake 配置中，请将 `inputs.omp.url` 固定到包含 `omp-nix.tar.gz` 的[发行版](https://github.com/can1357/oh-my-pi/releases)，将下方的 `vX.Y.Z` 替换为对应的标签。这里不要用 `latest`，否则新版本发布后，新机器下载的文件将与 `flake.lock` 中的哈希值不符。升级时，修改标签并运行 `nix flake update omp`。
+`nix-release` 分支跟踪稳定版。将 `flake.lock` 提交到版本库，即可在不同机器上使用相同版本。升级时运行 `nix flake update omp`，无需修改 URL。
 
 预编译版和源码版 flake 都提供 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 和 `homeManagerModules.default`。以 Home Manager 为例：
 
 ```nix
 {
-  inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/download/vX.Y.Z/omp-nix.tar.gz";
+  inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
   # 如需从源码编译，将 URL 改为 "github:can1357/oh-my-pi/main"。
 
   # In your Home Manager module:

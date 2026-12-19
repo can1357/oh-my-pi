@@ -1289,10 +1289,6 @@ jobs:
          - run: bun install --frozen-lockfile
          - name: Build browser relay artifacts
            run: bun run --cwd packages/browser-relay build
-         - name: Package prebuilt Nix flake
-           env:
-              RELEASE_TAG: ${{ needs.release_metadata.outputs.release-tag }}
-           run: bash nix/release.sh "$RELEASE_TAG" packages/coding-agent/binaries omp-nix.tar.gz
          # Generated after every other release asset is in place and before
          # the release is created, so SHA256SUMS.txt itself ships as an asset
          # and covers every other file uploaded alongside it.
@@ -1301,7 +1297,6 @@ jobs:
               bun run ci:release:checksums SHA256SUMS.txt \
                 packages/coding-agent/binaries/omp-* \
                 packages/browser-relay/dist/omp-browser-relay-extension.zip \
-                omp-nix.tar.gz \
                 LICENSE
          # SHA256SUMS.txt.p7s: a detached, timestamped CMS signature from the
          # Stencil Labs, Inc. code signing certificate, for checks without gh.
@@ -1322,12 +1317,32 @@ jobs:
               files: |
                  packages/coding-agent/binaries/omp-*
                  packages/browser-relay/dist/omp-browser-relay-extension.zip
-                 omp-nix.tar.gz
                  LICENSE
                  SHA256SUMS.txt
                  SHA256SUMS.txt.p7s
               body_path: release-notes.md
               generate_release_notes: true
+
+   # Publish independently so a branch permission failure cannot block npm or
+   # build.stencil.so. Serialize publishers and never move the branch backwards.
+   release_nix:
+      name: Update prebuilt Nix flake
+      if: ${{ !cancelled() && needs.release_github.result == 'success' &&
+         needs.release_metadata.outputs.channel == 'stable' }}
+      needs: [release_metadata, release_github]
+      runs-on: ubuntu-22.04
+      concurrency: nix-release
+      permissions:
+         contents: write
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         - name: Publish nix-release from the release checksums
+           env:
+              GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              RELEASE_TAG: ${{ needs.release_metadata.outputs.release-tag }}
+           run: |
+              gh release download "$RELEASE_TAG" --pattern SHA256SUMS.txt
+              bash nix/release.sh "$RELEASE_TAG" SHA256SUMS.txt
 
    # Publishes the release binaries to build.stencil.so, which serves them
    # (with binary patches between releases) to `omp update`, the install

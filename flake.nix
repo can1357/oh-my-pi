@@ -86,22 +86,17 @@
           rustToolchain = rustToolchainFor system;
         };
 
-      # CI adds the binary manifest only to the release archive.
-      isRelease = builtins.pathExists ./nix/release.json;
       packageFor =
         system:
         let
           pkgs = pkgsFor system;
           localPkgs = localPackagesFor system;
         in
-        if isRelease then
-          pkgs.callPackage ./nix/release.nix { }
-        else
-          pkgs.callPackage ./nix/package.nix {
-            source = self.outPath;
-            inherit (localPkgs) bun bun2nix;
-            craneLib = (crane.mkLib pkgs).overrideToolchain localPkgs.rustToolchain;
-          };
+        pkgs.callPackage ./nix/package.nix {
+          source = self.outPath;
+          inherit (localPkgs) bun bun2nix;
+          craneLib = (crane.mkLib pkgs).overrideToolchain localPkgs.rustToolchain;
+        };
     in
     {
       packages = forAllSystems (
@@ -124,17 +119,15 @@
         omp = self.apps.${system}.default;
       });
 
-      devShells = nixpkgs.lib.optionalAttrs (!isRelease) (
-        forAllSystems (
-          system:
-          let
-            pkgs = pkgsFor system;
-            localPackages = localPackagesFor system;
-          in
-          {
-            default = import ./nix/dev-shell.nix ({ inherit pkgs; } // localPackages);
-          }
-        )
+      devShells = forAllSystems (
+        system:
+        let
+          pkgs = pkgsFor system;
+          localPackages = localPackagesFor system;
+        in
+        {
+          default = import ./nix/dev-shell.nix ({ inherit pkgs; } // localPackages);
+        }
       );
 
       checks = forAllSystems (
@@ -183,10 +176,6 @@
             pkgs.runCommand "omp-module-evaluation" { } "touch $out";
         in
         {
-          modules = modulesEvaluate;
-          omp = self.packages.${system}.default;
-        }
-        // pkgs.lib.optionalAttrs (!isRelease) {
           bun-lock = pkgs.runCommand "omp-bun-lock" { nativeBuildInputs = [ bun2nix ]; } ''
             cp -R ${self.outPath} source
             chmod -R u+w source
@@ -197,6 +186,8 @@
             diff -u nix/bun.expected.nix nix/bun.nix
             touch "$out"
           '';
+          modules = modulesEvaluate;
+          omp = self.packages.${system}.default;
         }
       );
 

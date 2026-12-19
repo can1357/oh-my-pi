@@ -76,22 +76,22 @@ bun install -g @oh-my-pi/pi-coding-agent
 
 ```sh
 # Run the prebuilt release on Linux or macOS (x86_64 and ARM64)
-nix run https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
+nix run github:can1357/oh-my-pi/nix-release
 
 # Install into your active profile (Nix < 2.30: nix profile install)
-nix profile add https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
+nix profile add github:can1357/oh-my-pi/nix-release
 
 # Compile from source instead. Replace main with a beta tag or commit to pin it.
 nix run github:can1357/oh-my-pi/main
 ```
 
-For reproducible rebuilds, pin the flake input to a [release](https://github.com/can1357/oh-my-pi/releases) that includes `omp-nix.tar.gz`. Replace `vX.Y.Z` with its tag:
+To follow stable releases, add this input to your flake:
 
 ```nix
-inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/download/vX.Y.Z/omp-nix.tar.gz";
+inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
 ```
 
-Don't use `latest` as a flake input. After the next release, a fresh machine would download an archive that doesn't match `flake.lock`. To upgrade, change the tag and run `nix flake update omp`.
+Commit your `flake.lock` to keep the same release across machines. Run `nix flake update omp` to upgrade without editing the URL.
 
 Flake consumers can also use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default` (which exposes `programs.omp.enable` and `programs.omp.settings`).
 

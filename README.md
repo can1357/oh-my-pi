@@ -64,22 +64,22 @@ bun install -g @oh-my-pi/pi-coding-agent
 
 ```sh
 # Run the prebuilt release on Linux or macOS (x86_64 and ARM64)
-nix run https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
+nix run github:can1357/oh-my-pi/nix-release
 
 # Or install into the active profile (Nix < 2.30: `nix profile install`)
-nix profile add https://github.com/can1357/oh-my-pi/releases/latest/download/omp-nix.tar.gz
+nix profile add github:can1357/oh-my-pi/nix-release
 
 # Compile from source instead. Replace main with a beta tag or commit to pin it.
 nix run github:can1357/oh-my-pi/main
 ```
 
-For a flake input, pin `inputs.omp.url` to a [release](https://github.com/can1357/oh-my-pi/releases) that includes `omp-nix.tar.gz`. Replace `vX.Y.Z` below with its tag. Avoid `latest` here: after the next release, a fresh machine would fetch a different archive than `flake.lock` expects. To upgrade, change the tag and run `nix flake update omp`.
+The `nix-release` branch tracks stable releases. Commit your `flake.lock` to keep the same version across machines. Run `nix flake update omp` to upgrade without editing the URL.
 
 Both the release and source flakes expose `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, and `homeManagerModules.default`. For example, with Home Manager:
 
 ```nix
 {
-  inputs.omp.url = "https://github.com/can1357/oh-my-pi/releases/download/vX.Y.Z/omp-nix.tar.gz";
+  inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
   # To compile from source instead, set the URL to "github:can1357/oh-my-pi/main".
 
   # In your Home Manager module:
