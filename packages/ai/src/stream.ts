@@ -48,7 +48,6 @@ import type { AntigravityCliOptions } from "./providers/antigravity-cli";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
-import { type FactoryDroidOptions, streamFactoryDroid } from "./providers/factory-droid";
 import { streamGitLabDuo } from "./providers/gitlab-duo";
 import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
@@ -646,12 +645,6 @@ function streamDispatch<TApi extends Api>(
 	}
 	if (model.api === "bedrock-converse-stream") {
 		return streamBedrock(model as Model<"bedrock-converse-stream">, context, requestOptions as BedrockOptions);
-	}
-	if (model.api === "factory-droid-agent") {
-		return streamFactoryDroid(model as Model<"factory-droid-agent">, context, {
-			...(requestOptions as FactoryDroidOptions),
-			waitForTerminalDrain: limited,
-		});
 	}
 
 	const { model: providerModel, options: preparedOptions } = prepareProviderRequest(
@@ -1575,7 +1568,11 @@ function mapOptionsForApi<TApi extends Api>(
 		repetitionPenalty: options?.repetitionPenalty,
 		stopSequences: options?.stopSequences,
 		frequencyPenalty: options?.frequencyPenalty,
-		maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
+		// Responses rejects smaller caps, including when selected through OpenRouter.
+		maxTokens:
+			options?.cacheReplay && isOpenAIResponsesPromptCacheSurface(model)
+				? 16
+				: (options?.maxTokens ?? model.maxTokens ?? undefined),
 		signal: options?.signal,
 		maxHttpAttempts: options?.maxHttpAttempts,
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
@@ -1681,7 +1678,7 @@ function mapOptionsForApi<TApi extends Api>(
 			if (thinkingMode === "anthropic-adaptive") {
 				return castApi<"anthropic-messages">({
 					...base,
-					maxTokens: maxTokensWithThinking,
+					maxTokens: options.cacheReplay ? base.maxTokens : maxTokensWithThinking,
 					requestModelId: resolveWireModelId(model, reasoning),
 					thinkingEnabled: true,
 					effort,
@@ -1751,6 +1748,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "bedrock-converse-stream": {
 			const bedrockBase: BedrockOptions = {
 				...base,
+				estimatedPromptTokens: options?.estimatedPromptTokens,
 				// Explicit reasoning-off must fold here like the anthropic-messages
 				// branch: the provider gates thinking only on `reasoning`, and the
 				// budget path below must not inflate a capped request for thinking
@@ -1771,6 +1769,7 @@ function mapOptionsForApi<TApi extends Api>(
 			// wants, so add the effort's budget on top. Uncapped requests keep the
 			// provider default.
 			if (model.thinking?.mode === "anthropic-adaptive") {
+				if (options?.cacheReplay) return castApi<"bedrock-converse-stream">(bedrockBase);
 				const reasoning = bedrockBase.reasoning;
 				const budget = reasoning
 					? (options?.thinkingBudgets?.[reasoning] ?? BEDROCK_CLAUDE_THINKING[reasoning])
@@ -2079,27 +2078,6 @@ function mapOptionsForApi<TApi extends Api>(
 				externalToolExecutor: options?.cursorExternalToolExecutor,
 				wireModelId: resolveWireModelId(cursorModel, effort),
 				hideThinkingSummary: options?.hideThinkingSummary,
-			});
-		}
-
-		case "factory-droid-agent": {
-			const factoryModel = model as Model<"factory-droid-agent">;
-			const reasoning =
-				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff
-					? requireSupportedEffort(factoryModel, options.reasoning)
-					: undefined;
-			return castApi<"factory-droid-agent">({
-				...base,
-				// The wrapper resolves native defaults for the selected OAuth
-				// account; do not turn the discovery scope's cap into a caller cap.
-				maxTokens: options?.maxTokens,
-				reasoning,
-				disableReasoning: options?.disableReasoning || options?.forceReasoningOff,
-				disableServerSideFallback: options?.disableServerSideFallback,
-				hideThinkingSummary: options?.hideThinkingSummary,
-				textVerbosity: options?.textVerbosity,
-				serviceTier: options?.serviceTier,
-				toolChoice: options?.toolChoice,
 			});
 		}
 
