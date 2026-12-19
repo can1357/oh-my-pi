@@ -6,7 +6,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
-import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
+import { CollabHost, type CollabHostOptions } from "@oh-my-pi/pi-coding-agent/collab/host";
 import {
 	type AgentSnapshot,
 	COLLAB_PROTO,
@@ -70,9 +70,9 @@ export interface TestGuest {
 	frames: CollabFrame[];
 }
 
-/** Start a `CollabHost` on `ctx` and expose its link's parts plus a guest joiner. */
-export async function startHost(ctx: InteractiveModeContext) {
-	const host = new CollabHost(ctx);
+/** Start a `CollabHost` on `ctx` (with `options`) and expose its link's parts plus a guest joiner. */
+export async function startHost(ctx: InteractiveModeContext, options?: CollabHostOptions) {
+	const host = new CollabHost(ctx, options);
 	cleanups.push(() => host.stop("test done"));
 	await host.start("ws://localhost:8788");
 	const parsed = parseCollabLink(host.link);

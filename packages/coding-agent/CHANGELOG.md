@@ -95,6 +95,7 @@
 - Reopening or switching to a session whose only thinking level came from a temporary retry fallback now uses the configured default thinking level instead of the fallback's ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
 - Spotlight's compacted view of a fixed-width ASCII table keeps an empty cell in its column instead of shifting later values left ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the SDK examples and README quick reference so they work with the published package APIs ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
+- Added the collab `control` guest capability: a full-link guest that asks for it in `hello.capabilities` and is granted it in `welcome.capabilities` sends `control` requests answered by a targeted `control-reply`, to list the models, thinking levels and commands through the same session methods RPC mode's commands call ([#23178](https://github.com/can1357/oh-my-pi/pull/23178) by [@mttzzz](https://github.com/mttzzz))
 
 ### Removed
 
