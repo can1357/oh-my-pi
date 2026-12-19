@@ -5,6 +5,9 @@
 ### Added
 
 - Added per-backend `headers` to `ReaderRemoteBackend`: extra request headers on remote reader calls, never replacing a header the reader sets itself ([#23438](https://github.com/can1357/oh-my-pi/pull/23438) by [@abilliontokens](https://github.com/abilliontokens))
+### Fixed
+
+- Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
 
 ## [19.8.3] - 2026-12-19
 
