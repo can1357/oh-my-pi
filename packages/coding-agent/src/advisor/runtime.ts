@@ -341,14 +341,6 @@ export class AdvisorRuntime {
 	 * terminal turn ends the cascade, or on reset, so a later refusal starts fresh.
 	 */
 	readonly #refusalModelsTried = new Set<string>();
-	/**
-	 * Model identities this failing batch has already recovered away from. Every
-	 * successful `onTurnError` resets {@link #consecutiveFailures}, so a chain
-	 * whose keys point back at each other (`A→B`, `B→A`) would keep the batch
-	 * alive forever once the left model's cooldown expired. One recovery per
-	 * failed model, cleared when the batch ends.
-	 */
-	readonly #fallbackModelsTried = new Set<string>();
 	readonly #configuredIncludeThinking: boolean;
 	/** Whether primary reasoning is included in advisor deltas for the current model. */
 	#includeThinking: boolean;
@@ -665,7 +657,6 @@ export class AdvisorRuntime {
 		this.#held = [];
 		this.#backlog = 0;
 		this.#consecutiveFailures = 0;
-		this.#fallbackModelsTried.clear();
 		this.#failureNotified = false;
 		this.#advisorRegexSecretValues.clear();
 		this.#wakeAllWaiters();
@@ -806,7 +797,6 @@ export class AdvisorRuntime {
 		this.#droppedBacklogs = 0;
 		this.#consecutiveQuarantines = 0;
 		this.#refusalModelsTried.clear();
-		this.#fallbackModelsTried.clear();
 		this.#failureNotified = false;
 		this.#resetAdvisorContext(true, true, reason);
 	}
@@ -829,7 +819,6 @@ export class AdvisorRuntime {
 		this.#consecutiveFailures = 0;
 		this.#failing = false;
 		this.#droppedBacklogs = 0;
-		this.#fallbackModelsTried.clear();
 		this.#failureNotified = false;
 		this.#clearSeenContext();
 		this.#wakeAllWaiters();
@@ -1416,7 +1405,6 @@ export class AdvisorRuntime {
 		}
 	}
 	#notifyTurnAbandoned(): void {
-		this.#fallbackModelsTried.clear();
 		try {
 			this.host.onTurnAbandoned?.();
 		} catch (err) {
@@ -1551,7 +1539,6 @@ export class AdvisorRuntime {
 					this.#droppedBacklogs = 0;
 					this.#consecutiveQuarantines = 0;
 					this.#refusalModelsTried.clear();
-					this.#fallbackModelsTried.clear();
 					if (this.host.onTurnSuccess) {
 						try {
 							await raceWithSignal(Promise.resolve(this.host.onTurnSuccess()), iterationAbort.signal);
@@ -1682,24 +1669,14 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
-					const failedModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
-					// A model this batch already recovered away from is not a fresh
-					// chance: its failure was not the cooldown's, so another recovery
-					// only repeats the request while resetting the failure budget.
-					if (this.#fallbackModelsTried.has(failedModel)) {
-						logger.debug("advisor fallback chain exhausted", { model: failedModel });
-					} else {
-						try {
-							recovered =
-								(await raceWithSignal(
-									Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-									iterationAbort.signal,
-								)) === true;
-						} catch (hookErr) {
-							logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
-						}
-						const recoveredModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
-						if (recovered && recoveredModel !== failedModel) this.#fallbackModelsTried.add(failedModel);
+					try {
+						recovered =
+							(await raceWithSignal(
+								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+								iterationAbort.signal,
+							)) === true;
+					} catch (hookErr) {
+						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
 					if (this.#sessionTransitionPaused) {
 						this.#pending.unshift(...popped);
