@@ -1095,6 +1095,29 @@ describe("AgentSession shake", () => {
 			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
 		});
 
+		it.each([
+			// ~11K trigger, 10K threshold → 8K recovery band. Each 1.8K trim alone leaves ~9.2K,
+			// but both together land at ~7.4K — inside the band, so the chain must stop at shake.
+			{ name: "stops once spotlight + shake savings reach the recovery band", tokensFreed: 1_800, fallsBack: false },
+			{
+				name: "still advances when spotlight + shake savings stay above the band",
+				tokensFreed: 1_000,
+				fallsBack: true,
+			},
+		])("$name", async ({ tokensFreed, fallsBack }) => {
+			useShake({ tokens: 10_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "shake", "soft"]);
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			const shakeSpy = shakeResult(tokensFreed);
+
+			endTurn();
+			await session.waitForIdle();
+
+			expect(shakeSpy).toHaveBeenCalledTimes(2);
+			expect(shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight)).toEqual([true, false]);
+			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
+		});
+
 		it("counts pre-shake prune savings when deciding whether to fall back to context-full", async () => {
 			useShake({ tokens: 76384, percent: -1 });
 			cfgCompactionDropUseless.set(session.settings, true);
