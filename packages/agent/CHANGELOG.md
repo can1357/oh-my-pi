@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OpenTelemetry span status messages exposing returned tool errors or pre-execution cancellation reasons when message capture was disabled or set to `summary` ([#23427](https://github.com/can1357/oh-my-pi/pull/23427) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.3] - 2026-12-19
 
 ### Fixed
