@@ -100,6 +100,8 @@ export interface StatusFit {
 	readonly right: readonly FittedSeg[];
 	readonly leftWidth: number;
 	readonly rightWidth: number;
+	/** Segments that did not fit, at their full width, in reading order. */
+	readonly dropped: readonly FittedSeg[];
 }
 
 /**
@@ -115,12 +117,14 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 	const extra = options.groupExtra ?? { left: 0, right: 0 };
 	const left: Slot[] = [];
 	const right: Slot[] = [];
+	const full: FittedSeg[] = [];
 	for (const node of segs) {
 		const props = node.props() as TspSegProps;
 		const side = props.side === "right" ? "right" : "left";
 		if (groups !== "both" && side !== groups) continue;
 		const text = cx.paint(node, width).rows[0] ?? "";
 		if (!text) continue;
+		full.push({ node, text, width: visibleWidth(text) });
 		const list = side === "left" ? left : right;
 		list.push({
 			node,
@@ -164,7 +168,9 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 		}
 		side.splice(side.indexOf(victim), 1);
 	}
-	return { left, right, leftWidth: leftWidth(), rightWidth: rightWidth() };
+	const kept = new Set([...left, ...right].map(slot => slot.node));
+	const dropped = full.filter(seg => !kept.has(seg.node));
+	return { left, right, leftWidth: leftWidth(), rightWidth: rightWidth(), dropped };
 }
 
 /**
