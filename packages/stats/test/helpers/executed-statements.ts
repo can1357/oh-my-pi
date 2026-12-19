@@ -9,11 +9,12 @@ export interface ExecutedStatement {
 /** Each execution (`run`, `get`, `all`) of a statement whose SQL matches `pattern`, made while `act` runs. */
 export async function executedStatements(pattern: RegExp, act: () => unknown): Promise<ExecutedStatement[]> {
 	const executed: ExecutedStatement[] = [];
-	// `query()` hands back its cached statement on each call; trace it once.
-	const traced = new WeakSet<Statement>();
+	// `query()` hands back its cached statement on each call, during `act` and after it; trace it once and
+	// put its own methods back when `act` returns.
+	const traced = new Map<Statement, Pick<Statement, "run" | "get" | "all">>();
 	const trace = (statement: Statement, sql: string): Statement => {
 		if (traced.has(statement) || !pattern.test(sql)) return statement;
-		traced.add(statement);
+		traced.set(statement, { run: statement.run, get: statement.get, all: statement.all });
 		for (const method of ["run", "get", "all"] as const) {
 			const original = statement[method].bind(statement) as (...params: SQLQueryBindings[]) => unknown;
 			Object.assign(statement, {
@@ -39,6 +40,7 @@ export async function executedStatements(pattern: RegExp, act: () => unknown): P
 		await act();
 	} finally {
 		for (const spy of spies) spy.mockRestore();
+		for (const [statement, methods] of traced) Object.assign(statement, methods);
 	}
 	return executed;
 }

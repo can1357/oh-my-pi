@@ -3,10 +3,12 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 /** Bind parameters per statement; SQLite builds older than 3.32 cap a statement at 999. */
 const MAX_BINDS = 999;
 
+/** Rows one statement can bind at `width` values per row, under `MAX_BINDS`. */
 export function rowsPerStatement(width: number): number {
 	return Math.floor(MAX_BINDS / width);
 }
 
+/** `(?, …), …` placeholder list of `rows` rows of `width` values, for a multi-row VALUES clause. */
 export function valuesList(rows: number, width: number): string {
 	const row = `(${Array.from({ length: width }, () => "?").join(", ")})`;
 	return Array.from({ length: rows }, () => row).join(", ");
