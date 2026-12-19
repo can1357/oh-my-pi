@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the year-in-review report for a calendar year.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

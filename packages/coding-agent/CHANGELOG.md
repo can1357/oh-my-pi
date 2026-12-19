@@ -7,6 +7,10 @@
 - `edit` no longer adds stray blank lines when blank rows end a replacement, such as a blank row left before the next `@@:open` or `@@:find` header.
 - In Tern, images the agent read no longer turn blurry when zoomed in the lightbox: the read gallery, its hover preview and the lightbox now show the file itself, an SVG as a drawing, instead of the model's downscaled copy.
 
+### Removed
+
+- Removed omp Wrapped: the `/wrapped` command, `omp wrapped`, and the once-a-year startup offer to replay your year.
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
