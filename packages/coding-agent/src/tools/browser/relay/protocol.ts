@@ -77,6 +77,7 @@ export type RelayRpcRequest =
 	/** `active: false` opens the tab without selecting it; absent keeps Chrome's default (selected). */
 	| { op: "createTab"; url: string; active?: boolean }
 	| { op: "removeTab"; tabId: number }
+	/** Select the tab in its window, leaving the window's and the app's focus alone. */
 	| { op: "activateTab"; tabId: number }
 	/**
 	 * Navigate a tab with Chrome's tab API, no debugger needed (Chrome keeps it out of PDF viewers and other
@@ -110,9 +111,13 @@ export const CANCELLED_RELEASE_POINT = -7919;
 /** What a relay `overlay` RPC asks of a tab's page overlay. */
 export type OverlayAction = "mount" | "unmount" | "hide" | "show";
 
-/** Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to `Input.dispatchMouseEvent`. */
+/**
+ * Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to
+ * `Input.dispatchMouseEvent`, and a move's `buttons` is the pressed-buttons mask it was sent with, if any.
+ */
 export type OverlayInput =
-	| { kind: "move" | "release" | "wheel"; x: number; y: number }
+	| { kind: "move"; x: number; y: number; buttons?: number }
+	| { kind: "release" | "wheel"; x: number; y: number }
 	| {
 			kind: "press";
 			x: number;

@@ -2,6 +2,7 @@
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
@@ -108,6 +109,17 @@ function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Mess
 	hash.update("\n");
 }
 
+/** The agy conversation the newest Antigravity CLI step ran in. */
+export function latestConversationId(messages: readonly Message[]): string | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant" && message.providerPayload?.type === "antigravityCli") {
+			return message.providerPayload.conversationId;
+		}
+	}
+	return undefined;
+}
+
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
@@ -211,8 +223,11 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
 	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		throw AIError.attach(
+			new Error(
+				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			),
+			AIError.create(AIError.Flag.ContextOverflow),
 		);
 	}
 	return blocks;
