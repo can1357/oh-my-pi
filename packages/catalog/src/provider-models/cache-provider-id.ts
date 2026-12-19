@@ -3,7 +3,6 @@ import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/ch
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
 import { CURSOR_DEFAULT_BASE_URL } from "../wire/cursor";
-import { type AccountScope, factoryDroidModelCacheProviderId } from "../wire/factory-droid";
 import { PERSONAL_GITHUB_COPILOT_BASE_URL } from "../wire/github-copilot";
 import { decodeKiroCredential, kiroCredentialCacheScope } from "../wire/kiro";
 import { normalizeModalBaseUrl } from "../wire/modal";
@@ -19,7 +18,7 @@ import { resolveOpenzooBaseUrl } from "./openzoo";
 import { OTARI_US_BASE_URL } from "../wire/otari";
 import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
 
-export interface ModelCacheProviderIdOptions extends AccountScope {
+export interface ModelCacheProviderIdOptions {
 	apiKey?: string;
 	baseUrl?: string;
 }
@@ -31,7 +30,6 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	"github-copilot": true,
 	"muse-code": true,
 	cursor: true,
-	"factory-droid": true,
 	// Both SingularityAPI rosters are issued per key, so the namespace must be
 	// resolved with the credential (`hydrateCredentialScopedModelCaches`) rather
 	// than from the synchronous, credential-less startup read.
@@ -58,6 +56,10 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// OpenRouter's keyed roster is the set of models the key's workspace
 	// guardrails allow, and discovery is authoritative.
 	openrouter: true,
+	// SubQ's /v1/models lists the models one key may call and discovery is
+	// authoritative, so a shared namespace would serve the previous key's
+	// pruned roster to the next key for the full TTL.
+	subq: true,
 	// A Modal proxy token is workspace-scoped and the roster is the endpoints it
 	// may call, so a shared namespace would serve one workspace's ids to another.
 	modal: true,
@@ -246,10 +248,12 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
-		// Per-key rosters (Otari: one workspace's enabled models; Bifrost: one
-		// virtual key's allowed models; Refuseless: one account's private models
-		// and rates) behind a configurable endpoint: scope by both so switching
-		// either re-runs discovery.
+		// Per-key rosters (SubQ: one key's chat and decision rows; Otari: one
+		// workspace's enabled models; Bifrost: one virtual key's allowed models;
+		// Refuseless: one account's private models and rates) behind a
+		// configurable endpoint: scope by both so switching either re-runs
+		// discovery.
+		case "subq":
 		case "muse-code":
 		case "otari":
 		case "arkanecloud":
@@ -336,8 +340,6 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `github-copilot:models-v2:${Bun.hash(scope).toString(36)}`;
 		}
-		case "factory-droid":
-			return factoryDroidModelCacheProviderId(options);
 		case "openrouter": {
 			// `pseudo-api` keeps pre-`api: "openrouter"` caches out. A keyed
 			// `/models` is filtered by the workspace guardrails and discovery is

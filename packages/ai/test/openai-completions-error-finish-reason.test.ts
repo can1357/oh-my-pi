@@ -257,6 +257,25 @@ describe("in-band SSE error envelope", () => {
 		expect(result.errorStatus).toBe(408);
 		expect(result.content).toEqual([{ type: "text", text: "Partial" }]);
 	}, 10_000);
+
+	// Gateway relay of an upstream model fault (stencil → Gemini malformed output) after
+	// thinking-only output: turn recovery replays thinking-only turns only when retriable.
+	it("classifies a server_error frame after thinking as retriable", async () => {
+		const result = await run([
+			deltaChunk({ reasoning_content: "Checking the tests." }),
+			{
+				error: {
+					code: "stream_interrupted",
+					message: "The model returned a malformed answer.",
+					type: "server_error",
+				},
+			},
+		]);
+
+		expect(result.errorStatus).toBe(500);
+		expect(result.errorMessage).toContain("The model returned a malformed answer.");
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
+	}, 10_000);
 });
 
 describe("premature stream closure", () => {

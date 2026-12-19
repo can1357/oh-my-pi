@@ -3,6 +3,7 @@ import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { DiscoveryAuthRejectionError } from "./discovery/auth-rejection";
 import { collapseBuiltVariants } from "./compat/collapse";
+import { isRosterManagedModel } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
 import {
@@ -12,7 +13,7 @@ import {
 	isBundledModelSlice,
 } from "./models";
 import { TimeBasedCostShape } from "./pricing";
-import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
+import { type Api, type Model, type ModelCost, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
 /** Cache age after which a discovered roster is stale, unless a manager sets `cacheTtlMs`. */
@@ -79,16 +80,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * Set from the provider's `keep-bundled-names` catalog entry.
 	 */
 	keepStaticNames?: boolean;
-	/**
-	 * When true, a fresh cache never satisfies an online-eligible refresh: the
-	 * dynamic fetch always runs (an explicit `"offline"` strategy is still
-	 * honored), and the cache serves only as the fetch-failure fallback. For
-	 * providers whose dynamic result encodes fast-changing live state that a
-	 * TTL cache would replay wrongly — e.g. Factory discovery includes live
-	 * organization model policy and upstream blocks. Cached eligibility is
-	 * an offline snapshot, not current entitlement.
-	 */
-	alwaysRefetchDynamicModels?: boolean;
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
@@ -275,9 +266,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	signal?: AbortSignal,
 ): Promise<ModelResolutionResult<TApi>> {
 	throwIfAborted(signal);
-	if (options.alwaysRefetchDynamicModels && strategy === "online-if-uncached") {
-		strategy = "online";
-	}
 	const cacheProviderId = options.cacheProviderId ?? options.providerId;
 	const now = options.now ?? Date.now;
 	const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
@@ -723,7 +711,7 @@ function retainModelIds<TApi extends Api>(
 ): Model<TApi>[] {
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
-	return models.filter(model => modelKind(model) !== "chat" || retainedIds.has(model.id));
+	return models.filter(model => retainedIds.has(model.id) || !isRosterManagedModel(model));
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;
@@ -794,8 +782,6 @@ function mergeDynamicModel<TApi extends Api>(
 		: liveReasoning === true || fallbackReasoning === true
 			? true
 			: (liveReasoning ?? fallbackReasoning);
-	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
-	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
 	const dynamicHeaders = dynamicModel.resolveHeaders ?? dynamicModel.headers;
 	let resolveHeaders = dynamicModel.resolveHeaders ?? existingModel.resolveHeaders;
@@ -839,14 +825,11 @@ function mergeDynamicModel<TApi extends Api>(
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
 		input: mergedInput,
-		cost: {
-			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
-			output: preferDiscoveryCost(dynamicModel.cost.output, existingModel.cost.output, authority.cost),
-			cacheRead: preferDiscoveryCost(dynamicModel.cost.cacheRead, existingModel.cost.cacheRead, authority.cost),
-			cacheWrite: preferDiscoveryCost(dynamicModel.cost.cacheWrite, existingModel.cost.cacheWrite, authority.cost),
-			...(longContextCost ? { longContext: longContextCost } : {}),
-			...(timeBasedCost ? { timeBased: timeBasedCost } : {}),
-		},
+		// Explicitly free rows must not inherit any part of a paid fallback card.
+		cost:
+			dynamicModel.pricingStatus === "free"
+				? dynamicModel.cost
+				: mergeDiscoveryCost(dynamicModel.cost, existingModel.cost, authority.cost),
 		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: resolveHeaders
@@ -858,6 +841,19 @@ function mergeDynamicModel<TApi extends Api>(
 		compat,
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
 	} as ModelSpec<TApi>);
+}
+
+function mergeDiscoveryCost(live: ModelCost, fallback: ModelCost, zeroIsPrice: boolean): ModelCost {
+	const longContext = live.longContext ?? fallback.longContext;
+	const timeBased = live.timeBased ?? fallback.timeBased;
+	return {
+		input: preferDiscoveryCost(live.input, fallback.input, zeroIsPrice),
+		output: preferDiscoveryCost(live.output, fallback.output, zeroIsPrice),
+		cacheRead: preferDiscoveryCost(live.cacheRead, fallback.cacheRead, zeroIsPrice),
+		cacheWrite: preferDiscoveryCost(live.cacheWrite, fallback.cacheWrite, zeroIsPrice),
+		...(longContext && { longContext }),
+		...(timeBased && { timeBased }),
+	};
 }
 
 /**

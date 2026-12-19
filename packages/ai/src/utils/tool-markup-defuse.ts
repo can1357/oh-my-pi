@@ -57,9 +57,15 @@ interface Defuser {
 	readonly restore: TextMap;
 }
 
+/** Leaves text as it is: a layer with no markup to defuse. */
+const UNCHANGED: Defuser = { defuse: text => text, restore: text => text };
+
 /** Zero-width spaces already after an opener are kept and one more is added, so taking one out is lossless. */
 /** `moved` are spellings a model gives a defused opener when it copies one: restored, never written. */
 function compile(openers: readonly MarkupOpener[], moved: readonly MarkupOpener[] = []): Defuser {
+	// With no opener, the alternation would be empty and match at every position: a zero-width
+	// space after every character of the system prompt and of every replayed edit call.
+	if (openers.length === 0) return UNCHANGED;
 	const live = new RegExp(openers.map(({ head, tail }) => `${head}(?=${ZWSP}*${tail})`).join("|"), "gmu");
 	const defused = new RegExp(
 		[...openers, ...moved].map(({ head, tail }) => `${head}${ZWSP}(?=${ZWSP}*${tail})`).join("|"),

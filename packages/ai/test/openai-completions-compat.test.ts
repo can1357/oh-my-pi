@@ -551,6 +551,22 @@ describe("openai-completions compatibility", () => {
 		expect(assistant).not.toHaveProperty("reasoning_content");
 	});
 
+	it("sends Stencil Glimmer's public ID and only efforts accepted by the Muse template", async () => {
+		const model = completionsModel({
+			id: "meta/muse-glimmer-1.5",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test/v1",
+			reasoning: true,
+		});
+		expectFields(await capturePayload(model, undefined, { reasoning: "xhigh", maxTokens: 4096 }), {
+			model: "meta/muse-glimmer-1.5",
+			reasoning_effort: "xhigh",
+			max_tokens: 4096,
+		});
+		expect((await capturePayload(model, undefined, { reasoning: "max" })).reasoning_effort).toBe("xhigh");
+		expect((await capturePayload(model, undefined, { disableReasoning: true })).reasoning_effort).toBe("low");
+	});
+
 	it("maps MiMo unsupported reasoning efforts to opencode-go accepted wire values", async () => {
 		const spec = {
 			id: "mimo-v2.5-pro",
