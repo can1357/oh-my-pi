@@ -3143,8 +3143,10 @@ export class RelayBridge {
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
 		const drivers = this.#tabDrivers(tabKey);
 		for (const conn of drivers) this.#emit(conn, method, event);
-		if (drivers.length > 0 || method !== "OMP.download") return;
-		// Between workers (Chrome detached the tab for its PDF viewer): the next one that arms the tab gets it.
+		// A session alone makes no listener. The browser's own connection attaches every tab and takes no downloads.
+		if (method !== "OMP.download" || drivers.some(conn => conn.claims.has(tabKey))) return;
+		// Chrome detached the tab for its PDF viewer and its next worker has yet to claim it. That worker gets the
+		// event when it arms the tab.
 		const now = Date.now();
 		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
 		held.push({ method, params: event, at: now });

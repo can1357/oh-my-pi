@@ -945,9 +945,10 @@ return { value: await tab.value("#msg"), text: await tab.text("#composer"), sent
 	}, 40_000);
 
 	test("fill ends with key events on the field for pages that search on them, typing nothing twice", async () => {
-		// `#q` searches only on `keyup`, as CyberChef's operation search does, and its input spends the page's user
-		// activation on a popup; input in `#opens` and a keydown in `#hops` move focus to a button; a keydown in `#flip`
-		// makes it a checkbox; `#box` is a MathML element named like a text field.
+		// `#q` searches only on `keyup`, as CyberChef's operation search does. One popup does not always spend the
+		// page's user activation. Its input handler opens popups until the activation is gone. Input in `#opens` and a
+		// keydown in `#hops` move focus to a button. A keydown in `#flip` makes it a checkbox. `#box` is a MathML
+		// element named like a text field.
 		const html = `<!doctype html><input id="q" value="old"><p id="results"></p><input id="opens"><input id="hops">
 <input id="flip"><button id="ok">OK</button><math><textarea id="box" tabindex="0"></textarea></math>
 <script>
@@ -955,7 +956,7 @@ window.events = [];
 for (const type of ["keydown", "keypress", "beforeinput", "input", "keyup", "click"]) {
   addEventListener(type, event => events.push([type, event.target.id, event.key ?? "", event.target.value].join(":")), true);
 }
-q.addEventListener("input", () => window.open()?.close());
+q.addEventListener("input", () => { for (let i = 0; i < 8 && navigator.userActivation.isActive; i++) window.open()?.close(); });
 q.addEventListener("keyup", () => { results.textContent = q.value + " active:" + navigator.userActivation.isActive; });
 opens.addEventListener("input", () => ok.focus());
 hops.addEventListener("keydown", () => ok.focus());

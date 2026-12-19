@@ -825,7 +825,7 @@ console.log("ok");
 
 		it.skipIf(process.platform !== "linux" || !Bun.which("systemd-inhibit"))(
 			"registers a login1 inhibitor for the handle's lifetime",
-			() => {
+			async () => {
 				const reason = `omp-natives ${crypto.randomUUID()}`;
 				const held = () =>
 					Bun.spawnSync(["systemd-inhibit", "--list", "--no-pager"]).stdout.toString().includes(reason);
@@ -840,8 +840,13 @@ console.log("ok");
 				} finally {
 					assertion.stop();
 				}
+				// logind is another process and drops the inhibitor when it reads the closed fd, a moment after stop()
+				// returns. Only its list shows the release, so poll it on the real clock.
+				const deadline = Date.now() + 5_000;
+				while (held() && Date.now() < deadline) await Bun.sleep(50);
 				expect(held()).toBe(false);
 			},
+			15_000,
 		);
 	});
 

@@ -573,7 +573,8 @@ describe("wrapLeakedThinkingStream", () => {
 				s.done(terminal);
 			});
 
-			expect(result.content).toEqual([block]);
+			// The source stream and the wrapper each time the block, and the two clocks can round apart.
+			expect(result.content).toEqual([timed(block)]);
 			expect(events.flatMap(event => (event.type === "thinking_delta" ? [event.delta] : []))).toEqual(
 				[streamed, text.slice(streamed.length)].filter(Boolean),
 			);

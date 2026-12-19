@@ -124,6 +124,10 @@
 ### Changed
 
 - Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+### Fixed
+
+- The daemon client waits up to 2 seconds for one dial attempt instead of 250 ms. A loaded host no longer makes a probe or an attach report the daemon as lost. The budget also applies to the startup spawn loop and daemon handoffs, while immediate connection errors are unchanged ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
+- The browser relay keeps a PDF it saved for the tab's next `tab.waitForDownload()` when Chrome reattaches the tab before the save ends. The save no longer goes to a connection that does not take downloads ([#23054](https://github.com/can1357/oh-my-pi/pull/23054) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ### Fixed
 
@@ -161,6 +165,7 @@
 - Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
+- Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
 
 ## [19.7.1] - 2026-12-17
 

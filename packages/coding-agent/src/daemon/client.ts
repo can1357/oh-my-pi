@@ -57,8 +57,15 @@ import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from
 
 export { canonicalProjectDir };
 
-/** Per-attempt dial timeout. */
-const DIAL_TIMEOUT_MS = 250;
+/**
+ * Per-attempt dial timeout. A local dial normally completes at once or fails at once
+ * (ENOENT, ECONNREFUSED), so this budget matters only when a dial waits: on a starved
+ * host, on a busy Windows pipe, or over `OMP_DAEMON_TCP`. A `probe`-mode connect and an
+ * `attach` tunnel dial once, so a budget the wait can exceed reports a live daemon as
+ * lost. The startup spawn loop and a handoff to a re-exec'ing successor use the same
+ * budget for each of their retried dials. Immediate connection errors are unaffected.
+ */
+const DIAL_TIMEOUT_MS = 2_000;
 /** How long a freshly spawned (or re-exec'ing, or exiting) daemon gets to start answering. */
 const START_TIMEOUT_MS = 10_000;
 const DIAL_RETRY_MS = 50;
