@@ -2893,7 +2893,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							);
 						}
 					}
-					throw new ToolError(`Path '${localReadPath}' not found${snapcompactRecoveryHint(this.session)}`);
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new ToolError(`Path '${localReadPath}' not found${hint}`);
 				}
 			} else {
 				throw error;
@@ -3094,8 +3095,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			try {
 				notebookJson = await Bun.file(absolutePath).text();
 			} catch (error) {
-				if (isEnoent(error))
-					throw new Error(`File not found: ${resolvedDisplayPath}${snapcompactRecoveryHint(this.session)}`);
+				if (isEnoent(error)) {
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new Error(`File not found: ${resolvedDisplayPath}${hint}`);
+				}
 				throw error;
 			}
 			const notebookText = notebookToEditableText(notebookJson, resolvedDisplayPath);

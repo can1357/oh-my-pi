@@ -1442,7 +1442,7 @@ export interface ToolScopeOptions {
 	/** Extra hint appended to "Path not found" when stat fails and the user supplied multiple paths. */
 	multipathStatHint?: string;
 	/** Resolve recovery advice only after a local lookup fails. */
-	missingPathHint?: () => string;
+	missingPathHint?: (paths: readonly string[]) => string;
 	/** Materialize readable external URLs to local text files before scope derivation. */
 	resolveExternalUrl?: (rawPath: string) => Promise<ResolvedExternalSearchUrl | undefined>;
 }
@@ -1547,7 +1547,8 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	if (resolvedPathInputs.length > 1) {
 		const partition = await partitionExistingPaths(resolvedPathInputs, cwd, parseSearchPath, opts.filesystem);
 		if (partition.valid.length === 0) {
-			throw new ToolError(`Path not found: ${partition.missing.join(", ")}${opts.missingPathHint?.() ?? ""}`);
+			const hint = opts.missingPathHint?.(partition.missing) ?? "";
+			throw new ToolError(`Path not found: ${partition.missing.join(", ")}${hint}`);
 		}
 		effectivePaths = partition.valid;
 		missingPaths = partition.missing;
@@ -1601,7 +1602,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 			);
 		}
 		const hint = opts.multipathStatHint && rawPaths.length > 1 ? opts.multipathStatHint : "";
-		throw new ToolError(`Path not found: ${scopePath}${hint}${opts.missingPathHint?.() ?? ""}`);
+		throw new ToolError(`Path not found: ${scopePath}${hint}${opts.missingPathHint?.(effectivePaths) ?? ""}`);
 	}
 
 	return {

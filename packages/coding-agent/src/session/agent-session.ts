@@ -8065,7 +8065,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
 	}
 
-	/** Once per live archive, beside the next request rather than buried in the archive header. */
+	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
 	#snapcompactRecoveryNotice(): CustomMessage | undefined {
 		if (this.messages[0]?.role !== "compactionSummary" || !this.#evalToolSession) return;
 		if (this.messages.some(m => m.role === "custom" && m.customType === SNAPCOMPACT_RECOVERY_NOTICE)) return;

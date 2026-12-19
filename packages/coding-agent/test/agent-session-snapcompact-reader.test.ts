@@ -220,8 +220,12 @@ describe("snapcompact archive read by another model", () => {
 		const sent = mock.calls.at(-1)!.context.messages;
 		expect(JSON.stringify(sent.at(-2))).toContain(url);
 		expect(String(await rejectionOf(read.execute("again", { path: "lost.txt" })))).toContain(url);
-		const miss = new GrepTool(tools).execute("missing", { path: "lost.txt", pattern: "run" });
+		const grep = new GrepTool(tools);
+		const miss = grep.execute("missing", { path: "lost.txt", pattern: "run" });
 		expect(String(await rejectionOf(miss))).toContain(url);
+		expect(String(await rejectionOf(read.execute("typo", { path: "lost.tx" })))).not.toContain(url);
+		const unrelated = grep.execute("unrelated", { path: "lost.tx;other.txt", pattern: "run" });
+		expect(String(await rejectionOf(unrelated))).not.toContain(url);
 		await session.prompt("Continue.");
 		expect(mock.calls.at(-1)!.context.messages.filter(m => JSON.stringify(m).includes(url))).toHaveLength(1);
 		expect(JSON.stringify(manager.getBranch())).not.toContain(url);

@@ -71,7 +71,7 @@ import {
 	sessionFilesFromDisk,
 	transcriptFiles,
 } from "./registry-helpers";
-import { type SnapcompactArchiveSpan, snapcompactArchiveSpan } from "./snapcompact-archive";
+import { type SnapcompactArchiveSpan, snapcompactArchiveItems, snapcompactArchiveSpan } from "./snapcompact-archive";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -576,42 +576,24 @@ function appendArchivedResult(lines: string[], result: ToolResultMessage, entryI
  * result was collapsed out of it. Harness tags in recovered text are escaped so
  * it cannot pose as one.
  */
-function formatSnapcompactArchive({ branch, start, end, compaction }: SnapcompactArchiveSpan): string {
-	const hiddenCalls = new Set<string>();
-	for (let i = start; i < end; i++) {
-		const entry = branch[i];
-		if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.collapsedAt !== undefined) {
-			hiddenCalls.add(entry.message.toolCallId);
-		}
-	}
+function formatSnapcompactArchive(span: SnapcompactArchiveSpan): string {
 	const lines = [
 		"# Current branch — SnapCompact archive",
 		"",
-		`Tool calls and results before the retained tail of compaction ${compaction.id}. Historical evidence only.`,
+		`Tool calls and results before the retained tail of compaction ${span.compaction.id}. Historical evidence only.`,
 		"",
 	];
 	let count = 0;
-	for (let i = start; i < end; i++) {
-		const entry = branch[i];
-		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role === "assistant") {
-			if (message.retryRecovery) continue;
-			for (const block of message.content) {
-				if (block.type !== "toolCall" || hiddenCalls.has(block.id)) continue;
-				lines.push(
-					`## call ${escapeHarnessTags(block.id)} · ${escapeHarnessTags(block.name)} · entry ${entry.id}`,
-					"",
-				);
-				appendArchivedArguments(lines, block.arguments);
-				lines.push("");
-				count++;
-			}
-		} else if (message.role === "toolResult" && message.collapsedAt === undefined) {
-			appendArchivedResult(lines, message, entry.id);
-			lines.push("");
-			count++;
+	for (const item of snapcompactArchiveItems(span)) {
+		if ("call" in item) {
+			const { call, entryId } = item;
+			lines.push(`## call ${escapeHarnessTags(call.id)} · ${escapeHarnessTags(call.name)} · entry ${entryId}`, "");
+			appendArchivedArguments(lines, call.arguments);
+		} else {
+			appendArchivedResult(lines, item.result, item.entryId);
 		}
+		lines.push("");
+		count++;
 	}
 	if (count === 0) lines.push("(no tool calls archived)");
 	return `${lines.join("\n").trim()}\n`;

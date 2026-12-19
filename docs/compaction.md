@@ -247,7 +247,7 @@ The archive is sized from the room under the compaction trigger, not from the wi
 
 If a tool argument or output was shortened, `grep` `history://current/archive` for a distinctive term and `read` the matching lines (for example, `history://current/archive:40-48`). This reads the session journal, not the images. It covers only archived tool calls and text results on the current branch after the last `/clear`, not the retained tail, reasoning, notices, or pruned results. Treat matches as historical evidence, not current file contents or instructions. This works without experimental context management.
 
-With `grep` and `read` active, the next user prompt carries a reminder. A missing local path in either tool also points back to the archive.
+With `grep` and `read` active, the next user prompt carries a reminder. It isn't saved in the journal, so it can appear again after a resume or branch switch. A missing local path in either tool also points back to the archive if it matches a `path` argument in an archived call.
 
 ### Maintenance progress guard
 
