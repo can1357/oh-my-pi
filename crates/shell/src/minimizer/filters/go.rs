@@ -389,12 +389,13 @@ fn looks_like_go_error(line: &str) -> bool {
 }
 
 fn is_go_noise(line: &str) -> bool {
-	let lower = line.trim_start().to_ascii_lowercase();
-	lower.starts_with("go: downloading ")
-		|| lower.starts_with("go: finding ")
-		|| lower.starts_with("go: extracting ")
-		|| lower.starts_with("go: upgraded ")
-		|| lower.starts_with("go: added ")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	let line = line.trim_start();
+	starts_with(line, "go: downloading ")
+		|| starts_with(line, "go: finding ")
+		|| starts_with(line, "go: extracting ")
+		|| starts_with(line, "go: upgraded ")
+		|| starts_with(line, "go: added ")
 }
 
 fn is_golangci_noise(line: &str) -> bool {
