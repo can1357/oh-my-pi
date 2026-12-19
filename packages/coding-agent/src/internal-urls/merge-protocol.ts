@@ -579,6 +579,7 @@ async function rebasePreviewText(repo: VcsGitRepo, onto: string, signal: AbortSi
 			return lines.join("\n");
 		}
 	}
+	throw new ToolError(`merge://preview/rebase/${onto}: unknown preview outcome '${String(preview.outcome)}'`);
 }
 
 /**
