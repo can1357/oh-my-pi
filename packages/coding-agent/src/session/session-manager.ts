@@ -60,9 +60,17 @@ import {
 } from "./messages";
 import {
 	createInterruptedToolResults,
+	forgetStowedToolStartCallId,
+	rememberStowedToolStartCallId,
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 	sessionExitFollowsLastMessage,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "./exit-diagnostics";
+import {
+	forgetStowedJobResultCallId,
+	JOB_RESULT_CUSTOM_TYPE,
+	rememberStowedJobResultCallId,
+} from "./transcript/tool-execution";
 import {
 	type BuildSessionContextOptions,
 	buildBranchContext,
@@ -845,9 +853,9 @@ export class SessionEntryIndex {
 		this.#branchCache = undefined;
 	}
 
-	/** Drop any memoized shake-projected branch so stowed entries are not held via pre-compaction clones. */
-	invalidateModelBranchCache(): void {
-		if (this.#branchCache) this.#branchCache.model = undefined;
+	/** Current memoized shake-projected branch, if one has been built for the active leaf. */
+	cachedModelBranch(): readonly SessionEntry[] | undefined {
+		return this.#branchCache?.model?.projected;
 	}
 
 	/** Mark `entry` and its ancestors as holding a user turn, stopping at the first already marked. */
@@ -988,7 +996,10 @@ export class SessionEntryIndex {
 	}
 
 	/** Active branch with its model-only edits applied; ordinary appends extend the cached projection. */
-	modelBranchView(revision: number): readonly SessionEntry[] {
+	modelBranchView(
+		revision: number,
+		onProjected?: (projected: readonly SessionEntry[], rawBranch: readonly SessionEntry[]) => void,
+	): readonly SessionEntry[] {
 		this.branchView();
 		const cache = this.#branchCache!;
 		const branch = cache.branch;
@@ -1000,7 +1011,10 @@ export class SessionEntryIndex {
 			memo.projected?.push(entry);
 			if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) needsProjection = true;
 		}
-		if (needsProjection) memo.projected = projectShakeBranch(memo.projected ?? branch);
+		if (needsProjection) {
+			memo.projected = projectShakeBranch(memo.projected ?? branch);
+			onProjected?.(memo.projected, branch);
+		}
 		memo.scanned = branch.length;
 		return memo.projected ?? branch;
 	}
@@ -5004,7 +5018,11 @@ export class SessionManager {
 				if (isColdStowed(entry, "content")) void entry.content;
 				if (isColdStowed(entry, "details")) void entry.details;
 			} else if (entry.type === "custom") {
-				if (isColdStowed(entry, "data")) void entry.data;
+				if (isColdStowed(entry, "data")) {
+					void entry.data;
+					if (entry.customType === JOB_RESULT_CUSTOM_TYPE) forgetStowedJobResultCallId(entry);
+					else if (entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) forgetStowedToolStartCallId(entry);
+				}
 			} else if (entry.type === "mode_change") {
 				if (isColdStowed(entry, "data")) void entry.data;
 			}
@@ -5062,13 +5080,12 @@ export class SessionManager {
 			return this.#cold;
 		};
 
-		let stowedAny = false;
 		for (const entry of this.#entries) {
 			if (entry.type === "mode_change") {
 				if (protectedModeIds.has(entry.id)) continue;
 				const cold = ensureColdStore();
 				if (!cold) return;
-				stowedAny = cold.stow(entry, "data") || stowedAny;
+				cold.stow(entry, "data");
 				continue;
 			}
 			if (context.has(entry.id)) continue;
@@ -5076,14 +5093,24 @@ export class SessionManager {
 				if (protectedCustomIds.has(entry.id) || entry.customType === SHAKE_DELTA_TYPE) continue;
 				const cold = ensureColdStore();
 				if (!cold) return;
-				stowedAny = cold.stow(entry, "data") || stowedAny;
+				if (!isColdStowed(entry, "data")) {
+					const rawData =
+						entry.customType === JOB_RESULT_CUSTOM_TYPE || entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE
+							? entry.data
+							: undefined;
+					if (cold.stow(entry, "data")) {
+						if (entry.customType === JOB_RESULT_CUSTOM_TYPE) rememberStowedJobResultCallId(entry, rawData);
+						else if (entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE)
+							rememberStowedToolStartCallId(entry, rawData);
+					}
+				}
 				continue;
 			}
 			if (entry.type === "custom_message") {
 				const cold = ensureColdStore();
 				if (!cold) return;
-				stowedAny = cold.stow(entry, "content") || stowedAny;
-				stowedAny = cold.stow(entry, "details") || stowedAny;
+				cold.stow(entry, "content");
+				cold.stow(entry, "details");
 				continue;
 			}
 			if (entry.type !== "message") continue;
@@ -5117,11 +5144,53 @@ export class SessionManager {
 			// The journal keeps the message alive as a cache key, and its cached model conversion still
 			// references the payload just moved to disk.
 			if (stowed) {
-				stowedAny = true;
 				invalidateMessageCache(message);
 			}
 		}
-		if (stowedAny) this.#index.invalidateModelBranchCache();
+		const projected = this.#index.cachedModelBranch();
+		if (projected) this.#stowProjectedBranch(projected, branch);
+	}
+
+	/** Stow pre-context clones produced by shake projection so cached model views do not hold archived payloads hot. */
+	#stowProjectedBranch(projected: readonly SessionEntry[], rawBranch: readonly SessionEntry[]): void {
+		const sessionFile = this.#sessionFile;
+		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
+		if (this.#cold === null) return;
+		const limit = Math.min(this.#activeContextStart(rawBranch), projected.length);
+		const ensureColdStore = (): ColdStore | null => {
+			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
+			return this.#cold;
+		};
+		for (let index = 0; index < limit; index++) {
+			const entry = projected[index];
+			if (!entry || entry === rawBranch[index]) continue;
+			if (entry.type === "custom_message") {
+				const cold = ensureColdStore();
+				if (!cold) return;
+				cold.stow(entry, "content");
+				cold.stow(entry, "details");
+				continue;
+			}
+			if (entry.type !== "message") continue;
+			const cold = ensureColdStore();
+			if (!cold) return;
+			const message = entry.message;
+			let stowed = false;
+			switch (message.role) {
+				case "assistant":
+					stowed = cold.stow(message, "content");
+					stowed = cold.stow(message, "providerPayload") || stowed;
+					break;
+				case "toolResult":
+					stowed = cold.stow(message, "content");
+					stowed = cold.stow(message, "details") || stowed;
+					break;
+				case "user":
+					stowed = cold.stow(message, "content");
+					break;
+			}
+			if (stowed) invalidateMessageCache(message);
+		}
 	}
 
 	/**
@@ -5336,7 +5405,9 @@ export class SessionManager {
 
 	/** Read-only model branch for synchronous accounting and context assembly. */
 	getModelBranchView(): readonly SessionEntry[] {
-		return this.#index.modelBranchView(this.#bodyRevision);
+		return this.#index.modelBranchView(this.#bodyRevision, (projected, rawBranch) => {
+			this.#stowProjectedBranch(projected, rawBranch);
+		});
 	}
 
 	/**

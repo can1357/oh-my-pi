@@ -105,7 +105,9 @@ const RECENT_ENTRIES = 600;
 /** Whether `entry` opens a selector turn: any message but a tool result, which folds into the call before it. */
 function opensTurn(entry: TranscriptEntryLike): boolean {
 	// A custom message is checked without restoring it: restored, it is a `custom` message whenever it is one.
-	return entry.type === "message" ? entry.message.role !== "toolResult" : isCustomMessageContent(entry.content);
+	return entry.type === "message"
+		? entry.message.role !== "toolResult"
+		: readColdTransiently(() => isCustomMessageContent(entry.content));
 }
 
 /**

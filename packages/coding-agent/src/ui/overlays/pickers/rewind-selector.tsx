@@ -56,7 +56,7 @@ import {
 	type TranscriptEntryLike,
 	userTurnLabel,
 } from "../../../session/transcript/transcript-entry";
-import type { JobResultData } from "../../../session/transcript/tool-execution";
+import type { JobResultLookup } from "../../../session/transcript/tool-execution";
 import "../../styles/pickers/rewind";
 import type { RewindLookTerm } from "../../styles/pickers/rewind";
 import type { LaneItem } from "../../styles/pickers/transcript-view";
@@ -79,8 +79,8 @@ import { ActionButton } from "../panels/common";
 
 export interface RewindSelectorProps extends RewindOpen {
 	readonly entries: readonly TranscriptEntryLike[];
-	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
-	readonly jobResults?: ReadonlyMap<string, JobResultData>;
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults` or `lazyJobResults`). */
+	readonly jobResults?: JobResultLookup;
 	/** Alternate branches diverging at a turn (by the id of the entry that opened it). */
 	siblingPaths?(turnId: string): readonly BranchVariantPath[];
 	/** How many branches end under entry `entryId` (its subtree's leaves): fork column heads count them. */

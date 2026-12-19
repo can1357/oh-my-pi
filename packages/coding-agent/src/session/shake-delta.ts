@@ -9,7 +9,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE, stripImagesFromMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
-import { isColdStowed, readColdTransiently } from "./cold-store";
+import { readColdTransiently } from "./cold-store";
 import type { IdleCompactionMarkerInfo } from "./compaction/labels";
 
 import {
@@ -168,12 +168,15 @@ export function applyShakeImages(entry: SessionEntry): { entry: SessionEntry; re
 		}
 		const removed = stripImagesFromMessage(message);
 		if (removed) return { entry: { ...entry, message }, removed };
-	} else if (entry.type === "custom_message" && Array.isArray(entry.content)) {
-		const content = entry.content.filter(block => block.type !== "image");
-		const removed = entry.content.length - content.length;
-		if (removed) {
-			if (!content.length) content.push({ type: "text", text: "[image removed]" });
-			return { entry: { ...entry, content }, removed };
+	} else if (entry.type === "custom_message") {
+		const existing = entry.content;
+		if (Array.isArray(existing)) {
+			const content = existing.filter(block => block.type !== "image");
+			const removed = existing.length - content.length;
+			if (removed) {
+				if (!content.length) content.push({ type: "text", text: "[image removed]" });
+				return { entry: { ...entry, content }, removed };
+			}
 		}
 	}
 	return { entry, removed: 0 };
@@ -181,8 +184,10 @@ export function applyShakeImages(entry: SessionEntry): { entry: SessionEntry; re
 
 type Editable = Extract<SessionEntry, { type: "message" | "custom_message" }>;
 function writable<T extends Editable>(entry: T): T {
-	if (entry.type === "custom_message")
-		return { ...entry, content: Array.isArray(entry.content) ? entry.content.slice() : entry.content };
+	if (entry.type === "custom_message") {
+		const content = entry.content;
+		return { ...entry, content: Array.isArray(content) ? content.slice() : content };
+	}
 	const message = { ...entry.message };
 	if ("content" in message && Array.isArray(message.content)) message.content = message.content.slice();
 	return { ...entry, message };
@@ -264,14 +269,15 @@ function spliceSlot(
 		)
 			return { blockIndex, end: disk.end };
 	};
-	if (typeof owner.content === "string") return op.blockIndex === -1 ? match(owner.content, -1) : undefined;
-	if (!Array.isArray(owner.content)) return;
-	const block = owner.content[op.blockIndex];
+	const content = owner.content;
+	if (typeof content === "string") return op.blockIndex === -1 ? match(content, -1) : undefined;
+	if (!Array.isArray(content)) return;
+	const block = content[op.blockIndex];
 	const slot = block?.type === "text" ? match(block.text, op.blockIndex) : undefined;
 	if (slot) return slot;
 	// Removing an earlier image may shift the slot. Only rebind an unambiguous match.
 	let found: { blockIndex: number; end: number } | undefined;
-	for (const [i, candidate] of owner.content.entries()) {
+	for (const [i, candidate] of content.entries()) {
 		const other = candidate.type === "text" ? match(candidate.text, i) : undefined;
 		if (!other) continue;
 		if (found) return;
@@ -290,22 +296,6 @@ function suppressNote(entry: Editable): Editable {
 	)
 		return { ...entry, message: { ...entry.message, content: "", excludeFromContext: true } };
 	return entry;
-}
-
-/** Whether an editable entry has fields currently stowed outside the active model context. */
-function isStowedEditable(entry: Editable): boolean {
-	if (entry.type === "custom_message") {
-		return isColdStowed(entry, "content") || isColdStowed(entry, "details");
-	}
-	const message = entry.message;
-	if (message.role === "assistant") {
-		return isColdStowed(message, "content") || isColdStowed(message, "providerPayload");
-	}
-	if (message.role === "toolResult") {
-		return isColdStowed(message, "content") || isColdStowed(message, "details");
-	}
-	if (message.role === "user") return isColdStowed(message, "content");
-	return false;
 }
 
 /** One event's mutable overlay. Shared primitives only receive entries owned by this pass. */
@@ -330,7 +320,6 @@ class ShakePass {
 		if (pos === undefined) return;
 		const entry = this.path[pos];
 		if (entry.type !== "message" && entry.type !== "custom_message") return;
-		if (isStowedEditable(entry)) return;
 		switch (op.kind) {
 			case "images":
 				this.path[pos] = applyShakeImages(entry).entry;
@@ -376,7 +365,6 @@ class ShakePass {
 				if (
 					assistant?.type !== "message" ||
 					assistant.message.role !== "assistant" ||
-					isStowedEditable(assistant) ||
 					!assistant.message.content.some(
 						b => b.type === "toolCall" && b.id === op.toolCallId && b.name === op.toolName,
 					)
@@ -395,7 +383,6 @@ class ShakePass {
 		if (pos === undefined) return;
 		const entry = this.path[pos];
 		if (entry.type !== "message" || entry.message.role !== "assistant") return;
-		if (isStowedEditable(entry)) return;
 		const existing = entry.message.contextSnapshot;
 		const contextSnapshot = existing
 			? {

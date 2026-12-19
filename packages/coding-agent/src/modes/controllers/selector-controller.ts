@@ -70,8 +70,7 @@ import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/for
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
 import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
-import { jobResults } from "../../session/transcript/tool-execution";
-import { readColdTransiently } from "../../session/cold-store";
+import { lazyJobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
@@ -225,22 +224,6 @@ const pickerFocus = (root: UiNode): UiNode => firstOfKind(root, "picker");
  */
 const SLOW_TRANSCRIPT_PICKER_ENTRIES = 300;
 
-function transcriptToolCallIds(entries: readonly TranscriptEntry[]): Set<string> {
-	return readColdTransiently(() => {
-		const ids = new Set<string>();
-		for (const entry of entries) {
-			if (entry.type !== "message") continue;
-			if (entry.message.role === "toolResult") {
-				ids.add(entry.message.toolCallId);
-			} else if (entry.message.role === "assistant") {
-				for (const block of entry.message.content) {
-					if (block.type === "toolCall") ids.add(block.id);
-				}
-			}
-		}
-		return ids;
-	});
-}
 const SLOW_TREE_PICKER_ENTRIES = 20_000;
 
 /** The entries under `roots`, counted without recursion: a long session nests thousands deep. */
@@ -1660,7 +1643,7 @@ export class SelectorController {
 						"rewind",
 						RewindSelector({
 							entries,
-							jobResults: jobResults(sessionManager.getEntries(), transcriptToolCallIds(entries)),
+							jobResults: lazyJobResults(sessionManager.getEntries()),
 							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
 							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
@@ -2016,7 +1999,7 @@ export class SelectorController {
 						"copy",
 						CopySelector({
 							entries,
-							jobResults: jobResults(session.sessionManager.getEntries(), transcriptToolCallIds(entries)),
+							jobResults: lazyJobResults(session.sessionManager.getEntries()),
 							onPick: (content, label) => {
 								done();
 								if (!content.trim()) {

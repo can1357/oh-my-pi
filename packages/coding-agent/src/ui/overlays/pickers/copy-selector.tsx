@@ -24,7 +24,7 @@ import { cancelKbd } from "../../keys/hints";
 import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import type { CopyBlock, CopyPickSource } from "../../../modes/view-model/overlays/copy-selector";
 import { commandFromToolCall } from "../../../modes/view-model/overlays/copy-targets";
-import type { JobResultData } from "../../../session/transcript/tool-execution";
+import type { JobResultLookup } from "../../../session/transcript/tool-execution";
 import {
 	isUserRequestEntry,
 	recentTranscriptEntries,
@@ -46,8 +46,8 @@ import {
 
 export interface CopySelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
-	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
-	readonly jobResults?: ReadonlyMap<string, JobResultData>;
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults` or `lazyJobResults`). */
+	readonly jobResults?: JobResultLookup;
 	/** Replaces the "Copy" heading when the picker serves another purpose. */
 	readonly title?: string;
 	/** The pick verb (default "copy"). */

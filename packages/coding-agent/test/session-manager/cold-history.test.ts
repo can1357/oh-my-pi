@@ -1,6 +1,7 @@
-import { afterEach, expect, it } from "bun:test";
-import type { ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
-import { buildSessionData } from "@oh-my-pi/pi-coding-agent/export/html";
+import * as fs from "node:fs";
+import { afterEach, expect, it, spyOn } from "bun:test";
+import type { Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import { buildSessionData, type SessionData } from "@oh-my-pi/pi-coding-agent/export/html";
 import { writeBase64Json } from "@oh-my-pi/pi-coding-agent/export/html/payload";
 import { buildShareSnapshot, sealToFit } from "@oh-my-pi/pi-coding-agent/export/share";
 import { countUserTurns, extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
@@ -10,14 +11,18 @@ import {
 } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
+import { applyShakeImages, SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import {
 	collectToolCalls,
 	entrySearchText,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/tree-entry-labels";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
-import { isColdStowed } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { isColdStowed, readColdTransiently } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { createRoot } from "@oh-my-pi/pi-tui";
+import type { JobResultLookup } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { toolExecutionStartTimes } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
@@ -26,7 +31,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { JOB_RESULT_CUSTOM_TYPE, jobResults } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
+import {
+	JOB_RESULT_CUSTOM_TYPE,
+	jobResults,
+	lazyJobResults,
+} from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
@@ -449,11 +458,36 @@ it("keeps stowed tool_execution_start and job_result entries cold across initial
 	manager.appendCompaction("summary", undefined, keptId, 1000);
 
 	const visibleIds = new Set(["live-call"]);
-	const starts = toolExecutionStartTimes(manager.getEntries(), visibleIds);
-	const jobs = jobResults(manager.getEntries(), visibleIds);
+	const readSpy = spyOn(fs, "readSync");
+	try {
+		const starts = toolExecutionStartTimes(manager.getEntries(), visibleIds);
+		const jobs = jobResults(manager.getEntries(), visibleIds);
 
-	expect([...starts.keys()]).toEqual(["live-call"]);
-	expect([...jobs.keys()]).toEqual(["live-call"]);
+		expect([...starts.keys()]).toEqual(["live-call"]);
+		expect([...jobs.keys()]).toEqual(["live-call"]);
+		// Stowed non-visible frames must be rejected via cached call-id metadata with zero spill reads.
+		expect(readSpy).toHaveBeenCalledTimes(0);
+
+		const selected = jobResults(manager.getEntries(), new Set(["old-call"]));
+		expect(selected.get("old-call")?.result.content).toEqual([{ type: "text", text: "y".repeat(20_000) }]);
+		// Reading a selected stowed job frame reads its spill slot once, not twice.
+		expect(readSpy).toHaveBeenCalledTimes(1);
+
+		readSpy.mockClear();
+		const lazy = lazyJobResults(manager.getEntries());
+		expect(readSpy).toHaveBeenCalledTimes(0);
+		expect(lazy.get("live-call")?.result.content).toEqual([{ type: "text", text: "live-done" }]);
+		expect(lazy.get("unknown-call")).toBeUndefined();
+		expect(readSpy).toHaveBeenCalledTimes(0);
+
+		expect(lazy.get("old-call")?.result.content).toEqual([{ type: "text", text: "y".repeat(20_000) }]);
+		expect(readSpy).toHaveBeenCalledTimes(1);
+		expect(lazy.get("old-call")?.toolName).toBe("bash");
+		expect(readSpy).toHaveBeenCalledTimes(1);
+	} finally {
+		readSpy.mockRestore();
+	}
+
 	expect(isColdStowed(manager.getEntry(oldStartId)!, "data")).toBe(true);
 	expect(isColdStowed(manager.getEntry(oldJobId)!, "data")).toBe(true);
 });
@@ -628,9 +662,11 @@ it("keeps stowed entries cold across secrets load, tree tool-call scan, refusal 
 	const manager = SessionManager.create(dir.path(), dir.path());
 	managers.push(manager);
 
+	const coldSecret = "top-secret-token-value-99";
+	const skillText = `prefix-${coldSecret}-${"s".repeat(20_000)}`;
 	const skillId = manager.appendCustomMessageEntry(
 		SKILL_PROMPT_MESSAGE_TYPE,
-		[{ type: "text", text: "s".repeat(20_000) }],
+		[{ type: "text", text: skillText }],
 		true,
 		{ name: "secret-skill", richText: [{ type: "text", text: "r".repeat(15_000) }] },
 		"user",
@@ -645,10 +681,11 @@ it("keeps stowed entries cold across secrets load, tree tool-call scan, refusal 
 	const oldHeadId = manager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
 		wire: { systemPrompt: "p".repeat(20_000) },
 	});
+	const assistantText = `answer-${coldSecret}-${"a".repeat(20_000)}`;
 	const assistantId = manager.appendMessage({
 		...makeAssistantMessage(),
 		content: [
-			{ type: "text", text: "a".repeat(20_000) },
+			{ type: "text", text: assistantText },
 			{ type: "toolCall", id: "call-old", name: "read", arguments: { path: "foo.ts" } },
 		],
 	});
@@ -676,23 +713,76 @@ it("keeps stowed entries cold across secrets load, tree tool-call scan, refusal 
 	const sessionData = buildSessionData(manager);
 	let encoded = "";
 	await writeBase64Json(sessionData, { write: chunk => (encoded += chunk) });
-	expect(encoded.length).toBeGreaterThan(0);
+	const decodedHtml = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as SessionData;
+	const htmlSkill = decodedHtml.entries.find(entry => entry.id === skillId);
+	expect(htmlSkill?.type).toBe("custom_message");
+	if (htmlSkill?.type === "custom_message") expect(htmlSkill.content).toEqual([{ type: "text", text: skillText }]);
+	const htmlRefusal = decodedHtml.entries.find(entry => entry.id === refusalId);
+	expect(htmlRefusal?.type).toBe("custom");
+	if (htmlRefusal?.type === "custom") {
+		expect(htmlRefusal.data).toEqual({
+			provider: "anthropic",
+			model: "claude-test",
+			category: "reasoning_extraction",
+			demotedReasoningBlocks: 2,
+			rawText: "q".repeat(20_000),
+		});
+	}
+	const htmlAssistant = decodedHtml.entries.find(entry => entry.id === assistantId);
+	expect(htmlAssistant?.type).toBe("message");
+	if (htmlAssistant?.type === "message" && htmlAssistant.message.role === "assistant") {
+		expect(htmlAssistant.message.content[0]).toEqual({ type: "text", text: assistantText });
+	}
+	const htmlOldHead = decodedHtml.entries.find(entry => entry.id === oldHeadId);
+	expect(htmlOldHead?.type).toBe("custom");
+	if (htmlOldHead?.type === "custom") expect(htmlOldHead.data).toBeUndefined();
 	expect(isColdStowed(manager.getEntry(oldHeadId)!, "data")).toBe(true);
+	expect(isColdStowed(manager.getEntry(refusalId)!, "data")).toBe(true);
 	expect(isColdStowed(manager.getEntry(skillId)!, "content")).toBe(true);
+	if (assistantEntry?.type === "message") expect(isColdStowed(assistantEntry.message, "content")).toBe(true);
 
-	const shareKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+	const shareKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 	const sealed = await sealToFit(shareKey, buildShareSnapshot(manager), 10_000_000);
-	expect(sealed.sealed.byteLength).toBeGreaterThan(0);
+	const decryptedBuf = await crypto.subtle.decrypt(
+		{ name: "AES-GCM", iv: sealed.sealed.subarray(0, 12) },
+		shareKey,
+		sealed.sealed.subarray(12),
+	);
+	const decodedShare = JSON.parse(
+		new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(decryptedBuf))),
+	) as SessionData;
+	const shareSkill = decodedShare.entries.find(entry => entry.id === skillId);
+	expect(shareSkill?.type).toBe("custom_message");
+	if (shareSkill?.type === "custom_message") expect(shareSkill.content).toEqual([{ type: "text", text: skillText }]);
+	const shareAssistant = decodedShare.entries.find(entry => entry.id === assistantId);
+	expect(shareAssistant?.type).toBe("message");
+	if (shareAssistant?.type === "message" && shareAssistant.message.role === "assistant") {
+		expect(shareAssistant.message.content[0]).toEqual({ type: "text", text: assistantText });
+	}
 	expect(isColdStowed(manager.getEntry(oldHeadId)!, "data")).toBe(true);
 	expect(isColdStowed(manager.getEntry(refusalId)!, "data")).toBe(true);
 	expect(isColdStowed(manager.getEntry(skillId)!, "content")).toBe(true);
 
-	const obfuscator = new SecretObfuscator([{ type: "plain", content: "top-secret-token-value-99" }]);
+	const obfuscator = new SecretObfuscator([{ type: "plain", content: coldSecret }]);
 	const redacted = buildShareSnapshot(manager, { obfuscator });
-	expect(redacted.entries.length).toBeGreaterThan(0);
+	const redactedSkill = redacted.entries.find(entry => entry.id === skillId);
+	expect(redactedSkill?.type).toBe("custom_message");
+	if (redactedSkill?.type === "custom_message") {
+		const serialized = JSON.stringify(redactedSkill.content);
+		expect(serialized).not.toContain(coldSecret);
+		expect(serialized).toContain("s".repeat(20_000));
+	}
+	const redactedAssistant = redacted.entries.find(entry => entry.id === assistantId);
+	expect(redactedAssistant?.type).toBe("message");
+	if (redactedAssistant?.type === "message" && redactedAssistant.message.role === "assistant") {
+		const serialized = JSON.stringify(redactedAssistant.message.content);
+		expect(serialized).not.toContain(coldSecret);
+		expect(serialized).toContain("a".repeat(20_000));
+	}
 	expect(isColdStowed(manager.getEntry(oldHeadId)!, "data")).toBe(true);
 	expect(isColdStowed(manager.getEntry(refusalId)!, "data")).toBe(true);
 	expect(isColdStowed(manager.getEntry(skillId)!, "content")).toBe(true);
+	if (assistantEntry?.type === "message") expect(isColdStowed(assistantEntry.message, "content")).toBe(true);
 
 	const rendered = formatCurrentBranchFullHistory(manager.getBranchView(), { includeThinking: false });
 	expect(rendered).toContain("claude-test");
@@ -735,7 +825,7 @@ it("keeps stowed entries cold across secrets load, tree tool-call scan, refusal 
 	}
 });
 
-it("keeps stowed messages cold across shake delta projection in getModelBranch and buildSessionContext", () => {
+it("preserves persisted shake edits across stowing on model fallback and repeated image shakes without leaving clones hot", () => {
 	using dir = TempDir.createSync("omp-cold-history-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	managers.push(manager);
@@ -767,24 +857,199 @@ it("keeps stowed messages cold across shake delta projection in getModelBranch a
 	});
 	const keptId = manager.appendMessage({ role: "user", content: "after shake", timestamp: 2 });
 	manager.appendMessage(makeAssistantMessage());
-	manager.appendCompaction("summary", undefined, keptId, 1000);
+	// Provider-native OpenAI remote compaction: OpenAI reads it, while an Anthropic model falls back past it.
+	manager.appendCompaction("remote summary", undefined, keptId, 1000, {
+		preserveData: {
+			openaiRemoteCompaction: {
+				provider: "openai",
+				replacementHistory: [{ type: "compaction", encrypted_content: "enc-payload" }],
+				compactionItem: { type: "compaction", encrypted_content: "enc-payload" },
+			},
+		},
+	});
 
 	const assistantEntry = manager.getEntry(assistantId);
+	const customEntry = manager.getEntry(customMsgId);
 	expect(assistantEntry?.type).toBe("message");
 	if (assistantEntry?.type === "message") expect(isColdStowed(assistantEntry.message, "content")).toBe(true);
-	expect(isColdStowed(manager.getEntry(customMsgId)!, "content")).toBe(true);
+	expect(isColdStowed(customEntry!, "content")).toBe(true);
+	expect(isColdStowed(customEntry!, "details")).toBe(true);
 
 	const projected = manager.getModelBranch();
-	expect(projected.length).toBeGreaterThan(0);
 	const projectedAssistant = projected.find(entry => entry.id === assistantId);
 	const projectedCustom = projected.find(entry => entry.id === customMsgId);
-	expect(projectedAssistant).toBe(assistantEntry);
-	expect(projectedCustom).toBe(manager.getEntry(customMsgId));
-	manager.buildSessionContext();
-	manager.appendMessage({ role: "user", content: "follow-up after projection", timestamp: 3 });
-	expect(manager.getModelBranch().find(entry => entry.id === customMsgId)).toBe(manager.getEntry(customMsgId));
+	expect(projectedAssistant?.type).toBe("message");
+	expect(projectedCustom?.type).toBe("custom_message");
+	// Projected clones before the active context boundary stay stowed in ColdStore rather than hot in RAM.
+	if (projectedAssistant?.type === "message") expect(isColdStowed(projectedAssistant.message, "content")).toBe(true);
+	if (projectedCustom?.type === "custom_message") {
+		expect(isColdStowed(projectedCustom, "content")).toBe(true);
+		expect(isColdStowed(projectedCustom, "details")).toBe(true);
+	}
 
+	const openaiModel = {
+		id: "gpt-5",
+		name: "GPT-5",
+		api: "openai-responses",
+		provider: "openai",
+		baseUrl: "https://api.openai.com/v1",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 16_000,
+	} as Model;
+	const anthropicModel = {
+		id: "claude-sonnet-4-5",
+		name: "Claude Sonnet",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 16_000,
+	} as Model;
+
+	// Normal reader using the newest remote compaction leaves both raw entries and projected clones stowed.
+	manager.buildSessionContext({ model: openaiModel });
 	if (assistantEntry?.type === "message") expect(isColdStowed(assistantEntry.message, "content")).toBe(true);
-	expect(isColdStowed(manager.getEntry(customMsgId)!, "content")).toBe(true);
-	expect(isColdStowed(manager.getEntry(customMsgId)!, "details")).toBe(true);
+	expect(isColdStowed(customEntry!, "content")).toBe(true);
+	if (projectedAssistant?.type === "message") expect(isColdStowed(projectedAssistant.message, "content")).toBe(true);
+	if (projectedCustom?.type === "custom_message") expect(isColdStowed(projectedCustom, "content")).toBe(true);
+
+	// A second `/shake images` scan over the projected model branch must not rediscover the removed image.
+	const rediscovered = readColdTransiently(() =>
+		manager.getModelBranch().reduce((total, entry) => total + applyShakeImages(entry).removed, 0),
+	);
+	expect(rediscovered).toBe(0);
+	if (assistantEntry?.type === "message") expect(isColdStowed(assistantEntry.message, "content")).toBe(true);
+	expect(isColdStowed(customEntry!, "content")).toBe(true);
+	if (projectedCustom?.type === "custom_message") expect(isColdStowed(projectedCustom, "content")).toBe(true);
+
+	// A model that falls back past the OpenAI remote compaction must receive the shaken (stripped) content.
+	const fallbackContext = manager.buildSessionContext({ model: anthropicModel });
+	const fallbackAssistant = fallbackContext.messages.find(
+		message =>
+			message.role === "assistant" &&
+			message.content.some(block => block.type === "text" && block.text === "a".repeat(20_000)),
+	);
+	expect(fallbackAssistant?.role).toBe("assistant");
+	if (fallbackAssistant?.role === "assistant") {
+		expect(fallbackAssistant.content.some(block => block.type === "thinking")).toBe(false);
+	}
+	const fallbackCustom = fallbackContext.messages.find(
+		message => message.role === "custom" && message.customType === "async-result",
+	);
+	expect(fallbackCustom?.role).toBe("custom");
+	if (fallbackCustom?.role === "custom") {
+		expect(Array.isArray(fallbackCustom.content)).toBe(true);
+		if (Array.isArray(fallbackCustom.content)) {
+			expect(fallbackCustom.content.some(block => block.type === "image")).toBe(false);
+			expect(fallbackCustom.content).toEqual([{ type: "text", text: "c".repeat(20_000) }]);
+		}
+	}
+
+	// Raw journal entries stay stowed with their original un-shaken content intact for transcript/export.
+	if (assistantEntry?.type === "message") expect(isColdStowed(assistantEntry.message, "content")).toBe(true);
+	expect(isColdStowed(customEntry!, "content")).toBe(true);
+	expect(isColdStowed(customEntry!, "details")).toBe(true);
+});
+
+it("keeps archived assistant and job_result payloads unread when opening /copy and /rewind pickers", async () => {
+	using dir = TempDir.createSync("omp-cold-history-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+
+	manager.appendMessage({ role: "user", content: "old prompt", timestamp: 1 });
+	const oldAssistantId = manager.appendMessage({
+		...makeAssistantMessage(),
+		content: [
+			{ type: "text", text: "a".repeat(20_000) },
+			{ type: "toolCall", id: "old-call", name: "bash", arguments: { command: "echo hi" } },
+		],
+	});
+	const oldJobId = manager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+		toolCallId: "old-call",
+		toolName: "bash",
+		result: { content: [{ type: "text", text: "j".repeat(20_000) }] },
+	});
+	const keptId = manager.appendMessage({ role: "user", content: "kept start", timestamp: 2 });
+	// Exceed RECENT_ENTRIES (600) so both CopySelector and RewindSelector open on the recent tail.
+	for (let index = 0; index < 310; index++) {
+		manager.appendMessage({ role: "user", content: `turn ${index}`, timestamp: 10 + index * 2 });
+		manager.appendMessage({
+			...makeAssistantMessage(),
+			content: [{ type: "text", text: `reply ${index}` }],
+			timestamp: 11 + index * 2,
+		});
+	}
+	manager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+		toolCallId: "live-call",
+		toolName: "bash",
+		result: { content: [{ type: "text", text: "live-done" }] },
+	});
+	manager.appendCompaction("summary", undefined, keptId, 1000);
+
+	const oldAssistantEntry = manager.getEntry(oldAssistantId);
+	const oldJobEntry = manager.getEntry(oldJobId);
+	expect(oldAssistantEntry?.type).toBe("message");
+	if (oldAssistantEntry?.type === "message") expect(isColdStowed(oldAssistantEntry.message, "content")).toBe(true);
+	expect(isColdStowed(oldJobEntry!, "data")).toBe(true);
+
+	const fakeSession = {
+		sessionManager: manager,
+		getToolByName: () => undefined,
+		hasBuiltInTool: () => false,
+		extensionRunner: undefined,
+	};
+	const disposers: Array<() => void> = [];
+	const ctx = {
+		composer: { setNotice: () => {} },
+		shell: {
+			focus: () => {},
+			native: () => false,
+			nextFrame: () => Promise.resolve(),
+			size: () => ({ rows: 40, cols: 120 }),
+			overlays: {
+				show: (factory: () => unknown) => {
+					const dispose = createRoot(d => {
+						factory();
+						return d;
+					});
+					disposers.push(dispose);
+					return { node: {}, closed: false, close: () => dispose() };
+				},
+			},
+		},
+		session: fakeSession,
+		sessionManager: manager,
+		viewSession: fakeSession,
+		showStatus: () => {},
+		render: () => {},
+	} as unknown as InteractiveModeContext;
+
+	const controller = new SelectorController(ctx);
+	const readSpy = spyOn(fs, "readSync");
+	try {
+		await controller.showCopySelector();
+		await controller.showUserMessageSelector();
+		expect(disposers.length).toBe(2);
+		// Opening both pickers on a long compacted branch must read zero stowed entries.
+		expect(readSpy).toHaveBeenCalledTimes(0);
+
+		const lookup: JobResultLookup = lazyJobResults(manager.getEntries());
+		expect(lookup.get("live-call")?.result.content).toEqual([{ type: "text", text: "live-done" }]);
+		expect(readSpy).toHaveBeenCalledTimes(0);
+		// Older frames resolve transiently on demand when older history is opened.
+		expect(lookup.get("old-call")?.result.content).toEqual([{ type: "text", text: "j".repeat(20_000) }]);
+		expect(readSpy).toHaveBeenCalledTimes(1);
+	} finally {
+		for (const dispose of disposers) dispose();
+		readSpy.mockRestore();
+	}
+
+	if (oldAssistantEntry?.type === "message") expect(isColdStowed(oldAssistantEntry.message, "content")).toBe(true);
+	expect(isColdStowed(oldJobEntry!, "data")).toBe(true);
 });
