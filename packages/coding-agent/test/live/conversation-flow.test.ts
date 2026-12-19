@@ -549,6 +549,26 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	});
 
+	test("sound the microphone hears as a run's hold runs out holds the call only for the grace", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		// A run blocked on a prompt nobody answers, and someone starting to talk just before its hold runs out.
+		call.setBusy(true);
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		let now = 3 * MINUTE - 1_000;
+		vi.advanceTimersByTime(now);
+		for (; now < 3 * MINUTE + 14_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		for (; now < 3 * MINUTE + 16_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
 	test("assistant audio still playing holds the call, which hangs up one period after playback ends", async () => {
 		vi.useFakeTimers();
 		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });

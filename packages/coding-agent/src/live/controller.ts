@@ -65,7 +65,7 @@ const CALL_TURNS_KEPT = 64;
  * ends, so past this the call ends anyway; the run keeps going and its answer lands in the transcript.
  */
 const IDLE_WORK_HOLD_PERIODS = 3;
-/** Longest sound the microphone hears may hold a call past its idle deadline without becoming a transcript. */
+/** Longest sound the microphone hears may hold a call past the moment it would end without becoming a transcript. */
 const IDLE_SPEECH_GRACE_MS = 15_000;
 
 /**
@@ -1271,6 +1271,8 @@ export class LiveSessionController {
 		}
 		// Playback and a route switch always end with a sign of use, which re-arms the timer.
 		if (this.#outputActivity.active || this.#switchingRoute) return;
+		// When the call would end: one period after the last sign of use, or later while agent work holds it.
+		let endsAt = deadline;
 		if (
 			this.#pendingDelegations.length > 0 ||
 			// `isRunActive` covers a run paused on a background job or subagent, which `isStreaming` does not.
@@ -1278,14 +1280,15 @@ export class LiveSessionController {
 			this.#session.isRunActive
 		) {
 			// The run's end is a sign of use; a run that never ends holds the call only so long.
-			const limit = this.#lastActivityAt + IDLE_WORK_HOLD_PERIODS * period;
-			if (now < limit) {
-				this.#armIdleTimer(limit);
+			endsAt = this.#lastActivityAt + IDLE_WORK_HOLD_PERIODS * period;
+			if (now < endsAt) {
+				this.#armIdleTimer(endsAt);
 				return;
 			}
-		} else if (this.#inputActivity.active && now < deadline + IDLE_SPEECH_GRACE_MS) {
-			// Words heard now may not be transcribed yet; their transcript is a sign of use. Noise that never
-			// becomes one holds the call only for the grace.
+		}
+		// Words heard now may not be transcribed yet, whichever hold ran out; their transcript is a sign of use.
+		// Noise that never becomes one holds the call only for the grace.
+		if (this.#inputActivity.active && now < endsAt + IDLE_SPEECH_GRACE_MS) {
 			this.#armIdleTimer(now + OUTPUT_RELEASE_MS);
 			return;
 		}
