@@ -1428,7 +1428,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			await Promise.allSettled(sends);
 			await s.waitForIdle();
 		};
-		return { s, calls, settle };
+		return { s, calls, settle, sends };
 	}
 
 	// Failure mode: an extension's `agent_end` listener asks for a turn of its own after the refused run, and the idle
@@ -1621,6 +1621,157 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		expect(calls.count).toBe(2);
 		expect(mentions(contexts[0]?.messages, TYPED_FOLLOW_UP)).toBe(true);
 	});
+
+	const STREAMED_ASIDE = "Aside an extension sent while the run streamed";
+	const PEER_MESSAGE = "Peer message during the refused run";
+	const peerMessage = (id: string) => ({ id, from: "peer", to: "main", body: PEER_MESSAGE, ts: Date.now() });
+
+	/**
+	 * An extension that sends an aside on the first assistant `message_start` (from the listener or from a timer it
+	 * sets), then calls `sent` once every send it made settled.
+	 */
+	function asideSender(via: "listener" | "timer", api: "sendUserMessage" | "sendMessage", sent: () => void) {
+		const tracked: { sends?: Promise<unknown>[] } = {};
+		const setup: ExtensionFactory = pi => {
+			let done = false;
+			pi.on("message_start", event => {
+				if (done || event.message.role !== "assistant") return;
+				done = true;
+				const send = () => {
+					if (api === "sendUserMessage") void pi.sendUserMessage(STREAMED_ASIDE, { deliverAs: "aside" });
+					else
+						pi.sendMessage(
+							{ customType: "extension-aside", content: STREAMED_ASIDE, display: false },
+							{ deliverAs: "aside" },
+						);
+					void Promise.allSettled(tracked.sends ?? []).then(sent);
+				};
+				if (via === "timer") setTimeout(send, 0);
+				else send();
+			});
+		};
+		return { setup, track: (sends: Promise<unknown>[]) => (tracked.sends = sends) };
+	}
+
+	// Failure mode: an extension's aside sent while the run streams waits in the IRC aside queue; the refused run never
+	// takes it, and the stranded-aside drain then wakes a turn for it as if it were outside input. It must wait for the
+	// next explicit request, which carries it once.
+	it.each([
+		{ via: "listener", api: "sendUserMessage" },
+		{ via: "timer", api: "sendUserMessage" },
+		{ via: "listener", api: "sendMessage" },
+	] as const)(
+		"keeps an aside $api sends from a $via while the refused run streams for the next explicit request",
+		async ({ via, api }) => {
+			const contexts: Context[] = [];
+			const queued = Promise.withResolvers<void>();
+			const sender = asideSender(via, api, () => queued.resolve());
+			const { s, calls, settle, sends } = await startWithExtension(
+				[refusedOnceQueued(queued.promise), recorded(contexts, finish())],
+				sender.setup,
+			);
+			sender.track(sends);
+
+			await run(s, "First request");
+			await settle();
+			expect(calls.count).toBe(1);
+			expect(s.agent.hasDeliverableQueuedMessages()).toBe(false);
+
+			await run(s, "Next request");
+			expect(lastRequestCarries(contexts, [STREAMED_ASIDE]).counts).toEqual([1]);
+		},
+	);
+
+	// Failure mode: a peer IRC message that arrives while the run streams wakes a fresh run after the refusal, and the
+	// extension's aside queued in the same run rides that turn instead of waiting for an explicit request.
+	it("keeps an extension's aside out of the turn a peer IRC message wakes after the refusal", async () => {
+		const contexts: Context[] = [];
+		const queued = Promise.withResolvers<void>();
+		const live: { session?: AgentSession } = {};
+		const sender = asideSender("listener", "sendUserMessage", () => {
+			void live.session?.deliverIrcMessage(peerMessage("peer-with-aside")).finally(() => queued.resolve());
+		});
+		const { s, calls, settle, sends } = await startWithExtension(
+			[refusedOnceQueued(queued.promise), recorded(contexts, finish())],
+			sender.setup,
+		);
+		sender.track(sends);
+		live.session = s;
+
+		await run(s, "First request");
+		await settle();
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, PEER_MESSAGE)).toBe(true);
+		expect(mentions(contexts[0]?.messages, STREAMED_ASIDE)).toBe(false);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [STREAMED_ASIDE]).counts).toEqual([1]);
+	});
+
+	// Failure mode: keeping the extension's asides after a refusal also keeps a peer IRC message, which is outside input
+	// and still wakes a fresh run, whether it arrives while the refused run streams or after it.
+	it.each(["while the refused run streams", "after the refused run"] as const)(
+		"wakes a fresh run for a peer IRC message that arrives %s",
+		async when => {
+			const contexts: Context[] = [];
+			const queued = Promise.withResolvers<void>();
+			const { agent, calls } = scriptedAgent([refusedOnceQueued(queued.promise), recorded(contexts, finish())]);
+			const s = start({ agent });
+			if (when === "after the refused run") queued.resolve();
+			else {
+				let delivered = false;
+				s.subscribe(event => {
+					if (delivered || event.type !== "message_start" || event.message.role !== "assistant") return;
+					delivered = true;
+					void s.deliverIrcMessage(peerMessage("peer-during")).finally(() => queued.resolve());
+				});
+			}
+
+			await run(s, "First request");
+			if (when === "after the refused run") await s.deliverIrcMessage(peerMessage("peer-after"));
+			await s.waitForIdle();
+
+			expect(calls.count).toBe(2);
+			expect(mentions(contexts[0]?.messages, PEER_MESSAGE)).toBe(true);
+		},
+	);
+
+	const COMMAND_SEND = "User text a command sent while the run streamed";
+
+	// Failure mode: keeping what an extension sends on its own while the refused run streams also keeps what a command
+	// the user ran sends while its handler runs; that is the user's input and still goes out, as a fresh run.
+	it.each([
+		{ name: "an aside", deliverAs: "aside" },
+		{ name: "a follow-up", deliverAs: "followUp" },
+	] as const)(
+		"delivers $name a user command sends while the refused run streams as a fresh run",
+		async ({ deliverAs }) => {
+			const contexts: Context[] = [];
+			const queued = Promise.withResolvers<void>();
+			const { s, calls, settle } = await startWithExtension(
+				[refusedOnceQueued(queued.promise), recorded(contexts, finish())],
+				pi => {
+					pi.registerCommand("say", {
+						handler: async () => {
+							await pi.sendUserMessage(COMMAND_SEND, { deliverAs });
+						},
+					});
+				},
+			);
+			let ran = false;
+			s.subscribe(event => {
+				if (ran || event.type !== "message_start" || event.message.role !== "assistant") return;
+				ran = true;
+				void s.prompt("/say").finally(() => queued.resolve());
+			});
+
+			await run(s, "First request");
+			await settle();
+
+			expect(calls.count).toBe(2);
+			expect(mentions(contexts[0]?.messages, COMMAND_SEND)).toBe(true);
+		},
+	);
 
 	const GOAL_CONTINUATION = "Continue toward the goal.";
 

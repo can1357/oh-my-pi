@@ -1417,8 +1417,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (`clearQueue({ forInterrupt: true })`). The abort that follows takes them out of the
 	 *  queues and records them in the transcript without starting a turn. */
 	#interruptWithdrawnMessages = new WeakSet<AgentMessage>();
-	/** Queued user messages, with their companions, from input that is not explicit (an extension's `sendUserMessage`,
-	 *  an inside or synthetic prompt): after a refused run they are withheld as agent input, whatever their attribution. */
+	/** Queued messages, with their companions, from input that is not explicit and not sent by a running user command
+	 *  (an extension's `sendUserMessage`, an inside or synthetic prompt, an aside kept after a refused run): after a
+	 *  refused run they are withheld as agent input, whatever their attribution. */
 	readonly #automaticQueuedMessages = new WeakSet<AgentMessage>();
 	/** A turn ended on its own since the last run-stopping user interrupt, so background
 	 *  completions may wake the session again. Separate from the suppression latch, which
@@ -2053,6 +2054,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// non-streaming session, so without this guard it would wake/fold into the still-old context
 		// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 		if (this.#unsubscribeAgent === undefined) return;
+		// After a refused run, asides the agent or an extension queued on its own wait for the next explicit request with
+		// the input the refusal withheld, also out of a turn a queued follow-up or a peer's IRC message starts. Peer IRC
+		// records keep their outside wake.
+		if (this.#latestRunRefused()) {
+			for (const record of this.#irc.takeAutomaticAsides()) {
+				this.#automaticQueuedMessages.add(record);
+				this.agent.followUp(record);
+			}
+			this.#withholdAutomaticQueuedInput();
+			if (!this.#irc.hasPending()) return;
+		}
 		if (this.#canAutoContinueForFollowUp() && this.agent.hasDeliverableQueuedMessages()) return;
 		// Parked and windowed wake records resume alongside ordinary stranded asides;
 		// they were already decided wake-intended when queued.
@@ -12412,6 +12424,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// was in flight and drop a record that would otherwise land in a
 		// different session's queue.
 		const sessionGeneration = this.#sessionGeneration;
+		// Input that is not explicit and not sent by a user command whose handler runs; read before the awaits below,
+		// since a command's send does not wait and its handler may return meanwhile.
+		const automatic = options?.explicitRequest === false && !this.#userCommandRunning();
 		const input =
 			options?.preparedInput ??
 			(await this.#prepareUserInput(text, options?.richText, attribution === "user", { images }));
@@ -12476,7 +12491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
-			this.#irc.queueAside(records);
+			this.#irc.queueAside(records, { automatic });
 			options?.onPromptAdmitted?.();
 			// The awaits above (image normalization) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
@@ -12497,7 +12512,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText,
 			richText,
 		);
-		if (options?.explicitRequest === false) {
+		if (automatic) {
 			for (const message of queued) this.#automaticQueuedMessages.add(message);
 		}
 		options?.onPromptQueued?.(queued);
@@ -13123,6 +13138,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
+		const automatic = options?.origin !== "outside" && !this.#userCommandRunning();
 		const skillSteering =
 			deliverAs === "steer" && message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
 		const details =
@@ -13156,7 +13172,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
 			// entry, so no drain-retry latch and no idle-queue drain scheduling.
-			this.#irc.queueAside([...prependMessages, normalizedAppMessage]);
+			this.#irc.queueAside([...prependMessages, normalizedAppMessage], { automatic });
 			onPromptAdmitted?.();
 			// The image-normalization await above can span the run's settle, so the run may
 			// already be idle by the time the record lands in the aside queue with no loop
@@ -13345,9 +13361,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releaseQueuedMessagesForExplicitInput();
 		}
 		// After a refused run, a turn the agent or an extension asks for itself waits for the next explicit prompt as a
-		// pending next-turn message. Outside input, and what a user-invoked command sends while it runs, start a run.
-		const heldByRefusal = (): boolean =>
-			options?.origin !== "outside" && !userCommandSend && this.#refusalHolds(undefined);
+		// pending next-turn message, and an aside it queued waits in the withheld queue. Outside input, and what a
+		// user-invoked command sends while it runs, start a run.
+		const automatic = options?.origin !== "outside" && !userCommandSend;
+		const heldByRefusal = (): boolean => automatic && this.#refusalHolds(undefined);
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -13366,7 +13383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// registration in the constructor) picks this up without interrupting the current tool
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
 				// scheduling here.
-				this.#irc.queueAside([normalizedAppMessage]);
+				this.#irc.queueAside([normalizedAppMessage], { automatic });
 				return false;
 			}
 			if (options?.origin !== "outside") this.#allowQueuedMessageDrainRetry();
@@ -13425,7 +13442,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// AgentBusyError; no await sits between this check and #beginInFlight below.
 			if (this.isStreaming) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
-				this.#irc.queueAside([normalizedAppMessage]);
+				this.#irc.queueAside([normalizedAppMessage], { automatic });
 				return false;
 			}
 			if (heldByRefusal()) {

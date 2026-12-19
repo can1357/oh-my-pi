@@ -39,6 +39,9 @@ export class IrcBridge {
 	 *  they inject at the next step boundary like any record but never cut a `wait` short.
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
+	/** Asides the agent or an extension queued on its own (not explicit, not a running user command's): after a
+	 *  refused run they wait for the next explicit request instead of waking a turn. */
+	readonly #automaticAsides = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -184,8 +187,16 @@ export class IrcBridge {
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
 	 *  session transition, and extension `deliverAs: "aside"` sends. */
-	queueAside(records: AgentMessage[]): void {
+	queueAside(records: AgentMessage[], options?: { automatic?: boolean }): void {
 		this.#asides.push(...records);
+		if (options?.automatic) for (const record of records) this.#automaticAsides.add(record);
+	}
+
+	/** Takes the queued asides marked `automatic` by {@link queueAside}, in queue order. */
+	takeAutomaticAsides(): AgentMessage[] {
+		const taken = this.#asides.filter(record => this.#automaticAsides.has(record));
+		if (taken.length > 0) this.#asides = this.#asides.filter(record => !this.#automaticAsides.has(record));
+		return taken;
 	}
 
 	/** Parks wake-intended records while a pooled contract owns the worker. Unlike
