@@ -34,6 +34,10 @@ import { testModel, toolResultMessage } from "./helpers/uai2";
 
 const CONNECT_END_STREAM_FLAG = 0b00000010;
 
+// The markup cursor-agent sometimes streams as text instead of a tool call (issue 8495).
+const TOOL_CALL_MARKUP_TEXT =
+	'<|open|>toolscall tool="Shell" index="1"<|sep|><|open|>argument key="command" type="string"<|sep|>git add -A && git commit -m "ci: fix format check and skip native builds on Windows" && git push 2>&1 | tail -2 && sleep 10 && ghargument<|sep|><|close|>call<|sep|><|close|>toolsmessage<|sep|>';
+
 function connectFrame(data: Uint8Array, flags = 0): Buffer {
 	const frame = Buffer.alloc(5 + data.length);
 	frame[0] = flags;
@@ -212,6 +216,29 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		expect(eventTypes).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
+	});
+
+	it("ends the turn with an error, not stored text, when tool-call markup comes back as text (issue 8495)", async () => {
+		const { eventTypes, result } = await run(
+			serve([
+				// Split inside the marker, as the transport delivers it.
+				textDelta(TOOL_CALL_MARKUP_TEXT.slice(0, 4)),
+				textDelta(TOOL_CALL_MARKUP_TEXT.slice(4)),
+				// Text that follows the marker must not be stored once it is refused.
+				textDelta(" && sleep 10"),
+				stepCompleted(),
+				turnEnded(),
+			]),
+		);
+		const storedText = result.content
+			.filter(block => block.type === "text")
+			.map(block => (block as { text: string }).text)
+			.join("");
+		expect(storedText).not.toContain("<|open|>toolscall");
+		expect(storedText).not.toContain("sleep 10");
+		expect(eventTypes).not.toContain("done");
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("tool-call markup");
 	});
 
 	it("half-closes its request once the Connect end frame arrives", async () => {
