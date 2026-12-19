@@ -156,6 +156,7 @@
 - Spotlight's compacted view of a fixed-width ASCII table keeps an empty cell in its column instead of shifting later values left ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the SDK examples and README quick reference so they work with the published package APIs ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
 - Handoffs and compaction summaries now list files changed by `@@:open` edits instead of showing them as read-only or omitting them.
+- Handoffs and compaction summaries now list files changed by `@@:open` edits instead of showing them as read-only or omitting them ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight cuts of Markdown tables in tool output show the rows the call asked about, each under its table's title and column names, instead of filling the window with repeated column-name rows; that structure now counts against the cut's size.
 - Fixed `--mode json` ending the run on a transient provider error after the reply streamed text; the turn now retries ([#22088](https://github.com/can1357/oh-my-pi/pull/22088) by [@abilliontokens](https://github.com/abilliontokens))
 - Long GPT-6.3 Astra sessions on Amazon Bedrock reserve more output headroom and can auto-compact after a near-window validation failure instead of repeating the same 400 ([#23407](https://github.com/can1357/oh-my-pi/issues/23407)).
