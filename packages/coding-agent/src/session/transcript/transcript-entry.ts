@@ -12,6 +12,7 @@ import {
 	normalizeCustomMessagePayload,
 } from "./messages";
 import { titleTextFromSkillPrompt } from "./skill-title-input";
+import { isColdStowed, readColdTransiently } from "../cold-store";
 
 /** Persisted message fields consumed by transcript rendering. */
 export interface SessionMessageEntryLike {
@@ -92,8 +93,8 @@ export function isUserRequestEntry(entry: TranscriptEntryLike | { type: string }
 		return entry.message.role === "custom" && isUserTurnInitiator(entry.message);
 	}
 	if (entry.type === "custom_message" && "content" in entry) {
-		const message = customMessageEntryMessage(entry);
-		return message !== undefined && isUserTurnInitiator(message);
+		if (!isUserTurnInitiator(entry)) return false;
+		return readColdTransiently(() => isCustomMessageContent(entry.content));
 	}
 	return false;
 }
@@ -104,7 +105,9 @@ const RECENT_ENTRIES = 600;
 /** Whether `entry` opens a selector turn: any message but a tool result, which folds into the call before it. */
 function opensTurn(entry: TranscriptEntryLike): boolean {
 	// A custom message is checked without restoring it: restored, it is a `custom` message whenever it is one.
-	return entry.type === "message" ? entry.message.role !== "toolResult" : isCustomMessageContent(entry.content);
+	return entry.type === "message"
+		? entry.message.role !== "toolResult"
+		: readColdTransiently(() => isCustomMessageContent(entry.content));
 }
 
 /**
@@ -151,6 +154,28 @@ export function userTurnDraft(entry: TranscriptEntryLike): string | undefined {
 	if (message.role === "user") return textContent(message.content);
 	if (message.role !== "custom" || !isUserTurnInitiator(message)) return undefined;
 	return titleTextFromSkillPrompt(message) ?? textContent(message.content);
+}
+
+/**
+ * Copy a stowed message into a detached view object so rendering a picker or transcript replica
+ * never hydrates the journal entry and never retains a stowed assistant `providerPayload`.
+ */
+export function detachColdMessage(message: AgentMessage): AgentMessage {
+	if (message.role === "assistant" && (isColdStowed(message, "content") || isColdStowed(message, "providerPayload"))) {
+		const clone: Record<string, unknown> = {};
+		for (const key of Object.keys(message)) {
+			if (key === "providerPayload" && isColdStowed(message, "providerPayload")) continue;
+			clone[key] = (message as unknown as Record<string, unknown>)[key];
+		}
+		return clone as unknown as AgentMessage;
+	}
+	if (message.role === "toolResult" && (isColdStowed(message, "content") || isColdStowed(message, "details"))) {
+		return { ...message, content: message.content, details: message.details };
+	}
+	if (message.role === "user" && isColdStowed(message, "content")) {
+		return { ...message, content: message.content };
+	}
+	return message;
 }
 
 /** Extract text blocks verbatim, optionally separating block boundaries. */

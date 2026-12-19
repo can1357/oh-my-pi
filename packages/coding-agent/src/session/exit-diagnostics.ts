@@ -3,6 +3,7 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import type { SessionEntry } from "./session-entries";
+import { isColdStowed, readColdTransiently } from "./cold-store";
 import type { SessionManager } from "./session-manager";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
@@ -452,19 +453,44 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
 	return summary.command !== undefined || summary.path !== undefined ? summary : undefined;
 }
 
+const stowedToolStartCallIds = new WeakMap<object, string | undefined>();
+
+/** Cache a stowed `tool_execution_start` entry's call id so replay skips unneeded markers without disk reads. */
+export function rememberStowedToolStartCallId(entry: object, data: unknown): void {
+	const callId = isObject(data) && typeof data.toolCallId === "string" ? data.toolCallId : undefined;
+	stowedToolStartCallIds.set(entry, callId);
+}
+
+/** Drop the cached call id when a `tool_execution_start` entry is hydrated back into memory. */
+export function forgetStowedToolStartCallId(entry: object): void {
+	stowedToolStartCallIds.delete(entry);
+}
+
 /**
  * When each tool call among `entries` began running (wall-clock ms), by call id, from its
  * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
  */
-export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
-	const starts = new Map<string, number>();
-	for (const entry of entries) {
-		const start = readToolExecutionStart(entry);
-		if (!start) continue;
-		const at = Date.parse(start.startedAt);
-		if (Number.isFinite(at)) starts.set(start.toolCallId, at);
-	}
-	return starts;
+export function toolExecutionStartTimes(
+	entries: readonly SessionEntry[],
+	allowedCallIds?: ReadonlySet<string>,
+): Map<string, number> {
+	if (allowedCallIds && allowedCallIds.size === 0) return new Map();
+	return readColdTransiently(() => {
+		const starts = new Map<string, number>();
+		for (const entry of entries) {
+			if (entry.type !== "custom" || entry.customType !== TOOL_EXECUTION_START_CUSTOM_TYPE) continue;
+			if (allowedCallIds && isColdStowed(entry, "data") && stowedToolStartCallIds.has(entry)) {
+				const callId = stowedToolStartCallIds.get(entry);
+				if (!callId || !allowedCallIds.has(callId)) continue;
+			}
+			const start = readToolExecutionStart(entry);
+			if (!start) continue;
+			if (allowedCallIds && !allowedCallIds.has(start.toolCallId)) continue;
+			const at = Date.parse(start.startedAt);
+			if (Number.isFinite(at)) starts.set(start.toolCallId, at);
+		}
+		return starts;
+	});
 }
 
 function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {

@@ -9,6 +9,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE, stripImagesFromMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
+import { readColdTransiently } from "./cold-store";
 import type { IdleCompactionMarkerInfo } from "./compaction/labels";
 
 import {
@@ -101,55 +102,58 @@ function resultDigest(content: readonly { type: string; text?: string }[], persi
 
 /** Persist the planner's replacements, not its source entries or artifact originals. */
 export function shakePlanDelta(items: readonly ProgressiveShakeItem[]): ShakeDelta {
-	const ops = items.map(({ region, level, replacement, replacementTokens }): ShakeEdit => {
-		const entryId = region.entry.id;
-		if (region.kind === "thinking") return { kind: "thinking", entryId };
-		const base = { entryId, level, replacement, replacementTokens };
-		switch (region.kind) {
-			case "block":
-			case "prose": {
-				const { kind, blockIndex, start, end, tokens } = region;
-				const source = textSource(region);
-				let persisted: PersistedSpan | undefined;
-				if (source) {
-					const cutoff = source.key[projectedCutoff] ?? persistedPrefixLength(source.text);
-					if (start < cutoff && end > cutoff) {
-						// Only consume the truncation notice when this splice consumes the entire missing suffix.
-						const tail = end === source.text.length ? TRUNCATION_NOTICE : "";
-						persisted = { end: cutoff + tail.length, digest: digest(source.text.slice(start, cutoff) + tail) };
+	return readColdTransiently(() => {
+		const ops = items.map(({ region, level, replacement, replacementTokens }): ShakeEdit => {
+			const entryId = region.entry.id;
+			if (region.kind === "thinking") return { kind: "thinking", entryId };
+			const base = { entryId, level, replacement, replacementTokens };
+			switch (region.kind) {
+				case "block":
+				case "prose": {
+					const { kind, blockIndex, start, end, tokens } = region;
+					const source = textSource(region);
+					let persisted: PersistedSpan | undefined;
+					if (source) {
+						const cutoff = source.key[projectedCutoff] ?? persistedPrefixLength(source.text);
+						if (start < cutoff && end > cutoff) {
+							// Only consume the truncation notice when this splice consumes the entire missing suffix.
+							const tail = end === source.text.length ? TRUNCATION_NOTICE : "";
+							persisted = { end: cutoff + tail.length, digest: digest(source.text.slice(start, cutoff) + tail) };
+						}
 					}
+					return {
+						...base,
+						kind,
+						blockIndex,
+						start,
+						end,
+						tokens,
+						digest: digest(region.originalText),
+						...(persisted && { persisted }),
+					};
 				}
-				return {
-					...base,
-					kind,
-					blockIndex,
-					start,
-					end,
-					tokens,
-					digest: digest(region.originalText),
-					...(persisted && { persisted }),
-				};
+				case "toolResult": {
+					const message = region.entry.message;
+					if (message.role !== "toolResult") throw new Error("Shake result targets a non-result message");
+					const content = message.content;
+					return {
+						...base,
+						kind: region.kind,
+						toolCallId: region.toolCallId,
+						digest: resultDigest(content),
+						...(content.some(block => block.type === "text" && block.text.length > MAX_PERSIST_CHARS) && {
+							persistedDigest: resultDigest(content, true),
+						}),
+					};
+				}
+				case "toolExchange": {
+					const { kind, toolCallId, toolName, callTokens } = region;
+					return { ...base, kind, toolCallId, toolName, callTokens, assistantId: region.assistantEntry.id };
+				}
 			}
-			case "toolResult": {
-				const message = region.entry.message;
-				if (message.role !== "toolResult") throw new Error("Shake result targets a non-result message");
-				return {
-					...base,
-					kind: region.kind,
-					toolCallId: region.toolCallId,
-					digest: resultDigest(message.content),
-					...(message.content.some(block => block.type === "text" && block.text.length > MAX_PERSIST_CHARS) && {
-						persistedDigest: resultDigest(message.content, true),
-					}),
-				};
-			}
-			case "toolExchange": {
-				const { kind, toolCallId, toolName, callTokens } = region;
-				return { ...base, kind, toolCallId, toolName, callTokens, assistantId: region.assistantEntry.id };
-			}
-		}
+		});
+		return { at: Date.now(), ops };
 	});
-	return { at: Date.now(), ops };
 }
 
 /** Copy-on-write image removal used for both planning token savings and replay. */
@@ -167,12 +171,15 @@ export function applyShakeImages(entry: SessionEntry): { entry: SessionEntry; re
 		}
 		const removed = stripImagesFromMessage(message);
 		if (removed) return { entry: { ...entry, message }, removed };
-	} else if (entry.type === "custom_message" && Array.isArray(entry.content)) {
-		const content = entry.content.filter(block => block.type !== "image");
-		const removed = entry.content.length - content.length;
-		if (removed) {
-			if (!content.length) content.push({ type: "text", text: "[image removed]" });
-			return { entry: { ...entry, content }, removed };
+	} else if (entry.type === "custom_message") {
+		const existing = entry.content;
+		if (Array.isArray(existing)) {
+			const content = existing.filter(block => block.type !== "image");
+			const removed = existing.length - content.length;
+			if (removed) {
+				if (!content.length) content.push({ type: "text", text: "[image removed]" });
+				return { entry: { ...entry, content }, removed };
+			}
 		}
 	}
 	return { entry, removed: 0 };
@@ -180,8 +187,10 @@ export function applyShakeImages(entry: SessionEntry): { entry: SessionEntry; re
 
 type Editable = Extract<SessionEntry, { type: "message" | "custom_message" }>;
 function writable<T extends Editable>(entry: T): T {
-	if (entry.type === "custom_message")
-		return { ...entry, content: Array.isArray(entry.content) ? entry.content.slice() : entry.content };
+	if (entry.type === "custom_message") {
+		const content = entry.content;
+		return { ...entry, content: Array.isArray(content) ? content.slice() : content };
+	}
 	const message = { ...entry.message };
 	if ("content" in message && Array.isArray(message.content)) message.content = message.content.slice();
 	return { ...entry, message };
@@ -263,14 +272,15 @@ function spliceSlot(
 		)
 			return { blockIndex, end: disk.end };
 	};
-	if (typeof owner.content === "string") return op.blockIndex === -1 ? match(owner.content, -1) : undefined;
-	if (!Array.isArray(owner.content)) return;
-	const block = owner.content[op.blockIndex];
+	const content = owner.content;
+	if (typeof content === "string") return op.blockIndex === -1 ? match(content, -1) : undefined;
+	if (!Array.isArray(content)) return;
+	const block = content[op.blockIndex];
 	const slot = block?.type === "text" ? match(block.text, op.blockIndex) : undefined;
 	if (slot) return slot;
 	// Removing an earlier image may shift the slot. Only rebind an unambiguous match.
 	let found: { blockIndex: number; end: number } | undefined;
-	for (const [i, candidate] of owner.content.entries()) {
+	for (const [i, candidate] of content.entries()) {
 		const other = candidate.type === "text" ? match(candidate.text, i) : undefined;
 		if (!other) continue;
 		if (found) return;
@@ -390,21 +400,23 @@ class ShakePass {
 /** Apply only events encountered on this root-to-leaf path, to their ancestors. */
 export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
 	if (!path.some(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) return path;
-	const projected = path.slice();
-	const indices = new Map<string, number>();
-	for (const [index, event] of path.entries()) {
-		if (event.type === "custom" && event.customType === SHAKE_DELTA_TYPE) {
-			// Preserve tree topology but consume this event, so projecting this view again is inert.
-			projected[index] = { ...event, customType: `${SHAKE_DELTA_TYPE}:applied`, data: undefined };
-			const delta = event.data;
-			if (!indices.has(event.id) && isRecord(delta) && nonnegative(delta.at) && Array.isArray(delta.ops)) {
-				const pass = new ShakePass(projected, indices);
-				for (const op of delta.ops) if (isEdit(op)) pass.queue(op);
-				applyShakeRegions(pass.items, delta.at, observeSplice);
-				if (validAnchor(delta.anchor)) pass.applyAnchor(delta.anchor);
+	return readColdTransiently(() => {
+		const projected = path.slice();
+		const indices = new Map<string, number>();
+		for (const [index, event] of path.entries()) {
+			if (event.type === "custom" && event.customType === SHAKE_DELTA_TYPE) {
+				// Preserve tree topology but consume this event, so projecting this view again is inert.
+				projected[index] = { ...event, customType: `${SHAKE_DELTA_TYPE}:applied`, data: undefined };
+				const delta = event.data;
+				if (!indices.has(event.id) && isRecord(delta) && nonnegative(delta.at) && Array.isArray(delta.ops)) {
+					const pass = new ShakePass(projected, indices);
+					for (const op of delta.ops) if (isEdit(op)) pass.queue(op);
+					applyShakeRegions(pass.items, delta.at, observeSplice);
+					if (validAnchor(delta.anchor)) pass.applyAnchor(delta.anchor);
+				}
 			}
+			indices.set(event.id, index);
 		}
-		indices.set(event.id, index);
-	}
-	return projected;
+		return projected;
+	});
 }

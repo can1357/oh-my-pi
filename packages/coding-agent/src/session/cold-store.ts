@@ -2,9 +2,10 @@
  * Disk-backed space for the bulky fields of session entries the model's context no longer holds.
  *
  * A session keeps its whole journal in memory, and compaction shrinks the model's context, never the
- * journal: the tool results, diffs and shell traces of a session that compacted hundreds of times add
- * up to gigabytes. {@link ColdStore.stow} moves one field of an entry (a message's `content`,
- * `details`, `providerPayload`) to an append-only spill file and leaves an accessor in its place.
+ * journal: the tool results, diffs, shell traces, custom payloads and mode snapshots of a session that
+ * compacted hundreds of times add up to gigabytes. {@link ColdStore.stow} moves one field of an entry
+ * (a message's `content`, `details`, `providerPayload`, or an entry's `data`, `content`, `details`) to
+ * an append-only spill file and leaves an accessor in its place.
  * Reading the field loads it back and keeps it, so every reader, and every in-place edit, sees the
  * entry as before; {@link readColdTransiently} lets a whole-journal serializer read stowed fields
  * without keeping them. A field stowed again unchanged reuses its spilled copy.
@@ -84,6 +85,14 @@ export function readColdTransiently<T>(read: () => T): T {
 	} finally {
 		transientReads--;
 	}
+}
+
+/** Whether `holder[key]` is currently backed by a {@link ColdStore} accessor rather than a plain value. */
+export function isColdStowed(holder: object, key: string): boolean {
+	const record = (holder as ColdHolder)[kCold];
+	if (!record || !record.slots.some(slot => slot.key === key)) return false;
+	const descriptor = Object.getOwnPropertyDescriptor(holder, key);
+	return descriptor !== undefined && !("value" in descriptor);
 }
 
 /** Append-only spill file of one session's stowed fields; see the module docs. */

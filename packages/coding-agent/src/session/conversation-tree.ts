@@ -1,4 +1,5 @@
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { readColdTransiently } from "./cold-store";
 import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 
 /** Characters of a prompt or reply the conversation tree keeps: enough to tell sibling branches apart. */
@@ -50,17 +51,19 @@ function excerpt(text: string): string | undefined {
 
 /** What the conversation tree keeps of `entry`: whether it is a prompt or a reply, and whether it is mid-turn. */
 export function conversationStep(entry: ConversationEntry): ConversationStep {
-	const message = entry.type === "message" && "message" in entry ? entry.message : undefined;
-	const content = (holder: object): unknown => ("content" in holder ? holder.content : undefined);
-	const prompt = isUserRequestEntry(entry) ? excerpt(recordText(content(message ?? entry))) : undefined;
-	const reply = message?.role === "assistant" ? excerpt(recordText(content(message))) : undefined;
-	return {
-		id: entry.id,
-		parentId: entry.parentId,
-		...(prompt !== undefined ? { prompt } : {}),
-		...(reply !== undefined ? { reply } : {}),
-		midTurn: message?.role === "toolResult" || (message?.role === "assistant" && message.stopReason === "toolUse"),
-	};
+	return readColdTransiently(() => {
+		const message = entry.type === "message" && "message" in entry ? entry.message : undefined;
+		const content = (holder: object): unknown => ("content" in holder ? holder.content : undefined);
+		const prompt = isUserRequestEntry(entry) ? excerpt(recordText(content(message ?? entry))) : undefined;
+		const reply = message?.role === "assistant" ? excerpt(recordText(content(message))) : undefined;
+		return {
+			id: entry.id,
+			parentId: entry.parentId,
+			...(prompt !== undefined ? { prompt } : {}),
+			...(reply !== undefined ? { reply } : {}),
+			midTurn: message?.role === "toolResult" || (message?.role === "assistant" && message.stopReason === "toolUse"),
+		};
+	});
 }
 
 /** A conversation's tree (see {@link buildConversationTree}): where its branches part, and where each ended. */

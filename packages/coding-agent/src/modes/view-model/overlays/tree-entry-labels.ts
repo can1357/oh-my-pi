@@ -6,6 +6,7 @@
  * metadata. Styling belongs to the screen that draws the rows.
  */
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { readColdTransiently } from "../../../session/cold-store";
 import { formatIdleCompactionLabel } from "../../../session/compaction/labels";
 import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { shortenPath, toPathList } from "../../../utils/render-utils";
@@ -13,10 +14,10 @@ import { shortenPath, toPathList } from "../../../utils/render-utils";
 /** Per-message cap on text folded into a row or the search index. */
 export const SEARCH_TEXT_LIMIT = 200;
 
-/** An assistant tool call, looked up by a tool result's `toolCallId`. */
+/** An assistant tool call formatted for tree rows, without retaining full raw tool arguments. */
 export interface TreeToolCall {
 	name: string;
-	arguments: Record<string, unknown>;
+	label: string;
 }
 
 /** The shape of a tree node the label helpers walk. */
@@ -27,24 +28,25 @@ interface TreeNodeLike {
 
 /** Every assistant tool call under `roots`, by call id. */
 export function collectToolCalls(roots: readonly TreeNodeLike[]): Map<string, TreeToolCall> {
-	const calls = new Map<string, TreeToolCall>();
-	const stack = [...roots];
-	for (let node = stack.pop(); node; node = stack.pop()) {
-		const entry = node.entry as { type: string; message?: unknown };
-		const message = entry.type === "message" && isRecord(entry.message) ? entry.message : undefined;
-		if (message?.role === "assistant" && Array.isArray(message.content)) {
-			for (const block of message.content) {
-				if (isRecord(block) && block.type === "toolCall" && typeof block.id === "string") {
-					calls.set(block.id, {
-						name: String(block.name),
-						arguments: isRecord(block.arguments) ? block.arguments : {},
-					});
+	return readColdTransiently(() => {
+		const calls = new Map<string, TreeToolCall>();
+		const stack = [...roots];
+		for (let node = stack.pop(); node; node = stack.pop()) {
+			const entry = node.entry as { type: string; message?: unknown };
+			const message = entry.type === "message" && isRecord(entry.message) ? entry.message : undefined;
+			if (message?.role === "assistant" && Array.isArray(message.content)) {
+				for (const block of message.content) {
+					if (isRecord(block) && block.type === "toolCall" && typeof block.id === "string") {
+						const name = String(block.name);
+						const args = isRecord(block.arguments) ? block.arguments : {};
+						calls.set(block.id, { name, label: formatToolCall(name, args) });
+					}
 				}
 			}
+			stack.push(...node.children);
 		}
-		stack.push(...node.children);
-	}
-	return calls;
+		return calls;
+	});
 }
 
 /** Concatenated text blocks of message content, stopping once `limit` characters exist. */
@@ -227,6 +229,10 @@ export function serviceTierLabel(serviceTier: unknown): string {
 
 /** The text search matches an entry (and its user label) against. */
 export function entrySearchText(entry: { readonly type: string }, label: string | undefined): string {
+	return readColdTransiently(() => entrySearchTextImpl(entry, label));
+}
+
+function entrySearchTextImpl(entry: { readonly type: string }, label: string | undefined): string {
 	const record = entry as Record<string, unknown> & { type: string };
 	const parts: string[] = [];
 	if (label) parts.push(label);

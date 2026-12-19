@@ -13,7 +13,9 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
+import { readColdTransiently } from "../../session/cold-store";
 import {
+	detachColdMessage,
 	isUserTurnEntry,
 	type TranscriptEntryLike,
 	transcriptEntryMessage,
@@ -124,47 +126,49 @@ export class TranscriptReplica {
 			presentExecRun: (run, options) => drawn(presenter.presentExecRun(run, options)),
 		};
 
-		const replayed: { readonly entry: TranscriptEntryLike; readonly message: AgentMessage }[] = [];
-		for (const entry of entries) {
-			const message = transcriptEntryMessage(entry);
-			if (message) replayed.push({ entry, message });
-		}
-		const steps = host.replaySteps(target, { messages: replayed.map(item => item.message), clipped });
-		const turns: MutableTurn[] = [];
-		const seen = new Set<TranscriptBlock>();
-		for (const { entry, message } of replayed) {
-			head = [];
-			own = false;
-			// One step replays one message; the last also closes the replay (trailing usage row, open groups).
-			steps.next();
-			const blocks = transcript.blocks();
-			const added = blocks.filter(block => !seen.has(block));
-			for (const block of added) seen.add(block);
-			const previous = turns.at(-1);
-			if (message.role === "toolResult" && previous) {
-				previous.entryId = entry.id;
-				previous.entries.push(entry);
-				previous.blocks.push(...added);
-				continue;
+		this.turns = readColdTransiently(() => {
+			const replayed: { readonly entry: TranscriptEntryLike; readonly message: AgentMessage }[] = [];
+			for (const entry of entries) {
+				const message = transcriptEntryMessage(entry);
+				if (message) replayed.push({ entry, message: detachColdMessage(message) });
 			}
-			const above = new Set(head);
-			if (previous && head.length > 0 && blocks[blocks.indexOf(head[0]!) - 1] === previous.blocks.at(-1)) {
-				previous.blocks.push(...head);
+			const steps = host.replaySteps(target, { messages: replayed.map(item => item.message), clipped });
+			const turns: MutableTurn[] = [];
+			const seen = new Set<TranscriptBlock>();
+			for (const { entry, message } of replayed) {
+				head = [];
+				own = false;
+				// One step replays one message; the last also closes the replay (trailing usage row, open groups).
+				steps.next();
+				const blocks = transcript.blocks();
+				const added = blocks.filter(block => !seen.has(block));
+				for (const block of added) seen.add(block);
+				const previous = turns.at(-1);
+				if (message.role === "toolResult" && previous) {
+					previous.entryId = entry.id;
+					previous.entries.push(entry);
+					previous.blocks.push(...added);
+					continue;
+				}
+				const above = new Set(head);
+				if (previous && head.length > 0 && blocks[blocks.indexOf(head[0]!) - 1] === previous.blocks.at(-1)) {
+					previous.blocks.push(...head);
+				}
+				const mine = added.filter(block => !above.has(block));
+				if (mine.length === 0) continue;
+				turns.push({
+					entryId: entry.id,
+					turnId: entry.id,
+					isUserTurn: isUserTurnEntry(entry),
+					entries: [entry],
+					blocks: mine,
+				});
 			}
-			const mine = added.filter(block => !above.has(block));
-			if (mine.length === 0) continue;
-			turns.push({
-				entryId: entry.id,
-				turnId: entry.id,
-				isUserTurn: isUserTurnEntry(entry),
-				entries: [entry],
-				blocks: mine,
-			});
-		}
-		// A block a later call displaced (a superseded `wait` poll) is gone from its turn too.
-		const kept = new Set(transcript.blocks());
-		for (const turn of turns) turn.blocks = turn.blocks.filter(block => kept.has(block));
-		this.turns = turns;
+			// A block a later call displaced (a superseded `wait` poll) is gone from its turn too.
+			const kept = new Set(transcript.blocks());
+			for (const turn of turns) turn.blocks = turn.blocks.filter(block => kept.has(block));
+			return turns;
+		});
 	}
 
 	/** Every block, in transcript order (reactive). */

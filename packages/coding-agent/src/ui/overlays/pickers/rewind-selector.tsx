@@ -56,7 +56,8 @@ import {
 	type TranscriptEntryLike,
 	userTurnLabel,
 } from "../../../session/transcript/transcript-entry";
-import type { JobResultData } from "../../../session/transcript/tool-execution";
+import { readColdTransiently } from "../../../session/cold-store";
+import type { JobResultLookup } from "../../../session/transcript/tool-execution";
 import "../../styles/pickers/rewind";
 import type { RewindLookTerm } from "../../styles/pickers/rewind";
 import type { LaneItem } from "../../styles/pickers/transcript-view";
@@ -79,8 +80,8 @@ import { ActionButton } from "../panels/common";
 
 export interface RewindSelectorProps extends RewindOpen {
 	readonly entries: readonly TranscriptEntryLike[];
-	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
-	readonly jobResults?: ReadonlyMap<string, JobResultData>;
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults` or `lazyJobResults`). */
+	readonly jobResults?: JobResultLookup;
 	/** Alternate branches diverging at a turn (by the id of the entry that opened it). */
 	siblingPaths?(turnId: string): readonly BranchVariantPath[];
 	/** How many branches end under entry `entryId` (its subtree's leaves): fork column heads count them. */
@@ -142,30 +143,32 @@ export function hasRewindPoint(entries: readonly TranscriptEntryLike[]): boolean
 
 /** The rewind points of `entries`: one per user prompt and per assistant reply (tool results join the reply, which rewinds onto its last result). */
 function rewindTargets(entries: readonly TranscriptEntryLike[]): RewindTarget[] {
-	const targets: RewindTarget[] = [];
-	for (const entry of entries) {
-		if (isRewindPoint(entry)) {
-			const message = entry.message;
-			targets.push({
-				entryId: entry.id,
-				turnId: entry.id,
-				isUserTurn: message.role === "user",
-				text: textOf(message.content),
-				messages: [message],
-			});
-		} else if (entry.type === "message" && entry.message.role === "toolResult" && targets.length > 0) {
-			// The reply's rewind point moves onto its trailing result: rewinding keeps the tool output.
-			const message = entry.message;
-			const last = targets.pop()!;
-			targets.push({
-				...last,
-				entryId: entry.id,
-				text: `${last.text}\n${textOf(message.content)}`,
-				messages: [...last.messages, message],
-			});
+	return readColdTransiently(() => {
+		const targets: RewindTarget[] = [];
+		for (const entry of entries) {
+			if (isRewindPoint(entry)) {
+				const message = entry.message;
+				targets.push({
+					entryId: entry.id,
+					turnId: entry.id,
+					isUserTurn: message.role === "user",
+					text: textOf(message.content),
+					messages: [message],
+				});
+			} else if (entry.type === "message" && entry.message.role === "toolResult" && targets.length > 0) {
+				// The reply's rewind point moves onto its trailing result: rewinding keeps the tool output.
+				const message = entry.message;
+				const last = targets.pop()!;
+				targets.push({
+					...last,
+					entryId: entry.id,
+					text: `${last.text}\n${textOf(message.content)}`,
+					messages: [...last.messages, message],
+				});
+			}
 		}
-	}
-	return targets;
+		return targets;
+	});
 }
 
 /**
@@ -265,6 +268,10 @@ function meaningfulPart(part: Extract<AgentMessage, { role: "assistant" }>["cont
 
 /** The items of `replica`'s turns as its blocks draw them, in transcript order. */
 function pageItems(replica: TranscriptReplica): PageItems {
+	return readColdTransiently(() => pageItemsImpl(replica));
+}
+
+function pageItemsImpl(replica: TranscriptReplica): PageItems {
 	const items: PageItem[] = [];
 	const owners = new Map<UiNode, number>();
 	const parts = new Set<UiNode>();
@@ -431,7 +438,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	const views = new TurnViews(props.jobResults);
 	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean): TurnLane => {
 		if (!replay) return termLane(rewindTargets(entries), views);
-		const replica = keep(() => replay(entries, clipped));
+		const replica = keep(() => readColdTransiently(() => replay(entries, clipped)));
 		replica.expanded.set(expanded);
 		replicas.add(replica);
 		return pageLane(replica);
@@ -502,10 +509,12 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 				.map(path => {
 					// A sibling branch below a fork leaves the turns above it out.
 					const lane = laneOf(path.entries, path.entries[0]!.parentId !== null);
-					const firstUser = path.entries.find(isUserTurnEntry);
-					const label = replay
-						? (firstUser && userTurnLabel(firstUser)) || path.rootId
-						: (lane.targets?.[0]?.text.split("\n")[0] ?? "");
+					const label = readColdTransiently(() => {
+						const firstUser = path.entries.find(isUserTurnEntry);
+						return replay
+							? (firstUser && userTurnLabel(firstUser)) || path.rootId
+							: (lane.targets?.[0]?.text.split("\n")[0] ?? "");
+					});
 					return { rootId: path.rootId, label: counted(label, path.rootId), lane };
 				});
 			forks.set(turn.turnId, found);

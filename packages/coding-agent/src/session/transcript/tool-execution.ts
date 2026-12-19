@@ -1,5 +1,6 @@
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { isColdStowed, readColdTransiently } from "../cold-store";
 
 /** Resolves the canonical renderer key while retaining the provider's wire name in message history. */
 export function toolRenderName(wireName: string, tool: AgentTool | undefined): string {
@@ -108,16 +109,41 @@ export interface JobResultData {
 	result: ToolResultFrame;
 }
 
-/** `entry`'s data when it holds a job's last frame ({@link JOB_RESULT_CUSTOM_TYPE}). */
-export function jobResultOf(entry: {
-	readonly type: string;
-	readonly customType?: string;
-	readonly data?: unknown;
-}): JobResultData | undefined {
-	if (entry.type !== "custom" || entry.customType !== JOB_RESULT_CUSTOM_TYPE || !isRecord(entry.data)) {
-		return undefined;
+type JobResultEntryLike = { readonly type: string; readonly customType?: string; readonly data?: unknown };
+
+const stowedJobResultCallIds = new WeakMap<object, string | undefined>();
+
+/** Cache a stowed {@link JOB_RESULT_CUSTOM_TYPE} entry's call id so replay skips unneeded bodies without disk reads. */
+export function rememberStowedJobResultCallId(entry: object, data: unknown): void {
+	const callId = isRecord(data) && typeof data.toolCallId === "string" ? data.toolCallId : undefined;
+	stowedJobResultCallIds.set(entry, callId);
+}
+
+/** Drop the cached call id when a {@link JOB_RESULT_CUSTOM_TYPE} entry is hydrated back into memory. */
+export function forgetStowedJobResultCallId(entry: object): void {
+	stowedJobResultCallIds.delete(entry);
+}
+
+function jobResultCallId(entry: JobResultEntryLike): string | undefined {
+	if (entry.type !== "custom" || entry.customType !== JOB_RESULT_CUSTOM_TYPE) return undefined;
+	if (isColdStowed(entry, "data") && stowedJobResultCallIds.has(entry)) {
+		return stowedJobResultCallIds.get(entry);
 	}
-	const { toolCallId, toolName, result } = entry.data;
+	const data = entry.data;
+	return isRecord(data) && typeof data.toolCallId === "string" ? data.toolCallId : undefined;
+}
+
+/** Read-only call-id lookup for settled background job frames (satisfied by `Map` and {@link lazyJobResults}). */
+export interface JobResultLookup {
+	get(toolCallId: string): JobResultData | undefined;
+}
+
+/** `entry`'s data when it holds a job's last frame ({@link JOB_RESULT_CUSTOM_TYPE}). */
+export function jobResultOf(entry: JobResultEntryLike): JobResultData | undefined {
+	if (entry.type !== "custom" || entry.customType !== JOB_RESULT_CUSTOM_TYPE) return undefined;
+	const data = entry.data;
+	if (!isRecord(data)) return undefined;
+	const { toolCallId, toolName, result } = data;
 	if (typeof toolCallId !== "string" || typeof toolName !== "string") return undefined;
 	if (!isRecord(result) || !Array.isArray(result.content)) return undefined;
 	return {
@@ -129,14 +155,69 @@ export function jobResultOf(entry: {
 
 /** The last frames of jobs that settled after their calls returned, by call id, as `entries` recorded them. */
 export function jobResults(
-	entries: readonly { readonly type: string; readonly customType?: string; readonly data?: unknown }[],
+	entries: readonly JobResultEntryLike[],
+	allowedCallIds?: ReadonlySet<string>,
 ): Map<string, JobResultData> {
-	const recorded = new Map<string, JobResultData>();
-	for (const entry of entries) {
-		const data = jobResultOf(entry);
-		if (data) recorded.set(data.toolCallId, data);
-	}
-	return recorded;
+	if (allowedCallIds && allowedCallIds.size === 0) return new Map();
+	return readColdTransiently(() => {
+		const recorded = new Map<string, JobResultData>();
+		for (const entry of entries) {
+			if (entry.type !== "custom" || entry.customType !== JOB_RESULT_CUSTOM_TYPE) continue;
+			if (allowedCallIds && isColdStowed(entry, "data") && stowedJobResultCallIds.has(entry)) {
+				const callId = stowedJobResultCallIds.get(entry);
+				if (!callId || !allowedCallIds.has(callId)) continue;
+			}
+			const data = jobResultOf(entry);
+			if (data && (!allowedCallIds || allowedCallIds.has(data.toolCallId))) {
+				recorded.set(data.toolCallId, data);
+			}
+		}
+		return recorded;
+	});
+}
+
+/**
+ * Lazy call-id lookup for {@link JOB_RESULT_CUSTOM_TYPE} frames. Indexes call ids on first access using stowed
+ * call-id metadata when available, and transiently loads only the frame for a requested call id.
+ */
+export function lazyJobResults(entries: readonly JobResultEntryLike[]): JobResultLookup {
+	let byCallId: Map<string, JobResultEntryLike | JobResultEntryLike[]> | undefined;
+	const resolved = new Map<string, JobResultData | undefined>();
+	const ensureIndex = (): Map<string, JobResultEntryLike | JobResultEntryLike[]> => {
+		if (byCallId) return byCallId;
+		byCallId = new Map();
+		readColdTransiently(() => {
+			for (const entry of entries) {
+				const callId = jobResultCallId(entry);
+				if (!callId) continue;
+				const existing = byCallId!.get(callId);
+				if (!existing) byCallId!.set(callId, entry);
+				else if (Array.isArray(existing)) existing.push(entry);
+				else byCallId!.set(callId, [existing, entry]);
+			}
+		});
+		return byCallId;
+	};
+	return {
+		get(toolCallId: string): JobResultData | undefined {
+			if (resolved.has(toolCallId)) return resolved.get(toolCallId);
+			const candidate = ensureIndex().get(toolCallId);
+			if (!candidate) {
+				resolved.set(toolCallId, undefined);
+				return undefined;
+			}
+			const frame = readColdTransiently(() => {
+				if (!Array.isArray(candidate)) return jobResultOf(candidate);
+				for (let index = candidate.length - 1; index >= 0; index--) {
+					const parsed = jobResultOf(candidate[index]!);
+					if (parsed) return parsed;
+				}
+				return undefined;
+			});
+			resolved.set(toolCallId, frame);
+			return frame;
+		},
+	};
 }
 
 /** The disk file a tool result's image was read from (`read` details `mediaPath`), when it has one. */

@@ -8,6 +8,8 @@
  * produces the same bytes in bounded chunks instead.
  */
 
+import { readColdTransiently } from "../../session/cold-store";
+
 /** Write target for encoded chunks; Bun's `FileSink` in production. */
 export interface ChunkSink {
 	write(chunk: string): unknown;
@@ -48,8 +50,13 @@ export async function writeBase64Json(value: unknown, sink: ChunkSink, chunkByte
 		length -= count;
 		await Bun.sleep(0);
 	};
-	for (const piece of jsonPieces(value, STREAM_DEPTH)) {
-		let rest = piece;
+	const pieces = jsonPieces(value, STREAM_DEPTH);
+	for (
+		let next = readColdTransiently(() => pieces.next());
+		!next.done;
+		next = readColdTransiently(() => pieces.next())
+	) {
+		let rest = next.value;
 		while (rest.length > 0) {
 			// encodeInto stops before a code point that does not fit; flushing frees room for it.
 			const { read, written } = encoder.encodeInto(rest, buffer.subarray(length));

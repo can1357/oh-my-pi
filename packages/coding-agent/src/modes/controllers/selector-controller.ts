@@ -70,7 +70,7 @@ import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/for
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
 import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
-import { jobResults } from "../../session/transcript/tool-execution";
+import { lazyJobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
@@ -223,6 +223,7 @@ const pickerFocus = (root: UiNode): UiNode => firstOfKind(root, "picker");
  * history opens at once: a loading notice would only flash.
  */
 const SLOW_TRANSCRIPT_PICKER_ENTRIES = 300;
+
 const SLOW_TREE_PICKER_ENTRIES = 20_000;
 
 /** The entries under `roots`, counted without recursion: a long session nests thousands deep. */
@@ -1642,7 +1643,7 @@ export class SelectorController {
 						"rewind",
 						RewindSelector({
 							entries,
-							jobResults: jobResults(sessionManager.getEntries()),
+							jobResults: lazyJobResults(sessionManager.getEntries()),
 							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
 							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
@@ -1998,7 +1999,7 @@ export class SelectorController {
 						"copy",
 						CopySelector({
 							entries,
-							jobResults: jobResults(session.sessionManager.getEntries()),
+							jobResults: lazyJobResults(session.sessionManager.getEntries()),
 							onPick: (content, label) => {
 								done();
 								if (!content.trim()) {

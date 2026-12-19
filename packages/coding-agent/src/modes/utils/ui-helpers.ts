@@ -590,9 +590,19 @@ export class UiHelpers {
 				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
 			);
 		}
-		const toolStarts = toolExecutionStartTimes(entries);
+		const replayCallIds = new Set<string>(resume?.backgroundCallIds);
+		for (const message of sessionContext.messages) {
+			if (message.role === "toolResult") {
+				replayCallIds.add(message.toolCallId);
+			} else if (message.role === "assistant") {
+				for (const block of message.content) {
+					if (block.type === "toolCall") replayCallIds.add(block.id);
+				}
+			}
+		}
+		const toolStarts = toolExecutionStartTimes(entries, replayCallIds);
 		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
-		const settledJobs = jobResults(entries);
+		const settledJobs = jobResults(entries, replayCallIds);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();

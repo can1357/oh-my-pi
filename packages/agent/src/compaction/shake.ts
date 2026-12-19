@@ -403,7 +403,7 @@ function extractModifiedPaths(call: ToolCall | undefined): string[] {
 function computeSupersededReadEntryIndexes(
 	entries: readonly SessionEntry[],
 	boundaryIndex: number,
-	toolCallsById: ReadonlyMap<string, ToolCall>,
+	lookupToolCall: (id: string) => ToolCall | undefined,
 ): Set<number> {
 	const superseded = new Set<number>();
 	const seenExactReads = new Set<string>();
@@ -418,7 +418,7 @@ function computeSupersededReadEntryIndexes(
 			toolResult.collapsedStub === true
 		)
 			continue;
-		const call = toolCallsById.get(toolResult.toolCallId);
+		const call = lookupToolCall(toolResult.toolCallId);
 		if (!call) continue;
 
 		if (call.name === "edit" || call.name === "write") {
@@ -720,8 +720,18 @@ function scanBranchRegions(
 		turnByEntry[i] = currentTurn;
 	}
 
-	const toolCallsById = collectToolCallsById(entries);
-	const supersededReads = computeSupersededReadEntryIndexes(entries, boundaryIndex, toolCallsById);
+	// Avoid reading stowed pre-boundary assistant payloads unless a post-boundary toolResult
+	// actually references a tool call from before boundaryIndex.
+	const toolCallsById = new Map<string, ToolCall>();
+	for (const [id, owner] of callOwnerById) toolCallsById.set(id, owner.call);
+	let prefixToolCalls: Map<string, ToolCall> | undefined;
+	const lookupToolCall = (id: string): ToolCall | undefined => {
+		const local = toolCallsById.get(id);
+		if (local || boundaryIndex === 0) return local;
+		prefixToolCalls ??= collectToolCallsById(entries, 0, boundaryIndex);
+		return prefixToolCalls.get(id);
+	};
+	const supersededReads = computeSupersededReadEntryIndexes(entries, boundaryIndex, lookupToolCall);
 	const thinkingSavings = options.includeThinking ? config.thinkingSavings : undefined;
 	const minInputTokens = config.toolCallArgMinTokens ?? DEFAULT_TOOL_CALL_ARG_MIN_TOKENS;
 	const regions: ShakeRegion[] = [];
@@ -737,7 +747,7 @@ function scanBranchRegions(
 
 		if (toolResult) {
 			if (toolResult.collapsedAt !== undefined || toolResult.collapsedStub === true) continue;
-			const call = toolCallsById.get(toolResult.toolCallId);
+			const call = lookupToolCall(toolResult.toolCallId);
 			const isProtected = isProtectedToolResult(toolResult, call, config.protectedTools);
 			if (isProtected) continue;
 			const argsSummary = summarizeToolArgs(call);

@@ -12,6 +12,7 @@
 
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type SessionEntry, type SessionHeader, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
+import { readColdTransiently } from "../session/cold-store";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 
 /** Finds the first retainable entry, skipping the transcript copied into this `/tan` fork. */
@@ -40,21 +41,23 @@ export function retentionStart(entries: readonly SessionEntry[], header?: Sessio
  *   retaining them would prime recall on internal monologue.
  */
 export function extractMessages(entries: readonly SessionEntry[], start = 0): HindsightMessage[] {
-	const messages: HindsightMessage[] = [];
+	return readColdTransiently(() => {
+		const messages: HindsightMessage[] = [];
 
-	for (let i = start; i < entries.length; i++) {
-		const entry = entries[i]!;
-		if (entry.type !== "message") continue;
-		const msg = entry.message;
-		const role = msg.role;
-		if (role !== "user" && role !== "assistant") continue;
+		for (let i = start; i < entries.length; i++) {
+			const entry = entries[i]!;
+			if (entry.type !== "message") continue;
+			const msg = entry.message;
+			const role = msg.role;
+			if (role !== "user" && role !== "assistant") continue;
 
-		const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
-		if (!hasSubstantiveContent(text)) continue;
-		messages.push({ role, content: text, timestamp: entry.timestamp });
-	}
+			const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
+			if (!hasSubstantiveContent(text)) continue;
+			messages.push({ role, content: text, timestamp: entry.timestamp });
+		}
 
-	return messages;
+		return messages;
+	});
 }
 
 /**
@@ -63,13 +66,15 @@ export function extractMessages(entries: readonly SessionEntry[], start = 0): Hi
  * rewritten in place (e.g. image stripping), so each call re-inspects current content.
  */
 export function countUserTurns(entries: readonly SessionEntry[], start = 0): number {
-	let count = 0;
-	for (let i = start; i < entries.length; i++) {
-		const entry = entries[i]!;
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
-	}
-	return count;
+	return readColdTransiently(() => {
+		let count = 0;
+		for (let i = start; i < entries.length; i++) {
+			const entry = entries[i]!;
+			if (entry.type !== "message" || entry.message.role !== "user") continue;
+			if (hasSubstantiveContent(extractUserText(entry.message))) count++;
+		}
+		return count;
+	});
 }
 
 function extractUserText(msg: { content: unknown }): string {

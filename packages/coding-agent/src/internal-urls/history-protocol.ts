@@ -57,6 +57,7 @@ import {
 import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
+import { readColdTransiently } from "../session/cold-store";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
@@ -503,17 +504,19 @@ export function formatCurrentBranchFullHistory(
 	entries: readonly SessionEntry[],
 	options: { includeThinking: boolean } = { includeThinking: true },
 ): string {
-	const lines = [
-		"# Current branch — full history",
-		"",
-		"Source: caller-bound live session branch. Context-window boundaries are retained below; this view never uses a registry or on-disk fallback.",
-		"",
-	];
-	for (const entry of entries) {
-		renderRawEntry(lines, entry, options.includeThinking);
-		lines.push("");
-	}
-	return `${lines.join("\n").trim()}\n`;
+	return readColdTransiently(() => {
+		const lines = [
+			"# Current branch — full history",
+			"",
+			"Source: caller-bound live session branch. Context-window boundaries are retained below; this view never uses a registry or on-disk fallback.",
+			"",
+		];
+		for (const entry of entries) {
+			renderRawEntry(lines, entry, options.includeThinking);
+			lines.push("");
+		}
+		return `${lines.join("\n").trim()}\n`;
+	});
 }
 
 /**
@@ -605,12 +608,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			// A view option reads the branch as `history://<id>` does, compacted turns included.
 			const options = historyViewOptions(url, "# Current branch", reader);
 			const summaryThinking = (options.detail.thinking ?? "omit") !== "omit";
-			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
-			// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
-			if (summaryThinking && view.detail.thinking === "omit") {
-				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
-			}
-			content = view.text;
+			content = readColdTransiently(() => {
+				let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
+				// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
+				if (summaryThinking && view.detail.thinking === "omit") {
+					view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
+				}
+				return view.text;
+			});
 			note = "Source: caller-bound live session branch (transcript view)";
 		} else {
 			content = formatCurrentBranchFullHistory(branch, {
@@ -656,11 +661,27 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 
 		const notes: string[] = [];
-		let messages: readonly AgentMessage[];
 		if (ref.session) {
-			messages = liveTranscriptMessages(ref.session);
+			const liveSession = ref.session;
 			notes.push("Source: live session");
-		} else if (ref.sessionFile) {
+			const content = readColdTransiently(
+				() =>
+					renderTranscriptMessages(
+						liveTranscriptMessages(liveSession),
+						historyViewOptions(url, `# ${ref.id} (${ref.status})`, reader),
+					).text,
+			);
+			return {
+				url: url.href,
+				content,
+				contentType: "text/markdown",
+				size: Buffer.byteLength(content, "utf-8"),
+				sourcePath: storage ? undefined : (ref.sessionFile ?? undefined),
+				notes,
+			};
+		}
+		let messages: readonly AgentMessage[];
+		if (ref.sessionFile) {
 			messages = await loadSessionTranscriptReadOnly(ref.sessionFile, storage);
 			notes.push(`Source: session file (read-only, ${ref.status})`);
 		} else {

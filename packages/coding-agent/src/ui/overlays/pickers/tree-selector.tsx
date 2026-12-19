@@ -20,7 +20,6 @@ import {
 	advisorTreeDisplay,
 	collectToolCalls,
 	entrySearchText,
-	formatToolCall,
 	joinTextContent,
 	modelUsageLabel,
 	SEARCH_TEXT_LIMIT,
@@ -30,6 +29,7 @@ import {
 	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
+import { readColdTransiently } from "../../../session/cold-store";
 import { sessionConversationTree } from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
@@ -148,6 +148,10 @@ const rowText = (text: string): string => replaceTabs(sanitizeText(text.replace(
 
 /** An entry's row text as styled parts; a tool result is named by its call in `toolCalls`. */
 function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
+	return readColdTransiently(() => entryPartsImpl(entry, toolCalls));
+}
+
+function entryPartsImpl(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
 	const message = messageOf(entry);
 	if (message) {
 		const content = normalize(joinTextContent(message.content, SEARCH_TEXT_LIMIT));
@@ -177,7 +181,7 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			}
 			case "toolResult": {
 				const call = message.toolCallId ? toolCalls.get(message.toolCallId) : undefined;
-				if (call) return [{ t: formatToolCall(call.name, call.arguments), s: "muted" }];
+				if (call) return [{ t: call.label, s: "muted" }];
 				return [{ t: `[${message.toolName ?? "tool"}]`, s: "muted" }];
 			}
 			case "bashExecution":
@@ -200,7 +204,7 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			}
 			return [
 				{ t: `[${action ?? String(record.customType)}]: `, s: "customMessageLabel" },
-				{ t: normalize(stripSystemWrapperTags(joinTextContent(record.content))), s: "muted" },
+				{ t: normalize(stripSystemWrapperTags(joinTextContent(record.content, SEARCH_TEXT_LIMIT))), s: "muted" },
 			];
 		}
 		case "compaction":
@@ -302,12 +306,32 @@ function branchRows(
 export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const leafId = props.currentLeafId;
 	const toolCalls = collectToolCalls(props.roots);
-	// Item lists rebuild on every filter or search change; an entry's parts never change.
+	// Item lists rebuild on every filter or search change; cache derived display/search fields so
+	// filter toggles and search keystrokes do not re-read stowed spill entries on every pass.
 	const partsCache = new Map<SessionTreeEntry, EntryPart[]>();
 	const partsOf = (entry: SessionTreeEntry): EntryPart[] => {
 		let parts = partsCache.get(entry);
 		if (!parts) partsCache.set(entry, (parts = entryParts(entry, toolCalls)));
 		return parts;
+	};
+	const blankAssistantCache = new Map<SessionTreeEntry, boolean>();
+	const isBlankAssistant = (entry: SessionTreeEntry, message: MessageLike): boolean => {
+		let blank = blankAssistantCache.get(entry);
+		if (blank === undefined) {
+			blank = readColdTransiently(() => !joinTextContent(message.content).trim());
+			blankAssistantCache.set(entry, blank);
+		}
+		return blank;
+	};
+	const searchTextCache = new Map<string, string>();
+	const searchTextOf = (entry: SessionTreeEntry, label: string | undefined): string => {
+		const key = `${entry.id}\0${label ?? ""}`;
+		let text = searchTextCache.get(key);
+		if (text === undefined) {
+			text = entrySearchText(entry, label);
+			searchTextCache.set(key, text);
+		}
+		return text;
 	};
 	// Iterative walks throughout: a long linear session nests thousands of entries deep.
 	const parentOf = new Map<string, string | null>();
@@ -443,7 +467,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const message = messageOf(entry);
 		if (message?.role === "assistant" && entry.id !== leafId) {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
-			if (!joinTextContent(message.content).trim() && !stopped) return false;
+			if (!stopped && isBlankAssistant(entry, message)) return false;
 		}
 		const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
 		switch (filter()) {
@@ -463,7 +487,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		}
 		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return true;
-		const text = entrySearchText(entry, labels().get(entry.id));
+		const text = searchTextOf(entry, labels().get(entry.id));
 		return tokens.every(token => fuzzyMatch(token, text).matches);
 	};
 	/** A Branches-tab row passes the search on what it reads. */
@@ -968,7 +992,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				isUserTurn: isUserRequestEntry(entry),
 				entries: [entry as TranscriptEntryLike],
 			};
-			const copy = targetCopy(target, collectBlocks(target));
+			const copy = readColdTransiently(() => targetCopy(target, collectBlocks(target)));
 			out.push(
 				<text
 					text={rowText(action ?? `${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)}
