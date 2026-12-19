@@ -149,8 +149,38 @@ function defusersFor(
 	return defusers;
 }
 
+/**
+ * Whether `call` was refused for arguments that never parsed: its `__parseError`/`__rawJson`
+ * diagnostic (see `invalidToolCallArguments`) quotes the model's own reply, never a file's.
+ */
+function isRefused(call: ToolCall): boolean {
+	return Object.hasOwn(call.arguments, "__parseError");
+}
+
+/**
+ * Ids of the refused calls ({@link isRefused}) in `messages`. Such a call and its error result are
+ * shown as written: defused, the model would copy the inert spelling of its own markup into its
+ * next attempt, and that call would stay text.
+ */
+function refusedCalls(messages: readonly Message[]): ReadonlySet<string> {
+	const ids = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type === "toolCall" && isRefused(block)) ids.add(block.id);
+		}
+	}
+	return ids;
+}
+
 /** `message` with its text and call arguments defused; itself when nothing changed. */
-function defuseMessage(message: Message, defusers: RequestDefusers, editTools: ReadonlySet<string>): Message {
+function defuseMessage(
+	message: Message,
+	defusers: RequestDefusers,
+	editTools: ReadonlySet<string>,
+	refused: ReadonlySet<string>,
+): Message {
+	if (message.role === "toolResult" && refused.has(message.toolCallId)) return message;
 	const map =
 		message.role === "toolResult" && editTools.has(message.toolName)
 			? defusers.editResults.defuse
@@ -169,6 +199,7 @@ function defuseMessage(message: Message, defusers: RequestDefusers, editTools: R
 				return { ...block, text };
 			}
 			if (block.type === "toolCall") {
+				if (isRefused(block)) return block;
 				const callMap = editTools.has(block.name) ? defusers.editCalls.defuse : map;
 				const args = transformValue(block.arguments, callMap) as typeof block.arguments;
 				if (args === block.arguments) return block;
@@ -212,7 +243,8 @@ export function defuseInbandMessages(
 ): readonly Message[] {
 	const editTools = editPayloadTools(tools);
 	const defusers = defusersFor(model, dialect, editTools.size > 0)!;
-	return mapChanged(messages, message => defuseMessage(message, defusers, editTools));
+	const refused = refusedCalls(messages);
+	return mapChanged(messages, message => defuseMessage(message, defusers, editTools, refused));
 }
 
 /** The system prompt of an in-band request: `base` defused, then the dialect's own `instructions`, live. */
@@ -312,7 +344,8 @@ export function withDefusedToolMarkup(
 	if (!defusers) return dispatch(context);
 	const { content, instructions, editCalls } = defusers;
 	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, instructions.defuse);
-	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools));
+	const refused = refusedCalls(context.messages);
+	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools, refused));
 	// Shown nothing defused, the model can copy nothing that needs restoring.
 	if (systemPrompt === context.systemPrompt && messages === context.messages) {
 		return dispatch({ ...context, markupDefused: true });
