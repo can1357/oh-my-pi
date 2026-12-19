@@ -430,7 +430,11 @@ async function executeSearch(
 			const model = candidate.model;
 			if (isHostedPlaceholder(model)) {
 				if (!candidate.explicit) continue;
-				throw new Error("The session model has no web search grounding.");
+				throw new Error(
+					options.sessionModel?.webSearch === "zai-api"
+						? "The session model has no web search grounding to expand `web/hosted` automatically: Z.AI Web Search is opt-in — configure a GLM model as the web role to use it."
+						: "The session model has no web search grounding.",
+				);
 			}
 			if (modelKind(model) === "search") {
 				provider = await getSearchProvider(model.id);

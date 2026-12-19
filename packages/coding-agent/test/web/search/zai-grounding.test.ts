@@ -156,6 +156,18 @@ describe("Z.AI web search grounding", () => {
 		]);
 	});
 
+	it("drops site: directives from the mainland query instead of sending them as literal text", async () => {
+		const { seen } = await search(
+			zhipu,
+			{ search_result: [] },
+			{ query: "economic events site:www.sohu.com intitle:Finance" },
+		);
+
+		expect(seen.body).toMatchObject({ search_engine: "search_pro", search_intent: false });
+		expect(JSON.stringify(seen.body)).not.toContain("site:");
+		expect(JSON.stringify(seen.body)).toContain("intitle:");
+	});
+
 	it.each([
 		[80, 50],
 		[2.5, 2],
@@ -279,6 +291,26 @@ describe("Z.AI grounding selection", () => {
 		expect(requests).toEqual([]);
 		expect(result.details.response.provider).not.toBe("zai-api");
 		expect(result.details.failures?.map(failure => failure.provider)).not.toContain("zai-api");
+	});
+
+	it("explains the opt-in when web/hosted is explicit on a GLM session", async () => {
+		authStorage.keys.setRuntime("zai", KEY);
+		const config = await Settings.init({ inMemory: true });
+		config.setModelRole("web", "web/hosted");
+		cfgRetryFallbackChains.set(config, { web: [] });
+		const hostedRegistry = new ModelRegistry(authStorage, undefined, { settings: config });
+		const result = await runSearchQuery(
+			{ query: "economic events" },
+			{
+				authStorage,
+				modelRegistry: hostedRegistry,
+				settings: config,
+				sessionModel: hostedRegistry.find("zai", "glm-5.3")!,
+			},
+		);
+
+		expect(requests).toEqual([]);
+		expect(result.details.failures?.map(failure => failure.reason).join(" ")).toContain("opt-in");
 	});
 
 	it("searches through an explicitly configured Z.AI web-role model on its own credential", async () => {

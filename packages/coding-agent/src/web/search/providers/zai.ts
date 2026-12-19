@@ -49,6 +49,14 @@ const ZAI_QUERY_SYNTAX: QuerySyntax = {
 	filetype: true,
 };
 
+/**
+ * Mainland syntax: same inline operators except `site:`. The endpoint's documented
+ * `search_domain_filter` is scoped to the `search_pro_jina` engine, not `search_pro`, so
+ * `site:` directives are dropped from the query text instead of sent as literal words for an
+ * engine that may not parse them; the central scope post-filter still enforces them.
+ */
+const ZAI_MAINLAND_QUERY_SYNTAX: QuerySyntax = { ...ZAI_QUERY_SYNTAX, site: false };
+
 /** `params.query` with its directives re-emitted in search-prime's inline operator syntax. */
 function zaiQuery(params: SearchParams): string {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -522,8 +530,14 @@ async function searchZaiWebSearchApi(params: SearchParams): Promise<SearchRespon
 	const count = Math.floor(
 		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_WEB_SEARCH_RESULTS),
 	);
-	const query = zaiQuery(params);
-	const body = modelMatchesHost(model, "zhipu")
+	const mainland = modelMatchesHost(model, "zhipu");
+	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
+	const query = mainland
+		? parsed.hasDirectives
+			? formatQuery(parsed, ZAI_MAINLAND_QUERY_SYNTAX)
+			: params.query
+		: zaiQuery(params);
+	const body = mainland
 		? { search_engine: "search_pro", search_query: query, search_intent: false, count }
 		: { search_engine: "search-prime", search_query: query, count };
 	const url = `${new URL(model.baseUrl).origin}${ZAI_WEB_SEARCH_PATH}`;
