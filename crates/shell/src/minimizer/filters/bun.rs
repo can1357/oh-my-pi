@@ -325,11 +325,12 @@ fn is_bun_build_noise(line: &str, exit_code: i32) -> bool {
 }
 
 fn is_important(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("warning")
-		|| lower.contains("panic")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("warning")
+			|| lower.contains("panic")
+	})
 }
 
 #[cfg(test)]
