@@ -705,16 +705,17 @@ fn push_important_lines(out: &mut String, input: &str, max: usize) {
 }
 
 fn is_important_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("failure")
-		|| lower.contains("fatal")
-		|| lower.contains("panic")
-		|| lower.contains("warning")
-		|| lower.contains("warn")
-		|| lower.contains("passed")
-		|| lower.contains("summary")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("failure")
+			|| lower.contains("fatal")
+			|| lower.contains("panic")
+			|| lower.contains("warning")
+			|| lower.contains("warn")
+			|| lower.contains("passed")
+			|| lower.contains("summary")
+	})
 }
 
 fn compact_format_output(input: &str) -> String {
