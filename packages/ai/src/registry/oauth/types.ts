@@ -105,6 +105,10 @@ export type OAuthAuthInfo = {
 	 * providers with fixed non-loopback redirects, etc.).
 	 */
 	launchUrl?: string;
+	/** Whether a live loopback callback server is waiting, independently of the optional launch shortcut. */
+	hasLoopbackCallback?: boolean;
+	/** Whether a live native-scheme callback receiver is waiting. */
+	hasNativeCallback?: boolean;
 	instructions?: string;
 };
 
