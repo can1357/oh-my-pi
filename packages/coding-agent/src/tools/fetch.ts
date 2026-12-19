@@ -667,7 +667,7 @@ export async function materializeReadUrlToFile(
 	const { content, details } = await fetchReadUrl(session, params, signal);
 	// A failed fetch is not an empty document: searching it would report a false miss.
 	if (isFailedReadUrlMethod(details.method)) {
-		const target = redactUrlForLog(params.path, "omit") + (params.raw ? ":raw" : "");
+		const target = redactUrlForLog(details.url, "omit") + (params.raw ? ":raw" : "");
 		const reason = details.notes.join("; ").replace(/https?:\/\/[^\s]+/gi, url => redactUrlForLog(url, "omit"));
 		throw new ToolError(`Cannot search ${target}: ${reason || "the fetch failed"}`);
 	}
