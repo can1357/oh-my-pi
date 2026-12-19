@@ -42,7 +42,11 @@ export function isConcurrencyAdmissionText(text: string | undefined): boolean {
  * Stable suffix appended to the error message for a concurrency-admission
  * rejection. Headers do not survive into persisted turns, so the marker and
  * its wait semantics travel in the message for text-only classifiers.
+ *
+ * Avoid the phrase "in-flight requests": `isBillingCapUsageLimit` treats that
+ * wording as OpenRouter's credit-reservation exception, which would hide an
+ * explicit billing/zero-allowance verdict when this notice is appended.
  */
 export function formatConcurrencyAdmissionNotice(): string {
-	return `(rate_limit_type: ${CONCURRENCY_ADMISSION_LIMITER} — concurrency admission limit reached; retry after in-flight requests settle)`;
+	return `(rate_limit_type: ${CONCURRENCY_ADMISSION_LIMITER} — concurrency admission limit reached; retry after active requests settle)`;
 }

@@ -2343,12 +2343,13 @@ export class SessionAdvisors {
 
 		const errorStatus =
 			assistantFailure?.errorStatus ?? extractHttpStatusFromError(error) ?? AIError.status({ message });
-		const retryAfterMs = capTransient429RetryHint(
-			errorStatus,
-			message,
-			extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl),
-		);
 		const usageLimit = AIError.is(errorId, AIError.Flag.UsageLimit) || isUsageLimitOutcome(errorStatus, message);
+		const providerRetryHintMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
+		// Usage/quota failures keep their provider timing: shortening a structurally
+		// classified quota hint would shorten the persisted credential block.
+		const retryAfterMs = usageLimit
+			? providerRetryHintMs
+			: capTransient429RetryHint(errorStatus, message, providerRetryHintMs);
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;

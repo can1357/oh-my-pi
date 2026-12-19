@@ -901,6 +901,26 @@ describe("AgentSession advisor toggle", () => {
 		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
 	});
 
+	it("preserves a structured usage-limit hint instead of capping it as transient", async () => {
+		const { live, advisorAgent, yielded } = quotaSession([{ content: ["primary complete"] }], {
+			"retry.enabled": false,
+		});
+		const structuredQuotaError = () =>
+			new AIError.ProviderHttpError("Generic provider failure retry-after-ms=18000000", 429, {
+				code: "insufficient_quota",
+			});
+		vi.spyOn(advisorAgent, "prompt").mockRejectedValueOnce(structuredQuotaError()).mockResolvedValue(undefined);
+		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+
+		await live.prompt("Trigger advisor");
+		await live.waitForIdle();
+		await yielded;
+
+		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
+		const options = markUsageLimitReached.mock.calls[0]?.[2];
+		expect(options).toMatchObject({ retryAfterMs: 18_000_000, providerTimed: true });
+	});
+
 	it.each([
 		["429 Rate limit exceeded, too many requests retry-after-ms=18000000", 30_000],
 		["429 Service overloaded (529) retry-after-ms=18000000", 75_000],

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { capTransient429RetryHint } from "@oh-my-pi/pi-ai/error/rate-limit";
+import { capTransient429RetryHint, isBillingCapUsageLimit } from "@oh-my-pi/pi-ai/error/rate-limit";
 import { formatConcurrencyAdmissionNotice } from "../src/utils/concurrency-admission";
 
 const LONG_HINT = 18_000_000;
@@ -58,6 +58,15 @@ describe("transient 429 policy", () => {
 		expect(capTransient429RetryHint(429, rateLimitWithNotice, LONG_HINT)).toBe(5_000);
 		const quotaWithNotice = `429 quota exceeded for this account ${MARKER_NOTICE}`;
 		expect(capTransient429RetryHint(429, quotaWithNotice, LONG_HINT)).toBe(LONG_HINT);
+	});
+
+	it("keeps billing and zero-allowance verdicts when the admission notice is appended", () => {
+		const billingWithNotice = `${BILLING_429} ${MARKER_NOTICE}`;
+		const zeroAllowanceWithNotice = `${ZERO_ALLOWANCE_429} ${MARKER_NOTICE}`;
+		expect(isBillingCapUsageLimit(429, billingWithNotice)).toBe(true);
+		expect(isBillingCapUsageLimit(429, zeroAllowanceWithNotice)).toBe(true);
+		expect(capTransient429RetryHint(429, billingWithNotice, LONG_HINT)).toBe(LONG_HINT);
+		expect(capTransient429RetryHint(429, zeroAllowanceWithNotice, LONG_HINT)).toBe(LONG_HINT);
 	});
 
 	it("leaves short hints and retry-now signals unchanged", () => {

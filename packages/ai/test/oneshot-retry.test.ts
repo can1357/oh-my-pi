@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 
@@ -200,6 +201,58 @@ describe("retryTransientCompletion", () => {
 			await flush();
 			expect((await outcome).stopReason).toBe("stop");
 			expect(calls).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not retry a finalized 429 that carries a retry veto despite a capped hint", async () => {
+		vi.useFakeTimers();
+		try {
+			const failure = message({
+				stopReason: "error",
+				errorStatus: 429,
+				errorMessage: "rate_limit_error: too many requests retry-after-ms=18000000",
+				errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.RetriesExhausted),
+			});
+			let calls = 0;
+			const waits: number[] = [];
+			const outcome = retryTransientCompletion(
+				() => {
+					calls += 1;
+					return Promise.resolve(failure);
+				},
+				{ onRetry: info => waits.push(info.delayMs) },
+			);
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			expect(calls).toBe(1);
+			expect(waits).toEqual([]);
+			expect(await outcome).toBe(failure);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not retry a thrown 429 with x-should-retry: false despite a capped hint", async () => {
+		vi.useFakeTimers();
+		try {
+			const failure = Object.assign(new Error("rate_limit_error: too many requests"), {
+				status: 429,
+				headers: { "x-should-retry": "false", "retry-after-ms": "18000000" },
+			});
+			let calls = 0;
+			const waits: number[] = [];
+			const attempt = retryTransientCompletion(
+				() => {
+					calls += 1;
+					throw failure;
+				},
+				{ onRetry: info => waits.push(info.delayMs) },
+			).catch((error: unknown) => error);
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+			expect(calls).toBe(1);
+			expect(waits).toEqual([]);
+			expect(await attempt).toBe(failure);
 		} finally {
 			vi.useRealTimers();
 		}

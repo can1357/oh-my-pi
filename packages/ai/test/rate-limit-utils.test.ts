@@ -16,6 +16,7 @@ import {
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { formatConcurrencyAdmissionNotice } from "../src/utils/concurrency-admission";
 
 // MiniMax CN Token Plan exhaustion (2067): phrased 用量上限, not 使用上限 like Zhipu.
 const MINIMAX_CN =
@@ -192,14 +193,8 @@ describe("parseRateLimitReason", () => {
 			"QUOTA_EXHAUSTED",
 		],
 		["429 rate_limit_type: max_parallel_requests usage_limit_reached", "QUOTA_EXHAUSTED"],
-		[
-			"429 Rate limit exceeded (rate_limit_type: max_parallel_requests — concurrency admission limit reached; retry after in-flight requests settle)",
-			"CONCURRENT_LIMIT",
-		],
-		[
-			"429 quota exceeded for this account (rate_limit_type: max_parallel_requests — concurrency admission limit reached; retry after in-flight requests settle)",
-			"QUOTA_EXHAUSTED",
-		],
+		[`429 Rate limit exceeded ${formatConcurrencyAdmissionNotice()}`, "CONCURRENT_LIMIT"],
+		[`429 quota exceeded for this account ${formatConcurrencyAdmissionNotice()}`, "QUOTA_EXHAUSTED"],
 		["Service overloaded 529", "MODEL_CAPACITY_EXHAUSTED"],
 		["429 model spending capacity reached, slow down", "MODEL_CAPACITY_EXHAUSTED"],
 		["Internal Server Error (500)", "SERVER_ERROR"],

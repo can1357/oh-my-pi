@@ -5,6 +5,7 @@ import {
 	extractProviderRetryHint,
 	getHeadersFromError,
 	getRetryAfterMsFromHeaders,
+	getShouldRetryFromHeaders,
 	type HeadersLike,
 } from "./utils/retry-after";
 
@@ -111,10 +112,17 @@ function backoffDelayMs(attempt: number, baseDelayMs: number): number {
 }
 
 /** Retryable when the provider says transient, or when it says "wait, then retry". */
-function isRetryableOneshotFailure(errorId: number, errorStatus: number | undefined, errorMessage: string): boolean {
+function isRetryableOneshotFailure(
+	errorId: number,
+	errorStatus: number | undefined,
+	errorMessage: string,
+	headers: HeadersLike,
+): boolean {
 	// llama.cpp reports deterministic tool-call JSON parse failures as HTTP 500.
 	// Replaying the same prompt produces the same malformed output.
 	if (AIError.LLAMA_CPP_TOOL_CALL_PARSE_PATTERN.test(errorMessage)) return false;
+	if (AIError.is(errorId, AIError.Flag.RetriesExhausted)) return false;
+	if (getShouldRetryFromHeaders(headers) === false) return false;
 	if (AIError.is(errorId, AIError.Flag.ContentBlocked)) return false;
 	// A oneshot replays a FIXED prompt, so an input the model cannot fit fails
 	// identically on every attempt. Retrying burns the caller's deadline instead
@@ -198,17 +206,17 @@ export async function retryTransientCompletion(
 					: String(thrown)
 				: ((message as AssistantMessage).errorMessage ?? "unknown error");
 		const errorStatus = thrown !== undefined ? AIError.status(thrown) : AIError.status(message);
-		const lastAttempt = attempt >= maxAttempts;
-		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
-			if (thrown !== undefined) throw thrown;
-			return message as AssistantMessage;
-		}
-
 		// Headers first: a real Anthropic 429/529 carries `retry-after` /
 		// `x-ratelimit-reset*` in the response, and the resolved AssistantMessage
 		// has none — the caller supplies them via `getResponseHeaders`. Thrown
-		// errors (e.g. AnthropicApiError) carry their own headers.
+		// errors (e.g. AnthropicApiError) carry their own headers. The same headers
+		// can veto replay through `x-should-retry: false`, before hint capping.
 		const headers: HeadersLike = thrown !== undefined ? getHeadersFromError(thrown) : options?.getResponseHeaders?.();
+		const lastAttempt = attempt >= maxAttempts;
+		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage, headers)) {
+			if (thrown !== undefined) throw thrown;
+			return message as AssistantMessage;
+		}
 		const headerHintMs = getRetryAfterMsFromHeaders(headers);
 		const extractedTextHintMs = extractProviderRetryHint(options?.provider, errorMessage, options?.baseUrl);
 		const suffixValue = RETRY_AFTER_MS_SUFFIX.exec(errorMessage)?.[1];
