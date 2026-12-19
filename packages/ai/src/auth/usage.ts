@@ -9,7 +9,7 @@ import { $pickenv, logger } from "@oh-my-pi/pi-utils";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
-import { providerPauseReason } from "../registry/oauth";
+import { providerPauseReason, refreshesOnUseOnly } from "../registry/oauth";
 import type { Provider } from "../types";
 import { resolveUsedFraction } from "../usage";
 import type {
@@ -384,10 +384,12 @@ export class UsageService implements UsageApi {
 			signal: timeoutSignal,
 		};
 
+		// A usage probe is not a request: a login that refreshes only on use probes with the token it has.
 		if (
 			request.credential.type === "oauth" &&
 			request.credential.expiresAt !== undefined &&
-			Date.now() + oauthRefreshSkewMs(request.provider) >= request.credential.expiresAt
+			Date.now() + oauthRefreshSkewMs(request.provider) >= request.credential.expiresAt &&
+			!refreshesOnUseOnly(request.provider)
 		) {
 			const refreshableCredential = buildRefreshableOauthCredential(request.credential);
 			if (refreshableCredential) {

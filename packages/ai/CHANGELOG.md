@@ -4,6 +4,7 @@
 
 ### Added
 
+- `OAuthProviderInterface.refreshOnUseOnly` refreshes a login only behind a request about to use it: the auth broker's background sweep skips its accounts and announces no rotation for them, usage probes report with the token they have, and credential selection mints a token only for the account it serves with.
 - `transport: pi-native` providers send session turns through their gateway's delta tunnel (`GET /v1/tunnel`) when the request sets `deltaTunnel`, uploading only what changed since the previous turn; the `x-omp-*` usage attribution rides the upgrade, and a gateway without the route keeps getting HTTP.
 - `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).
 

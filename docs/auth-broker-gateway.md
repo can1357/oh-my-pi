@@ -147,6 +147,7 @@ Capability-dependent responses include `Vary: OMP-Auth-Broker-Capabilities` so i
 
 - **Definitive failures**, as classified by `isDefinitiveOAuthFailure()`, disable only the credential version that failed. Compare-and-set persistence protects a credential rotated by a concurrent login/refresh; the refresher logs the result rather than disabling the row again.
 - **Transient failures** (for example network timeouts) leave the credential in place for the next sweep. They log at `debug` while the access token outlives the next sweep, and at `warn` once it expires before the next retry, so a login that keeps failing to refresh shows up before and after it lapses.
+- **Logins that refresh only on use** (an OAuth provider registered with `refreshOnUseOnly`) are skipped: their accounts refresh behind the next request that uses them, and the snapshot announces no `rotatesInMs` for them.
 
 The CLI broker refresh hook also handles managed `mcp_oauth:*` credentials using their stored MCP token endpoint/client metadata; it does not need to load the MCP manager.
 

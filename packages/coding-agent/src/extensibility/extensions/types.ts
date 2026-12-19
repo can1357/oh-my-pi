@@ -2688,6 +2688,12 @@ export interface ProviderConfig extends Pick<
 		getApiKey?(credentials: OAuthCredentials): string;
 		/** Optional model rewrite hook for credential-aware routing (e.g., enterprise URLs). */
 		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
+		/**
+		 * Refresh a login only behind a request about to use it: the auth broker's background sweep, usage
+		 * probes and credential selection leave idle accounts to expire. For providers that link accounts one
+		 * host refreshes with no request behind them.
+		 */
+		refreshOnUseOnly?: boolean;
 	};
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.

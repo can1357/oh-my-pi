@@ -1,6 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
+import { getOAuthApiKey, getOAuthProvider, refreshesOnUseOnly } from "../registry/oauth";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
 import { isWithinUsageReserve } from "../usage";
@@ -978,6 +978,9 @@ export class CredentialSelector {
 		const forceRefreshIndex = options?.forceRefresh
 			? (sessionPreferredIndex ?? candidates[0]?.selection.index)
 			: undefined;
+		// A login that refreshes only on use mints no token for an account the final pass may not reach:
+		// `tryOAuth` refreshes the one it serves with, and a forced re-mint still runs here.
+		const onUseOnly = refreshesOnUseOnly(provider);
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
 		let preflightRows: StoredAuthCredential[] | undefined;
@@ -1003,6 +1006,7 @@ export class CredentialSelector {
 					(rejectedAccess === undefined || candidate.selection.credential.access !== rejectedAccess);
 				const hasFreshAccess = Date.now() + oauthRefreshSkewMs(provider) < candidate.selection.credential.expires;
 				if ((!force || syncedPeerCredential) && hasFreshAccess) return;
+				if (onUseOnly && !force) return;
 				if (
 					this.#deps.blocks.isScopeBlocked(
 						provider,
