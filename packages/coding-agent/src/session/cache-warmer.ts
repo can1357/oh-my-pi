@@ -13,7 +13,7 @@
  *
  * A refresh ("rent") is the one the catalog declares for the provider's
  * endpoint (`prompt-cache-refresh`): a `max_tokens: 0` pre-warm, or a replay
- * under a one-token output cap the wire enforces, read to its terminal usage
+ * under the API's minimum output cap, read to its terminal usage
  * and priced with the output the session's earlier replays of the model were
  * actually billed. While
  * streaming, renting continues as long as the refresh spend since the last
@@ -33,6 +33,7 @@
  * entry lives at least until the renewal lapses and the warmer holds its own
  * refreshes off.
  */
+import { wireModelKey } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -73,7 +74,7 @@ export type CacheWarmingStrategy = "auto" | "keepalive" | "compact";
 
 /**
  * How a refresh reaches the provider, as the catalog declares it: "prewarm" sends the request with
- * `max_tokens: 0` (no output billed), "replay" re-sends it under a one-token output cap the wire enforces.
+ * `max_tokens: 0` (no output billed), "replay" re-sends it under the API's minimum output cap.
  */
 export type CacheWarmingRentMethod = PromptCacheRefresh;
 
@@ -156,11 +157,6 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
 			compat !== undefined && "supportsLongCacheRetention" in compat && compat.supportsLongCacheRetention === true
 		);
 	}
-	// Factory Droid resolves long retention per upstream at request time, so
-	// warming starts on the 5m tier and adopts 1h once a response reports it.
-	// A model declaring only a 1h lifetime (a long-only `promptCache` override)
-	// starts on 1h instead, and stops if a response reports a 5m write.
-	if (model.api === "factory-droid-agent") return model.promptCache?.short === undefined;
 	if (model.api === "bedrock-converse-stream") {
 		return (
 			compat !== undefined &&
@@ -232,11 +228,7 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
  * `max_tokens`; lowering the cap can change that budget and the cache key.
  */
 export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
-	if (model.api === "anthropic-messages") {
-		const reasoningRequested = model.reasoning && options?.reasoning !== undefined && !options.forceReasoningOff;
-		return !reasoningRequested || model.thinking?.mode === "anthropic-adaptive";
-	}
-	if (model.api === "bedrock-converse-stream") {
+	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") {
 		const reasoningRequested =
 			model.reasoning &&
 			((options?.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff) ||
@@ -247,18 +239,9 @@ export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | u
 	return true;
 }
 
-/**
- * A replay of `request` capped at one output token. Adaptive Converse ignores thinkingBudgets on the wire, so
- * each supported effort is zeroed: the generic mapper then cannot inflate maxTokens, including after
- * mandatory-effort normalization selects its default.
- */
-function replayOptions({ model, options }: CacheWarmRequest): SimpleStreamOptions {
-	if (model.api !== "bedrock-converse-stream" || model.thinking?.mode !== "anthropic-adaptive") {
-		return { ...options, maxTokens: 1 };
-	}
-	const thinkingBudgets = { ...options.thinkingBudgets };
-	for (const effort of model.thinking.efforts) thinkingBudgets[effort] = 0;
-	return { ...options, maxTokens: 1, thinkingBudgets };
+function replayOptions({ options }: CacheWarmRequest): SimpleStreamOptions {
+	// A successful empty reply already refreshed the cache. Resampling would pay for it twice.
+	return { ...options, maxTokens: 1, cacheReplay: true, acceptEmptyResponse: true };
 }
 
 function price(
@@ -528,6 +511,11 @@ export class CacheWarmer {
 	#run?: ActiveRun;
 	/** Entry the provider confirmed by reading or writing the prompt cache. */
 	#entry?: TrackedCacheEntry;
+	/**
+	 * The latest confirmed entry of every model this transcript sent, by {@link wireModelKey}: after
+	 * A → B → A, A's own entry still says whether A's prefix is cached, which B's newer one cannot.
+	 */
+	readonly #entries = new Map<string, TrackedCacheEntry>();
 	/** Entry the in-flight request will write, published only once its response confirms it. */
 	#pendingEntry?: TrackedCacheEntry;
 	#inactive: CacheWarmingStatus;
@@ -631,6 +619,12 @@ export class CacheWarmer {
 	/** {@link cacheEntry} whether or not the conversation still matches it; undefined until a response reports cache usage. */
 	get confirmedEntry(): ConfirmedPromptCacheEntry | undefined {
 		const entry = this.#entry;
+		return entry && this.#confirmed(entry, entry.change());
+	}
+
+	/** The newest entry a request to the model with {@link wireModelKey} `modelKey` confirmed, latest or not. */
+	confirmedEntryFor(modelKey: string): ConfirmedPromptCacheEntry | undefined {
+		const entry = this.#entries.get(modelKey);
 		return entry && this.#confirmed(entry, entry.change());
 	}
 
@@ -740,7 +734,7 @@ export class CacheWarmer {
 				// lifetime counts from the reply's completion, not the request's send:
 				// a long turn must not read as cold seconds after its reply lands (#23263).
 				pending.touchedAt = Math.max(pending.touchedAt, message.completedAt ?? Date.now());
-				this.#entry = pending;
+				this.#publish(pending);
 				// Re-anchor the armed refresh to the new touch: its timer was scheduled
 				// against the send-time touch and would otherwise fire early.
 				const activeRun = this.#run;
@@ -796,6 +790,7 @@ export class CacheWarmer {
 
 	cancel(): void {
 		this.#entry = undefined;
+		this.#entries.clear();
 		this.#pendingEntry = undefined;
 		this.#stop("inactive");
 	}
@@ -828,8 +823,13 @@ export class CacheWarmer {
 	#touch(run: ActiveRun, settledAt: number, usage: Usage): void {
 		run.entry.touchedAt = settledAt;
 		run.entry.promptTokens = promptTokensOf(usage);
-		this.#entry = run.entry;
+		this.#publish(run.entry);
 		if (this.#pendingEntry === run.entry) this.#pendingEntry = undefined;
+	}
+
+	#publish(entry: TrackedCacheEntry): void {
+		this.#entry = entry;
+		this.#entries.set(wireModelKey(entry.model), entry);
 	}
 
 	#clearRun(): void {
