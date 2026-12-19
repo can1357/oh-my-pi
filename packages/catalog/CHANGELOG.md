@@ -4,7 +4,7 @@
 
 ### Added
 
-- `Model.planRate` describes how fast a model draws a subscription's allowance relative to the plan's base rate, with optional dated changes; `planRateAt()` returns the rate in force at a time and the next change.
+- `Model.planRate` describes how fast a model draws a subscription's allowance relative to the plan's base rate, with optional dated changes; `planRateAt()` returns the rate in force at a time and the next change ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
 - Added Gemini Helium (`gemini-helium`, temporary alias `gemini-4-helium`) to the Google, Google AI Ultra, and Antigravity CLI rosters, with text and image input, tool support, 1M context, and a `minimal`-to-`xhigh` thinking ladder defaulting to `high`
 - Added an opt-in TypeSafe Jev 1.16 judge (`typesafe/jev-1.16.0`) with native image input, priced at TypeSafe's introductory rate until 2027-01-01; the default judge chain is unchanged ([#23267](https://github.com/can1357/oh-my-pi/pull/23267) by [@xiyihan0](https://github.com/xiyihan0)).
 
