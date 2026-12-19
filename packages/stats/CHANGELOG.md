@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Syncing a Spotlight session's needed lines no longer reads every stored needed-lines row for each tool call ([#23367](https://github.com/can1357/oh-my-pi/pull/23367) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.4] - 2026-12-19
 
 ### Removed

@@ -12,6 +12,7 @@ import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { executedStatements } from "./helpers/executed-statements";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("pi-stats-db-");
@@ -166,6 +167,53 @@ describe("stats subscription cost correction", () => {
 
 		expect(costOf("codex-backfilled")?.usage.cost.total).toBeCloseTo(repriced ? codexCost.total : 0, 8);
 		expect(costOf("xai-backfilled")?.usage.cost.total).toBeCloseTo(repriced ? grokCost.total : 0, 8);
+	});
+
+	// If this regresses, the first open after a release writes its cost repairs one statement per message.
+	it("reprices each zero-cost row of a large store, a batch of rows per statement", async () => {
+		// Pin the rate card: 2/10/0.5 per million input, output and cache-read tokens.
+		const tariff = { ...codexModel, cost: { input: 2, output: 10, cacheRead: 0.5, cacheWrite: 0 } };
+		const lookup = spyOn(catalogModels, "getBundledModel").mockReturnValue(tariff);
+		try {
+			const database = await initDb();
+			const insert = database.prepare(`
+				INSERT INTO messages (
+					session_file, entry_id, folder, model, provider, api, timestamp, duration, ttft, stop_reason,
+					input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, premium_requests,
+					cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total
+				) VALUES ('/tmp/session.jsonl', ?, '/tmp/project', ?, ?, ?, ?, 1000, 100, 'stop', ?, 500, 200, 0, ?, 0, 0, 0, 0, 0, 0)
+			`);
+			// Each row's own input token count, so a row given another row's prices is caught.
+			const inputs = Array.from({ length: 400 }, (_, index) => 1000 + index);
+			for (const [index, input] of inputs.entries()) {
+				insert.run(`e${index}`, CODEX.model, CODEX.provider, CODEX.api, Date.now(), input, input + 700);
+			}
+			insert.finalize();
+			database.run("DELETE FROM meta WHERE key IN ('catalog_cost_backfill', 'cost_no_cache_input_v1')");
+			closeDb();
+
+			const updates = await executedStatements(/^\s*UPDATE messages\b/, () => initDb());
+
+			const rows = (await initDb())
+				.query<Record<string, number>, []>(
+					"SELECT cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache_input FROM messages ORDER BY id",
+				)
+				.all();
+			expect(rows).toEqual(
+				inputs.map(input => ({
+					cost_input: expect.closeTo(input * 2e-6, 12),
+					cost_output: expect.closeTo(500 * 10e-6, 12),
+					cost_cache_read: expect.closeTo(200 * 0.5e-6, 12),
+					cost_cache_write: 0,
+					cost_total: expect.closeTo(input * 2e-6 + 500 * 10e-6 + 200 * 0.5e-6, 12),
+					cost_no_cache_input: expect.closeTo((input + 200) * 2e-6, 12),
+				})),
+			);
+			expect(updates.length).toBeGreaterThan(0);
+			expect(updates.length).toBeLessThanOrEqual((2 * inputs.length) / 100);
+		} finally {
+			lookup.mockRestore();
+		}
 	});
 
 	it("refreshes a historically zero-cost multi-agent row with orchestration usage on re-ingest", async () => {
