@@ -594,12 +594,7 @@ export class KeyCascade implements KeysApi {
 				const index = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
 				if (index !== -1) this.#deps.affinity.recordSelection(provider, sessionId, "oauth", index, sessionBasis);
 			}
-			const oauthIdentity: OAuthRequestIdentity = {
-				accountId: credential.accountId,
-				orgId: credential.orgId,
-				region: credential.region,
-				inferenceRegion: credential.inferenceRegion,
-			};
+			const oauthIdentity: OAuthRequestIdentity = { accountId: credential.accountId };
 			return {
 				apiKey: oauthResolved.apiKey,
 				credentialId,
