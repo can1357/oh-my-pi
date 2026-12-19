@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -11,6 +11,7 @@ import {
 	clearMemoryData,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	findThreadIdentitiesByRolloutPath,
 	markGlobalPhase2Failed,
 	markGlobalPhase2FailedUnowned,
 	openMemoryDb,
@@ -34,6 +35,17 @@ const thread = (id: string, updatedAt = NOW - 13 * 3600) => ({
 	sourceKind: "cli",
 });
 const watermark = { forceDirtyWhenNotAdvanced: true };
+const stage1Params = {
+	nowSec: NOW,
+	threadScanLimit: 100,
+	maxRolloutsPerStartup: 10,
+	maxRolloutAgeDays: 30,
+	minRolloutIdleHours: 12,
+	leaseSeconds: 120,
+	runningConcurrencyCap: 3,
+	workerId: "test-worker",
+};
+const claimScript = path.join(import.meta.dir, "fixtures", "memory-stage1-claim.ts");
 
 describe("memories/storage", () => {
 	let tempDir: TempDir;
@@ -80,6 +92,178 @@ describe("memories/storage", () => {
 
 			expect(claims.map(claim => claim.threadId)).toEqual(["eligible-thread"]);
 		}));
+
+	// If this regresses, startup processes the wrong past sessions, runs more stage-1 jobs at once than the
+	// concurrency cap allows, or two jobs share an ownership token.
+	test("claimStage1Jobs claims newest eligible threads first, within the concurrency cap", () =>
+		withDb(db => {
+			const hoursAgo = (hours: number) => NOW - hours * 60 * 60;
+			upsertThreads(db, [
+				thread("oldest", hoursAgo(40)),
+				thread("older", hoursAgo(30)),
+				thread("old", hoursAgo(20)),
+				thread("summarized", hoursAgo(16)),
+				thread("leased", hoursAgo(15)),
+				thread("expired", hoursAgo(24 * 40)),
+			]);
+			db.prepare(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)",
+			).run("summarized", hoursAgo(16), "raw", "summary", null, NOW);
+			db.prepare(
+				"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark, lease_until) VALUES ('memory_stage1', 'leased', 'running', 3, 0, 0, ?)",
+			).run(NOW + 600);
+			const params = {
+				nowSec: NOW,
+				threadScanLimit: 100,
+				maxRolloutsPerStartup: 10,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 12,
+				leaseSeconds: 120,
+				runningConcurrencyCap: 3,
+				workerId: "test-worker",
+			};
+
+			const first = claimStage1Jobs(db, params);
+			const second = claimStage1Jobs(db, { ...params, runningConcurrencyCap: 10 });
+
+			expect(first.map(claim => claim.threadId)).toEqual(["old", "older"]);
+			expect(second.map(claim => claim.threadId)).toEqual(["oldest"]);
+			expect(new Set([...first, ...second].map(claim => claim.ownershipToken)).size).toBe(3);
+		}));
+
+	// If this regresses, a startup with no stage-1 work to claim waits for another process's write lock, and fails
+	// once that wait passes the busy timeout.
+	test("claimStage1Jobs returns no claims without the write lock when no job is claimable", () =>
+		withDb(db => {
+			upsertThreads(db, [thread("still-written", NOW - 60), thread("eligible")]);
+			db.prepare(
+				"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark, lease_until) VALUES ('memory_stage1', 'leased', 'running', 3, 0, 0, ?)",
+			).run(NOW + 600);
+			const peer = new Database(dbPath);
+			try {
+				db.run("PRAGMA busy_timeout = 50");
+				peer.run("BEGIN IMMEDIATE");
+
+				expect([
+					claimStage1Jobs(db, { ...stage1Params, excludeThreadIds: ["eligible"] }),
+					claimStage1Jobs(db, { ...stage1Params, runningConcurrencyCap: 1 }),
+				]).toEqual([[], []]);
+			} finally {
+				if (peer.inTransaction) peer.run("ROLLBACK");
+				peer.close();
+			}
+		}));
+
+	// If this regresses, two startups that claim at once run more stage-1 jobs together than the concurrency cap
+	// allows: the second counts the running jobs before the first commits its claims, and claims on that count.
+	test("claimStage1Jobs keeps two overlapping claims within one concurrency cap", async () => {
+		const db = openMemoryDb(dbPath);
+		const peerOutput: string[] = [];
+		try {
+			upsertThreads(
+				db,
+				["t1", "t2", "t3", "t4"].map((id, index) => thread(id, NOW - 13 * 3600 - index)),
+			);
+			db.run("BEGIN IMMEDIATE");
+			const first = claimStage1Jobs(db, { ...stage1Params, excludeThreadIds: ["t1"] });
+			const peer = Bun.spawn([process.execPath, claimScript, dbPath, JSON.stringify(stage1Params)], {
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const reader = peer.stdout.getReader();
+			const decoder = new TextDecoder();
+			while (!peerOutput.join("").includes("ready\n")) {
+				const next = await reader.read();
+				if (next.done) break;
+				peerOutput.push(decoder.decode(next.value));
+			}
+			// The other process gives no signal once it waits for this write lock, so it gets a real moment to count
+			// the running jobs and find candidates while this claim is uncommitted.
+			await Bun.sleep(300);
+			db.run("COMMIT");
+			for (let next = await reader.read(); !next.done; next = await reader.read()) {
+				peerOutput.push(decoder.decode(next.value));
+			}
+			const [exit, error] = await Promise.all([peer.exited, new Response(peer.stderr).text()]);
+			const running = db
+				.query<{ count: number }, [number]>(
+					"SELECT COUNT(*) AS count FROM jobs WHERE kind = 'memory_stage1' AND status = 'running' AND lease_until > ?",
+				)
+				.get(NOW)?.count;
+
+			expect({
+				exit,
+				error,
+				first: first.map(claim => claim.threadId),
+				peerOutput: peerOutput.join(""),
+				running,
+			}).toEqual({ exit: 0, error: "", first: ["t2", "t3", "t4"], peerOutput: "ready\n[]\n", running: 3 });
+		} finally {
+			if (db.inTransaction) db.run("ROLLBACK");
+			closeMemoryDb(db);
+		}
+	});
+
+	// If this regresses, each startup's claim and each project clear walk the whole threads table, or the claim
+	// finds each stage-1 job without the index of its key.
+	test("claims and project clears find threads and jobs through indexes", () =>
+		withDb(db => {
+			upsertThreads(
+				db,
+				Array.from({ length: 50 }, (_, index) => thread(`thread-${index}`, NOW - 13 * 3600 - index)),
+			);
+			const prepare = vi.spyOn(db, "prepare");
+			claimStage1Jobs(db, {
+				nowSec: NOW,
+				threadScanLimit: 20,
+				maxRolloutsPerStartup: 5,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 12,
+				leaseSeconds: 120,
+				runningConcurrencyCap: 8,
+				workerId: "test-worker",
+			});
+			clearMemoryData(db, PROJECT_CWD);
+			const statements = prepare.mock.calls.map(call => call[0]).filter(sql => /\b(threads|jobs)\b/.test(sql));
+			prepare.mockRestore();
+
+			const plans = statements.flatMap(sql => {
+				using explain = db.prepare<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`);
+				return explain.all().map(row => row.detail);
+			});
+			expect(
+				["idx_threads_updated_at", "idx_threads_cwd", "sqlite_autoindex_jobs_1"].map(index =>
+					plans.some(detail => new RegExp(`\\b${index}\\b`).test(detail)),
+				),
+			).toEqual([true, true, true]);
+		}));
+
+	// If this regresses, a store made before the file stamps fails to open on a second connection, or its rows can no
+	// longer be read or claimed after the migration.
+	test("openMemoryDb migrates an older store on two connections and keeps its rows usable", () => {
+		const older = new Database(dbPath);
+		older.exec(`
+			CREATE TABLE threads (id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, rollout_path TEXT NOT NULL, cwd TEXT NOT NULL, source_kind TEXT NOT NULL);
+			CREATE TABLE stage1_outputs (thread_id TEXT PRIMARY KEY, source_updated_at INTEGER NOT NULL, raw_memory TEXT NOT NULL, rollout_summary TEXT NOT NULL, rollout_slug TEXT, generated_at INTEGER NOT NULL);
+			CREATE TABLE jobs (kind TEXT NOT NULL, job_key TEXT NOT NULL, status TEXT NOT NULL, worker_id TEXT, ownership_token TEXT, started_at INTEGER, finished_at INTEGER, lease_until INTEGER, retry_at INTEGER, retry_remaining INTEGER NOT NULL, last_error TEXT, input_watermark INTEGER, last_success_watermark INTEGER, PRIMARY KEY (kind, job_key));
+		`);
+		older.run("INSERT INTO threads VALUES ('older-thread', ?, '/tmp/older-thread.jsonl', '/repo', 'cli')", [
+			NOW - 13 * 3600,
+		]);
+		older.close();
+
+		const first = openMemoryDb(dbPath);
+		const second = openMemoryDb(dbPath);
+		try {
+			expect(findThreadIdentitiesByRolloutPath(second, ["/tmp/older-thread.jsonl"])).toEqual(
+				new Map([["/tmp/older-thread.jsonl", { id: "older-thread", cwd: "/repo", rolloutStamp: null }]]),
+			);
+			expect(claimStage1Jobs(first, stage1Params).map(claim => claim.threadId)).toEqual(["older-thread"]);
+		} finally {
+			closeMemoryDb(second);
+			closeMemoryDb(first);
+		}
+	});
 
 	test("markGlobalPhase2FailedUnowned recovers lost ownership", () =>
 		withDb(db => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Local memory starts faster on repeat runs in a project with many past sessions ([#23381](https://github.com/can1357/oh-my-pi/pull/23381) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed

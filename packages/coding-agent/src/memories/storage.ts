@@ -7,6 +7,11 @@ export interface MemoryThread {
 	rolloutPath: string;
 	cwd: string;
 	sourceKind: string;
+	/**
+	 * The rollout file's device, inode, change time in nanoseconds and size when its header was read; unset when the
+	 * change was too close to that read to trust the change time.
+	 */
+	rolloutStamp?: string;
 }
 
 export interface Stage1OutputRow {
@@ -71,7 +76,8 @@ CREATE TABLE IF NOT EXISTS threads (
 	updated_at INTEGER NOT NULL,
 	rollout_path TEXT NOT NULL,
 	cwd TEXT NOT NULL,
-	source_kind TEXT NOT NULL
+	source_kind TEXT NOT NULL,
+	rollout_stamp TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stage1_outputs (
@@ -101,13 +107,32 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 `;
 
+/**
+ * Claims walk threads newest first (rowid breaks ties, in insertion order), clears and Phase 2 filter by project,
+ * and the startup scan finds a known session by its rollout path.
+ */
+const MEMORY_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_threads_cwd ON threads(cwd);
+CREATE INDEX IF NOT EXISTS idx_threads_rollout_path ON threads(rollout_path);
+`;
+
 export function openMemoryDb(dbPath: string): Database {
 	const db = new Database(dbPath);
 	try {
 		// Install the busy handler BEFORE any lock-taking statement. See #2421.
 		db.exec("PRAGMA busy_timeout = 5000");
 		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-		initializeSqliteSchema(db, () => db.exec(MEMORY_SCHEMA));
+		initializeSqliteSchema(db, () => {
+			db.exec(MEMORY_SCHEMA);
+			// A store made before the startup scan reused thread rows gains their file stamps; its rows hold none, so
+			// each session's header is read once more and its row then records one.
+			const threadColumns = db.query<{ name: string }, []>("PRAGMA table_info(threads)").all();
+			if (!threadColumns.some(column => column.name === "rollout_stamp")) {
+				db.exec("ALTER TABLE threads ADD COLUMN rollout_stamp TEXT");
+			}
+			db.exec(MEMORY_INDEXES);
+		});
 	} catch (error) {
 		db.close();
 		throw error;
@@ -145,28 +170,148 @@ export function clearMemoryData(db: Database, cwd: string): void {
 export function upsertThreads(db: Database, threads: MemoryThread[]): void {
 	if (threads.length === 0) return;
 	const stmt = db.prepare(`
-INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO threads (id, updated_at, rollout_path, cwd, source_kind, rollout_stamp)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	updated_at = excluded.updated_at,
 	rollout_path = excluded.rollout_path,
 	cwd = excluded.cwd,
-	source_kind = excluded.source_kind
+	source_kind = excluded.source_kind,
+	rollout_stamp = excluded.rollout_stamp
+-- Startup upserts every past session; an unchanged row is left alone, so its index entries are not rewritten.
+WHERE updated_at IS NOT excluded.updated_at
+	OR rollout_path IS NOT excluded.rollout_path
+	OR cwd IS NOT excluded.cwd
+	OR source_kind IS NOT excluded.source_kind
+	OR rollout_stamp IS NOT excluded.rollout_stamp
 `);
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, normalizeScopeCwd(row.cwd), row.sourceKind);
+			stmt.run(
+				row.id,
+				row.updatedAt,
+				row.rolloutPath,
+				normalizeScopeCwd(row.cwd),
+				row.sourceKind,
+				row.rolloutStamp ?? null,
+			);
 		}
 	});
 	tx(threads);
 }
 
-function ensureStage1Job(db: Database, threadId: string): void {
-	db.prepare(`
-INSERT OR IGNORE INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark)
-VALUES (?, ?, 'pending', ?, 0, 0)
-`).run(STAGE1_KIND, threadId, DEFAULT_RETRY_REMAINING);
+/**
+ * A rollout's thread id and cwd, as its session header holds them or as a thread row stores them (cwd in normalized
+ * scope form).
+ */
+export interface ThreadIdentity {
+	id: string;
+	cwd: string;
 }
+
+/** A thread row's identity of a rollout, with the stamp of the rollout file its row recorded. */
+export interface StoredThreadIdentity extends ThreadIdentity {
+	rolloutStamp: string | null;
+}
+
+/**
+ * The stored identity of each rollout in `rolloutPaths` that exactly one `threads` row names, keyed by rollout
+ * path, read in one statement. A path two rows name is left out, as is a row whose cwd is empty (its session header
+ * could not be read when the row was written): the caller reads those rollouts' headers again.
+ */
+export function findThreadIdentitiesByRolloutPath(
+	db: Database,
+	rolloutPaths: readonly string[],
+): Map<string, StoredThreadIdentity> {
+	if (rolloutPaths.length === 0) return new Map();
+	const rows = db
+		.prepare<{ rollout_path: string; id: string; cwd: string; rollout_stamp: string | null }, [string]>(
+			"SELECT rollout_path, id, cwd, rollout_stamp FROM threads WHERE rollout_path IN (SELECT value FROM json_each(?)) GROUP BY rollout_path HAVING COUNT(*) = 1 AND MAX(cwd) <> ''",
+		)
+		.all(JSON.stringify(rolloutPaths));
+	return new Map(rows.map(row => [row.rollout_path, { id: row.id, cwd: row.cwd, rolloutStamp: row.rollout_stamp }]));
+}
+
+/**
+ * SQL predicate: stage-1 job row `job` (a qualifier such as `"j."`) may be claimed for a rollout last changed at
+ * `updatedAt`, at time `now`. Its last success is older than the rollout, no live lease holds it, and either the
+ * rollout moved past its last input or a retry is left and due.
+ */
+function stage1ClaimableClause(job: string, updatedAt: string, now: string): string {
+	return `(${job}last_success_watermark IS NULL OR ${job}last_success_watermark < ${updatedAt})
+	AND NOT (${job}status = 'running' AND ${job}lease_until IS NOT NULL AND ${job}lease_until > ${now})
+	AND (
+		${job}input_watermark IS NULL
+		OR ${job}input_watermark < ${updatedAt}
+		OR (${job}retry_remaining > 0 AND (${job}retry_at IS NULL OR ${job}retry_at <= ${now}))
+	)`;
+}
+
+/**
+ * The threads one stage-1 claim takes, in claim order. Candidates are the `?2` newest threads (rowid breaks ties);
+ * of those, a thread is taken when `?4` (a JSON array of ids) does not exclude it, it comes from a CLI or app
+ * session, at `?5` it is at most `?6` seconds old and at least `?7` idle, its stage-1 output is older than its
+ * rollout, and its job is claimable. A thread with no job yet gets a pending one with zero watermarks, which is
+ * claimable when the rollout's time is positive. At most `?8` are taken.
+ *
+ * `?1` is `?5 - ?6`: the threads it drops are all older than every thread it keeps and too old to claim, so
+ * dropping them before the scan limit leaves the same candidates and lets the `updated_at` index serve the scan.
+ */
+const STAGE1_CANDIDATES_SQL = `
+WITH candidates AS (
+	SELECT rowid AS seq, id, updated_at, rollout_path, cwd, source_kind
+	FROM threads
+	WHERE updated_at >= ?1
+	ORDER BY updated_at DESC, rowid
+	LIMIT ?2
+)
+SELECT c.id, c.updated_at, c.rollout_path, c.cwd
+FROM candidates c
+LEFT JOIN stage1_outputs o ON o.thread_id = c.id
+LEFT JOIN jobs j ON j.kind = ?3 AND j.job_key = c.id
+WHERE c.id NOT IN (SELECT value FROM json_each(?4))
+	AND c.source_kind IN ('cli', 'app')
+	AND ?5 - c.updated_at <= ?6
+	AND ?5 - c.updated_at >= ?7
+	AND COALESCE(o.source_updated_at, 0) < c.updated_at
+	AND CASE WHEN j.job_key IS NULL THEN c.updated_at > 0 ELSE ${stage1ClaimableClause("j.", "c.updated_at", "?5")} END
+ORDER BY c.updated_at DESC, c.seq
+LIMIT ?8
+`;
+
+/** Pending stage-1 jobs (kind `?1`, `?2` retries) for the thread ids of the JSON array `?3`. */
+const ENSURE_STAGE1_JOBS_SQL = `
+INSERT OR IGNORE INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark)
+SELECT ?1, value, 'pending', ?2, 0, 0 FROM json_each(?3)
+`;
+
+/**
+ * Claims the stage-1 jobs (kind `?5`) of the JSON array `?6` of `[threadId, updatedAt, ownershipToken]` for worker
+ * `?1` at `?2`, leased until `?3`; a fresh input resets the retries to `?4`. Each job is re-checked with
+ * {@link stage1ClaimableClause}; returns the claimed thread ids. The batch is materialized so each job is found by
+ * its key, not by a walk of every stage-1 job.
+ */
+const CLAIM_STAGE1_JOBS_SQL = `
+WITH c AS MATERIALIZED (
+	SELECT
+		json_extract(value, '$[0]') AS thread_id,
+		json_extract(value, '$[1]') AS updated_at,
+		json_extract(value, '$[2]') AS token
+	FROM json_each(?6)
+)
+UPDATE jobs
+SET status = 'running', worker_id = ?1, ownership_token = c.token, started_at = ?2, finished_at = NULL,
+	lease_until = ?3, retry_at = NULL, last_error = NULL, input_watermark = c.updated_at,
+	retry_remaining = CASE
+		WHEN input_watermark IS NULL THEN ?4
+		WHEN input_watermark < c.updated_at THEN ?4
+		ELSE retry_remaining
+	END
+FROM c
+WHERE jobs.kind = ?5 AND jobs.job_key = c.thread_id
+	AND ${stage1ClaimableClause("jobs.", "c.updated_at", "?2")}
+RETURNING job_key
+`;
 
 function ensureGlobalJob(db: Database, cwd: string): void {
 	db.prepare(`
@@ -202,88 +347,71 @@ export function claimStage1Jobs(
 	} = params;
 	const maxAgeSec = maxRolloutAgeDays * 24 * 60 * 60;
 	const minIdleSec = minRolloutIdleHours * 60 * 60;
-	const runningCountRow = db
-		.prepare(
-			"SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?",
-		)
-		.get(STAGE1_KIND, nowSec) as { count?: number } | undefined;
-	let runningCount = runningCountRow?.count ?? 0;
-	if (runningCount >= runningConcurrencyCap) return [];
-	const candidateRows = db
-		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
-		.all(threadScanLimit) as Array<{
-		id: string;
-		updated_at: number;
-		rollout_path: string;
-		cwd: string;
-		source_kind: string;
-	}>;
-	const claims: Stage1Claim[] = [];
-	const excluded = new Set(excludeThreadIds);
-	for (const row of candidateRows) {
-		if (claims.length >= maxRolloutsPerStartup) break;
-		if (excluded.has(row.id)) continue;
-		if (row.source_kind !== "cli" && row.source_kind !== "app") continue;
-		if (nowSec - row.updated_at > maxAgeSec) continue;
-		if (nowSec - row.updated_at < minIdleSec) continue;
-		if (runningCount >= runningConcurrencyCap) break;
-		const stage1 = db.prepare("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = ?").get(row.id) as
-			| { source_updated_at?: number }
-			| undefined;
-		if ((stage1?.source_updated_at ?? 0) >= row.updated_at) continue;
-		ensureStage1Job(db, row.id);
-		const ownershipToken = crypto.randomUUID();
-		const leaseUntil = nowSec + leaseSeconds;
-		const claimed = db
-			.prepare(`
-UPDATE jobs
-SET status = 'running', worker_id = ?, ownership_token = ?, started_at = ?, finished_at = NULL,
-	lease_until = ?, retry_at = NULL, last_error = NULL, input_watermark = ?,
-	retry_remaining = CASE
-		WHEN input_watermark IS NULL THEN ?
-		WHEN input_watermark < ? THEN ?
-		ELSE retry_remaining
-	END
-WHERE kind = ? AND job_key = ?
-	AND (last_success_watermark IS NULL OR last_success_watermark < ?)
-	AND NOT (status = 'running' AND lease_until IS NOT NULL AND lease_until > ?)
-	AND (
-		input_watermark IS NULL
-		OR input_watermark < ?
-		OR (
-			retry_remaining > 0
-			AND (retry_at IS NULL OR retry_at <= ?)
-		)
-	)
-`)
-			.run(
-				workerId,
-				ownershipToken,
+	const claimable = (): Array<{ id: string; updated_at: number; rollout_path: string; cwd: string }> => {
+		const runningCount =
+			db
+				.prepare<{ count: number }, [string, number]>(
+					"SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?",
+				)
+				.get(STAGE1_KIND, nowSec)?.count ?? 0;
+		// Claiming stops once the claims reach the startup bound or fill the concurrency cap; a fractional bound
+		// still admits the claim that crosses it.
+		const budget = Math.ceil(Math.min(maxRolloutsPerStartup, runningConcurrencyCap - runningCount));
+		if (budget <= 0) return [];
+		return db
+			.prepare<
+				{ id: string; updated_at: number; rollout_path: string; cwd: string },
+				[number, number, string, string, number, number, number, number]
+			>(STAGE1_CANDIDATES_SQL)
+			.all(
+				nowSec - maxAgeSec,
+				threadScanLimit,
+				STAGE1_KIND,
+				JSON.stringify(excludeThreadIds),
 				nowSec,
-				leaseUntil,
-				row.updated_at,
-				DEFAULT_RETRY_REMAINING,
-				row.updated_at,
+				maxAgeSec,
+				minIdleSec,
+				budget,
+			);
+	};
+	// With nothing to claim, the claim stays a read and never waits for a peer's write lock. Otherwise the count and
+	// the candidates are read again under the lock: a peer may have claimed in between.
+	if (claimable().length === 0) return [];
+	const claim = db.transaction((): Stage1Claim[] => {
+		const candidates = claimable();
+		if (candidates.length === 0) return [];
+		const tokens = candidates.map(() => crypto.randomUUID());
+		db.prepare(ENSURE_STAGE1_JOBS_SQL).run(
+			STAGE1_KIND,
+			DEFAULT_RETRY_REMAINING,
+			JSON.stringify(candidates.map(row => row.id)),
+		);
+		const claimedRows = db
+			.prepare(CLAIM_STAGE1_JOBS_SQL)
+			.all(
+				workerId,
+				nowSec,
+				nowSec + leaseSeconds,
 				DEFAULT_RETRY_REMAINING,
 				STAGE1_KIND,
-				row.id,
-				row.updated_at,
-				nowSec,
-				row.updated_at,
-				nowSec,
-			);
-		if (Number(claimed.changes ?? 0) <= 0) continue;
-		claims.push({
-			threadId: row.id,
-			ownershipToken,
-			inputWatermark: row.updated_at,
-			sourceUpdatedAt: row.updated_at,
-			rolloutPath: row.rollout_path,
-			cwd: row.cwd,
-		});
-		runningCount += 1;
-	}
-	return claims;
+				JSON.stringify(candidates.map((row, index) => [row.id, row.updated_at, tokens[index]])),
+			) as Array<{ job_key: string }>;
+		const claimed = new Set(claimedRows.map(row => row.job_key));
+		const claims: Stage1Claim[] = [];
+		for (const [index, row] of candidates.entries()) {
+			if (!claimed.has(row.id)) continue;
+			claims.push({
+				threadId: row.id,
+				ownershipToken: tokens[index],
+				inputWatermark: row.updated_at,
+				sourceUpdatedAt: row.updated_at,
+				rolloutPath: row.rollout_path,
+				cwd: row.cwd,
+			});
+		}
+		return claims;
+	});
+	return claim.immediate();
 }
 
 export function enqueueGlobalWatermark(
