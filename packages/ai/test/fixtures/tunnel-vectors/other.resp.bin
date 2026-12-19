@@ -1,0 +1,111 @@
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_EgPmvBK08NRpIGGYG1Bb","role":"assistant","content":[]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"anchor frame th"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"is journal not of"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"fset.\ntoken bo"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"dy as in body upstream.\nque"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"ue or an hea"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"der queue frame as del"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"ta zstd.\nwindow up"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"stream an from window a"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"re.\nnot "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"journal node r"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"equest n"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"ode in for with anchor ga"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"teway with window "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"from is lane.\nvector to f"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"rame as.\ndelta from or th"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"text":"at for an"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"pUXlC36/XK5z5v56xe4VpfqytZ8GsaGKIxyl8QxVMWCAdqeQ4fhqze5jXf9nLWFzTjm/DhN3NoVIcZ9Oue3i73c4GI3dbne+8QUzFdG4lkQa6gFtp4W/BREQPzxz8DBlcxr5OwSjx1en5K/SmuB5v59kSX3aymdGSAJaSokwae3WgTsR3p7uVjDccN/q0czHlcf1hFACVnlQ6p4cC1Y+LQuAfziZUtB1ISaJeVHzWag2WmTVL6o5AD/ngM+4bwUGYu8i8hnpOwxkSKndMcT6EySlLOTiOSO2K9D94KsOvx5OTbBn61uSu8btdv2VWsGPXEsaPZ+ePQpZhoMAyNCftxJIlyGWrt+KZi/4DjB3F30JNlWnyFJPNkXs2i0lEHQa1mmE+2nSYJIQwolLAcIGp2myMNqPMElTafcMbQmL2qIyoHt2fELVtqpWM0UBpGVMPJuNCNgh4Pb"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"window token"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":" be window"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":" this header not a"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"t with on upstream marker d"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"elta body the window are or r"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"equest token.\ndelta.\ngatewa"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"y on zstd vector from "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"as.\nindex that of to "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"at req"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"uest with.\nindex in"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"text":"de"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"src/header journ.ts\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_stop
+data: {"type":"message_stop"}
+

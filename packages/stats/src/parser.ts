@@ -607,13 +607,16 @@ export function parseAllSessionEntries(bytes: Uint8Array): SessionEntry[] {
 
 /**
  * Entries that start a new request below a user message rather than lead to its reply: a `/clear` and the custom
- * messages that open a user turn (a directly invoked skill, a collab peer's prompt), as the coding agent's
- * `isUserTurnInitiator` defines them.
+ * messages that open a user turn (a directly invoked skill, a collab peer's prompt, a request a /btw answer passed
+ * on), as the coding agent's `isUserTurnInitiator` defines them.
  */
 function startsNewRequest(entry: SessionEntry): boolean {
 	if (entry.type === "reset_boundary") return true;
 	if (entry.type !== "custom_message" || !("customType" in entry) || !("attribution" in entry)) return false;
-	return entry.attribution === "user" && (entry.customType === "skill-prompt" || entry.customType === "collab-prompt");
+	return (
+		entry.attribution === "user" &&
+		(entry.customType === "skill-prompt" || entry.customType === "collab-prompt" || entry.customType === "btw-inject")
+	);
 }
 
 /**

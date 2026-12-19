@@ -13,12 +13,11 @@ import { extractImagePastePathsFromText } from "../../../modes/view-model/prompt
 import {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
-	type BtwInjectParts,
 	getBtwCopyText,
 	getBtwLatestTurn,
 	getBtwTurns,
-	splitBtwInject,
 } from "../../../session/btw-history-model";
+import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
 import type { DictationTarget } from "../../../stt";
 import { editLine } from "../settings/line-edit";
 import type { LineValue } from "./common";
@@ -167,6 +166,8 @@ export class BtwHistoryModel implements DictationTarget {
 	nativeScroll: ScrollRequest | undefined;
 	#copied: { id: string; text: string } | undefined;
 	readonly #spaceHold: SpaceHoldGesture | undefined;
+	/** What the last key typed as a push-to-talk candidate, while the draft stays as it left it. */
+	#holdTyped: { readonly key: string; readonly length: number; readonly draft: LineValue } | undefined;
 
 	// Terminal geometry: written by the painter as it draws, read by paging and the wheel.
 	listScroll = 0;
@@ -407,13 +408,29 @@ export class BtwHistoryModel implements DictationTarget {
 	#holdKey(key: KeyEvent): boolean {
 		const hold = this.#spaceHold;
 		if (!hold || key.kind === "release") return false;
+		this.#holdTyped = undefined;
 		const typed = holdText(key);
 		const step = hold.process(key.id, typed?.length ?? 0);
 		if (step === "swallow") return true;
 		if (step !== "type" || typed === undefined) return false;
 		this.insertText(typed);
 		hold.recordTyped(typed.length);
+		if (this.composer) this.#holdTyped = { key: key.id, length: typed.length, draft: this.composer.draft };
 		return true;
+	}
+
+	/** The follow-up's `hold` prop: the push-to-talk keys while Tern reports their holds and they apply. */
+	holdKeys(): readonly string[] | undefined {
+		return this.#spaceHold?.holdKeys();
+	}
+
+	/** Tern's `hold` event on the follow-up: a start takes back what the key's press typed, if the draft is as it left it. */
+	hold(name: string, on: boolean): void {
+		this.#spaceHold?.hold(name, on, key => {
+			const typed = this.#holdTyped;
+			this.#holdTyped = undefined;
+			if (typed?.key === key && this.composer?.draft === typed.draft) this.deleteBeforeCursor(typed.length);
+		});
 	}
 
 	/** Attach an image to the follow-up; its `[Image #N, WxH]` marker to type, or undefined while none can take it. */

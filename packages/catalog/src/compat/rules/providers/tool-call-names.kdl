@@ -12,8 +12,8 @@ on-api "bedrock-converse-stream" {
 }
 
 // Chat Completions uses the shorter tool-name bound; OpenRouter can select it
-// at request time. Factory Droid encodes caller names into this shape.
-on-api "openai-completions" "openrouter" "factory-droid-agent" {
+// at request time.
+on-api "openai-completions" "openrouter" {
 	tool-call-name-charset "ascii"
 	tool-call-name-max-length 64
 }

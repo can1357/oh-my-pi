@@ -6,10 +6,12 @@
 //! ignored reset to its default (`SETSIGDEF`, which restores `SIGPIPE` that
 //! Rust hosts ignore), an empty signal mask, and on macOS
 //! `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks into the child.
-//! It cannot set a umask or *ignore* a signal, so a spec whose umask differs
-//! from the process's, or that ignores a signal the host does not ignore,
-//! takes the fork path: std's `Command` with an async-signal-safe `pre_exec`
-//! hook (umask, extra fds, dispositions, `setsid`). A spec with
+//! It cannot set a umask, *ignore* a signal or raise the out-of-memory score,
+//! so a spec whose umask differs from the process's, or that ignores a signal
+//! the host does not ignore, and every spawn while [`omp_builtins::oom`]
+//! raising is on, takes the fork path: std's `Command` with an
+//! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
+//! `setsid`, out-of-memory score). A spec with
 //! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
 //! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
 //! and an open in the child may wait for a FIFO's other end, which only the
@@ -819,9 +821,12 @@ fn launch(
 	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
-	// to the child's group before the exec, nor install a seccomp filter.
+	// to the child's group before the exec, nor install a seccomp filter,
+	// nor raise the out-of-memory score (a write after the spawn would lose
+	// the race to the program's first children).
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 	if seccomp.is_none()
+		&& !omp_builtins::oom::enabled()
 		&& prog.rlimits.is_empty()
 		&& prog.tty.is_none()
 		&& state.posix_eligible(prog.umask, prog.ign)
@@ -990,8 +995,8 @@ fn fork_exec(
 		cmd.process_group(pgid);
 	}
 	// SAFETY: the hook runs in the forked child before exec and calls only
-	// async-signal-safe functions (umask, dup2, close, signal, setsid,
-	// execve) on data prepared before the fork, without allocating.
+	// async-signal-safe functions (umask, open, write, dup2, close, signal,
+	// setsid, execve) on data prepared before the fork, without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
 			// Use the whole value: a closure naming only `exec.argv` would
@@ -1004,6 +1009,7 @@ fn fork_exec(
 				attach_tty(tty, libc::getpgrp());
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for &(target, src) in &extra {
 				if libc::dup2(src, target) < 0 {
 					return Err(io::Error::last_os_error());
@@ -1214,6 +1220,7 @@ fn fork_redirs(
 				libc::close(target);
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;
 				if n == libc::SIGKILL || n == libc::SIGSTOP {

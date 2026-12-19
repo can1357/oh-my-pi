@@ -41,10 +41,11 @@ import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/t
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
 import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 import {
 	bundledModel,
 	executorOptions,
@@ -475,6 +476,38 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 	});
 });
 
+describe("runSubprocess user-tagged model agents", () => {
+	/** Spawns `m1`, tagged with the Anthropic model, under an OpenAI parent whose credentials always work. */
+	const spawnTagged = (available: Model[], taggedKey: string | undefined) =>
+		spawnWith({
+			agent: { ...taskAgent, name: "m1", model: [selectorOf(sonnet())] },
+			pinnedModel: true,
+			parentActiveModelPattern: selectorOf(sol()),
+			modelRegistry: fakeModelRegistry(available, async model =>
+				model.provider === "anthropic" ? taggedKey : "test-key",
+			),
+		});
+
+	it("runs the tagged model while its provider has credentials", async () => {
+		const { result, forwarded } = await spawnTagged([sonnet(), sol()], "test-key");
+
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.model?.provider).toBe("anthropic");
+	});
+
+	it.each([
+		["has no usable credentials", [sonnet(), sol()], "/login anthropic"],
+		["is no longer available", [sol()], "not an available model"],
+	])("refuses the spawn, never running the parent's model, when the model %s", async (_, available, reason) => {
+		const { result, spy } = await spawnTagged(available, undefined);
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain(selectorOf(sonnet()));
+		expect(result.stderr).toContain(reason);
+		expect(spy).not.toHaveBeenCalled();
+	});
+});
+
 describe("runSubprocess follows the parent's MCP manager", () => {
 	const FIXTURE_PATH = path.join(import.meta.dir, "..", "fixtures", "many-tools-mcp.ts");
 	const fixtureConfig = (): MCPStdioServerConfig => ({
@@ -724,24 +757,15 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 
 	describe("through a revive", () => {
 		const MOCK_API_SOURCE = "test/executor-pass-through-root-session";
-		const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 		/** The grandchild's assignment: no other prompt holds it, so it marks the grandchild's own requests. */
 		const GRANDCHILD_TASK = `omp-test-grandchild-${Bun.randomUUIDv7("hex")}`;
-		let savedEnv: Record<string, string | undefined> = {};
+		let restoreDirs: () => void;
+		let savedHome: string | undefined;
 		let scratch: string;
 
-		function restoreEnvValue(key: string, value: string | undefined): void {
-			if (value === undefined) {
-				delete process.env[key];
-				delete Bun.env[key];
-				return;
-			}
-			process.env[key] = value;
-			Bun.env[key] = value;
-		}
-
 		beforeEach(async () => {
-			savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+			restoreDirs = __saveDirsForTests();
+			savedHome = process.env.HOME;
 			scratch = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-root-session-revive-"));
 			const home = path.join(scratch, "home");
 			await fs.promises.mkdir(home, { recursive: true });
@@ -753,14 +777,18 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 		}, 15_000);
 
 		afterEach(async () => {
-			await AgentLifecycleManager.global().dispose();
-			AgentLifecycleManager.resetGlobalForTests();
-			unregisterCustomApis(MOCK_API_SOURCE);
-			for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-			__resetDirsFromEnvForTests();
-			AgentStorage.close();
-			closeModelCache();
-			await removeWithRetries(scratch);
+			try {
+				await AgentLifecycleManager.global().dispose();
+				AgentLifecycleManager.resetGlobalForTests();
+				unregisterCustomApis(MOCK_API_SOURCE);
+			} finally {
+				restoreEnvValue("HOME", savedHome);
+				// The outer hook restores os.homedir later; don't resolve daemon paths from it here.
+				restoreDirs();
+				AgentStorage.close();
+				closeModelCache();
+				await removeWithRetries(scratch);
+			}
 		}, 15_000);
 
 		/** The text of every user message `context` sends. */

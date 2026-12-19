@@ -290,18 +290,18 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				}
 			}}
 		>
-			{() =>
-				sidebar() ? (
-					<row key="split" gap="lg" align="start">
+			{/* The document keeps its place (split/body) whether or not the Contents shows, so commenting
+			    (which hides the Contents for the margin) never remounts it and loses its scroll. */}
+			<row key="split" gap="lg" align="start">
+				{() =>
+					sidebar() ? (
 						<col key="sidebar" max={{ w: "32ch" }} shrink={0}>
 							{toc()}
 						</col>
-						{doc()}
-					</row>
-				) : (
-					doc()
-				)
-			}
+					) : null
+				}
+				{doc()}
+			</row>
 			{() => {
 				switch (footerMode()) {
 					case "committed":

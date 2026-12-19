@@ -36,6 +36,7 @@ import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { anthropicSendsFastMode } from "../types";
 import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
@@ -174,6 +175,7 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
+import { applyStencilSpeedHeader, recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
 import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
@@ -283,6 +285,8 @@ const killSwitchBetas: ReadonlySet<string> = new Set([
 	taskBudgetBeta,
 	midConversationToolChangesBeta,
 ]);
+
+const nativeSpeedBetas = new Set([fastModeBeta]);
 
 /** Remove the `dropped` betas from every `anthropic-beta` entry (any casing); the input when unchanged. */
 function stripHeaderBetas(headers: Record<string, string>, dropped: ReadonlySet<string>): Record<string, string> {
@@ -652,8 +656,6 @@ export interface AnthropicOptions extends StreamOptions {
 	serviceTier?: ServiceTier;
 	/** Force OAuth bearer auth mode for proxy tokens that don't match Anthropic token prefixes. */
 	isOAuth?: boolean;
-	/** Send no Claude Code app headers on an API-key request (adapters presenting another client's identity). */
-	omitClaudeCodeAppHeaders?: boolean;
 	/** Pre-built, structurally compatible Messages client (e.g. `AnthropicVertex`); skips client construction. */
 	client?: AnthropicMessagesClientLike;
 	/** Opt-in server-side fallback chain: sent with its beta; enables served-model promotion and per-attempt pricing. */
@@ -663,14 +665,13 @@ export interface AnthropicOptions extends StreamOptions {
 export type AnthropicClientOptionsArgs = {
 	model: Model<"anthropic-messages">;
 	apiKey: string;
+	serviceTier?: ServiceTier;
 	extraBetas?: string[];
 	stream?: boolean;
 	interleavedThinking?: boolean;
 	headers?: Record<string, string>;
 	dynamicHeaders?: Record<string, string>;
 	isOAuth?: boolean;
-	/** See {@link AnthropicOptions.omitClaudeCodeAppHeaders}. */
-	omitClaudeCodeAppHeaders?: boolean;
 	hasTools?: boolean;
 	/** Whether a tool in ANTHROPIC_BUFFERED_INPUT_TOOLS is present; suppresses the request-wide fine-grained streaming beta. */
 	hasBufferedInputTools?: boolean;
@@ -901,12 +902,19 @@ function sumUsageTokens(usage: Usage): void {
 	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
+/** Anthropic's spend/processing `service_tier` is not its speed. Only usage.speed attests Fast. */
+function recordAnthropicSpeed(output: AssistantMessage, model: Model<Api>, usage: AnthropicWireUsage): void {
+	if (model.provider !== "stencil" || (usage.speed !== "fast" && usage.speed !== "standard")) return;
+	output.serviceTier = recordStencilServedTier(model, output.usage, usage.speed === "fast" ? "priority" : "default");
+}
+
 /** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
 function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
 	if (!isRecord(body) || !isRecord(body.usage)) {
 		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
 	}
 	const usage = body.usage as AnthropicWireUsage;
+	recordAnthropicSpeed(output, model, usage);
 	applyAnthropicUsageExtras(output.usage, usage);
 	setAnthropicUsageCounts(output.usage, usage);
 	sumUsageTokens(output.usage);
@@ -1688,7 +1696,9 @@ const streamAnthropicOnce = (
 				};
 				const isOAuth = options?.isOAuth ?? isAnthropicOAuthToken(apiKey);
 				// A session that learned the endpoint rejects fast mode drops `speed` and its beta.
-				if (wantsAnthropicFastMode(model, options) && !dropFastMode) add(fastModeBeta);
+				if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier) && !dropFastMode) {
+					add(fastModeBeta);
+				}
 				if (options?.taskBudget) add(taskBudgetBeta);
 				// Effort pins on thinking-off/forced-tool turns need the beta too (#6589); never on
 				// Vertex rawPredict, whose betas live in the body (#5614).
@@ -1697,13 +1707,10 @@ const streamAnthropicOnce = (
 					isAdaptiveOnlyThinking(model) &&
 					(options?.thinkingEnabled === false ||
 						(model.compat.supportsForcedToolChoice && isForcedToolChoice(options?.toolChoice)));
-				// A resolved `effortBeta` (Factory Droid routes) replaces the heuristic.
 				const emitsEffortBeta =
-					model.compat.effortBeta !== undefined
-						? model.compat.effortBeta && options?.effort !== undefined
-						: model.reasoning &&
-							model.compat.supportsOutputEffort &&
-							((options?.thinkingEnabled && options.effort !== "adaptive") || sendsAdaptiveEffortPin);
+					model.reasoning &&
+					model.compat.supportsOutputEffort &&
+					((options?.thinkingEnabled && options.effort !== "adaptive") || sendsAdaptiveEffortPin);
 				if (emitsEffortBeta) add(effortBeta);
 				if (!vertexRawPredict) {
 					for (const beta of controlBetas) {
@@ -1732,7 +1739,6 @@ const streamAnthropicOnce = (
 					!dropCacheControl &&
 					!dropCacheControlOptions &&
 					!vertexRawPredict &&
-					model.compat.extendedCacheTtlBeta !== false &&
 					getCacheControl(model, options?.cacheRetention, isOAuth).cacheControl?.ttl === "1h";
 				if (extendedCacheTtl && !isOAuth) add(extendedCacheTtlBeta);
 				if (!isOAuth && isOfficialAnthropicApiUrl(baseUrl)) add(fallbackCreditBeta);
@@ -1775,13 +1781,13 @@ const streamAnthropicOnce = (
 				clientArgs = {
 					model,
 					apiKey,
+					serviceTier: options?.serviceTier,
 					extraBetas,
 					stream: true,
 					interleavedThinking: options?.interleavedThinking ?? true,
 					headers: options?.headers,
 					dynamicHeaders: copilotDynamicHeaders?.headers,
 					isOAuth: options?.isOAuth,
-					omitClaudeCodeAppHeaders: options?.omitClaudeCodeAppHeaders,
 					hasTools: !!context.tools?.length,
 					hasBufferedInputTools:
 						context.tools?.some(tool => ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name)) ?? false,
@@ -2042,6 +2048,7 @@ const streamAnthropicOnce = (
 				if (mode !== "transient") providerRetryAttempt = 0;
 				output.content.length = 0;
 				output.model = sourceModel.id;
+				output.serviceTier = undefined;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
 				output.errorMessage = undefined;
@@ -2072,6 +2079,7 @@ const streamAnthropicOnce = (
 				return prepareParams();
 			};
 			const applyWireUsage = (source: AnthropicWireUsage): void => {
+				recordAnthropicSpeed(output, sourceModel, source);
 				applyAnthropicUsageExtras(output.usage, source);
 				const compacted = applyCompactionIterationUsage(output.usage, source);
 				sumUsageTokens(output.usage);
@@ -2164,14 +2172,8 @@ const streamAnthropicOnce = (
 					if (!rawBetas.some(beta => beta.startsWith("fallback-credit-"))) rawBetas.push(fallbackCreditBeta);
 					perRequestHeaders = { ...perRequestHeaders, "anthropic-beta": rawBetas.join(",") };
 				}
-				// Betas riding with finalized body fields (pinned effort, block_binding, clear_thinking #3288).
+				// Betas riding with finalized body fields (block_binding, clear_thinking #3288).
 				if (!usingFallbackCredit && options?.client === undefined) {
-					if (
-						model.compat.effortBeta === true &&
-						(params.output_config as AnthropicOutputConfig | undefined)?.effort !== undefined
-					) {
-						perRequestHeaders = withBeta(effortBeta);
-					}
 					if (!vertexRawPredict && carriesThinkingBinding(params.thinking)) {
 						perRequestHeaders = withBeta(THINKING_BINDING_CONTROLS_BETA);
 					}
@@ -2188,6 +2190,23 @@ const streamAnthropicOnce = (
 					) {
 						perRequestHeaders = withBeta(contextManagementBeta);
 					}
+				}
+				if (model.provider === "stencil") {
+					stripStencilBodySpeed(params);
+					if (params.anthropic_beta?.includes(fastModeBeta)) {
+						params.anthropic_beta = params.anthropic_beta.filter(beta => beta !== fastModeBeta);
+					}
+					// The fallback array can belong to the caller; another (direct Anthropic) turn may reuse it.
+					if (params.fallbacks?.some(entry => "speed" in entry || "service_tier" in entry)) {
+						params.fallbacks = params.fallbacks.map(entry => {
+							if (!("speed" in entry || "service_tier" in entry)) return entry;
+							const clean = { ...entry };
+							stripStencilBodySpeed(clean);
+							return clean;
+						});
+					}
+					if (perRequestHeaders) perRequestHeaders = stripHeaderBetas(perRequestHeaders, nativeSpeedBetas);
+					if (options?.client) applyStencilSpeedHeader((perRequestHeaders ??= {}), model, options.serviceTier);
 				}
 				const sentBetaHeader =
 					getHeaderCaseInsensitive(perRequestHeaders ?? {}, "anthropic-beta") ??
@@ -2880,7 +2899,7 @@ const streamAnthropicOnce = (
 					}
 					if (
 						!dropFastMode &&
-						wantsAnthropicFastMode(model, options) &&
+						anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier) &&
 						beforeContent &&
 						AIError.isFastModeUnsupported(streamFailure)
 					) {
@@ -3023,7 +3042,12 @@ const streamAnthropicOnce = (
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			const disabled: DisabledFeature[] = [];
-			if (dropFastMode && model.compat.firstPartyProvider && options?.serviceTier === "priority") {
+			if (
+				dropFastMode &&
+				model.provider !== "stencil" &&
+				model.compat.firstPartyProvider &&
+				options?.serviceTier === "priority"
+			) {
 				disabled.push("priority");
 			}
 			if (forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking) {
@@ -3260,7 +3284,6 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		cacheKeepalive = false,
 		thinkingEnabled = false,
 		isOAuth,
-		omitClaudeCodeAppHeaders,
 		maxRetryDelayMs,
 		sessionId,
 		affinitySessionId,
@@ -3349,11 +3372,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const cacheStrippedHeaders = dropPromptCacheBetas
 		? stripHeaderBetas(mergedRequestHeaders, promptCacheBetas)
 		: mergedRequestHeaders;
-	const defaultHeaders = buildAnthropicHeaders({
+	let defaultHeaders = buildAnthropicHeaders({
 		apiKey,
 		baseUrl,
 		isOAuth: oauthToken,
-		omitClaudeCodeAppHeaders,
 		extraBetas: betaFeatures,
 		stream,
 		modelHeaders: experimentalBetasDisabled(model)
@@ -3387,6 +3409,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		affinitySessionId,
 		compat,
 	});
+	if (model.provider === "stencil") {
+		defaultHeaders = stripHeaderBetas(defaultHeaders, nativeSpeedBetas);
+		applyStencilSpeedHeader(defaultHeaders, model, args.serviceTier);
+	}
 
 	if (model.provider === "cloudflare-ai-gateway") {
 		return result({ isOAuthToken: false, apiKey: null, authToken: null }, defaultHeaders);
@@ -3981,11 +4007,6 @@ type AnthropicParamBuildOptions = {
 	claudeCodeTurn?: ClaudeCodeTurn;
 };
 
-/** Fast mode: a KDL fast-mode SKU, or a priority-tier request to first-party Anthropic. */
-function wantsAnthropicFastMode(model: Model<"anthropic-messages">, options: AnthropicOptions | undefined): boolean {
-	return model.compat.fastMode === true || (model.compat.firstPartyProvider && options?.serviceTier === "priority");
-}
-
 /** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
 function isThinkingLed(content: readonly unknown[]): boolean | undefined {
 	for (const block of content) {
@@ -3997,11 +4018,11 @@ function isThinkingLed(content: readonly unknown[]): boolean | undefined {
 }
 
 /**
- * Whether the conversation has stopped being thinking-led (Factory Droid's rule
+ * Whether the conversation has stopped being thinking-led (the rule
  * for `compat.stripThinkingHistory`): no assistant turn opens with reasoning, or
  * the turn after the last user message does not.
  */
-export function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
+function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
 	let hasAssistant = false;
 	let anyThinkingLed = false;
 	for (const message of messages) {
@@ -4044,7 +4065,7 @@ function planAnthropicThinking(
 		!(disabledThinking === "disabled" && effortControlsBlockDisabledThinking(model, messages, records))
 	) {
 		if (disabledThinking === "between-tools") {
-			return { thinking: { type: "between_tools" }, effort: model.compat.betweenToolsEffort };
+			return { thinking: { type: "between_tools" }, effort: undefined };
 		}
 		if (disabledThinking === "omit") return { thinking: undefined, effort: undefined };
 		if (disabledThinking === "adaptive") {
@@ -4083,10 +4104,8 @@ function planAnthropicThinking(
 	}
 	if (options?.thinkingEnabled === false) {
 		// Sonnet 5.5 rejects `disabled`; `between_tools` is its lowest setting and
-		// leaves effort alone unless the route pins one.
-		if (model.compat.supportsBetweenToolsThinking) {
-			return { thinking: { type: "between_tools" }, effort: model.compat.betweenToolsEffort };
-		}
+		// leaves effort alone.
+		if (model.compat.supportsBetweenToolsThinking) return { thinking: { type: "between_tools" }, effort: undefined };
 		// Adaptive-only models reject `disabled`: omit thinking and pin the lowest
 		// effort, so "thinking off" stays cheap instead of failing with a 400.
 		if (isAdaptiveOnlyThinking(model)) return { thinking: undefined, effort: "low" };
@@ -4203,7 +4222,7 @@ function buildParams(
 		}
 	}
 
-	// Factory Droid's thinking-history rule (see shouldStripThinkingHistory).
+	// Thinking-history rule (see shouldStripThinkingHistory).
 	const stripThinkingHistory =
 		model.compat.stripThinkingHistory === true &&
 		(thinking?.type === "disabled" || (thinking?.type === "enabled" && shouldStripThinkingHistory(context.messages)));
@@ -4353,7 +4372,7 @@ function buildParams(
 				? stopSequences.slice(0, ANTHROPIC_STOP_SEQUENCES_MAX)
 				: stopSequences;
 	}
-	if (wantsAnthropicFastMode(model, options)) params.speed = "fast";
+	if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier)) params.speed = "fast";
 
 	const toolChoice = suppressToolsForNone ? undefined : options?.toolChoice;
 	if (toolChoice) {

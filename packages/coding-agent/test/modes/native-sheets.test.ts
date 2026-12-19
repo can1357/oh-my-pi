@@ -26,6 +26,7 @@ import { useModeHarness } from "../helpers/tcodingagen19";
 
 const ESCAPE = "\x1b[27u";
 const ENTER = "\r";
+const FORM = `<form><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>`;
 
 interface NativeUi {
 	node(kind: string, key?: string): NativeNode;
@@ -182,6 +183,30 @@ describe("sheets Tern draws", () => {
 
 		ui.type(ESCAPE);
 		closed();
+	});
+
+	// Regression: the ask took the keys from under the modal sheet, so Esc cancelled the hidden ask and
+	// left the sheet open with no key reaching it.
+	it("leaves the keys with the jobs sheet while an ask arrives under it, then hands them to the ask", async () => {
+		const { session } = harness;
+		await using ui = await nativeShell(mode.shell);
+		await mode.initHooksAndCustomTools();
+		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
+		mode.showJobsSheet();
+		const sheet = mode.shell.focused();
+		const abort = new AbortController();
+		const form = mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		try {
+			expect(mode.shell.focused()).toBe(sheet);
+
+			ui.type(ESCAPE);
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.shell.focused()?.props().role).toBe("omp.ask.card");
+		} finally {
+			abort.abort();
+			await form;
+		}
 	});
 
 	it("titles the plan review sheet by the plan's heading and cancels it on Escape", async () => {

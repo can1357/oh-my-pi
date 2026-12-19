@@ -7,8 +7,8 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Site, arr_of, f64_of, fetch, format_number, html_to_markdown,
-	iso_date, segment, str_of, strs_of, u64_of,
+	Action, Context, Done, Fetch, Site, arr_of, decode_segment, f64_of, fetch, format_number,
+	html_to_markdown, iso_date, segment, str_of, strs_of, u64_of,
 };
 
 pub const SITE: Site = Site { name: "gitlab", open };
@@ -26,44 +26,60 @@ fn open(url: &Url, context: &Context) -> Option<Action> {
 		return None;
 	}
 	let mut parts = url.path_segments()?.filter(|part| !part.is_empty());
-	let (namespace, project) = (parts.next()?, parts.next()?);
-	let route = match parts.next() {
-		None => None,
-		Some("-") => {
-			let kind = parts.next()?;
-			let arg = parts.next()?;
-			Some(match kind {
-				"blob" | "tree" => {
-					let mut path = String::new();
-					for part in parts {
-						if !path.is_empty() {
-							path.push('/');
-						}
-						path.push_str(part);
+	// Projects nest under any number of groups; `-` ends the project path
+	// (GitLab forbids it as a name).
+	let mut project_path = String::new();
+	let mut depth = 0;
+	let mut has_route = false;
+	for part in parts.by_ref() {
+		if part == "-" {
+			has_route = true;
+			break;
+		}
+		if depth > 0 {
+			project_path.push_str("%2F");
+		}
+		project_path.push_str(&segment(part));
+		depth += 1;
+	}
+	if depth < 2 {
+		return None;
+	}
+	let route = if has_route {
+		let kind = parts.next()?;
+		let arg = parts.next()?;
+		Some(match kind {
+			"blob" | "tree" => {
+				let mut path = String::new();
+				for part in parts {
+					if !path.is_empty() {
+						path.push('/');
 					}
-					match kind {
-						"tree" => Route::Tree { reference: arg.to_owned(), path },
-						_ if !path.is_empty() => Route::Blob { reference: arg.to_owned(), path },
-						_ => return None,
-					}
-				},
-				"issues" | "merge_requests" if parts.next().is_none() => Route::Discussion {
-					id:            parse_id(arg)?,
-					merge_request: kind == "merge_requests",
-				},
-				_ => return None,
-			})
-		},
-		_ => return None,
+					path.push_str(part);
+				}
+				match kind {
+					"tree" => Route::Tree { reference: arg.to_owned(), path },
+					_ if !path.is_empty() => Route::Blob { reference: arg.to_owned(), path },
+					_ => return None,
+				}
+			},
+			"issues" | "merge_requests" if parts.next().is_none() => Route::Discussion {
+				id:            parse_id(arg)?,
+				merge_request: kind == "merge_requests",
+			},
+			_ => return None,
+		})
+	} else {
+		None
 	};
-	let endpoint = format!("{PROJECTS}/{}%2F{}", segment(namespace), segment(project));
+	let endpoint = format!("{PROJECTS}/{project_path}");
 	fetch(api(endpoint, context).accept_json(), move |reply, context| {
 		let project = reply.json_value()?;
 		if let Some(route) = route {
 			let id = u64_of(&project, "id").filter(|id| *id > 0)?;
 			repository_page(route, id, context)
 		} else {
-			repository(&project)
+			repository(&project, context)
 		}
 	})
 }
@@ -79,7 +95,7 @@ fn api(url: String, context: &Context) -> Fetch {
 	Fetch::get(url).bearer(context.credential("gitlab"))
 }
 
-fn repository(repo: &Value) -> Option<Action> {
+fn repository(repo: &Value, context: &Context) -> Option<Action> {
 	let name = str_of(repo, "name")?;
 	let mut md = format!("# {name}\n\n");
 	if let Some(description) = str_of(repo, "description") {
@@ -112,17 +128,45 @@ fn repository(repo: &Value) -> Option<Action> {
 	let mut done = Done::new(md, "gitlab-repo")
 		.title(name)
 		.note("Fetched repository via GitLab API");
-	let Some(readme) = str_of(repo, "readme_url") else {
+	let Some(readme) = readme_request(repo, context) else {
 		return done.finish();
 	};
-	// This URL comes from the project metadata, not from the fixed API origin.
-	fetch(Fetch::get(readme), move |reply, _| {
+	fetch(readme, move |reply, _| {
 		if let Some(text) = reply.body_text()
 			&& !text.trim().is_empty()
 		{
 			let _ = write!(done.markdown, "---\n\n## README\n\n{text}\n");
 		}
 		done.finish()
+	})
+}
+
+/// The README named by the project's `readme_url`, read through the files API
+/// so private projects authenticate. A `readme_url` outside
+/// `web_url/-/blob|raw/<default branch>/` is fetched as is, without the token:
+/// it does not come from the fixed API origin. The URL's escapes are decoded
+/// before matching the branch, so `release%232026` matches `release#2026`, and
+/// the file path is encoded once for the API.
+fn readme_request(repo: &Value, context: &Context) -> Option<Fetch> {
+	let readme = str_of(repo, "readme_url")?;
+	let path = str_of(repo, "web_url")
+		.zip(str_of(repo, "default_branch"))
+		.zip(u64_of(repo, "id").filter(|id| *id > 0))
+		.and_then(|((web, branch), id)| {
+			let rest = readme.strip_prefix(web)?.strip_prefix("/-/")?;
+			let rest = rest
+				.strip_prefix("blob/")
+				.or_else(|| rest.strip_prefix("raw/"))?;
+			let rest = decode_segment(rest)?;
+			let path = rest.strip_prefix(branch)?.strip_prefix('/')?;
+			(!path.is_empty()).then(|| (id, branch, path.to_owned()))
+		});
+	Some(match path {
+		Some((id, branch, path)) => api(
+			format!("{PROJECTS}/{id}/repository/files/{}/raw?ref={}", segment(&path), segment(branch)),
+			context,
+		),
+		None => Fetch::get(readme),
 	})
 }
 
@@ -265,7 +309,10 @@ fn date<'a>(value: &'a Value, key: &str) -> &'a str {
 mod tests {
 	use serde_json::json;
 
-	use super::super::{Fetched, testing::run};
+	use super::super::{
+		Fetched,
+		testing::{run, run_with},
+	};
 
 	const PROJECT: &str = "https://gitlab.com/group/project";
 	const PROJECT_API: &str = "https://gitlab.com/api/v4/projects/group%2Fproject";
@@ -388,6 +435,109 @@ mod tests {
 				assert!(!done.markdown.contains("**Branch:**"));
 			}
 		}
+	}
+
+	fn bearer(request: &super::super::Fetch) -> Option<&str> {
+		request
+			.headers
+			.iter()
+			.find(|(name, _)| name == "Authorization")
+			.map(|(_, value)| value.as_str())
+	}
+
+	#[test]
+	fn nested_group_projects_and_their_readme_read_through_the_authenticated_api() {
+		const NESTED: &str = "https://gitlab.com/org/team/app";
+		const NESTED_API: &str = "https://gitlab.com/api/v4/projects/org%2Fteam%2Fapp";
+		let mut requests = Vec::new();
+		let repo = run_with(
+			NESTED,
+			|setup| setup.credentials.push(("gitlab".into(), "secret".into())),
+			|request| {
+				requests.push(request.url.clone());
+				assert_eq!(bearer(request), Some("Bearer secret"), "{}", request.url);
+				if request.url == NESTED_API {
+					Fetched::json(&json!({
+						"id": 9, "name": "App", "visibility": "private", "default_branch": "main",
+						"web_url": NESTED, "readme_url": format!("{NESTED}/-/blob/main/docs/README.md")
+					}))
+				} else {
+					Fetched::text("text/plain", "Private setup")
+				}
+			},
+		)
+		.unwrap();
+		assert_eq!(requests, [
+			NESTED_API.to_owned(),
+			"https://gitlab.com/api/v4/projects/9/repository/files/docs%2FREADME.md/raw?ref=main"
+				.to_owned(),
+		]);
+		assert!(repo.markdown.contains("## README\n\nPrivate setup"));
+
+		let issue = run_with(
+			&format!("{NESTED}/-/issues/3"),
+			|setup| setup.credentials.push(("gitlab".into(), "secret".into())),
+			|request| {
+				if request.url == NESTED_API {
+					Fetched::json(&json!({ "id": 9 }))
+				} else {
+					assert_eq!(request.url, "https://gitlab.com/api/v4/projects/9/issues/3");
+					Fetched::json(&json!({
+						"title": "Bug", "state": "opened", "author": { "name": "Ada", "username": "ada" },
+						"web_url": format!("{NESTED}/-/issues/3")
+					}))
+				}
+			},
+		);
+		assert!(issue.is_some());
+	}
+
+	#[test]
+	fn readme_refs_and_paths_with_escapes_are_encoded_once_for_the_api() {
+		let mut readme_request = String::new();
+		run_with(
+			PROJECT,
+			|setup| setup.credentials.push(("gitlab".into(), "secret".into())),
+			|request| {
+				if request.url == PROJECT_API {
+					Fetched::json(&json!({
+						"id": 42, "name": "Project", "default_branch": "release#2026", "web_url": PROJECT,
+						"readme_url": format!("{PROJECT}/-/blob/release%232026/docs/100%25%20done/README.md")
+					}))
+				} else {
+					readme_request = request.url.clone();
+					assert_eq!(bearer(request), Some("Bearer secret"));
+					Fetched::text("text/plain", "x")
+				}
+			},
+		)
+		.unwrap();
+		assert_eq!(
+			readme_request,
+			"https://gitlab.com/api/v4/projects/42/repository/files/docs%2F100%25%20done%2FREADME.md/raw?ref=release%232026"
+		);
+	}
+
+	#[test]
+	fn readme_outside_the_project_is_fetched_without_the_token() {
+		let mut readme_auth = Some(Some(String::new()));
+		run_with(
+			PROJECT,
+			|setup| setup.credentials.push(("gitlab".into(), "secret".into())),
+			|request| {
+				if request.url == PROJECT_API {
+					Fetched::json(&json!({
+						"id": 42, "name": "Project", "default_branch": "main", "web_url": PROJECT,
+						"readme_url": "https://elsewhere.example/README.md"
+					}))
+				} else {
+					readme_auth = Some(bearer(request).map(str::to_owned));
+					Fetched::text("text/plain", "x")
+				}
+			},
+		)
+		.unwrap();
+		assert_eq!(readme_auth, Some(None));
 	}
 
 	#[test]

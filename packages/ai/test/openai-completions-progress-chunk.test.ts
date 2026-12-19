@@ -67,16 +67,31 @@ describe("resolveOpenAICompat stream idle timeout", () => {
 		expect(router.compat.streamIdleTimeoutMs).toBe(300_000);
 	});
 
-	it("widens local and loopback idle watchdogs and disables first-event deadlines", () => {
-		const local = { id: "qwen3-local", provider: "llama.cpp", baseUrl: "http://localhost:8080/v1" };
-		for (const model of [
-			fromGpt4oMini(local),
-			responsesModel(local),
-			responsesModel({ id: "local-model", provider: "custom-local", baseUrl: "http://127.0.0.1:8080/v1" }),
-		]) {
-			expect(model.compat.streamIdleTimeoutMs).toBe(300_000);
-			expect(model.compat.streamFirstEventTimeoutMs).toBe(0);
+	it("disables the first-event deadline for serving engines, built-in or named by models.yml `type`", () => {
+		const builtIn = { id: "qwen3-local", provider: "ollama", baseUrl: "http://localhost:11434/v1" };
+		const typed = {
+			id: "qwen3-local",
+			provider: "gpu-box",
+			providerType: "sglang",
+			baseUrl: "http://10.0.0.5:30000/v1",
+		};
+		for (const spec of [builtIn, typed]) {
+			for (const model of [fromGpt4oMini(spec), responsesModel(spec)]) {
+				expect(model.compat.streamFirstEventTimeoutMs).toBe(0);
+			}
 		}
+	});
+
+	it("keeps the first-event deadline on a loopback URL that is not a serving engine", () => {
+		const loopback = { id: "local-model", provider: "custom-local", baseUrl: "http://127.0.0.1:8080/v1" };
+		for (const model of [fromGpt4oMini(loopback), responsesModel(loopback)]) {
+			expect(model.compat.streamIdleTimeoutMs).toBe(300_000);
+			expect(model.compat.streamFirstEventTimeoutMs).toBeUndefined();
+		}
+		// models.yml still decides, including 0 to wait without a deadline.
+		const unbounded = { ...loopback, compat: { streamFirstEventTimeoutMs: 0 } };
+		expect(fromGpt4oMini(unbounded).compat.streamFirstEventTimeoutMs).toBe(0);
+		expect(responsesModel(unbounded).compat.streamFirstEventTimeoutMs).toBe(0);
 	});
 });
 

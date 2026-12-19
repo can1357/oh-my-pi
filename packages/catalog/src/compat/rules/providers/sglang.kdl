@@ -6,6 +6,8 @@ provider "sglang" {
 	endpoint-type "engine" {
 		detect owned-by="sglang"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// Engine dialect: thinking and effort ride `chat_template_kwargs`;

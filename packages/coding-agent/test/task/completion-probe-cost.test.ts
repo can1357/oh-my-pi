@@ -110,7 +110,7 @@ describe("completion probe cost persistence", () => {
 			const probeRequest = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async options => {
 				const result = await pendingProbe.promise;
 				options.onUsage?.(result.assistantMessage);
-				return result;
+				return { ...result, messages: [result.assistantMessage] };
 			});
 
 			await startProbe(session, controller.signal, ({ percent }, cost) => estimates.push({ percent, cost }));

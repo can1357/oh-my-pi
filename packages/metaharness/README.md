@@ -23,7 +23,12 @@ bun run serve --port 4700
    `dist/omp-linux-*` self-contained binaries).
 2. **Auth never enters containers.** A generated `models.yml` routes provider
    `baseUrl`s at the host pm2 auth-gateway; the gateway resolves credentials
-   host-side.
+   host-side. The runner asks the gateway which providers it serves (startup
+   fails if it is unreachable); providers it does not serve but the host
+   `~/.omp/agent/models.yml` defines go through a per-run loopback forwarder
+   that attaches their configured `headers`/`apiKey` on the host. OAuth
+   providers and per-model `headers`/`baseUrl` overrides cannot be forwarded
+   and fail at startup.
 3. **Harbor owns trials.** The runner/serve layer polls each trial's
    `result.json` for progress, spend, and outcomes.
 4. Harbor sends usage telemetry to PostHog by default
@@ -273,12 +278,14 @@ bun run bench:scope rescore ../../runs/scope/*/result.json   # after changing ta
 | `-i/-x, --include/--exclude <glob>`       | —                                  | Task filters (repeatable)                                                                                                                                                                                       |
 | `--timeout-multiplier <x>`                | —                                  | Scales task agent/verifier timeouts                                                                                                                                                                             |
 | `--agent-arg <arg>`                       | —                                  | Extra arg forwarded verbatim to the in-container omp CLI (repeatable)                                                                                                                                           |
-| `--env <KEY[=VALUE]>`                     | —                                  | Forward env into the omp container (repeatable); `KEY` alone forwards the host value                                                                                                                            |
+| `--env <KEY[=VALUE]>`                     | —                                  | Forward env into the omp container (repeatable); `KEY` alone forwards the host value. Nothing else from the host env reaches the container                                                                      |
 | `--binary <path>`                         | —                                  | Prebuilt omp binary (repeat for arm64+x64)                                                                                                                                                                      |
 | `--install <source\|local\|published>`    | `source`                           | `source` = repo bind-mount, `local` = tarball pack, `published` = npm `@oh-my-pi/pi-coding-agent`                                                                                                               |
 | `--environment <docker\|apple-container>` | `docker`                           | `apple-container` runs trials via Apple's `container` CLI (no Docker); source/deps mounts go through `harbor --mounts` and the gateway is auto-forwarded from `192.168.64.1:4000` to the loopback-bound gateway |
+| `--isolate-verifier-logs <auto\|on\|off>` | `auto`                             | Keep `/logs/verifier` inside the container so a verifier's permission hardening holds; `auto` turns it on for VM-backed Docker hosts (macOS, OrbStack, Docker Desktop), whose bind mounts ignore permissions    |
 | `--gateway-url <url>`                     | `http://host.docker.internal:4000` | `http://192.168.64.1:4000` under `--environment apple-container`                                                                                                                                                |
 | `--no-gateway`                            | off                                | Pass host provider keys into containers instead                                                                                                                                                                 |
+| `--spotlight`                             | off                                | Enable omp's Spotlight experiment, ranked through the gateway's `/v1/spotlight` with the host's stencil.so login (needs the gateway)                                                                            |
 | `-o, --jobs-dir <path>`                   | `<repo>/runs/harbor`               | Shared with the server                                                                                                                                                                                          |
 | `--resume <name\|path>`                   | —                                  | Resume that job dir via `harbor job resume`; original flags recovered automatically                                                                                                                             |
 | `--filter-error-type <T>`                 | `CancelledError`                   | With `--resume`: also re-run completed trials that errored with exception type `T` (repeatable)                                                                                                                 |
@@ -335,3 +342,8 @@ known-correct fix for a failed task), `--concurrency` (default 8).
   started with the bash tool's `name` stay up until teardown instead of
   stopping 3 s after omp exits. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>`
   wins.
+- **The agent is told its real time limit.** When Harbor enforces an agent
+  timeout other than the task's own (`--timeout-multiplier`,
+  `-- --agent-timeout-multiplier`), the instruction ends with a note
+  (`agent/time-budget-note.md`) stating the enforced limit in seconds; default
+  runs send the instruction unchanged.

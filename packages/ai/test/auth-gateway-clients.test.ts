@@ -8,7 +8,7 @@ import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { anthropicChunks, completionsChunks } from "./helpers/factory-droid";
+import { anthropicChunks, completionsChunks } from "./helpers/sse-capture";
 import { type Gateway, startGateway } from "./helpers/tai7";
 
 const GATEWAY_TOKEN = "gateway-token";

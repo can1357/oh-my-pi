@@ -1,4 +1,21 @@
-# utok vocabulary data
+# Bundled data
+
+## Snapcompact fallback font
+
+`dejavu-sans-mono.ttf.zst` is DejaVu Sans Mono 2.37 (license:
+`LICENSE.dejavu`) subset for `src/snapcompact.rs`, which uses it only when no
+installed face covers a transcript (e.g. a fontless container). Regenerate
+from the upstream release (`dejavu-fonts-ttf-2.37.tar.bz2`) with fontTools:
+
+```sh
+pyftsubset DejaVuSansMono.ttf --output-file=dejavu-sans-mono.ttf \
+  --unicodes="U+0020-007E,U+00A0-024F,U+02B0-02FF,U+0370-03FF,U+0400-04FF,U+1E00-1EFF,U+2000-206F,U+2070-209F,U+20A0-20CF,U+2100-214F,U+2150-218F,U+2190-21FF,U+2200-22FF,U+2300-23FF,U+2400-243F,U+2500-259F,U+25A0-25FF,U+27C0-27FF,U+2900-297F,U+2980-29FF,U+2A00-2AFF,U+FFFD" \
+  --no-hinting --layout-features='' --drop-tables+=GSUB,GPOS,GDEF,kern,FFTM,DSIG,gasp \
+  --name-IDs=0,1,2,3,4,5,6 --notdef-outline
+zstd -19 dejavu-sans-mono.ttf   # 121 KB → 66 KB
+```
+
+## utok vocabulary data
 
 `ctok_v3.bin.zst` and `ctok_v4_7.bin.zst` are **generated** — do not
 hand-edit. They are compacted from the measured vocabulary files of

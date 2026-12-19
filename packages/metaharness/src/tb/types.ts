@@ -99,9 +99,12 @@ export interface TrialResult {
 /** OpenRouter request-routing suffix applied by omp. */
 export type OpenRouterVariant = "default" | "nitro" | "floor" | "online" | "exacto";
 
-/** Host auth-gateway routing written into each guest's models.yml. */
-export interface GatewayConfig {
-	/** Local gateway URL; each trial rewrites it to its guest-visible tunnel endpoint. */
+/**
+ * Provider routing rendered into a guest's `models.yml` by `routingModelsYaml`
+ * (`forwarder.ts`); shared by bench:tb guests and Harbor task containers.
+ */
+export interface ProviderRoutes {
+	/** Auth gateway URL; bench:tb rewrites it per trial to the guest's tunnel endpoint. */
 	url: string;
 	/** Gateway bearer (`omp auth-gateway token`); `"no-auth"` when the gateway runs open. */
 	token: string;
@@ -109,13 +112,20 @@ export interface GatewayConfig {
 	providers: string[];
 	/** Host `models.yml` providers the gateway does not serve; null when every provider is gateway-served. */
 	forwarder: ForwarderConfig | null;
+}
+
+/** Host auth-gateway routing written into each bench:tb guest's omp configuration. */
+export interface GatewayConfig extends ProviderRoutes {
 	/** OpenRouter vendor-routing policy; benchmarks default to cheapest-provider `floor`. */
 	openrouterVariant: OpenRouterVariant;
 }
 
 /** The run's loopback credential forwarder for host-defined providers. */
 export interface ForwarderConfig {
-	/** Forwarder URL; each trial rewrites it to its guest-visible tunnel endpoint. Provider `id` lives under `/<id>`. */
+	/**
+	 * Forwarder URL, rewritten to the guest-visible address (bench:tb tunnel endpoint,
+	 * Harbor container host) before it reaches `models.yml`. Provider `id` lives under `/<id>`.
+	 */
 	url: string;
 	/** Guest `models.yml` provider definitions without credentials or `baseUrl`, keyed by provider id. */
 	providers: Record<string, Record<string, unknown>>;

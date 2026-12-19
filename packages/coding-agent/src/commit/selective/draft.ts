@@ -330,6 +330,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			: [],
 	);
 	const recent = head && byPath.size > 0 ? await recentCommits(repo, head, byPath, source.signal) : [];
+	const reachable = reachability(root);
 	const files: FileChange[] = [];
 	const skipped: string[] = [];
 	const load = (entry: { path: string }) =>
@@ -340,6 +341,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			entry.path,
 			byPath.get(entry.path) ?? [],
 			source.journal,
+			reachable,
 			source.signal,
 		);
 	for (const chunk of await readChunks(root, dirty)) {
@@ -474,9 +476,38 @@ async function headMovedSince(
 }
 
 /**
+ * Memoized test that every directory above a repo-relative path is a real directory. Git does not
+ * follow a symlinked directory: a tracked path behind one is deleted, even though reading through
+ * the link may find a file there.
+ */
+function reachability(root: string): (file: string) => Promise<boolean> {
+	const dirs = new Map<string, Promise<boolean>>();
+	const isDir = (dir: string): Promise<boolean> => {
+		if (dir === ".") return Promise.resolve(true);
+		let result = dirs.get(dir);
+		if (result === undefined) {
+			result = isDir(path.posix.dirname(dir)).then(
+				async above =>
+					above &&
+					fs.lstat(path.join(root, dir)).then(
+						stat => stat.isDirectory(),
+						error => {
+							if (isEnoent(error)) return false;
+							throw error;
+						},
+					),
+			);
+			dirs.set(dir, result);
+		}
+		return result;
+	};
+	return file => isDir(path.posix.dirname(file));
+}
+
+/**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
  * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
- * for content compared in its git form.
+ * for content compared in its git form. A path `reachable` rejects is absent from the worktree.
  */
 async function loadFile(
 	repo: VcsGitRepo,
@@ -485,6 +516,7 @@ async function loadFile(
 	file: string,
 	records: readonly ChangeRecord[],
 	journal: ChangeJournal | null,
+	reachable: (file: string) => Promise<boolean>,
 	signal?: AbortSignal,
 ): Promise<FileChange | PendingFile | "skip" | undefined> {
 	const absolute = path.join(root, file);
@@ -514,18 +546,20 @@ async function loadFile(
 	}
 	let workBytes: Uint8Array | null = null;
 	let mode: string | null = null;
-	try {
-		const stat = await fs.lstat(absolute);
-		if (stat.isSymbolicLink()) {
-			mode = SYMLINK_MODE;
-			workBytes = await fs.readlink(absolute, { encoding: "buffer" });
-		} else if (!stat.isFile()) return "skip";
-		else {
-			mode = stat.mode & 0o111 ? "100755" : "100644";
-			workBytes = await fs.readFile(absolute);
+	if (await reachable(file)) {
+		try {
+			const stat = await fs.lstat(absolute);
+			if (stat.isSymbolicLink()) {
+				mode = SYMLINK_MODE;
+				workBytes = await fs.readlink(absolute, { encoding: "buffer" });
+			} else if (!stat.isFile()) return "skip";
+			else {
+				mode = stat.mode & 0o111 ? "100755" : "100644";
+				workBytes = await fs.readFile(absolute);
+			}
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
 		}
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
 	}
 	if (head.mode === null && mode === null) return undefined;
 	const base = {

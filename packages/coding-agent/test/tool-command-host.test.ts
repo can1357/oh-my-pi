@@ -11,6 +11,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createToolCommandHandler, toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
 	resolveToolCommand,
@@ -44,13 +45,18 @@ function fakeTool(
 	};
 }
 
-function commandSession(tools: readonly Tool[], overrides: Partial<ToolSession> = {}): ToolSession {
+function commandSession(
+	tools: readonly Tool[],
+	overrides: Partial<ToolSession> = {},
+	stateOverrides: Pick<ToolCommandState, "mcpNamespaceThreshold"> = {},
+): ToolSession {
 	const toolCommands: ToolCommandState = {
 		tools: new Map(tools.map(tool => [tool.name, tool])),
 		mountedNames: new Set(tools.map(tool => tool.name)),
 		builtInNames: new Set(),
 		isActive: () => false,
 		resolve: name => resolveToolCommand(toolCommands, name),
+		...stateOverrides,
 	};
 	return {
 		cwd: os.tmpdir(),
@@ -67,6 +73,150 @@ function commandSession(tools: readonly Tool[], overrides: Partial<ToolSession> 
 function request(name: string, argv: string[]): ShellCommandRequest {
 	return { name, argv, cwd: os.tmpdir(), stdin: "" };
 }
+
+/** MCP tool `<tool> --flag <v>` of `server`: prints `<tool>:<v>` and records `{ tool, flag }`. */
+function mcpTool(server: string, tool: string, executed: unknown[]) {
+	return {
+		...fakeTool(executed, {
+			name: createMCPToolName(server, tool),
+			description: `${tool} fixture.`,
+			async execute(_id, args) {
+				executed.push({ tool, ...args });
+				return { content: [{ type: "text", text: `${tool}:${args.flag}` }] };
+			},
+		}),
+		mcpServerName: server,
+		mcpToolName: tool,
+	};
+}
+
+const BIG_SERVER_TOOLS = [
+	"auth_get_user",
+	"auth_list_users",
+	"auth_delete_user",
+	"build_start",
+	"build_stop",
+	"build_logs",
+	"ping",
+];
+
+/** Session with a 7-tool `big` server (groups `auth`, `build`, root `ping`), a 1-tool `small` server and `fake`. */
+function mcpSession(executed: unknown[] = []): ToolSession {
+	const tools = [
+		...BIG_SERVER_TOOLS.map(tool => mcpTool("big", tool, executed)),
+		mcpTool("small", "echo", executed),
+		fakeTool(executed),
+	];
+	return commandSession(tools, {}, { mcpNamespaceThreshold: () => 2 });
+}
+
+describe("MCP commands", () => {
+	it("installs one mcp-<base> command for a large server while small servers keep per-tool commands", () => {
+		const names = toolCommandNames(mcpSession());
+		expect(names).toEqual(expect.arrayContaining(["mcp-big", createMCPToolName("small", "echo"), "fake"]));
+		const members = new Set(BIG_SERVER_TOOLS.map(tool => createMCPToolName("big", tool)));
+		expect(names.filter(name => members.has(name))).toEqual([]);
+	});
+
+	it.each([[["auth", "get_user"]], [["auth_get_user"]], [["auth", "get-user"]]])(
+		"runs the member tool for %j with parsed args and reports its canonical name",
+		async words => {
+			const executed: unknown[] = [];
+			const dispatches: ToolCommandDispatch[] = [];
+			const handler = createToolCommandHandler({
+				session: mcpSession(executed),
+				toolCallId: "call",
+				onDispatch: dispatch => dispatches.push(dispatch),
+			});
+
+			const reply = await handler(request("mcp-big", [...words, "--flag", "v"]));
+
+			expect(reply).toEqual({ stdout: "auth_get_user:v\n", stderr: "", exitCode: 0 });
+			expect(executed).toEqual([{ tool: "auth_get_user", flag: "v" }]);
+			expect(dispatches).toEqual([
+				expect.objectContaining({
+					tool: createMCPToolName("big", "auth_get_user"),
+					mode: "execute",
+					exitCode: 0,
+					args: { flag: "v" },
+				}),
+			]);
+		},
+	);
+
+	it("runs a root member", async () => {
+		const executed: unknown[] = [];
+		const handler = createToolCommandHandler({ session: mcpSession(executed), toolCallId: "call" });
+
+		expect(await handler(request("mcp-big", ["ping", "--flag", "x"]))).toEqual({
+			stdout: "ping:x\n",
+			stderr: "",
+			exitCode: 0,
+		});
+	});
+
+	it("prints root help listing groups and root commands", async () => {
+		const dispatches: ToolCommandDispatch[] = [];
+		const handler = createToolCommandHandler({
+			session: mcpSession(),
+			toolCallId: "call",
+			onDispatch: dispatch => dispatches.push(dispatch),
+		});
+
+		const reply = await handler(request("mcp-big", ["--help"]));
+
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stdout).toContain("auth: delete_user, get_user, list_users");
+		expect(reply.stdout).toContain("build: logs, start, stop");
+		expect(reply.stdout).toContain("ping  ping fixture.");
+		expect(dispatches).toEqual([{ tool: "mcp-big", mode: "help", exitCode: 0 }]);
+	});
+
+	it("prints group help listing only that group's commands", async () => {
+		const handler = createToolCommandHandler({ session: mcpSession(), toolCallId: "call" });
+
+		const reply = await handler(request("mcp-big", ["auth", "--help"]));
+
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stdout).toContain("get_user  auth_get_user fixture.");
+		expect(reply.stdout).not.toContain("logs");
+	});
+
+	it("prints a member's schema help headed by its full command path without executing", async () => {
+		const executed: unknown[] = [];
+		const handler = createToolCommandHandler({ session: mcpSession(executed), toolCallId: "call" });
+
+		const reply = await handler(request("mcp-big", ["auth", "get_user", "--help"]));
+
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stdout.startsWith("mcp-big auth get_user — ")).toBe(true);
+		expect(reply.stdout).toContain("--flag");
+		expect(executed).toEqual([]);
+	});
+
+	it.each([
+		[[], "mcp-big: missing command"],
+		[["nope"], "mcp-big: unknown command `nope`"],
+		[["auth"], "mcp-big auth: missing command"],
+		[["auth", "nope"], "mcp-big auth: unknown command `nope`"],
+	])("exits 2 for %j without executing", async (argv, message) => {
+		const executed: unknown[] = [];
+		const dispatches: ToolCommandDispatch[] = [];
+		const handler = createToolCommandHandler({
+			session: mcpSession(executed),
+			toolCallId: "call",
+			onDispatch: dispatch => dispatches.push(dispatch),
+		});
+
+		const reply = await handler(request("mcp-big", argv));
+
+		expect(reply.exitCode).toBe(2);
+		expect(reply.stdout).toBe("");
+		expect(reply.stderr).toContain(message);
+		expect(executed).toEqual([]);
+		expect(dispatches).toEqual([{ tool: "mcp-big", mode: "help", exitCode: 2 }]);
+	});
+});
 
 describe("toolCommandNames", () => {
 	it("installs nothing without tool-command state or while bash is inactive", () => {

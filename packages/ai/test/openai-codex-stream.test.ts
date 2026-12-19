@@ -508,6 +508,47 @@ describe("openai-codex streaming", () => {
 			expect(result.stopReason).toBe("error");
 			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(expectedDelay);
 		});
+
+		it.each([
+			{ header: 30, expected: 3600 },
+			{ header: 7200, expected: 7200 },
+		])("honors the later quota deadline with Retry-After: $header", async ({ header, expected }) => {
+			const now = Math.floor(Date.now() / 1000);
+			vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+			const failure = {
+				type: "response.failed",
+				response: {
+					status: "failed",
+					error: {
+						code: "usage_limit_reached",
+						message: `Your limit will reset at ${new Date((now + 120) * 1000).toISOString()}`,
+						resets_at: now + 3600,
+					},
+				},
+				headers: { "Retry-After": String(header) },
+			};
+			const result =
+				transport === "sse" ? (await runCodexSseEvents([failure])).result : await runCodexWebSocketEvent(failure);
+			expect(result.stopReason).toBe("error");
+			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(expected * 1000);
+		});
+
+		it("does not turn a capacity error into an account quota wait", async () => {
+			const failure = {
+				type: "error",
+				error: {
+					code: "turn_rate_limit_exceeded",
+					message: "Codex is at capacity, please try again later",
+					resets_at: Math.floor(Date.now() / 1000) + 3600,
+				},
+				headers: { "Retry-After": "30" },
+			};
+			const result =
+				transport === "sse" ? (await runCodexSseEvents([failure])).result : await runCodexWebSocketEvent(failure);
+			expect(result.stopReason).toBe("error");
+			expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(false);
+			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(30_000);
+		});
 	});
 
 	it("surfaces result-bearing native images with stale generating status", async () => {
@@ -1345,6 +1386,14 @@ describe("openai-codex streaming", () => {
 			"proxied Python HTTP/1.1 interruption",
 			{ type: "response.failed", response: { error: { type: "api_error", message: INCOMPLETE_CHUNKED_READ } } },
 		],
+		[
+			"gateway upstream truncation",
+			{
+				type: "error",
+				code: "upstream_stream_truncated",
+				message: "upstream stream ended before a completion event; this turn may be incomplete",
+			},
+		],
 	])("completeSimple retries transient %s SSE events before surfacing an error", async (_label, errorEvent) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = captureFetch((_request, index) =>
@@ -1399,6 +1448,34 @@ describe("openai-codex streaming", () => {
 			expect(eventTypes).toContain(deliveredType);
 			expect(eventTypes.at(-1)).toBe("error");
 			expect(result.errorMessage).toContain("incomplete chunked read");
+		},
+	);
+
+	it.each([
+		["whitespace text", "text_delta", codexResponseEvents({ text: " " }).slice(0, 3)],
+		[
+			"thinking",
+			"thinking_delta",
+			[
+				itemAdded({ type: "reasoning", id: "rs_partial", summary: [] }),
+				{ type: "response.reasoning_summary_text.delta", item_id: "rs_partial", summary_index: 0, delta: "think" },
+			],
+		],
+	] as const)(
+		"hands a gateway truncation after delivered %s to the session retry without replaying it",
+		async (_label, deliveredType, events) => {
+			const { result, emitted, requests } = await runCodexSseEvents([
+				...events,
+				{
+					type: "error",
+					code: "upstream_stream_truncated",
+					message: "upstream stream ended before a completion event",
+				},
+			]);
+			expect(requests).toHaveLength(1);
+			expect(emitted.filter(event => event.type === deliveredType)).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(AIError.retriable(result.errorId)).toBe(true);
 		},
 	);
 

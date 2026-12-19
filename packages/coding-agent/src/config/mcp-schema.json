@@ -14,7 +14,8 @@
       "type": "object",
       "description": "Map of MCP server name to server configuration.",
       "propertyNames": {
-        "pattern": "^[a-zA-Z0-9_.-]{1,100}$"
+        "maxLength": 100,
+        "pattern": "^[a-zA-Z0-9_.:-]+(?: [a-zA-Z0-9_.:-]+)*(?![\\s\\S])"
       },
       "additionalProperties": {
         "$ref": "#/$defs/serverConfig"

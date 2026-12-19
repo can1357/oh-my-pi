@@ -112,6 +112,8 @@ export interface RpcCodec<T> {
 	decode(data: unknown): unknown;
 }
 
+const kWireNote = Symbol("rpc.wireNote");
+
 /** Calls from a remote-object proxy to its target object on the other thread. */
 export interface RemoteObject<P extends RpcApi> {
 	/** Id of the target on this link; stable for the target's lifetime. */
@@ -120,6 +122,40 @@ export interface RemoteObject<P extends RpcApi> {
 	/** Worker importers only; the exporter's method MUST be synchronous. */
 	callSync<K extends keyof P & string>(method: K, ...args: P[K]["args"]): P[K]["result"];
 	notify<K extends keyof P & string>(method: K, ...args: P[K]["args"]): void;
+	[kWireNote]?(method: string, args: unknown[]): void;
+}
+
+/**
+ * Notify with data already prepared for the wire, not live handles or codec values.
+ * Post synchronously so producers can invalidate a delta base on send failure.
+ * Plain trees need no RPC tags, even for user keys named `__rpc`: the receiver
+ * takes a raw frame as-is. Non-data leaves (notably Errors, which structured
+ * clone alone would strip fields from) still take the full encoder.
+ */
+export function notifyWire<P extends RpcApi, K extends keyof P & string>(
+	remote: RemoteObject<P>,
+	method: K,
+	...args: P[K]["args"]
+): void {
+	const send = remote[kWireNote];
+	if (send) send(method, args);
+	else remote.notify(method, ...args);
+}
+
+/** No codec or export-class probing on data-only notifications. */
+function isWireData(value: unknown): boolean {
+	if (typeof value !== "object" || value === null) return typeof value !== "function" && typeof value !== "symbol";
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			if (!isWireData(value[i])) return false;
+		}
+		return true;
+	}
+	if (!isPlainRecord(value)) return false;
+	for (const key in value) {
+		if (!isWireData(value[key])) return false;
+	}
+	return true;
 }
 
 /** Options for {@link RpcLink.exportClass}. */
@@ -601,9 +637,9 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		}
 	}
 
-	#notifyRaw(method: string, args: unknown[], lossy = false): void {
+	#notifyRaw(method: string, args: unknown[], lossy = false, wire = false): void {
 		if (this.#closed !== undefined) return;
-		const encoded = this.#encodeArgs(args, lossy);
+		const encoded = wire && isWireData(args) ? args : this.#encodeArgs(args, lossy);
 		this.#endpoint.send({ t: "note", m: method, a: encoded, raw: encoded === args });
 	}
 
@@ -1111,6 +1147,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 			},
 			callSync: (method, ...args) => this.#requestSync(OBJ_METHOD, [id, method, ...args], lossy),
 			notify: (method, ...args) => this.#notifyRaw(OBJ_METHOD, [id, method, ...args], lossy),
+			[kWireNote]: (method, args) => this.#notifyRaw(OBJ_METHOD, [id, method, ...args], lossy, true),
 		};
 	}
 

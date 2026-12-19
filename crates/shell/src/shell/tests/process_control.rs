@@ -5,6 +5,28 @@ use super::*;
 #[cfg(unix)]
 use crate::sys::proc::{self, ProcInfo, ProcState};
 
+/// Every program a run starts, its children and each stage of a pipeline
+/// are the out-of-memory killer's first pick from their first instruction:
+/// none is left at the host's score, however fast it forks.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_spawned_program_is_the_oom_killers_first_pick() {
+	omp_builtins::oom::enable();
+	let reports = [
+		"/bin/cat /proc/self/oom_score_adj",
+		"/bin/sh -c '/bin/cat /proc/self/oom_score_adj'",
+		"/bin/cat /proc/self/oom_score_adj | /bin/cat",
+		"echo /proc/self/oom_score_adj | xargs /bin/cat",
+		"env /bin/cat /proc/self/oom_score_adj",
+	];
+	let script = format!("i=0; while [ $i -lt 50 ]; do {}; i=$((i + 1)); done", reports.join("; "));
+	let (result, output) = run_command_capture(&script, None, None, CancelToken::default()).await;
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	let scores: Vec<&str> = output.lines().collect();
+	assert_eq!(scores.len(), 50 * reports.len(), "{output}");
+	assert!(scores.iter().all(|score| *score == "1000"), "{output}");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn pgrep_matches_name_and_pkills_signal_probe() {

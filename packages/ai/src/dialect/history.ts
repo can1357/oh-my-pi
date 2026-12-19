@@ -1,12 +1,15 @@
 import type {
+	Api,
 	AssistantMessage,
 	Context,
 	ImageContent,
 	Message,
+	Model,
 	TextContent,
 	ToolCall,
 	ToolResultMessage,
 } from "../types";
+import { breakRenderedEncoderTokens, defuseInbandMessages } from "../utils/tool-markup-defuse";
 import { getDialectDefinition } from "./factory";
 import type { Dialect, DialectDefinition, DialectToolResult, InbandTool } from "./types";
 
@@ -14,11 +17,16 @@ export function encodeInbandToolHistory(
 	messages: Context["messages"],
 	dialect: Dialect,
 	tools: readonly InbandTool[] = [],
+	/** The request's model: a grammar its host also heals is defused here too. */
+	model?: Model<Api>,
 ): Context["messages"] {
 	const definition = getDialectDefinition(dialect);
 	const out: Message[] = [];
-	for (let i = 0; i < messages.length; i++) {
-		const message = messages[i]!;
+	// This rewrite is the request's wire form: defuse the dialect's syntax in what
+	// the model was shown before real calls are spelled out in it.
+	const shown = defuseInbandMessages(messages, dialect, model, tools);
+	for (let i = 0; i < shown.length; i++) {
+		const message = shown[i]!;
 		if (message.role === "assistant") {
 			out.push(encodeAssistantMessage(message, definition, tools));
 			continue;
@@ -26,8 +34,8 @@ export function encodeInbandToolHistory(
 		if (message.role === "toolResult") {
 			const run: ToolResultMessage[] = [];
 			let j = i;
-			while (j < messages.length && messages[j]!.role === "toolResult") {
-				run.push(messages[j] as ToolResultMessage);
+			while (j < shown.length && shown[j]!.role === "toolResult") {
+				run.push(shown[j] as ToolResultMessage);
 				j++;
 			}
 			out.push(encodeToolResults(run, definition));
@@ -36,7 +44,7 @@ export function encodeInbandToolHistory(
 		}
 		out.push(message);
 	}
-	return out;
+	return breakRenderedEncoderTokens(out, model);
 }
 
 function encodeAssistantMessage(

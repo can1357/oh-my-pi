@@ -143,6 +143,16 @@ describe("eval js read() URI delegation", () => {
 		]);
 	});
 
+	it("rejects write() when the write tool reports a failed delivery", async () => {
+		const failed = "Failed: Lemmas is not running. ENOENT: no such file or directory";
+		const { sandbox, run } = prelude({ write: () => ({ text: failed, details: {}, hasError: true }) });
+		sandbox.__omp_helpers__ = { hasRoot: () => false };
+
+		await expect(run(`write("agent://Lemmas", "resume")`)).rejects.toThrow(
+			`write() to agent://Lemmas failed: ${failed}`,
+		);
+	});
+
 	it("reads a large spill local://<N>.log from the injected root without the read tool", async () => {
 		// Over the 50 KB a bare `:raw` read through the read tool inlines, with a line wider than any column cap.
 		const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(

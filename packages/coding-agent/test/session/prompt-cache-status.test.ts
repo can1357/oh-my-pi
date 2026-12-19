@@ -248,6 +248,19 @@ describe("AgentSession prompt-cache status", () => {
 			expect(session.sessionManager.getEntries().some(entry => entry.type === "model_usage")).toBe(false);
 		});
 
+		it("reports a model's own entry after a switch to another model and back", () => {
+			const sentAt = send();
+			vi.advanceTimersByTime(10_000);
+			session.agent.setModel(opus());
+			session.startCacheWarming(opus(), { messages: [] }, { cacheRetention: "short" });
+			warmer.onResponse(reply(opus(), usage({ cacheWrite: 50_000 })));
+			session.agent.setModel(model);
+
+			// The other model's newer entry would read cold with a model change; the switch-back
+			// compaction gate takes a confirmed warm entry as its veto.
+			expectStatus(sentAt + 20_000, { state: "warm", inferred: false, touchedAt: sentAt });
+		});
+
 		it("counts the lifetime and the next refresh from when the provider sent the request, past a slot wait", () => {
 			session.setCacheWarmingMode("idle");
 			const context = { messages: [] };

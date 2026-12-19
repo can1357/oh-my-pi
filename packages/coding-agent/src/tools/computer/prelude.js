@@ -1,12 +1,18 @@
 {
 	/* COMPUTER_OPTION_VALIDATOR */
 	/* PRELUDE_ARGUMENTS */
+	const MARKER_KEYS = ["__omp_fn", "__omp_re", "__omp_lit"];
 	const encodeArg = (label, value) => {
 		if (typeof value === "function") return { __omp_fn: serializeFunction(label, value) };
 		if (value instanceof RegExp) return { __omp_re: { source: value.source, flags: value.flags } };
 		if (Array.isArray(value)) return value.map(item => encodeArg(label, item));
-		if (value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype)
-			return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encodeArg(label, item)]));
+		const prototype = value !== null && typeof value === "object" ? Object.getPrototypeOf(value) : undefined;
+		if (prototype === Object.prototype || prototype === null) {
+			const encoded = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encodeArg(label, item)]));
+			// An object already shaped like a marker (screen or page data can be) is sent as a literal, never run.
+			const keys = Object.keys(encoded);
+			return keys.length === 1 && MARKER_KEYS.includes(keys[0]) ? { __omp_lit: encoded } : encoded;
+		}
 		return value;
 	};
 	const encodeArgs = (label, args) => {

@@ -26,22 +26,28 @@ const BASE: HistorySearchEntry[] = [
 function source(): HistorySource {
 	let entries = BASE.map(entry => ({ ...entry }));
 	return {
-		search: (query, limit) =>
-			entries
+		searchSteps: (query, limit) => {
+			const found = entries
 				.filter(entry =>
 					query
 						.toLowerCase()
 						.split(/\s+/)
 						.every(token => entry.prompt.toLowerCase().includes(token)),
 				)
-				.slice(0, limit),
+				.slice(0, limit);
+			return { next: () => ({ done: true, value: found }) };
+		},
 		getRecent: limit => entries.slice(0, limit),
 		delete: id => {
 			entries = entries.filter(entry => entry.id !== id);
 		},
 	};
 }
-const EMPTY: HistorySource = { search: () => [], getRecent: () => [], delete() {} };
+const EMPTY: HistorySource = {
+	searchSteps: () => ({ next: () => ({ done: true, value: [] }) }),
+	getRecent: () => [],
+	delete() {},
+};
 const noop = (): void => {};
 
 pickerSuite({
@@ -73,7 +79,7 @@ pickerSuite({
 					void d.emit({
 						type: "select",
 						key: "picker",
-						item: `${NOW - 3600}-${Bun.hash(BASE[1]!.prompt).toString(36)}`,
+						item: String(BASE[1]!.id),
 					}),
 				"picker clear": d => void d.emit({ type: "action", key: "picker", act: "clear", mods: [] }),
 				"picker other act": d => void d.emit({ type: "action", key: "picker", act: "nope", mods: [] }),

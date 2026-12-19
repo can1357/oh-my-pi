@@ -184,10 +184,12 @@ function Composer(props: { readonly model: BtwHistoryModel; readonly composer: F
 				placeholder="Ask about this answer…"
 				prompt="Follow up: "
 				sendable={false}
+				hold={() => model.holdKeys()}
 				onEdit={event => {
 					const next = applyEdit(composer.draft, event);
 					if (next) model.setDraft(next);
 				}}
+				onHold={event => model.hold(event.held, event.on)}
 			/>
 			{composer.notice && (
 				<text
