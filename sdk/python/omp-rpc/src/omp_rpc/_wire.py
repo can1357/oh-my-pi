@@ -715,6 +715,8 @@ class SessionState:
     """Larger context windows are on (`/extended-context`)."""
     computer_active: bool = False
     """Computer use is loaded in this session (`/computer`)."""
+    dictation_available: bool = False
+    """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -2306,6 +2308,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         fast_mode_supported=optional(payload, "fastModeSupported", decode_bool, path),
         extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
         computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
+        dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),

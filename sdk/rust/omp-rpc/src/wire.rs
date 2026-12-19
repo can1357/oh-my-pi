@@ -3304,6 +3304,9 @@ pub struct SessionState {
 	/// Computer use is loaded in this session (`/computer`).
 	#[serde(rename = "computerActive", default = "default_session_state_computer_active")]
 	pub computer_active: bool,
+	/// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	#[serde(rename = "dictationAvailable", default = "default_session_state_dictation_available")]
+	pub dictation_available: bool,
 	/// `/slow` applies to the active model.
 	#[serde(rename = "slowModeSupported", default = "default_session_state_slow_mode_supported")]
 	pub slow_mode_supported: bool,
@@ -6600,6 +6603,10 @@ fn default_session_state_extended_context_enabled() -> bool {
 }
 
 fn default_session_state_computer_active() -> bool {
+	serde_json::from_str("false").expect("valid wire default")
+}
+
+fn default_session_state_dictation_available() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 

@@ -2688,6 +2688,8 @@ type SessionState struct {
 	ExtendedContextEnabled bool `json:"extendedContextEnabled"`
 	// Computer use is loaded in this session (`/computer`).
 	ComputerActive bool `json:"computerActive"`
+	// `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.
+	DictationAvailable bool `json:"dictationAvailable"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2744,6 +2746,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("fastModeSupported", &out.FastModeSupported)
 	d.defaulted("extendedContextEnabled", &out.ExtendedContextEnabled, `false`)
 	d.defaulted("computerActive", &out.ComputerActive, `false`)
+	d.defaulted("dictationAvailable", &out.DictationAvailable, `false`)
 	d.defaulted("slowModeSupported", &out.SlowModeSupported, `false`)
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)

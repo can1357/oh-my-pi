@@ -84,6 +84,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
+import { isDictationAvailable } from "../../stt/stt-controller";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -2753,6 +2754,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					fastModeSupported: session.isFastModeSupported(),
 					extendedContextEnabled: cfgExtendedContext.get(session.settings),
 					computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
+					dictationAvailable: isDictationAvailable(
+						session.settings,
+						session.modelRegistry,
+						session.model?.provider,
+					),
 					slowModeSupported: session.isSlowModeSupported(),
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),
