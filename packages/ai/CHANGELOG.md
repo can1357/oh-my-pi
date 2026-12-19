@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `commandcode:monthly` usage limit for Command Code subscriptions: the monthly credit grant, graded against what remains and reset at the subscription's billing period end, so a monthly cap that binds before the weekly window is visible ([#16492](https://github.com/can1357/oh-my-pi/pull/16492) by [@enieuwy](https://github.com/enieuwy))
+
 ### Fixed
 
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483))
