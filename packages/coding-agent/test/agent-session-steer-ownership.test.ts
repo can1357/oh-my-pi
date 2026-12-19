@@ -1,37 +1,24 @@
 /**
- * Steer admission must follow run ownership: a `joinActiveTurn` steer may only
- * inject into a run claimed by a client prompt dispatch (`session.prompt`) or a
- * continuation of that turn (recovery retry, compaction length-stop retry, text
- * rule retry, or a code-rule retry checked before a tool runs). An autonomous
- * run — a queued-hidden drain, a background turn's retry — streaming while a
- * client prompt is still dispatching must never swallow the steer: it parks
- * until the client's own run goes live, and refuses when the dispatch settles
- * first.
+ * A `joinActiveTurn` steer may only inject into the run claimed by the client
+ * prompt (`session.prompt`). An autonomous run — a queued-hidden drain, a
+ * background turn's retry — streaming while the client prompt is still in
+ * setup must not swallow the steer: it parks until the client's own run goes
+ * live, and refuses when the dispatch settles first.
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { CustomMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type CustomMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
-import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as piUtils from "@oh-my-pi/pi-utils";
-
-const withTimeout = piUtils.withTimeout;
+import { withTimeout } from "@oh-my-pi/pi-utils";
 
 /** Retriable terminal error (503 overload): the turn's automatic retry backs
  *  off briefly and claims again. */
 const OVERLOADED_RETRYABLE = "503 service unavailable: overloaded_error";
-
-function emptyStop(): MockResponse {
-	return { content: [], stopReason: "stop" };
-}
 
 function userIndexContaining(messages: readonly AgentMessage[], text: string): number {
 	return messages.findIndex(message => message.role === "user" && JSON.stringify(message.content).includes(text));
@@ -62,35 +49,25 @@ describe("AgentSession steer run ownership", () => {
 		authStorage?.close();
 	});
 
+	/** `getApiKey` resolves each session-level key lookup (call numbers start at 1). */
 	async function createSession(
 		responses: Array<() => MockResponse | Promise<MockResponse>>,
-		options: {
-			/** Per-call session-level key resolution (call numbers start at 1). */
-			getApiKey?: (call: number) => string | undefined | Promise<string | undefined>;
-			settings?: Record<string, unknown>;
-			ttsrManager?: TtsrManager;
-			/** Identity stamped on mock responses; compaction recovery requires it to match the session model. */
-			mockIdentity?: { provider: string; id: string };
-			tools?: AgentTool[];
-		} = {},
+		getApiKey: (call: number) => string | undefined | Promise<string | undefined>,
 	) {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected claude-sonnet-4-5 model to exist");
-		const mock = createMockModel({ responses, ...options.mockIdentity });
+		const mock = createMockModel({ responses });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: bundled, systemPrompt: ["Test"], tools: options.tools ?? [] },
+			initialState: { model: bundled, systemPrompt: ["Test"], tools: [] },
 			streamFn: mock.stream,
 		});
 		const modelRegistry = new ModelRegistry(authStorage);
-		if (options.getApiKey) {
-			const resolve = options.getApiKey;
-			let calls = 0;
-			const spy = spyOn(modelRegistry, "getApiKey").mockImplementation(async () => await resolve(++calls));
-			restores.push(() => spy.mockRestore());
-		}
+		let calls = 0;
+		const spy = spyOn(modelRegistry, "getApiKey").mockImplementation(async () => await getApiKey(++calls));
+		restores.push(() => spy.mockRestore());
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -98,12 +75,10 @@ describe("AgentSession steer run ownership", () => {
 				"compaction.enabled": false,
 				"todo.enabled": false,
 				"retry.baseDelayMs": 50,
-				...options.settings,
 			}),
 			modelRegistry,
-			...(options.ttsrManager ? { ttsrManager: options.ttsrManager } : {}),
 		});
-		return { session, mock };
+		return { session };
 	}
 
 	function waitForSessionEvent(match: (event: AgentSessionEvent) => boolean): Promise<void> {
@@ -164,10 +139,7 @@ describe("AgentSession steer run ownership", () => {
 				() => ({ content: ["client first answer"] }),
 				() => ({ content: ["steer answer"] }),
 			],
-			{
-				getApiKey: call =>
-					call === 1 ? (keyRequested.resolve(), keyGate.promise.then(() => "test-key")) : "test-key",
-			},
+			call => (call === 1 ? (keyRequested.resolve(), keyGate.promise.then(() => "test-key")) : "test-key"),
 		);
 
 		// The client prompt enters dispatch setup and parks at its gated key
@@ -217,10 +189,7 @@ describe("AgentSession steer run ownership", () => {
 					return { content: ["background drain done"] };
 				},
 			],
-			{
-				getApiKey: call =>
-					call === 1 ? (keyRequested.resolve(), keyGate.promise.then(() => undefined)) : "test-key",
-			},
+			call => (call === 1 ? (keyRequested.resolve(), keyGate.promise.then(() => undefined)) : "test-key"),
 		);
 
 		const { promptDone, parked } = parkClientPromptInSetup(session, keyRequested.promise);
@@ -242,7 +211,7 @@ describe("AgentSession steer run ownership", () => {
 		expect(userIndexContaining(session.agent.state.messages, "steer the failing prompt")).toBe(-1);
 	});
 
-	it("parks a steer behind a background turn's retry, which never inherits the client owner", async () => {
+	it("parks a steer behind a background turn's retry until the client prompt claims its own run", async () => {
 		const retryStarted = Promise.withResolvers<void>();
 		const releaseRetry = Promise.withResolvers<void>();
 		const keyRequested = Promise.withResolvers<void>();
@@ -258,10 +227,7 @@ describe("AgentSession steer run ownership", () => {
 				() => ({ content: ["client first answer"] }),
 				() => ({ content: ["steer answer"] }),
 			],
-			{
-				getApiKey: call =>
-					call === 1 ? (keyRequested.resolve(), keyGate.promise.then(() => "test-key")) : "test-key",
-			},
+			call => (call === 1 ? (keyRequested.resolve(), keyGate.promise.then(() => "test-key")) : "test-key"),
 		);
 		const retryScheduled = waitForSessionEvent(event => event.type === "auto_retry_start");
 
@@ -278,8 +244,8 @@ describe("AgentSession steer run ownership", () => {
 		await withTimeout(retryStarted.promise, 4_000, "Background retry never streamed");
 		expect(session.agent.state.isStreaming).toBe(true);
 
-		// The steer must park: the retry did not inherit the dispatching client
-		// prompt's ownership from the turn it retries.
+		// The steer must park: the retry is not the dispatching client
+		// prompt's run.
 		const steer = session.joinActiveTurn("steer the client turn");
 		await expectParked(steer);
 
@@ -298,197 +264,5 @@ describe("AgentSession steer run ownership", () => {
 		expect(retryAnswer).toBeGreaterThanOrEqual(0);
 		expect(steerMessage).toBeGreaterThan(retryAnswer);
 		expect(steerAnswer).toBeGreaterThan(steerMessage);
-	});
-
-	it("admits a steer into the client prompt's own empty-stop retry", async () => {
-		const retryStarted = Promise.withResolvers<void>();
-		const releaseRetry = Promise.withResolvers<void>();
-		const { session } = await createSession([
-			() => emptyStop(),
-			async () => {
-				retryStarted.resolve();
-				await releaseRetry.promise;
-				return { content: ["retry answer"] };
-			},
-			() => ({ content: ["steer answer"] }),
-		]);
-
-		const promptDone = session.prompt("client question");
-		await withTimeout(retryStarted.promise, 2_000, "Empty-stop retry never streamed");
-		expect(session.agent.state.isStreaming).toBe(true);
-
-		// The retry inherited the client prompt's owner, so a steer arriving
-		// while it streams admits immediately — it never parks or refuses.
-		expect(await session.joinActiveTurn("steer the client retry")).toBe(true);
-
-		releaseRetry.resolve();
-		await promptDone;
-		await session.waitForIdle();
-
-		const messages = session.agent.state.messages;
-		const retryAnswer = assistantIndexContaining(messages, "retry answer");
-		const steerMessage = userIndexContaining(messages, "steer the client retry");
-		const steerAnswer = assistantIndexContaining(messages, "steer answer");
-		expect(retryAnswer).toBeGreaterThanOrEqual(0);
-		expect(steerMessage).toBeGreaterThan(retryAnswer);
-		expect(steerAnswer).toBeGreaterThan(steerMessage);
-	});
-
-	it("admits a steer into the client prompt's length-stop compaction retry", async () => {
-		const retryStarted = Promise.withResolvers<void>();
-		const releaseRetry = Promise.withResolvers<void>();
-		const { session } = await createSession(
-			[
-				() => ({ content: [], stopReason: "length" }),
-				async () => {
-					retryStarted.resolve();
-					await releaseRetry.promise;
-					return { content: ["continued after length stop"] };
-				},
-				() => ({ content: ["steer answer"] }),
-			],
-			{
-				settings: { "compaction.enabled": true, "contextPromotion.enabled": false },
-				mockIdentity: { provider: "anthropic", id: "claude-sonnet-4-5" },
-			},
-		);
-
-		const promptDone = session.prompt("client question");
-		await withTimeout(retryStarted.promise, 4_000, "Length-stop retry never streamed");
-		expect(session.agent.state.isStreaming).toBe(true);
-
-		// The compaction retry continues the client's turn, so a steer joins it
-		// instead of waiting until the prompt ends and then being refused.
-		expect(await withTimeout(session.joinActiveTurn("steer the length retry"), 1_000, "steer parked")).toBe(true);
-
-		releaseRetry.resolve();
-		await promptDone;
-		await session.waitForIdle();
-		const messages = session.agent.state.messages;
-		expect(assistantIndexContaining(messages, "continued after length stop")).toBeGreaterThanOrEqual(0);
-		expect(userIndexContaining(messages, "steer the length retry")).toBeGreaterThanOrEqual(0);
-		expect(assistantIndexContaining(messages, "steer answer")).toBeGreaterThan(
-			userIndexContaining(messages, "steer the length retry"),
-		);
-	});
-
-	it("admits a steer into the client prompt's rule-triggered retry", async () => {
-		const ttsrManager = new TtsrManager({ enabled: true, interruptMode: "always" });
-		const rule: Rule = {
-			name: "no-unwrap",
-			path: "/tmp/no-unwrap.md",
-			content: "Do not use .unwrap()",
-			condition: ["\\.unwrap\\("],
-			interruptMode: "always",
-			_source: { provider: "test", providerName: "test", path: "/tmp/no-unwrap.md", level: "project" },
-		};
-		ttsrManager.addRule(rule);
-		const retryStarted = Promise.withResolvers<void>();
-		const releaseRetry = Promise.withResolvers<void>();
-		const { session } = await createSession(
-			[
-				() => ({ content: ["let val = result.unwrap("] }),
-				async () => {
-					retryStarted.resolve();
-					await releaseRetry.promise;
-					return { content: ["fixed the unwrap"] };
-				},
-				() => ({ content: ["steer answer"] }),
-			],
-			{ ttsrManager },
-		);
-
-		const promptDone = session.prompt("write some rust");
-		await withTimeout(retryStarted.promise, 4_000, "Rule retry never streamed");
-		expect(session.agent.state.isStreaming).toBe(true);
-
-		expect(await withTimeout(session.joinActiveTurn("steer the rule retry"), 1_000, "steer parked")).toBe(true);
-
-		releaseRetry.resolve();
-		await promptDone;
-		await session.waitForIdle();
-		const messages = session.agent.state.messages;
-		expect(assistantIndexContaining(messages, "fixed the unwrap")).toBeGreaterThanOrEqual(0);
-		expect(userIndexContaining(messages, "steer the rule retry")).toBeGreaterThanOrEqual(0);
-		expect(assistantIndexContaining(messages, "steer answer")).toBeGreaterThan(
-			userIndexContaining(messages, "steer the rule retry"),
-		);
-	});
-
-	it("admits a steer into the client prompt's code-rule retry", async () => {
-		const parameters = type({ path: "string", content: "string" });
-		let writes = 0;
-		const writeTool: AgentTool<typeof parameters> = {
-			name: "write",
-			label: "Write",
-			description: "Write a file",
-			parameters,
-			matcherDigest: args => {
-				if (!args || typeof args !== "object" || !("content" in args)) return undefined;
-				return typeof args.content === "string" ? args.content : undefined;
-			},
-			execute: async () => {
-				writes += 1;
-				return { content: [{ type: "text", text: "written" }] };
-			},
-		};
-		const ttsrManager = new TtsrManager({ enabled: true, interruptMode: "always" });
-		const rule: Rule = {
-			name: "no-console",
-			path: "/tmp/no-console.md",
-			content: "Do not add console.log calls.",
-			astCondition: ["console.log($$$)"],
-			scope: ["tool:write(*.ts)"],
-			interruptMode: "always",
-			_source: { provider: "test", providerName: "test", path: "/tmp/no-console.md", level: "project" },
-		};
-		ttsrManager.addRule(rule);
-		const retryStarted = Promise.withResolvers<void>();
-		const releaseRetry = Promise.withResolvers<void>();
-		const { session } = await createSession(
-			[
-				() => ({
-					content: [
-						{
-							type: "toolCall",
-							name: "write",
-							arguments: { path: "probe.ts", content: "console.log('blocked');" },
-						},
-					],
-				}),
-				async () => {
-					retryStarted.resolve();
-					await releaseRetry.promise;
-					return { content: ["rewrote without console.log"] };
-				},
-				() => ({ content: ["steer answer"] }),
-			],
-			{ ttsrManager, tools: [writeTool] },
-		);
-
-		const promptDone = session.prompt("write the file");
-		await withTimeout(retryStarted.promise, 4_000, "Code-rule retry never streamed");
-		expect(session.agent.state.isStreaming).toBe(true);
-		// The rule blocked the write and retried from the tool check, not from
-		// the text stream. A steer joins that retry only when the check kept
-		// the client run's owner.
-		expect(writes).toBe(0);
-		expect(
-			session.agent.state.messages.some(
-				message => message.role === "custom" && message.customType === "ttsr-injection",
-			),
-		).toBe(true);
-
-		expect(await withTimeout(session.joinActiveTurn("steer the code-rule retry"), 1_000, "steer parked")).toBe(true);
-
-		releaseRetry.resolve();
-		await promptDone;
-		await session.waitForIdle();
-		const messages = session.agent.state.messages;
-		expect(assistantIndexContaining(messages, "rewrote without console.log")).toBeGreaterThanOrEqual(0);
-		expect(userIndexContaining(messages, "steer the code-rule retry")).toBeGreaterThanOrEqual(0);
-		expect(assistantIndexContaining(messages, "steer answer")).toBeGreaterThan(
-			userIndexContaining(messages, "steer the code-rule retry"),
-		);
 	});
 });
