@@ -1,5 +1,5 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { EvalLanguage, EvalStatusEvent, EvalView } from "../tools/details/eval";
+import type { EvalLanguage, EvalStatusRecord, EvalView } from "../tools/details/eval";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
 /** Kernel-defined tool metadata exposed to task subagents. */
@@ -65,4 +65,4 @@ export function evalImageMetadata(value: unknown): Pick<ImageContent, "detail" |
 export type EvalDisplayOutput =
 	| ImageContent
 	| { type: "view"; text: string; view: EvalView; site?: string; small?: boolean }
-	| { type: "status"; event: EvalStatusEvent };
+	| { type: "status"; event: EvalStatusRecord };

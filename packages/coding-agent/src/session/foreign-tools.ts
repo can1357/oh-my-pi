@@ -33,7 +33,7 @@ import { normalizeToLF } from "../edit/normalize";
 import { createMCPToolName } from "../mcp/tool-bridge";
 import { type BashToolDetails, formatEmptyOutputNotice, formatExitCodeNotice } from "../tools/details/bash";
 import type { EditToolDetails, EditToolPerFileResult, Operation } from "../tools/details/edit";
-import type { EvalCellResult, EvalStatusEvent, EvalToolDetails } from "../tools/details/eval";
+import type { EvalCellResult, EvalStatusRecord, EvalToolDetails } from "../tools/details/eval";
 import type { ReadToolDetails } from "../tools/details/read";
 import type { TodoItem, TodoPhase, TodoStatus, TodoToolDetails } from "../tools/details/todo";
 import type { ToolCommandRenderDispatch } from "../tools/details/tool-commands";
@@ -702,8 +702,8 @@ function codexScriptCall(code: string | undefined): NativeCall | undefined {
 }
 
 /** The tool work a Codex script did, from the turn items logged while it ran: eval status events and edit cards. */
-function codexScriptActivity(items: unknown): { events: EvalStatusEvent[]; changes: ToolCommandRenderDispatch[] } {
-	const events: EvalStatusEvent[] = [];
+function codexScriptActivity(items: unknown): { events: EvalStatusRecord[]; changes: ToolCommandRenderDispatch[] } {
+	const events: EvalStatusRecord[] = [];
 	const changes: ToolCommandRenderDispatch[] = [];
 	if (!Array.isArray(items)) return { events, changes };
 	for (const item of items) {

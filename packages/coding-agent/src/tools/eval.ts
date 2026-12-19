@@ -26,9 +26,10 @@ import { defaultEvalSessionId } from "../eval/session-id";
 import {
 	type EvalCellResult,
 	type EvalLanguage,
-	type EvalStatusEvent,
+	type EvalStatusRecord,
 	type EvalToolDetails,
 	type EvalViewEntry,
+	parseEvalStatusEvent,
 	recordStatusEvent,
 	type StatusEventLog,
 } from "./details/eval";
@@ -218,7 +219,7 @@ function formatEvalInputLanguage(value: string): string {
 }
 
 /** A backend status event with its configured thinking level resolved. */
-function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
+function resolveStatusEvent(event: EvalStatusRecord): EvalStatusRecord {
 	const level = event.resolvedThinkingLevel;
 	return {
 		...event,
@@ -673,13 +674,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					environment: cell.environment,
 					onChunk: chunk => outputSink.push(chunk),
 					onFileChange: change => changes.add(change),
-					onStatus: event => {
-						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
-						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
-						if (event.op === "run" && typeof event.shellJobNotice === "string")
+					onStatus: record => {
+						const event = parseEvalStatusEvent(record);
+						if (event?.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
+						if (event?.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
+						if (event?.op === "run" && event.shellJobNotice !== undefined)
 							shellNotices.push(event.shellJobNotice);
-						if (event.op === "log" && journal) journal.push(`${String(event.message ?? "")}\n`);
-						recordStatusEvent(cellResult, resolveStatusEvent(event));
+						if (event?.op === "log" && journal) journal.push(`${event.message ?? ""}\n`);
+						recordStatusEvent(cellResult, resolveStatusEvent(record));
 						pushUpdate();
 					},
 				});
@@ -894,8 +896,12 @@ const LOG_BLOCK_OMITTED = prompt.render(evalLogOmittedNotice);
  * and says so. Printed text that leaves no room for that line leaves the lines on the user's display only, as on
  * `main`.
  */
-function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
-	const messages = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
+function formatLogLines(events: readonly EvalStatusRecord[], logged: number, budgetBytes: number): string {
+	const messages = events.flatMap(record => {
+		if (record.op !== "log") return [];
+		const event = parseEvalStatusEvent(record);
+		return event?.op === "log" ? [sanitizeText(event.message ?? "")] : [];
+	});
 	const body = messages.join("\n");
 	const whole = `${LOG_BLOCK_HEADER}\n${body}`;
 	if (messages.length === logged && Buffer.byteLength(whole, "utf-8") <= budgetBytes) return whole;

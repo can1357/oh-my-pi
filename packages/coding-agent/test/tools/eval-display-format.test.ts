@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { EvalStatusEvent, EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import type { EvalStatusRecord, EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { isSettled } from "@oh-my-pi/pi-tui/surface";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { ToolCall } from "../../src/ui/transcript/tool-block";
@@ -55,7 +55,7 @@ it("stays live across agent-progress churn while partial and settles once the re
 		cwd: process.cwd(),
 	});
 	const a1 = { op: "agent", id: "a1", status: "running" } as const;
-	const progress: EvalStatusEvent[][] = [
+	const progress: EvalStatusRecord[][] = [
 		[{ ...a1, currentTool: "read" }],
 		[a1, { ...a1, id: "a2", currentTool: "bash" }],
 	];

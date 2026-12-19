@@ -1,4 +1,4 @@
-import type { EvalStatusEvent, EvalView } from "../tools/details/eval";
+import type { EvalStatusRecord, EvalView } from "../tools/details/eval";
 import { isRecord, logger, readLines, Snowflake } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import { type EvalDisplayOutput, evalImageMetadata } from "./types";
@@ -89,7 +89,7 @@ export interface Frame {
 	/** A view of a short one-line structure. */
 	small?: boolean;
 	image?: Record<string, unknown>;
-	event?: EvalStatusEvent;
+	event?: EvalStatusRecord;
 	value?: unknown;
 	ename?: string;
 	evalue?: string;

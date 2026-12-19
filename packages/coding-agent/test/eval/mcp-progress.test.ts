@@ -8,7 +8,7 @@ import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import type { EvalStatusEvent, EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import type { EvalStatusRecord, EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { setAgentDir, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
@@ -84,7 +84,7 @@ async function poll(predicate: () => boolean): Promise<boolean> {
 	return predicate();
 }
 
-function progressEvents(details: EvalToolDetails | undefined): EvalStatusEvent[] {
+function progressEvents(details: EvalToolDetails | undefined): EvalStatusRecord[] {
 	return details?.cells?.flatMap(cell => cell.statusEvents ?? []).filter(event => event.op === "mcp_progress") ?? [];
 }
 
@@ -198,7 +198,7 @@ describe("MCP progress through the shared Eval tool bridge", () => {
 			onUpdate?.({ content: [], details: { progress: { progress: 0, total: Infinity, message: 4 } } });
 			return { content: [{ type: "text", text: "complete" }], details: { final: true } };
 		};
-		const events: EvalStatusEvent[] = [];
+		const events: EvalStatusRecord[] = [];
 		const result = await callSessionTool(
 			mcp.tool.name,
 			{},

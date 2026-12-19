@@ -19,7 +19,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import { formatChangesOmitted } from "../../../tools/details/bash";
-import type { EvalStatusEvent } from "../../../tools/details/eval";
+import type { EvalStatusEventOf, EvalStatusRecord } from "../../../tools/details/eval";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled } from "../../../utils/render-utils";
 import { expandKeyLabel } from "../../keys/hints";
@@ -57,7 +57,7 @@ const INK_COLOR: Readonly<Record<StatusInk, string>> = {
  * facts), plus, expanded, the names it listed and the start of the text it
  * returned.
  */
-function statusEventLines(theme: Theme, event: EvalStatusEvent, expanded: boolean): string[] {
+function statusEventLines(theme: Theme, event: EvalStatusRecord, expanded: boolean): string[] {
 	const face = statusFace(event);
 	const glyph = toolIcon(theme, face.icon);
 	let line = `${theme.fg(face.failed ? "error" : "muted", glyph)} ${theme.fg(face.heading ? "accent" : face.failed ? "warning" : "muted", face.verb)}`;
@@ -83,7 +83,7 @@ function statusEventLines(theme: Theme, event: EvalStatusEvent, expanded: boolea
 }
 
 /** Status events as a tree: the newest (3 collapsed, a window expanded) under `… N earlier`. */
-function statusRows(theme: Theme, events: readonly EvalStatusEvent[], expanded: boolean, elided = 0): string[] {
+function statusRows(theme: Theme, events: readonly EvalStatusRecord[], expanded: boolean, elided = 0): string[] {
 	if (events.length === 0 && elided === 0) return [];
 	const max = expanded ? Math.max(10, PREVIEW_WINDOW_ROWS) : COLLAPSED_STATUS;
 	const from = Math.max(0, events.length - max);
@@ -170,7 +170,7 @@ function runningGlyph(cx: PaintContext): string {
 }
 
 /** `agent()` progress rows under a cell. */
-function agentRows(cx: PaintContext, events: readonly EvalStatusEvent[], width: number): string[] {
+function agentRows(cx: PaintContext, events: readonly EvalStatusEventOf<"agent">[], width: number): string[] {
 	const theme = cx.theme;
 	const symbol = (key: string): string => theme.symbols.symbol(key);
 	const rows: string[] = [];
