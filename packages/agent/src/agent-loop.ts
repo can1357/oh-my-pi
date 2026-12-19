@@ -801,8 +801,6 @@ export function agentLoop(
 	return stream;
 }
 
-export { isExcludedFromContext } from "./message-context";
-
 /** Index of the last message the model sees, or -1; rows kept out of context after it do not change the request tail. */
 export function lastContextIndex(messages: readonly AgentMessage[]): number {
 	let i = messages.length - 1;
