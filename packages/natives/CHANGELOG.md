@@ -6,6 +6,9 @@
 
 - Fixed repeated macOS alerts about the native module failing to open when the Chrome extension was the first to launch `omp` after an update ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria)).
 - Fixed a Linux issue where running many `omp` processes slowed file locking system-wide and could delay startup by minutes ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed macOS looping on a "pi_natives.darwin-*.node Not Opened" alert when the Chrome extension's native host was the first to start a newly updated `omp` ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria))
+- Fixed omp on Linux making every file lock on the machine wait (about 10 ms each with many omp processes running, which stalled startup for minutes): the SQLite lock shim no longer reads `/proc/locks` when a connection takes its first lock on a file ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed restore, checkout, and patch application writing or deleting through a symlink in the worktree: a symlink at the path or a parent directory is now replaced instead of followed, removals no longer follow a symlinked parent, and restore no longer runs symlink targets through smudge filters ([#19315](https://github.com/can1357/oh-my-pi/pull/19315) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.1] - 2026-12-18
 
@@ -50,7 +53,6 @@
 - On X11 and Wayland, `scroll` now interprets `dx` and `dy` as pixels, matching Windows at one wheel notch per 100 pixels. Scrolls over 27,300 pixels per axis are rejected.
 - On Windows, takeover input now stops with `UserIntervened` at the user's first keystroke, click, or pointer movement and releases any held keys or buttons.
 - Stale native addon caches are now cleaned up reliably on macOS hosts running many processes.
-- Fixed restore, checkout, and patch application so a symlink is replaced instead of followed, including when a parent directory is a symlink, and discarding or merging a link no longer overwrites the file it points at ([#19315](https://github.com/can1357/oh-my-pi/pull/19315) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.6.0] - 2026-12-12
 

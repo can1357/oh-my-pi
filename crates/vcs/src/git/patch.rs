@@ -2167,10 +2167,9 @@ fn write_patch_worktree(
 			if entry.mode == Mode::COMMIT {
 				// Like `git apply`, a gitlink only ensures its directory: an added
 				// one is created empty, a checked-out submodule is left
-				// untouched. Parents are created without following a symlink, so
-				// the directory cannot appear outside the repository.
+				// untouched.
 				validate_repo_path(target).map_err(ApplyFailure::into_error)?;
-				super::worktree::ensure_worktree_directory(repo.root(), target)?;
+				fs::create_dir_all(repo.root().join(target))?;
 			} else {
 				write_worktree_entry(repo, gix_repo, filter, target, entry)?;
 			}
@@ -2340,8 +2339,7 @@ fn checkout_changed_paths(
 }
 
 /// Materialize `entry` at repo-relative `path`, regular files through the
-/// smudge filters as a checkout would. Symlink targets are stored raw, and an
-/// existing symlink at the path or a parent is replaced rather than followed.
+/// smudge filters as a checkout would.
 fn write_worktree_entry(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
@@ -2351,36 +2349,120 @@ fn write_worktree_entry(
 ) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
 	let bytes = blob_bytes(gix_repo, entry.id)?;
-	if entry.mode == Mode::SYMLINK {
-		let enabled = gix_repo
-			.filesystem_options()
-			.map_err(|err| Error::backend("git checkout", err))?
-			.symlink;
-		return super::worktree::materialize_worktree_entry(
-			repo.root(),
-			path,
-			super::worktree::MaterializedEntry::Symlink { target: &bytes, enabled },
-		);
+	write_worktree_blob(repo.root(), filter, path, entry.mode, bytes)
+}
+
+/// Write blob `bytes` of `mode` at repo-relative `path` under `root`. A symlink
+/// at the leaf or any parent is replaced rather than followed, so the write
+/// stays inside the worktree; symlink targets bypass the smudge filters.
+pub(super) fn write_worktree_blob(
+	root: &Path,
+	filter: &mut WorktreeFilter<'_>,
+	path: &str,
+	mode: Mode,
+	bytes: Vec<u8>,
+) -> Result<()> {
+	let mut absolute = root.to_path_buf();
+	let mut components = Path::new(path).components().peekable();
+	while let Some(component) = components.next() {
+		absolute.push(component);
+		let exists = match fs::symlink_metadata(&absolute) {
+			Ok(metadata) if metadata.file_type().is_symlink() => {
+				// Windows directory symlinks are removed as directories.
+				#[cfg(windows)]
+				let is_dir_link =
+					std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type());
+				#[cfg(not(windows))]
+				let is_dir_link = false;
+				if is_dir_link {
+					fs::remove_dir(&absolute)?;
+				} else {
+					fs::remove_file(&absolute)?;
+				}
+				false
+			},
+			Ok(_) => true,
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+			Err(err) => return Err(err.into()),
+		};
+		if !exists && components.peek().is_some() {
+			fs::create_dir(&absolute)?;
+		}
 	}
-	let converted = filter.git_to_worktree(path, bytes)?;
-	super::worktree::materialize_worktree_entry(
-		repo.root(),
-		path,
-		super::worktree::MaterializedEntry::File {
-			executable: entry.mode == Mode::FILE_EXECUTABLE,
-			bytes:      &converted,
-		},
-	)
+	if mode == Mode::SYMLINK {
+		#[cfg(unix)]
+		{
+			use std::os::unix::{ffi::OsStrExt, fs::symlink};
+			symlink(std::ffi::OsStr::from_bytes(&bytes), &absolute)?;
+		}
+		#[cfg(not(unix))]
+		fs::write(&absolute, bytes)?;
+		return Ok(());
+	}
+	fs::write(&absolute, filter.git_to_worktree(path, bytes)?)?;
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		let permissions = fs::Permissions::from_mode(if mode == Mode::FILE_EXECUTABLE {
+			0o755
+		} else {
+			0o644
+		});
+		fs::set_permissions(&absolute, permissions)?;
+	}
+	Ok(())
 }
 
 /// Remove `path` and the parent directories it leaves empty. A directory at
 /// `path` is a gitlink: like git, only an empty (uninitialized) one is
-/// removed, a checked-out submodule stays. A symlink parent is unlinked rather
-/// than followed, and a missing or non-directory parent means there is no
-/// in-repository leaf to remove.
+/// removed, a checked-out submodule stays.
 fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	super::worktree::remove_worktree_path(repo.root(), path)
+	let Some(absolute) = worktree_leaf(repo.root(), path)? else {
+		return Ok(());
+	};
+	if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
+		if fs::remove_dir(&absolute).is_err() {
+			return Ok(());
+		}
+	} else {
+		match fs::remove_file(&absolute) {
+			Ok(()) => {},
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+			Err(err) => return Err(err.into()),
+		}
+	}
+	let mut directory = absolute.parent();
+	while let Some(current) = directory {
+		if current == repo.root() {
+			break;
+		}
+		match fs::remove_dir(current) {
+			Ok(()) => directory = current.parent(),
+			Err(_) => break,
+		}
+	}
+	Ok(())
+}
+
+/// `root.join(path)` when every parent of `path` is a real directory; `None`
+/// when one is missing or not a directory (e.g. a symlink), so nothing inside
+/// the worktree exists there to remove.
+pub(super) fn worktree_leaf(root: &Path, path: &str) -> Result<Option<PathBuf>> {
+	let absolute = root.join(path);
+	let mut parent = root.to_path_buf();
+	let mut components = Path::new(path).components();
+	components.next_back();
+	for component in components {
+		parent.push(component);
+		match fs::symlink_metadata(&parent) {
+			Ok(metadata) if metadata.is_dir() => {},
+			Ok(_) => return Ok(None),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			Err(err) => return Err(err.into()),
+		}
+	}
+	Ok(Some(absolute))
 }
 
 fn validate_repo_path(path: &str) -> std::result::Result<(), ApplyFailure> {
