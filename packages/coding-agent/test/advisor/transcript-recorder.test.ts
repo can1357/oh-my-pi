@@ -110,7 +110,7 @@ describe("AdvisorTranscriptRecorder", () => {
 				cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 },
 			},
 			stopReason: "stop",
-		});
+		}, sessionFile);
 		await r.close();
 
 		const entries = (await Bun.file(transcript).text())

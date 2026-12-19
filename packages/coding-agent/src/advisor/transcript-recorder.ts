@@ -156,16 +156,21 @@ export class AdvisorTranscriptRecorder {
 	 * entry keeps that spend in the advisor's ledger, where the stats parser
 	 * reads it like any other advisor call.
 	 */
-	recordUsage(usage: {
-		purpose: string;
-		api: string;
-		provider: string;
-		model: string;
-		usage: Usage;
-		stopReason: StopReason;
-		errorMessage?: string;
-	}): void {
-		const sessionFile = this.resolveSessionFile();
+	recordUsage(
+		usage: {
+			purpose: string;
+			api: string;
+			provider: string;
+			model: string;
+			duration?: number;
+			ttft?: number;
+			usage: Usage;
+			stopReason: StopReason;
+			errorMessage?: string;
+		},
+		capturedSessionFile: string | undefined,
+	): void {
+		const sessionFile = capturedSessionFile;
 		if (!sessionFile?.endsWith(JSONL_SUFFIX)) return;
 		const file = path.join(sessionFile.slice(0, -JSONL_SUFFIX.length), this.#filename);
 		const cwd = this.resolveCwd();

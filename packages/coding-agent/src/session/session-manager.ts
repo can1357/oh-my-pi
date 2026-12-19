@@ -4833,7 +4833,10 @@ export class SessionManager {
 	createUsageObserver(
 		initiatingParentId?: string | null,
 	): (
-		usage: Pick<ModelUsageEntry, "purpose" | "api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage">,
+		usage: Pick<
+			ModelUsageEntry,
+			"purpose" | "api" | "provider" | "model" | "duration" | "ttft" | "usage" | "stopReason" | "errorMessage"
+		>,
 	) => void {
 		const owner = {
 			sessionId: this.getSessionId(),

@@ -24,7 +24,7 @@ import type { RemoteCompactionUsage } from "./remote-usage";
  */
 export type CompactionRequestUsage = Pick<
 	AssistantMessage,
-	"api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage"
+	"api" | "provider" | "model" | "duration" | "ttft" | "usage" | "stopReason" | "errorMessage"
 > & { purpose: string };
 
 /** Sink that journals one billed attempt. */
@@ -46,6 +46,8 @@ interface BilledAttempt {
 	usage: Usage;
 	stopReason: StopReason;
 	errorMessage?: string;
+	duration?: number;
+	ttft?: number;
 }
 
 /**
@@ -69,6 +71,8 @@ export function compactionUsageRecord(
 		usage: attempt.usage,
 		stopReason: rejected ? "error" : attempt.stopReason,
 		errorMessage: rejected ? (attempt.errorMessage ?? failure) : attempt.errorMessage,
+		duration: attempt.duration,
+		ttft: attempt.ttft,
 	};
 }
 
@@ -99,6 +103,8 @@ export function compactionUsageObserver(
 					usage: response.usage,
 					stopReason: response.stopReason,
 					errorMessage: response.errorMessage,
+					duration: response.duration,
+					ttft: response.ttft,
 				},
 				purpose,
 				verdict?.(response),

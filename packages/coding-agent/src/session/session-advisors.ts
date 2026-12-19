@@ -2165,11 +2165,16 @@ export class SessionAdvisors {
 	 * The advisor's overflow compaction bypasses the advisor `Agent`, so its
 	 * cost never reaches {@link #recordAdvisorCost}. Without this the advisor
 	 * under-reports what its maintenance calls cost.
+	 * Subscription attribution is captured here too (mirroring
+	 * {@link #recordAdvisorCost}) so compaction-only spend is not counted as paid.
 	 */
 	#recordAdvisorUsageCost(advisor: ActiveAdvisor, usage: CompactionRequestUsage): void {
 		const cost = usage.usage.cost.total;
 		if (!Number.isFinite(cost)) return;
 		this.#advisorCosts.set(advisor.slug, (this.#advisorCosts.get(advisor.slug) ?? 0) + cost);
+		if (cost > 0 && this.#host.modelRegistry.isUsingSubscription(advisor.model)) {
+			this.#advisorSubscriptionSlugs.add(advisor.slug);
+		}
 	}
 
 	/** Subscribe the advisor agent's finalized messages into the transcript recorder.
@@ -2897,8 +2902,12 @@ export class SessionAdvisors {
 		// Billed to the advisor's own ledger only (see the `onUsage` handler
 		// below): journaling into the primary transcript as well would count
 		// the same spend in both ledgers.
+		// Capture the session file before the request: an aborted attempt can
+		// still be billed after a session switch, and its spend must journal
+		// into the session that issued it, not the new one.
+		const usageSessionFile = this.#host.sessionManager.getSessionFile();
 		const recordAdvisorCompactionUsage = (usage: CompactionRequestUsage): void => {
-			advisor.recorder.recordUsage(usage);
+			advisor.recorder.recordUsage(usage, usageSessionFile);
 			this.#recordAdvisorUsageCost(advisor, usage);
 		};
 
