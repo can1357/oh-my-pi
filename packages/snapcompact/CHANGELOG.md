@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Imaged archives open with their head text and leading high-quality frames, which the next compaction normally renders byte-identically, and mark the last of them as a prompt-cache anchor; `Archive.stableFrames` records the count ([#23510](https://github.com/can1357/oh-my-pi/pull/23510) by [@sharifhh](https://github.com/sharifhh))
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed

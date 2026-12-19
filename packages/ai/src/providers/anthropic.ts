@@ -3598,22 +3598,33 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 			appliedCount++;
 		}
 	};
-	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);
-	// A marked stable prefix (a snapcompact archive's byte-stable blocks) outranks the
-	// older checkpoints: the next compaction's request shares it and diverges right after.
-	anchor: for (const message of params.messages) {
-		if (appliedCount >= messageBudget) break;
-		if (!Array.isArray(message.content)) continue;
-		for (let index = 0; index < message.content.length; index++) {
-			const block = message.content[index];
+	// A marked stable prefix (a snapcompact archive's byte-stable blocks): the next
+	// compaction's request shares it and diverges right after. It never displaces a
+	// breakpoint on later conversation: it takes the backstop slot only while that slot
+	// would land on or before the anchor's own message (right after a compaction), plus
+	// any slot left over at the end.
+	let anchorMessage = -1;
+	let anchorBlock = -1;
+	anchor: for (let messageIndex = 0; messageIndex <= messageEnd; messageIndex++) {
+		const content = params.messages[messageIndex]?.content;
+		if (!Array.isArray(content)) continue;
+		for (let index = 0; index < content.length; index++) {
+			const block = content[index];
 			if (!isPromptCacheAnchor(block) || (block.type !== "text" && block.type !== "image")) continue;
-			if (block.cache_control == null) {
-				message.content[index] = { ...block, cache_control: { ...cacheControl } };
-				appliedCount++;
-			}
+			anchorMessage = messageIndex;
+			anchorBlock = index;
 			break anchor;
 		}
 	}
+	const decorateAnchor = (): void => {
+		const content = params.messages[anchorMessage]?.content;
+		if (appliedCount >= messageBudget || !Array.isArray(content)) return;
+		const block = content[anchorBlock];
+		if (!block || (block.type !== "text" && block.type !== "image") || block.cache_control != null) return;
+		content[anchorBlock] = { ...block, cache_control: { ...cacheControl } };
+		appliedCount++;
+	};
+	if (trailingCandidates.length > 0) decorate(trailingCandidates[0]);
 	// Checkpoints are generated newest-first on demand; re-decorating a message is a no-op.
 	if (stableUserTurns >= ANTHROPIC_DECIMATION_INTERVAL) {
 		let turnsSinceCheckpoint = stableUserTurns % ANTHROPIC_DECIMATION_INTERVAL;
@@ -3629,7 +3640,12 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 		}
 	}
 	if (stableMessageEnd < messageEnd && stableMessageEnd >= 0) decorate(stableMessageEnd);
-	for (const index of trailingCandidates) decorate(index);
+	for (let candidate = 1; candidate < trailingCandidates.length; candidate++) {
+		const index = trailingCandidates[candidate];
+		if (anchorMessage !== -1 && index <= anchorMessage) decorateAnchor();
+		else decorate(index);
+	}
+	if (anchorMessage !== -1) decorateAnchor();
 }
 
 /** Leading tags of per-session/per-turn system segments; the head breakpoint anchors before them. */

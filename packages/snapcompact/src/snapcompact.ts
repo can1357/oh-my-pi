@@ -642,7 +642,11 @@ export interface Archive {
 	textHead?: string;
 	/** Newest text region kept verbatim around the imaged middle. */
 	textTail?: string;
-	/** Leading frames the next compaction keeps byte-identical. When set, the
+	/** Leading frames the next compaction normally keeps byte-identical, so a
+	 *  cache keyed on them still hits. Not guaranteed: the font fit covers all
+	 *  frame text, so a glyph first seen in newer history can re-render them, and
+	 *  under `maxFrameDataBytes` the oldest frames are the first to become
+	 *  omitted-frame notices. Either case costs only a cache miss. When set, the
 	 *  archive is laid out stable-first ({@link historyBlocks}): its head text and
 	 *  these frames open the summary message ahead of every per-compaction part,
 	 *  and the last of them carries a prompt-cache anchor. */
@@ -2256,7 +2260,7 @@ interface ArchiveLayout {
 	textTail: string;
 	keptText: string;
 	truncatedChars: number;
-	/** Leading frames a later render of the same source extended at its end keeps byte-identical. */
+	/** Leading frames a later render of the same source extended at its end paginates identically (see {@link Archive.stableFrames} for what can still change their bytes). */
 	stableFrames: number;
 }
 
@@ -2791,7 +2795,9 @@ export async function compact<TMessage = Message>(
 	} else {
 		summary = prompt.render(snapcompactSummaryPrompt, {
 			frameCount: frames.length,
-			// An imaged archive is laid out stable-first (see historyBlocks).
+			// An imaged archive is laid out stable-first (see historyBlocks). Its wording holds
+			// for the legacy order too, which a reloaded archive falls back to when
+			// validateArchive drops a frame and with it `stableFrames`.
 			archiveFirst: frames.length > 0,
 			docColumns: high.columns === 2,
 			grids,
