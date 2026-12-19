@@ -247,4 +247,113 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 
 		expect(seen.rule).toBe("# late-rule");
 	});
+
+	it("lets a starting session's own extension factory resolve its rules and list its skills", async () => {
+		await open("host");
+		const seen: { rule?: string; skills?: string[] } = {};
+
+		await open("starting", {
+			extensions: [
+				async () => {
+					seen.rule = await resolveRule("starting-rule");
+					seen.skills = (await unscoped()).skills;
+				},
+			],
+		});
+
+		expect(seen).toEqual({ rule: "# starting-rule", skills: ["starting-skill"] });
+	});
+
+	it("lets an extension factory whose returned promise does its work when awaited resolve its own rules", async () => {
+		await open("host");
+		let lookup: Promise<string> | undefined;
+		class Lazy extends Promise<void> {
+			// oxlint-disable-next-line unicorn/no-thenable -- a `Promise` subclass whose `then()` does work is the case under test
+			override then<A = void, B = never>(
+				onFulfilled?: ((value: void) => A | PromiseLike<A>) | null,
+				onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null,
+			): Promise<A | B> {
+				lookup ??= resolveRule("starting-rule");
+				return super.then(onFulfilled, onRejected);
+			}
+		}
+
+		await open("starting", { extensions: [() => Lazy.resolve()] });
+
+		expect(await lookup).toBe("# starting-rule");
+	});
+
+	it("lets a custom tool factory whose returned promise does its work when awaited resolve its own rules", async () => {
+		await open("host");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-skill-rule-lists-tool-${Snowflake.next()}-`));
+		tempDirs.push(dir);
+		const probe: { resolveRule: typeof resolveRule; lookup?: Promise<string> } = { resolveRule };
+		const tool = path.join(dir, "lazy-tool.js");
+		fs.writeFileSync(
+			tool,
+			[
+				"export default function () {",
+				"\tconst probe = globalThis.__skillRuleListsProbe;",
+				"\tclass Lazy extends Promise {",
+				'\t\tthen(onFulfilled, onRejected) { probe.lookup ??= probe.resolveRule("starting-rule"); return super.then(onFulfilled, onRejected); }',
+				"\t}",
+				'\treturn Lazy.resolve({ name: "lazy_probe", description: "probe", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [] }) });',
+				"}",
+				"",
+			].join("\n"),
+		);
+		Object.assign(globalThis, { __skillRuleListsProbe: probe });
+		try {
+			await open("starting", { preloadedCustomToolPaths: [{ path: tool }] });
+
+			expect(await probe.lookup).toBe("# starting-rule");
+		} finally {
+			Reflect.deleteProperty(globalThis, "__skillRuleListsProbe");
+		}
+	});
+
+	it("gives work a factory leaves running the published lists once the factory loading ended", async () => {
+		await open("host");
+		const later = Promise.withResolvers<void>();
+		let lookup: Promise<string> | undefined;
+		const refuse = () => {
+			throw new Error("prompt refused");
+		};
+
+		await expect(
+			open("starting", {
+				extensions: [
+					() => {
+						lookup = later.promise.then(() => resolveRule("host-rule"));
+					},
+				],
+				systemPrompt: refuse,
+			}),
+		).rejects.toThrow("prompt refused");
+		later.resolve();
+
+		expect(await lookup).toBe("# host-rule");
+	});
+
+	it("lets a session started inside another session's factory run its shutdown hooks on its own rules", async () => {
+		await open("host");
+		const seen: { rule?: string } = {};
+		let failure: string | undefined;
+
+		await open("outer", {
+			extensions: [
+				async () => {
+					const agentRegistry = new AgentRegistry();
+					spyOn(agentRegistry, "attachSession").mockReturnValue(false);
+					failure = await open("inner", { agentRegistry, extensions: onShutdownResolve("inner-rule", seen) }).then(
+						() => undefined,
+						(error: Error) => error.message,
+					);
+				},
+			],
+		});
+
+		expect(failure).toBe('Agent "inner" was replaced during session initialization.');
+		expect(seen.rule).toBe("# inner-rule");
+	});
 });

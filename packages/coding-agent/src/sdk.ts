@@ -320,6 +320,7 @@ import {
 } from "./session/cache-warmer";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
+import { type StartupLists, withoutStartupLists, withStartupLists } from "./session/startup-lists";
 import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
 import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
@@ -2136,7 +2137,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const extensionRoots = options.extensionRoots?.();
 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
 	const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
-	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
+	// A session created inside another session's factory reads its own lists, not that factory's.
+	return await withoutStartupLists(() =>
+		withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options)),
+	);
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
@@ -3502,6 +3506,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
 
 		const builtInToolNames = [...toolRegistry.keys()];
+		// This session publishes its lists only once it holds its agent id (below), and its own extension and
+		// custom-tool factories load before that: they resolve `skill://` and `rule://` against its lists
+		// (`session/startup-lists`). Subagents keep reading their parent's.
+		const ownStartupLists: StartupLists | undefined = options.parentTaskPrefix
+			? undefined
+			: { skills, rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()] };
+		const withOwnLists = <T>(load: () => Promise<T>): Promise<T> =>
+			ownStartupLists ? withStartupLists(ownStartupLists, load) : load();
 		let customToolPaths: ToolPathWithSource[] = [];
 		const inlineExtensions: ExtensionFactory[] = [];
 		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
@@ -3516,8 +3528,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// pending-action queueing.
 			customToolPaths = await (customToolPathsPromise ?? Promise.resolve<ToolPathWithSource[]>([]));
 			if (customToolPaths.length > 0) await hydrateFullStartupModelCaches();
-			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
-				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
+			const customToolsLoadResult = await withOwnLists(() =>
+				logger.time("loadCustomTools", () =>
+					loadCustomTools(customToolPaths, cwd, builtInToolNames, action =>
+						queueResolveHandler(toolSession, action),
+					),
+				),
 			);
 			for (const { path, error } of customToolsLoadResult.errors) {
 				logger.error("Custom tool load failed", { path, error });
@@ -3571,19 +3587,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = preparedExtensions
 				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
 				.map(prepared => prepared.path);
-			extensionsResult = await logger.time(
-				"bindPreparedExtensions",
-				bindPreparedExtensions,
-				preparedExtensions,
-				cwd,
-				eventBus,
+			extensionsResult = await withOwnLists(() =>
+				logger.time("bindPreparedExtensions", bindPreparedExtensions, preparedExtensions, cwd, eventBus),
 			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to bind extension", { path, error });
 			}
 		} else if (options.preloadedExtensionPaths) {
 			extensionPaths = options.preloadedExtensionPaths;
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await withOwnLists(() =>
+				logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3591,7 +3605,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
 				discoverSessionExtensionPaths(options, cwd, settings),
 			);
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await withOwnLists(() =>
+				logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3621,7 +3637,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
-				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+				const loaded = await withOwnLists(() =>
+					loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId),
+				);
 				extensionsResult.extensions.push(loaded);
 				if (i < rebindableInlineExtensionCount) {
 					extensionsResult.preparedExtensions ??= [];
@@ -3643,13 +3661,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		>();
 		if (!restrictToolNames) {
 			const scopeKey = path.resolve(cwd);
-			const extension = customToolsFactory
-				? await loadExtensionFromFactory(
-						customToolsFactory,
-						cwd,
-						eventBus,
-						extensionsResult.runtime,
-						customToolsSourceId(scopeKey),
+			const toolsFactory = customToolsFactory;
+			const extension = toolsFactory
+				? await withOwnLists(() =>
+						loadExtensionFromFactory(
+							toolsFactory,
+							cwd,
+							eventBus,
+							extensionsResult.runtime,
+							customToolsSourceId(scopeKey),
+						),
 					)
 				: undefined;
 			if (extension) extensionsResult.extensions.push(extension);

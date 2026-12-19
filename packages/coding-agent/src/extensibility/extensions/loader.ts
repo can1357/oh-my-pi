@@ -28,6 +28,7 @@ import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import type { CustomMessagePayload } from "../../session/messages";
+import { runStartupFactory } from "../../session/startup-lists";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { NATIVE_TODO_BACKEND } from "../../tools/settings";
@@ -520,7 +521,7 @@ async function runExtensionFactory(
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
 
 	try {
-		await factory(api);
+		await runStartupFactory(() => Promise.resolve(factory(api)));
 	} catch (error) {
 		runtime.pendingProviderRegistrations.splice(
 			0,

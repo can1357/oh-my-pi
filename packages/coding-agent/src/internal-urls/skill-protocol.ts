@@ -26,6 +26,7 @@ import {
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
+import { startupLists } from "../session/startup-lists";
 import {
 	buildDirectoryResource,
 	contentTypeForPath,
@@ -243,7 +244,7 @@ async function locateSkillTarget(
 	create = false,
 	contain = false,
 ): Promise<LocatedSkillTarget> {
-	const skills = context?.skills ?? getActiveSkills();
+	const skills = context?.skills ?? startupLists()?.skills ?? getActiveSkills();
 	const host = contextRediscoveryHost(skills, context);
 	const named = await findUrlSkillAnew(url, skills, host);
 	let target = await skillTargetPath(url, named, directory, create, contain);
@@ -395,7 +396,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 	}
 
 	async complete(): Promise<UrlCompletion[]> {
-		return getActiveSkills().map(skill => ({
+		return (startupLists()?.skills ?? getActiveSkills()).map(skill => ({
 			value: skill.name,
 			...(skill.description ? { description: skill.description } : {}),
 		}));
