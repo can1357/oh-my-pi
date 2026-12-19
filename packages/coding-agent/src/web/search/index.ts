@@ -35,6 +35,7 @@ import {
 	type SearchProvider,
 	type SearchProviderFailure,
 } from "./provider";
+import { linkFullExcerpts } from "./excerpts";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
@@ -729,11 +730,11 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		params: SearchToolParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<SearchResultDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
 		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
-		return executeSearch(_toolCallId, params, {
+		const result = await executeSearch(_toolCallId, params, {
 			authStorage,
 			modelRegistry: this.#session.modelRegistry,
 			sessionId,
@@ -742,6 +743,11 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 			signal,
 			usageLedger: this.#session.sessionManager,
 		});
+		return linkFullExcerpts(
+			result,
+			async text => this.#session.sessionManager?.saveArtifact?.(text),
+			context?.toolSecrets?.sanitizeText ?? this.#session.obfuscate,
+		);
 	}
 }
 
