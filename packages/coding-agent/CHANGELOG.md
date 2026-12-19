@@ -2,52 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Frontier chart price axes are labeled "List $/M (3:1 blend)" so the blended list price is no longer mistaken for the subscription cost ([#22685](https://github.com/can1357/oh-my-pi/issues/22685), [#23124](https://github.com/can1357/oh-my-pi/pull/23124) by [@PohpeDJH](https://github.com/PohpeDJH)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
 
-- The Frontier chart labels list prices and explains the 3:1 input/output mix and exclusion of plan limits ([#22685](https://github.com/can1357/oh-my-pi/issues/22685)).
-- Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
-- In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
-- Back-to-back `wait` calls read as one card that counts the waits and keeps one clock, instead of a row per wait
-- In Tern, a wait that ran out with nothing new shows a struck-through stopwatch and no longer unfolds to its idle note
-- Agent and job chips in replies appear only where the agent writes `agent://<id>` or `proc://<id>`; a word that matches an agent or job name, including an old one, stays plain text
-- Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
-- MCP resource mentions and the Integrations scope of the `@` palette show a link icon instead of a plug
-- In the terminal, the `@` palette's category tabs sit inside a dim rule above the list, so they no longer read as a list row
-- Tool commands a bash call ran no longer show a `(no output)` line, and in the terminal take one row each (the tool's icon, name and arguments) instead of a checkmark card with an arguments row
-- Computer use and Browser use mention chips read "Computer use" and "Browser use" with their palette icons, instead of `computer` and `browser` with a plug
-- In Tern, the paste menu, secret detection, confirmations and extension selectors and prompts appear right above the composer instead of replacing it: the composer folds to one row with your draft under the question (click it to keep typing) and opens again once you answer. Selectors are a card with Cancel and Select, and yes/no questions a single row with their answers as buttons
-- Confirmations you trigger yourself (clearing the prompt, exiting, stopping a turn, deleting a session, forking, dropping a goal, leaving plan mode) no longer post a "waiting for you" notification
-- A pasted secret is asked about in one prompt that shows its first and last characters around a censored middle: Enter keeps it hidden for this session, typing a name first saves it as `@s:<name>`, ↓ picks Not a secret, and Esc now pastes it as ordinary text
-- In Tern, a tool approval rises out of the composer like the other questions, the composer folded to your draft under it: the call shows as a small terminal (the tool's icon, then `$` and the command drawn as the chat draws it), each choice appears once, and Show all appears only when the full call holds more
-- A compaction queued for your next message is a mark on the context line at its target, with the part it cuts dashed (press Backspace at the start of the draft, or in Tern click the mark, to cancel), instead of a label in front of your draft; Tern's `skips ask` chip is gone too, since Send already reads Skip & send
-- In the terminal, the status line shows the draft's mode in place of the omp brand, and its leading `!`, `$` or `?` takes the mode's color: bash and python drafts as their language icon (dimmed for a `!!` or `$$` run kept from the model), `/btw` drafts and follow-ups as `btw`, tangents as their id
-- Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, when history is rewritten (compaction, shake, Spotlight), on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
-- Bash commands in Tern's omp chats color their flags, paths, quoted strings and numbers, not just command names
-- After you switch an agent's model, the Agent Hub and Tern's agent tray name the new model right away, with "(was …)" until it answers
-- `edit` fuzzy matching forgives only whitespace and punctuation, never different words, numbers or letter case, and says when it matched approximately
-- `edit` picks the match covering whole lines at the find's indentation instead of reporting it ambiguous, and says when a replacement changed only part of a line
-- A partly applied `edit` is reported as an error that still shows the applied diff, so rejected hunks don't go unnoticed
-- `edit` rejects unknown `@@:` header rows (`@@:mv`, a bare `@@:`) instead of writing them into the file; prefix `\` to keep one as text
-- `lsp` on a file in a linked worktree or ovnfs checkout of the session's repository runs against a language server rooted at that checkout instead of warning that only the session checkout is indexed
-- When the judge answers no filename batch in time, `find` skips passage scoring and gives verification the remaining time; concurrent `find` calls in a session share one limit of 16 judge requests
-- The system prompt lists MCP tool commands by their runnable `mcp__…` name, so agents stop running the MCP tool's own name in bash
-- Bash refuses `o2ctl` and tool commands in `name` services and `pty` commands with a clear error instead of "command not found"
-- `history://` and `session://` `?detail=` accept a global level combined with per-kind overrides (`brief,user:full`)
-- URL reads don't follow a delayed meta refresh to another host, say when a refresh was followed or a linked document stood in for an empty page, and take an `llms.txt` index only from the page's own directory
-- When `read` falls back to fetching a URL with its line selector included, the output says so and names the URL it read
-- Ask forms take a note on any answer, chosen or not, with room for several lines (⇧⏎), and in Tern the note opens under its answer
-- `/debug` rows lead with an icon per tool, in the terminal and in Tern, where the menu opens as the same card over the composer as other menus
-
-### Removed
-
-- The `provider.appendOnlyContext` setting: every session now keeps its system prompt and tool specs stable across turns, so provider prompt caches hit without opting in; an existing value in your config is dropped on load
-- The `system-prompt-digest` session entry; sessions now record the prompt and tool definitions they were sent with as `committed-head` entries
-- A stalled request's status line shows only what the request is doing; its provider and model moved into the expanded details
-- In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
-- The Cancel and Select buttons under menus over Tern's composer; Enter picks and Esc cancels
-- Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
 - Pastes over the new `paste.autoFileThreshold` setting (2000 lines by default; 0 disables) now save straight to a `local://` file instead of opening the large-paste menu.
 
 ### Fixed

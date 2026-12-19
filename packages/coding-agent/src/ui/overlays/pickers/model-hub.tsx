@@ -663,7 +663,7 @@ function frontierPreview(hub: ModelHubState, selected: ModelBrowserItem | undefi
 			size="lg"
 			xLog
 			xUnit="$"
-			xLabel="List $/M"
+			xLabel="List $/M (3:1 blend)"
 			yLabel="Int"
 			points={chart.points}
 			selected={selected ? chart.pointIds.get(selected.selector) : undefined}
