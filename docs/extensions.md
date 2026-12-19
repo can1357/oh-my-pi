@@ -1195,6 +1195,8 @@ does; omit `id` to return to the main conversation. Track the selection with
 
 Return `onResize(width)` from the factory to make the sidebar's last column
 a drag handle. Draw the divider in that column; it counts toward `width`.
+The terminal draws a grip over the divider on hover or at mid-height
+until the first mouse motion report. Supported terminals also change the pointer.
 With fullscreen mouse reporting on, dragging with the left button requests
 a new width in cells, leaving at least 60 columns for the session. A click
 on the handle alone does nothing. To accept a width, call `setSidebar` again

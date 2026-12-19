@@ -154,6 +154,71 @@ it("routes only sidebar presses to its cells and keeps transcript scrolling, cap
 	expect(events).toEqual(["click:5:11", "up:0:0", "down:1:11"]);
 });
 
+it("shows a fallback grip until motion arrives, then follows only divider hovers without moving content", () => {
+	term = createTestTerminal(() => ({ main: <rows lines={["first", "second", "third"]} /> }), {
+		columns: 80,
+		rows: 7,
+		screen: () => "fullscreen",
+		sidebar: () => ({
+			width: 6,
+			render: (_, height) => Array.from({ length: height }, () => "left │"),
+			onResize: width => {
+				throw new Error(`hover resized to ${width}`);
+			},
+		}),
+	});
+	expect(term.screen()[3]).toBe("left ↔");
+	mouse(1, 4, "none", "move");
+	expect(term.screen()[3]).toBe("left │");
+	mouse(0, 5, "none", "move");
+	expect(term.screen().slice(0, 3)).toEqual(["left ┃first", "left ↔second", "left ┃third"]);
+	mouse(6, 5, "none", "move");
+	expect(term.screen().slice(4)).toEqual(["left ┃", "left ↔", "left ┃"]);
+	mouse(6, 6, "none", "move");
+	expect(term.screen()[6]).toBe("left │");
+});
+
+it("uses the iTerm2 resize pointer and restores the default when focus leaves", async () => {
+	const width = signal(10);
+	await using s = await memoryHost(() => ({ main: <rows lines={["text"]} /> }), {
+		terminal: { columns: 80, rows: 6, env: { TERM_PROGRAM: "iTerm.app" } },
+		host: {
+			screen: () => "fullscreen",
+			sidebar: () => ({ width: width(), render: () => [], onResize: width.set }),
+		},
+	});
+	s.host.setMouse("drag");
+	s.term.feed("\x1b[<35;10;2M");
+	expect(s.term.output.join("")).toContain("\x1b]22;sb_h_double_arrow\x1b\\");
+	const before = s.term.output.length;
+	s.term.feed("\x1b[O");
+	expect(s.term.output.slice(before).join("")).toContain("\x1b]22;\x1b\\");
+});
+
+it("requests resize pointers only on the divider and restores drag tracking when the sidebar disappears", async () => {
+	const visible = signal(true);
+	const width = signal(10);
+	await using s = await memoryHost(() => ({ main: <rows lines={["text"]} /> }), {
+		terminal: { columns: 80, rows: 6 },
+		host: {
+			screen: () => "fullscreen",
+			sidebar: () => (visible() ? { width: width(), render: () => [], onResize: width.set } : undefined),
+		},
+	});
+	s.host.setMouse("drag");
+	expect(s.term.output.join("")).toContain("\x1b[?1003h");
+	s.term.feed("\x1b[<35;10;2M\x1b[<35;10;4M\x1b[<35;11;4M");
+	const output = s.term.output.join("");
+	expect(output.split("\x1b]22;ew-resize\x1b\\")).toHaveLength(2);
+	expect(output).toContain("\x1b]22;\x1b\\");
+	s.term.feed("\x1b[<35;10;4M");
+	visible.set(false);
+	s.host.presentNow();
+	const after = s.term.output.join("").slice(output.length);
+	expect(after).toContain("\x1b]22;\x1b\\");
+	expect(after).toContain("\x1b[?1003l\x1b[?1002h");
+});
+
 it("captures the divider across both panes, including same-key remounts before repaint and the release cell", () => {
 	const widths: number[] = [];
 	const clicks: string[] = [];
@@ -198,7 +263,7 @@ it("captures the divider across both panes, including same-key remounts before r
 	for (const col of [13, 15, 79, 78])
 		term.backend.dispatch({ type: "mouse", mouse: { row: 0, col, button: "left", action: "drag", mods: [] } });
 	term.render();
-	expect(term.screen()[0]).toBe(`20${" ".repeat(18)}main 59`);
+	expect(term.screen()[0]).toBe(`20${" ".repeat(17)}┃main 59`);
 	mouse(2, 6, "left", "drag");
 	mouse(0, 11, "none", "release");
 	mouse(0, 15, "left", "drag");

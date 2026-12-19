@@ -482,8 +482,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
 	const termRenderer = (): Renderer => {
 		let mouse: MouseTracking = "off";
+		let divider = false;
+		const applyMouse = (): void => {
+			const fullscreen = options.screen?.() === "fullscreen";
+			driver.setMouse(fullscreen && divider && mouse === "drag" ? "any" : mouse, fullscreen);
+		};
 		options.beforeTerminalRenderer?.();
 		const presenting = tapFrames(driver, frame => {
+			if (divider !== backend.hasResizeDivider) {
+				divider = backend.hasResizeDivider;
+				if (mouse === "drag") applyMouse();
+			}
 			for (const listener of frameListeners) listener(frame);
 		});
 		const backend = new TermBackend({
@@ -492,6 +501,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
 			replayHistoryMarks: () => replaysPromptMarks(driver.identity),
+			resizePointer: active => {
+				// iTerm2 implements xterm's OSC 22 names rather than the CSS names used by Kitty.
+				const shape = driver.identity.id === "iterm2" ? "sb_h_double_arrow" : "ew-resize";
+				driver.writeRaw(`\x1b]22;${active ? shape : ""}\x1b\\`);
+			},
 			...(options.separator ? { separator: options.separator } : {}),
 			...(options.frameInterval === undefined ? {} : { frameInterval: options.frameInterval }),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
@@ -538,7 +552,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
 				mouse = tracking;
-				driver.setMouse(tracking, options.screen?.() === "fullscreen");
+				applyMouse();
 				if (tracking === "off") backend.clearHover();
 			},
 			scroll: by => backend.scroll(by),
@@ -556,7 +570,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					// A fullscreen session that never wrote history has nothing to redraw on the normal
 					// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
 					const fullscreen = options.screen?.() === "fullscreen";
-					if (fullscreen) driver.setMouse(mouse, true);
+					if (fullscreen) applyMouse();
 					if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
 					backend.start();
 				}
