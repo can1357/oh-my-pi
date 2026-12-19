@@ -14,7 +14,6 @@
 #include <unistd.h>
 
 static const CGFloat Side = 56, Hotspot = 24;
-static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
 
 @interface CursorPanel : NSPanel
 @end
@@ -22,6 +21,109 @@ static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
+
+// The helper is a standalone executable. Keep the pixel grid and Pass colors
+// in sync with sprite.rs (Windows/X11).
+static uint32_t Mix(uint32_t a, uint32_t b, CGFloat t) {
+	uint32_t color = 0xff000000;
+	for (int shift = 0; shift < 24; shift += 8) {
+		int from = (a >> shift) & 255, to = (b >> shift) & 255;
+		color |= (uint32_t)round(from + (to - from) * t) << shift;
+	}
+	return color;
+}
+
+// A transparent cell around the outline prevents Core Graphics from
+// extending the outermost pixel to the image bounds at fractional scales.
+enum { FaceWidth = 22, FaceHeight = 26, FaceTip = 2 };
+
+static CGImageRef Face(int press) {
+	static const char *const rows[] = {
+		"##", "###", "####", "######", "#######", "########", "##########",
+		"###########", "############", "##############", "###############",
+		"################", "##################", "##########", "##########",
+		"#####.#####", "####..#####", "###....#####", "#......#####",
+		"........#####", "........#####", ".........#####"
+	};
+	static const int order[] = {0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5};
+	// The view draws only on the main thread. Keep the five tiny images and
+	// their backing pixels for the lifetime of the helper.
+	static CGImageRef images[5];
+	static uint32_t pixels[5][FaceHeight][FaceWidth];
+	if (images[press]) return images[press];
+	uint32_t (*face)[FaceWidth] = pixels[press];
+	CGFloat k = 1 - 0.13 * press / 4;
+	int w = round(18 * k) - 1, h = round(22 * k) - 1;
+	for (int j = 0; j < 22; j++) {
+		for (int i = 0; rows[j][i]; i++) {
+			if (rows[j][i] != '#') continue;
+			int x = round(i * w / 17.0), y = round(j * h / 21.0);
+			// Outline after compression so no edge drops out at 1x.
+			for (int dy = y + FaceTip - 1; dy <= y + FaceTip + 1; dy++)
+				for (int dx = x + FaceTip - 1; dx <= x + FaceTip + 1; dx++)
+					if (!face[dy][dx]) face[dy][dx] = 0xff110d18;
+			CGFloat u = 17.0 * x / w, v = 21.0 * y / h;
+			CGFloat front = v + 0.71 * u - 0.018 * u * u - 16.55 + 1.2 * press;
+			CGFloat grain = (order[(y % 4) * 4 + x % 4] + 0.5) / 16;
+			CGFloat s = fmin(1, fmax(0, (u + 0.214 * v - 3.4) / 14.6));
+			face[y + FaceTip][x + FaceTip] = front + (0.5 - grain) * 8 < 0 ? 0xfffffaf2 :
+				s < 0.52 ? Mix(0xffb46e, 0xff929c, s / 0.52) : Mix(0xff929c, 0xff7bef, (s - 0.52) / 0.48);
+		}
+	}
+	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, face, sizeof pixels[press], NULL);
+	images[press] = CGImageCreate(FaceWidth, FaceHeight, 8, 32, sizeof face[0], space,
+		kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst, provider, NULL, false, kCGRenderingIntentDefault);
+	CGDataProviderRelease(provider);
+	CGColorSpaceRelease(space);
+	return images[press];
+}
+
+static void Color(CGContextRef c, uint32_t rgb) {
+	CGContextSetRGBFillColor(c, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
+}
+
+static void Corona(CGContextRef c, CGFloat t) {
+	static CGGradientRef glow;
+	if (!glow) {
+		CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+		const CGFloat stops[] = {1,133/255.,44/255.,0, 1,118/255.,89/255.,131/255., 1,118/255.,185/255.,0};
+		glow = CGGradientCreateWithColorComponents(space, stops, NULL, 3);
+		CGColorSpaceRelease(space);
+	}
+	CGContextSaveGState(c);
+	CGContextSetAlpha(c, 1 - t);
+	CGFloat r = 14 - 10 * pow(1 - t, 3), radius = round(r);
+	CGContextDrawRadialGradient(c, glow, CGPointZero, r - 3, CGPointZero, r + 3, 0);
+	static const uint32_t orbit[] = {0xf1a461, 0xed8b67, 0xed797c, 0xed7199, 0xed6ab1, 0xdf68cc};
+	for (int i = 0; i < 36; i++) {
+		if (i % 9 == 0 || (i % 2 && i / 37.0 < t)) continue;
+		CGFloat a = i * M_PI / 18, d = radius + (i % 3 == 1);
+		CGFloat x = floor(cos(a) * d + 0.5), y = floor(sin(a) * d + 0.5);
+		int band = round((x + 9 + (y + 5) * 0.18) * 5 / 19);
+		Color(c, orbit[MAX(0, MIN(5, band))]);
+		CGContextFillRect(c, CGRectMake(x, y, 1, 1));
+		if (i % 3 == 1)
+			CGContextFillRect(c, CGRectMake(floor(cos(a) * (d + 2) + 0.5), floor(sin(a) * (d + 2) + 0.5), 1, 1));
+	}
+	// Three marks straddle the ring, with a dark outer and light inner edge.
+	static const uint32_t ticks[] = {0xffbd71, 0xff78bd, 0xff79e6};
+	static const uint32_t shadows[] = {0xc65a32, 0xb73c62, 0xb83e8d};
+	CGFloat length = round(3 * (1 - t)) + 1, y = -radius - ceil(length / 2);
+	CGContextRotateCTM(c, -M_PI_2);
+	for (int i = 0; i < 3; i++) {
+		Color(c, ticks[i]);
+		CGContextFillRect(c, CGRectMake(-1, y, 2, length));
+		Color(c, shadows[i]);
+		CGContextFillRect(c, CGRectMake(-1, y, 2, 1));
+		if (t < 0.52) {
+			Color(c, 0xfff3d6);
+			CGContextFillRect(c, CGRectMake(-1, y + length - 1, 2, 1));
+		}
+		CGContextRotateCTM(c, M_PI_2);
+	}
+	CGContextRestoreGState(c);
+}
 
 @interface CursorView : NSView
 @property(nonatomic) CGFloat press;
@@ -31,38 +133,20 @@ static const CGFloat RippleFrom = 5, RippleGrowth = 17, RippleWidth = 2.2;
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (void)drawRect:(NSRect)dirty {
-	NSColor *accent = [NSColor colorWithSRGBRed:0.23 green:0.51 blue:0.96 alpha:1];
-	CGFloat ripples[3] = { self.r0, self.r1, self.r2 };
-	for (int i = 0; i < 3; i++) {
-		CGFloat t = ripples[i];
-		if (t < 0) continue;
-		CGFloat radius = RippleFrom + RippleGrowth * t;
-		NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(Hotspot - radius, Hotspot - radius, radius * 2, radius * 2)];
-		ring.lineWidth = RippleWidth * (1 - 0.5 * t);
-		[[accent colorWithAlphaComponent:0.85 * (1 - t)] setStroke];
-		[ring stroke];
-	}
-	static const CGFloat arrow[7][2] = { {0,0}, {0,19.2}, {4.3,15.1}, {7.7,22.8}, {11.0,21.4}, {7.8,13.9}, {13.7,13.9} };
-	CGFloat shrink = 1 - 0.2 * self.press;
-	NSBezierPath *path = [NSBezierPath bezierPath];
-	for (int i = 0; i < 7; i++) {
-		NSPoint p = NSMakePoint(Hotspot + arrow[i][0] * shrink, Hotspot + arrow[i][1] * shrink);
-		if (i == 0) [path moveToPoint:p]; else [path lineToPoint:p];
-	}
-	[path closePath];
-	path.lineJoinStyle = NSLineJoinStyleRound;
-	[NSGraphicsContext saveGraphicsState];
-	NSShadow *shadow = [NSShadow new];
-	shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.35];
-	shadow.shadowBlurRadius = 3;
-	shadow.shadowOffset = NSMakeSize(0, -1);
-	[shadow set];
-	path.lineWidth = 3.2; // a 1.6 pt white rim outside the fill
-	[NSColor.whiteColor setStroke];
-	[path stroke];
-	[NSGraphicsContext restoreGraphicsState];
-	[accent setFill];
-	[path fill];
+	CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+	CGContextSaveGState(c);
+	CGContextTranslateCTM(c, Hotspot, Hotspot);
+	CGContextSetShouldAntialias(c, false);
+	CGFloat ripples[] = {self.r0, self.r1, self.r2};
+	for (int i = 0; i < 3; i++)
+		if (ripples[i] >= 0) Corona(c, ripples[i]);
+	// The first interior pixel stays at the hotspot. CGImage rows run
+	// opposite the flipped view, and the outline extends one point past it.
+	CGContextScaleCTM(c, 1, -1);
+	CGContextSetInterpolationQuality(c, kCGInterpolationNone);
+	int press = (int)round(fmax(0, fmin(1, self.press)) * 4);
+	CGContextDrawImage(c, CGRectMake(-FaceTip, FaceTip - FaceHeight, FaceWidth, FaceHeight), Face(press));
+	CGContextRestoreGState(c);
 }
 @end
 

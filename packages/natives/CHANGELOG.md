@@ -4,6 +4,10 @@
 
 ## [19.8.3] - 2026-12-19
 
+### Changed
+
+- On macOS, Windows and X11, the agent cursor now fills toward its tip while pressed or dragging and flashes a dotted ring on click.
+
 ### Fixed
 
 - Fixed repeated macOS alerts about the native module failing to open when the Chrome extension was the first to launch `omp` after an update ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria)).
