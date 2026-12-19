@@ -545,9 +545,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			);
 			// A result that lands while the daemon is still being reached ends the wait without it (#16303).
 			const reportAbort = new AbortController();
-			const settled = manager
-				? [nextReport(() => waitableJobs(manager, senderId, caller), reportAbort.signal)]
-				: [];
+			const settled = manager ? [nextReport(() => waitableJobs(manager, senderId, caller), reportAbort.signal)] : [];
 			try {
 				await awaitRefresh(Promise.race([refresh, ...settled]));
 			} finally {
