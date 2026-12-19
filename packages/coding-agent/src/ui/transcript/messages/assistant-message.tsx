@@ -120,7 +120,7 @@ export interface AssistantMessageModel {
 	/** Keep finished thinking expanded. */
 	readonly expandThinking?: Reactive<boolean>;
 	/** Elide fenced code in thinking. */
-	readonly proseOnlyThinking?: boolean;
+	proseOnlyThinking?: boolean;
 	/** Assistant and tool-result images (default true). */
 	readonly showImages?: Reactive<boolean>;
 	/** Lift accepted SVG code fences out of assistant Markdown. */
