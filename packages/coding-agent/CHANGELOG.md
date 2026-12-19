@@ -9,6 +9,7 @@
 ### Changed
 
 - The subagent tray and the Tape list running and queued agents newest first; rows still never move as agents work.
+- Subagents never think harder than the agent that spawned them: the parent's current thinking level (its resolved level under `auto`) caps the child's `auto` turns, agent-definition and `:level` selections, `effort` hints and later effort changes, also after a revive; a parent thinking `off` spawns subagents with thinking off. A subagent model whose lowest effort is above the parent's runs at that lowest effort.
 
 ### Fixed
 

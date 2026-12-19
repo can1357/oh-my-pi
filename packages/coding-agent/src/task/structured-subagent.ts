@@ -838,6 +838,7 @@ function buildExecutorOptions(
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === policy.taggedModel,
 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
+		parentThinkingLevel: session.getThinkingLevel?.(),
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
 		...(policy.schema.source === "none"
