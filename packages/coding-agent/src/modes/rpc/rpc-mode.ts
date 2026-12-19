@@ -68,6 +68,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
@@ -3187,6 +3188,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "handoff": {
+				if (command.local) {
+					if (command.customInstructions)
+						return error(id, "handoff", "Local handoff does not take custom instructions");
+					const manager = session.sessionManager;
+					const savedPath = await saveLocalHandoff(manager.getBranchView(), manager.getCwd(), manager);
+					return success(id, "handoff", savedPath ? { savedPath } : null);
+				}
 				await session.compact(command.customInstructions, { mode: "handoff" });
 				return success(id, "handoff", {});
 			}

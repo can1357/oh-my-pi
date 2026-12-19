@@ -9096,9 +9096,10 @@ func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) e
 // HandoffCommand holds the parameters of "handoff".
 type HandoffCommand struct {
 	CustomInstructions *string `json:"customInstructions,omitempty"`
+	Local              *bool   `json:"local,omitempty"`
 }
 
-// Handoff sends "handoff": Hand the conversation off to a fresh session; null when no handoff was produced.
+// Handoff sends "handoff": Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.
 func (c Commands) Handoff(ctx context.Context, p HandoffCommand) (*HandoffResult, error) {
 	var out *HandoffResult
 	err := c.call(ctx, "handoff", p, 0, &out)
