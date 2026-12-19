@@ -7,12 +7,13 @@
 //! path keeps that pair atomic so serialized rows occupy exactly one terminal
 //! column per cell.
 
-use std::{collections::BTreeMap, fmt, rc::Rc};
+use std::{collections::HashMap, fmt, rc::Rc};
 
 use super::{
 	ansi::{CharRole, ColorMode, RoleCell, Theme, colorize_line},
 	text::{LABEL_SPACE, WIDE_PAD, char_width, display_width, grapheme_width, split_lines},
 };
+use crate::utils::Fx;
 
 /// Character-level coordinate on the text canvas. Signed so intermediate
 /// layout math can dip below zero without wrapping; out-of-range reads yield
@@ -95,14 +96,17 @@ impl Cell {
 		}
 	}
 
+	/// These read the one byte that encodes the code point, so they decode
+	/// nothing.
 	#[inline]
-	pub fn is_space(&self) -> bool {
-		*self == ' '
+	pub const fn is_space(&self) -> bool {
+		matches!(self, Self::Char { buf: [b' ', ..], len: 1 })
 	}
 
 	#[inline]
-	pub fn is_wide_pad(&self) -> bool {
-		*self == WIDE_PAD
+	pub const fn is_wide_pad(&self) -> bool {
+		const PAD: u8 = WIDE_PAD as u8;
+		matches!(self, Self::Char { buf: [PAD, ..], len: 1 })
 	}
 
 	/// Display width in terminal columns (1 or 2).
@@ -408,9 +412,9 @@ fn draw_text_on(surface: &mut impl CellSurface, start: DrawingCoord, text: &str,
 pub struct Layer {
 	width:  i32,
 	height: i32,
-	/// Keyed `(x, y)`: iteration is column-major, the order
-	/// [`Canvas::merge`] visits cells in.
-	cells:  BTreeMap<(i32, i32), Cell>,
+	/// Duplicate writes replace the previous value. Only compositing needs
+	/// order.
+	cells:  HashMap<(i32, i32), Cell, Fx>,
 	/// What absent cells read as.
 	blank:  Cell,
 }
@@ -421,9 +425,17 @@ impl Layer {
 		Self {
 			width:  canvas.width,
 			height: canvas.height,
-			cells:  BTreeMap::new(),
+			cells:  HashMap::with_hasher(Fx::new()),
 			blank:  Cell::SPACE,
 		}
+	}
+
+	/// Pre-size for about `n` writes, capped at the layer's extent; `n` is only
+	/// a hint.
+	pub(super) fn reserve(&mut self, n: usize) {
+		self
+			.cells
+			.reserve(n.min(self.width as usize * self.height as usize));
 	}
 
 	/// Write a cell; writes outside the layer's extent are dropped.
@@ -440,6 +452,13 @@ impl Layer {
 
 	/// The written cells, in column-major order.
 	pub fn cells(&self) -> impl Iterator<Item = (i32, i32, &Cell)> {
+		let mut cells: Vec<_> = self.cells.iter().collect();
+		cells.sort_unstable_by_key(|entry| *entry.0);
+		cells.into_iter().map(|(&(x, y), cell)| (x, y, cell))
+	}
+
+	/// The written cells in unspecified order for order-independent reductions.
+	pub(super) fn unordered_cells(&self) -> impl Iterator<Item = (i32, i32, &Cell)> {
 		self.cells.iter().map(|(&(x, y), cell)| (x, y, cell))
 	}
 }
@@ -506,7 +525,7 @@ impl Canvas {
 			.fold(self.height, |height, layer| height.max(layer.height));
 		self.ensure_size(width, height);
 		for layer in layers {
-			for (&(x, y), cell) in &layer.cells {
+			for (x, y, cell) in layer.cells() {
 				if cell.is_space() || cell.is_wide_pad() {
 					continue;
 				}

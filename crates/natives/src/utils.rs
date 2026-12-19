@@ -39,7 +39,7 @@ pub const fn clamp_u32(value: u64) -> u32 {
 /// Firefox/rustc Fx hash: multiplicative word-at-a-time mixing, for hot maps
 /// with short trusted keys where `SipHash` dominates the cost.
 #[derive(Default)]
-pub(crate) struct FxHasher(u64);
+pub struct FxHasher(u64);
 
 impl Hasher for FxHasher {
 	#[inline]
@@ -66,4 +66,4 @@ impl Hasher for FxHasher {
 	}
 }
 
-pub(crate) type Fx = BuildHasherDefault<FxHasher>;
+pub type Fx = BuildHasherDefault<FxHasher>;
