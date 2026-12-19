@@ -8,7 +8,7 @@
 //! writing: a child writes it, and no fork of this process can inherit a
 //! descriptor that was never here.
 
-use std::{cell::Cell, path::Path, process::Command};
+use std::{cell::Cell, os::unix::fs::PermissionsExt as _, path::Path, process::Command};
 
 thread_local! {
 	/// Make [`write`] fork a child in the middle of its write, as a fork by
@@ -20,10 +20,13 @@ thread_local! {
 	pub(crate) static LINGERING: Cell<Option<libc::pid_t>> = const { Cell::new(None) };
 }
 
-/// Writes `text` to `path`, mode 0755, through a child `sh`.
+/// Writes `text` to `path` through a child `/bin/sh`, then gives the file
+/// mode 0755 by its path. The shell's `printf` is a builtin and the mode is
+/// set here with chmod(2), which opens nothing, so the write needs no
+/// program from `PATH`.
 pub(crate) fn write(path: &Path, text: &str) {
 	let mut writer = Command::new("/bin/sh")
-		.args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
 		.arg(path)
 		.arg(text)
 		.spawn()
@@ -31,6 +34,8 @@ pub(crate) fn write(path: &Path, text: &str) {
 	linger();
 	let status = writer.wait().unwrap();
 	assert!(status.success(), "writing {}: {status}", path.display());
+	std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+		.unwrap_or_else(|error| panic!("making {} executable: {error}", path.display()));
 }
 
 /// With [`LINGER`] set on this thread, forks the child it asks for. A child
