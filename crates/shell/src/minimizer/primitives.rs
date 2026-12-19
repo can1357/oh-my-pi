@@ -1,6 +1,6 @@
 //! Reusable text transforms shared by minimizer filters.
 
-use std::{collections::BTreeMap, fmt::NumBuffer};
+use std::{borrow::Cow, collections::BTreeMap, fmt::NumBuffer};
 
 use xutf::{LineEnds, Text};
 
@@ -344,12 +344,12 @@ pub fn compact_listing(input: &str, max_lines: usize) -> String {
 /// `max_chars == 0` is treated as "drop the line"; no marker is emitted in
 /// that case since the caller asked for an empty result.
 #[must_use]
-pub fn truncate_line(line: &str, max_chars: usize) -> String {
+pub fn truncate_line(line: &str, max_chars: usize) -> Cow<'_, str> {
 	if max_chars == 0 {
-		return String::new();
+		return Cow::Borrowed("");
 	}
 	if line.len() <= max_chars {
-		return line.to_owned();
+		return Cow::Borrowed(line);
 	}
 	let end = if line.len() < 64 {
 		line
@@ -359,18 +359,19 @@ pub fn truncate_line(line: &str, max_chars: usize) -> String {
 	} else {
 		line.unit_offset::<u32>(max_chars)
 	};
-	let mut out = line[..end].to_owned();
 	let dropped = if line.len() < 64 {
 		line[end..].chars().count()
 	} else {
 		line[end..].transcoded_len::<u32>()
 	};
-	if dropped > 0 {
-		use std::fmt::Write as _;
-		// 5–6 bytes typical; this avoids pulling `itoa` for a marker tally.
-		let _ = write!(out, "…[+{dropped}]");
+	if dropped == 0 {
+		return Cow::Borrowed(line);
 	}
-	out
+	use std::fmt::Write as _;
+	let mut out = line[..end].to_owned();
+	// 5–6 bytes typical; this avoids pulling `itoa` for a marker tally.
+	let _ = write!(out, "…[+{dropped}]");
+	Cow::Owned(out)
 }
 
 /// Keep only the first `head` lines; append a summary marker when truncated.

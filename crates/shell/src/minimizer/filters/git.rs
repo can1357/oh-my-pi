@@ -1316,7 +1316,9 @@ fn push_diff_line(hunk: &mut Option<DiffHunk>, line: &str) {
 	let Some(hunk) = hunk.as_mut() else {
 		return;
 	};
-	hunk.lines.push(primitives::truncate_line(line, 160));
+	hunk
+		.lines
+		.push(primitives::truncate_line(line, 160).into_owned());
 }
 
 fn diff_bar(added: usize, removed: usize) -> String {
@@ -1544,7 +1546,7 @@ fn condense_diff_stat(input: &str) -> String {
 			continue;
 		}
 		if trimmed.contains('|') {
-			entries.push(primitives::truncate_line(trimmed, 140));
+			entries.push(primitives::truncate_line(trimmed, 140).into_owned());
 		}
 	}
 

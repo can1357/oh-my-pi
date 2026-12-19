@@ -1081,7 +1081,7 @@ fn render_source_declaration(trimmed: &str) -> String {
 		out.push_str(" { ... }");
 		return out;
 	}
-	line
+	line.into_owned()
 }
 
 /// Aggressive source-outline body stripping for brace-based and indent-based
