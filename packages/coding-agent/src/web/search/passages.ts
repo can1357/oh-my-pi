@@ -41,7 +41,7 @@ export interface SnippetRankingCall {
  * A snippet's passages: its lines with whitespace collapsed, a line longer than {@link PASSAGE_CHARS} broken at its
  * last space past half of that, and neighbouring short lines (table rows, list items) joined while they fit.
  */
-export function snippetPassages(snippet: string): string[] {
+function snippetPassages(snippet: string): string[] {
 	const passages: string[] = [];
 	for (const raw of snippet.split("\n")) {
 		let line = raw.replace(/\s+/g, " ").trim();
@@ -131,7 +131,9 @@ export async function rankSnippets(
 			buildCallContext([], toolCallId, source, session.getToolCallIntent?.(toolCallId));
 		const ctx = called.intent.trim() ? called : { ...called, intent: String(args.query) };
 		const scored = coins.scoreFree ? null : await scorer.score(items, ctx, signal);
-		const scores = scored ?? lexicalScores(items, `${params.query} ${called.intent}`);
+		// The client reports a cancelled request as a transport failure: a cancelled call is not a fallback.
+		throwIfAborted(signal);
+		const scores = scored ?? lexicalScores(items, `${String(args.query)} ${called.intent}`);
 		let at = 0;
 		const excerpts = passages.map(list => {
 			if (list.length === 0) return undefined;
