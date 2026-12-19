@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Fixed an explicitly advertised `persistent` reasoning effort being dropped during model resolution and thinking-probe narrowing, so endpoints that list it keep `/effort persistent` ([#22849](https://github.com/can1357/oh-my-pi/pull/22849) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
@@ -70,7 +72,6 @@
 ### Added
 
 - Added support for Xiaomi MiMo text-to-speech (`mimo-v2.5-tts`) through the `xiaomi-tts` speech API ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
-- Fixed an explicitly advertised `persistent` reasoning effort being dropped during model resolution and thinking-probe narrowing, so endpoints that list it keep `/effort persistent` ([#22849](https://github.com/can1357/oh-my-pi/pull/22849) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
 
 ## [19.7.0] - 2026-12-15
 
