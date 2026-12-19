@@ -13,6 +13,7 @@
 - In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
 - `/restart`, and Tern restoring a session, no longer rerun the last turn with "Previous OMP process exited before completing the turn." when the last thing you did was a `!` or `$` command such as `!omp update`.
 - `-p --wait-async` no longer ends the run and cancels a backgrounded eval cell that is waiting with `wait()` on a subagent it started; a `wait` called from inside an eval cell or bash command no longer waits on that cell or command itself.
+- `worktree add` now checks Windows volume block-clone support up front before creating destination directories, stays silent on expected unsupported-filesystem fallbacks in `auto` mode and under `-q` / `--quiet`, and updates the `block-clone` setting description to `ReFS / Dev Drive` ([#22373](https://github.com/can1357/oh-my-pi/issues/22373), [#23492](https://github.com/can1357/oh-my-pi/pull/23492) by [@baisiqi6](https://github.com/baisiqi6)).
 
 ## [19.8.4] - 2026-12-19
 
