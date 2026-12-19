@@ -8267,8 +8267,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * A forced head-fold event: every model's head may fold at its next use, and the current one
 	 * re-renders now, even while the cache is warm. For {@link foldHead}, memory clear, mental-model reload,
-	 * compaction, account failover and `security.enabled`; plan/vibe mode changes bump the sequence
-	 * directly and fold at the next reconcile.
+	 * compaction, account failover and `security.enabled`; plan/vibe mode changes and mode-switch tool
+	 * activations (`setActiveToolsByName`) bump the sequence directly and fold at the next reconcile.
 	 */
 	async forceHeadFold(): Promise<void> {
 		this.#forceHeadEvent();
@@ -9821,8 +9821,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return refresh;
 	}
 
-	/** Selects enabled tools, ignoring names absent from the registry. */
-	setActiveToolsByName(toolNames: string[]): Promise<void> {
+	/**
+	 * Selects enabled tools, ignoring names absent from the registry. `modeSwitch` marks a mode change
+	 * (goal mode, the `/guided-goal` interview) whose tools the next request must declare: like entering
+	 * plan or vibe mode it is a forced event, so the head folds even while the prompt cache is warm.
+	 */
+	setActiveToolsByName(toolNames: string[], options?: { modeSwitch?: boolean }): Promise<void> {
+		if (options?.modeSwitch) this.#forceHeadEvent();
 		return this.#tools.setActiveToolsByName(toolNames);
 	}
 

@@ -1143,6 +1143,36 @@
    }
   },
   {
+   "name": "blank rows ending a replacement past its Find's are spacing",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\nfn c() {}\n",
+    "b.toml": "[old]\nkey = 1\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a2() {}\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n\n\n@@:open b.toml\n@@:find\n[old]\n@@:rep\n[new]\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a2() {}\nfn b() {}\nfn c2() {}\n",
+     "b.toml": "[new]\nkey = 1\n"
+    }
+   }
+  },
+  {
+   "name": "blank rows ending a replacement stay when they are all it changes or holds",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\nold();\nfn c() {}\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a() {}\n\n@@:find\nold();\n@@:rep\n\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a() {}\n\nfn b() {}\n\nfn c2() {}\n"
+    }
+   }
+  },
+  {
    "name": "a range's last line may be the tail of a file line it occurs in once",
    "files": {
     "r.md": "### 2e. old\n\ntext\n\n### 2f. heading here\n\nsome text that ends for words other than \"more\".\n\n### 2g. next\n"
