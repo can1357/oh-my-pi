@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { fetchOpenAICompatibleModels } from "@oh-my-pi/pi-catalog/discovery/openai-compatible";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { clampThinkingLevelForModel, withoutUnverifiedThinking } from "@oh-my-pi/pi-catalog/model-thinking";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -353,18 +354,26 @@ describe("persisted thinking controls", () => {
 
 	it("distinguishes native reasoning without a dial from verified nonreasoning", () => {
 		const model = buildModel(spec());
-		for (const observed of [false, true]) {
-			const learned = capability({
-				format: "none",
-				efforts: [],
-				observed,
-				attempts: [{ format: "none", accepted: true, observed }],
-			});
-			writeThinkingCapability(model, { enable: learned }, dbPath);
-			const resolved = withThinkingCapability(model, dbPath);
-			expect(resolved.reasoning).toBe(observed);
-			expect(resolved.thinking).toBeUndefined();
+		{
+			// Without a held connection every write and read opens, initializes and closes the file, syncing on close:
+			// six such cycles can outlast the 5 s case bound on a loaded machine.
+			using _connection = retainModelCacheConnection(dbPath);
+			for (const observed of [false, true]) {
+				const learned = capability({
+					format: "none",
+					efforts: [],
+					observed,
+					attempts: [{ format: "none", accepted: true, observed }],
+				});
+				writeThinkingCapability(model, { enable: learned }, dbPath);
+				const resolved = withThinkingCapability(model, dbPath);
+				expect(resolved.reasoning).toBe(observed);
+				expect(resolved.thinking).toBeUndefined();
+			}
 		}
+		const reopened = withThinkingCapability(model, dbPath);
+		expect(reopened.reasoning).toBe(true);
+		expect(reopened.thinking).toBeUndefined();
 	});
 
 	it("expires successful controls after 30 days, no-dial results after one day, and partial results after 30 minutes", () => {
