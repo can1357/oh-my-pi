@@ -5474,6 +5474,26 @@
 			],
 			"description": "Full accumulated draft preview; replaces the previous preview for this capture."
 		},
+		"DictationLevelsEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "dictation_levels"
+				},
+				"captureId": {
+					"type": "string"
+				},
+				"level": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"type",
+				"captureId",
+				"level"
+			],
+			"description": "Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."
+		},
 		"DictationEndEvent": {
 			"type": "object",
 			"properties": {
@@ -6674,6 +6694,9 @@
 				},
 				{
 					"$ref": "#/$defs/DictationTranscriptEvent"
+				},
+				{
+					"$ref": "#/$defs/DictationLevelsEvent"
 				},
 				{
 					"$ref": "#/$defs/DictationEndEvent"

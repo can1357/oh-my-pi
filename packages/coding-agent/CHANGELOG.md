@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC dictation sends `dictation_levels` frames with the microphone level of the capture while it records, at most every 100 ms, so clients can show that the microphone hears the user
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
