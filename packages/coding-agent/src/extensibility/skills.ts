@@ -251,6 +251,8 @@ function resolveCollision(
 }
 
 let activeSkills: readonly Skill[] = [];
+/** Who published {@link activeSkills}: a session's token, or undefined when no session named itself. */
+let activeSkillsPublisher: object | undefined;
 
 /**
  * Process-global snapshot of skills the active session loaded.
@@ -260,14 +262,21 @@ export function getActiveSkills(): readonly Skill[] {
 	return activeSkills;
 }
 
-/** Replace the active skill snapshot. Called once per top-level session. */
-export function setActiveSkills(value: readonly Skill[]): void {
+/** Who published the active skill snapshot ({@link setActiveSkills}); undefined when the publisher named none. */
+export function getActiveSkillsPublisher(): object | undefined {
+	return activeSkillsPublisher;
+}
+
+/** Replace the active skill snapshot. `publisher` identifies the session that publishes it, if any. */
+export function setActiveSkills(value: readonly Skill[], publisher?: object): void {
 	activeSkills = value;
+	activeSkillsPublisher = publisher;
 }
 
 /** Reset the active skill snapshot. Test-only. */
 export function resetActiveSkillsForTests(): void {
 	activeSkills = [];
+	activeSkillsPublisher = undefined;
 }
 
 /**
