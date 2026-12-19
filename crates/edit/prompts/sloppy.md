@@ -1,6 +1,6 @@
 Start with `@@:open path`. Put one or more operations under it; repeat the file header to edit another file in the same call. Use text from a read or the user's quote. Every hunk matches the original file, not the result of earlier hunks. Keep hunks disjoint; combine overlapping changes in one hunk or send separate calls.
 
-`@@:find` takes literal old lines, then `@@:rep` takes literal new lines. Keep indentation; include distinctive surrounding lines on both sides when needed. `@@:rep` edits one unambiguous match; `@@:repn` edits every match, matching whole words for a bare identifier. A replacement header with no body rows deletes; a blank body row replaces with a blank line.
+`@@:find` takes literal old lines, then `@@:rep` takes literal new lines. Keep indentation; include distinctive surrounding lines on both sides when needed. `@@:rep` edits one unambiguous match; `@@:repn` edits every match, matching whole words for a bare identifier. A replacement header with no body rows deletes; a blank body row replaces with a blank line. Blank rows after new text are spacing: to end a replacement with a blank line, extend both sides through the next line.
 
 ```text
 @@:open queue.ts

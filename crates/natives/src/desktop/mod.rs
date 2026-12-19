@@ -2429,11 +2429,10 @@ impl Worker {
 					.iter()
 					.map(|(x, y)| frame.map_point(*x, *y, current.as_ref()))
 					.collect::<CoreResult<Vec<_>>>()?;
-				if let Some((&first, rest)) = mapped.split_first() {
+				if let Some(&first) = mapped.first() {
 					self.cursor.lead(first, token);
-					self.cursor.follow(rest);
 				}
-				let _pressed = self.cursor.press();
+				let end = mapped.last().copied();
 				let event = PointerEvent::Drag {
 					path:      mapped,
 					button:    options.button,
@@ -2442,17 +2441,22 @@ impl Worker {
 				};
 				let mode = options.mode();
 				self.sending = true;
-				let backend = self.backend()?;
+				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				// The selection comes first: it reads the front app before any
 				// probe of the target, so a target the user brings forward while
 				// the menu preflight's probes block is not taken as their front
 				// app. A press on text opens no menu; any other drag still meets
 				// the preflight before it is posted.
 				if let Some(selection) = backend.drag_selection(target, &event, mode, token)? {
+					if let Some(end) = end {
+						self.cursor.track(end);
+					}
 					return Ok(Response::TextSelection(selection));
 				}
 				refuse_menu_press(backend.as_mut(), options.refuse_menu, mode, target, &event)?;
-				backend.pointer(target, event, &frame, mode, token)?;
+				self
+					.cursor
+					.around_pointer(token, || backend.pointer(target, event, &frame, mode, token))?;
 				Ok(Response::Dragged {
 					note:         control::take_drag_note(),
 					focus_return: control::take_focus_return(),
@@ -2630,7 +2634,7 @@ impl Worker {
 				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				self
 					.cursor
-					.around_element_click(token, || backend.element_click(&h, &click, token))
+					.around_pointer(token, || backend.element_click(&h, &click, token))
 					.map_err(|error| {
 						if error.message == backend::NO_CLICKABLE_BOUNDS {
 							DesktopError::ax_failed(format!("{reference} has no clickable bounds"))
@@ -4460,14 +4464,27 @@ mod capture_tests {
 		fn pointer(
 			&mut self,
 			target: &Target,
-			_: PointerEvent,
+			event: PointerEvent,
 			_: &FrameGeometry,
 			mode: DeliveryMode,
 			_: &OperationToken,
 		) -> CoreResult<()> {
 			self.clicks.lock().push(target.key().to_string());
 			self.modes.lock().push(mode);
-			self.pointer_error.lock().clone().map_or(Ok(()), Err)
+			let error = self.pointer_error.lock().clone();
+			if let PointerEvent::Drag { path, .. } = event {
+				let mut points = path.into_iter();
+				if error.is_some() {
+					points.next_back(); // Fail before the final move.
+				}
+				if let Some(first) = points.next() {
+					let held = cursor::begin_drag(first);
+					for at in points {
+						held.dragged(at);
+					}
+				}
+			}
+			error.map_or(Ok(()), Err)
 		}
 
 		fn drag_selection(
@@ -7185,6 +7202,35 @@ mod capture_tests {
 		let error = worker.execute(&typed, &source.token()).err().unwrap();
 		assert_eq!(error.code, ErrorCode::UserIntervened);
 		assert!(error.message.contains("still using"), "{}", error.message);
+	}
+
+	#[test]
+	fn an_interrupted_drag_leaves_the_agent_cursor_at_the_last_move_sent() {
+		let backend = FakeWaylandBackend::new();
+		*backend.pointer_error.lock() = Some(DesktopError::input_failed("last move failed"));
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		worker
+			.process(&capture_request(target.clone()), &token)
+			.unwrap();
+		let (cursor, shown) = cursor::recording();
+		worker.cursor = cursor;
+		let request = Request::Drag {
+			target,
+			path: vec![(4.0, 10.0), (20.0, 10.0), (30.0, 10.0)],
+			options: ParsedPointerOptions::parse(None).unwrap(),
+			reply: flume::unbounded().0,
+		};
+		let Err(error) = worker.process(&request, &token) else {
+			panic!("the last move failed");
+		};
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		// Pulse in place through the restored session cursor. Dropping it joins
+		// the renderer.
+		worker.cursor.click(1);
+		drop(worker);
+		assert_eq!(shown.lock().last(), Some(&((20.0, 10.0), true)));
 	}
 
 	#[test]

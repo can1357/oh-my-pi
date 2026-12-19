@@ -8,7 +8,8 @@ import {
 	BTW_INJECTED_LABEL,
 	type BtwInjectState,
 } from "../../../modes/view-model/overlays/btw-inject";
-import { type BtwInjectParts, formatBtwInjectText, splitBtwInject } from "../../../session/btw-history-model";
+import { formatBtwInjectText } from "../../../session/btw-history-model";
+import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
 import "../../styles/panels/btw";
 
 /** Markdown of answer text as shown: controls stripped, tabs expanded, trimmed. */

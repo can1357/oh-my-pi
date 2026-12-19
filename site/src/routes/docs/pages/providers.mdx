@@ -144,6 +144,7 @@ omp saves a pasted key without a test request, so a mistyped key surfaces on the
 - `/login antigravity-cli` first shows a notice about Google's guidance for third-party agents. Accept it, sign in with Google, and paste the code or callback URL.
 - omp downloads `agy` from Google and keeps it current; set `PI_AGY_PATH` to use your own binary. `nc` (netcat) must be on `PATH`.
 - omp keeps its own `agy` login, separate from the one your Antigravity install uses.
+- omp keeps each session's `agy` conversation on disk, so a restart or a switch to another signed-in account picks it up where it left off. Once a day, omp deletes conversations idle for 14 days; resuming an older session replays its transcript instead. Set `providers.antigravity-cli.conversationSweep: false` in your config file to keep them. After an `agy` update, omp also deletes downloaded releases older than the previous one.
 
 ### Vertex AI
 
@@ -345,7 +346,7 @@ Run `omp models` after signing in for the live roster on your machine. Every bui
 | Category | Provider IDs | Typical setup |
 |---|---|---|
 | Major APIs | `anthropic`, `openai`, `google`, `deepseek`, `groq`, `mistral`, `openrouter`, `xai` | API key; `anthropic`, `google`, `mistral`, `openrouter`, `deepseek`, and `xai` also have `/login` flows |
-| Subscriptions and OAuth | `openai-codex`, `google-ai-ultra`, `antigravity-cli`, `github-copilot`, `cursor`, `kiro`, `devin`, `factory-droid`, `cline-pass`, `commandcode`, `firepass`, `kimi-code-global`, `kimi-code`, `muse-code`, `ollama-cloud`, `qwen-portal`, `xai-oauth` | `/login <provider>` (several also accept API keys; see caveats below) |
+| Subscriptions and OAuth | `openai-codex`, `google-ai-ultra`, `antigravity-cli`, `github-copilot`, `cursor`, `kiro`, `devin`, `cline-pass`, `commandcode`, `firepass`, `kimi-code-global`, `kimi-code`, `muse-code`, `ollama-cloud`, `qwen-portal`, `xai-oauth` | `/login <provider>` (several also accept API keys; see caveats below) |
 | Coding and token plans | `aiand`, `alibaba-coding-plan`, `alibaba-token-plan`, `minimax-code`, `minimax-code-cn`, `umans`, `xiaomi`, `xiaomi-token-plan-ams`, `xiaomi-token-plan-cn`, `xiaomi-token-plan-sgp`, `zai`, `zhipu-coding-plan` | `/login <provider>` or the plan's environment variable |
 | Git-hosted assistants | `gitlab-duo`, `gitlab-duo-agent` | `/login <provider>` or `GITLAB_TOKEN` |
 | Hosted inference APIs | `abliteration`, `aimlapi`, `arkanecloud`, `baseten`, `cerebras`, `charm-hyper`, `chutes`, `coralbricks`, `coreweave`, `deepinfra`, `fireworks`, `gmi-cloud`, `helmcode`, `huggingface`, `inception`, `meta`, `minimax`, `modal`, `modular`, `moonshot`, `nanogpt`, `novita`, `nvidia`, `otari`, `qianfan`, `refuseless`, `sakana`, `sambanova`, `scaleway`, `siliconflow`, `siliconflow-cn`, `singularityapi-dev`, `singularityapi-tech`, `snowflake`, `stepfun`, `synthetic`, `together`, `venice`, `verda`, `wafer-serverless`, `yolo-auto` | Provider API key; most also support guided `/login <provider>` |
@@ -372,7 +373,6 @@ Exact environment-variable names for every provider are listed in [Environment v
 | Amazon Bedrock | `amazon-bedrock` uses the AWS credential chain and region (or `AWS_BEARER_TOKEN_BEDROCK`). `bedrock-mantle` is a separate route accepting `AWS_BEARER_TOKEN_BEDROCK` or SigV4 credentials. |
 | Snowflake | `/login snowflake` uses browser OAuth with your account identifier. For environment auth, set both `SNOWFLAKE_PAT` and `SNOWFLAKE_ACCOUNT`. |
 | Cloudflare | `cloudflare-ai-gateway` requires gateway token, `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_GATEWAY_ID` (`/login cloudflare-ai-gateway` stores all three). `cloudflare-workers-ai` serves Clef `judge` models and requires `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`. |
-| Factory Droid | Device-code sign-in only (`/login factory-droid`); no environment API key. |
 | ClinePass & Command Code | `/login cline-pass` (`CLINE_API_KEY`) discovers free and subscription models and reports quota windows in `/usage`. `/login commandcode` (`COMMAND_CODE_API_KEY`) routes Claude, GPT, and other models to their matching wire endpoints automatically. |
 | Local engines | Automatic discovery is skipped if the same provider ID is configured in `models.yml` or listed in `disabledProviders`. `apple/on-device` is never auto-selected because its context window is smaller than the full default prompt. |
 

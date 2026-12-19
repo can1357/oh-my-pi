@@ -43,7 +43,7 @@ function mockSession(messages: AssistantMessage[], settledAs?: AssistantMessage)
 		disableStopTimeTodoReminders: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
-		setTextOutputCommitted: () => {},
+		setTextOutput: () => {},
 		waitForAdvisorCatchup: async () => true,
 		waitForIdle: async () => {
 			await Promise.resolve();

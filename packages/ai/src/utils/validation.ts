@@ -826,7 +826,7 @@ function normalizeOptionalNullsForSchema(
 	let nextValue = value as Record<string, unknown>;
 
 	for (const [key, propertySchema] of Object.entries(properties)) {
-		if (!(key in nextValue)) continue;
+		if (!Object.hasOwn(nextValue, key)) continue;
 		const currentValue = nextValue[key];
 		const isNullish =
 			currentValue === null ||

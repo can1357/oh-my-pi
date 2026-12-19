@@ -47,6 +47,8 @@ export type UiEvent =
 	| { readonly type: "undo"; readonly key: string }
 	/** Submit `text` as one prompt through the composer's ordinary submission path. */
 	| { readonly type: "send"; readonly key: string; readonly text: string }
+	/** A key listed in `editor`/`input` node `key`'s `hold` prop (`held`, its name as listed) became held (`on`) or was let go. */
+	| { readonly type: "hold"; readonly key: string; readonly held: string; readonly on: boolean }
 	/** The user moved into `editor`/`input`/`prefs` node `key`: move keyboard focus there or ignore it. */
 	| { readonly type: "focus"; readonly key: string }
 	/** The user edited a `doc` in place: `text` is its full new source. */

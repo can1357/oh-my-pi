@@ -40,6 +40,7 @@ log = "0.4"
 memchr = "2.8.3"
 omp-vcs.workspace = true
 parking_lot.workspace = true
+hayro.workspace = true
 pdf-inspector.workspace = true
 phf.workspace = true
 flume.workspace = true

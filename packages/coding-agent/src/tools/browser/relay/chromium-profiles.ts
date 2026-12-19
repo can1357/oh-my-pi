@@ -376,35 +376,31 @@ export function browserRunsWith(browser: ChromiumBrowser, flag: string): boolean
 	return chromiumProcesses(browser.executable, browser.linuxExe).some(({ command }) => command.includes(flag));
 }
 
-/** How {@link stopBrowser} treats a browser that is slow to quit. */
-export interface StopBrowserOptions {
-	/** Grace period for the graceful quit (default 15s). */
-	timeoutMs?: number;
-	/** Kill the browser once the grace period ends (default); `false` throws instead and leaves it running. */
-	force?: boolean;
+/** How long {@link stopBrowser} waits for a graceful quit before killing the browser. */
+const QUIT_GRACE_MS = 15_000;
+/** How long {@link stopBrowser} waits for killed processes to disappear, so a restart does not hand off to them. */
+const KILL_GRACE_MS = 2_000;
+
+/** Waits up to `ms` for every process of `browser` to exit; returns whether they all did. */
+async function browserExited(browser: ChromiumBrowser, ms: number): Promise<boolean> {
+	const deadline = Date.now() + ms;
+	for (;;) {
+		if (chromiumProcesses(browser.executable, browser.linuxExe).length === 0) return true;
+		if (Date.now() >= deadline) return false;
+		await Bun.sleep(150);
+	}
 }
 
 /**
- * Gracefully stops every instance of `browser`, forcing it after `timeoutMs`. Chrome rewrites preference files from
- * memory, so a profile must not be edited while its browser runs. Returns whether the browser was running.
- *
- * @throws When `force` is `false` and the browser is still running after `timeoutMs`, e.g. held by a "Leave site?"
- * dialog.
+ * Stops every instance of `browser`: quits it the way its own Exit does, then kills whatever still runs after
+ * {@link QUIT_GRACE_MS}, e.g. a browser held open by a "Leave site?" dialog; its session survives for
+ * `--restore-last-session`. Chrome rewrites preference files from memory, so a profile must not be edited while its
+ * browser runs. Returns whether the browser was running.
  */
-export async function stopBrowser(
-	browser: ChromiumBrowser,
-	{ timeoutMs = 15_000, force = true }: StopBrowserOptions = {},
-): Promise<boolean> {
+export async function stopBrowser(browser: ChromiumBrowser): Promise<boolean> {
 	if (chromiumProcesses(browser.executable, browser.linuxExe).length === 0) return false;
 	chromiumExit(browser.executable, browser.linuxExe);
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		if (chromiumProcesses(browser.executable, browser.linuxExe).length === 0) return true;
-		await Bun.sleep(150);
-	}
-	if (!force) {
-		throw new Error(`${browser.name} did not quit within ${timeoutMs / 1000}s; close any open dialog and retry`);
-	}
+	if (await browserExited(browser, QUIT_GRACE_MS)) return true;
 	for (const { pid } of chromiumProcesses(browser.executable, browser.linuxExe)) {
 		try {
 			process.kill(pid, "SIGKILL");
@@ -412,6 +408,7 @@ export async function stopBrowser(
 			// Exited since the listing.
 		}
 	}
+	await browserExited(browser, KILL_GRACE_MS);
 	return true;
 }
 

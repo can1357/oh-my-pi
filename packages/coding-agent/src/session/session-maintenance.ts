@@ -1472,6 +1472,7 @@ export class SessionMaintenance {
 	#spotlightClient(): SpotlightClient {
 		return createSpotlightClient(this.#host.settings, {
 			sessionProvider: () => this.#model?.provider,
+			sessionId: () => this.#host.sessionManager.getSessionId(),
 			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
 			timeoutMs: 30_000,
 		});
@@ -1854,7 +1855,7 @@ export class SessionMaintenance {
 					}
 					const cause = result.spotlightFallbackCause ?? "unavailable";
 					throw new Error(
-						`spotlight compaction requires Stencil auth and Spotlight access (${cause}). Run /compact shake instead.`,
+						`spotlight compaction requires spotlight.experiment.enabled, Stencil auth, and Spotlight access (${cause}). Run /compact shake instead.`,
 					);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {

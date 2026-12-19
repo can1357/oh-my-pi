@@ -93,14 +93,15 @@ import {
 	cloudflareWorkersAiModelManagerOptions,
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
-	factoryDroidModelManagerOptions,
 	gitLabDuoWorkflowModelManagerOptions,
 	liquidModelManagerOptions,
 	localModelManagerOptions,
 	naceModelManagerOptions,
+	subqModelManagerOptions,
 	typesafeModelManagerOptions,
 	webModelManagerOptions,
 } from "./special";
+import { stencilModelManagerOptions } from "./stencil";
 
 type ModelManagerFactory = (config: ModelManagerConfig) => ModelManagerOptions<Api>;
 
@@ -128,7 +129,6 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	deepinfra: config => deepinfraModelManagerOptions(config),
 	deepseek: config => deepseekModelManagerOptions(config),
 	devin: config => devinModelManagerOptions(config),
-	"factory-droid": config => factoryDroidModelManagerOptions(config),
 	"cline-pass": config => clinePassModelManagerOptions(config),
 	firepass: config => firepassModelManagerOptions(config),
 	fireworks: config => fireworksModelManagerOptions(config),
@@ -174,7 +174,9 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	"siliconflow-cn": config => siliconflowCnModelManagerOptions(config),
 	"singularityapi-dev": config => singularityApiDevModelManagerOptions(config),
 	"singularityapi-tech": config => singularityApiTechModelManagerOptions(config),
+	stencil: config => stencilModelManagerOptions(config),
 	stepfun: config => stepfunModelManagerOptions(config),
+	subq: config => subqModelManagerOptions(config),
 	synthetic: config => syntheticModelManagerOptions(config),
 	together: config => togetherModelManagerOptions(config),
 	typesafe: config => typesafeModelManagerOptions(config),

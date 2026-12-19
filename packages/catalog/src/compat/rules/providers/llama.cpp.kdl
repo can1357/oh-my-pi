@@ -12,6 +12,8 @@ provider "llama.cpp" {
 	supports-reasoning-effort #false
 	// Replaces the string-only named-tool-choice provider table.
 	supports-named-tool-choice #false
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 
 	class "qwen" {
 		// Responses cannot encode the template's thinking controls.

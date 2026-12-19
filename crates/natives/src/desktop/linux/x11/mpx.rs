@@ -55,7 +55,7 @@ use super::{
 };
 use crate::desktop::{
 	backend::{Modifiers, MouseButton},
-	control,
+	control, cursor,
 	error::{CoreResult, DesktopError},
 	keys::KeyName,
 };
@@ -397,11 +397,16 @@ impl Mpx {
 			this.drain();
 			this.check_target(target, start.0, start.1)?;
 			this.button(detail, true)?;
+			let mut point = (f64::from(start.0), f64::from(start.1));
+			let held = cursor::begin_drag(point);
 			let mut confirmed = this.wait_raw(this.pointer_slave, Raw::ButtonPress(detail), 1)?;
 			control::wait(DRAG_ARM)?;
 			this.drain();
 			for (index, &(dx, dy)) in steps.iter().enumerate() {
 				this.motion(dx, dy)?;
+				point.0 += f64::from(dx);
+				point.1 += f64::from(dy);
+				held.dragged(point);
 				control::sent_gap_wait(DRAG_STEP_DELAY, index + 1 == steps.len())?;
 			}
 			// Every step is out: the end and the release follow even after a

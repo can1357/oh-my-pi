@@ -364,6 +364,8 @@ describe("TodoTool lenient argument shapes", () => {
 	const stale: TodoPhase[] = [{ name: "Old", tasks: [pending("Stale")] }];
 	it.each<[Record<string, unknown>, TodoPhase[], "init" | "append", (string | string[])[][]]>([
 		[{ op: "init", items: ["A", "B"] }, [], "init", [["Tasks", ["A", "B"]]]],
+		// A model JSON-encoded the whole operation into `op` instead of sending its fields.
+		[{ op: '{"op":"append","phase":"Work","items":["Second"]}' }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ op: "init", phase: "Cleanup", items: ["A"] }, [], "init", [["Cleanup", ["A"]]]],
 		// #17346: an empty placeholder list falls back to flat items; a non-empty one wins over them.
 		[{ op: "init", list: [], items: ["A"] }, stale, "init", [["Tasks", ["A"]]]],

@@ -513,10 +513,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		const finish = (): void => {
 			finished = true;
 			cancelIdle?.();
-			cancelDeadline();
+			cancelDeadline?.();
 			resolve();
 		};
-		const cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
+		let cancelDeadline: (() => void) | undefined;
 		const activity = (): void => {
 			if (!flushed || finished || pending > 0) return;
 			cancelIdle?.();
@@ -533,6 +533,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#quiesce();
 		if (fence) this.#port.write(DA1);
 		void flush().then(() => {
+			if (finished) return;
+			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
+			cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
 			flushed = true;
 			activity();
 		}, reject);

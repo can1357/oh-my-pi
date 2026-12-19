@@ -1,6 +1,6 @@
 /**
  * The worker's side of the page overlay (`overlay.js`, a content script injected on demand): relay `overlay` RPCs
- * and `input` pushes, panel activity (edge, tag, favicon, group pill), and the overlay's Stop/Open/Dismiss events.
+ * and `input` pushes, panel activity (edge, tag, group pill), and the overlay's Stop/Open/Dismiss events.
  */
 import type { OverlayAction, OverlayInput } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import type { OverlayCommand, OverlayEvent, PanelEvent, TabActivity } from "../messages";
@@ -113,7 +113,7 @@ export async function unmountAll(): Promise<void> {
 }
 
 /**
- * Show a panel conversation's activity in `tabId` (edge, tag, favicon) and, as the group pill, in the other tabs of
+ * Show a panel conversation's activity in `tabId` (edge and tag) and, as the group pill, in the other tabs of
  * its group. Pages no extension may script (chrome://, the Web Store) show nothing: the overlay is decoration.
  */
 export async function setActivity(tabId: number, activity: TabActivity): Promise<void> {

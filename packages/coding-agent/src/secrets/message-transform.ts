@@ -1,10 +1,12 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { registerMessageCacheInvalidator } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
 	Context,
 	Message,
 	ProviderPayload,
+	ToolResultMessage,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
@@ -476,18 +478,23 @@ export function redactToolResult(
 				: undefined;
 		let detailsValues: readonly string[];
 		let detailsDirty = false;
+		// Live updates and hook results can be mutated in place. Only the
+		// synchronous delivery report above is safe to reuse by identity.
 		if (reused) {
 			detailsValues = reused.values;
 			detailsDirty = reused.dirty;
+			for (const value of detailsValues) sharedRegexSecretValues.add(value);
 		} else {
-			const collected = new SecretValueSet();
+			const collected = sharedRegexSecretValues.size === 0 ? sharedRegexSecretValues : new SecretValueSet();
 			mapToolResultDetails(result.details, text => {
 				if (obfuscator.collectTextForObfuscation(text, collected)) detailsDirty = true;
 				return text;
 			});
 			detailsValues = [...collected];
+			if (collected !== sharedRegexSecretValues) {
+				for (const value of detailsValues) sharedRegexSecretValues.add(value);
+			}
 		}
-		for (const value of detailsValues) sharedRegexSecretValues.add(value);
 		needsRedaction ||= detailsDirty;
 		if (metadata) mapToolResultMetadata(metadata, collect);
 		const learned = (): ToolDetailsRedaction | undefined =>
@@ -559,6 +566,7 @@ function mapToolResultBlock(block: UserContentBlock, transform: (text: string) =
 /** Details are tool-defined data, including dynamic keys (such as filenames). */
 function mapToolResultDetails(value: unknown, transform: (text: string) => string): unknown {
 	if (typeof value === "string") return transform(value);
+	if (value === null || typeof value !== "object") return value;
 	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform));
 	if (value instanceof Headers) {
 		let mapped: Headers | undefined;
@@ -577,6 +585,7 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 		if (!Object.hasOwn(value, key)) continue;
 		const mappedKey = transform(key);
 		const child = value[key];
+		if (mappedKey === key && typeof child !== "string" && (child === null || typeof child !== "object")) continue;
 		const binaryField =
 			(key === "data" && (value.type === "image" || value.type === "audio")) ||
 			(key === "blob" && typeof value.mimeType === "string");
@@ -631,15 +640,16 @@ export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
 	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
 ): C | UserContentBlock[] {
-	let changed = false;
-	const result = content.map((block): UserContentBlock => {
-		if (block.type !== "text") return block;
+	let result: UserContentBlock[] | undefined;
+	for (let index = 0; index < content.length; index++) {
+		const block = content[index];
+		if (block.type !== "text") continue;
 		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
-		if (text === block.text) return block;
-		changed = true;
-		return { ...block, text };
-	});
-	return changed ? result : content;
+		if (text === block.text) continue;
+		result ??= content.slice();
+		result[index] = { ...block, text };
+	}
+	return result ?? content;
 }
 
 /**
@@ -727,6 +737,82 @@ function obfuscateAnthropicCompactionFiles(
 	return { ...payload, filesText, retainedFiles };
 }
 
+/**
+ * Only settled history has the message-cache immutability contract. Remember
+ * results that contributed no regex values and the batch in which their text
+ * was safe to replay. Never store plaintext secrets on another message.
+ */
+const kToolHistoryScan = Symbol("toolHistoryScan");
+interface HistoryToolResult extends ToolResultMessage {
+	[kToolHistoryScan]?: { projection?: object; fixedUnder?: number; texts?: readonly string[] };
+}
+
+registerMessageCacheInvalidator(message => {
+	if (message.role !== "toolResult") return;
+	const result: HistoryToolResult = message;
+	delete result[kToolHistoryScan];
+});
+
+/** SDK callers can also edit a message without going through the history owner. */
+function matchesToolTexts(message: ToolResultMessage, texts: readonly string[]): boolean {
+	let index = 0;
+	for (const block of message.content) {
+		if (block.type === "text" && block.text !== texts[index++]) return false;
+	}
+	return index === texts.length;
+}
+
+function collectToolHistory(obfuscator: SecretObfuscator, message: HistoryToolResult, shared: SecretValueSet): void {
+	const projection = obfuscator.projectionKey;
+	const scan = message[kToolHistoryScan];
+	if (scan?.projection === projection && scan.texts && matchesToolTexts(message, scan.texts)) return;
+	if (scan) {
+		scan.projection = undefined;
+		scan.texts = undefined;
+		scan.fixedUnder = undefined;
+	}
+	let empty = true;
+	for (const block of message.content) {
+		if (block.type !== "text") continue;
+		for (const value of obfuscator.collectRegexSecretValuesForObfuscation(block.text)) {
+			empty = false;
+			shared.add(value);
+		}
+	}
+	if (!empty || projection !== obfuscator.projectionKey) return;
+	if (scan) {
+		scan.projection = projection;
+	} else if (Object.isExtensible(message)) {
+		// Non-enumerable: spreading a message with replaced content must not copy the scan.
+		Object.defineProperty(message, kToolHistoryScan, { value: { projection }, configurable: true });
+	}
+}
+
+function obfuscateToolHistory(
+	obfuscator: SecretObfuscator,
+	message: HistoryToolResult,
+	shared: SecretValueSet,
+): UserContentBlock[] {
+	// A mint earlier in either pass can invalidate a scan from collection.
+	// A later message can also make a previously safe friendly prefix unsafe.
+	const scan = message[kToolHistoryScan];
+	if (scan?.projection !== obfuscator.projectionKey) return obfuscateTextBlocks(obfuscator, message.content, shared);
+	const epoch = obfuscator.sharedEpoch(shared);
+	if (epoch !== undefined && scan.fixedUnder === epoch) return message.content;
+	const content = obfuscateTextBlocks(obfuscator, message.content, shared);
+	if (content === message.content && scan.projection === obfuscator.projectionKey) {
+		if (!scan.texts) {
+			const texts: string[] = [];
+			for (const block of content) {
+				if (block.type === "text") texts.push(block.text);
+			}
+			scan.texts = texts;
+		}
+		scan.fixedUnder = epoch;
+	}
+	return content;
+}
+
 function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages: Message[]): SecretValueSet {
 	const values = new SecretValueSet();
 	const addText = (text: string | undefined): void => {
@@ -765,6 +851,10 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 		const target = message as UserFacingMessage;
 		if (typeof target.content === "string") {
 			addText(target.content);
+			continue;
+		}
+		if (target.role === "toolResult") {
+			collectToolHistory(obfuscator, target, values);
 			continue;
 		}
 		for (const block of target.content) {
@@ -830,7 +920,10 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 			changed = true;
 			return { ...target, content } as Message;
 		}
-		const content = obfuscateTextBlocks(obfuscator, target.content, sharedRegexSecretValues);
+		const content =
+			target.role === "toolResult"
+				? obfuscateToolHistory(obfuscator, target, sharedRegexSecretValues)
+				: obfuscateTextBlocks(obfuscator, target.content, sharedRegexSecretValues);
 		if (content === target.content) return current;
 		changed = true;
 		return { ...target, content } as Message;

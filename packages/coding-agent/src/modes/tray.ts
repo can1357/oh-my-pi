@@ -1078,9 +1078,11 @@ export interface TrayBuild {
  * The tray's cards in wire order, most urgent first: what failed, what is
  * under way (queued, running), what is done, what was stopped — settled cards only while still waiting to be delivered
  * or dismissed — then the done card. Within each state the agents stand in
- * their pinned places (see {@link TrayMemory.places}), never by activity; so a
- * new card only appends after the last of its state, and a change of state
- * moves a card once, into its place in its new group. Background jobs get no
+ * their pinned places (see {@link TrayMemory.places}), never by activity; the
+ * live group (queued, running) stands newest first so a new agent is the first
+ * live card, the other groups oldest first. So a card only enters at its
+ * group's edge, and a change of state moves a card once, into its place in its
+ * new group. Background jobs get no
  * card. While anything is live the done card stands for every finished
  * agent without a card. While nothing is (quiet) finished agents are not grouped: the newest
  * {@link TRAY_QUIET_CARD_LIMIT} each get a settled card, and the done card
@@ -1125,7 +1127,7 @@ function buildCards(input: TrayInput, memory: TrayMemory): Pick<TrayBuild, "item
 	for (const id of memory.agents.keys()) if (!seen.has(id)) memory.agents.delete(id);
 	const quiet = !agents.some(item => isActive(item.status) || item.status === "failed");
 	if (!input.showAgents) return { items: [], quiet };
-	const grouped: TrayItem[] = byUrgency(agents);
+	const grouped: TrayItem[] = byUrgency(agents, true);
 	if (!quiet) {
 		const done = doneItem(input, memory, finishedRefs(input, memory, carded), sessions, false);
 		return { items: done ? [...grouped, done] : grouped, quiet };
@@ -1158,9 +1160,17 @@ const URGENCY: Readonly<Record<TspTrayStatus, number>> = {
 	stopped: 3,
 };
 
-/** `cards` (or the Tape's lanes) in urgency order; within a state they keep their order. */
-function byUrgency<T extends { readonly status: TspTrayStatus }>(cards: readonly T[]): T[] {
-	return cards.toSorted((a, b) => URGENCY[a.status] - URGENCY[b.status]);
+/**
+ * `cards` (or the Tape's lanes) in urgency order; within a state they keep their order, except
+ * that `newestLiveFirst` reverses the live group (cards in place order, so the newest agent leads).
+ */
+function byUrgency<T extends { readonly status: TspTrayStatus }>(cards: readonly T[], newestLiveFirst = false): T[] {
+	const index = new Map(cards.map((card, i) => [card, i]));
+	return cards.toSorted((a, b) => {
+		const group = URGENCY[a.status] - URGENCY[b.status];
+		if (group !== 0 || !newestLiveFirst || URGENCY[a.status] !== URGENCY.running) return group;
+		return index.get(b)! - index.get(a)!;
+	});
 }
 
 /** Whether two flat faces (cards, done entries) show the same, compared field by field. */
@@ -1237,7 +1247,7 @@ export function trayAgentDetail(session: ObservableSession | undefined, now: num
 
 /**
  * The Tape for `items` and the session's background jobs, in urgency order (within a state the
- * agents in glance order, then the jobs by start), the done card's agents after them: each agent's
+ * agents in the tray's order, then the jobs by start), the done card's agents after them: each agent's
  * recorded spans with its open call and wait closed at the live edge, each job's lifetime.
  */
 export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly TrayItem[]): TapeView {

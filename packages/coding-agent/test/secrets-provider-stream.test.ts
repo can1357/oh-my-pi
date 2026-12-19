@@ -320,6 +320,32 @@ describe("provider secret stream", () => {
 		expect((await stream.result()).stopDetails?.explanation).toBe(masked);
 	});
 
+	it("forwards a retried attempt's balancing end after the provider reset its message", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const collected = collect(stream);
+		inner.push({ type: "start", partial: raw });
+		// Codex opens an empty reasoning block, hits a retryable error, balances the
+		// open block, then resets the live message before the consumer reads either event.
+		raw.content.push({ type: "thinking", thinking: "" });
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		inner.push({ type: "thinking_end", contentIndex: 0, content: "", partial: raw });
+		raw.content.length = 0;
+		// The retry delay lets the consumer drain the queued events against the reset message.
+		await setImmediate();
+		pushBlockDeltas(inner, raw, "text", `retried ${LITERAL}`, 4);
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const masked = obfuscator.obfuscate(`retried ${LITERAL}`);
+		const events = await collected;
+		expect(events.find(event => event.type === "thinking_end")).toMatchObject({ content: "" });
+		expect(
+			deltasOf(events, "text_delta")
+				.map(event => event.delta)
+				.join(""),
+		).toBe(masked);
+		expect(await stream.result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: masked }] });
+	});
+
 	it("keeps receiver redaction and local work attached when outbound policy changes midstream", async () => {
 		const { raw, obfuscator, inner, stream } = fixture();
 		expect(obfuscateProviderStream(obfuscator, stream)).toBe(stream);
@@ -372,11 +398,15 @@ describe("provider secret stream", () => {
 		inner.push({ type: "text_start", contentIndex: 2, partial: raw });
 		inner.push({ type: "text_end", contentIndex: 2, content: clean, partial: raw });
 		raw.providerPayload = {
-			type: "geminiNativeContent",
+			type: "cursorHistory",
+			wireRoute: "test-route",
 			digest: "replay-digest",
-			content: {
-				parts: [{ text: thinking.thinking, thoughtSignature: LITERAL }, { inlineData: { data: LITERAL } }],
-			},
+			records: [
+				JSON.stringify({
+					role: "assistant",
+					content: [{ type: "reasoning", text: thinking.thinking, providerOptions: { signature: LITERAL } }],
+				}),
+			],
 		};
 		raw.ttft = 17;
 		raw.usage.output = 13;

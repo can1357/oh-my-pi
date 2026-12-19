@@ -1406,7 +1406,13 @@ class Database:
 
     # ---- issue search index ----
     def upsert_issue_index(self, entry: IssueIndexEntry) -> None:
-        """Insert or refresh one issue/PR in the local search index."""
+        """Insert or refresh one issue/PR in the local search index.
+
+        The conflict update ignores snapshots whose `updated_at` is strictly
+        older than the stored row: `_ingest()` now runs in a worker thread and
+        can race a webhook ingest, so a stale page snapshot must never clobber
+        a newer webhook update.
+        """
         with self._lock:
             self._conn.execute(
                 """
@@ -1427,6 +1433,7 @@ class Database:
                   created_at = excluded.created_at,
                   updated_at = excluded.updated_at,
                   html_url = excluded.html_url
+                WHERE excluded.updated_at >= issue_index.updated_at
                 """,
                 (
                     entry.repo,

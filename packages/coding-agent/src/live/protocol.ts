@@ -50,6 +50,13 @@ export type LiveSessionUpdate = {
 	initial_items?: LiveInitialItem[];
 };
 
+/** Structured control actions a custom voice server's Thinker can invoke directly on omp. */
+export type LiveControlAction =
+	| { action: "abort"; reason?: string }
+	| { action: "steer"; text: string }
+	| { action: "follow_up"; text: string }
+	| { action: "status" };
+
 /** Messages sent by the client over the Frameless Bidi data channel. */
 export type LiveClientMessage =
 	| { type: "session.update"; session: LiveSessionUpdate }
@@ -64,6 +71,9 @@ export type LiveClientMessage =
 			channel?: LiveContextChannel;
 			content: LiveInputTextContent[];
 	  }
+	| { type: "session.state.update"; state: string }
+	| { type: "control.result"; call_id: string; output: string }
+	| { type: "response.speak"; text: string; delegation_item_id?: string }
 	| { type: "session.close" };
 
 /** Provider-reported cumulative billable duration for one media session. */
@@ -92,6 +102,8 @@ export type LiveServerEvent =
 				content: LiveInputTextContent[];
 			};
 	  }
+	| { type: "control.requested"; call_id: string; control: LiveControlAction }
+	| { type: "turn.interrupted"; heard_text: string; full_text?: string }
 	| { type: "error"; message: string }
 	| { type: "unknown"; wireType: string };
 
@@ -135,6 +147,48 @@ function parseTurnDoneEvent(payload: UnknownRecord): LiveServerEvent | null {
 	if (!isRecord(turn) || (turn.role !== "user" && turn.role !== "assistant")) return null;
 	if (typeof turn.transcript !== "string") return null;
 	return { type: "turn.done", turn: { role: turn.role, transcript: turn.transcript } };
+}
+
+function parseControlRequestedEvent(payload: UnknownRecord): LiveServerEvent | null {
+	const callId = payload.call_id;
+	const action = payload.action;
+	if (typeof callId !== "string" || !callId || typeof action !== "string") return null;
+	switch (action) {
+		case "abort": {
+			const reason = typeof payload.reason === "string" && payload.reason.trim() ? payload.reason.trim() : undefined;
+			return {
+				type: "control.requested",
+				call_id: callId,
+				control: { action: "abort", ...(reason ? { reason } : {}) },
+			};
+		}
+		case "steer": {
+			if (typeof payload.text !== "string" || !payload.text.trim()) return null;
+			return { type: "control.requested", call_id: callId, control: { action: "steer", text: payload.text.trim() } };
+		}
+		case "follow_up": {
+			if (typeof payload.text !== "string" || !payload.text.trim()) return null;
+			return {
+				type: "control.requested",
+				call_id: callId,
+				control: { action: "follow_up", text: payload.text.trim() },
+			};
+		}
+		case "status":
+			return { type: "control.requested", call_id: callId, control: { action: "status" } };
+		default:
+			return null;
+	}
+}
+
+function parseTurnInterruptedEvent(payload: UnknownRecord): LiveServerEvent | null {
+	if (typeof payload.heard_text !== "string") return null;
+	const fullText = typeof payload.full_text === "string" ? payload.full_text : undefined;
+	return {
+		type: "turn.interrupted",
+		heard_text: payload.heard_text,
+		...(fullText !== undefined ? { full_text: fullText } : {}),
+	};
 }
 
 function parseDelegationCreatedEvent(payload: UnknownRecord): LiveServerEvent | null {
@@ -214,6 +268,10 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 			return parseTurnDoneEvent(parsed);
 		case "delegation.created":
 			return parseDelegationCreatedEvent(parsed);
+		case "control.requested":
+			return parseControlRequestedEvent(parsed);
+		case "turn.interrupted":
+			return parseTurnInterruptedEvent(parsed);
 		case "error":
 			return parseErrorEvent(parsed);
 		default:
@@ -270,6 +328,25 @@ export function buildSessionContextAppend(text: string, channel?: LiveContextCha
 		type: "session.context.append",
 		...(channel === undefined ? {} : { channel }),
 		content: [{ type: "input_text", text }],
+	};
+}
+
+/** Build a replaceable live-state update for custom endpoints (`session.state.update`). */
+export function buildSessionStateUpdate(state: string): LiveClientMessage {
+	return { type: "session.state.update", state };
+}
+
+/** Build the structured result of a server-requested Thinker control action. */
+export function buildControlResult(callId: string, output: string): LiveClientMessage {
+	return { type: "control.result", call_id: callId, output };
+}
+
+/** Build a direct-to-TTS speech request bypassing Thinker re-generation on custom endpoints. */
+export function buildResponseSpeak(text: string, delegationItemId?: string): LiveClientMessage {
+	return {
+		type: "response.speak",
+		text,
+		...(delegationItemId ? { delegation_item_id: delegationItemId } : {}),
 	};
 }
 

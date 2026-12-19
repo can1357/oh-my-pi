@@ -149,6 +149,18 @@ test("spinner frames follow the clock at the spinner interval; a 0 interval hold
 	expect(paint(<spinner />, 10, { now: DEFAULT_SPINNER_INTERVAL_MS * 3, spinnerInterval: 0 })).toEqual([frames[0]!]);
 });
 
+test("code drops the source's own escape sequences: a file cannot write the clipboard or move the cursor", () => {
+	const raw = renderBlock(
+		(<code text={"a\x1b]52;c;ZXZpbA==\x07b\n\x1b[2Jc\x1b]8;;https://x.test\x07d"} />) as UiNode,
+		20,
+		{
+			env: staticEnvironment(theme, { now: 0 }),
+		},
+	).rows;
+	expect(raw.join("\n")).not.toMatch(/\]52;|\[2J|\]8;/);
+	expect(raw.map(row => stripEscapes(row).trimEnd())).toEqual(["ab", "cd"]);
+});
+
 test("elapsed counts on from the age it first painted", () => {
 	expect(paint(<elapsed age={4200} />, 10, { now: 1000 })).toEqual(["4.2s"]);
 	expect(paint(<elapsed age={0} stopped={65_000} format="clock" />, 10)).toEqual(["1:05"]);

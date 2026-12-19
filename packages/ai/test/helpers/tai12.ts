@@ -95,7 +95,7 @@ export function chatSse(text = "ok"): Response {
 }
 
 /** A Responses API stream that answers `text` and completes. */
-export function responsesSse(text = "ok"): Response {
+export function responsesSse(text = "ok", serviceTier?: string): Response {
 	const message = (status: string, content: unknown[]) => ({
 		type: "message",
 		id: "msg_1",
@@ -119,6 +119,7 @@ export function responsesSse(text = "ok"): Response {
 			response: {
 				id: "resp_1",
 				status: "completed",
+				service_tier: serviceTier,
 				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 } },
 			},
 		},

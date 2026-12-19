@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
+import { logger, MAX_TIMER_DELAY_MS, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -16,21 +16,32 @@ import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { 
 import agentUpdateTemplate from "./prompts/agent-update.md" with { type: "text" };
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
 import {
+	buildControlResult,
 	buildDelegationContextAppend,
 	buildLiveInitialItems,
+	buildResponseSpeak,
 	buildSessionContextAppend,
+	buildSessionStateUpdate,
 	chunkLiveContext,
 	LIVE_MODEL,
 	type LiveInitialItem,
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
-import { OutputActivity } from "./output-activity";
+import { OUTPUT_RELEASE_MS, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
-import { liveAudioProcessing, liveHostDeviceChoice } from "./settings";
-import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import { STENCIL_LIVE_MODEL } from "./public-protocol";
+import { cfgLiveIdleStopMinutes, cfgLiveProvider, liveAudioProcessing, liveHostDeviceChoice } from "./settings";
+import {
+	type LiveEndpoint,
+	type LiveProvider,
+	LiveTransport,
+	liveProviderOf,
+	resolveLiveEndpoint,
+	resolveLiveProvider,
+} from "./transport";
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 
@@ -48,6 +59,36 @@ const RECONNECT_MAX_TURNS = 40;
 const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
+
+/**
+ * Idle periods an open agent run may hold a quiet call. A run blocked on a prompt nobody answers never
+ * ends, so past this the call ends anyway; the run keeps going and its answer lands in the transcript.
+ */
+const IDLE_WORK_HOLD_PERIODS = 3;
+/** Longest sound the microphone hears may hold a call past the moment it would end without becoming a transcript. */
+const IDLE_SPEECH_GRACE_MS = 15_000;
+
+/**
+ * Whether a server event shows the call in use: speech or a reply with words, a barge-in, assistant
+ * audio, a request, or a control action. Empty transcripts and turns are not use.
+ */
+function isCallActivity(event: LiveServerEvent): boolean {
+	switch (event.type) {
+		case "input_transcript.added":
+		case "output_transcript.added":
+			return event.item.text.trim() !== "";
+		case "turn.done":
+			return event.turn.transcript.trim() !== "";
+		case "output_audio.delta":
+			return event.audio !== "";
+		case "turn.interrupted":
+		case "delegation.created":
+		case "control.requested":
+			return true;
+		default:
+			return false;
+	}
+}
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -177,8 +218,10 @@ export class LiveSessionController {
 	readonly #sdpOffer: string | undefined;
 
 	#transport: LiveTransport | undefined;
-	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
+	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #provider}. */
 	#endpoint: LiveEndpoint | undefined;
+	/** The service running the call without a custom endpoint (`live.provider`), resolved at start. */
+	#provider: LiveProvider | undefined;
 	readonly #transportAbort = new AbortController();
 	/**
 	 * Aborts a remote viewer's pending `live-offer` when the call stops. (The native peer's own
@@ -233,6 +276,12 @@ export class LiveSessionController {
 	#callRecorded = false;
 	/** Voice id the call opened with, for logs and the session record; `default` is the account's selection. */
 	#voiceInUse = "default";
+	/** Active tools currently running in the coding agent, for custom-endpoint live state snapshots. */
+	readonly #activeTools = new Map<string, { name: string; intent?: string }>();
+	/** Last few completed tool outcomes (newest last), for custom-endpoint live state snapshots. */
+	readonly #recentTools: string[] = [];
+	/** Last live-state text sent to a custom endpoint, to skip redundant updates. */
+	#lastSentLiveState = "";
 	#userTranscript = "";
 	#assistantTranscript = "";
 	#userTranscriptFinal = false;
@@ -240,9 +289,24 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+	/** `live.idleStopMinutes` for this call; 0 until it connects, and for a caller-owned peer. */
+	#idleMinutes = 0;
+	/** `performance.now()` of the last sign of use; the call idles out one period after it. */
+	#lastActivityAt = 0;
+	/** Wakes at {@link #idleWakeAt} to check for idleness. */
+	#idleTimer: NodeJS.Timeout | undefined;
+	/** `performance.now()` {@link #idleTimer} wakes at; `Infinity` while unarmed. */
+	#idleWakeAt = Number.POSITIVE_INFINITY;
+	/** Stops following changes to `live.idleStopMinutes`. */
+	#unlistenIdleStop: (() => void) | undefined;
+	/** Minutes of quiet after which the idle stop ended the call. */
+	#endedIdleAfterMinutes: number | undefined;
+	/** The microphone hearing sound, so an idle deadline does not cut off words not transcribed yet. */
+	readonly #inputActivity = new OutputActivity(() => {});
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
+			this.#noteActivity();
 		}),
 	);
 
@@ -273,6 +337,11 @@ export class LiveSessionController {
 		return this.#muted;
 	}
 
+	/** Minutes of quiet after which `live.idleStopMinutes` ended the call; undefined when anything else ended it. */
+	get endedIdleAfterMinutes(): number | undefined {
+		return this.#endedIdleAfterMinutes;
+	}
+
 	/**
 	 * SDP answer for the caller's peer in an `sdpOffer` session. It exists as soon as the offer is
 	 * signaled, before the control socket connects, so apply it only after `start()` resolves.
@@ -298,6 +367,7 @@ export class LiveSessionController {
 
 		try {
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			if (!this.#endpoint) this.#provider = await this.#resolveProvider();
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
@@ -320,18 +390,19 @@ export class LiveSessionController {
 			this.#voiceInUse = this.#transport?.voice ?? "default";
 			logger.info("Live call started", {
 				voice: this.#voiceInUse,
-				endpoint: this.#endpoint?.baseUrl ?? "codex",
-				model: LIVE_MODEL,
+				endpoint: this.#endpoint?.baseUrl ?? this.#provider,
+				model: this.#model(),
 			});
 			this.#callRecorded = true;
 			this.#persist(LIVE_CALL_ENTRY_TYPE, {
 				event: "start",
 				callId: this.#callRecordId,
 				voice: this.#voiceInUse,
-				model: LIVE_MODEL,
+				model: this.#model(),
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
+			this.#startIdleStop();
 		} catch (cause) {
 			const error = toError(cause);
 			// A stop during startup owns the terminal callback; it is not a failure of the start.
@@ -351,6 +422,7 @@ export class LiveSessionController {
 			this.#emitLevels();
 		}
 		this.#refreshAudioPhase();
+		this.#noteActivity();
 		const remoteCall = this.#remoteCall;
 		if (remoteCall) {
 			void this.#remoteAudio.mute(remoteCall, this.#muted).catch(cause => {
@@ -417,6 +489,7 @@ export class LiveSessionController {
 		} finally {
 			this.#switchingRoute = false;
 			this.#refreshAudioPhase();
+			this.#noteActivity();
 		}
 	}
 
@@ -459,6 +532,7 @@ export class LiveSessionController {
 		const transport = new LiveTransport({
 			authStorage: this.#session.modelRegistry.authStorage,
 			endpoint: this.#endpoint,
+			provider: this.#provider,
 			sessionId: this.#session.sessionId,
 			instructions: this.#instructions,
 			voice: this.#voice,
@@ -494,7 +568,7 @@ export class LiveSessionController {
 		this.#assertProviderAllowed();
 		if (remoteCall) {
 			const answer = transport.sdpAnswer;
-			if (answer === undefined) throw new Error("Codex returned no SDP answer for the remote viewer");
+			if (answer === undefined) throw new Error("The live server returned no SDP answer for the remote viewer");
 			await this.#remoteAudio.answer(remoteCall, answer);
 			if (this.#muted) await this.#remoteAudio.mute(remoteCall, true);
 		} else if (this.#muted) {
@@ -523,7 +597,7 @@ export class LiveSessionController {
 			const report = transport.usage;
 			if (report) {
 				try {
-					const provider = this.#endpoint ? "custom" : "codex";
+					const provider = this.#endpoint ? "custom" : this.#provider;
 					const estimate = provider === "codex" ? estimateCodexLiveVoiceCost(report.usage.seconds) : undefined;
 					this.#persist(LIVE_CALL_ENTRY_TYPE, {
 						event: "usage",
@@ -554,7 +628,7 @@ export class LiveSessionController {
 			callId: this.#callRecordId,
 			mediaIndex: this.#mediaIndex,
 			voice: this.#voiceInUse,
-			model: LIVE_MODEL,
+			model: this.#model(),
 			route: description,
 			reason,
 			...(route.kind === "remote"
@@ -569,6 +643,7 @@ export class LiveSessionController {
 		this.#inputLevel = this.#muted ? 0 : clampLevel(input);
 		this.#outputLevel = clampLevel(output);
 		this.#outputActivity.observe(this.#outputLevel);
+		this.#inputActivity.observe(this.#inputLevel);
 		this.#emitLevels();
 		if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
 	}
@@ -602,33 +677,33 @@ export class LiveSessionController {
 		this.#stopped = true;
 		this.#connectAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
-		if (
-			this.#phase === "connecting" ||
-			this.#switchingRoute ||
-			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
-		) {
+		if (this.#phase === "connecting" || this.#switchingRoute || !this.#providerAllowed()) {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
+		this.#inputActivity.dispose();
+		this.#clearIdleTimer();
+		this.#unlistenIdleStop?.();
+		this.#unlistenIdleStop = undefined;
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		await this.#sendChain;
-		const sendClose =
-			!this.#transportAbort.signal.aborted &&
-			(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex");
+		const sendClose = !this.#transportAbort.signal.aborted && this.#providerAllowed();
 		let cleanupError = await this.#closeMedia(sendClose);
 		this.#transportAbort.abort();
 
 		const error = this.#failure ?? cleanupError;
-		logger.info("Live call stopped", { reason: error ? "error" : "ended", error: error?.message });
+		const reason = error ? "error" : this.#endedIdleAfterMinutes !== undefined ? "idle" : "ended";
+		logger.info("Live call stopped", { reason, error: error?.message });
 		if (this.#callRecorded) {
 			try {
 				this.#persist(LIVE_CALL_ENTRY_TYPE, {
 					event: "end",
 					callId: this.#callRecordId,
 					voice: this.#voiceInUse,
-					model: LIVE_MODEL,
+					model: this.#model(),
 					...(error ? { error: error.message } : {}),
+					...(reason === "idle" ? { reason } : {}),
 				});
 			} catch (cause) {
 				cleanupError ??= toError(cause);
@@ -682,10 +757,12 @@ export class LiveSessionController {
 	}
 
 	#handleLiveEvent(event: LiveServerEvent): void {
+		if (isCallActivity(event)) this.#noteActivity();
 		switch (event.type) {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
 				this.#refreshAudioPhase();
+				this.#pushLiveState();
 				break;
 			case "session.updated":
 			case "output_audio.delta":
@@ -705,10 +782,96 @@ export class LiveSessionController {
 			case "delegation.created":
 				this.#handleDelegation(event);
 				break;
+			case "control.requested":
+				this.#handleControlRequest(event);
+				break;
+			case "turn.interrupted":
+				this.#handleTurnInterrupted(event);
+				break;
 			case "error":
 				this.#reportFailure(new Error(event.message));
 				break;
 		}
+	}
+
+	/** Executes a Thinker-requested control action directly on AgentSession and returns a compact summary. */
+	#handleControlRequest(event: Extract<LiveServerEvent, { type: "control.requested" }>): void {
+		const { call_id: callId, control } = event;
+		logger.info("Live control request", { callId, action: control.action });
+		void (async () => {
+			let output: string;
+			try {
+				switch (control.action) {
+					case "abort": {
+						if (this.#session.isStreaming) {
+							await this.#session.abort();
+							this.#activeTools.clear();
+							this.#pendingDelegations.length = 0;
+							this.#candidate = undefined;
+							this.#answering = undefined;
+							this.#refreshAudioPhase();
+							output = "Aborted the running agent task.";
+						} else {
+							output = "No agent task is currently running.";
+						}
+						break;
+					}
+					case "steer": {
+						await this.#session.steer(control.text);
+						output = `Steered the running task: ${control.text}`;
+						break;
+					}
+					case "follow_up": {
+						await this.#session.followUp(control.text);
+						output = `Queued follow-up after current task: ${control.text}`;
+						break;
+					}
+					case "status": {
+						output = this.#formatLiveState();
+						break;
+					}
+				}
+			} catch (cause) {
+				output = `Control action failed: ${toError(cause).message}`;
+			}
+			this.#pushLiveState();
+			this.#queueSend(buildControlResult(callId, output));
+		})();
+	}
+
+	/** Records the exact prefix of an assistant utterance heard before barge-in. */
+	#handleTurnInterrupted(event: Extract<LiveServerEvent, { type: "turn.interrupted" }>): void {
+		const heard = event.heard_text.trim();
+		if (heard) {
+			this.#storeTranscript("assistant", heard, true);
+			this.#recordTurn("assistant", `${heard} [interrupted]`);
+		}
+	}
+
+	/** Formats a compact replaceable live-state snapshot for custom voice endpoints. */
+	#formatLiveState(): string {
+		const parts: string[] = [];
+		parts.push(`agent: ${this.#session.isStreaming ? "running" : "idle"}`);
+		if (this.#pendingDelegations.length > 0) {
+			parts.push(`pending_requests: ${this.#pendingDelegations.length}`);
+		}
+		if (this.#activeTools.size > 0) {
+			const running = [...this.#activeTools.values()].map(t => (t.intent ? `${t.name}(${t.intent})` : t.name));
+			parts.push(`running_tools: ${running.join(", ")}`);
+		}
+		if (this.#recentTools.length > 0) {
+			parts.push(`recent_tools: ${this.#recentTools.join(" | ")}`);
+		}
+		return parts.join("\n");
+	}
+
+	/** Sends the replaceable live-state snapshot when connected to a custom endpoint and state changed. */
+	#pushLiveState(): void {
+		if (!this.#endpoint || !this.#transport || this.#stopped) return;
+		const state = this.#formatLiveState();
+		if (state === this.#lastSentLiveState) return;
+		this.#lastSentLiveState = state;
+		this.#queueSend(buildSessionStateUpdate(state));
 	}
 
 	#handleDelegation(event: Extract<LiveServerEvent, { type: "delegation.created" }>): void {
@@ -790,16 +953,57 @@ export class LiveSessionController {
 		this.#persist(LIVE_TRANSCRIPT_ENTRY_TYPE, delegationId ? { role, text, delegationId } : { role, text });
 	}
 
+	/**
+	 * `live.provider` resolved. Offline mode reaches only the session's provider, so there `auto` is the session
+	 * provider's own live service (Codex otherwise, which {@link #assertProviderAllowed} then refuses).
+	 */
+	async #resolveProvider(): Promise<LiveProvider> {
+		const choice = cfgLiveProvider.get(this.#session.settings);
+		if (choice === "auto" && cfgOffline.get(this.#session.settings)) {
+			return liveProviderOf(this.#session.model?.provider) ?? "codex";
+		}
+		return await resolveLiveProvider(choice, this.#session.modelRegistry.authStorage);
+	}
+
+	/** The model the call runs: Stencil Cloud names OpenAI's; Codex and custom endpoints are recorded as Codex's. */
+	#model(): string {
+		return this.#provider === "stencil" ? STENCIL_LIVE_MODEL : LIVE_MODEL;
+	}
+
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
+	#providerAllowed(): boolean {
+		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return true;
+		return this.#provider !== undefined && liveProviderOf(this.#session.model?.provider) === this.#provider;
+	}
+
 	#assertProviderAllowed(): void {
-		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return;
-		if (this.#session.model?.provider !== "openai-codex") {
-			throw new Error("Live audio requires the openai-codex session provider or live.endpoint in offline mode.");
+		if (!this.#providerAllowed()) {
+			throw new Error(
+				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud.",
+			);
 		}
 	}
 
 	#handleSessionEvent(event: AgentSessionEvent): void {
 		if (event.type === "model_changed") this.#assertProviderAllowed();
+		if (event.type === "tool_execution_start") {
+			this.#activeTools.set(event.toolCallId, { name: event.toolName, intent: event.intent });
+			this.#pushLiveState();
+			return;
+		}
+		if (event.type === "tool_execution_end") {
+			const started = this.#activeTools.get(event.toolCallId);
+			this.#activeTools.delete(event.toolCallId);
+			const label = started?.intent ? `${event.toolName}(${started.intent})` : event.toolName;
+			this.#recentTools.push(`${label}:${event.isError ? "error" : "ok"}`);
+			if (this.#recentTools.length > 4) this.#recentTools.shift();
+			this.#pushLiveState();
+			return;
+		}
+		if (event.type === "agent_start") {
+			this.#pushLiveState();
+			return;
+		}
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.#startAnswer();
 			return;
@@ -811,7 +1015,10 @@ export class LiveSessionController {
 		// A run held open by background work (a subagent, an async job) pauses once the model has
 		// answered; its `agent_end` may come much later, so the voice takes the answer at the pause.
 		if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+			this.#activeTools.clear();
+			this.#pushLiveState();
 			this.#deliverAtEnd(event.messages);
+			this.#noteActivity();
 		}
 	}
 
@@ -900,9 +1107,15 @@ export class LiveSessionController {
 	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end"): void {
 		if (!this.#deliveredAnswers.has(key)) {
 			this.#deliveredAnswers.add(key);
-			const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-			for (const chunk of chunkLiveContext(finalContext)) {
-				this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+			// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
+			// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
+			if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
+				this.#queueSend(buildResponseSpeak(text, delegationId));
+			} else {
+				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
+				for (const chunk of chunkLiveContext(finalContext)) {
+					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+				}
 			}
 			logger.info("Live delegation answered", { delegationId, chars: text.length, timing });
 		}
@@ -995,6 +1208,93 @@ export class LiveSessionController {
 				await transport.send(message);
 			})
 			.catch(cause => this.#reportFailure(toError(cause)));
+	}
+
+	/**
+	 * Starts the idle stop once the call connects. Only a call whose audio omp hosts or relays counts down: a
+	 * caller-owned peer's playback is invisible here, so ending it could cut off a reply. A changed
+	 * `live.idleStopMinutes` restarts the countdown with the new value; `0` turns it off.
+	 */
+	#startIdleStop(): void {
+		// A callback during startup may already have stopped the call, leaving nothing to unsubscribe this.
+		if (this.#stopped || this.#sdpOffer !== undefined) return;
+		const settings = this.#session.settings;
+		this.#idleMinutes = cfgLiveIdleStopMinutes.get(settings);
+		this.#unlistenIdleStop = cfgLiveIdleStopMinutes.listen(settings, minutes =>
+			this.#guardEvent(() => {
+				this.#idleMinutes = minutes;
+				this.#clearIdleTimer();
+				this.#noteActivity();
+			}),
+		);
+		this.#noteActivity();
+	}
+
+	/**
+	 * Records a sign of use: the call stays up at least one idle period from now. Cheap enough for every audio
+	 * delta: the timer is re-armed only when it would wake after the new deadline.
+	 */
+	#noteActivity(): void {
+		if (this.#stopped || !(this.#idleMinutes > 0)) return;
+		const now = performance.now();
+		this.#lastActivityAt = now;
+		const deadline = now + this.#idleMinutes * 60_000;
+		if (this.#idleWakeAt > deadline) this.#armIdleTimer(deadline);
+	}
+
+	/** Wakes at `at` (`performance.now()` time), in steps `setTimeout` can hold. */
+	#armIdleTimer(at: number): void {
+		clearTimeout(this.#idleTimer);
+		this.#idleWakeAt = at;
+		const delay = Math.min(Math.max(0, at - performance.now()), MAX_TIMER_DELAY_MS);
+		this.#idleTimer = setTimeout(() => this.#guardEvent(() => this.#idleWake()), delay);
+		this.#idleTimer.unref?.();
+	}
+
+	#clearIdleTimer(): void {
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		this.#idleWakeAt = Number.POSITIVE_INFINITY;
+	}
+
+	/** The idle timer woke: wait on, or end the call unless audio, agent work or speech holds it. */
+	#idleWake(): void {
+		this.#idleTimer = undefined;
+		this.#idleWakeAt = Number.POSITIVE_INFINITY;
+		const now = performance.now();
+		const period = this.#idleMinutes * 60_000;
+		const deadline = this.#lastActivityAt + period;
+		// Activity since arming, a step that woke early, or one of several past `setTimeout`'s limit.
+		if (now < deadline) {
+			this.#armIdleTimer(deadline);
+			return;
+		}
+		// Playback and a route switch always end with a sign of use, which re-arms the timer.
+		if (this.#outputActivity.active || this.#switchingRoute) return;
+		// When the call would end: one period after the last sign of use, or later while agent work holds it.
+		let endsAt = deadline;
+		if (
+			this.#pendingDelegations.length > 0 ||
+			// `isRunActive` covers a run paused on a background job or subagent, which `isStreaming` does not.
+			this.#session.isStreaming ||
+			this.#session.isRunActive
+		) {
+			// The run's end is a sign of use; a run that never ends holds the call only so long.
+			endsAt = this.#lastActivityAt + IDLE_WORK_HOLD_PERIODS * period;
+			if (now < endsAt) {
+				this.#armIdleTimer(endsAt);
+				return;
+			}
+		}
+		// Words heard now may not be transcribed yet, whichever hold ran out; their transcript is a sign of use.
+		// Noise that never becomes one holds the call only for the grace.
+		if (this.#inputActivity.active && now < endsAt + IDLE_SPEECH_GRACE_MS) {
+			this.#armIdleTimer(now + OUTPUT_RELEASE_MS);
+			return;
+		}
+		this.#endedIdleAfterMinutes = this.#idleMinutes;
+		logger.info("Live call idle; ending it", { minutes: this.#idleMinutes });
+		void this.stop();
 	}
 
 	#refreshAudioPhase(): void {

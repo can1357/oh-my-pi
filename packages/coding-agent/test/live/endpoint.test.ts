@@ -280,8 +280,9 @@ describe("live transport without an endpoint", () => {
 });
 
 describe("live session offline mode", () => {
-	function controllerFor(settings: Settings) {
+	function controllerFor(settings: Settings, modelProvider = "anthropic") {
 		const endpoints: unknown[] = [];
+		const providers: unknown[] = [];
 		const usageEntries: object[] = [];
 		// bun's spyOn types a class export's implementation as `never`; a plain constructible function suffices.
 		const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
@@ -289,6 +290,7 @@ describe("live session offline mode", () => {
 		};
 		transportSpy.mockImplementation(function (options: LiveTransportOptions) {
 			endpoints.push(options.endpoint);
+			providers.push(options.provider);
 			return {
 				connect: async () => {},
 				setMuted: async () => {},
@@ -300,7 +302,7 @@ describe("live session offline mode", () => {
 		});
 		const session = {
 			modelRegistry: { authStorage: noCodexLogin },
-			model: { provider: "anthropic" },
+			model: { provider: modelProvider },
 			settings,
 			sessionId: "s1",
 			messages: [],
@@ -319,7 +321,7 @@ describe("live session offline mode", () => {
 			sdpOffer: "v=0 offer",
 			callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
 		});
-		return { controller, endpoints, usageEntries };
+		return { controller, endpoints, providers, usageEntries };
 	}
 
 	test("allows an explicitly configured live endpoint", async () => {
@@ -340,9 +342,29 @@ describe("live session offline mode", () => {
 		]);
 	});
 
-	test("still requires the openai-codex provider without one", async () => {
+	test("still requires the live service's session provider without one", async () => {
 		const { controller, endpoints } = controllerFor(Settings.isolated({ "models.offline": true }));
-		await expect(controller.start()).rejects.toThrow("openai-codex session provider or live.endpoint");
+		await expect(controller.start()).rejects.toThrow("requires live.endpoint, or the session provider");
+		expect(endpoints).toEqual([]);
+	});
+
+	test("runs auto on Stencil Cloud for a stencil session, without probing credentials", async () => {
+		const { controller, providers, usageEntries } = controllerFor(
+			Settings.isolated({ "models.offline": true }),
+			"stencil",
+		);
+		await controller.start();
+		expect(providers).toEqual(["stencil"]);
+		await controller.stop();
+		expect(usageEntries).toEqual([expect.objectContaining({ provider: "stencil", usage: { seconds: 23 } })]);
+	});
+
+	test("refuses a forced provider other than the session's", async () => {
+		const { controller, endpoints } = controllerFor(
+			Settings.isolated({ "models.offline": true, "live.provider": "codex" }),
+			"stencil",
+		);
+		await expect(controller.start()).rejects.toThrow("stencil for Stencil Cloud");
 		expect(endpoints).toEqual([]);
 	});
 });

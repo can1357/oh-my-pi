@@ -8,7 +8,7 @@ import { enqueueGroupOp, groupRelayTabs, isNonEmpty } from "./groups";
 import { relayOverlay } from "./overlay-host";
 import type { RelayLink } from "./relay";
 import { allowAutomaticDownloads, downloadForTab, nameDownload, setDownloadNaming } from "./relay-events";
-import { focusTab, navigateTab, removeTab, snapshot } from "./tabs";
+import { navigateTab, removeTab, selectTab, snapshot } from "./tabs";
 
 /** Run one relay RPC; `origin` is the link epoch it came in on, which alone can carry its answer. */
 export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): Promise<unknown> {
@@ -48,7 +48,7 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 			await removeTab(request.tabId);
 			return {};
 		case "activateTab":
-			await focusTab(request.tabId);
+			await selectTab(request.tabId);
 			return {};
 		case "navigateTab":
 			return { tab: await navigateTab(request.tabId, request.action, request.url, request.timeoutMs) };

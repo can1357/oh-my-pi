@@ -38,6 +38,14 @@ mod platform;
 #[cfg(target_os = "linux")]
 #[path = "x11.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+use platform::WindowId;
+#[cfg(target_os = "linux")]
+pub(super) use platform::{ServerId, owns_window};
+#[cfg(not(target_os = "linux"))]
+type WindowId = u32;
+#[cfg(all(target_os = "linux", test))]
+pub(super) use platform::tests::mapped_cursor;
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod platform {
 	use super::{CoreResult, Surface};
@@ -66,16 +74,16 @@ trait Surface {
 	fn capture_excluded(&self) -> bool;
 	/// Serve the overlay's own window events between frames.
 	fn pump(&mut self) {}
-	/// The overlay's native window number, for this process's display
-	/// captures to leave out ([`capture_exclusions`]).
-	fn window(&self) -> Option<u32> {
+	/// The overlay's native window identity, so captures and annotation
+	/// visibility checks can distinguish it from other windows.
+	fn window(&self) -> Option<WindowId> {
 		None
 	}
 }
 
-/// Native window numbers of this process's agent cursor overlays, registered
-/// while each exists.
-static WINDOWS: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+/// Native identities of this process's agent cursor overlays, registered while
+/// each exists.
+static WINDOWS: parking_lot::Mutex<Vec<WindowId>> = parking_lot::Mutex::new(Vec::new());
 
 /// Window numbers display captures leave out so no agent cursor appears in
 /// them (as Skydive's capture filter excludes its model cursor window).
@@ -84,20 +92,22 @@ pub(in crate::desktop) fn capture_exclusions() -> Vec<u32> {
 	WINDOWS.lock().clone()
 }
 
+#[cfg(windows)]
+pub(super) use platform::owns_window;
+
 thread_local! {
-	/// The session cursor and request token while the worker runs an element
-	/// click whose point only the backend resolves ([`announce_element_click`]).
-	static ELEMENT: RefCell<Option<(AgentCursor, OperationToken)>> = const { RefCell::new(None) };
+	/// The worker's cursor and token while `around_pointer` runs the backend.
+	static POINTER: RefCell<Option<(AgentCursor, OperationToken)>> = const { RefCell::new(None) };
 }
 
 /// Shows an element click at its resolved global point: the cursor glides
 /// there (bounded like [`AgentCursor::lead`]) and pulses, before the backend
-/// posts the press. Does nothing outside [`AgentCursor::around_element_click`].
+/// posts the press. Does nothing outside [`AgentCursor::around_pointer`].
 pub(in crate::desktop) fn announce_element_click(event: &PointerEvent) {
 	let PointerEvent::Click { x, y, count, .. } = *event else {
 		return;
 	};
-	ELEMENT.with_borrow_mut(|scope| {
+	POINTER.with_borrow_mut(|scope| {
 		if let Some((cursor, token)) = scope {
 			cursor.lead((x, y), token);
 			cursor.click(count);
@@ -105,19 +115,43 @@ pub(in crate::desktop) fn announce_element_click(event: &PointerEvent) {
 	});
 }
 
-/// Puts the cursor back when an element click ends, however it ends.
+/// Start feedback after posting the press. Keep the guard through release.
+/// Outside [`AgentCursor::around_pointer`] the guard does nothing.
+pub(in crate::desktop) fn begin_drag(at: Point) -> Pressed {
+	let held = POINTER.with_borrow_mut(|scope| {
+		Pressed(
+			scope
+				.as_mut()
+				.and_then(|(cursor, _)| cursor.sender(false).cloned()),
+		)
+	});
+	held.dragged(at);
+	held
+}
+
+/// Puts the cursor back when the pointer action ends, however it ends.
 struct Restore<'a>(&'a mut AgentCursor);
 
 impl Drop for Restore<'_> {
 	fn drop(&mut self) {
-		if let Some((cursor, _)) = ELEMENT.take() {
+		if let Some((cursor, _)) = POINTER.take() {
 			*self.0 = cursor;
 		}
 	}
 }
 
-/// Keeps an overlay's window number in [`WINDOWS`] while it lives.
-struct Registered(Option<u32>);
+/// Keeps an overlay's identity in [`WINDOWS`] while it lives.
+struct Registered(Option<WindowId>);
+
+impl Registered {
+	fn new(surface: &dyn Surface) -> Self {
+		let window = surface.window();
+		if let Some(id) = window {
+			WINDOWS.lock().push(id);
+		}
+		Self(window)
+	}
+}
 
 impl Drop for Registered {
 	fn drop(&mut self) {
@@ -131,7 +165,7 @@ type Opener = Arc<dyn Fn() -> CoreResult<Box<dyn Surface>> + Send + Sync>;
 
 enum Command {
 	Lead(Point, mpsc::SyncSender<Duration>),
-	Follow(Vec<Point>),
+	Drag(Point),
 	Track(Point),
 	Press(bool),
 	Click(u32),
@@ -180,7 +214,17 @@ impl Default for AgentCursor {
 
 /// Releases the button the cursor shows pressed when dropped, on every path
 /// out of the press it covers.
+#[derive(Default)]
 pub(super) struct Pressed(Option<mpsc::Sender<Command>>);
+
+impl Pressed {
+	/// Report a submitted move in global desktop coordinates.
+	pub(in crate::desktop) fn dragged(&self, at: Point) {
+		if let Some(tx) = &self.0 {
+			let _ = tx.send(Command::Drag(at));
+		}
+	}
+}
 
 impl Drop for Pressed {
 	fn drop(&mut self) {
@@ -290,28 +334,23 @@ impl AgentCursor {
 		self.send(false, Command::Press(down));
 	}
 
-	/// Walk the rest of a drag path while the backend delivers it.
-	pub(super) fn follow(&mut self, path: &[Point]) {
-		if !path.is_empty() {
-			self.send(true, Command::Follow(path.to_vec()));
-		}
-	}
-
 	/// Follow a real-time gesture point without delaying it.
 	pub(super) fn track(&mut self, to: Point) {
 		self.send(true, Command::Track(to));
 	}
 
-	/// Run `click`, an element click the backend locates itself, so the point
-	/// it resolves is announced ([`announce_element_click`]) before delivery.
-	pub(super) fn around_element_click<T>(
+	/// Let the backend report points as it resolves or submits them.
+	pub(super) fn around_pointer<T>(
 		&mut self,
 		token: &OperationToken,
-		click: impl FnOnce() -> T,
+		send: impl FnOnce() -> T,
 	) -> T {
-		ELEMENT.set(Some((std::mem::take(self), token.clone())));
+		if !self.enabled {
+			return send();
+		}
+		POINTER.set(Some((std::mem::take(self), token.clone())));
 		let _restore = Restore(self);
-		click()
+		send()
 	}
 
 	/// Take the cursor off screen before a capture that would otherwise see
@@ -360,10 +399,7 @@ fn run(
 		shared.failed.store(true, Ordering::Release);
 		return;
 	};
-	let registered = Registered(surface.window());
-	if let Some(window) = registered.0 {
-		WINDOWS.lock().push(window);
-	}
+	let _registered = Registered::new(&*surface);
 	shared
 		.excluded
 		.store(surface.capture_excluded(), Ordering::Release);
@@ -377,7 +413,7 @@ fn run(
 				Command::Lead(to, reply) => {
 					let _ = reply.try_send(motion.lead(to, MAX_LEAD, now));
 				},
-				Command::Follow(path) => motion.follow(&path, now),
+				Command::Drag(at) => motion.drag(at, now),
 				Command::Track(to) => motion.track(to, now),
 				Command::Press(down) => motion.press(down, now),
 				Command::Click(count) => motion.click(count, now),

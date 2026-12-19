@@ -507,6 +507,23 @@ export interface UsageLimitWrapUp {
 /** Provider-neutral state of an account past its usage limit, discriminated by `stage`. */
 export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
 
+/** `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status. */
+export type AdvisorStatus = "running" | "paused" | "quota_exhausted" | "error" | "no_model";
+
+/** The model an advisor runs on, by provider and id only; transport fields such as headers are never sent. */
+export interface AdvisorModel {
+	provider: string;
+	id: string;
+}
+
+/** One configured advisor: its name, runtime status, and resolved model. */
+export interface AdvisorInfo {
+	name: string;
+	status: AdvisorStatus;
+	/** The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached. */
+	model?: AdvisorModel;
+}
+
 export interface SessionState {
 	sessionId: string;
 	model?: ModelInfo;
@@ -527,6 +544,16 @@ export interface SessionState {
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
+	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
+	planModeEnabled?: boolean;
+	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown. */
+	fastModeSupported?: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled?: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive?: boolean;
+	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
+	dictationAvailable?: boolean;
 	/** `/slow` applies to the active model. */
 	slowModeSupported?: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -535,6 +562,10 @@ export interface SessionState {
 	slowModeScope?: SlowModeScope;
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** The advisor setting is on for this session, even when no advisor model resolved. */
+	advisorEnabled?: boolean;
+	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. */
+	advisors?: AdvisorInfo[];
 	tokensPerSecond?: number | null;
 	messageCount?: number;
 	queuedMessageCount?: number;
@@ -1434,6 +1465,12 @@ export interface SelectUiRequest {
 	markableCount?: number;
 	/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
 	approval?: boolean;
+	/** On a tool approval: the id of the tool call it gates. */
+	toolCallId?: string;
+	/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
+	parentToolCallId?: string;
+	/** Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise. */
+	planFilePath?: string;
 	timeout?: number;
 }
 
@@ -2027,6 +2064,7 @@ export interface SetSessionNameParams {
 
 export interface HandoffParams {
 	customInstructions?: string;
+	local?: boolean;
 }
 
 export interface GetMessagesResult {
@@ -2087,7 +2125,7 @@ export interface PredictWordFeedbackParams {
 export interface BtwParams {
 	question: string;
 	recordId?: string;
-	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. */
+	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting. */
 	inject?: boolean;
 }
 
