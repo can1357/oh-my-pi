@@ -4,7 +4,7 @@
 
 ### Changed
 
-- On macOS, Windows and X11, the agent cursor is now a pixel arrow whose orange-to-pink fill rises toward its tip while pressed or dragging. A dotted ring marks each click.
+- On macOS, Windows and X11, the agent cursor is now a pixel arrow whose orange-to-pink fill rises toward its tip while pressed or dragging. A dotted ring marks each click ([#23435](https://github.com/can1357/oh-my-pi/pull/23435) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.3] - 2026-12-19
 
