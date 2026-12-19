@@ -139,13 +139,14 @@ fn is_next_noise(line: &str) -> bool {
 }
 
 fn is_next_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("compiled successfully")
-		|| lower.contains("built in ")
-		|| lower.contains("compiled in ")
-		|| lower.contains("failed to compile")
-		|| lower.starts_with("error:")
-		|| lower.starts_with("warning:")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("compiled successfully")
+			|| lower.contains("built in ")
+			|| lower.contains("compiled in ")
+			|| lower.contains("failed to compile")
+			|| lower.starts_with("error:")
+			|| lower.starts_with("warning:")
+	})
 }
 
 fn is_next_route_header(line: &str) -> bool {
