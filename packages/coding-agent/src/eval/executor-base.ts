@@ -16,7 +16,10 @@ import {
 } from "../tools/output-meta";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
+import { errorFromRunPayload, type RunErrorPayload } from "./js/worker-protocol";
+import { isTimeoutReason } from "./kernel-base";
 import { registerPyToolBridge } from "./py/tool-bridge";
+import { type EvalStateUpdate, updateEvalState } from "./state";
 import type { CellTouchLog } from "./touch-log";
 import type { EvalDisplayOutput } from "./types";
 import type { FileChange } from "../tools/file-changes";
@@ -249,11 +252,8 @@ export function isTimedOutCancellation(
 	deadlineMs?: number,
 ): boolean {
 	if (error instanceof cancelledErrorClass) return error.timedOut;
-	if (typeof DOMException !== "undefined" && error instanceof DOMException) return error.name === "TimeoutError";
-	if (error instanceof Error && error.name === "TimeoutError") return true;
-	const reason = signal?.reason;
-	if (typeof DOMException !== "undefined" && reason instanceof DOMException) return reason.name === "TimeoutError";
-	if (reason instanceof Error) return reason.name === "TimeoutError";
+	if (isTimeoutReason(error) || isTimeoutReason(signal?.reason)) return true;
+	if (signal?.aborted) return false;
 	const remainingMs = getRemainingTimeoutMs(deadlineMs);
 	return remainingMs !== undefined && remainingMs <= 0;
 }
@@ -341,11 +341,7 @@ function createBridgeAbortShield(source: AbortSignal | undefined): BridgeAbortSh
 
 	const requestAbort = (reason: unknown): void => {
 		shield.abortRequested = true;
-		shield.timedOut =
-			shield.timedOut ||
-			(typeof DOMException !== "undefined" && reason instanceof DOMException
-				? reason.name === "TimeoutError"
-				: reason instanceof Error && reason.name === "TimeoutError");
+		shield.timedOut = shield.timedOut || isTimeoutReason(reason);
 		abortReason = reason;
 		if (pauseDepth > 0 || controller.signal.aborted) return;
 		controller.abort(reason);
@@ -525,6 +521,288 @@ export interface SessionOwners {
 export interface DisposeByOwnerOptions {
 	/** Sessions with this (language-namespaced) session id keep their kernel and owner registration. */
 	keepSessionId?: string;
+}
+
+/** Identity and owner bookkeeping for a retained eval runtime. */
+export interface RetainedSessionRecord extends SessionOwners {
+	sessionKey: string;
+	sessionId: string;
+}
+
+/** A retained runtime still starting; `promise` resolves to the live session. */
+export interface StartingRetainedSession<TSession extends RetainedSessionRecord> extends SessionOwners {
+	sessionId: string;
+	promise: Promise<TSession>;
+}
+
+/** Maps of live, starting, and lost retained runtimes for one backend. */
+export interface RetainedSessionRegistry<
+	TSession extends RetainedSessionRecord,
+	TStarting extends StartingRetainedSession<TSession> = StartingRetainedSession<TSession>,
+> {
+	sessions: Map<string, TSession>;
+	startingSessions: Map<string, TStarting>;
+	lostSessions: Map<string, Set<string>>;
+}
+
+/** Minimal retained-runtime view needed to publish eval state. */
+export interface RetainedStateSession {
+	state: string;
+	kernelId: string;
+	stateSessions: Set<ToolSession>;
+}
+
+/**
+ * Shut down retained eval runtimes owned solely by `ownerId`; runtimes shared
+ * with other owners drop only `ownerId`.
+ */
+export async function disposeRetainedSessionsByOwner<
+	TSession extends RetainedSessionRecord,
+	TStarting extends StartingRetainedSession<TSession>,
+>(
+	registry: RetainedSessionRegistry<TSession, TStarting>,
+	ownerId: string,
+	killSession: (session: TSession) => Promise<void>,
+	options?: DisposeByOwnerOptions,
+): Promise<void> {
+	const keepSessionId = options?.keepSessionId;
+	const toKill: TSession[] = [];
+	for (const session of registry.sessions.values()) {
+		if (!session.ownerIds.has(ownerId) || session.sessionId === keepSessionId) continue;
+		if (session.ownerIds.size === 1) {
+			toKill.push(session);
+			continue;
+		}
+		session.ownerIds.delete(ownerId);
+	}
+	const startingToKill: TStarting[] = [];
+	for (const [sessionKey, starting] of Array.from(registry.startingSessions.entries())) {
+		if (
+			registry.sessions.has(sessionKey) ||
+			!starting.ownerIds.has(ownerId) ||
+			starting.sessionId === keepSessionId
+		) {
+			continue;
+		}
+		if (starting.ownerIds.size === 1) {
+			registry.startingSessions.delete(sessionKey);
+			startingToKill.push(starting);
+			continue;
+		}
+		starting.ownerIds.delete(ownerId);
+	}
+	for (const [sessionKey, ownerIds] of registry.lostSessions) {
+		if (ownerIds.delete(ownerId) && ownerIds.size === 0) registry.lostSessions.delete(sessionKey);
+	}
+	for (const session of toKill) {
+		if (registry.sessions.get(session.sessionKey) !== session) continue;
+		registry.sessions.delete(session.sessionKey);
+		registry.lostSessions.set(session.sessionKey, new Set(session.ownerIds));
+	}
+	const started = await Promise.allSettled(startingToKill.map(starting => starting.promise));
+	for (const result of started) {
+		if (result.status !== "fulfilled") continue;
+		const session = result.value;
+		if (registry.sessions.get(session.sessionKey) === session) registry.sessions.delete(session.sessionKey);
+		toKill.push(session);
+	}
+	await Promise.all(toKill.map(killSession));
+}
+
+/** Clear lost-state tracking, unregister any live or starting session for `sessionKey`, and tear it down. */
+export async function resetRetainedSession<
+	TSession extends RetainedSessionRecord,
+	TStarting extends StartingRetainedSession<TSession>,
+>(
+	registry: RetainedSessionRegistry<TSession, TStarting>,
+	sessionKey: string,
+	killSession: (session: TSession) => Promise<void>,
+): Promise<void> {
+	registry.lostSessions.delete(sessionKey);
+	const session =
+		registry.sessions.get(sessionKey) ??
+		(await registry.startingSessions.get(sessionKey)?.promise.catch(() => undefined));
+	if (!session) return;
+	if (registry.sessions.get(sessionKey) === session) {
+		registry.sessions.delete(sessionKey);
+	}
+	await killSession(session);
+}
+
+/** Evict a crashed or force-stopped retained session, mark it lost for its owners, and tear it down. */
+export async function killLostRetainedSession<TSession extends RetainedSessionRecord>(
+	registry: Pick<RetainedSessionRegistry<TSession>, "sessions" | "lostSessions">,
+	session: TSession,
+	killSession: (session: TSession) => Promise<void>,
+): Promise<void> {
+	if (registry.sessions.get(session.sessionKey) === session) {
+		registry.sessions.delete(session.sessionKey);
+		registry.lostSessions.set(session.sessionKey, new Set(session.ownerIds));
+	}
+	await killSession(session);
+}
+
+/** Register `toolSession` against a live retained runtime and publish its alive eval state. */
+export function markRetainedSessionAlive(
+	session: RetainedStateSession,
+	toolSession: ToolSession,
+	info: Pick<EvalStateUpdate, "language" | "label" | "cwdIndependent" | "isolateFileless" | "environment"> & {
+		interpreter: string;
+	},
+): void {
+	if (session.state !== "alive") return;
+	session.stateSessions.add(toolSession);
+	updateEvalState(toolSession, {
+		language: info.language,
+		label: info.label,
+		cwdIndependent: info.cwdIndependent,
+		isolateFileless: info.isolateFileless,
+		kernelId: session.kernelId,
+		alive: true,
+		environment: info.environment,
+		interpreter: info.interpreter,
+	});
+}
+
+/** Wire result payload common to JS worker (`result`) and sandboxed runtime (`Result`) frames. */
+export type BridgeRunResult = { ok: true; value?: unknown } | { ok: false; error: RunErrorPayload };
+
+/** Shared pending-run state for eval runtimes that bridge host tool calls. */
+export interface PendingBridgeRun<TValue = void> {
+	runId: string;
+	runState: { onDisplay?: (output: EvalDisplayOutput) => void };
+	resolve(value: TValue): void;
+	reject(error: Error): void;
+	toolCalls: { readonly size: number; delete(key: string): boolean };
+	toolCallsDrained?: PromiseWithResolvers<void>;
+	deferDepth: number;
+	deferDrained?: PromiseWithResolvers<void>;
+	aborted: boolean;
+	heldResult?: BridgeRunResult;
+	settled: boolean;
+}
+
+/** Deliver a completed runtime result frame to a waiting pending run. */
+export function finishPendingRun<TValue>(
+	pending: PendingBridgeRun<TValue>,
+	result: BridgeRunResult,
+	toValue: (result: Extract<BridgeRunResult, { ok: true }>) => TValue,
+): void {
+	pending.settled = true;
+	pending.heldResult = undefined;
+	if (result.ok) {
+		let value: TValue;
+		try {
+			value = toValue(result);
+		} catch (err) {
+			// A throwing converter must still settle the run, or the awaiting cell hangs.
+			if (err instanceof Error) {
+				pending.reject(err);
+			} else {
+				let message: string;
+				try {
+					message = String(err);
+				} catch {
+					message = "Bridge result conversion failed";
+				}
+				pending.reject(new Error(message, { cause: err }));
+			}
+			return;
+		}
+		pending.resolve(value);
+		return;
+	}
+	pending.reject(evalErrorFromPayload(result.error));
+}
+
+/**
+ * Settle or withhold a runtime result frame for `runId`.
+ *
+ * Once abort has started, the abort path is the sole settler so a late result
+ * frame can never turn an aborted cell into success or cut drain short. When
+ * host bridge calls are still in flight, the result is held until the last call
+ * finishes via {@link finishBridgeCall}.
+ */
+export function settlePendingRun<TValue, TPending extends PendingBridgeRun<TValue>>(
+	pendingRuns: Map<string, TPending>,
+	runId: string,
+	result: BridgeRunResult,
+	options: {
+		onResultArrived?: (pending: TPending) => void;
+		onAbortedResult?: (pending: TPending) => void;
+		toValue: (result: Extract<BridgeRunResult, { ok: true }>) => TValue;
+	},
+): void {
+	const pending = pendingRuns.get(runId);
+	if (!pending || pending.settled) return;
+	options.onResultArrived?.(pending);
+	if (pending.aborted) {
+		options.onAbortedResult?.(pending);
+		return;
+	}
+	if (pending.toolCalls.size > 0) {
+		pending.heldResult = result;
+		return;
+	}
+	finishPendingRun(pending, result, options.toValue);
+}
+
+/** Complete one in-flight bridge call, resolving tool-drain waiters and any withheld run result. */
+export function finishBridgeCall<TValue>(
+	pending: PendingBridgeRun<TValue>,
+	callId: string,
+	toValue: (result: Extract<BridgeRunResult, { ok: true }>) => TValue,
+): void {
+	pending.toolCalls.delete(callId);
+	if (pending.toolCalls.size > 0) return;
+	pending.toolCallsDrained?.resolve();
+	pending.toolCallsDrained = undefined;
+	const held = pending.heldResult;
+	if (held && !pending.settled && !pending.aborted) {
+		finishPendingRun(pending, held, toValue);
+	}
+}
+
+/** Build a status emitter that tracks critical abort-defer phases and forwards status display outputs. */
+export function createBridgeStatusEmitter(
+	pending: Pick<PendingBridgeRun<unknown>, "deferDepth" | "deferDrained" | "runState">,
+): (event: JsStatusEvent) => void {
+	return event => {
+		trackEvalDeferPhase(pending, event);
+		pending.runState.onDisplay?.({ type: "status", event });
+	};
+}
+
+/**
+ * Track critical host phases (e.g. isolated worktree setup/merge) whose pause/resume
+ * events set `deferExternalAbort: true`, so an abort waits for them instead of settling
+ * a cell on top of an in-flight git operation.
+ */
+export function trackEvalDeferPhase(
+	pending: { deferDepth: number; deferDrained?: PromiseWithResolvers<void> },
+	event: JsStatusEvent,
+): void {
+	if (event.deferExternalAbort !== true) return;
+	if (event.op === EVAL_TIMEOUT_PAUSE_OP) {
+		pending.deferDepth++;
+		pending.deferDrained ??= Promise.withResolvers<void>();
+		return;
+	}
+	if (event.op !== EVAL_TIMEOUT_RESUME_OP || pending.deferDepth === 0) return;
+	pending.deferDepth--;
+	if (pending.deferDepth > 0) return;
+	pending.deferDrained?.resolve();
+	pending.deferDrained = undefined;
+}
+
+/** Build an `Error` from a wire run-error payload. */
+export function evalErrorFromPayload(payload: RunErrorPayload): Error {
+	if (payload.isAbort || payload.name === "AbortError" || payload.name === "ToolAbortError") {
+		const err = new ToolAbortError(payload.message || "Execution aborted");
+		if (payload.stack) err.stack = payload.stack;
+		return err;
+	}
+	return errorFromRunPayload(payload);
 }
 
 // ---------------------------------------------------------------------------

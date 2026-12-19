@@ -45,21 +45,25 @@ export interface HelperBundle {
 
 const utf8Encoder = new TextEncoder();
 
+/** Return the selected line range of `text` per the helper options. */
+export function sliceLines(text: string, options?: HelperOptions): string {
+	const offset = typeof options?.offset === "number" ? options.offset : 1;
+	const limit = typeof options?.limit === "number" ? options.limit : undefined;
+	if (offset <= 1 && limit === undefined) return text;
+	if (limit !== undefined && limit <= 0) return "";
+	const lines = text.split(/\r?\n/);
+	const start = Math.max(0, offset - 1);
+	const end = limit !== undefined ? start + limit : lines.length;
+	return lines.slice(start, end).join("\n");
+}
+
 export function createHelpers(ctx: HelperContext): HelperBundle {
 	return {
 		read: async (rawPath, options = {}) => {
 			const resolved = await resolveRegularFile(ctx, rawPath);
 			if (!resolved) return undefined;
 			const { filePath, file, size } = resolved;
-			let text = await file.text();
-			const offset = typeof options.offset === "number" ? options.offset : 1;
-			const limit = typeof options.limit === "number" ? options.limit : undefined;
-			if (offset > 1 || limit !== undefined) {
-				const lines = text.split(/\r?\n/);
-				const start = Math.max(0, offset - 1);
-				const end = limit !== undefined ? start + limit : lines.length;
-				text = lines.slice(start, end).join("\n");
-			}
+			const text = sliceLines(await file.text(), options);
 			ctx.emitStatus({ op: "read", path: filePath, bytes: size, chars: text.length });
 			return text;
 		},

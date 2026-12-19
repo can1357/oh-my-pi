@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Eval runtime lifecycle and orchestration prelude helpers are now extracted into shared backend-agnostic modules (`executor-base.ts`, `orchestration-prelude.txt`).
+
 ### Fixed
 
 - `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc

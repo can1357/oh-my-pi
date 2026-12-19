@@ -10,7 +10,7 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, Snowflake, withTimeout, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
@@ -21,18 +21,26 @@ import {
 } from "../../subprocess/worker-client";
 import { registerOnBoard } from "../../daemon/client";
 import type { ToolSession } from "../../tools";
-import { ToolAbortError } from "../../tools/tool-errors";
 import { ToolError } from "../../tools/tool-errors";
 import { safeSend as safeSendIpc } from "../../utils/ipc";
-import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../bridge-timeout";
-import { getEnabledEvalPreludes } from "../preludes";
+import { javascriptPreludeSources } from "../preludes";
 import {
 	abortReasonError,
 	attachSessionOwner,
+	type BridgeRunResult,
+	createBridgeStatusEmitter,
 	type DisposeByOwnerOptions,
+	disposeRetainedSessionsByOwner,
+	evalErrorFromPayload,
 	EvalKernelNotRunningError,
+	finishBridgeCall,
 	formatKernelRestartNotice,
+	killLostRetainedSession,
+	markRetainedSessionAlive,
+	type PendingBridgeRun,
+	resetRetainedSession,
 	type SessionOwners,
+	settlePendingRun,
 	settleSessionReset,
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
@@ -45,15 +53,12 @@ import {
 	parseEvalToolDescriptors,
 } from "../types";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
-import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
+import { callSessionTool, describeBridgeCall } from "./tool-bridge";
 import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
 import {
-	type EvalPreludeSource,
-	errorFromRunPayload,
 	type JsToolRequest,
-	type RunErrorPayload,
 	type RunTouchLog,
 	evalErrorPayload,
 	type SessionSnapshot,
@@ -120,38 +125,16 @@ export interface JsEvalWorkerFactories {
 	spawnWorker(): JsEvalWorkerHandle;
 }
 
-interface PendingRun {
-	runId: string;
+const toRunValue = (result: Extract<BridgeRunResult, { ok: true }>) => ({ value: result.value });
+
+interface PendingRun extends PendingBridgeRun<{ value: unknown }> {
 	runState: VmRunState;
 	toolSession: ToolSession;
 	/** The cell's `timeout` in ms, handed to prelude calls as their default budget. */
 	cellTimeoutMs?: number;
-	resolve(value: { value: unknown }): void;
-	reject(error: Error): void;
 	toolCalls: Map<string, BridgeCall>;
-	/**
-	 * Host calls currently inside a `deferExternalAbort` phase — `agent()`
-	 * isolation worktree setup and merge/cherry-pick, which ignore their abort
-	 * once started. Settling the run while one is live would return the cell on
-	 * top of a git operation still rewriting the repo, so the abort path drains
-	 * this first. Mirrors the Python bridge's shielded-signal contract.
-	 */
-	deferDepth: number;
-	/** Resolves once {@link deferDepth} falls back to zero. */
-	deferDrained?: PromiseWithResolvers<void>;
-	/** Set once the turn was cancelled; blocks new bridge calls during the drain. */
-	aborted: boolean;
 	/** Resolves once the worker reports a run it finished after the cancellation: its runtime unwound on its own. */
 	unwound?: PromiseWithResolvers<void>;
-	/**
-	 * A worker `result` withheld because the cell still has bridge calls in
-	 * flight. `#runOne` reports a finished run without awaiting its pending
-	 * tools, so a floated or caught `agent()` would otherwise settle the run —
-	 * tearing down the abort listener — while the subagent kept going with
-	 * nothing left able to cancel it. Delivered once the last call drains.
-	 */
-	heldResult?: Extract<WorkerOutbound, { type: "result" }>;
-	settled: boolean;
 }
 
 interface JsSession {
@@ -179,6 +162,8 @@ const startingSessions = new Map<string, StartingJsSession>();
 const resettingSessions = new Map<string, Promise<void>>();
 // Owners of session keys whose worker died outside reset/disposal; the next cell announces the loss.
 const lostSessions = new Map<string, Set<string>>();
+const registry = { sessions, startingSessions, lostSessions };
+const JS_INTERPRETER = `Bun ${Bun.version}`;
 // Worker startup (module-graph import + WorkerCore construction) is infrastructure
 // cost, not user compute. Floor it independently of Bun's 5s default per-test timeout
 // so a slow cold-start under load isn't aborted mid-init — terminating a still-
@@ -340,11 +325,9 @@ export function hasLiveVmContext(sessionKey: string): boolean {
 }
 
 export async function resetVmContext(sessionKey: string): Promise<void> {
-	lostSessions.delete(sessionKey);
-	const session = sessions.get(sessionKey) ?? (await startingSessions.get(sessionKey)?.promise.catch(() => undefined));
-	if (!session) return;
-	sessions.delete(sessionKey);
-	await killSession(session, new ToolError("JS context reset"), { force: false });
+	await resetRetainedSession(registry, sessionKey, session =>
+		killSession(session, new ToolError("JS context reset"), { force: false }),
+	);
 }
 
 export async function disposeAllVmContexts(): Promise<void> {
@@ -368,44 +351,11 @@ export async function disposeAllVmContexts(): Promise<void> {
  * Contexts for `options.keepSessionId` are left untouched.
  */
 export async function disposeVmContextsByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void> {
-	const keepSessionId = options?.keepSessionId;
-	const toKill: JsSession[] = [];
-	for (const session of Array.from(sessions.values())) {
-		if (!session.ownerIds.has(ownerId) || session.sessionId === keepSessionId) continue;
-		if (session.ownerIds.size === 1) {
-			toKill.push(session);
-			continue;
-		}
-		session.ownerIds.delete(ownerId);
-	}
-	const startingToKill: StartingJsSession[] = [];
-	for (const [sessionKey, starting] of Array.from(startingSessions.entries())) {
-		if (sessions.has(sessionKey) || !starting.ownerIds.has(ownerId) || starting.sessionId === keepSessionId) continue;
-		if (starting.ownerIds.size === 1) {
-			startingSessions.delete(sessionKey);
-			startingToKill.push(starting);
-			continue;
-		}
-		starting.ownerIds.delete(ownerId);
-	}
-	for (const [sessionKey, ownerIds] of lostSessions) {
-		if (ownerIds.delete(ownerId) && ownerIds.size === 0) lostSessions.delete(sessionKey);
-	}
-	for (const session of toKill) {
-		if (sessions.get(session.sessionKey) !== session) continue;
-		sessions.delete(session.sessionKey);
-		// The owner may return to this session id (switch back): its next cell must hear the VM state is gone.
-		lostSessions.set(session.sessionKey, new Set(session.ownerIds));
-	}
-	const started = await Promise.allSettled(startingToKill.map(starting => starting.promise));
-	for (const result of started) {
-		if (result.status !== "fulfilled") continue;
-		const session = result.value;
-		if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
-		toKill.push(session);
-	}
-	await Promise.all(
-		toKill.map(session => killSession(session, new ToolError("JS context disposed"), { force: false })),
+	await disposeRetainedSessionsByOwner(
+		registry,
+		ownerId,
+		session => killSession(session, new ToolError("JS context disposed"), { force: false }),
+		options,
 	);
 }
 
@@ -477,7 +427,7 @@ function smokeRun(session: JsSession, run: { runId: string; code: string }): Pro
 		if (msg.type !== "result" || msg.runId !== run.runId) return;
 		unsubscribe();
 		if (msg.ok) resolve(text);
-		else reject(errorFromPayload(msg.error));
+		else reject(evalErrorFromPayload(msg.error));
 	});
 	session.worker.send({
 		type: "run",
@@ -486,16 +436,7 @@ function smokeRun(session: JsSession, run: { runId: string; code: string }): Pro
 		filename: `${run.runId}.ts`,
 		snapshot: { cwd: session.cwd, sessionId: session.sessionId },
 	});
-	return raceWithTimeout(promise, WORKER_INIT_TIMEOUT_MS, "JS eval worker smoke cell timed out");
-}
-
-function javascriptPreludeSources(session: ToolSession): EvalPreludeSource[] {
-	const definitions = getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
-	return definitions.flatMap(definition =>
-		definition.javascript.trim().length === 0
-			? []
-			: [{ name: definition.name, exports: [...definition.exports], source: definition.javascript }],
-	);
+	return withTimeout(promise, WORKER_INIT_TIMEOUT_MS, new ToolError("JS eval worker smoke cell timed out"));
 }
 
 async function runOnce(
@@ -596,6 +537,12 @@ async function acquireSession(
 	timeoutMs?: number,
 	ownerId?: string,
 ): Promise<JsSession> {
+	const markAlive = (s: JsSession) =>
+		markRetainedSessionAlive(s, toolSession, {
+			language: "js",
+			interpreter: JS_INTERPRETER,
+			environment: snapshot.packageEnvironment,
+		});
 	const existing = sessions.get(sessionKey);
 	if (existing && existing.state === "alive") {
 		existing.sessionId = snapshot.sessionId;
@@ -603,14 +550,14 @@ async function acquireSession(
 		existing.packageRoot = snapshot.packageRoot;
 		existing.packageEnvironment = snapshot.packageEnvironment;
 		attachSessionOwner(existing, snapshot.sessionId, ownerId);
-		markJsSessionAlive(existing, toolSession, snapshot.packageEnvironment);
+		markAlive(existing);
 		return existing;
 	}
 	const starting = startingSessions.get(sessionKey);
 	if (starting) {
 		attachSessionOwner(starting, snapshot.sessionId, ownerId);
 		const session = await starting.promise;
-		markJsSessionAlive(session, toolSession, snapshot.packageEnvironment);
+		markAlive(session);
 		return session;
 	}
 	// oxlint-disable-next-line prefer-const -- captured by the startup closure before assignment
@@ -682,7 +629,7 @@ async function acquireSession(
 	startingSessions.set(sessionKey, startingSession);
 	try {
 		const session = await startup;
-		markJsSessionAlive(session, toolSession, snapshot.packageEnvironment);
+		markAlive(session);
 		return session;
 	} finally {
 		if (startingSessions.get(sessionKey) === startingSession) startingSessions.delete(sessionKey);
@@ -701,7 +648,7 @@ async function initWorker(session: JsSession, snapshot: SessionSnapshot, timeout
 		}
 		if (!resolved && msg.type === "init-failed") {
 			resolved = true;
-			rejectReady(errorFromPayload(msg.error));
+			rejectReady(evalErrorFromPayload(msg.error));
 			return;
 		}
 		handleSessionMessage(session, msg);
@@ -720,13 +667,13 @@ async function initWorker(session: JsSession, snapshot: SessionSnapshot, timeout
 			`JS worker crashed${during ? ` while ${during} ran` : ""}: ${error.message}; earlier state gone`,
 			{ cause: error },
 		);
-		void killSessionFor(session, crashed, { force: true });
+		void killLostRetainedSession(registry, session, s => killSession(s, crashed, { force: true }));
 	});
 	try {
 		// Attach listeners and send init before awaiting ready. The worker now
 		// emits ready only in response to init, so this ordering is race-free.
 		worker.send({ type: "init", snapshot });
-		await raceWithTimeout(readyPromise, timeoutMs, "Timed out initializing JS eval worker");
+		await withTimeout(readyPromise, timeoutMs, new ToolError("Timed out initializing JS eval worker"));
 	} catch (error) {
 		// Handshake failed (timeout, init-failed, or worker error): drop both listeners
 		// so the abandoned worker can't keep routing messages into a session the caller
@@ -760,7 +707,12 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 				?.controller.abort(new Error("Tool call cancelled by the cell"));
 			return;
 		case "result":
-			settlePending(session, msg);
+			settlePendingRun(session.pending, msg.runId, msg, {
+				onAbortedResult: pending => {
+					pending.unwound?.resolve();
+				},
+				toValue: toRunValue,
+			});
 			return;
 		case "log":
 			logWorkerMessage(msg);
@@ -770,25 +722,6 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 		case "closed":
 			return;
 	}
-}
-
-/**
- * Maintain {@link PendingRun.deferDepth} from the bridge's pause/resume status
- * events so an abort can wait out a critical `agent()` phase instead of
- * settling the cell over a half-applied merge.
- */
-function trackDeferPhase(pending: PendingRun, event: JsStatusEvent): void {
-	if (event.deferExternalAbort !== true) return;
-	if (event.op === EVAL_TIMEOUT_PAUSE_OP) {
-		pending.deferDepth++;
-		pending.deferDrained ??= Promise.withResolvers<void>();
-		return;
-	}
-	if (event.op !== EVAL_TIMEOUT_RESUME_OP || pending.deferDepth === 0) return;
-	pending.deferDepth--;
-	if (pending.deferDepth > 0) return;
-	pending.deferDrained?.resolve();
-	pending.deferDrained = undefined;
 }
 
 async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, { type: "tool-call" }>): Promise<void> {
@@ -822,54 +755,14 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			onText: pending.runState.onText,
 			onFileChange: pending.runState.onFileChange,
 			touchLog: pending.runState.touchLog,
-			emitStatus: (event: JsStatusEvent) => {
-				trackDeferPhase(pending, event);
-				pending.runState.onDisplay?.({ type: "status", event });
-			},
+			emitStatus: createBridgeStatusEmitter(pending),
 		});
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
 	} finally {
-		pending.toolCalls.delete(msg.id);
-		// Last call of a run whose worker result was withheld: settle it now.
-		const held = pending.heldResult;
-		if (held && !pending.settled && !pending.aborted && pending.toolCalls.size === 0) {
-			finishPending(pending, held);
-		}
+		finishBridgeCall(pending, msg.id, toRunValue);
 	}
-}
-
-/** Deliver a worker `result` to the waiting {@link runOnce}. */
-function finishPending(pending: PendingRun, msg: Extract<WorkerOutbound, { type: "result" }>): void {
-	pending.settled = true;
-	pending.heldResult = undefined;
-	if (msg.ok) {
-		pending.resolve({ value: msg.value });
-		return;
-	}
-	pending.reject(errorFromPayload(msg.error));
-}
-
-function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: "result" }>): void {
-	const pending = session.pending.get(msg.runId);
-	if (!pending || pending.settled) return;
-	// Once the turn is cancelled the stop is the sole settler, so a late worker
-	// result can't cut the abort drain short; it only proves the runtime unwound.
-	if (pending.aborted) {
-		pending.unwound?.resolve();
-		return;
-	}
-	// A cell owns every bridge call it starts. The worker finishes a run without
-	// awaiting its outstanding tool calls, so `agent(...)` that is floated or
-	// caught would settle the run here — `runOnce` then drops the abort listener
-	// and the pending entry, leaving the subagent running with nothing able to
-	// cancel it. Hold the result until the last call drains.
-	if (pending.toolCalls.size > 0) {
-		pending.heldResult = msg;
-		return;
-	}
-	finishPending(pending, msg);
 }
 
 /** How long a cancelled run waiting on host calls gets to unwind once they fail, before its worker is killed. */
@@ -914,15 +807,9 @@ async function stopAbortedRun(
 			return;
 		}
 	}
-	await killSessionFor(session, new JsRunStoppedError(error, true, during), { force: true });
-}
-
-async function killSessionFor(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
-	if (sessions.get(session.sessionKey) === session) {
-		sessions.delete(session.sessionKey);
-		lostSessions.set(session.sessionKey, new Set(session.ownerIds));
-	}
-	await killSession(session, error, options);
+	await killLostRetainedSession(registry, session, s =>
+		killSession(s, new JsRunStoppedError(error, true, during), { force: true }),
+	);
 }
 
 async function killSession(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
@@ -935,7 +822,7 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 	// controller is aborted: an aborted bridge call's `finally` runs during the drain below, and an
 	// unmarked run would let it release a worker success the runtime never got to stand behind —
 	// reporting a cell whose host work was cut short as having completed. `aborted` also keeps a
-	// late `result` frame out of `settlePending`. Neither blocks text or display frames, so the
+	// late `result` frame out of `settlePendingRun`. Neither blocks text or display frames, so the
 	// output the runtime sent before it stopped still reaches the run.
 	for (const pending of session.pending.values()) pending.aborted = true;
 	// Stop delegated host work at once; the runtime itself goes next.
@@ -956,45 +843,12 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 	session.pending.clear();
 }
 
-function markJsSessionAlive(session: JsSession, toolSession: ToolSession, environment: string | undefined): void {
-	if (session.state !== "alive") return;
-	session.stateSessions.add(toolSession);
-	updateEvalState(toolSession, {
-		language: "js",
-		kernelId: session.kernelId,
-		alive: true,
-		environment,
-		interpreter: `Bun ${Bun.version}`,
-	});
-}
-
 function safeSend(session: JsSession, msg: WorkerInbound): void {
 	if (session.state !== "alive") return;
 	try {
 		session.worker.send(msg);
 	} catch (err) {
 		logger.debug("js worker send failed", { error: err instanceof Error ? err.message : String(err) });
-	}
-}
-
-function errorFromPayload(payload: RunErrorPayload): Error {
-	if (payload.isAbort) {
-		const err = new ToolAbortError(payload.message || "Execution aborted");
-		if (payload.stack) err.stack = payload.stack;
-		return err;
-	}
-	return errorFromRunPayload(payload);
-}
-
-async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, reason: string): Promise<T> {
-	const timeoutSignal = AbortSignal.timeout(timeoutMs);
-	const { promise: timeoutPromise, reject } = Promise.withResolvers<never>();
-	const onAbort = (): void => reject(new ToolError(reason));
-	timeoutSignal.addEventListener("abort", onAbort, { once: true });
-	try {
-		return await Promise.race([promise, timeoutPromise]);
-	} finally {
-		timeoutSignal.removeEventListener("abort", onAbort);
 	}
 }
 
