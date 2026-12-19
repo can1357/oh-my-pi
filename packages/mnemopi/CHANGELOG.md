@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Storing, invalidating and forgetting memories, the embedding-model check on store open and fact recall's substring fallback find their rows through indexes instead of reading every candidate row; an existing memory store builds the new indexes the first time it opens ([#23368](https://github.com/can1357/oh-my-pi/pull/23368) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Storing a graph fact again under its id replaces its words in fact search, instead of leaving the old words to find it by ([#23368](https://github.com/can1357/oh-my-pi/pull/23368) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

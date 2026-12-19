@@ -16,6 +16,10 @@ function addColumnIfMissing(db: Database, table: string, column: string, definit
 	return true;
 }
 
+function tableExists(db: Database, table: string): boolean {
+	return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
+}
+
 function runAll(db: Database, statements: readonly string[]): void {
 	for (const statement of statements) {
 		db.run(statement);
@@ -34,6 +38,16 @@ function replaceTrigger(db: Database, name: string, sql: string): void {
 	if (stored?.sql === sql) return;
 	if (stored) db.run(`DROP TRIGGER ${name}`);
 	db.run(sql);
+}
+
+/**
+ * The entries of a comma-separated `episodic_memory.summary_of` value, as a `json_each` table whose `value` column
+ * is each entry. `json_quote` turns the text into one JSON string, in which every comma is a literal one, so
+ * replacing each comma with `","` makes a JSON array of the entries. A NULL value quotes to `null` and yields one
+ * NULL entry.
+ */
+function summaryEntries(summaryOf: string): string {
+	return `json_each('[' || replace(json_quote(CAST(${summaryOf} AS TEXT)), ',', '","') || ']')`;
 }
 
 /** Creates and migrates a bank's BEAM tables; a current bank is only read (`initializeSqliteSchema`). */
@@ -136,6 +150,9 @@ function applyBeamSchema(db: Database): void {
 	db.run(
 		"CREATE INDEX IF NOT EXISTS idx_wm_unconsolidated ON working_memory(session_id, timestamp) WHERE consolidated_at IS NULL",
 	);
+	// `findDuplicate` looks rows up by session and the first 100 characters of their content: indexing whole texts
+	// would copy every memory into the index. The lookup must repeat this exact expression for the planner to use it.
+	db.run("CREATE INDEX IF NOT EXISTS idx_wm_session_content ON working_memory(session_id, substr(content, 1, 100))");
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS scratchpad (
@@ -191,6 +208,41 @@ function applyBeamSchema(db: Database): void {
 			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
 		END`,
 	);
+
+	// One row per (episodic summary, entry of its comma-separated `summary_of`), so a memory finds its summaries
+	// through an index instead of a search inside every `summary_of`. Empty entries are kept too, since an id with
+	// no non-empty entry (such as "" or ",") matches a summary by them. Triggers keep it in step with every write of
+	// `summary_of`; a store made before the table existed gets its rows from the existing summaries.
+	const linkNewSummary = `INSERT OR IGNORE INTO episodic_summary_sources(summary_id, source_id)
+		SELECT new.id, value FROM ${summaryEntries("new.summary_of")} WHERE value IS NOT NULL;`;
+	const linksExisted = tableExists(db, "episodic_summary_sources");
+	runAll(db, [
+		`CREATE TABLE IF NOT EXISTS episodic_summary_sources (
+			summary_id TEXT NOT NULL,
+			source_id TEXT NOT NULL,
+			PRIMARY KEY (summary_id, source_id)
+		) WITHOUT ROWID`,
+		"CREATE INDEX IF NOT EXISTS idx_summary_sources_source ON episodic_summary_sources(source_id)",
+		// The DELETE also drops the links of a row that INSERT OR REPLACE removed, which fires no delete trigger.
+		`CREATE TRIGGER IF NOT EXISTS em_summary_ai AFTER INSERT ON episodic_memory BEGIN
+			DELETE FROM episodic_summary_sources WHERE summary_id = new.id;
+			${linkNewSummary}
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS em_summary_au AFTER UPDATE OF id, summary_of ON episodic_memory BEGIN
+			DELETE FROM episodic_summary_sources WHERE summary_id = old.id;
+			${linkNewSummary}
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS em_summary_ad AFTER DELETE ON episodic_memory BEGIN
+			DELETE FROM episodic_summary_sources WHERE summary_id = old.id;
+		END`,
+	]);
+	if (!linksExisted) {
+		db.run(`
+			INSERT OR IGNORE INTO episodic_summary_sources(summary_id, source_id)
+			SELECT e.id, entry.value FROM episodic_memory AS e, ${summaryEntries("e.summary_of")} AS entry
+			WHERE entry.value IS NOT NULL
+		`);
+	}
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS memoria_facts (
@@ -287,6 +339,14 @@ function applyBeamSchema(db: Database): void {
 	for (const table of ["memoria_timelines", "memoria_instructions", "memoria_preferences", "memoria_kg"] as const) {
 		addColumnIfMissing(db, table, "source_memory_id", "TEXT");
 	}
+	// Forgetting a working memory deletes the memoria rows extracted from it by `source_memory_id`.
+	runAll(db, [
+		"CREATE INDEX IF NOT EXISTS idx_memoria_facts_source ON memoria_facts(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_timelines_source ON memoria_timelines(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_instructions_source ON memoria_instructions(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_preferences_source ON memoria_preferences(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_kg_source ON memoria_kg(source_memory_id)",
+	]);
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS consolidation_log (
@@ -331,6 +391,7 @@ function applyBeamSchema(db: Database): void {
 		"CREATE INDEX IF NOT EXISTS idx_em_scope_imp ON episodic_memory(scope, importance) WHERE superseded_by IS NULL",
 		"CREATE INDEX IF NOT EXISTS idx_wm_session_recall ON working_memory(session_id, last_recalled) WHERE valid_until IS NULL",
 		"CREATE INDEX IF NOT EXISTS idx_mem_emb_type ON memory_embeddings(memory_id, model)",
+		"CREATE INDEX IF NOT EXISTS idx_mem_emb_model ON memory_embeddings(model)",
 	]);
 
 	for (const table of ["working_memory", "episodic_memory"] as const) {
@@ -392,11 +453,17 @@ function applyBeamSchema(db: Database): void {
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		)
 	`);
+	// `idx_facts_session` names memoria_facts' index, so facts' session index takes a name of its own. Fact recall
+	// reads a session's facts, and the global ones where a bank has `scope`, by these.
 	runAll(db, [
-		"CREATE INDEX IF NOT EXISTS idx_facts_session ON facts(session_id)",
+		"CREATE INDEX IF NOT EXISTS idx_facts_session_id ON facts(session_id)",
 		"CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(subject)",
 		"CREATE INDEX IF NOT EXISTS idx_facts_source ON facts(source_msg_id)",
 	]);
+	const factColumns = db.query<PragmaTableInfoRow, []>("PRAGMA table_info(facts)").all();
+	if (factColumns.some(column => column.name === "scope")) {
+		db.run("CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope)");
+	}
 	db.run(`
 		CREATE VIRTUAL TABLE IF NOT EXISTS fts_facts USING fts5(
 			subject, predicate, object, content='facts'
@@ -412,6 +479,30 @@ function applyBeamSchema(db: Database): void {
 			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
 		END`,
 	]);
+	// Substring search over facts: a trigram index finds the rows whose subject, predicate or object contains a
+	// string of three or more characters. It folds case, as the `LIKE` it serves does for ASCII. The triggers keep
+	// it in step with `facts`; a store made before it existed gets the existing facts indexed.
+	const trigramExisted = tableExists(db, "fts_facts_trigram");
+	runAll(db, [
+		`CREATE VIRTUAL TABLE IF NOT EXISTS fts_facts_trigram USING fts5(
+			subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0'
+		)`,
+		`CREATE TRIGGER IF NOT EXISTS facts_trigram_ai AFTER INSERT ON facts BEGIN
+			INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
+			VALUES (new.rowid, new.subject, new.predicate, new.object);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS facts_trigram_ad AFTER DELETE ON facts BEGIN
+			INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
+			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS facts_trigram_au AFTER UPDATE OF subject, predicate, object ON facts BEGIN
+			INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
+			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
+			INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
+			VALUES (new.rowid, new.subject, new.predicate, new.object);
+		END`,
+	]);
+	if (!trigramExisted) db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
 
 	for (const table of ["working_memory", "episodic_memory"] as const) {
 		addColumnIfMissing(db, table, "event_date", "TEXT DEFAULT NULL");

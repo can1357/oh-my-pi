@@ -162,10 +162,15 @@ function invalidateCaches(beam: BeamMemoryState): void {
 	beam.caches.queryCache?.invalidate();
 }
 
+/** The oldest row of this session holding exactly `content`, found through `idx_wm_session_content`. */
 function findDuplicate(beam: BeamMemoryState, content: string): string | null {
-	using statement = beam.db.prepare("SELECT id FROM working_memory WHERE content = ? AND session_id = ? LIMIT 1");
-	const row = statement.get(content, beam.sessionId) as { id: string } | null;
-	return row?.id ?? null;
+	using statement = beam.db.prepare<{ id: string }, [string, string]>(`
+		SELECT id FROM working_memory
+		WHERE session_id = ?1 AND substr(content, 1, 100) = substr(?2, 1, 100) AND content = ?2
+		ORDER BY rowid
+		LIMIT 1
+	`);
+	return statement.get(beam.sessionId, content)?.id ?? null;
 }
 
 function tableExists(db: BeamMemoryState["db"], table: string): boolean {
@@ -494,9 +499,17 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 		}
 	};
 
-	// Stop at the first row whose stamped model differs from the active one
-	// (NULL/unstamped counts as a mismatch via `IS NOT`).
-	const mismatch = beam.db.query("SELECT 1 FROM memory_embeddings WHERE model IS NOT ? LIMIT 1").get(active);
+	// Stop at the first row whose stamped model differs from the active one; NULL/unstamped counts as a mismatch.
+	// `model IS NOT ?` cannot use an index, so it is asked as its three parts: a model sorting before the active
+	// one, one sorting after it, and NULL, each a search of idx_mem_emb_model.
+	const mismatch =
+		beam.db
+			.query<{ mismatch: number }, [string]>(`
+				SELECT EXISTS (SELECT 1 FROM memory_embeddings WHERE model < ?1)
+					OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model > ?1)
+					OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model IS NULL) AS mismatch
+			`)
+			.get(active)?.mismatch === 1;
 	if (mismatch) {
 		// Replace stored vectors only once the whole corpus embeds under the new model. A missing key,
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
@@ -871,12 +884,18 @@ export function invalidate(beam: BeamMemoryState, memoryId: string, replacementI
 		if (working.changes > 0) {
 			// Retire episodic summaries built from this source: they still carry its text. Siblings
 			// covered by the same summary stay recallable via their (consolidated, never TTL-trimmed)
-			// working rows.
+			// working rows. `episodic_summary_sources` holds each entry of every comma-separated
+			// `summary_of`, empty ones included, so it finds the summaries that list this id through an
+			// index; `instr` keeps the exact entry match. An id that itself holds a comma is found
+			// through its first non-empty entry, and an id with none ("" or only commas) through the
+			// empty entry its match needs.
+			const entry = memoryId.split(",").find(part => part.length > 0) ?? "";
 			beam.db.run(
 				`UPDATE episodic_memory SET valid_until = ?, superseded_by = ?
-				 WHERE (session_id = ? OR scope = 'global')
+				 WHERE id IN (SELECT summary_id FROM episodic_summary_sources WHERE source_id = ?)
+				   AND (session_id = ? OR scope = 'global')
 				   AND instr(',' || summary_of || ',', ',' || ? || ',') > 0`,
-				[now, replacementId, beam.sessionId, memoryId],
+				[now, replacementId, entry, beam.sessionId, memoryId],
 			);
 			return true;
 		}
