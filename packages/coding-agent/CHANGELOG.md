@@ -24,6 +24,7 @@
 - Turns on Codex models such as GPT-6.3 Astra no longer fail with `undefined is not an object (evaluating 'r.thinking')` when the provider retries a request after an empty reasoning block while secret redaction is active ([#22707](https://github.com/can1357/oh-my-pi/issues/22707)).
 - Auto-retry now retries the same model once when a gateway reports `upstream_stream_truncated` after the model streamed reasoning, instead of switching to the fallback chain on the first attempt ([#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode now make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm. Before, the interview could not finish with `goal create` until the next context refresh ([#23504](https://github.com/can1357/oh-my-pi/issues/23504)).
+- A backgrounded `timeout` keeps running its operand in omp's shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#23455](https://github.com/can1357/oh-my-pi/pull/23455) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.4] - 2026-12-19
 
@@ -169,9 +170,6 @@
 - Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
 - Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
 - Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
-### Fixed
-
-- A backgrounded `timeout` keeps running its operand in omp's shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#23455](https://github.com/can1357/oh-my-pi/pull/23455) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.1] - 2026-12-17
 
