@@ -540,25 +540,26 @@ fn is_err_summary_line(trimmed: &str) -> bool {
 }
 
 fn is_err_noise(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("compiling ")
-		|| lower.starts_with("building ")
-		|| lower.starts_with("checking ")
-		|| lower.starts_with("running ")
-		|| lower.starts_with("executing ")
-		|| lower.starts_with("fetching ")
-		|| lower.starts_with("resolving ")
-		|| lower.starts_with("downloading ")
-		|| lower.starts_with("installing ")
-		|| lower.starts_with("finished ")
-		|| lower.starts_with("done ")
-		|| lower.starts_with("pass ")
-		|| lower.starts_with("✓")
-		|| lower.starts_with("✔")
-		|| lower.starts_with("√")
-		|| lower.starts_with("○")
-		|| lower.starts_with("ok ")
-		|| lower.contains(" ... ok")
+	primitives::with_ascii_lowercase(trimmed, |lower| {
+		lower.starts_with("compiling ")
+			|| lower.starts_with("building ")
+			|| lower.starts_with("checking ")
+			|| lower.starts_with("running ")
+			|| lower.starts_with("executing ")
+			|| lower.starts_with("fetching ")
+			|| lower.starts_with("resolving ")
+			|| lower.starts_with("downloading ")
+			|| lower.starts_with("installing ")
+			|| lower.starts_with("finished ")
+			|| lower.starts_with("done ")
+			|| lower.starts_with("pass ")
+			|| lower.starts_with("✓")
+			|| lower.starts_with("✔")
+			|| lower.starts_with("√")
+			|| lower.starts_with("○")
+			|| lower.starts_with("ok ")
+			|| lower.contains(" ... ok")
+	})
 }
 
 fn is_test_signal_line(trimmed: &str) -> bool {
