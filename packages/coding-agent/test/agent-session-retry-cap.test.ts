@@ -1055,6 +1055,11 @@ describe("AgentSession retry delay cap", () => {
 			},
 		},
 		{
+			name: "relayed upstream HTTP/2 stream failures",
+			model: GPT5,
+			failure: { throw: "Error Code upstream_http2_stream_error: Upstream HTTP/2 stream failed" },
+		},
+		{
 			name: "proxied Python HTTP/2 stream interruptions",
 			failure: {
 				content: [{ type: "thinking", thinking: "Checking the request." }],
