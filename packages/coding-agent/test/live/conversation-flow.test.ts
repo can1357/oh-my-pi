@@ -491,7 +491,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		call.setBusy(true);
 
 		// Mid-period, so the end of the run, not the hold's own re-check, sets the deadline.
-		vi.advanceTimersByTime(5 * MINUTE + 30_000);
+		vi.advanceTimersByTime(2 * MINUTE + 30_000);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		call.setBusy(false);
 		call.emit({ type: "agent_end", messages: [] });
@@ -506,7 +506,7 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
 		call.delegate("d1", "Run the full test suite");
 
-		vi.advanceTimersByTime(5 * MINUTE + 30_000);
+		vi.advanceTimersByTime(2 * MINUTE + 30_000);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		const answer = assistant("All tests pass.");
 		call.answer(answer);
@@ -527,11 +527,23 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		call.setRunActive(true);
 		call.emit({ type: "agent_pause", messages: [reply], yielded: true, awaiting: true });
 
-		vi.advanceTimersByTime(5 * MINUTE + 30_000);
+		vi.advanceTimersByTime(2 * MINUTE + 30_000);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		call.setRunActive(false);
 		call.emit({ type: "agent_end", messages: [reply] });
 		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("a run that never ends holds a quiet call for three periods, then the call ends", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		// A run blocked on a prompt nobody answers.
+		call.setBusy(true);
+
+		vi.advanceTimersByTime(3 * MINUTE - 1);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);
 		expect(call.controller.endedIdleAfterMinutes).toBe(1);
@@ -575,6 +587,25 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		vi.advanceTimersByTime(MINUTE - 1);
 		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
 		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
+	test("sound the microphone keeps hearing without a transcript holds the call only for the grace", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+		const levels = call.transportOptions()!.callbacks.onLevels;
+		// A fan loud enough to register, from before the deadline until well past the 15 s grace.
+		let now = MINUTE - 1_000;
+		vi.advanceTimersByTime(now);
+		for (; now < MINUTE + 14_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		for (; now < MINUTE + 16_000; now += 100) {
+			levels(0.5, 0);
+			vi.advanceTimersByTime(100);
+		}
 		expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	});
 
