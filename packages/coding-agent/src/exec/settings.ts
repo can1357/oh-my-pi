@@ -182,6 +182,19 @@ export const cfgBashAllowedEnvVars = register({
 	},
 });
 
+export const cfgBashDeniedEnvVars = register({
+	id: "bash.deniedEnvVars",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Denied Environment Variables",
+		description:
+			"Exact environment variable names withheld from the shells that run bash tool commands (background and pty runs included) and ! commands, and from the programs those start, even when omp itself was launched with them. Empty by default; the recommended value is the provider API keys the Python kernel withholds (OPENAI_API_KEY, ANTHROPIC_API_KEY and the rest, listed in docs/settings.md).",
+	},
+});
+
 // Bash interceptor
 export const cfgBashInterceptorEnabled = register({
 	id: "bashInterceptor.enabled",

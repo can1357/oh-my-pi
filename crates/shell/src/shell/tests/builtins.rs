@@ -12,6 +12,7 @@ async fn cmp_is_registered_as_an_in_process_builtin() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -52,6 +53,7 @@ async fn moreutils_builtins_are_registered_in_process() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -129,6 +131,7 @@ async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -193,6 +196,7 @@ async fn uutils_mkdir_resolves_cwd_and_displays_operand() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -242,6 +246,7 @@ async fn utility_builtins_keep_non_utf8_operand_bytes() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -282,6 +287,7 @@ async fn command_v_iterates_all_operands() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -341,6 +347,7 @@ async fn every_utility_builtin_is_registered_under_its_own_name() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -525,6 +532,7 @@ async fn every_process_builtin_is_installed_and_dispatches() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -622,6 +630,7 @@ async fn uutils_mkdir_expands_tilde_for_every_brace_element() {
 	env.insert("HOME".to_string(), home.to_string_lossy().to_string());
 	let config = ShellConfig {
 		session_env:   Some(env),
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -666,6 +675,7 @@ async fn uutils_mkdir_help_and_bad_flag_do_not_exit_process() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -713,6 +723,7 @@ async fn uutils_head_streams_stdin_and_reads_files() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -782,6 +793,7 @@ async fn awk_exit_leaves_seekable_stdin_offset() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -843,6 +855,7 @@ async fn sed_unbuffered_quit_leaves_the_pipe_for_the_next_reader() {
 	let out = dir.path().join("out.txt");
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -874,6 +887,7 @@ async fn sed_quit_leaves_the_seekable_stdin_offset() {
 	std::fs::write(&input, "one\ntwo\nthree\n").expect("write data");
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -942,6 +956,7 @@ async fn uutils_head_help_and_bad_flag_do_not_exit_process() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -988,6 +1003,7 @@ async fn uutils_filters_listing_find_grep() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1084,6 +1100,7 @@ async fn rg_builtin_uses_ripgrep_defaults() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1159,6 +1176,7 @@ async fn fd_builtin_uses_fd_defaults() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1265,6 +1283,7 @@ async fn rg_builtin_defaults_to_cwd_unless_stdin_is_pipeline() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1321,6 +1340,7 @@ async fn grep_quiet_and_line_regexp() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1381,6 +1401,7 @@ async fn uutils_rm_and_mv_operate_on_shell_cwd() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1426,6 +1447,7 @@ async fn uutils_rm_missing_file_prints_single_diagnostic() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1466,6 +1488,7 @@ async fn uutils_find_display_and_actions_split_paths() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1547,6 +1570,7 @@ async fn uutils_xargs_and_env_run_external_programs() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1589,6 +1613,7 @@ async fn uutils_exec_refuses_a_builtin_only_a_directory_has_on_path() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1663,6 +1688,7 @@ async fn uutils_exec_runs_programs_by_verbatim_path() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1711,6 +1737,7 @@ async fn uutils_sed_substitutes_streams_and_edits_in_place() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -1939,6 +1966,7 @@ async fn uutils_xargs_children_feed_pipeline_and_report_failure() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -2050,6 +2078,7 @@ async fn uutils_jq_filters_json_and_propagates_exit_status() {
 
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -2095,6 +2124,7 @@ async fn uutils_jq_filters_json_and_propagates_exit_status() {
 async fn uutils_head_stdin_read_is_cancellable() {
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -2144,6 +2174,7 @@ async fn uutils_builtins_respect_disable_env() {
 			.collect();
 		ShellConfig {
 			session_env:   Some(map),
+			env_remove:    Vec::new(),
 			snapshot_path: None,
 			minimizer:     None,
 			filesystem:    Fs::native(),
@@ -2154,6 +2185,7 @@ async fn uutils_builtins_respect_disable_env() {
 
 	let mut default = create_session(&ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),

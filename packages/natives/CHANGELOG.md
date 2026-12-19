@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `envRemove` in `Shell` or `PtySession.startArgv()` to drop inherited variables before applying explicit `sessionEnv` or `env` values ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).

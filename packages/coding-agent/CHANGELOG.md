@@ -5,6 +5,7 @@
 ### Added
 
 - `/live` calls now end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute. Set `live.idleStopMinutes` to change the wait, or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251)).
+- Set `bash.deniedEnvVars` (default `[]`) to withhold inherited variables from bash tool and `!` commands and their children, except named services and ACP client terminals ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
 
 ### Changed
 
