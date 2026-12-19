@@ -15,6 +15,7 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_ELICIT_METHOD,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
@@ -26,10 +27,19 @@ import {
 	mcpIdentity,
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
-import { MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPErrorCode, subscriptionIdOf, withRequestMeta } from "./protocol";
+import {
+	MCP_SUBSCRIPTION_ACKNOWLEDGED,
+	MCPErrorCode,
+	type MCPElicitResult,
+	readElicitAsk,
+	subscriptionIdOf,
+	withRequestMeta,
+} from "./protocol";
 import { isMCPTimeoutEnabled, type MCPRequestDeadline, resolveMCPRequestDeadline } from "./timeout";
 import {
 	type JsonRpcError,
+	type MCPElicitHandler,
+	type MCPInputRequestOptions,
 	MCPNotificationMethods,
 	type MCPRequestOptions,
 	type MCPRoot,
@@ -78,6 +88,13 @@ interface PendingRequest {
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 	onProgress?: MCPRequestOptions["onProgress"];
+	/**
+	 * Puts a handshake-era server's `elicitation/create` to this request's user;
+	 * absent when the caller declared no elicitation.
+	 */
+	elicit?: MCPElicitHandler;
+	/** The caller's abort signal, so a form still open when the call is cancelled closes. */
+	signal?: AbortSignal;
 	/** The host acknowledged this `subscriptions/listen`: it is a stream now and has no deadline. */
 	acknowledged?: () => void;
 }
@@ -214,7 +231,7 @@ export class HostLink implements MCPTransport {
 	async request<T = unknown>(
 		method: string,
 		params?: Record<string, unknown>,
-		options?: MCPRequestOptions,
+		options?: MCPInputRequestOptions,
 	): Promise<T> {
 		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
 		const ran = { generation: this.#generation };
@@ -543,15 +560,10 @@ export class HostLink implements MCPTransport {
 			const id = message.id;
 			if (typeof message.method === "string") {
 				if (isRequestId(id)) {
-					// 2026-07-28 has no server-to-client requests; asks arrive as `input_required` results.
-					this.#writeLine(
-						attached,
-						encodeJsonLine({
-							jsonrpc: "2.0",
-							id,
-							error: { code: MCPErrorCode.MethodNotFound, message: "Method not found" },
-						}),
-					);
+					// A modern server asks through `input_required`; a handshake-era one cannot, so the
+					// host hands its `elicitation/create` down here as the one request it makes.
+					if (message.method === MCP_ELICIT_METHOD) void this.#asked(attached, id, message.params);
+					else this.#refused(attached, id, MCPErrorCode.MethodNotFound, "Method not found");
 					return;
 				}
 				this.#notified(message.method, message.params);
@@ -564,6 +576,44 @@ export class HostLink implements MCPTransport {
 			else pending.reject(this.#responseError(message.error));
 		} catch (error) {
 			logger.debug("MCP host message dropped", { path: `mcp:${this.#name}`, error });
+		}
+	}
+
+	/** Answer a request the host made with an error it may not retry. */
+	#refused(attached: Attached, id: string | number, code: number, message: string): void {
+		this.#writeLine(attached, encodeJsonLine({ jsonrpc: "2.0", id, error: { code, message } }));
+	}
+
+	/**
+	 * Put the host's `elicitation/create` to the user of the call it names: the
+	 * request a handshake-era server is answering, and only that call's own
+	 * context and form. A call that is gone, or one whose caller cannot ask,
+	 * leaves nobody to put the question to, which the host reads as a decline.
+	 */
+	async #asked(attached: Attached, id: string | number, params: unknown): Promise<void> {
+		const asked = isRecord(params) ? params : undefined;
+		const ask = readElicitAsk(asked?.request);
+		if ("problem" in ask) {
+			this.#refused(attached, id, MCPErrorCode.InvalidParams, `Malformed elicitation: ${ask.problem}`);
+			return;
+		}
+		const call = asked?.call;
+		const asking = isRequestId(call) ? this.#pending.get(call) : undefined;
+		const elicit = asking?.elicit;
+		if (!asking || !elicit) {
+			this.#refused(attached, id, MCPErrorCode.MethodNotFound, "No call is waiting on this question");
+			return;
+		}
+		let result: MCPElicitResult;
+		try {
+			result = await elicit(this.#name, ask.request, asking.signal);
+		} catch (error) {
+			this.#refused(attached, id, MCPErrorCode.InternalError, error instanceof Error ? error.message : "Failed");
+			return;
+		}
+		// The attachment this was asked over may be gone by the time the user answered.
+		if (this.#attached === attached) {
+			this.#writeLine(attached, encodeJsonLine({ jsonrpc: "2.0", id, result: { ...result } }));
 		}
 	}
 
@@ -693,7 +743,7 @@ export class HostLink implements MCPTransport {
 	async #exchange<T>(
 		method: string,
 		params: Record<string, unknown> | undefined,
-		options: MCPRequestOptions | undefined,
+		options: MCPInputRequestOptions | undefined,
 		deadline: MCPRequestDeadline,
 		ran: { generation: number },
 	): Promise<T> {
@@ -779,6 +829,8 @@ export class HostLink implements MCPTransport {
 		};
 
 		this.#pending.set(id, {
+			elicit: options?.elicit,
+			signal,
 			onProgress: progressSink
 				? progress => {
 						if (timer) armTimer();

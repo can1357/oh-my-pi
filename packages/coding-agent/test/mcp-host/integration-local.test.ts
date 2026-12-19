@@ -9,10 +9,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import type { CustomToolContext, CustomToolResult } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { MCPToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { isAlive, waitFor } from "../fixtures/daemon-harness";
 import { TOOL_NAME as LEGACY_TOOL, TOOL_RESULT as LEGACY_RESULT } from "../fixtures/instructions-mcp";
@@ -20,6 +23,7 @@ import { LOG_ENV } from "../fixtures/modern-mcp";
 
 const MODERN_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "modern-mcp.ts");
 const LEGACY_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "instructions-mcp.ts");
+const ELICIT_FIXTURE = path.join(import.meta.dir, "upstream-legacy-server.ts");
 const MODERN = "modern";
 const LEGACY = "legacy";
 const TEST_TIMEOUT_MS = 30_000;
@@ -65,6 +69,30 @@ describe("MCP through the in-process host", () => {
 
 	function legacyConfig(): MCPStdioServerConfig {
 		return { type: "stdio", command: process.execPath, args: [LEGACY_FIXTURE] };
+	}
+
+	function elicitConfig(): MCPStdioServerConfig {
+		return { type: "stdio", command: process.execPath, args: [ELICIT_FIXTURE] };
+	}
+
+	/** The JSON the fixture's `elicit` tool answered with. */
+	function answerOf(result: CustomToolResult<MCPToolDetails>): string {
+		const first = result.content[0];
+		if (first?.type !== "text") throw new Error("the tool returned no text");
+		return first.text;
+	}
+
+	/**
+	 * A call context whose UI submits the elicitation form with `confirm: true`.
+	 * Only what an elicitation reads is built; the session manager and model
+	 * registry a form never touches are absent, as in the other MCP tool tests.
+	 */
+	function userContext(): CustomToolContext {
+		const context: Pick<CustomToolContext, "hasUI"> & { ui: Pick<ExtensionUIContext, "formDialog"> } = {
+			hasUI: true,
+			ui: { formDialog: async () => ({ data: { confirm: "true" } }) },
+		};
+		return context as CustomToolContext;
 	}
 
 	async function connected(configs: Record<string, MCPStdioServerConfig>, idleMs?: number): Promise<MCPManager> {
@@ -193,6 +221,25 @@ describe("MCP through the in-process host", () => {
 
 			expect(answer.roots?.map(root => root.uri)).toEqual([pathToFileURL(cwd).href]);
 			expect(answer.state).toBe("fixture-state");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"answers a handshake-era server's elicitation with the form its user submitted, and declines for a call that cannot ask",
+		async () => {
+			const manager = await connected({ [LEGACY]: elicitConfig() });
+			const tool = manager.getTools().find(candidate => candidate.mcpToolName === "elicit");
+			if (!tool) throw new Error("the fixture exposes no elicit tool");
+
+			const accepted = await tool.execute("call-elicit", {}, noop, userContext());
+
+			expect(JSON.parse(answerOf(accepted))).toEqual({ action: "accept", content: { confirm: true } });
+
+			// The session that opened the handshake can show forms; this call's context cannot.
+			const declined = await tool.execute("call-elicit-headless", {}, noop, noCtx);
+
+			expect(JSON.parse(answerOf(declined))).toEqual({ action: "decline" });
 		},
 		TEST_TIMEOUT_MS,
 	);

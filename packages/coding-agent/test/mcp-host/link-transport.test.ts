@@ -3,12 +3,13 @@ import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	encodeHostError,
+	MCP_ELICIT_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
 	type McpUpstreamStatus,
 } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink, type HostLinkOptions } from "@oh-my-pi/pi-coding-agent/mcp/link";
-import { MCP_CLIENT_INFO, MCP_PROTOCOL_VERSION, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import { MCP_CLIENT_INFO, MCP_PROTOCOL_VERSION, MCPErrorCode, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { rejectionOf } from "../helpers/rejection";
 import { FakeHost, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./link-fake-host";
 
@@ -303,6 +304,49 @@ describe("HostLink", () => {
 
 		expect((await host.tunnel.next("omp/restart")).id).toBeUndefined();
 		expect(paramsOf(await host.tunnel.next(MCP_ROOTS_METHOD))).toEqual({ roots: ROOTS });
+	});
+
+	it("puts the host's elicitation to the call it names, and refuses one that is malformed or owned by nobody", async () => {
+		const link = await connected();
+		const asked: string[] = [];
+		const elicitFor = (label: string) => async () => {
+			asked.push(label);
+			return { action: "accept" as const, content: { pick: label } };
+		};
+		const call = (label: string) => link.request("tools/call", { name: label }, { elicit: elicitFor(label) });
+		const first = call("first");
+		const second = call("second");
+		const firstCall = await host.tunnel.next("tools/call");
+		const secondCall = await host.tunnel.next("tools/call");
+		const request = {
+			message: "Pick one",
+			requestedSchema: { type: "object", properties: { pick: { type: "string" } } },
+		};
+		const elicit = (id: string, params: Record<string, unknown>) =>
+			host.tunnel.push({ id, method: MCP_ELICIT_METHOD, params: { server: "fixture", request, ...params } });
+		const answerTo = async (id: string) => {
+			await settled();
+			return host.tunnel.sent.find(message => message.id === id);
+		};
+
+		// Named the first call, though the second is the one written most recently.
+		elicit("ask", { call: firstCall.id });
+		expect((await answerTo("ask"))?.result).toEqual({ action: "accept", content: { pick: "first" } });
+		expect(asked).toEqual(["first"]);
+
+		// A form the user cannot be shown is refused rather than guessed at.
+		elicit("malformed", {
+			call: firstCall.id,
+			request: { message: "Pick one", requestedSchema: { type: "object", properties: {}, required: ["pick"] } },
+		});
+		expect((await answerTo("malformed"))?.error).toMatchObject({ code: MCPErrorCode.InvalidParams });
+		elicit("ownerless", { call: 404 });
+		expect((await answerTo("ownerless"))?.error).toMatchObject({ code: MCPErrorCode.MethodNotFound });
+		expect(asked).toEqual(["first"]);
+
+		host.tunnel.push({ id: firstCall.id, result: { content: [] } });
+		host.tunnel.push({ id: secondCall.id, result: { content: [] } });
+		await Promise.all([first, second]);
 	});
 
 	it("releases its lease and fails what is in flight when closed", async () => {

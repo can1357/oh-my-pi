@@ -3,7 +3,8 @@ import { createMCPJsonRpcError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { MCP_NO_STORE, MCP_STALE_OK, mcpIdentity, OmpMeta } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import type { McpEndpoint } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { cacheParamsKey, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
-import { MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import { MCP_ELICIT_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { type MCPElicitRequest, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { attachLink, ScriptedUpstreams, scriptedEndpoint, stdioSpec, type TestLink, until } from "./scripted";
 
 const STALE_OK = { [OmpMeta.cache]: MCP_STALE_OK };
@@ -180,6 +181,53 @@ describe("McpEndpoint requests", () => {
 			result: { contents: [{ text: "headless" }] },
 		});
 		expect(upstreams.count("resources/read")).toBe(3);
+	});
+
+	it("puts a server's elicitation to the session whose call it is answering, not the one that went upstream last", async () => {
+		/** A form a 2025-era server asks for mid-call. */
+		const request: MCPElicitRequest = {
+			message: "Confirm the change",
+			requestedSchema: {
+				type: "object",
+				properties: { confirm: { type: "boolean", title: "Confirm" } },
+				required: ["confirm"],
+			},
+		};
+		const secondUpstream = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		upstreams.handler = async (method, params, options) => {
+			if (method !== "tools/call") return undefined;
+			if (params.name !== "asks") {
+				secondUpstream.resolve();
+				await release.promise;
+				return { content: [{ type: "text", text: "held" }] };
+			}
+			// Asked while another session's call is the most recent one upstream.
+			await secondUpstream.promise;
+			const answer = await options.elicit?.(request);
+			return { content: [{ type: "text", text: JSON.stringify(answer ?? null) }] };
+		};
+		const eliciting = { [MCPMeta.clientCapabilities]: { roots: {}, elicitation: { form: {} } } };
+		const asking = attachLink(endpoint);
+		const other = attachLink(endpoint);
+		asking.request(1, "tools/call", { name: "asks", arguments: {} }, eliciting);
+		await until(() => upstreams.count("tools/call") === 1, "the asking call upstream");
+		other.request(2, "tools/call", { name: "holds", arguments: {} });
+		await until(() => upstreams.count("tools/call") === 2, "the other call upstream");
+
+		const asked = await asking.next(message => message.method === MCP_ELICIT_METHOD, "the asking session's form");
+		expect(other.named(MCP_ELICIT_METHOD)).toEqual([]);
+		expect(asked.params).toMatchObject({ server: "scripted", call: 1, request });
+		asking.raw({ jsonrpc: "2.0", id: asked.id, result: { action: "accept", content: { confirm: true } } });
+
+		release.resolve();
+		expect(
+			JSON.parse(((await asking.response(1)).result as { content: { text: string }[] }).content[0].text),
+		).toEqual({
+			action: "accept",
+			content: { confirm: true },
+		});
+		await other.response(2);
 	});
 
 	it("never stores an input_required result", async () => {
