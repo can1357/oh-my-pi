@@ -166,6 +166,23 @@ describe("merge://", () => {
 		expect(text).toContain("git rebase --abort");
 	});
 
+	it("lets a real unresolved path win over the reserved message and preview names", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { message: "base\n", "preview/thing.txt": "base\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic", { message: "topic\n", "preview/thing.txt": "topic\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", { message: "main\n", "preview/thing.txt": "main\n" });
+		await runGit(root, "-c", "merge.conflictStyle=diff3", "merge", "--no-commit", "topic").catch(() => "");
+		const { read } = await toolsFor(root);
+
+		expect(await read("merge://message")).toContain("message — both sides changed lines");
+		expect(await read("merge://message/ours")).toContain("main");
+		expect(await read("merge://preview/thing.txt")).toContain("preview/thing.txt — both sides changed lines");
+		// The reserved forms still work where no unresolved path has their name.
+		expect(await read("merge://preview/topic")).toContain("would conflict");
+	});
+
 	it("details one path with stages, side changes, and its block class", async () => {
 		const { read } = await conflictedRepo();
 		const text = await read("merge://imports.kt");

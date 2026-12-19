@@ -10,6 +10,9 @@
  * - `merge://<path>/base|ours|theirs` — one stage's full content.
  * - `write merge://` — resolve whole paths (or globs) with directives
  *   (`<path>: @ours|@theirs|@delete|@worktree`).
+ *
+ * A real unresolved path wins over the reserved `message` / `preview/` forms:
+ * they apply only when no unresolved path (or its stage) has that name.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -610,24 +613,13 @@ export class MergeProtocolHandler implements ProtocolHandler {
 		if (!target) {
 			return buildResource(url, await inventoryText(session, repo, await repo.mergeState(signal), signal));
 		}
-		if (target === "preview") {
-			throw new ToolError("expected merge://preview/<rev> or merge://preview/<ours>..<theirs>");
-		}
-		if (target.startsWith("preview/")) {
-			const rev = target.slice("preview/".length);
-			if (rev.startsWith("rebase/")) {
-				return buildResource(url, await rebasePreviewText(repo, rev.slice("rebase/".length), signal));
-			}
-			return buildResource(url, await previewText(repo, rev, signal));
-		}
-		if (target === "message") {
-			return messageResource(url, repo, signal);
-		}
-
 		const state = await repo.mergeState(signal);
 		// The target is either a whole path or a stage suffix on one. Try the
 		// exact path first: a file named `ours` lives at `merge://ours`, so only
-		// a path that is not unresolved may be read as `<path>/<stage>`.
+		// a path that is not unresolved may be read as `<path>/<stage>`. A real
+		// unresolved path (or its stage) also wins over the reserved `message`
+		// and `preview/` forms below: only a target no unresolved path claims
+		// may be read as one of those.
 		const stageOf = (suffix: string) =>
 			suffix === "base" ? 1 : suffix === "ours" ? 2 : suffix === "theirs" ? 3 : undefined;
 		const exact = state.entries.find(candidate => candidate.path === target);
@@ -637,8 +629,22 @@ export class MergeProtocolHandler implements ProtocolHandler {
 		const staged =
 			suffixStage === undefined ? undefined : state.entries.find(candidate => candidate.path === entryPath);
 		const entry = exact ?? staged;
-		if (!entry)
-			throw new ToolError(`${exact === undefined && staged === undefined ? target : entryPath} is not unresolved`);
+		if (!entry) {
+			if (target === "preview") {
+				throw new ToolError("expected merge://preview/<rev> or merge://preview/<ours>..<theirs>");
+			}
+			if (target.startsWith("preview/")) {
+				const rev = target.slice("preview/".length);
+				if (rev.startsWith("rebase/")) {
+					return buildResource(url, await rebasePreviewText(repo, rev.slice("rebase/".length), signal));
+				}
+				return buildResource(url, await previewText(repo, rev, signal));
+			}
+			if (target === "message") {
+				return messageResource(url, repo, signal);
+			}
+			throw new ToolError(`${target} is not unresolved`);
+		}
 		if (!exact && staged && suffixStage !== undefined) {
 			const content = await repo.mergeStageContent(entryPath, suffixStage, signal);
 			if (content.binary) return buildResource(url, `(binary: ${content.bytes.length} bytes)`, true);
