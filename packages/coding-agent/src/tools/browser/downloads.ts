@@ -303,6 +303,16 @@ export class DownloadManager {
 		this.#rearm();
 	}
 
+	/** Tell the relay at once that this worker is leaving, before the awaited teardown drops the connection. */
+	disarm(): void {
+		if (!this.#relay) return;
+		void this.#sendRelay("OMP.armDownloads", { armed: false, leaving: true, frames: this.#frameUrls() }).catch(() => {
+			// The relay is gone or the tab with it. A later wait reports that.
+		});
+		// A run that ends during the teardown must not arm the tab again.
+		this.#closed = true;
+	}
+
 	/** Detach event listeners and reject outstanding waits. */
 	async close(): Promise<void> {
 		this.#closed = true;
@@ -411,7 +421,9 @@ export class DownloadManager {
 		const item = relayDownloadItem(event.download);
 		if (!item) return;
 		const known = this.#relayItems.get(item.id);
-		if (known?.ended) return;
+		// Chrome can resume an interrupted download, which then ends again. Every other change of an ended download
+		// repeats what this tab already has.
+		if (known?.ended && (known.item.state !== "interrupted" || item.state === "interrupted")) return;
 		const entry = { item, ended: item.state !== "in_progress", dangerNoticed: known?.dangerNoticed ?? false };
 		this.#relayItems.set(item.id, entry);
 		if (!entry.ended) {
