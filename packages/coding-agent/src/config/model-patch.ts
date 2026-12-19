@@ -6,7 +6,13 @@ import { isRosterManagedModel, providerEntry } from "@oh-my-pi/pi-catalog/compat
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
-import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import {
+	apiServesKind,
+	type InputModality,
+	modelKind,
+	type ModelKind,
+	runnerApiKind,
+} from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER, stencilModelBaseUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createConfigHeaderResolver } from "./resolve-config-value";
@@ -249,7 +255,7 @@ export interface ModelPatch {
 	kind?: ModelKind;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	imageInputDecoder?: Model<Api>["imageInputDecoder"];
 	imageCountBudget?: number;
 	snapcompactShape?: Model<Api>["snapcompactShape"];

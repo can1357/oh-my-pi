@@ -3,11 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { executeReadUrl, fetchReadUrl } from "@oh-my-pi/pi-coding-agent/tools/fetch";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { probeAudio } from "@oh-my-pi/pi-coding-agent/utils/audio";
 import { HttpSession } from "@oh-my-pi/pi-coding-agent/web/http-session";
 import * as scraperUtils from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { $which, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { artifactSession, resultText as textOutput } from "../helpers/Ucodingagen5";
 import { mockFetch } from "../helpers/fetch-mock";
@@ -259,4 +262,156 @@ describe("read URL binary dispatch", () => {
 			server.stop(true);
 		}
 	});
+
+	function geminiMediaModel() {
+		return buildModel({
+			id: "gemini-4-neon",
+			name: "gemini-4-neon",
+			api: "google-generative-ai",
+			provider: "google",
+			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+			reasoning: true,
+			input: ["text", "image", "audio", "video"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 65_536,
+		});
+	}
+
+	it("downloads audio/x-wav bodies for audio-capable models and canonicalizes the inline MIME type", async () => {
+		const wavBytes = new Uint8Array([82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69]);
+		const url = uniqueUrl("tone", ".wav");
+		stubResponse(session, url, wavBytes, "audio/x-wav");
+		session.getActiveModel = geminiMediaModel;
+
+		const fetched = await fetchReadUrl(session, { path: url });
+		expect(fetched.details.method).toBe("audio");
+		expect(fetched.media).toEqual({
+			type: "audio",
+			data: Buffer.from(wavBytes).toBase64(),
+			mimeType: "audio/wav",
+		});
+	});
+
+	it("downloads direct native video bodies as video_data and skips them on non-video models", async () => {
+		const mp4Bytes = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]);
+		const url = uniqueUrl("clip", ".mp4");
+		stubResponse(session, url, mp4Bytes, "video/mp4");
+		session.getActiveModel = geminiMediaModel;
+
+		const result = await executeReadUrl(session, { path: url });
+		expect(result.details?.method).toBe("video");
+		expect(result.content).toContainEqual({
+			type: "video_data",
+			data: Buffer.from(mp4Bytes).toBase64(),
+			mimeType: "video/mp4",
+		});
+
+		let bodyCancelled = false;
+		const nonVideoUrl = uniqueUrl("clip-skip", ".mp4");
+		session.fetch = mockFetch(
+			vi.fn((input: string | URL | Request) => {
+				if (String(input) !== nonVideoUrl) return new Response(null, { status: 404 });
+				const stream = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(mp4Bytes);
+					},
+					cancel() {
+						bodyCancelled = true;
+					},
+				});
+				return new Response(stream, { headers: { "content-type": "video/mp4" } });
+			}),
+		);
+		session.getActiveModel = () =>
+			buildModel({
+				id: "vision-only",
+				name: "vision-only",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				baseUrl: "https://api.anthropic.com",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 16_384,
+			});
+
+		const skipped = await fetchReadUrl(session, { path: nonVideoUrl });
+		expect(skipped.details.method).toBe("binary");
+		expect(skipped.media).toBeUndefined();
+		expect(bodyCancelled).toBe(true);
+	});
+
+	it.each(["video/x-matroska", "video/x-m4v", "video/ogg"])(
+		"skips body downloads for unsupported video container %s even on video-capable models",
+		async mimeType => {
+			const ext = mimeType === "video/x-m4v" ? ".m4v" : mimeType === "video/ogg" ? ".ogv" : ".mkv";
+			const url = uniqueUrl("movie", ext);
+			let bodyCancelled = false;
+			const request = vi.fn((input: string | URL | Request) => {
+				if (String(input) !== url) return new Response(null, { status: 404 });
+				const stream = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]));
+					},
+					cancel() {
+						bodyCancelled = true;
+					},
+				});
+				return new Response(stream, { headers: { "content-type": mimeType } });
+			});
+			session.fetch = mockFetch(request);
+			session.getActiveModel = geminiMediaModel;
+
+			const fetched = await fetchReadUrl(session, { path: url });
+			expect(fetched.details.method).toBe("binary");
+			expect(fetched.media).toBeUndefined();
+			expect(bodyCancelled).toBe(true);
+			expect(fetched.content).toContain(`[Binary content: ${mimeType}, unknown size]`);
+		},
+	);
+
+	it.skipIf(!$which("ffmpeg") || !$which("ffprobe"))(
+		"transcodes fetched FLAC to a format OpenAI Responses accepts",
+		async () => {
+			const flacPath = path.join(testDir, "tone.flac");
+			const encode = Bun.spawnSync([
+				"ffmpeg",
+				"-hide_banner",
+				"-loglevel",
+				"error",
+				"-f",
+				"lavfi",
+				"-i",
+				"sine=frequency=440:duration=1",
+				"-c:a",
+				"flac",
+				flacPath,
+			]);
+			expect(encode.exitCode).toBe(0);
+			const url = uniqueUrl("tone", ".flac");
+			stubResponse(session, url, await Bun.file(flacPath).bytes(), "audio/flac");
+			session.getActiveModel = () =>
+				buildModel({
+					id: "gpt-6.3-astra",
+					name: "gpt-6.3-astra",
+					api: "openai-responses",
+					provider: "openai",
+					baseUrl: "https://api.openai.com/v1",
+					reasoning: true,
+					input: ["text", "image", "audio"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 1_000_000,
+					maxTokens: 65_536,
+				});
+
+			const fetched = await fetchReadUrl(session, { path: url });
+			expect(fetched.details.method).toBe("audio");
+			expect(fetched.media).toMatchObject({ type: "audio", mimeType: "audio/mp4" });
+			const transcodedPath = path.join(testDir, "tone.m4a");
+			await Bun.write(transcodedPath, Buffer.from(fetched.media!.data, "base64"));
+			expect((await probeAudio(transcodedPath)).durationSec).toBeCloseTo(1, 0);
+		},
+	);
 });

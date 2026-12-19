@@ -345,7 +345,7 @@ fn smoke_scripted_model() {
 					.iter()
 					.filter_map(|block| match block {
 						UserContent::Text(block) => block.text.clone(),
-						UserContent::Image(_) => None,
+						UserContent::Image(_) | UserContent::Audio(_) | UserContent::VideoData(_) => None,
 					})
 					.collect(),
 				None => String::new(),
@@ -387,6 +387,8 @@ fn prompt(message: &str) -> PromptCommand {
 	PromptCommand {
 		message:            message.to_owned(),
 		images:             None,
+		audios:             None,
+		videos:             None,
 		streaming_behavior: None,
 	}
 }

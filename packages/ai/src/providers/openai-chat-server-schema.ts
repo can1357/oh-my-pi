@@ -37,7 +37,7 @@ export const imagePartSchema = type({
 	}),
 });
 
-/** OpenAI audio input block (gpt-4o-audio). Accepted; currently dropped downstream. */
+/** OpenAI audio input block (gpt-4o-audio); parsed into `AudioContent`. */
 export const inputAudioPartSchema = type({
 	type: "'input_audio'",
 	input_audio: {

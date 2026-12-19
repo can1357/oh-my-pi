@@ -153,7 +153,7 @@ describe("in-place transcript rebuild", () => {
 		mode.rebuildChatFromMessages();
 		expect(addMessageSpy.mock.lastCall?.[0]).toMatchObject({ role: "user", richText });
 
-		mode.composer.setRichText(["Later ", imageAtom], [image]);
+		mode.composer.setRichText(["Later ", imageAtom], { images: [image] });
 		expect(mode.cancelPendingSubmission()).toBe(true);
 		expect(mode.composer.richText()).toEqual([
 			"=>\n1. Use ",

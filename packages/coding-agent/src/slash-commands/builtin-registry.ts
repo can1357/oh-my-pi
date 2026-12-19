@@ -239,12 +239,7 @@ async function dispatchBuiltinSlashCommand(
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
-			restoreDetachedDraft(
-				runtime.ctx.composer,
-				runtime.input?.richText ?? parsed.text,
-				runtime.input?.images,
-				runtime.input?.imageLinks,
-			);
+			restoreDetachedDraft(runtime.ctx.composer, runtime.input?.richText ?? parsed.text, runtime.input);
 		} else {
 			clearSubmittedText(runtime);
 		}

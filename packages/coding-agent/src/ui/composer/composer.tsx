@@ -111,6 +111,7 @@ import {
 	type AttachmentLoad,
 	type AudioAttachmentLoad,
 	collapsesPaste,
+	type DraftAttachments,
 	type DraftImage,
 	type PixelSize,
 } from "./attachments";
@@ -675,20 +676,20 @@ export class Composer {
 		this.setRichText(text);
 	}
 
-	/** Replace the draft. Supplying image slots starts a new draft rather than editing this one. */
-	setRichText(
-		rich: RichText,
-		images?: readonly (DraftImage | undefined)[],
-		links?: readonly (string | undefined)[],
-	): void {
+	/** Replace the draft. Supplying image or audio slots starts a new draft rather than editing this one. */
+	setRichText(rich: RichText, attachments?: DraftAttachments<undefined>): void {
 		this.#recalledState = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
 		batch(() => {
-			if (images) this.#resetDraft();
-			const content = images ? this.#appendImageSlots(rich, images, links) : rich;
-			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages);
-			this.#commitEdit(document, document.text.length, images ? "history" : "edit");
+			const images = attachments?.images;
+			const audios = attachments?.audios;
+			const reset = images !== undefined || audios !== undefined;
+			if (reset) this.#resetDraft();
+			const withImages = images ? this.#appendImageSlots(rich, images, attachments?.imageLinks) : rich;
+			const content = audios ? this.#appendAudioSlots(withImages, audios, attachments?.audioLinks) : withImages;
+			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages, this.pendingAudios);
+			this.#commitEdit(document, document.text.length, reset ? "history" : "edit");
 			if (images) this.relinkImages();
 		});
 	}
@@ -1281,14 +1282,15 @@ export class Composer {
 	}
 
 	/** Read a legacy text-only draft from a dialog or older session. */
-	setDraft(text: string, images: readonly DraftImage[] = []): void {
+	setDraft(text: string, attachments: DraftAttachments = {}): void {
+		const images = attachments.images ?? [];
 		this.setRichText(
 			legacyTextToRichText(text, {
 				imageCount: images.length,
 				mentionHost: this.#typedRichText?.mentionHost,
 				skillPath: this.#typedRichText?.resolveSkill,
 			}),
-			images,
+			{ ...attachments, images, audios: attachments.audios ?? [] },
 		);
 		this.#atomizeTyped(true);
 	}

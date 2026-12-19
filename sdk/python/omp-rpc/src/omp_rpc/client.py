@@ -21,6 +21,7 @@ from ._wire import (
     AgentStartEvent,
     AskAnswer,
     AssistantMessage,
+    AudioContent,
     ExtensionUiRequest,
     ImageContent,
     MessageEndEvent,
@@ -34,6 +35,7 @@ from ._wire import (
     TodoItem,
     TodoPhase,
     TodoStatus,
+    VideoDataContent,
     WireClient,
     parse_agent_message,
     parse_notification,
@@ -1108,6 +1110,8 @@ class RpcClient(WireClient):
         message: str,
         *,
         images: Sequence[ImageContent] | None = None,
+        audios: Sequence[AudioContent] | None = None,
+        videos: Sequence[VideoDataContent] | None = None,
         streaming_behavior: StreamingBehavior | None = None,
     ) -> str:
         """Submit a prompt and return its request id once accepted.
@@ -1120,12 +1124,19 @@ class RpcClient(WireClient):
             request_id,
             message=message,
             images=cast(JsonValue, list(images)) if images is not None else None,
+            audios=cast(JsonValue, list(audios)) if audios is not None else None,
+            videos=cast(JsonValue, list(videos)) if videos is not None else None,
             streamingBehavior=streaming_behavior,
         )
         return request_id
 
     def abort_and_prompt(
-        self, message: str, *, images: Sequence[ImageContent] | None = None
+        self,
+        message: str,
+        *,
+        images: Sequence[ImageContent] | None = None,
+        audios: Sequence[AudioContent] | None = None,
+        videos: Sequence[VideoDataContent] | None = None,
     ) -> str:
         """Abort the current run and submit a prompt; returns its request id."""
         request_id = self._next_request_id()
@@ -1134,6 +1145,8 @@ class RpcClient(WireClient):
             request_id,
             message=message,
             images=cast(JsonValue, list(images)) if images is not None else None,
+            audios=cast(JsonValue, list(audios)) if audios is not None else None,
+            videos=cast(JsonValue, list(videos)) if videos is not None else None,
         )
         return request_id
 
@@ -1142,6 +1155,8 @@ class RpcClient(WireClient):
         message: str,
         *,
         images: Sequence[ImageContent] | None = None,
+        audios: Sequence[AudioContent] | None = None,
+        videos: Sequence[VideoDataContent] | None = None,
         streaming_behavior: StreamingBehavior | None = None,
         timeout: float | None = None,
     ) -> PromptTurn:
@@ -1166,6 +1181,8 @@ class RpcClient(WireClient):
                 request_id,
                 message=message,
                 images=cast(JsonValue, list(images)) if images is not None else None,
+                audios=cast(JsonValue, list(audios)) if audios is not None else None,
+                videos=cast(JsonValue, list(videos)) if videos is not None else None,
                 streamingBehavior=streaming_behavior,
             )
             if not agent_invoked:

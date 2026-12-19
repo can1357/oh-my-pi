@@ -3,9 +3,12 @@ import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { openrouterModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import {
+	fetchOpenRouterChatModels,
+	openrouterModelManagerOptions,
+} from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { type FetchImpl, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { withTempDir } from "./helpers/ucatalog1";
+import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
 
 const baseUrl = "https://openrouter.ai/api/v1";
 const images = "/images/models";
@@ -186,6 +189,31 @@ it("uses the keyed chat roster, but keeps bundled chat rows on chat endpoint fai
 	const { models } = await resolveProviderModels({ ...partial.options, cacheDbPath: ":memory:" }, "online");
 	expect(models.find(model => model.id === "openai/gpt-5.5")?.api).toBe("openrouter");
 	expect(models.find(model => model.id === imageOnly)?.api).toBe("openrouter-images");
+});
+
+it("lets a live chat row drop static audio and video inputs it no longer reports", async () => {
+	const id = "vendor/omni";
+	const staticRow = fixtureModel(id, "openrouter", "openrouter", {
+		baseUrl,
+		input: ["text", "image", "audio", "video"],
+	});
+	const roster = host({
+		[chat]: [chatRow(id, { input_modalities: ["text", "image"], modality: "text+image->text" })],
+	});
+	const { models } = await resolveProviderModels(
+		{ ...roster.options, staticModels: [staticRow], cacheDbPath: ":memory:" },
+		"online",
+	);
+	expect(models.find(model => model.id === id)?.input).toEqual(["text", "image"]);
+});
+
+it("keeps a bundled reference's input when a live chat row reports no modality metadata", async () => {
+	const bundled = "google/gemini-2.5-flash-lite";
+	const unbundled = "vendor/no-metadata";
+	const fetch: FetchImpl = async () => Response.json({ data: [chatRow(bundled, {}), chatRow(unbundled, {})] });
+	const models = await fetchOpenRouterChatModels({ fetch });
+	expect(models?.find(model => model.id === bundled)?.input).toEqual(["text", "image"]);
+	expect(models?.find(model => model.id === unbundled)?.input).toEqual(["text"]);
 });
 
 it("never serves one key's cached roster to another key", async () => {

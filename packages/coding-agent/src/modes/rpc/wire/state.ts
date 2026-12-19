@@ -336,14 +336,32 @@ export const stateDefs = {
 	RemoveQueuedMessageResult: {
 		removed: "boolean",
 		"images?": doc("ImageContent[]", "The removed message's images, so the client can restore them with its text."),
+		"audios?": doc(
+			"AudioContent[]",
+			"The removed message's audio attachments, so the client can restore them with its text.",
+		),
+		"videos?": doc(
+			"VideoDataContent[]",
+			"The removed message's inline video attachments, so the client can restore them with its text.",
+		),
 		"imagesDropped?": doc(
 			"boolean",
 			"Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened.",
 		),
+		"audioVideoDropped?": doc(
+			"boolean",
+			"Only ever `true`: the audio or video attachments exceeded the transport limit and were omitted; the removal still happened.",
+		),
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]", "audios?": "AudioContent[]" },
+		{
+			text: "string",
+			"richText?": "unknown",
+			"images?": "ImageContent[]",
+			"audios?": "AudioContent[]",
+			"videos?": "VideoDataContent[]",
+		},
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(
@@ -353,6 +371,10 @@ export const stateDefs = {
 			"imagesDropped?": doc(
 				"boolean",
 				"Only ever `true`: the full result exceeded the transport limit and every `images` was omitted.",
+			),
+			"audioVideoDropped?": doc(
+				"boolean",
+				"Only ever `true`: the full result exceeded the transport limit and every `audios` and `videos` was omitted.",
 			),
 			"truncated?": doc(
 				"boolean",
@@ -461,6 +483,7 @@ export const stateDefs = {
 		{
 			question: "string",
 			"images?": doc("ImageContent[]", "Images attached to the question."),
+			"audios?": doc("AudioContent[]", "Audio clips attached to the question."),
 			answer: "string",
 			status: "BtwStatus",
 			createdAt: "number.integer",
@@ -473,6 +496,7 @@ export const stateDefs = {
 		{
 			question: "string",
 			"images?": doc("ImageContent[]", "Images attached to the question."),
+			"audios?": doc("AudioContent[]", "Audio clips attached to the question."),
 			answer: "string",
 			status: "BtwStatus",
 			createdAt: "number.integer",

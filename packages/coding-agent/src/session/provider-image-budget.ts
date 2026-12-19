@@ -1,4 +1,5 @@
 import type {
+	AudioContent,
 	Context,
 	DeveloperMessage,
 	ImageContent,
@@ -10,10 +11,12 @@ import type {
 	ToolResultProviderMetadata,
 	UserContentBlock,
 	UserMessage,
+	VideoDataContent,
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
+import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -22,6 +25,7 @@ import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@o
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
 import { imageDecodeFailureReason } from "../utils/image-input";
+import { inlineMediaEncodedBudgetForModel } from "../utils/video";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
@@ -437,6 +441,62 @@ export function clampProviderContextImageBytes(
 		imageRoom -= state.fallbackTextBytes;
 		inlineBytes = state.inlineBytes;
 	}
+}
+
+/** Base64 bytes `block` sends inline: audio/video_data the wire carries, not already a URL or provider-file reference. */
+function inlineMediaBytes(block: UserContentBlock, sendsAudio: boolean, sendsVideo: boolean): number {
+	if (block.type !== "audio" && block.type !== "video_data") return 0;
+	if (!(block.type === "audio" ? sendsAudio : sendsVideo)) return 0;
+	if (block.providerFile || block.url || isUnresolvedBlobRef(block.data)) return 0;
+	return block.data.length;
+}
+
+/** Replaces an inline audio/video block dropped to fit the request, saying how to send it again. */
+function omittedMedia(block: AudioContent | VideoDataContent): TextContent {
+	const kind = block.type === "audio" ? "audio" : "video";
+	const source = block.sourcePath ? `read ${block.sourcePath} again` : "read the file again";
+	return {
+		type: "text",
+		text: `[${kind} omitted: older inline media was dropped to fit the request size limit; ${source} to resend it]`,
+	};
+}
+
+/**
+ * Drops the oldest inline audio and video blocks until the request's inline audio/video base64 fits `model`'s inline
+ * media budget, keeping the newest; each dropped block becomes a note naming how to resend it. Runs after URL and
+ * provider-file decoration: blocks the provider receives as references carry no inline bytes.
+ */
+export function clampProviderContextMediaBytes(context: Context, model: Model): Context {
+	const sendsAudio = sendsAudioInputOnWire(model);
+	const sendsVideo = sendsVideoInputOnWire(model);
+	if (!sendsAudio && !sendsVideo) return context;
+	const budget = inlineMediaEncodedBudgetForModel(model);
+	let inlineBytes = 0;
+	for (const message of context.messages) {
+		if (message.role === "assistant" || !Array.isArray(message.content)) continue;
+		for (const block of message.content) inlineBytes += inlineMediaBytes(block, sendsAudio, sendsVideo);
+	}
+	if (inlineBytes <= budget) return context;
+	const messages = context.messages.map(message => {
+		if (inlineBytes <= budget || message.role === "assistant" || !Array.isArray(message.content)) return message;
+		let content: UserContentBlock[] | undefined;
+		for (let index = 0; index < message.content.length; index++) {
+			const block = message.content[index];
+			const bytes = inlineBytes > budget ? inlineMediaBytes(block, sendsAudio, sendsVideo) : 0;
+			if (bytes > 0 && (block.type === "audio" || block.type === "video_data")) {
+				content ??= message.content.slice(0, index);
+				content.push(omittedMedia(block));
+				inlineBytes -= bytes;
+			} else {
+				content?.push(block);
+			}
+		}
+		if (!content) return message;
+		return message.role === "toolResult"
+			? { ...message, content }
+			: { ...message, content, providerPayload: undefined };
+	});
+	return { ...context, messages };
 }
 
 /**

@@ -2,13 +2,14 @@
  * Headless `/btw` turn lifecycle shared by the TUI controller and RPC mode:
  * record bookkeeping for a new topic or follow-up, and the ephemeral model turn.
  */
-import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import btwSteerPrompt from "../prompts/steering/btw-steer.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
 import type { EphemeralTurnResult } from "./agent-session-types";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwTurns } from "./btw-history";
+import type { DraftAttachments } from "../ui/composer/attachments";
 
 export interface BtwTurnStart {
 	/** The record with the new turn appended, status `running`. */
@@ -32,13 +33,16 @@ export function beginBtwTurn(
 	question: string,
 	leafId: string | null,
 	previous?: BtwHistoryRecord,
-	images?: ImageContent[],
+	attachments?: DraftAttachments,
 	title?: string,
 ): BtwTurnStart {
 	const now = Date.now();
+	const images = attachments?.images;
+	const audios = attachments?.audios;
 	const turn: BtwHistoryTurn = {
 		question,
 		...(images?.length ? { images } : {}),
+		...(audios?.length ? { audios } : {}),
 		answer: "",
 		status: "running",
 		createdAt: now,
@@ -80,6 +84,7 @@ export function btwPromptMessage(
 	images: readonly ImageContent[] | undefined,
 	flags: BtwPromptFlags,
 	timestamp: number,
+	audios?: readonly AudioContent[],
 ): Message {
 	return {
 		role: "user",
@@ -89,6 +94,7 @@ export function btwPromptMessage(
 				text: prompt.render(btwUserPrompt, { question, inject: flags.inject, working: flags.working }),
 			},
 			...(images ?? []),
+			...(audios ?? []),
 		],
 		attribution: "agent",
 		timestamp,
@@ -105,6 +111,8 @@ export function runBtwTurn(
 		question: string;
 		/** Images attached to this question; earlier turns replay their own. */
 		images?: ImageContent[];
+		/** Audio attachments sent with this question; earlier turns replay their own. */
+		audios?: AudioContent[];
 		history?: readonly BtwHistoryTurn[];
 		/**
 		 * Earlier turns as they ran (prompt, tool rounds, reply; see `btwPromptMessage` and
@@ -121,7 +129,7 @@ export function runBtwTurn(
 	const history: Message[] = args.replay ? [...args.replay] : [];
 	if (!args.replay) {
 		for (const turn of args.history ?? []) {
-			history.push(btwPromptMessage(turn.question, turn.images, args, turn.createdAt));
+			history.push(btwPromptMessage(turn.question, turn.images, args, turn.createdAt, turn.audios));
 			if (!turn.answer) continue;
 			// Saved BTW history contains visible text, not provider-native reasoning
 			// or replay signatures. These are context messages, not new billed turns.
@@ -151,6 +159,7 @@ export function runBtwTurn(
 			working: args.working,
 		}),
 		promptImages: args.images,
+		promptAudios: args.audios,
 		history,
 		conversationKey: args.conversationKey,
 		// /btw answers are read in full and saved to history: keep the

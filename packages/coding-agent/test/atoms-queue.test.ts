@@ -34,7 +34,7 @@ test("dequeue keeps secret, model and mention atoms and the correct image after 
 		content: [{ type: "text" as const, text: "Use the attached image" }, queuedImage],
 	};
 	const composer = new Composer({ text: "" });
-	composer.setRichText(["Current draft ", draft], [draftImage]);
+	composer.setRichText(["Current draft ", draft], { images: [draftImage] });
 	const ctx = {
 		composer,
 		session: { clearQueue: () => ({ steering: [toRestoredQueuedMessage(queued)], followUp: [] }) },

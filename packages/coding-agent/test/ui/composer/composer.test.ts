@@ -402,7 +402,7 @@ describe("history recall with attachments", () => {
 			resolved.push(images.length);
 			return images.map((_, i) => `/blobs/${i}.png`);
 		});
-		composer.setDraft("see [Image #1]", [IMAGE]);
+		composer.setDraft("see [Image #1]", { images: [IMAGE] });
 		await settle();
 		expect(resolved).toEqual([1]);
 		expect(composer.pendingImageLinks).toEqual(["/blobs/0.png"]);
