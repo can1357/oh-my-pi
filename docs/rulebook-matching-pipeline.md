@@ -257,6 +257,8 @@ This is advisory/contextual: prompt text asks the model to read applicable rules
 setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
 ```
 
+When the session ends, or its startup fails after this install, it puts back each snapshot it replaced while that snapshot is still its own; a snapshot another session installed since stays.
+
 Implications:
 
 - `rule://<name>` resolves against **rulebookRules**, **alwaysApplyRules**, and **registered TTSR rules**.

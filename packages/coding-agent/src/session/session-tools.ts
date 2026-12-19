@@ -274,6 +274,8 @@ interface SessionToolsOptions {
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
+	/** Identifies this session as the publisher of the process-wide skill list it republishes. */
+	listsPublisher?: object;
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
@@ -786,6 +788,7 @@ export class SessionTools {
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
 	#skills: Skill[];
+	readonly #listsPublisher: object | undefined;
 	#promptSkills: Skill[];
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
@@ -848,6 +851,7 @@ export class SessionTools {
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
 		this.#skills = options.skills ?? [];
+		this.#listsPublisher = options.listsPublisher;
 		this.#promptSkills = this.#skills;
 		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? NO_HIDDEN_SKILLS;
 		this.#restoredPromptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames;
@@ -1024,7 +1028,7 @@ export class SessionTools {
 	async replaceSkills(skills: readonly Skill[]): Promise<void> {
 		this.#skills = [...skills];
 		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
+			setActiveSkills(this.#skills, this.#listsPublisher);
 		}
 		await this.proposeHeadRefresh();
 		this.#host.notifyCommandMetadataChanged();
@@ -1076,7 +1080,7 @@ export class SessionTools {
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
-			if (published) setActiveSkills(this.#skills);
+			if (published) setActiveSkills(this.#skills, this.#listsPublisher);
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
@@ -2998,7 +3002,7 @@ export class SessionTools {
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
+			setActiveSkills(this.#skills, this.#listsPublisher);
 		}
 	}
 
