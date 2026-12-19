@@ -72,6 +72,8 @@ Compare @src/auth/refresh.ts with @test/auth/refresh.test.ts. The attached scree
 
 Tool cards are the audit trail between your prompt and the final answer.
 
+In inline mode, a running tool card that doesn't fit on screen can hide earlier output to keep the newest output visible. The hidden rows can move into your terminal's scrollback once the card finishes.
+
 - Press `Ctrl+O` to expand or collapse tool output and full diffs.
 - Press `Ctrl+Shift+O` to cycle `display.toolActivity` through three modes:
   - `detailed` (default): full tool cards with arguments and output previews.
