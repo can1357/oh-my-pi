@@ -52,6 +52,11 @@ const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
 const CURSOR_CLAUDE_MODEL = getBundledModel("cursor", "claude-opus-5-high");
 const CURSOR_GPT_MODEL = getBundledModel("cursor", "gpt-5.5");
 const DEEPSEEK_MODEL = getBundledModel("deepseek", "deepseek-flash");
+const PASS_ASTRA = getBundledModel("stencil", "openai/gpt-6.3-astra");
+const PASS_OPUS = getBundledModel("stencil", "anthropic/claude-opus-5-5");
+const PASS_NEON = getBundledModel("stencil", "google/gemini-4-neon");
+const PASS_DEEPSEEK = getBundledModel("stencil", "deepseek/deepseek-v4.1-flash");
+const PASS_UNKNOWN = testModel("openai-responses", "stencil", "openai/unknown", PASS_ASTRA.baseUrl, 1_000_000);
 const MINIMAX_M4_MODEL = getBundledModel("minimax", "MiniMax-M4");
 const MINIMAX_CN_M4_MODEL = getBundledModel("minimax-cn", "MiniMax-M4");
 const GOOGLE_AI_ULTRA_MODEL = getBundledModel("google-ai-ultra", "gemini-4-neon");
@@ -203,6 +208,12 @@ describe("provider context image budgets", () => {
 		["Claude on Cursor", CURSOR_CLAUDE_MODEL, 20],
 		["GPT on Cursor", CURSOR_GPT_MODEL, 60],
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
+		["Astra on omp pass", PASS_ASTRA, 200],
+		["Opus on omp pass", PASS_OPUS, 600],
+		["Haiku on omp pass", getBundledModel("stencil", "anthropic/claude-haiku-5-5"), 600],
+		["Neon on omp pass", PASS_NEON, 80],
+		["DeepSeek on omp pass", PASS_DEEPSEEK, 600],
+		["an unmeasured model on the same omp pass host", PASS_UNKNOWN, 5],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
 		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
 		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
@@ -238,6 +249,24 @@ describe("provider context image budgets", () => {
 		expect(imageData(clampProviderContextImages(images(budget + 1), model, percent))).toEqual(
 			seq(budget + 1 - step, i => `image-${i + step}`),
 		);
+	});
+
+	it("applies the omp pass byte budget across wires without extending it to unmeasured models", () => {
+		const half = "A".repeat(24_000_000);
+		const atCap = ctx([look(half, 1), look(half, 2)]);
+		const over = ctx([...atCap.messages, look("AAAA", 3)]);
+		for (const model of [PASS_ASTRA, PASS_OPUS, PASS_NEON]) {
+			expect(clampProviderContextImageBytes(atCap, model)).toBe(atCap);
+			expect(imageData(clampProviderContextImageBytes(over, model))).toEqual([half, "AAAA"]);
+		}
+		expect(clampProviderContextImageBytes(over, PASS_UNKNOWN)).toBe(over);
+	});
+
+	it("keeps the 20 MB cap even for the newest DeepSeek image on omp pass", () => {
+		const atCap = ctx([look("A".repeat(20_000_000))]);
+		expect(clampProviderContextImageBytes(atCap, PASS_DEEPSEEK)).toBe(atCap);
+		const over = ctx([look("A".repeat(20_000_004))]);
+		expect(imageData(clampProviderContextImageBytes(over, PASS_DEEPSEEK))).toEqual([]);
 	});
 
 	it("drops the oldest images over DeepSeek's 40 MiB inline-image budget", () => {

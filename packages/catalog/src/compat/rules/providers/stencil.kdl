@@ -28,6 +28,37 @@ provider "stencil" {
 	// and Chat Completions; `providers.deltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
 
+	// Cloud rejects request bodies over 64 MiB (413 body_too_large) on Messages,
+	// Responses and Chat Completions. Leave room for history, tools and the JSON
+	// envelope. A custom gateway keeps its own limits. Only budget tested routes.
+	models "openai/gpt-6.3-astra" "anthropic/claude-opus-5-5" "anthropic/claude-haiku-5-5" "google/gemini-4-neon" {
+		catalog-endpoint-budgets #true
+		request-body-byte-limit 67108864
+		inline-image-byte-budget 48000000
+	}
+	// Astra accepted 1,000 small images but failed at 2,000. Stay at the
+	// generic OpenAI budget rather than treating that failure as a limit.
+	models "openai/gpt-6.3-astra" {
+		official-image-count-budget 200
+	}
+	// Claude rejects 601 images.
+	models "anthropic/claude-opus-5-5" "anthropic/claude-haiku-5-5" {
+		official-image-count-budget 600
+	}
+	// Cloud accepted 601 images; keep DeepSeek's documented 600
+	// (https://api-docs.deepseek.com/guides/vision#limits). A 20 MB image
+	// completed but 60 MB stalled. Omit request-body-byte-limit: it would
+	// let the newest images exceed 20 MB. A large text body can still hit 413.
+	models "deepseek/deepseek-v4.1-flash" {
+		catalog-endpoint-budgets #true
+		official-image-count-budget 600
+		inline-image-byte-budget 20000000
+	}
+	// Neon read the first and last markers in an 80-image, 32 MB request.
+	models "google/gemini-4-neon" {
+		official-image-count-budget 80
+	}
+
 	// Public fallback for cold starts; costs mirror Cloud's primary-route list
 	// prices. Live /v1/models replaces the chat roster.
 	seed api="openai-responses" base-url="https://cloud.stencil.so/v1" {
