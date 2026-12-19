@@ -16,6 +16,7 @@
 - Cache replays now respect the Responses output minimum and keep adaptive thinking within the replay budget ([#23347](https://github.com/can1357/oh-my-pi/pull/23347) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - LiteLLM streams now record the proxy's per-request cost even for routing aliases without a fixed price ([#23254](https://github.com/can1357/oh-my-pi/issues/23254), [#23274](https://github.com/can1357/oh-my-pi/pull/23274) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - Fast support for Anthropic-compatible models follows their resolved compat: a first-party alias supports Fast, while an explicit `firstPartyProvider: false` or a model that always sends Fast does not ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
+- An Antigravity CLI request rejected because another request on the same session was still running no longer arms the idle shutdown that closes the running request's host ([#19391](https://github.com/can1357/oh-my-pi/pull/19391) by [@eggpeat](https://github.com/eggpeat))
 
 ### Removed
 
@@ -73,9 +74,6 @@
 
 - `/fast` and `/ultrafast` now switch to an eligible account before falling back to standard speed while account checks are pending. Concurrent Fast refusals no longer disable the selected speed setting.
 - OpenAI Codex requests over WebSocket now fail after the pong timeout (60 seconds by default) if the connection stops responding to pings, instead of hanging indefinitely.
-### Fixed
-
-- Fixed abandoned Antigravity CLI tool turns keeping a background process, its tool listener and a session entry alive indefinitely; an idle host now shuts down and a later tool result replays the conversation ([#19391](https://github.com/can1357/oh-my-pi/pull/19391) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.7.1] - 2026-12-17
 

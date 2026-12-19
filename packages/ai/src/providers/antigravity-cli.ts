@@ -120,26 +120,24 @@ async function runStep(
 	const retained = implicitSessions.get(implicitKey);
 	const host = retained?.host ?? new AgyHost();
 	const entry = retained ?? { host };
-	// A rejected overlapping step does not own the host's idle deadline. In
-	// particular, it must not arm retirement for the request still streaming.
-	const overlapping = host.hasActiveStep;
-	if (!overlapping) {
-		clearTimeout(retained?.idle);
-		delete retained?.idleSince;
-		// Register before publishing any terminal event: callers can immediately
-		// start the next stream when toolUse resolves, before our finally runs.
-		implicitSessions.set(implicitKey, entry);
+	// The host rejects an overlapping step; it must not touch the running request's idle deadline.
+	if (host.hasActiveStep) {
+		await host.step(model, context, stepOptions, writer);
+		return;
 	}
+	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
+	// Register before publishing any terminal event: callers can immediately
+	// start the next stream when toolUse resolves, before our finally runs.
+	implicitSessions.set(implicitKey, entry);
 	try {
 		await host.step(model, context, stepOptions, writer);
 	} finally {
-		if (!overlapping) {
-			if (host.hasPendingTurn || options.sessionId) {
-				retireWhenIdle(implicitKey, entry);
-			} else {
-				implicitSessions.delete(implicitKey);
-				await host.dispose();
-			}
+		if (host.hasPendingTurn || options.sessionId) {
+			retireWhenIdle(implicitKey, entry);
+		} else {
+			implicitSessions.delete(implicitKey);
+			await host.dispose();
 		}
 	}
 }
