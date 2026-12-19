@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `OMP_DISABLE_FILE_TRACKING` (alias `PI_DISABLE_FILE_TRACKING`) opts a spawned command's process tree out of the bash tool's Linux file-change tracking (`seccomp_unotify`), so processes meant to outlive the session (multiplexer servers, editor daemons) are not left holding a filter whose listener is gone — tracked calls in them would fail with `ENOSYS` after the session exits ([#23191](https://github.com/can1357/oh-my-pi/issues/23191)).
+
 ### Fixed
 
 - Fixed macOS looping on a "pi_natives.darwin-*.node Not Opened" alert when the Chrome extension's native host was the first to start a newly updated `omp` ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria))
