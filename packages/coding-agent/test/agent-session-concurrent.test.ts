@@ -1773,6 +1773,79 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 		},
 	);
 
+	const COMMAND_CUSTOM = "Custom message a command sent while the run streamed";
+
+	/**
+	 * A session whose `/note` command sends {@link COMMAND_CUSTOM} as a custom follow-up, from its handler or from a timer
+	 * it leaves behind, and a turn that is refused once that send settled.
+	 */
+	async function startWithNoteCommand(
+		from: "handler" | "timer",
+		contexts: Context[],
+	): Promise<{ s: AgentSession; calls: { count: number }; settle: () => Promise<void> }> {
+		const queued = Promise.withResolvers<void>();
+		const tracked: { sends?: Promise<unknown>[] } = {};
+		const sent = () => void Promise.allSettled(tracked.sends ?? []).then(() => queued.resolve());
+		const { s, calls, settle, sends } = await startWithExtension(
+			[refusedOnceQueued(queued.promise), recorded(contexts, finish())],
+			pi => {
+				const send = () =>
+					pi.sendMessage(
+						{ customType: "command-note", content: COMMAND_CUSTOM, display: false },
+						{ deliverAs: "followUp" },
+					);
+				pi.registerCommand("note", {
+					handler: async () => {
+						if (from === "timer") {
+							setTimeout(() => {
+								send();
+								sent();
+							}, 0);
+							return;
+						}
+						send();
+					},
+				});
+			},
+		);
+		tracked.sends = sends;
+		let ran = false;
+		s.subscribe(event => {
+			if (ran || event.type !== "message_start" || event.message.role !== "assistant") return;
+			ran = true;
+			void s.prompt("/note").then(() => from === "handler" && sent());
+		});
+		return { s, calls, settle };
+	}
+
+	// Failure mode: the refused route withholds every queued message the user did not author, so a custom follow-up a
+	// user command sends while its handler runs, input the user asked for, waits for another request.
+	it("delivers a custom follow-up a user command sends while the refused run streams as a fresh run", async () => {
+		const contexts: Context[] = [];
+		const { s, calls, settle } = await startWithNoteCommand("handler", contexts);
+
+		await run(s, "First request");
+		await settle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, COMMAND_CUSTOM)).toBe(true);
+	});
+
+	// Failure mode: keeping a user command's custom follow-up deliverable also frees the one a timer the command left
+	// sends after its handler returned; that is the extension's own input and waits for the next explicit request.
+	it("keeps a custom follow-up a command's leftover timer sends while the refused run streams", async () => {
+		const contexts: Context[] = [];
+		const { s, calls, settle } = await startWithNoteCommand("timer", contexts);
+
+		await run(s, "First request");
+		await settle();
+		expect(calls.count).toBe(1);
+		expect(s.agent.hasDeliverableQueuedMessages()).toBe(false);
+
+		await run(s, "Next request");
+		expect(lastRequestCarries(contexts, [COMMAND_CUSTOM]).counts).toEqual([1]);
+	});
+
 	const GOAL_CONTINUATION = "Continue toward the goal.";
 
 	// Failure mode: a goal continuation (the RPC and interactive goal modes send it as an inside custom prompt) starts a

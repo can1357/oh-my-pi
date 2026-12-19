@@ -1417,10 +1417,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (`clearQueue({ forInterrupt: true })`). The abort that follows takes them out of the
 	 *  queues and records them in the transcript without starting a turn. */
 	#interruptWithdrawnMessages = new WeakSet<AgentMessage>();
-	/** Queued messages, with their companions, from input that is not explicit and not sent by a running user command
-	 *  (an extension's `sendUserMessage`, an inside or synthetic prompt, an aside kept after a refused run): after a
-	 *  refused run they are withheld as agent input, whatever their attribution. */
-	readonly #automaticQueuedMessages = new WeakSet<AgentMessage>();
+	/** How queued input that is not explicit was sent, recorded when it is queued: `automatic` (an extension's
+	 *  `sendUserMessage`, an inside or synthetic prompt, an aside kept after a refused run, with their companions) is
+	 *  withheld after a refused run whatever its attribution; `command` (a custom message a running user command sent)
+	 *  stays deliverable whatever its attribution. */
+	readonly #queuedInputOrigin = new WeakMap<AgentMessage, "automatic" | "command">();
 	/** A turn ended on its own since the last run-stopping user interrupt, so background
 	 *  completions may wake the session again. Separate from the suppression latch, which
 	 *  still holds the user's own queued follow-up until they resume deliberately. */
@@ -2059,7 +2060,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// records keep their outside wake.
 		if (this.#latestRunRefused()) {
 			for (const record of this.#irc.takeAutomaticAsides()) {
-				this.#automaticQueuedMessages.add(record);
+				this.#queuedInputOrigin.set(record, "automatic");
 				this.agent.followUp(record);
 			}
 			this.#withholdAutomaticQueuedInput();
@@ -6701,11 +6702,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Leave automatic queued input (all but explicit user prompts and their companions) to a later explicit request. */
 	#withholdAutomaticQueuedInput(): void {
 		this.agent.withholdQueuedMessages(
-			[...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(
-				message =>
-					this.#automaticQueuedMessages.has(message) ||
-					(!isUserAuthoredQueuedMessage(message) && !isHiddenUserCompanion(message)),
-			),
+			[...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(message => {
+				const origin = this.#queuedInputOrigin.get(message);
+				if (origin !== undefined) return origin === "automatic";
+				return !isUserAuthoredQueuedMessage(message) && !isHiddenUserCompanion(message);
+			}),
 		);
 	}
 
@@ -12513,7 +12514,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			richText,
 		);
 		if (automatic) {
-			for (const message of queued) this.#automaticQueuedMessages.add(message);
+			for (const message of queued) this.#queuedInputOrigin.set(message, "automatic");
 		}
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -13388,6 +13389,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (options?.origin !== "outside") this.#allowQueuedMessageDrainRetry();
 
+			if (userCommandSend) this.#queuedInputOrigin.set(normalizedAppMessage, "command");
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(normalizedAppMessage);
 			} else {
