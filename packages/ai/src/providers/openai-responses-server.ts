@@ -10,6 +10,7 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import {
 	isOpenAIReasoningEffort,
@@ -142,6 +143,28 @@ function makeFuncCallId(): string {
 
 function makeCustomCallId(): string {
 	return `ctc_${uuidNoDashes()}`;
+}
+
+/**
+ * APIs whose streams can attach a Gemini tool call's thought signature after `toolcall_start`: openai-completions
+ * (a per-call `extra_content` or `function.thought_signature`, OpenRouter's encrypted `reasoning_details`, the
+ * message's signature) and google-interactions (a step's or a delta's signature).
+ */
+const LATE_TOOL_CALL_SIGNATURE_APIS: Record<string, true> = { "openai-completions": true, "google-interactions": true };
+
+/**
+ * Whether a tool call that starts in `partial` is held until `toolcall_end`. A signed call's item ID is its thought
+ * signature, and a client checks that every event of an item names the ID its added item carried, so each argument
+ * delta of a signed call that streams repeats the signature (tens of KB for Gemini). A held call sends its added
+ * item and its argument text once, when it ends. Held: a call signed at `toolcall_start`, and a Gemini call on an
+ * API that can sign it only at its end. Every other call streams as it comes and keeps the ID it started with.
+ */
+function holdsToolCall(partial: AssistantMessage, call: ToolCall | undefined): boolean {
+	if (call?.thoughtSignature) return true;
+	return (
+		LATE_TOOL_CALL_SIGNATURE_APIS[partial.api] === true &&
+		classifyModel(partial.provider, partial.model, { lenient: true }).class === "gemini"
+	);
 }
 
 // ─── inbound parser helpers ─────────────────────────────────────────────────
@@ -758,14 +781,19 @@ function wireCallId(id: string): string {
  * Walk the assistant content array and group consecutive TextContent into a
  * single message item; each ThinkingContent / ToolCall is its own item.
  * `streamed` holds the items already sent as `output_item.done`, by output
- * index; their IDs are kept so the completed response matches the stream.
+ * index; their IDs are kept, and each sits at its output index, so the
+ * completed response matches the stream.
  */
 function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputItem[]): OutputItem[] {
 	const out: OutputItem[] = [];
 	// Positions can drift when the final message holds parts that never streamed;
-	// reusing an ID only from an item of the same type keeps IDs unique.
+	// reusing an ID only from an item of the same type keeps IDs unique. Messages
+	// and reasoning are matched in order among themselves, since a held tool call
+	// streams after the items that follow it.
+	const streamedOthers = (streamed ?? []).filter(item => item?.type === "message" || item?.type === "reasoning");
+	let othersBuilt = 0;
 	const streamedId = (type: "message" | "reasoning"): string | undefined => {
-		const item = streamed?.[out.length];
+		const item = streamedOthers[othersBuilt];
 		return item?.type === type ? item.id : undefined;
 	};
 	// A tool call is matched by its call ID, which the drift cannot move; each streamed item is reused once.
@@ -781,6 +809,7 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 	const flushMessage = () => {
 		if (pendingMessage) {
 			out.push(pendingMessage);
+			othersBuilt++;
 			pendingMessage = null;
 			pendingMessageSignature = undefined;
 		}
@@ -808,6 +837,7 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 		} else if (part.type === "thinking") {
 			flushMessage();
 			out.push(buildReasoningItem(part, streamedId("reasoning")));
+			othersBuilt++;
 		} else if (part.type === "toolCall") {
 			flushMessage();
 			const finished = streamedCalls.get(wireCallId(part.id))?.shift();
@@ -853,7 +883,20 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 		// RedactedThinking / Image are silently dropped — no direct Responses wire representation.
 	}
 	flushMessage();
-	return out;
+	if (!streamed) return out;
+	// Each streamed item sits at its output index; an item that never streamed follows the item before it.
+	const streamedIndex = new Map<string, number>();
+	streamed.forEach((item, index) => {
+		if (item) streamedIndex.set(item.id, index);
+	});
+	let anchor = -1;
+	const ordered = out.map((item, order) => {
+		const index = streamedIndex.get(item.id);
+		if (index !== undefined) anchor = index;
+		return { item, key: index ?? anchor + 0.5, order };
+	});
+	ordered.sort((a, b) => a.key - b.key || a.order - b.order);
+	return ordered.map(entry => entry.item);
 }
 
 function buildUsage(message: AssistantMessage): Record<string, unknown> {
@@ -933,11 +976,9 @@ interface OpenFunctionCall {
 	customWireName?: string;
 	namespace?: string;
 	/**
-	 * The call's thought signature: the final item's ID, which clients echo back and
-	 * {@link parseRequest} restores as `thoughtSignature`. Gemini's runs to tens of KB, so the added
-	 * item and every argument delta stream under `itemId`; the signature takes over at the done events.
+	 * Set while the call is held: its added item and argument text wait for `toolcall_end` ({@link holdsToolCall}).
 	 */
-	signature?: string;
+	held?: boolean;
 }
 interface OpenComputerCall {
 	kind: "computer_call";
@@ -1053,14 +1094,33 @@ export function encodeStream(
 				state.open = next;
 				return next;
 			};
+			const emitToolCallAdded = (call: OpenFunctionCall): void => {
+				const common = {
+					id: call.itemId,
+					call_id: call.callId,
+					name: call.name,
+					...(call.namespace ? { namespace: call.namespace } : {}),
+					status: "in_progress",
+				};
+				const item = call.customWireName
+					? { type: "custom_tool_call" as const, ...common, input: "" }
+					: { type: "function_call" as const, ...common, arguments: "" };
+				emit("response.output_item.added", { output_index: call.outputIndex, item });
+			};
+			const emitToolCallDelta = (call: OpenFunctionCall, delta: string): void => {
+				emit(
+					call.customWireName ? "response.custom_tool_call_input.delta" : "response.function_call_arguments.delta",
+					{ item_id: call.itemId, output_index: call.outputIndex, delta },
+				);
+			};
 			const openToolCall = (
 				partial: AssistantMessage,
 				contentIndex: number,
 			): OpenFunctionCall | OpenComputerCall => {
-				const itemOutputIndex = allocateOutputIndex();
 				const part = partial.content[contentIndex];
 				const tc = part && part.type === "toolCall" ? part : undefined;
 				if (tc?.providerMetadata?.type === "computer") {
+					const itemOutputIndex = allocateOutputIndex();
 					const metadata = tc.providerMetadata;
 					const item = {
 						type: "computer_call" as const,
@@ -1090,47 +1150,40 @@ export function encodeStream(
 						? tc.customWireName
 						: undefined;
 				const isCustom = customWireName !== undefined;
-				const itemId = isCustom ? makeCustomCallId() : makeFuncCallId();
 				const callId = wireCallId(tc?.id ?? "");
 				const name = customWireName ?? tc?.name ?? "";
 				const namespace =
 					tc && typeof tc.namespace === "string" && tc.namespace.length > 0 ? tc.namespace : undefined;
-				const item = isCustom
-					? {
-							type: "custom_tool_call" as const,
-							id: itemId,
-							call_id: callId,
-							name,
-							...(namespace ? { namespace } : {}),
-							input: "",
-							status: "in_progress",
-						}
-					: {
-							type: "function_call" as const,
-							id: itemId,
-							call_id: callId,
-							name,
-							...(namespace ? { namespace } : {}),
-							arguments: "",
-							status: "in_progress",
-						};
-				emit("response.output_item.added", { output_index: itemOutputIndex, item });
+				const held = holdsToolCall(partial, tc);
+				// One ID for the whole item: a client checks that every event of an item names the ID its added item
+				// carried, and replays a signed call by that ID, which `parseRequest` restores as its signature. A held
+				// call takes its output index when its added item goes out, so the added items stay in index order.
 				const next: OpenFunctionCall = {
 					kind: "function_call",
-					itemId,
-					outputIndex: itemOutputIndex,
+					itemId: tc?.thoughtSignature ?? (isCustom ? makeCustomCallId() : makeFuncCallId()),
+					outputIndex: held ? -1 : allocateOutputIndex(),
 					contentIndex,
 					callId,
 					name,
 					argsText: "",
 					...(isCustom ? { customWireName } : {}),
 					...(namespace ? { namespace } : {}),
-					...(tc?.thoughtSignature ? { signature: tc.thoughtSignature } : {}),
+					...(held ? { held: true } : {}),
 				};
+				if (!held) emitToolCallAdded(next);
 				openToolCalls.set(contentIndex, next);
 				openItemsByContentIndex.set(contentIndex, next);
 				state.open = next;
 				return next;
+			};
+
+			/** Sends a held call's added item and the argument text it held, under its final ID and output index. */
+			const releaseHeldToolCall = (call: OpenFunctionCall): void => {
+				if (!call.held) return;
+				call.held = false;
+				call.outputIndex = allocateOutputIndex();
+				emitToolCallAdded(call);
+				if (call.argsText) emitToolCallDelta(call, call.argsText);
 			};
 
 			const closeComputerCall = (call: OpenComputerCall): void => {
@@ -1150,8 +1203,9 @@ export function encodeStream(
 			};
 
 			const closeFunctionCall = (call: OpenFunctionCall): void => {
+				releaseHeldToolCall(call);
 				const common = {
-					id: call.signature ?? call.itemId,
+					id: call.itemId,
 					call_id: call.callId ?? "",
 					...(call.namespace ? { namespace: call.namespace } : {}),
 					status: "completed" as const,
@@ -1342,19 +1396,7 @@ export function encodeStream(
 							const cur = toolCallForEvent(ev.contentIndex);
 							if (!cur || cur.kind === "computer_call") break;
 							cur.argsText += ev.delta;
-							if (cur.customWireName) {
-								emit("response.custom_tool_call_input.delta", {
-									item_id: cur.itemId,
-									output_index: cur.outputIndex,
-									delta: ev.delta,
-								});
-							} else {
-								emit("response.function_call_arguments.delta", {
-									item_id: cur.itemId,
-									output_index: cur.outputIndex,
-									delta: ev.delta,
-								});
-							}
+							if (!cur.held) emitToolCallDelta(cur, ev.delta);
 							break;
 						}
 						case "toolcall_end": {
@@ -1374,11 +1416,13 @@ export function encodeStream(
 							// Promote possibly-late info from the canonical ToolCall.
 							if (tc.customWireName && !cur.customWireName) cur.customWireName = tc.customWireName;
 							if (tc.namespace) cur.namespace = tc.namespace;
-							// A signature can land only now (OpenRouter's encrypted Gemini details).
-							if (tc.thoughtSignature) cur.signature = tc.thoughtSignature;
-							const itemId = cur.signature ?? cur.itemId;
+							// A held call takes its signature as its ID now; any other call keeps the ID its added item
+							// carried.
+							if (cur.held && tc.thoughtSignature) cur.itemId = tc.thoughtSignature;
+							const itemId = cur.itemId;
 							cur.callId = wireCallId(tc.id);
 							cur.name = cur.customWireName ?? tc.name;
+							releaseHeldToolCall(cur);
 							if (cur.customWireName) {
 								// Custom tool: raw input string. Streamed deltas accumulated
 								// the wire-level body; fall back to `arguments.input` from
