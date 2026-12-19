@@ -3,8 +3,8 @@
  * so per-line scores and the kept/hidden split can be reported over the original's own lines.
  */
 
-/** A line the line cap shortened (`<first 280 chars> …[+N chars: line K]`): it stands for the original line it starts. */
-const CAPPED = / …\[\+[\d,]+ chars: line \d+\]$/;
+/** A capped line may keep a path suffix after the marker. Both pieces stand for one original line. */
+const CAPPED = / …\[\+([\d,]+) chars: line \d+\](.*)$/;
 /** How far past the last match a capped line's original is looked for. */
 const CAP_SCAN = 4_096;
 
@@ -42,8 +42,12 @@ export function matchLine(base: readonly string[], index: Map<string, number[]>,
 	const capped = CAPPED.exec(line);
 	if (!capped) return -1;
 	const head = line.slice(0, capped.index);
+	const tail = capped[2];
+	const length = head.length + Number(capped[1].replaceAll(",", "")) + tail.length;
 	const end = Math.min(base.length, from + CAP_SCAN);
-	for (let j = from; j < end; j++) if (base[j].length > head.length && base[j].startsWith(head)) return j;
+	for (let j = from; j < end; j++) {
+		if (base[j].length === length && base[j].startsWith(head) && base[j].endsWith(tail)) return j;
+	}
 	return -1;
 }
 

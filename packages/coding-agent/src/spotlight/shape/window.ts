@@ -216,6 +216,7 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 	let header: DiffHeader | undefined;
 	let allSeen = false;
 	let remaining = 0;
+	let binaryBlocks = 0;
 	for (let i = first; i < lines.length; i++) {
 		if (lines[i].startsWith("diff --git ")) {
 			let end = i;
@@ -223,15 +224,22 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 			while (end - i < 6 && DIFF_METADATA.test(lines[end + 1] ?? "")) end++;
 			// Only a pair before the hunk names files. A deletion and addition inside it can also read `---` / `+++`.
 			if (lines[end + 1]?.startsWith("--- ") && lines[end + 2]?.startsWith("+++ ")) end += 2;
-			if (lines[end + 1]?.startsWith("Binary files ")) end++;
+			if (lines[end + 1]?.startsWith("Binary files ") || lines[end + 1] === "GIT binary patch") end++;
 			header = { start: i, end };
 			allSeen = true;
 			remaining = 0;
+			binaryBlocks = 0;
 		} else if (header && i > header.end) {
 			// A following command (e.g. git status --short) can start with a patch prefix too.
-			// Context consumes a line on both sides, additions and deletions on just one.
 			const line = lines[i];
-			if (line.startsWith("@@ ")) {
+			if (lines[header.end] === "GIT binary patch") {
+				// Forward and reverse blocks each have a size line, base85 rows and a blank terminator.
+				if (i === header.end + 1 || lines[i - 1] === "") {
+					if (binaryBlocks < 2 && /^(?:literal|delta) \d+$/.test(line)) binaryBlocks++;
+					else header = undefined;
+				} else if (line && !/^[A-Za-z](?:[!-~]{5}){1,13}$/.test(line)) header = undefined;
+			} else if (line.startsWith("@@ ")) {
+				// Context consumes a line on both sides, additions and deletions on just one.
 				const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
 				if (hunk) remaining = Number(hunk[1] ?? 1) + Number(hunk[2] ?? 1);
 				else header = undefined;
