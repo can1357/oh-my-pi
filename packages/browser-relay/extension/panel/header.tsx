@@ -5,7 +5,7 @@ import { Check, ChevronDown, Ellipsis, FolderPlus, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { PanelCollabHost, PanelPastSession, RpcSessionInfo } from "../messages";
 import { pastTitle } from "./tab-context";
-import { IconButton, Menu, type MenuEntry, useEscape, useOutsidePress } from "./ui";
+import { IconButton, Menu, type MenuEntry, useEscape, useFocusReturn, useOutsidePress } from "./ui";
 
 /** Which session the panel is showing, in the switcher's terms. */
 export type Attached = { kind: "collab"; instanceId: string } | { kind: "rpc"; sessionKey: string };
@@ -47,15 +47,19 @@ function SessionSwitcher(props: {
 	pastSessions: PastSessions | null;
 	onAttach(host: PanelCollabHost): void;
 	onOpenRpc(info: RpcSessionInfo): void;
-	onNewIn(cwd: string): void;
+	onNewIn(cwd: string): void | Promise<void>;
 	onResume(past: PanelPastSession): void;
 	onClose(): void;
 }): ReactNode {
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const inputRef = useRef<HTMLInputElement | null>(null);
 	const [cwd, setCwd] = useState(props.defaultCwd);
+	const focusReturn = useFocusReturn();
 	useEscape(true, props.onClose);
-	useOutsidePress(rootRef, true, props.onClose);
+	useOutsidePress(rootRef, true, () => {
+		focusReturn.suppress();
+		props.onClose();
+	});
 
 	const rows = useMemo((): SwitcherRow[] => {
 		const hosts = [...props.hosts].sort((a, b) => b.startedAt - a.startedAt);
@@ -87,6 +91,7 @@ function SessionSwitcher(props: {
 	);
 
 	useEffect(() => {
+		focusReturn.capture();
 		rootRef.current?.focus();
 	}, []);
 
@@ -99,20 +104,38 @@ function SessionSwitcher(props: {
 				props.onOpenRpc(row.info);
 				break;
 			case "dir":
-				props.onNewIn(row.cwd);
-				break;
+				void Promise.resolve(props.onNewIn(row.cwd)).then(
+					() => {
+						focusReturn.suppress();
+						props.onClose();
+					},
+					() => {
+						props.onClose();
+					},
+				);
+				return;
 			case "past":
 				props.onResume(row.past);
 				break;
 			case "new":
-				if (document.activeElement === inputRef.current) props.onNewIn(cwd.trim() || props.defaultCwd);
-				else {
-					inputRef.current?.focus();
-					inputRef.current?.select();
+				if (document.activeElement === inputRef.current) {
+					void Promise.resolve(props.onNewIn(cwd.trim() || props.defaultCwd)).then(
+						() => {
+							focusReturn.suppress();
+							props.onClose();
+						},
+						() => {
+							props.onClose();
+						},
+					);
 					return;
 				}
-				break;
+				inputRef.current?.focus();
+				inputRef.current?.select();
+				return;
 		}
+		// Navigation moves focus to the chosen chat's composer, not back to the switcher button.
+		focusReturn.suppress();
 		props.onClose();
 	};
 
@@ -201,8 +224,15 @@ function SessionSwitcher(props: {
 					type="button"
 					className="sh-btn sh-btn-primary pn-btn pn-btn--small"
 					onClick={() => {
-						props.onNewIn(cwd.trim() || props.defaultCwd);
-						props.onClose();
+						void Promise.resolve(props.onNewIn(cwd.trim() || props.defaultCwd)).then(
+							() => {
+								focusReturn.suppress();
+								props.onClose();
+							},
+							() => {
+								props.onClose();
+							},
+						);
 					}}
 				>
 					Start
@@ -252,7 +282,7 @@ export interface HeaderProps {
 	onSwitcher(open: boolean): void;
 	onAttach(host: PanelCollabHost): void;
 	onOpenRpc(info: RpcSessionInfo): void;
-	onNewIn(cwd: string): void;
+	onNewIn(cwd: string): void | Promise<void>;
 	onNewChat(): void;
 	/** Previous chats for the switcher; null until the first listing lands. */
 	pastSessions: PastSessions | null;

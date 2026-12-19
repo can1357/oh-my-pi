@@ -12,6 +12,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { focusIsIdle } from "./ui";
 
 /** What the user typed, read out of the editor. */
 export interface EditorContent {
@@ -78,6 +79,8 @@ function serialize(
 export interface EditorProps {
 	handle: Ref<EditorHandle>;
 	disabled: boolean;
+	/** False while the panel is still deciding which chat owns this tab; don't take focus before it knows. */
+	ready: boolean;
 	/** Fixed placeholder; the two default hints rotate when absent. */
 	placeholder?: string;
 	/** Empty ↔ non-empty transitions, for the Send button. */
@@ -222,6 +225,14 @@ export function Editor(props: EditorProps): ReactNode {
 		document.addEventListener("selectionchange", onSelection);
 		return () => document.removeEventListener("selectionchange", onSelection);
 	}, []);
+
+	// Focus the field when it appears (the panel opens, a new chat lands, an ask card clears) and when a
+	// connecting chat becomes editable. A contenteditable cannot use React's `autoFocus`; leave focus
+	// alone when another control (a menu or sheet) took it, or the panel has not settled ownership yet.
+	useEffect(() => {
+		if (props.disabled || !props.ready || !focusIsIdle()) return;
+		rootRef.current?.focus();
+	}, [props.disabled, props.ready]);
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
 		// An IME composition owns its keys; WebKit even sends the confirming Enter after `compositionend`, which

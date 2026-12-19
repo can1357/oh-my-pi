@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The side panel’s message box now receives focus when the panel opens or switches chats, and closing a menu or dialog returns focus to where you were, so you can type right away ([#23528](https://github.com/can1357/oh-my-pi/pull/23528) by [@pike00](https://github.com/pike00)).
+
 ## [19.8.0] - 2026-12-17
 
 ### Changed
