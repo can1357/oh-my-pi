@@ -205,9 +205,8 @@ fn dense_restack_summary(input: &str, exit_code: i32) -> Option<String> {
 /// Extract the branch name from a `Deleted branch <name>` / `deleted branch
 /// <name>` line.
 fn deleted_branch_name(line: &str) -> Option<String> {
-	let lower = line.to_ascii_lowercase();
 	let marker = "deleted branch ";
-	let pos = lower.find(marker)?;
+	let pos = primitives::with_ascii_lowercase(line, |lower| lower.find(marker))?;
 	let rest = line[pos + marker.len()..].trim_start();
 	let name = rest
 		.split_whitespace()
