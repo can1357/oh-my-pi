@@ -1181,6 +1181,14 @@ describe("Coding Agent Tools", () => {
 				"a\r\nNEW\r\nc\r\n",
 			],
 			["an LF file, keeping LF", "a\nsecond\nc\n", "second\n", "NEW\n", false, "a\nNEW\nc\n"],
+			[
+				"a mixed file keeping the ending of each untouched line",
+				"first\r\nsecond\nthird\r\nfourth\n",
+				"third\n",
+				"REPLACED\n",
+				false,
+				"first\r\nsecond\nREPLACED\r\nfourth\n",
+			],
 		])("replaces %s", async (_name, content, oldString, newString, replaceAll, expected) => {
 			const testFile = put("edit.txt", content);
 
