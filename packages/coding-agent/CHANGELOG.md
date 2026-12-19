@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Listing a project's or session's prompts is faster with large prompt histories ([#23378](https://github.com/can1357/oh-my-pi/pull/23378) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Prompts submitted while another omp process is writing the prompt history are saved on the next try instead of being lost ([#23378](https://github.com/can1357/oh-my-pi/pull/23378) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
