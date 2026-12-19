@@ -89,6 +89,7 @@ function mockEphemeralPrediction(session: AgentSession, replies: readonly string
 		return {
 			replyText,
 			assistantMessage: makeAssistantMsg(replyText),
+			messages: [],
 		} satisfies EphemeralTurnResult;
 	});
 }

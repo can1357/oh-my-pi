@@ -157,6 +157,16 @@ describe("parser and secret projections", () => {
 		]);
 	});
 
+	it("keeps a mention URL's unbalanced closing brackets outside the chip and its own inside", () => {
+		const parts = parseTypedRichText("[see git://branch/dev] and git://branch/main}. git://diff/stash@{0}]", {});
+		expect(parts.filter(part => typeof part !== "string").map(part => part.type === "mention" && part.url)).toEqual([
+			"git://branch/dev",
+			"git://branch/main",
+			"git://diff/stash@{0}",
+		]);
+		expect(parts.at(-1)).toBe("]");
+	});
+
 	it("masks a stale placeholder in clipboard and legacy display without replaying it", () => {
 		const raw = "left $$FORMER_BADC0DE:U$$ right";
 		const projected = richTextFromProviderText(raw);
