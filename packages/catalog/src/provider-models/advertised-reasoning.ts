@@ -11,9 +11,13 @@ export type AdvertisedReasoning =
 	/** The row advertises an effort ladder, whether it accepts `none`, its aliases, and whether thinking can be off. */
 	| {
 			kind: "ladder";
-			efforts: Effort[];
+			efforts: readonly Effort[];
 			acceptsNone: boolean;
 			defaultLevel?: Effort;
+			/** An explicit off default suppresses the catalog default on optional models. */
+			defaultOff?: boolean;
+			/** Literal wire tiers override aliases. Inferred tiers keep the model's existing transport. */
+			wireLevels?: "identity" | "inherited";
 			effortMap?: Partial<Record<Effort, Effort>>;
 			requiresEffort?: boolean;
 	  };
@@ -56,9 +60,9 @@ export function withAdvertisedEfforts(
 	// catalog rule resolved — and only fall back when it falls outside the ladder.
 	// `resolveModelPolicy` already folds the catalog rule's default in, so an
 	// absent `advertised.defaultLevel` can still honor a rule default — but only
-	// when the ladder contains it. The value is always set, because an absent one
-	// would let `fillExplicitThinking` backfill the very level the ladder excludes.
-	const inheritedDefault = resolveModelPolicy(spec).thinking?.defaultLevel;
+	// when the ladder contains it. Explicit off defaults also prevent
+	// `fillExplicitThinking` from backfilling an excluded level.
+	const inheritedDefault = spec.thinking?.defaultLevel ?? resolveModelPolicy(spec).thinking?.defaultLevel;
 	const preferredDefault = advertised.defaultLevel ?? inheritedDefault;
 	const defaultLevel =
 		preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)
@@ -68,7 +72,7 @@ export function withAdvertisedEfforts(
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
-		defaultLevel,
+		...(advertised.defaultOff && !advertised.requiresEffort ? { defaultOff: true } : { defaultLevel }),
 		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
 		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
 	};
@@ -76,16 +80,18 @@ export function withAdvertisedEfforts(
 		const mode = resolveModelPolicy({ ...spec, reasoning: true }).thinking?.mode ?? "budget";
 		return { ...spec, reasoning: true, thinking: { ...thinking, mode } };
 	}
-	return {
-		...spec,
-		reasoning: true,
-		thinking,
-		compat: {
-			...stripBorrowedEffortCompat(spec),
-			supportsReasoningEffort: true,
-			...(advertised.acceptsNone ? { reasoningDisableMode: "none-effort" as const } : {}),
-		},
-	} as ModelSpec<Api>;
+	const compat: OpenAICompat =
+		advertised.wireLevels === "inherited"
+			? { ...spec.compat }
+			: { ...stripBorrowedEffortCompat(spec), supportsReasoningEffort: true };
+	if (advertised.wireLevels === "identity") {
+		// Pin served wire values here so the resolver can still alias unserved levels.
+		compat.reasoningEffortMap = Object.fromEntries(advertised.efforts.map(level => [level, level]));
+		compat.omitReasoningEffort = false;
+	}
+	if (advertised.acceptsNone) compat.reasoningDisableMode = "none-effort";
+	else if (advertised.wireLevels && advertised.requiresEffort) compat.reasoningDisableMode = "lowest-effort";
+	return { ...spec, reasoning: true, thinking, compat } as ModelSpec<Api>;
 }
 
 /**

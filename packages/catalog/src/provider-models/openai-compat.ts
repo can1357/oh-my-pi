@@ -5790,6 +5790,63 @@ export function scalewayModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
+/** Tokenlane adds private endpoints to the public catalog for authenticated keys. */
+export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("tokenlane")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "tokenlane",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("tokenlane", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		filterModel: entry =>
+			Array.isArray(entry.endpoints) &&
+			entry.endpoints.includes("/v1/chat/completions") &&
+			Array.isArray(entry.supported_parameters) &&
+			entry.supported_parameters.includes("tools"),
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const reasoning = isRecord(entry.reasoning) ? entry.reasoning : undefined;
+			const levels = reasoning?.supported_efforts;
+			const hasReasoning =
+				reasoning !== undefined ||
+				(Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes("reasoning"));
+			const fallback =
+				model.thinking ?? (hasReasoning ? resolveModelPolicy({ ...model, reasoning: true }).thinking : undefined);
+			// Null means the gateway passes efforts through. An empty list explicitly removes the dial.
+			const efforts = levels == null ? fallback?.efforts : knownEffortLadder(levels);
+			const mandatory =
+				typeof reasoning?.mandatory === "boolean" ? reasoning.mandatory : fallback?.requiresEffort === true;
+			const advertised: AdvertisedReasoning = efforts
+				? {
+						kind: "ladder",
+						efforts,
+						acceptsNone: !mandatory,
+						requiresEffort: mandatory,
+						defaultLevel: efforts.find(level => level === reasoning?.default_effort),
+						defaultOff: reasoning?.default_effort === "none" || reasoning?.default_enabled === false,
+						wireLevels: levels == null ? "inherited" : "identity",
+					}
+				: { kind: "none" };
+			const spec = { ...model, thinking: fallback, reasoning: !!efforts };
+			const inputs = isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined;
+			return {
+				...(withAdvertisedEfforts(spec, advertised, false) as ModelSpec<"openai-completions">),
+				input: Array.isArray(inputs) ? toInputCapabilities(inputs) : model.input,
+				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), model.maxTokens),
+			};
+		},
+	});
+}
+
 /** Verda: authoritative per-project roster; the KDL seed is each live row's reference. */
 export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("verda")!;

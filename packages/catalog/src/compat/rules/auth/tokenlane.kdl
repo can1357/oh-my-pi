@@ -1,0 +1,10 @@
+auth "tokenlane" {
+	name "Tokenlane"
+	login "api-key" {
+		auth-url "https://tokenlane.de/"
+		instructions "Create a Tokenlane API key in your business workspace."
+		prompt "Paste your Tokenlane API key" placeholder="..."
+		// The catalog is public even with an invalid key. Check the authenticated key endpoint instead.
+		validate "models-endpoint" label="Tokenlane" url="https://api.tokenlane.de/v1/key"
+	}
+}
