@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Auth gateway Responses streams keep one item ID for each tool call, so OpenAI SDK clients no longer fail with `expected item_id` on a Gemini tool call that has a thought signature ([#23502](https://github.com/can1357/oh-my-pi/pull/23502) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
