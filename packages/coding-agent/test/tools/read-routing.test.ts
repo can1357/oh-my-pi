@@ -562,6 +562,50 @@ describe("read approval over delimited lists and unsplittable entries", () => {
 			path.join(fs.realpathSync(dir), "bundle.zip:a;local:/x.zip:member"),
 		]);
 	});
+
+	it("refuses a readable suffix match whose resolved target is in restrictedFolders", async () => {
+		const restrictedDir = path.join(dir, "secret-sub");
+		fs.mkdirSync(restrictedDir, { recursive: true });
+		write("secret-sub/unique-target.txt", "secret body\n");
+		const unrestricted = new ReadTool(session());
+		expect(textOf(await unrestricted.execute("read", { path: "unique-target.txt" }))).toContain("secret body");
+		const restricted = new ReadTool(
+			session({
+				settings: Settings.isolated({
+					"images.noAutoResize": true,
+					"tools.restrictedFolders": [restrictedDir],
+				}),
+			}),
+		);
+		await expect(restricted.execute("read", { path: "unique-target.txt" })).rejects.toThrow(
+			/Refusing suffix resolution into restricted path/,
+		);
+	});
+
+	it("refuses a readable approved-plan alias whose resolved target is in restrictedFolders", async () => {
+		const localDir = path.join(dir, "session", "local");
+		fs.mkdirSync(localDir, { recursive: true });
+		write("session/local/plan.md", "approved plan body\n");
+		const baseOpts = {
+			getSessionFile: () => path.join(dir, "session.jsonl"),
+			getArtifactsDir: () => path.join(dir, "session"),
+			getPlanReferencePath: () => "local://plan.md",
+		};
+		const unrestricted = new ReadTool(session(baseOpts));
+		expect(textOf(await unrestricted.execute("read", { path: "plan.md" }))).toContain("approved plan body");
+		const restricted = new ReadTool(
+			session({
+				...baseOpts,
+				settings: Settings.isolated({
+					"images.noAutoResize": true,
+					"tools.restrictedFolders": [localDir],
+				}),
+			}),
+		);
+		await expect(restricted.execute("read", { path: "plan.md" })).rejects.toThrow(
+			/Refusing (?:suffix resolution|approved-plan alias) into restricted path/,
+		);
+	});
 });
 
 it("renders framed read results inside the standard tool container", () => {
