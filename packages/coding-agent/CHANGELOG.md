@@ -24,6 +24,10 @@
 - RPC `btw` now follows `btw.inject` when the caller omits `inject` ([#23067](https://github.com/can1357/oh-my-pi/pull/23067) by [@pasquale95](https://github.com/pasquale95)).
 - `/fast` and `set_fast_mode` only enable Fast when it changes requests for the active model. Models that always use Fast report it as active even when the toggle is off. RPC `get_state` exposes whether the toggle has an effect as `fastModeSupported`; Anthropic-compatible hosts support it when their compatibility settings mark them as first-party ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95)).
 
+### Added
+
+- Added the opt-in `tools.writeRoots` setting confining `write`, `edit` (including rename/delete) and `ast_edit` to the listed folders (e.g. `["."]` for the session cwd). Empty (default) leaves writes unrestricted. Confinement is physical (symlinks resolved, dangling links refused) and enforced at tool execution in every approval mode (`yolo` included) and headless runs as a tool error, never a prompt; reads stay unrestricted ([#19011](https://github.com/can1357/oh-my-pi/issues/19011), [#19024](https://github.com/can1357/oh-my-pi/pull/19024) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Spotlight excerpts from Markdown tables now show the requested rows with their table titles and column names instead of repeating headers.
