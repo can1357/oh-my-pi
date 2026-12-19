@@ -169,7 +169,7 @@ fn collect_items(node: Node<'_>, source: &[u8], lang: SupportLang, items: &mut V
 		let declarations = declarations_of(node, source);
 		if declarations.is_empty() {
 			// `export { a, b }`, `export * from "./x"`, `export default value`.
-			let mut item = item(node, source, lang, SymbolType::Module, false);
+			let mut item = item(node, node, source, lang, SymbolType::Module, false);
 			item.entry.name = node
 				.child_by_field_name("source")
 				.map_or_else(|| "exports".to_owned(), |from| text(from, source));
@@ -212,7 +212,23 @@ fn collect_items(node: Node<'_>, source: &[u8], lang: SupportLang, items: &mut V
 	let Some(symbol) = item_symbol(kind, node, source) else {
 		return;
 	};
-	items.push(item(node, source, lang, symbol, is_import_kind(kind)));
+	let is_import = is_import_kind(kind);
+	if matches!(lang, SupportLang::JavaScript | SupportLang::TypeScript | SupportLang::Tsx)
+		&& matches!(kind, "lexical_declaration" | "variable_declaration")
+	{
+		let mut cursor = node.walk();
+		let mut declarators = node
+			.named_children(&mut cursor)
+			.filter(|child| child.kind() == "variable_declarator")
+			.peekable();
+		if declarators.peek().is_some() {
+			items.extend(
+				declarators.map(|name_node| item(node, name_node, source, lang, symbol, is_import)),
+			);
+			return;
+		}
+	}
+	items.push(item(node, node, source, lang, symbol, is_import));
 }
 
 /// The declarations an `export` statement wraps.
@@ -294,6 +310,7 @@ fn item_symbol(kind: &str, node: Node<'_>, source: &[u8]) -> Option<SymbolType> 
 
 fn item(
 	node: Node<'_>,
+	name_node: Node<'_>,
 	source: &[u8],
 	lang: SupportLang,
 	symbol: SymbolType,
@@ -302,7 +319,7 @@ fn item(
 	let name = if is_import {
 		import_name(node, source)
 	} else {
-		entry_name(node, source).unwrap_or_else(|| first_line(node, source))
+		entry_name(name_node, source).unwrap_or_else(|| first_line(node, source))
 	};
 	let is_exported = !is_import && exported_by_convention(node, &name, source, lang);
 	let members = if is_import {
@@ -524,6 +541,20 @@ mod tests {
 			.map(|member| (member.entry.name.as_str(), member.is_public))
 			.collect();
 		assert_eq!(members, [("parse", true), ("recover", false)]);
+	}
+
+	#[test]
+	fn groups_list_each_binding_and_keep_the_statement_export() {
+		let source = "export const a = 0, b = 1;\nvar c = 2, d = 3;";
+		for lang in [SupportLang::JavaScript, SupportLang::TypeScript, SupportLang::Tsx] {
+			let items = outline(source, lang);
+			assert_eq!(names(&items), [
+				(SymbolType::Constant, "a", true),
+				(SymbolType::Constant, "b", true),
+				(SymbolType::Variable, "c", false),
+				(SymbolType::Variable, "d", false),
+			]);
+		}
 	}
 
 	#[test]
