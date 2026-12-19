@@ -105,6 +105,12 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/**
+	 * Checked synchronously immediately before the staged body becomes visible
+	 * at the target path. Returning false abandons the write and leaves the
+	 * target untouched.
+	 */
+	commitGuard?: () => boolean;
 }
 
 /**
@@ -165,12 +171,10 @@ export class SessionLockError extends Error {
  * Optional guards applied by {@link SessionStorage.writeTextAtomic}. The
  * backend MUST check `expectedSize` and call `commitGuard()` synchronously
  * immediately before it makes the staged content visible at `path`. Failed
- * preconditions leave the target untouched. Backends MUST NOT yield between
- * the checks and publishing the write.
+ * preconditions leave the target untouched. Atomic backends MUST NOT yield
+ * between checks and publishing the write.
  */
-export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
-	commitGuard?: () => boolean;
-}
+export type WriteTextAtomicOptions = SessionStorageWriteOptions;
 
 export interface SessionStorage {
 	/**
@@ -787,6 +791,7 @@ export class FileSessionStorage implements SessionStorage {
 		// locked re-check below can only fail, so a staged temp would be written
 		// only to be discarded. Session sizes reach hundreds of MB, so a
 		// contested publish must not pay a full-body write on every attempt.
+		if (options?.commitGuard && !options.commitGuard()) return;
 		this.#assertExpectedSize(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
@@ -800,18 +805,20 @@ export class FileSessionStorage implements SessionStorage {
 		// append between the size check and the rename.
 		try {
 			this.#withPublishLock(target, () => {
+				if (options?.commitGuard && !options.commitGuard()) return;
 				this.#assertExpectedSize(target, options?.expectedSize);
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 				}
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
+		this.#discardTemp(tempPath, target);
 	}
 
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
@@ -946,6 +953,7 @@ export class FileSessionStorage implements SessionStorage {
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
 			this.#withPublishLock(target, () => {
+				if (options?.commitGuard && !options.commitGuard()) return;
 				this.#assertExpectedSize(target, options?.expectedSize);
 				try {
 					this.renameSync(tempPath, target);
@@ -959,6 +967,7 @@ export class FileSessionStorage implements SessionStorage {
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
+		this.#discardTemp(tempPath, target);
 	}
 
 	/**

@@ -2338,9 +2338,30 @@ export class SessionManager {
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
 				try {
-					const options = { expectedSize: this.#expectedDiskSize };
+					let ownershipBlocked = false;
+					const options = {
+						expectedSize: this.#expectedDiskSize,
+						commitGuard: () => {
+							if (this.#ownershipLossReason() === undefined) return true;
+							ownershipBlocked = true;
+							return false;
+						},
+					};
 					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 					else this.#storage.writeTextSync(targetPath, joinSessionLines(body.lines), options);
+					if (ownershipBlocked) {
+						if (this.#sessionFileRelocating) {
+							this.#fileIsCurrent = false;
+							this.#rewriteRequired = true;
+							return;
+						}
+						const lostContinuation = this.#ownershipLossReason();
+						if (lostContinuation === undefined)
+							throw new Error("Session ownership became indeterminate while publishing.");
+						targetPath = this.#moveOffSessionFile(lostContinuation);
+						body = this.#serializeBody();
+						continue;
+					}
 					break;
 				} catch (err) {
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
