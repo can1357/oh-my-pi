@@ -4,11 +4,11 @@
 
 ### Breaking Changes
 
-- `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`; import it from `@oh-my-pi/pi-utils` (or the `@oh-my-pi/pi-utils/format` leaf) instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
+- `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`. Import it from `@oh-my-pi/pi-utils` or `@oh-my-pi/pi-utils/format` instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
 
 ### Fixed
 
-- `code` nodes drop escape sequences and control characters in their source text instead of writing them to the terminal.
+- Rendered code no longer sends escape sequences or control characters from the source text to the terminal.
 
 ## [19.7.1] - 2026-12-17
 

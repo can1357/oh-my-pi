@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Fixed macOS looping on a "pi_natives.darwin-*.node Not Opened" alert when the Chrome extension's native host was the first to start a newly updated `omp` ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria))
-- Fixed omp on Linux making every file lock on the machine wait (about 10 ms each with many omp processes running, which stalled startup for minutes): the SQLite lock shim no longer reads `/proc/locks` when a connection takes its first lock on a file ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed repeated macOS alerts about the native module failing to open when the Chrome extension was the first to launch `omp` after an update ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria)).
+- Fixed a Linux issue where running many `omp` processes slowed file locking system-wide and could delay startup by minutes ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.1] - 2026-12-18
 
@@ -2429,22 +2429,4 @@
 
 - Added trust-gated loading for minimizer settings by requiring a matching `settingsHash` before accepting a settings file
 
-## [14.2.0] - 2026-04-23
-
-### Added
-
-- Added Dart support to `astGrep` and `astEdit` through the native tree-sitter Dart grammar ([#748](https://github.com/can1357/oh-my-pi/pull/748) by [@0fflineuser](https://github.com/0fflineuser))
-
-## [14.1.1] - 2026-04-14
-
-### Added
-
-- Added support for honoring the `ZIG` environment variable when resolving the Zig executable for native builds
-
-### Removed
-
-- Removed the `SearchDb` API from the natives type declarations
-- Removed the optional `db` parameter from `fuzzyFind`, `glob`, and `grep`
-- Removed the `fuzzyFind`, `glob`, and `grep` cache database argument previously used for search state
-
-Older entries are archived in [packages/natives/CHANGELOG.md@7355b4316582](https://github.com/can1357/oh-my-pi/blob/7355b4316582187c082c47cab951f128d4153e3b/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@9395902db662](https://github.com/can1357/oh-my-pi/blob/9395902db66268a4eeb4e0cc631ab38234589f69/packages/natives/CHANGELOG.md).
