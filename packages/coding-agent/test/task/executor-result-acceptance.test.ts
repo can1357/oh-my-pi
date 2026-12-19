@@ -18,7 +18,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, TurnObserverFinish } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
@@ -43,7 +43,7 @@ const ACCEPTED = '{"report":"accepted verdict"}';
 /** The output schema a structured (yield-returning) agent such as a workpool worker carries; ACCEPTED satisfies it. */
 const REPORT_SCHEMA = { type: "object", properties: { report: { type: "string" } }, required: ["report"] };
 
-type WakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
+type WakeObserver = (records: AgentMessage[]) => TurnObserverFinish | undefined;
 
 interface SessionHarness {
 	session: AgentSession;
@@ -679,6 +679,51 @@ describe("runSubprocess result acceptance", () => {
 		});
 		// The job carries the answer; a relay message would deliver it twice.
 		expect(IrcBus.global().take("Parent")).toBeUndefined();
+	});
+
+	it("tells the parent once when a newer turn supersedes a turn paused on its own async work", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness);
+
+		// The parent's message wakes the child; it starts a watcher and its turn ends while that runs.
+		const first = observer([ircRecord("Parent", "start your watcher", "m1")]);
+		harness.emitAssistantText("waiting on my watcher");
+		// A second parent message starts a newer turn while the run is paused: as AgentSession does,
+		// the first observation finishes as superseded right before the newer one starts.
+		const firstFinished = first?.(undefined, { superseded: true });
+		const second = observer([ircRecord("Parent", "a second message", "m2")]);
+		await firstFinished;
+		harness.emitAssistantText("final: watcher-done");
+		await second?.(undefined);
+
+		expect((await new WaitTool(parentToolSession(jobs)).execute("parent-wait", {})).details?.jobs).toMatchObject([
+			{ id: AGENT_ID, status: "completed", resultText: "final: watcher-done" },
+		]);
+		expect(jobs.getAllJobs().map(job => [job.id, job.status, job.resultText])).toEqual([
+			[AGENT_ID, "completed", "final: watcher-done"],
+		]);
+	});
+
+	it("completes a carried job with a peer-woken turn's answer and publishes that answer", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness, artifactsDir);
+
+		const first = observer([ircRecord("Parent", "start your watcher", "m1")]);
+		harness.emitAssistantText("waiting on my watcher");
+		const firstFinished = first?.(undefined, { superseded: true });
+		// A peer, not the parent, wakes the newer turn; the parent still waits on the run.
+		const second = observer([ircRecord("Peer", "status?", "m2")]);
+		await firstFinished;
+		harness.emitAssistantText("final: watcher-done");
+		await second?.(undefined);
+
+		await new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		expect(jobs.getAllJobs().map(job => [job.id, job.status, job.resultText, job.agentOutputPublished])).toEqual([
+			[AGENT_ID, "completed", "final: watcher-done", true],
+		]);
+		expect(await Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).text()).toContain("final: watcher-done");
 	});
 
 	it.each(["Parent", "OtherAgent"])(
