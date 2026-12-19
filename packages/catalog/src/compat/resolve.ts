@@ -16,6 +16,7 @@
  * fallbacks cover unmatched targets.
  */
 import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "../effort";
+import { chatCompletionsEmitsTopLevelEffort } from "../model-thinking";
 import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, type KnownHost, modelMatchesHost } from "../hosts";
 import {
 	type Api,
@@ -575,6 +576,9 @@ function detectOpenAICompat(
 			(thinkingFormat === "qwen" || thinkingFormat === "qwen-chat-template") && d.isLocalOpenAICompatBackend,
 		// Template effort support is a reviewed backend × model contract in KDL.
 		qwenTemplateReasoningEffort: false,
+		// Present as a key so models.yml `compat` can set or disable it; local/template
+		// DeepSeek-V4.1 backends default to `"deepseek-system"` in `fixupOpenAICompat`.
+		midTurnEffortFormat: undefined,
 		requiresAssistantContentForToolCalls: facts.is("kimi") || d.isDirectDeepseekReasoning,
 		cacheControlFormat: d.isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
 		supportsPromptCacheBreakpoints,
@@ -672,6 +676,19 @@ function fixupOpenAICompat(
 		!compat.supportsReasoningEffort
 	) {
 		compat.omitReasoningEffort = true;
+	}
+	if (
+		spec.compat?.midTurnEffortFormat === undefined &&
+		!("midTurnEffortFormat" in axes.wire) &&
+		d.facts.is("deepseek") &&
+		d.facts.family("flash") &&
+		d.facts.revGte("4.1") &&
+		!d.facts.revGte("4.2") &&
+		/\bsushi\b/i.test(spec.id) &&
+		compat.supportsMultipleSystemMessages &&
+		chatCompletionsEmitsTopLevelEffort(compat)
+	) {
+		compat.midTurnEffortFormat = "deepseek-system";
 	}
 
 	const axisWhenThinking = compatReasoning(spec, axes) ? objectPayload(axes.wire.whenThinking) : undefined;

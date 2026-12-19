@@ -581,6 +581,119 @@ describe("resolved compat detection", () => {
 		expect(astra({ id: "openai/gpt-6-sol", ...hosts.openrouter })).toBe(false);
 		expect(astra({ id: "gpt-6-astra", compat: { supportsConfigurationUpdate: false } })).toBe(false);
 	});
+
+	it("enables deepseek-system mid-turn effort for local/template DeepSeek-V4.1 Flash without affecting Qwen or hosted hosts", () => {
+		const studioDeepseek = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+				provider: "studio",
+				baseUrl: "http://studio.tail13013.ts.net:11234/v1",
+				reasoning: true,
+				compat: { qwenTemplateReasoningEffort: true },
+			}),
+		);
+		expect(studioDeepseek.compat.midTurnEffortFormat).toBe("deepseek-system");
+
+		const loopbackDeepseek = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+				provider: "local-mlx",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+			}),
+		);
+		expect(loopbackDeepseek.compat.midTurnEffortFormat).toBe("deepseek-system");
+
+		const studioQwen = buildModel(
+			chatSpec({
+				id: "Qwen4-35B-A3B-oQ4e-mtp",
+				provider: "studio",
+				baseUrl: "http://studio.tail13013.ts.net:11234/v1",
+				reasoning: true,
+				compat: { qwenTemplateReasoningEffort: true },
+			}),
+		);
+		expect(studioQwen.compat.midTurnEffortFormat).toBeUndefined();
+
+		const hostedDeepseek = buildModel(
+			chatSpec({
+				id: "deepseek/deepseek-v4.1-flash-1214",
+				...hosts.openrouter,
+				reasoning: true,
+			}),
+		);
+		expect(hostedDeepseek.compat.midTurnEffortFormat).toBeUndefined();
+
+		const optedOut = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+				provider: "studio",
+				baseUrl: "http://studio.tail13013.ts.net:11234/v1",
+				reasoning: true,
+				compat: { qwenTemplateReasoningEffort: true, midTurnEffortFormat: "none" },
+			}),
+		);
+		expect(optedOut.compat.midTurnEffortFormat).toBe("none");
+
+		// Revision upper bound (<4.2): future V4.2 Flash must not inherit V4.1's template directive blindly.
+		const v42Deepseek = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.2-Flash",
+				provider: "studio",
+				baseUrl: "http://studio.tail13013.ts.net:11234/v1",
+				reasoning: true,
+				compat: { qwenTemplateReasoningEffort: true },
+			}),
+		);
+		expect(v42Deepseek.compat.midTurnEffortFormat).toBeUndefined();
+
+		// Non-Sushi llama.cpp DS4.1 Flash keeps top-level reasoning_effort but does not auto-enable
+		// Sushi's mid-turn ladder; Sushi builds auto-enable unless multiple system messages are disabled.
+		const llamaDeepseek = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214",
+				provider: "llama.cpp",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+			}),
+		);
+		expect(llamaDeepseek.compat.supportsReasoningEffort).toBe(true);
+		expect(llamaDeepseek.compat.omitReasoningEffort).toBe(false);
+		expect(llamaDeepseek.compat.midTurnEffortFormat).toBeUndefined();
+
+		const llamaSushi = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+				provider: "llama.cpp",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+			}),
+		);
+		expect(llamaSushi.compat.midTurnEffortFormat).toBe("deepseek-system");
+
+		const llamaSushiNoMultiSys = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+				provider: "llama.cpp",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+				compat: { supportsMultipleSystemMessages: false },
+			}),
+		);
+		expect(llamaSushiNoMultiSys.compat.midTurnEffortFormat).toBeUndefined();
+
+		// Loopback qwen dialect without qwenTemplateReasoningEffort omits top-level effort -> no mid-turn pinning.
+		const qwenWithoutTemplateEffort = buildModel(
+			chatSpec({
+				id: "DeepSeek-V4.1-Flash-1214",
+				provider: "local-mlx",
+				baseUrl: "http://127.0.0.1:8080/v1",
+				reasoning: true,
+				compat: { thinkingFormat: "qwen", qwenTemplateReasoningEffort: false },
+			}),
+		);
+		expect(qwenWithoutTemplateEffort.compat.midTurnEffortFormat).toBeUndefined();
+	});
 });
 
 describe("isOfficialAnthropicApiUrl", () => {

@@ -349,6 +349,18 @@ export type OpenAIReasoningDisableMode =
 
 export type OpenAIStreamMarkupHealingPattern = "kimi" | "dsml" | "qwen" | "thinking";
 
+/**
+ * How chat-completions carries mid-conversation reasoning-effort changes without
+ * rewriting the top-level `reasoning_effort` (which invalidates token-0 KV prefix
+ * caches on chat-template engines).
+ *
+ * - `"deepseek-system"`: pin top-level `reasoning_effort` to the session baseline
+ *   and emit mid-conversation `role: "system"` `"Reasoning Effort: <budget> ..."`
+ *   messages (DeepSeek-V4.1 `dsv41_chat_template.jinja` / `encoding.py`).
+ * - `"none"`: explicitly disable mid-turn effort rewriting.
+ */
+export type OpenAIMidTurnEffortFormat = "none" | "deepseek-system";
+
 /** Sampling knobs whose availability can vary independently on a model or API. */
 export const SAMPLING_PARAMETER_NAMES = ["temperature", "top_p", "top_k"] as const;
 
@@ -474,6 +486,14 @@ export interface OpenAICompat {
 	 * Default: auto-detected (Qwen 3.8+ id on a local llama.cpp-style backend).
 	 */
 	qwenTemplateReasoningEffort?: boolean;
+	/**
+	 * Mid-conversation reasoning-effort transport for chat-completions (`mid-turn-effort-format` axis).
+	 * When set to `"deepseek-system"`, top-level `reasoning_effort` stays pinned to the baseline
+	 * and later effort changes ride mid-conversation `role: "system"` messages so KV caches survive.
+	 * Default: `"deepseek-system"` for DeepSeek-V4.1 Flash on local or template-effort backends;
+	 * unset elsewhere. Set `"none"` to opt out.
+	 */
+	midTurnEffortFormat?: OpenAIMidTurnEffortFormat;
 	/** Whether assistant tool-call messages must include non-empty content. Default: false. */
 	requiresAssistantContentForToolCalls?: boolean;
 	/** Whether the provider supports the `tool_choice` parameter. Default: true. */
@@ -1193,6 +1213,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "replayReasoningContent"
 			| "qwenPreserveThinking"
 			| "qwenTemplateReasoningEffort"
+			| "midTurnEffortFormat"
 			| "requiresThinkingAsText"
 			| "requiresMistralToolIds"
 			| "requiresToolResultName"
@@ -1246,6 +1267,8 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 		isVercelGatewayHost: boolean;
 		/** Send the normalized prompt-cache key as top-level `prompt_cache_key` on chat completions. */
 		supportsPromptCacheKey: boolean;
+		/** See {@link OpenAICompat.midTurnEffortFormat}. */
+		midTurnEffortFormat?: OpenAIMidTurnEffortFormat;
 		dropThinkingWhenReasoningEffort: boolean;
 		/** Complete alternate view for thinking-engaged requests; swap pointers, never spread. */
 		whenThinking?: ResolvedOpenAICompat;

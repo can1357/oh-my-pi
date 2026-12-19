@@ -21,6 +21,7 @@ import type {
 	UserMessage,
 } from "../types";
 import {
+	completionsSystemControlOf,
 	type DemotedThinkingCarrier,
 	isDemotedThinking,
 	kCarriedReasoning,
@@ -1899,7 +1900,7 @@ function foldUserMessagesIntoToolResults(messages: Message[]): Message[] {
 			previous?.role !== "toolResult" ||
 			(msg.role !== "user" && msg.role !== "developer") ||
 			msg.providerPayload ||
-			(msg.role === "developer" && msg.additionalTools)
+			(msg.role === "developer" && (msg.additionalTools || completionsSystemControlOf(msg) !== undefined))
 		) {
 			folded.push(msg);
 			continue;

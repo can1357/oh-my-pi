@@ -2,7 +2,11 @@ import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/p
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	chatCompletionsEmitsTopLevelEffort,
+	minimumSupportedEffort,
+	resolveWireModelId,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
@@ -34,6 +38,7 @@ import type {
 	Message,
 	MessageAttribution,
 	Model,
+	OpenAICompletionsEffortControls,
 	ProviderSessionState,
 	ServiceTier,
 	StopReason,
@@ -55,6 +60,7 @@ import {
 import { createAbortSourceTracker } from "../utils/abort";
 import {
 	clearStreamingPartialJson,
+	completionsSystemControlOf,
 	isDemotedThinking,
 	kStreamingLastParseLen,
 	type StreamingPartialJsonCarrier,
@@ -105,6 +111,10 @@ import type {
 	ChatCompletionToolMessageParam,
 } from "./openai-chat-wire";
 import {
+	planCompletionsEffortControls,
+	verifySentCompletionsEffortControls,
+} from "./openai-completions-effort-controls";
+import {
 	applyOpenAIReasoningEffortFallback,
 	clearOpenAIReasoningEffortFallbackState,
 	createOpenAIReasoningEffortFallbackKey,
@@ -138,6 +148,7 @@ import {
 	getOpenAIStrictToolsScope,
 	isCompiledGrammarTooLargeStrictError,
 	isStrictToolsDisabledForScope,
+	mapOpenAIReasoningEffort,
 	markOpenAIPromptCacheBoundaries,
 	type OpenAICompatPolicy,
 	type OpenAICompletionsParams,
@@ -1007,6 +1018,7 @@ const streamOpenAICompletionsOnce = (
 			let activeRequestParams: OpenAICompletionsParams | undefined;
 			let reasoningOpaqueReplay = false;
 			let encryptedReasoningTrace = false;
+			let pendingCompletionsEffortControls: OpenAICompletionsEffortControls | undefined;
 			const providerSessionState = getOpenAICompletionsProviderSessionState(
 				model,
 				baseUrl,
@@ -1020,7 +1032,23 @@ const streamOpenAICompletionsOnce = (
 				: `${trimmedBaseUrl}/chat/completions`;
 			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
-				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
+				const preflightFallbackKey = createOpenAIReasoningEffortFallbackKey(
+					"chat-completions",
+					trimmedBaseUrl,
+					resolveOpenAICompletionsModelId(model, options),
+				);
+				const preflightFallback = requestReasoningEffortFallbacks.has(preflightFallbackKey)
+					? requestReasoningEffortFallbacks.get(preflightFallbackKey)
+					: getOpenAIReasoningEffortFallback(providerSessionState, preflightFallbackKey);
+				const disableMidTurnEffortControls =
+					preflightFallback !== undefined && typeof preflightFallback !== "symbol";
+				const builtParams = buildParams(
+					model,
+					context,
+					options,
+					effectiveToolStrictModeOverride,
+					disableMidTurnEffortControls,
+				);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
 				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
@@ -1039,10 +1067,21 @@ const streamOpenAICompletionsOnce = (
 				if (requestReasoningEffortFallback !== undefined) {
 					applyOpenAIReasoningEffortFallback(params, requestReasoningEffortFallback);
 				}
+				pendingCompletionsEffortControls =
+					requestReasoningEffortFallback === undefined || typeof requestReasoningEffortFallback === "symbol"
+						? builtParams.completionsEffortControls
+						: undefined;
 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
 				const replacedParams = await options?.onPayload?.(params, model);
 				if (replacedParams !== undefined) params = replacedParams as typeof params;
 				if (model.provider === "stencil") stripStencilBodySpeed(params);
+				// Re-check the final outbound body after extraBody, fallback mutations, and
+				// onPayload so we never persist a replay record that does not match what was sent.
+				pendingCompletionsEffortControls = verifySentCompletionsEffortControls(
+					params,
+					pendingCompletionsEffortControls,
+					builtParams.completionsEffortDirectives,
+				);
 				activeRequestParams = params;
 				rawRequestDump = {
 					provider: model.provider,
@@ -2095,9 +2134,12 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			output.errorMessage = undefined;
+			if (pendingCompletionsEffortControls) output.completionsEffortControls = pendingCompletionsEffortControls;
+			else delete output.completionsEffortControls;
 			markMissingCopilotUsageFrame(model, output);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
+			delete output.completionsEffortControls;
 			// Close open blocks first so consumers tracking text_/thinking_/toolcall_
 			// lifecycles never see orphaned starts on the error path. Best-effort: a
 			// throw here must not prevent the terminal error event below.
@@ -2330,6 +2372,7 @@ function buildParams(
 	context: Context,
 	options: OpenAICompletionsOptions | undefined,
 	toolStrictModeOverride?: ToolStrictModeOverride,
+	disableMidTurnEffortControls = false,
 ): {
 	params: OpenAICompletionsParams;
 	toolStrictMode: AppliedToolStrictMode;
@@ -2337,6 +2380,8 @@ function buildParams(
 	reasoningEffortFallbackAllowed: boolean;
 	reasoningOpaqueReplay: boolean;
 	encryptedReasoningTrace: boolean;
+	completionsEffortControls: OpenAICompletionsEffortControls | undefined;
+	completionsEffortDirectives: string[];
 } {
 	const initialPolicy = resolveOpenAICompatForRequest(model, options, Boolean(context.tools?.length));
 	const initialCompat = initialPolicy.compat as ResolvedOpenAICompat;
@@ -2493,12 +2538,37 @@ function buildParams(
 		hasTools: Array.isArray(params.tools) && params.tools.length > 0,
 	});
 	const compat = finalPolicy.compat as ResolvedOpenAICompat;
+	const lowestEffort = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
+	const minimizedWireEffort =
+		lowestEffort !== undefined && finalPolicy.reasoning.enabled
+			? mapOpenAIReasoningEffort(model, compat, lowestEffort)
+			: undefined;
+	const effortPlan = planCompletionsEffortControls({
+		model,
+		context,
+		format: compat.midTurnEffortFormat,
+		enabled:
+			!disableMidTurnEffortControls &&
+			finalPolicy.reasoning.enabled &&
+			finalPolicy.reasoning.modelSupported &&
+			chatCompletionsEmitsTopLevelEffort({
+				supportsReasoningParams: finalPolicy.reasoning.supportsParams,
+				supportsReasoningEffort: compat.supportsReasoningEffort,
+				omitReasoningEffort: finalPolicy.reasoning.omitReasoningEffort,
+				reasoningDisableMode: finalPolicy.reasoning.disableMode,
+				qwenTemplateReasoningEffort: compat.qwenTemplateReasoningEffort,
+				thinkingFormat: finalPolicy.reasoning.dialect,
+			}),
+		requestedWireEffort: finalPolicy.reasoning.wireEffort,
+		minimizedWireEffort,
+		foldUserAfterToolResult: compat.foldUserAfterToolResult,
+	});
 	const emittedTools = Array.isArray(params.tools)
 		? params.tools
 				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
 				.map(tool => tool.function)
 		: [];
-	const messages = convertMessages(model, context, compat, emittedTools);
+	const messages = convertMessages(model, effortPlan.context, compat, emittedTools);
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
@@ -2524,6 +2594,7 @@ function buildParams(
 		...options,
 		toolChoice: params.tool_choice,
 		hasTools: Array.isArray(params.tools) && params.tools.length > 0,
+		pinnedWireEffort: effortPlan.topLevel,
 	});
 	dropOpenRouterKimiForcedToolReasoning(params, model, finalPolicy);
 
@@ -2541,6 +2612,8 @@ function buildParams(
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",
 		reasoningOpaqueReplay: compat.reasoningOpaqueReplay,
 		encryptedReasoningTrace: compat.encryptedReasoningTrace === true,
+		completionsEffortControls: effortPlan.record,
+		completionsEffortDirectives: effortPlan.expectedDirectives,
 	};
 }
 
@@ -2835,6 +2908,11 @@ export function convertMessages(
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
+		const systemControl = completionsSystemControlOf(msg);
+		if (systemControl !== undefined) {
+			params.push({ role: "system", content: systemControl });
+			continue;
+		}
 		// Some providers (e.g. Mistral/Devstral) don't allow user messages directly after tool results
 		// Insert a synthetic assistant message to bridge the gap
 		if (

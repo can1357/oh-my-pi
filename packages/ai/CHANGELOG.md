@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Mid-session reasoning-effort changes on chat-completions models with `compat.midTurnEffortFormat: "deepseek-system"` keep top-level `reasoning_effort` pinned and send mid-conversation `role: "system"` effort directives to preserve the cached prefix ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

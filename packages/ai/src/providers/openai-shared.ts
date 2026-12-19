@@ -1446,9 +1446,11 @@ export function applyChatCompletionsReasoningParams(
 	params: OpenAICompletionsParams,
 	model: Model<"openai-completions">,
 	compat: ResolvedOpenAICompat,
-	options: (ChatCompletionsReasoningOptions & { toolChoice?: unknown; hasTools?: boolean }) | undefined,
+	options:
+		| (ChatCompletionsReasoningOptions & { toolChoice?: unknown; hasTools?: boolean; pinnedWireEffort?: string })
+		| undefined,
 ): void {
-	const policy = resolveOpenAICompatPolicy(model, {
+	const resolvedPolicy = resolveOpenAICompatPolicy(model, {
 		endpoint: "chat-completions",
 		compat,
 		reasoning: options?.reasoning,
@@ -1456,6 +1458,13 @@ export function applyChatCompletionsReasoningParams(
 		toolChoice: options?.toolChoice,
 		hasTools: options?.hasTools,
 	});
+	const policy =
+		options?.pinnedWireEffort !== undefined && resolvedPolicy.reasoning.enabled
+			? {
+					...resolvedPolicy,
+					reasoning: { ...resolvedPolicy.reasoning, wireEffort: options.pinnedWireEffort },
+				}
+			: resolvedPolicy;
 	applyChatCompletionsCompatPolicy(params, policy);
 	if (
 		model.provider !== "cline-pass" ||

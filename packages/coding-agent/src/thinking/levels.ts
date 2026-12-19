@@ -3,6 +3,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import {
+	chatCompletionsEmitsTopLevelEffort,
 	clampThinkingLevelForModel,
 	getSupportedEfforts,
 	getSupportedStandardEfforts,
@@ -128,13 +129,24 @@ export function shouldDisableReasoning(level: ThinkingLevel | undefined): boolea
 
 /**
  * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
- * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
+ * Anthropic per-message `output_config`, OpenAI `configuration_update` items (standard reasoning mode only),
+ * or Chat Completions mid-turn effort directives (`midTurnEffortFormat`).
  * Only these models honor a request's `minimizeEffort`.
  */
 export function takesPerMessageEffort(model: Model): boolean {
 	const { compat } = model;
 	if (compat === undefined) return false;
 	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
+	if (model.api === "openai-completions" && "supportsReasoningParams" in compat) {
+		const effectiveCompat = "whenThinking" in compat && compat.whenThinking ? compat.whenThinking : compat;
+		if (
+			"midTurnEffortFormat" in effectiveCompat &&
+			effectiveCompat.midTurnEffortFormat === "deepseek-system" &&
+			chatCompletionsEmitsTopLevelEffort(effectiveCompat)
+		) {
+			return true;
+		}
+	}
 	return (
 		"supportsConfigurationUpdate" in compat &&
 		compat.supportsConfigurationUpdate === true &&

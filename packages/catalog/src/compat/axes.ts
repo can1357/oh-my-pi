@@ -203,6 +203,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-tool-choice": wire("supportsToolChoice", OAI),
 	"supports-usage-in-streaming": wire("supportsUsageInStreaming", ["openai"]),
 	"template-reasoning-effort": wire("qwenTemplateReasoningEffort", ["openai"]),
+	"mid-turn-effort-format": wire("midTurnEffortFormat", ["openai"], "scalar", ["none", "deepseek-system"]),
 	"thinking-format": wire("thinkingFormat", OAI, "scalar", [
 		"openai",
 		"openrouter",

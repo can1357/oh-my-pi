@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Added `mid-turn-effort-format` (`"none" | "deepseek-system"`) compat axis for `openai-completions`, auto-enabled for DeepSeek-V4.1 Flash on local loopback, `llama.cpp`, and `qwenTemplateReasoningEffort` hosts that emit top-level reasoning effort ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes
