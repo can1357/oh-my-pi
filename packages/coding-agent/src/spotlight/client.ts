@@ -1,16 +1,27 @@
-import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
+import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
+import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
-import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT, withFileLock } from "@oh-my-pi/pi-utils";
+import { MAX_SPOTLIGHT_BODY_BYTES, STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
+import type { AgentStorageApi } from "../session/agent-storage";
 import { StencilCredential } from "../stencil/credential";
-import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
+import type { SpotlightThinking } from "./types";
 
-/** How long a warm-up request may take. */
-const WARM_TIMEOUT_MS = 120_000;
-/** How long a `waitlisted`/`forbidden` answer stands before the same account asks again. */
+/** The access endpoint does not wait for a model. */
+const ACCESS_TIMEOUT_MS = 5_000;
+/** Retry inconclusive access checks at most once per minute across sessions and processes. */
+const ACCESS_RETRY_MS = 60_000;
+/** How long a refusal of the account (403 `waitlisted`/`forbidden`, or a 402) stands before it asks again. */
 export const DENIED_BACKOFF_MS = 6 * 60 * 60_000;
+/** How long a 200 stands for a credential without an expiry (an API key); a login token's stands until it expires. */
+const GRANTED_TTL_MS = 6 * 60 * 60_000;
+/** agent.db cache key prefix of {@link CachedAccess} rows. */
+const ACCESS_CACHE_PREFIX = "spotlight_access:";
 /** Pause after a 429 or 503 that names no usable `Retry-After`. */
 const BUSY_BACKOFF_MS = 60_000;
+/** Keep short ranking requests as ordinary JSON. */
+const ZSTD_THRESHOLD_BYTES = 16 * 1024;
 
 /** An answer that stands until `until`: requests in between fail with it instead of being sent. */
 interface Pause {
@@ -20,22 +31,146 @@ interface Pause {
 	code: string | null;
 }
 
+/** Cloud's standing answer, or a retry deadline for an inconclusive access check. */
+type CachedAccess = { access: "granted" | "unknown"; until: number } | ({ access: "denied" } & Pause);
+
 /**
- * Process-wide pauses, shared by every client (each session and subagent makes its own). A denial is keyed by
- * endpoint and account, so signing in to another account asks again at once; a 429/503 pause by endpoint alone.
+ * Process-wide 429/503 pauses by endpoint, shared by every client (each session and subagent makes its own).
+ * Account verdicts live in {@link CachedAccess} rows instead.
  */
-const pauses = new Map<string, Pause>();
+const busy = new Map<string, Pause>();
+/** Verdicts of clients without agent.db (isolated settings, embedders): this process only. */
+const processVerdicts = new Map<string, CachedAccess>();
+/** Single-flight checks per endpoint and account when no shared storage is configured. */
+const processProbes = new Map<string, Promise<void>>();
 /** Denials (endpoint and account) the user was already told about, so each is shown once per process. */
 const deniedNoticed = new Set<string>();
+/** The last {@link accountKey} computed: checks repeat with one credential, so its JWT decode and hash are reused. */
+let lastAccountKey: { url: string; token: string; key: string } | undefined;
 
-/** The account a credential belongs to: a login token's `sub`, stable across refreshes, else the key itself. */
-function accountOf(token: string): string {
-	const sub = decodeJwtPayload(token)?.sub;
-	return typeof sub === "string" && sub ? sub : token;
+/**
+ * How long a verdict read from agent.db is served from memory before re-reading, so another process's newer
+ * verdict is still picked up promptly while repeated checks skip the sqlite read (and worker RPC).
+ */
+const STORED_VERDICT_MEMO_MS = 2_000;
+const kSpotlightCache = Symbol("spotlight.cache");
+interface SpotlightStorage extends AgentStorageApi {
+	[kSpotlightCache]?: {
+		verdicts: Map<string, { verdict: CachedAccess | undefined; readAt: number }>;
+		probes: Map<string, Promise<void>>;
+	};
 }
 
-function deniedKey(url: string, token: string): string {
-	return `${url}\n${accountOf(token)}`;
+function cacheFor(storage: SpotlightStorage) {
+	return (storage[kSpotlightCache] ??= { verdicts: new Map(), probes: new Map() });
+}
+
+/**
+ * Endpoint and account of a credential: a login token's `sub` (stable across refreshes), else the key itself. Hashed,
+ * since it names an agent.db row and an API key must not land there.
+ */
+function accountKey(url: string, token: string): string {
+	if (lastAccountKey && lastAccountKey.url === url && lastAccountKey.token === token) return lastAccountKey.key;
+	const sub = decodeJwtPayload(token)?.sub;
+	const key = Bun.hash(`${url}\n${typeof sub === "string" && sub ? sub : token}`).toString(36);
+	lastAccountKey = { url, token, key };
+	return key;
+}
+
+function parseVerdict(raw: string | null): CachedAccess | undefined {
+	if (!raw) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	if (!isRecord(parsed) || typeof parsed.until !== "number") return undefined;
+	if (parsed.access === "granted" || parsed.access === "unknown") {
+		return { access: parsed.access, until: parsed.until };
+	}
+	if (
+		parsed.access === "denied" &&
+		typeof parsed.message === "string" &&
+		typeof parsed.status === "number" &&
+		(typeof parsed.code === "string" || parsed.code === null)
+	) {
+		return {
+			access: "denied",
+			until: parsed.until,
+			message: parsed.message,
+			status: parsed.status,
+			code: parsed.code,
+		};
+	}
+	return undefined;
+}
+
+/** The verdict standing for `key`: from agent.db when given (shared by every omp process), else this process's. */
+function standingVerdict(
+	key: string,
+	storage: AgentStorageApi | null | undefined,
+	options?: { fresh: true },
+): CachedAccess | undefined {
+	const now = Date.now();
+	let verdict: CachedAccess | undefined;
+	if (storage) {
+		const memo = cacheFor(storage).verdicts;
+		const hit = memo.get(key);
+		if (!options?.fresh && hit && now - hit.readAt < STORED_VERDICT_MEMO_MS) {
+			verdict = hit.verdict;
+		} else {
+			verdict = parseVerdict(storage.getCache(ACCESS_CACHE_PREFIX + key));
+			memo.set(key, { verdict, readAt: now });
+		}
+	} else {
+		verdict = processVerdicts.get(key);
+	}
+	return verdict && verdict.until > now ? verdict : undefined;
+}
+
+function recordVerdict(key: string, verdict: CachedAccess, storage: AgentStorageApi | null | undefined): void {
+	if (storage) {
+		storage.setCache(ACCESS_CACHE_PREFIX + key, JSON.stringify(verdict), Math.ceil(verdict.until / 1000));
+		cacheFor(storage).verdicts.set(key, { verdict, readAt: Date.now() });
+	} else processVerdicts.set(key, verdict);
+}
+
+/** What is known of a Stencil account's Spotlight access; see {@link spotlightAccess}. */
+export type SpotlightAccess = "granted" | "denied" | "unknown";
+
+/**
+ * What is known of `token`'s Stencil account's Spotlight access at `url`, without asking: `granted` after a 200 (until
+ * the login token expires, else {@link GRANTED_TTL_MS}), `denied` after a 403 `waitlisted`/`forbidden` or a 402
+ * ({@link DENIED_BACKOFF_MS}), else `unknown`. With `storage` (agent.db) the verdict is the one every omp process
+ * shares; without, this process's own.
+ */
+export function spotlightAccess(url: string, token: string, storage?: AgentStorageApi | null): SpotlightAccess {
+	return standingVerdict(accountKey(url, token), storage)?.access ?? "unknown";
+}
+
+/**
+ * What a non-200 answer says: Cloud's `{ error, message }`, else the text of whatever answered in Cloud's place. A
+ * Cloudflare challenge or an HTML page (a firewall block, a proxy's error page) reduces to one line, tagged with its
+ * `cf-ray` so the refusal can be found in Cloudflare's security events.
+ */
+function refusalOf(response: Response, text: string): { code: string | null; message: string } {
+	try {
+		const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+		return {
+			code: typeof parsed.error === "string" ? parsed.error : null,
+			message: typeof parsed.message === "string" ? parsed.message : text.slice(0, 300),
+		};
+	} catch {
+		// Not Cloud's JSON: something in front of it answered.
+	}
+	const headers = response.headers;
+	const message =
+		headers.get("cf-mitigated") === "challenge"
+			? "Cloudflare challenged the request"
+			: (summarizeHtmlErrorBody(text, response.status, headers.get("content-type")) ?? text.slice(0, 300));
+	const ray = headers.get("cf-ray");
+	return { code: null, message: ray ? `${message} (cf-ray ${ray})` : message };
 }
 
 /** Spotlight's `state`: the conversation context sent with the output. */
@@ -55,7 +190,7 @@ export interface SpotlightRequest {
 	state: SpotlightState;
 	/** The command whose output the items are. */
 	source: string;
-	/** Output items, one or more lines each; at most 32,768 prompt tokens per question. */
+	/** Output items, one or more lines each; at most 1,048,576 prompt tokens per question (windowed server-side past 32K). */
 	items: readonly string[];
 	/** Question id → probe Spotlight scores each item's relevance under (1–32 questions). */
 	questions: Readonly<Record<string, string>>;
@@ -76,7 +211,7 @@ export interface SpotlightReply {
 export class SpotlightError extends Error {
 	constructor(
 		message: string,
-		/** HTTP status, or 0 when the request never got an answer. */
+		/** HTTP status (including a locally enforced 413), or 0 for non-HTTP errors. */
 		readonly status: number,
 		/** The error code the service sent, if any. */
 		readonly code: string | null,
@@ -94,7 +229,13 @@ export interface SpotlightClientOptions {
 	credential?: StencilCredential;
 	/** Whether this request is permitted by the active session's auxiliary-model policy. */
 	allowRequest?: () => boolean;
+	/** The agent session id sent with each request, read per request; omitted outside a session. */
+	sessionId?: () => string | undefined;
 	fetch?: typeof fetch;
+	/** agent.db, where access verdicts ({@link spotlightAccess}) are shared by every omp process; omitted: this one's. */
+	storage?: AgentStorageApi | null;
+	/** Lock target shared by processes using this agent.db, held only during a fresh access check. */
+	probeLockPath?: string;
 }
 
 /**
@@ -110,7 +251,9 @@ export class SpotlightClient {
 	#ownsCredential: boolean;
 	#fetch: typeof fetch;
 	#allowRequest: () => boolean;
-	#warming?: Promise<void>;
+	#sessionId: (() => string | undefined) | undefined;
+	#storage: AgentStorageApi | null | undefined;
+	#probeLockPath: string | undefined;
 	/** The last ranking found no credential; cleared once one resolves, so a later loss is reported again. */
 	#credentialMissing = false;
 	/**
@@ -119,19 +262,22 @@ export class SpotlightClient {
 	 */
 	onCredentialMissing?: () => void;
 	/**
-	 * Called with Cloud's message when the account has no Spotlight access (403 `waitlisted`/`forbidden`), once per
+	 * Called with Cloud's message when Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402), once per
 	 * process and account across every client: the first client with this set that meets the denial reports it.
 	 */
 	onAccessDenied?: (message: string) => void;
 
 	constructor(options: SpotlightClientOptions) {
-		this.url = options.url || DEFAULT_SPOTLIGHT_URL;
-		this.model = options.model || DEFAULT_SPOTLIGHT_MODEL;
+		this.url = options.url || stencilCloudUrl("/v1/spotlight");
+		this.model = options.model || STENCIL_SPOTLIGHT_MODELS[0];
 		this.#timeoutMs = options.timeoutMs;
 		this.#credential = options.credential ?? new StencilCredential();
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);
+		this.#sessionId = options.sessionId;
+		this.#storage = options.storage;
+		this.#probeLockPath = options.probeLockPath;
 	}
 
 	/**
@@ -139,9 +285,9 @@ export class SpotlightClient {
 	 *
 	 * @throws {SpotlightError} without a Stencil credential (status 0, code `no_credential`), on a transport failure
 	 * or timeout (status 0), for any non-200 answer (its status and Cloud's error code), and for a reply that does not
-	 * score every item of every question (status 200, code `bad_reply`). After a 403 `waitlisted`/`forbidden` (for
-	 * {@link DENIED_BACKOFF_MS}, per account) or a 429/503 (for its `Retry-After`), it rethrows that answer without
-	 * sending anything.
+	 * score every item of every question (status 200, code `bad_reply`). After a 403 `waitlisted`/`forbidden` or a 402
+	 * (for {@link DENIED_BACKOFF_MS}, per account, in every process sharing `storage`) or a 429/503 (for its
+	 * `Retry-After`), it rethrows that answer without sending anything.
 	 */
 	async rank(request: SpotlightRequest, signal?: AbortSignal, timeoutMs = this.#timeoutMs): Promise<SpotlightReply> {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
@@ -165,15 +311,14 @@ export class SpotlightClient {
 	 * here too, for a client that did not meet it itself.
 	 */
 	#activePause(token: string): Pause | undefined {
-		const now = Date.now();
-		const key = deniedKey(this.url, token);
-		const denied = pauses.get(key);
-		if (denied && denied.until > now) {
-			this.#reportDenied(key, denied.message);
-			return denied;
+		const key = accountKey(this.url, token);
+		const verdict = standingVerdict(key, this.#storage);
+		if (verdict?.access === "denied") {
+			this.#reportDenied(key, verdict.message);
+			return verdict;
 		}
-		const busy = pauses.get(this.url);
-		return busy && busy.until > now ? busy : undefined;
+		const pause = busy.get(this.url);
+		return pause && pause.until > Date.now() ? pause : undefined;
 	}
 
 	#reportDenied(key: string, message: string): void {
@@ -182,21 +327,41 @@ export class SpotlightClient {
 		this.onAccessDenied(message);
 	}
 
-	/** Holds a refusal that asking again would not change: no access (hours, per account), or 429/503 (Retry-After). */
+	/** Holds a refusal that asking again would not change: of the account (hours), or 429/503 (Retry-After). */
 	#pauseAfter(token: string, response: Response, message: string, code: string | null): void {
 		const status = response.status;
 		const pause = { message: `spotlight HTTP ${status}: ${message}`, status, code };
-		// Cloud's 403 codes for an account (or a key's workspace) without Stencil Cloud access.
-		if (status === 403 && (code === "waitlisted" || code === "forbidden")) {
-			const key = deniedKey(this.url, token);
-			pauses.set(key, { ...pause, until: Date.now() + DENIED_BACKOFF_MS });
-			logger.warn("spotlight: account has no Stencil Cloud access; not asking again for hours", { code });
+		// Cloud refused the account itself, which asking again does not change for hours: 403 `waitlisted`/`forbidden`
+		// (no Stencil Cloud access, or a workspace nothing can pay Spotlight from), or any 402 (no usable plan, no
+		// credit, or a plan past due).
+		if (status === 402 || (status === 403 && (code === "waitlisted" || code === "forbidden"))) {
+			const key = accountKey(this.url, token);
+			recordVerdict(key, { access: "denied", ...pause, until: Date.now() + DENIED_BACKOFF_MS }, this.#storage);
+			logger.warn("spotlight: Stencil Cloud refused the account; not asking again for hours", { status, code });
 			this.#reportDenied(key, message);
 			return;
 		}
 		if (status !== 429 && status !== 503) return;
 		const wait = Math.min(getRetryAfterMsFromHeaders(response.headers) ?? BUSY_BACKOFF_MS, DENIED_BACKOFF_MS);
-		pauses.set(this.url, { ...pause, until: Date.now() + wait });
+		busy.set(this.url, { ...pause, until: Date.now() + wait });
+	}
+
+	#headers(token: string): Record<string, string> {
+		const sessionId = this.#sessionId?.();
+		return {
+			authorization: `Bearer ${token}`,
+			"user-agent": USER_AGENT,
+			[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
+			...(sessionId && { [STENCIL_SESSION_HEADER]: sessionId }),
+		};
+	}
+
+	#grant(token: string, key = accountKey(this.url, token)): void {
+		if (standingVerdict(key, this.#storage)?.access !== "granted") {
+			const until = jwtExpiryMs(token, 0) ?? Date.now() + GRANTED_TTL_MS;
+			recordVerdict(key, { access: "granted", until }, this.#storage);
+		}
+		deniedNoticed.delete(key);
 	}
 
 	async #post(
@@ -208,7 +373,7 @@ export class SpotlightClient {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
 		const questions: Record<string, { probe: string }> = {};
 		for (const id in request.questions) questions[id] = { probe: request.questions[id] };
-		const body = JSON.stringify({
+		const json = JSON.stringify({
 			model: this.model,
 			state: request.state,
 			source: request.source,
@@ -216,19 +381,31 @@ export class SpotlightClient {
 			questions,
 			thinking: request.thinking ?? "low",
 		});
+		const size = Buffer.byteLength(json);
+		if (size > MAX_SPOTLIGHT_BODY_BYTES) {
+			throw new SpotlightError("spotlight: JSON exceeds the 32 MiB limit", 413, "payload_too_large");
+		}
 		const deadline = AbortSignal.timeout(timeoutMs);
 		const started = performance.now();
+		const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 		let response: Response;
 		try {
+			requestSignal.throwIfAborted();
+			let body: string | Uint8Array = json;
+			if (size >= ZSTD_THRESHOLD_BYTES) {
+				const compressed = await Bun.zstdCompress(json, { level: 1 });
+				requestSignal.throwIfAborted();
+				if (compressed.byteLength < size) body = compressed;
+			}
 			response = await this.#fetch(this.url, {
 				method: "POST",
 				headers: {
-					authorization: `Bearer ${token}`,
+					...this.#headers(token),
 					"content-type": "application/json",
-					"user-agent": USER_AGENT,
+					...(typeof body !== "string" && { "content-encoding": "zstd" }),
 				},
 				body,
-				signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+				signal: requestSignal,
 			});
 		} catch (error) {
 			const timedOut = deadline.aborted && !signal?.aborted;
@@ -241,21 +418,12 @@ export class SpotlightClient {
 		const text = await response.text();
 		const ms = Math.round(performance.now() - started);
 		if (response.status !== 200) {
-			let code: string | null = null;
-			let message = text.slice(0, 300);
-			try {
-				const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
-				if (typeof parsed.error === "string") code = parsed.error;
-				if (typeof parsed.message === "string") message = parsed.message;
-			} catch {
-				// A non-JSON body (proxy page) keeps its first characters as the message.
-			}
+			const { code, message } = refusalOf(response, text);
 			this.#pauseAfter(token, response, message, code);
 			throw new SpotlightError(`spotlight HTTP ${response.status}: ${message}`, response.status, code);
 		}
-		// The account has access (again): a later loss of it is reported anew.
-		deniedNoticed.delete(deniedKey(this.url, token));
 		const reply = parseReply(text, Object.keys(request.questions), request.items.length);
+		this.#grant(token);
 		return {
 			...reply,
 			costUsd: Number(response.headers.get("stencil-cost-usd") ?? 0) || 0,
@@ -273,40 +441,71 @@ export class SpotlightClient {
 	}
 
 	/**
-	 * Wakes the endpoint in the background so the session's first real ranking doesn't pay the cold start; at most
-	 * one warm-up in flight per client (a later call, e.g. after a timed-out ranking, wakes it again), failures
-	 * logged only. A missing credential is left for the first real ranking to report.
+	 * Settles {@link spotlightAccess} with a bodyless GET, never a ranking. Checks share a flight and its cached
+	 * answer by endpoint and account. A missing credential is left for the first real ranking to report.
 	 */
-	warm(): void {
-		if (this.#warming || !this.#allowRequest()) return;
-		this.#warming = this.#credential
-			.resolve()
-			.then(async token => {
-				if (!token) {
-					logger.debug("spotlight warm skipped: no credential");
-					return;
+	async probeAccess(): Promise<void> {
+		if (!this.#allowRequest()) return;
+		try {
+			const token = await this.#credential.resolve();
+			if (!token) return;
+			const key = accountKey(this.url, token);
+			const probes = this.#storage ? cacheFor(this.#storage).probes : processProbes;
+			const pending = probes.get(key);
+			if (pending) {
+				await pending;
+				return;
+			}
+			if (standingVerdict(key, this.#storage)) return;
+
+			const check = () => this.#checkAccess(token, key);
+			const probe = this.#probeLockPath
+				? withFileLock(this.#probeLockPath, check, { retries: 60 })
+				: Promise.resolve().then(check);
+			probes.set(key, probe);
+			try {
+				await probe;
+			} finally {
+				probes.delete(key);
+			}
+		} catch (error) {
+			logger.debug("spotlight access check failed", { error: String(error) });
+		}
+	}
+
+	async #checkAccess(token: string, key: string): Promise<void> {
+		// Another process may have answered while this one waited for the lock.
+		if (!this.#allowRequest() || standingVerdict(key, this.#storage, { fresh: true })) return;
+		let retryMs = ACCESS_RETRY_MS;
+		try {
+			const response = await this.#fetch(this.url, {
+				method: "GET",
+				headers: this.#headers(token),
+				redirect: "error",
+				signal: AbortSignal.timeout(ACCESS_TIMEOUT_MS),
+			});
+			if (response.status === 204) {
+				this.#grant(token, key);
+				return;
+			}
+			if (response.status === 402 || response.status === 403) {
+				const { code, message } = refusalOf(response, await response.text());
+				this.#pauseAfter(token, response, message, code);
+			} else {
+				if (response.status === 429 || response.status === 503) {
+					retryMs = Math.max(
+						retryMs,
+						Math.min(getRetryAfterMsFromHeaders(response.headers) ?? 0, DENIED_BACKOFF_MS),
+					);
 				}
-				if (this.#activePause(token)) {
-					logger.debug("spotlight warm skipped: paused after a refusal");
-					return;
-				}
-				const reply = await this.#post(
-					token,
-					{
-						state: { task: "warm-up" },
-						source: "true",
-						items: ["ok"],
-						questions: { q: "The most important line in this output is: `" },
-					},
-					undefined,
-					WARM_TIMEOUT_MS,
-				);
-				logger.debug("spotlight warm", { ms: reply.ms });
-			})
-			.catch(error => logger.debug("spotlight warm failed", { error: String(error) }));
-		void this.#warming.finally(() => {
-			this.#warming = undefined;
-		});
+				await response.body?.cancel();
+			}
+		} catch (error) {
+			logger.debug("spotlight access request failed", { error: String(error) });
+		}
+		if (!standingVerdict(key, this.#storage, { fresh: true })) {
+			recordVerdict(key, { access: "unknown", until: Date.now() + retryMs }, this.#storage);
+		}
 	}
 }
 

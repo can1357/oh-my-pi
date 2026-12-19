@@ -1,14 +1,15 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
-import type { TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import type { CollabSessionState } from "../collab/protocol";
 import type { KeyId } from "../config/keybindings/key-id";
+import type { ModelSpeed } from "../config/service-tier";
 import type { KeybindingsManager } from "../config/keybindings/keybindings";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 import type { Settings } from "../config/settings";
@@ -34,19 +35,21 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
+import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
+import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import type { DroppedPrompt } from "../session/agent-session-types";
-import type { CompactMode } from "../session/compact-modes";
+import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
+import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
+import type { RewindOpen } from "./view-model/overlays/rewind-selector";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
-import type { ShakeMode } from "../session/shake-types";
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
@@ -59,11 +62,13 @@ import type {
 	DeferredCommandModel,
 	HookWidgetsModel,
 	HudPillsModel,
+	JobLinesModel,
 	ModelCycleModel,
 	ProgressHudModel,
 	QueueModel,
 	StatusHudModel,
 	SubagentHudModel,
+	TangentsModel,
 	TodoHudModel,
 	TrayModel,
 	WorkingSpec,
@@ -85,13 +90,15 @@ import type { ReadGroup } from "../ui/transcript/read-group";
 import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { BlockedKind } from "../utils/run-status";
+import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
+import type { BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
+import type { TanDispatch } from "./tangents";
 import type { ConversationPosition } from "./utils/conversation-position";
-import type { StatusNoticeAction } from "./view-model/chrome/status-notice";
+import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
@@ -99,6 +106,7 @@ import type { ContextUsage } from "./view-model/status-line/types";
 
 export type CompactionQueuedMessage = {
 	text: string;
+	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
 };
@@ -111,16 +119,21 @@ export type CompactionQueuedMessage = {
 export type YieldCompaction = ConversationPosition & {
 	/** The submitted command, restored to the editor when the request is dequeued. */
 	text: string;
+	richText?: readonly RichTextPart[];
+	images?: ImageContent[];
+	imageLinks?: (string | undefined)[];
 	instructions?: string;
 	mode?: CompactMode;
 };
 
 export type SubmittedUserInput = {
 	text: string;
+	richText?: readonly RichTextPart[];
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
+	audios?: AudioContent[];
 	customType?: string;
 	/** The `.`/`c` continue shortcut: dispatch through `session.resume()` instead of
 	 *  prompting with `text`, so no visible user turn is added. */
@@ -132,7 +145,7 @@ export type SubmittedUserInput = {
 	 *  background/continuation submits omit it and default to "followUp". */
 	streamingBehavior?: "steer" | "followUp";
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
-	followUps?: string[];
+	followUps?: PromptFollowUp[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -156,6 +169,8 @@ export interface DockModels {
 	 *  background compaction (`status.background.run`), the idle tok/s trailer. Prefer the
 	 *  context's working-row methods ({@link InteractiveModeContext.showWorking}) over `status.row`. */
 	readonly status: StatusHudModel;
+	/** `jobs` slot: the main session's live background jobs, one line each under the working row. */
+	readonly jobs: JobLinesModel;
 	/** `todo` slot (and natively the activity line): the plan. Fed through {@link InteractiveModeContext.setTodos}. */
 	readonly todo: TodoHudModel;
 	/** `subagents` slot: running agents. `onFocus`/`onToggle` are wired by the interactive mode. */
@@ -172,8 +187,10 @@ export interface DockModels {
 	readonly deferred: DeferredCommandModel;
 	/** Native only, `pills` slot: agents/jobs pills and job widgets. */
 	readonly pills: HudPillsModel;
-	/** Native only, `tray` slot: background agent and job cards. */
+	/** Native only, `tray` slot: background agent cards. */
 	readonly tray: TrayModel;
+	/** Native only, `tangents` slot: running `/tan` tangents' cards at the transcript's end. */
+	readonly tangents: TangentsModel;
 }
 
 /** What the composer chrome draws a status bar from. */
@@ -273,6 +290,8 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
+	/** The provider request the reply streams from, while the connection line follows it. */
+	readonly request: Signal<RequestTrace | undefined>;
 }
 
 /** A shown `!`/`$` run's presentation. */
@@ -294,8 +313,8 @@ export interface PresentAssistantOptions {
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
 	readonly before?: TranscriptBlock;
-	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
-	readonly tone?: TspTone;
+	/** The voice model's spoken words, rather than a written reply. */
+	readonly spoken?: boolean;
 }
 
 /** A tool call about to get its transcript block. */
@@ -309,20 +328,20 @@ export interface ToolCallSpec {
 	readonly cwd: string;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
+	/** During focus repair only: an unambiguous final result this call will receive in the authoritative replay. */
+	readonly replayResult?: ToolCallResult;
 }
 
 /**
  * A tool call's live transcript entry, the value of {@link InteractiveModeContext.pendingTools}.
- * One handle routes events to whichever view draws the call: a tool card ({@link call}), a read
- * group shared by consecutive reads ({@link group}; several ids map to one handle), or a built-in
- * `write` to a reply URL drawn as assistant prose ({@link reply}). Methods taking `toolCallId`
- * address one read of a group; cards and replies ignore it.
+ * One handle routes events to whichever view draws the call: a tool card ({@link call}) or a read
+ * group shared by consecutive reads ({@link group}; several ids map to one handle). Methods taking
+ * `toolCallId` address one read of a group; cards ignore it.
  */
 export interface PendingTool {
 	readonly block: TranscriptBlock;
 	readonly call?: ToolCall;
 	readonly group?: ReadGroup;
-	readonly reply?: AssistantView;
 	/** Streamed (or final) args; `timestamp` dates a read joining a group (wall-clock ms, default now). */
 	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
@@ -369,7 +388,7 @@ export interface InteractiveModeInitOptions {
 }
 
 export type InteractiveSelectorDialogOptions = ExtensionUIDialogOptions &
-	Pick<HookSelectorProps, "disabledIndices" | "inline">;
+	Pick<HookSelectorProps, "disabledIndices" | "inline" | "searchable">;
 
 /** How {@link InteractiveModeContext.handleResumeSession} picks the file it opens. */
 export interface ResumeSessionOptions {
@@ -407,33 +426,23 @@ export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
 	/**
+	 * The transcript is another chat (another agent's): Tern starts the view at its end instead of
+	 * holding the old reading position.
+	 */
+	renew?: boolean;
+	/**
+	 * A focus change ({@link InteractiveModeContext.focusAgentSession} and back): the view's events
+	 * wait behind the rebuild, so it yields to input even while the session streams. Leaving the
+	 * view {@link InteractiveModeContext.parkView} took parks its blocks. A valid cursor catches up
+	 * the appended entries; an unsafe boundary matches individual blocks against the authoritative
+	 * replay. Both paths restore any current live reply.
+	 */
+	focus?: boolean;
+	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
 	 */
 	onCommit?: (context: SessionContext) => void;
-}
-
-/** How {@link InteractiveModeContext.showStatus} shows a notice. */
-export interface ShowStatusOptions {
-	/** Dims the ANSI line (default true). */
-	dim?: boolean;
-	/** Toasts it on a native terminal (default true); false keeps it to the ANSI transcript. */
-	toast?: boolean;
-	/** A button on the native toast (Undo); the ANSI line has none. */
-	action?: StatusNoticeAction;
-	/**
-	 * Names a status that updates in place (the MCP startup line): a later status with the same key rewrites
-	 * that line while it is still mutable and only notices sit below it. Otherwise it appends a fresh line,
-	 * preserving both unrelated notices and status updates after the original line enters scrollback.
-	 * Keyed statuses never collapse with unkeyed ones.
-	 */
-	key?: string;
-	/**
-	 * Whether the status collapses into the status line directly above it and lets the next one collapse into it
-	 * (default true). False gives it a line of its own: an extension's notice, which must not overwrite or be
-	 * overwritten by another source's status.
-	 */
-	collapse?: boolean;
 }
 
 export interface AgentHubOpenOptions {
@@ -442,6 +451,8 @@ export interface AgentHubOpenOptions {
 	initialSection?: "agents" | "activity";
 	/** The agents-hub key: on a native host showing tray cards, focus moves into the tray instead. */
 	trayFirst?: boolean;
+	/** Open this agent's transcript viewer over the hub (an agent with no local session to focus). */
+	transcript?: string;
 }
 
 export interface InteractiveModeContext {
@@ -455,7 +466,7 @@ export interface InteractiveModeContext {
 	 * title, notifications; `host.replayHistory()` rebuilds terminal scrollback).
 	 * Rendering is reactive: there is no render request; changing a signal repaints.
 	 *
-	 * Slots the interactive mode owns (do not `set` them): `composer`, `status`, `todo`,
+	 * Slots the interactive mode owns (do not `set` them): `composer`, `status`, `jobs`, `todo`,
 	 * `subagents`, `pendingMessages`, `pendingShell`, `modelCycle`, `deferredCommand`, `progress`,
 	 * `attachments`, `editorGap`, `widgetsAbove`, `widgetsBelow`, `pills`, `tray` (feed {@link hud}
 	 * instead). Slots controllers fill: `ask`, `btw`, `omfg`, `cleanse`, `errorBanner` (via
@@ -503,7 +514,8 @@ export interface InteractiveModeContext {
 	setTerminalProgress(busy: boolean): void;
 	/**
 	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
-	 * approval or login prompt); focus moves into it unless `options.focus` is false. Closing the
+	 * approval or login prompt); focus moves into it unless `options.focus` is false, and a focus
+	 * selector keeps following its pick as in `Overlays.show`. Closing the
 	 * handle puts the composer back and returns focus to it. A newer call closes the older one.
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
@@ -526,6 +538,13 @@ export interface InteractiveModeContext {
 	readonly sessionName: string | undefined;
 	/** Session the transcript/editor/status are attached to: the focused agent's, else `session`. */
 	readonly viewSession: AgentViewSession;
+	/**
+	 * The session a session-scoped command (`/session`, `/context`, `/tools`, `/dump`, …) acts on:
+	 * {@link viewSession} when it is homed on this thread (main, or a focused in-process subagent), so a
+	 * focused view runs the same command against the agent it shows. Warns and returns undefined while a
+	 * worker-homed subagent is focused: its full session lives on that worker.
+	 */
+	commandSession(): AgentSession | undefined;
 	/** Bind idle maintenance to the given view (default: the current one), or release the UI activity binding on null. */
 	syncIdleMaintenanceView(target?: AgentViewSession | null): void;
 	/** Id of the focused agent, undefined when the main session is attached. */
@@ -543,6 +562,8 @@ export interface InteractiveModeContext {
 		/** `dims`: the pasted image's size, for its `[Image #N, WxH]` marker. */
 		attachImage(image: ImageContent, dims?: { readonly width: number; readonly height: number }): void;
 		setText(text: string): void;
+		/** Type `text` at the caret as it is, never read as a pasted path: how a refused path paste lands. */
+		insertText(text: string): void;
 	};
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
@@ -553,7 +574,12 @@ export interface InteractiveModeContext {
 	 * revives; a busy one is steered), and record it as an `omp.fleet.sent` row. Throws a
 	 * user-displayable Error when the agent cannot take it.
 	 */
-	sendToAgent(id: string, text: string, images?: readonly ImageContent[]): Promise<void>;
+	sendToAgent(
+		id: string,
+		text: string,
+		images?: readonly ImageContent[],
+		richText?: readonly RichTextPart[],
+	): Promise<void>;
 	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
 	drawsFleetReceipts(): boolean;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
@@ -603,8 +629,9 @@ export interface InteractiveModeContext {
 	 */
 	refreshTranscriptPresentation(ids?: ReadonlySet<string>): void;
 	/** Clear working rows, transient HUD/pending slots, streaming state, and pending tools. `viewOnly`
-	 *  (focus switch, main session unchanged) keeps the main session's compaction queues. */
-	clearTransientSessionUi(options?: { viewOnly?: boolean }): void;
+	 *  (focus switch, main session unchanged) keeps the main session's compaction queues;
+	 *  `sessionReplaced` (the main session is a different one now) also drops the old run's status and progress. */
+	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];
@@ -651,6 +678,7 @@ export interface InteractiveModeContext {
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
 	vibeModeEnabled: boolean;
+	preciseModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
 	loopModeEnabled: boolean;
@@ -790,12 +818,17 @@ export interface InteractiveModeContext {
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
 	/**
-	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
-	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
+	 * Mount a tool call's block: a tool card. Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
+	/**
+	 * Mount the files a settled call changed outside the edit tools (its result's `details.changes`),
+	 * each as the card of the edit or write call that would have made the change, after what the
+	 * transcript holds. `at` dates them (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void;
 	/** Mount an empty read group (`read.toolResultPreview`, expansion and presenters wired); reads join via `updateArgs`. */
-	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool;
+	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool;
 	/**
 	 * Show a user `!`/`$` run, drawn as the extension transcript presenters ask: in the transcript,
 	 * or with `deferred` (a run started while the agent streams) in the `pendingShell` slot until
@@ -833,6 +866,8 @@ export interface InteractiveModeContext {
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
 	/** The provider's `active-notice` line when the viewed session moves onto a new model of that provider. */
 	showActiveModelNotice(): void;
+	/** Refresh the composer's mode chips and pending model-switch compaction indicator. */
+	syncComposerState(): void;
 	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
@@ -840,7 +875,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -878,16 +913,25 @@ export interface InteractiveModeContext {
 	startPendingSubmission(
 		input: {
 			text: string;
+			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
+			audios?: AudioContent[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
-			followUps?: string[];
+			followUps?: PromptFollowUp[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
 	cancelPendingSubmission(): boolean;
+	/**
+	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
+	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
+	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
+	 * the turn already produced output; the caller then stops it the ordinary way.
+	 */
+	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
@@ -898,13 +942,17 @@ export interface InteractiveModeContext {
 	 * Returns a dispose function that removes the signature; call it on
 	 * delivery failure so a retry can be re-marked cleanly.
 	 */
-	recordLocalSubmission(text: string, imageCount?: number): () => void;
+	recordLocalSubmission(text: string, imageCount?: number, richText?: readonly RichTextPart[]): () => void;
 	/**
 	 * Wraps `fn` in a `recordLocalSubmission` marker that is automatically
 	 * removed if `fn` rejects. Use this for the common case where a thrown
 	 * delivery error should leave the signature set untouched.
 	 */
-	withLocalSubmission<T>(text: string, fn: () => Promise<T>, options?: { imageCount?: number }): Promise<T>;
+	withLocalSubmission<T>(
+		text: string,
+		fn: () => Promise<T>,
+		options?: { imageCount?: number; richText?: readonly RichTextPart[] },
+	): Promise<T>;
 	/** Clears bookkeeping for an optimistic local user message once the matching session event arrives. */
 	clearOptimisticUserMessage(): void;
 	/** Replaces the raw optimistic user render with the canonical message emitted by the session. */
@@ -958,12 +1006,27 @@ export interface InteractiveModeContext {
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
 	/**
+	 * Before a focus change leaves the main session's shown view: take it (blocks, live tool maps,
+	 * controller anchors) for the next focus replay to park (see
+	 * {@link RenderInitialMessagesOptions.focus}). If live anchors cannot be resumed, reconcile
+	 * individual parked blocks against durable history instead.
+	 */
+	parkView(): void;
+	/**
 	 * In-place transcript rewind: drop the blocks at/after `message` when
 	 * none of their rows reached terminal scrollback. Returns
 	 * false when the caller must fall back to a destructive
 	 * `renderInitialMessages({ clearTerminalHistory: true })` replay.
 	 */
 	truncateTranscriptFromMessage(message: AgentMessage): boolean;
+	/** The view session's transcript messages, as a replay draws them. */
+	transcriptMessages(): readonly AgentMessage[];
+	/**
+	 * After a fork onto a prefix of `shown` (the {@link transcriptMessages} from before it), keep
+	 * the transcript in place, dropping only the blocks past the prefix. Returns false when the
+	 * caller must fall back to a destructive `renderInitialMessages({ clearTerminalHistory: true })` replay.
+	 */
+	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	extractAssistantText(message: AssistantMessage): string;
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
@@ -984,14 +1047,16 @@ export interface InteractiveModeContext {
 	handleAdvisorStatusCommand(): Promise<void>;
 	handleJobsCommand(options?: { full?: boolean }): Promise<void>;
 	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
+	/** Open the omp Wrapped recap of `year` (default: the season's year, else this year). */
+	handleWrappedCommand(year: number | undefined): Promise<void>;
 	handleChangelogCommand(args?: string): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
-	handleContextCommand(): void;
+	handleContextCommand(): Promise<void>;
 	handleDumpCommand(): Promise<void>;
 	handleDumpAllCommand(): Promise<void>;
 	handleDumpAnonCommand(): Promise<void>;
-	handleAdvisorDumpCommand(isRaw?: boolean): void;
+	handleAdvisorDumpCommand(isRaw?: boolean): Promise<void>;
 	handleDebugTranscriptCommand(): Promise<void>;
 	handleClearCommand(): Promise<void>;
 	/** User-initiated `/new`: {@link handleClearCommand} plus the `plan.defaultOnStartup` default. */
@@ -1021,7 +1086,7 @@ export interface InteractiveModeContext {
 	/** Space-bar push-to-talk into `target`: a recognized hold starts dictation and its release stops
 	 *  it. Gated on `stt.enabled`, so a disabled STT leaves the space bar typing normally. */
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
-	/** Start or stop the Codex-backed realtime voice session. */
+	/** Start or stop the realtime voice session. */
 	handleLiveCommand(): Promise<void>;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */
 	startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
@@ -1048,10 +1113,10 @@ export interface InteractiveModeContext {
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
-	/** Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context. */
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
+	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */
+	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
-	showUserMessageSelector(startAt?: string): Promise<void>;
+	showUserMessageSelector(options?: RewindOpen): Promise<void>;
 	showCopySelector(): Promise<void>;
 	showTreeSelector(): Promise<void>;
 	/** Open the `/effort` picker over the levels the current model accepts. */
@@ -1065,8 +1130,16 @@ export interface InteractiveModeContext {
 	showSessionPinSelector(): Promise<void>;
 	showResetUsageSelector(): Promise<void>;
 	showProviderSetup(): Promise<void>;
-	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean>;
+	/** A yes/no question; it reports a `permission` (blocked) unless `extra.kind` says otherwise (`user`: the user asked for it). */
+	showHookConfirm(
+		title: string,
+		message: string,
+		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: DialogKind },
+	): Promise<boolean>;
 	showDebugSelector(): Promise<void>;
+	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
+	runDebugTool(id: string): Promise<void>;
 	showAgentHub(options?: AgentHubOpenOptions): void;
 	resetObserverRegistry(): void;
 
@@ -1087,7 +1160,7 @@ export interface InteractiveModeContext {
 	 */
 	handleQueueCommand(
 		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
+		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
@@ -1104,6 +1177,16 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
+	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
+	readonly tangentFocus: string | undefined;
+	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
+	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
+	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
+	handleTangentEscape(): boolean;
+	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
+	dispatchTangent(work: string, start: number): TanDispatch;
 	handleBtwBranchKey(): Promise<boolean>;
 	canBranchBtw(): boolean;
 	handlesBtwBranchKey(): boolean;
@@ -1137,8 +1220,6 @@ export interface InteractiveModeContext {
 	showJobsSheet(selected?: string): void;
 	/** On a native host with the tray: open the Tape (the fleet over time); false elsewhere. */
 	openFleetTape(): boolean;
-	/** On a native host with the tray: move the keys into its glance; false elsewhere or with nothing on it. */
-	focusFleet(): boolean;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
 	/**
@@ -1153,14 +1234,24 @@ export interface InteractiveModeContext {
 	toggleThinkingBlockVisibility(): void;
 	handlePlanModeCommand(
 		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
 	handleVibeModeCommand(
 		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
-	handleGoalModeCommand(rest?: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean>;
-	handleGuidedGoalCommand(rest?: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean>;
+	handlePreciseModeCommand(
+		initialPrompt?: string,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+	): Promise<boolean>;
+	handleGoalModeCommand(
+		rest?: string,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+	): Promise<boolean>;
+	handleGuidedGoalCommand(
+		rest?: string,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+	): Promise<boolean>;
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
@@ -1195,16 +1286,24 @@ export interface InteractiveModeContext {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { kind?: BlockedKind },
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
 	hideHookSelector(): void;
-	showHookInput(title: string, placeholder?: string): Promise<string | undefined>;
+	showHookInput(
+		title: string,
+		placeholder?: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+		extra?: { kind?: DialogKind },
+	): Promise<string | undefined>;
+	/** Ask how to keep a pasted secret: protect it (named or for this session) or paste it as text. */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined>;
+	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
 	showHookEditor(
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined>;
 	hideHookEditor(): void;
 	showHookNotify(message: string, type?: "info" | "warning" | "error"): void;

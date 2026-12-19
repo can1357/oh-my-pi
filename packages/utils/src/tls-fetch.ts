@@ -109,12 +109,6 @@ export function resolveExtraCa(): string | undefined {
 	return cacheValue;
 }
 
-/** Test seam: drop the cached PEM so a follow-up call re-reads the env. */
-export function __resetExtraCaCache(): void {
-	cacheKey = undefined;
-	cacheValue = undefined;
-}
-
 /**
  * Merge `extraCa` into `init.tls.ca`. When the caller has not supplied a CA
  * list, the runtime default trust store is included alongside the extra bundle —
@@ -149,8 +143,7 @@ export function wrapFetchForExtraCa(fetchImpl: FetchImpl): FetchImpl {
 	if (maybeWrapped[EXTRA_CA_FETCH_MARKER]) return fetchImpl;
 	// Peek once at construction — if the env var is unset, skip the wrapper
 	// entirely so the hot fetch path stays a single function call. The env
-	// is evaluated again per request below to catch in-process updates from
-	// tests (`__resetExtraCaCache` + env mutation).
+	// is evaluated again per request below to catch in-process env updates.
 	if (!$env.NODE_EXTRA_CA_CERTS?.trim()) return fetchImpl;
 
 	const wrapped = Object.assign(

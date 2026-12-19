@@ -8,12 +8,18 @@
  *   server (OpenJEV, Kev, self-hosted Clef, OpenCode Zen, Command Code).
  * - `openrouter-decisions`: `POST {baseUrl}/decisions` under OpenRouter's
  *   `/api/alpha`; usage adds the billed `cost` in USD.
+ * - `stencil-systemone`: Stencil Cloud's `POST {baseUrl}/v1/systemone`, which
+ *   forwards the body to OpenRouter Decisions: images ride as OpenRouter's
+ *   `image_url` parts of `state`, and Cloud refuses TypeSafe's image header (422).
  * - `workers-ai-systemone`: Cloudflare Workers AI's `POST {baseUrl}/{model}`
- *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`). The body
- *   names the model by its last path segment (`clef`), adds a top-level array
- *   of base64 data URLs when images are supplied, and returns Cloudflare's
- *   `{ result, success, errors }` envelope. The credential is a Cloudflare
- *   API token plus the account id the URL needs.
+ *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`, or a proxy
+ *   base URL without the placeholder). The body names the model by its last
+ *   path segment (`clef`), adds a top-level array of base64 data URLs when
+ *   images are supplied, and returns Cloudflare's `{ result, success, errors }`
+ *   envelope or, from proxies, the bare System One body. The token travels as
+ *   `Authorization: Bearer`; an account id is required only when `baseUrl`
+ *   carries `<account>`. Gateway headers (`cf-aig-gateway-id`,
+ *   `cf-aig-authorization`) come from the model's configured `headers`.
  * - `liquid-systemone`: Liquid AI's `POST {baseUrl}/decisions/v1/systemone`.
  *   Same body, verbatim model, plus a top-level array of base64 data URLs
  *   when images are supplied.
@@ -22,14 +28,21 @@
  *   go in a top-level array of base64 data URLs. Drex also rejects any text
  *   holding a base64 media data URL, so each one in `state`, `instructions` or
  *   `criteria` is replaced by a description (see {@link describeMediaDataUrls}).
+ * - `subq-systemone`: SubQ Snap at `POST {baseUrl}/v1/systemone`. The same
+ *   typed body as System One; images are top-level `{ mediaType, base64 }`
+ *   objects rather than assets, data URLs, or `image_url` parts. Box questions
+ *   are not part of the API.
  */
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+import { normalizeStencilCloudOrigin } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { subqSystemOneBaseUrl } from "@oh-my-pi/pi-catalog/wire/subq";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
 import type { ImageContent } from "../types";
 import {
 	type BoxQuestion,
+	idMap,
 	type JsonValue,
 	type JudgmentRequest,
 	type Question,
@@ -110,7 +123,7 @@ type WireQuestion = Exclude<Question, BoxQuestion> | Omit<BoxQuestion, "image">;
 
 /** `questions` as System One takes them: a box question's `image` only names the image its edges measure locally. */
 function wireQuestions(questions: Questions): Record<string, WireQuestion> {
-	const wire: Record<string, WireQuestion> = {};
+	const wire: Record<string, WireQuestion> = idMap();
 	for (const id in questions) {
 		const question = questions[id];
 		wire[id] = question.type === "box" ? { type: "box", instructions: question.instructions } : question;
@@ -185,7 +198,13 @@ export const openrouterDecisionsWire: JudgmentWire = {
 	},
 };
 
-/** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route. */
+/** Stencil Cloud's System One route: the OpenRouter Decisions dialect posted to `/v1/systemone`. */
+export const stencilSystemOneWire: JudgmentWire = {
+	...openrouterDecisionsWire,
+	target: (baseUrl, _model, key) => ({ url: `${normalizeStencilCloudOrigin(baseUrl)}/v1/systemone`, token: key }),
+};
+
+/** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */
 export const workersAiWire: JudgmentWire = {
 	// Clef's `images` extension: https://developers.cloudflare.com/workers-ai/models/clef/
 	images: {
@@ -197,13 +216,17 @@ export const workersAiWire: JudgmentWire = {
 	},
 	target(baseUrl, model, key) {
 		const credential = parseCloudflareCredential(key);
+		const token = credential?.token ?? key;
+		if (!baseUrl.includes("<account>")) {
+			return { url: `${baseUrl}/${model}`, token };
+		}
 		const accountId = credential?.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID?.trim();
 		if (!accountId) {
 			throw new AIError.ConfigurationError(
 				"Cloudflare account ID is required: log in to Cloudflare Workers AI again or set CLOUDFLARE_ACCOUNT_ID",
 			);
 		}
-		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token: credential?.token ?? key };
+		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token };
 	},
 	encode: (request, model) => ({
 		state: request.state,
@@ -211,7 +234,7 @@ export const workersAiWire: JudgmentWire = {
 		questions: request.questions,
 		...(request.images?.length ? { images: request.images.map(embeddedImageDataUrl) } : {}),
 	}),
-	decode: payload => (isRecord(payload) ? decodeSystemOne(payload.result) : undefined),
+	decode: payload => (isRecord(payload) ? (decodeSystemOne(payload.result) ?? decodeSystemOne(payload)) : undefined),
 };
 
 /** The verbatim body plus, when images are supplied, a top-level array of their base64 data URLs. */
@@ -277,4 +300,41 @@ export const naceWire: JudgmentWire = {
 			},
 			model,
 		),
+};
+
+/**
+ * SubQ Snap decision models (`subq-snap-1.3`, `subq-snap-latest`, and the
+ * retired ids the API routes to 1.3). SubQ posts the System One body to
+ * `/v1/systemone` and takes images as `{ mediaType, base64 }` objects rather
+ * than TypeSafe's asset map, a data-URL array, or an `image_url` part.
+ * https://docs.subq.ai/endpoints/decisions-api
+ */
+export const subqWire: JudgmentWire = {
+	// A provider base URL override names the chat endpoint, which Snap rows
+	// inherit: post beside its `/v1`, not under it.
+	target: (baseUrl, _model, key) => ({ url: `${subqSystemOneBaseUrl(baseUrl)}/v1/systemone`, token: key }),
+	decode: decodeSystemOne,
+	images: {
+		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+		maxCount: 16,
+		maxBytes: 4 * 1024 * 1024,
+		maxTotalBytes: 23 * 1024 * 1024,
+	},
+	ignoresImageDetail: true,
+	encode(request, model) {
+		const images = request.images ?? [];
+		return {
+			state: request.state,
+			model,
+			questions: wireQuestions(request.questions),
+			...(images.length > 0
+				? {
+						images: images.map(image => ({
+							mediaType: image.mimeType.toLowerCase(),
+							base64: image.data,
+						})),
+					}
+				: {}),
+		};
+	},
 };

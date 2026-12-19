@@ -1,6 +1,7 @@
 /** Anthropic on-demand compaction: prefix-only requests, signed replay and failure fallback. */
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
 	type CompactionPreparation,
 	compact,
@@ -75,6 +76,17 @@ const openAiModel = makeModel({
 	baseUrl: "https://api.openai.com/v1",
 	contextWindow: 400_000,
 });
+
+/** A Stencil Cloud Claude row as discovery maps it when Cloud lists the `compaction` capability. */
+const makeStencilModel = (spec: Partial<ModelSpec<ai.Api>> = {}) =>
+	makeModel({
+		id: "anthropic/claude-opus-5-5",
+		name: "Claude Opus 5.5",
+		provider: "stencil",
+		baseUrl: "https://cloud.stencil.so",
+		remoteCompaction: { api: "anthropic-messages", enabled: true },
+		...spec,
+	});
 
 /** An extension's custom api that serves Claude over Anthropic Messages behind a gateway. */
 const makeGatewayModel = (
@@ -197,6 +209,10 @@ describe("shouldUseAnthropicNativeCompaction", () => {
 			makeBedrockModel({ id: "anthropic.claude-sonnet-4-6", remoteCompaction: { enabled: true } }),
 			false,
 		],
+		["a Stencil Cloud row listing compaction", makeStencilModel(), true],
+		["a Stencil Cloud row without it", makeStencilModel({ remoteCompaction: { enabled: false } }), false],
+		// The capability declares Cloud's endpoint; the model line must still support the beta.
+		["a Stencil Cloud Sonnet 4.5 row", makeStencilModel({ id: "anthropic/claude-sonnet-4-5" }), false],
 		["a custom api declaring Anthropic compaction", makeGatewayModel(), true],
 		[
 			"a custom api declaring another compaction api",
@@ -534,6 +550,24 @@ describe("compact() Anthropic native lane", () => {
 		expect(first?.historyRewriteAt).toBeLessThan(second?.timestamp ?? 0);
 	});
 
+	test("re-issues the live turn's reasoning: its effort (none included) and forced-off reasoning", async () => {
+		const request = async (options: SummaryOptions) => {
+			const { calls, run } = signedLane(makeModel());
+			await run(makePreparation(), options);
+			expect(calls).toHaveLength(1);
+			return calls[0]!.options;
+		};
+		// Without a live effort, Inherit falls back to the compaction default.
+		expect((await request({ thinkingLevel: ThinkingLevel.Inherit })).reasoning).toBeDefined();
+		expect(
+			(await request({ thinkingLevel: ThinkingLevel.Inherit, liveEffort: { effort: undefined } })).reasoning,
+		).toBeUndefined();
+		expect(await request({ liveEffort: { effort: Effort.Low }, forceReasoningOff: true })).toMatchObject({
+			reasoning: Effort.Low,
+			forceReasoningOff: true,
+		});
+	});
+
 	test("compacts below the old threshold without changing the live request controls", async () => {
 		const { calls, run } = signedLane(makeModel(), { content: "small summary" });
 		const result = await run(makePreparation({ tokensBefore: 1_000 }));
@@ -596,6 +630,8 @@ describe("compact() Anthropic native lane", () => {
 		expect(cause).toBeInstanceOf(AIError.ProviderHttpError);
 		expect((cause as AIError.ProviderHttpError).status).toBe(401);
 		expect(AIError.is(AIError.classify(cause), AIError.Flag.AuthFailed)).toBe(true);
+		// The Anthropic Messages provider loop owns transport retries; callers must not replay on top of it.
+		expect((failure as NativeCompactionError).transportRetried).toBe(true);
 	});
 
 	test("honors the caller's oneshot retry opt-out: one full-context attempt, then the native failure", async () => {

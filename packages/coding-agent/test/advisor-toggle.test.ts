@@ -1,9 +1,10 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -16,7 +17,6 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompactionKeepRecentTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -80,7 +80,7 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-advisor-toggle-");
+		tempDir = TempDir.createSync("pi-advisor-toggle-");
 		const testAgentDir = path.join(tempDir.path(), "agent");
 		await fs.mkdir(testAgentDir, { recursive: true });
 		setAgentDir(testAgentDir);
@@ -181,7 +181,7 @@ describe("AgentSession advisor toggle", () => {
 		const agentDir = tempDir.join("watchdog-agent");
 		const config = path.join(agentDir, "WATCHDOG.yml");
 		const rule = path.join(agentDir, "rule.md");
-		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", advisorRole);
 		await Bun.write(config, "instructions: '@./rule.md'\nadvisors:\n  - name: Reviewer\n");
 		await Bun.write(rule, "Original shared watchdog rule.");
@@ -354,6 +354,48 @@ describe("AgentSession advisor toggle", () => {
 		session.agent.state.isStreaming = true;
 		expect(session.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(true);
 		session.agent.state.isStreaming = false;
+	});
+
+	it.each([false, true])("names the unavailable WATCHDOG model in /advisor status (multi=%s)", async multi => {
+		const cwd = tempDir.path();
+		const selector = "missing-provider/missing-model:high";
+		const config = path.join(cwd, "WATCHDOG.yml");
+		await Bun.write(
+			config,
+			`advisors:\n  - name: Reviewer\n    model: ${selector}\n${multi ? "  - name: Default\n" : ""}`,
+		);
+		const settings = Settings.isolated({ "advisor.enabled": true });
+		settings.setModelRole("advisor", advisorRole);
+		const { session: target } = await createAgentSession({
+			cwd,
+			agentDir: tempDir.join("agent"),
+			sessionManager: SessionManager.inMemory(cwd),
+			authStorage,
+			modelRegistry,
+			settings,
+			model,
+			disableExtensionDiscovery: true,
+			contextFiles: [],
+			skills: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		extraSessions.push(target);
+		const output: string[] = [];
+		await executeAcpBuiltinSlashCommand("/advisor status", {
+			session: target,
+			sessionManager: target.sessionManager,
+			settings,
+			cwd,
+			output: text => {
+				output.push(text);
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		});
+		const status = output.join("\n");
+		expect(status).toMatch(new RegExp(`Reviewer[^\\n]*${selector}[^\\n]*unavailable`));
+		expect(status).not.toContain("no model is assigned");
 	});
 
 	it("activates the default advisor when discovery starts after session construction", async () => {
@@ -570,7 +612,6 @@ describe("AgentSession advisor toggle", () => {
 			[9],
 		);
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"advisor.enabled": true,
 			"compaction.enabled": false,
 		});
@@ -753,7 +794,7 @@ describe("AgentSession advisor toggle", () => {
 
 	/** A session with its own persisted manager and `extensionRunner`, one branchable entry and $0.50 advisor spend. */
 	async function branchableSession(extensionRunner: object) {
-		const branchDir = TempDir.createSync("@pi-advisor-branch-");
+		const branchDir = TempDir.createSync("pi-advisor-branch-");
 		const branchManager = SessionManager.create(branchDir.path(), branchDir.path());
 		const branchSession = newSession({
 			sessionManager: branchManager,
@@ -909,6 +950,162 @@ describe("AgentSession advisor toggle", () => {
 					message.role === "custom" && typeof message.content === "string" && message.content.includes(note),
 			),
 		).toBe(true);
+	});
+
+	function nextAdvisorYield(live: AgentSession): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const unsubscribe = live.subscribe(event => {
+			if (event.type !== "advisor_yielded") return;
+			unsubscribe();
+			resolve();
+		});
+		return promise;
+	}
+
+	async function latchedAdvisor(auth: AuthStorage, quotaError: string) {
+		auth.keys.setRuntime(model.provider, "primary-key");
+		await auth.credentials.upsert(replacementModel.provider, { type: "api_key", key: "old-key", source: "login" });
+		const reviewer = createMockModel({
+			provider: replacementModel.provider,
+			id: replacementModel.id,
+			responses: [
+				{ content: ["Prior advisor review"] },
+				{ stopReason: "error", errorMessage: quotaError },
+				{ content: ["Resumed advisor review"] },
+			],
+		});
+		const primary = createMockModel({ handler: { content: ["Primary response"] } });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"advisor.syncBacklog": "off",
+		});
+		settings.setModelRole("advisor", replacementRole);
+		const live = newSession({
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			modelRegistry: new ModelRegistry(auth, tempDir.join("models.yml"), {
+				cacheDbPath: tempDir.join("models.db"),
+			}),
+			settings,
+			streamFn: primary.stream,
+			advisorStreamFn: reviewer.stream,
+		});
+		expect(live.setAdvisorEnabled(true)).toBe(true);
+
+		let yielded = nextAdvisorYield(live);
+		await live.prompt("Already reviewed work");
+		await yielded;
+		yielded = nextAdvisorYield(live);
+		await live.prompt("Review queued by quota failure");
+		await yielded;
+		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+		return { live, reviewer };
+	}
+
+	it("replays the failed advisor review with a new usable credential, not an unrelated or still-blocked change", async () => {
+		const authPath = tempDir.join("quota-auth.db");
+		const auth = await AuthStorage.create(authPath);
+		const peer = await AuthStorage.create(authPath);
+		try {
+			const { live, reviewer } = await latchedAdvisor(auth, "429 insufficient_quota: monthly quota exhausted");
+			const provider = replacementModel.provider;
+			await auth.credentials.upsert("openrouter", { type: "api_key", key: "unrelated-key", source: "login" });
+			await peer.credentials.upsert(provider, { type: "api_key", key: "blocked-key", source: "login" });
+			const blocked = peer.credentials
+				.list(provider)
+				.find(({ credential }) => credential.type === "api_key" && credential.key === "blocked-key")!;
+			peer.blocks.upsert({
+				credentialId: blocked.id,
+				providerKey: `${provider}:api_key`,
+				blockScope: "",
+				blockedUntilMs: Date.now() + 24 * 60 * 60_000,
+			});
+			await auth.credentials.poll();
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+			expect(reviewer.calls).toHaveLength(2);
+
+			const yielded = nextAdvisorYield(live);
+			await auth.credentials.upsert(provider, { type: "api_key", key: "new-key", source: "login" });
+			await yielded;
+			expect(await Promise.all(reviewer.calls.map(call => resolveApiKeyOnce(call.options?.apiKey)))).toEqual([
+				"old-key",
+				"old-key",
+				"new-key",
+			]);
+			const resumed = JSON.stringify(reviewer.calls[2]?.context.messages);
+			expect(resumed).toContain("Prior advisor review");
+			expect(resumed).toContain("Review queued by quota failure");
+			expect(resumed).not.toContain("monthly quota exhausted");
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
+			await live.dispose();
+		} finally {
+			peer.close();
+			auth.close();
+		}
+	});
+
+	function quotaClock() {
+		const cooldownMs = 60 * 60_000;
+		const now = Date.now();
+		const alarm = Promise.withResolvers<() => void>();
+		const schedule = globalThis.setTimeout;
+		// Freeze wall time and drive only the quota alarm: the session itself
+		// still needs its real event-loop timers for prompting and disposal.
+		setSystemTime(now);
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			callback: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === cooldownMs) alarm.resolve(() => callback(...args));
+			return schedule(callback, delay, ...args);
+		}) as typeof globalThis.setTimeout);
+		return { alarm: alarm.promise, cooldownMs, deadline: now + cooldownMs };
+	}
+
+	it("retries a latched review when its recorded usage block expires, without a credential change", async () => {
+		const auth = createInMemoryAuthStorage();
+		const { alarm, cooldownMs, deadline } = quotaClock();
+		try {
+			const { live, reviewer } = await latchedAdvisor(auth, `429 insufficient_quota: retry-after-ms=${cooldownMs}`);
+			const yielded = nextAdvisorYield(live);
+
+			const expire = await alarm;
+			setSystemTime(deadline - 1);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+			expect(reviewer.calls).toHaveLength(2);
+			setSystemTime(deadline);
+			expire();
+			await yielded;
+			expect(reviewer.calls).toHaveLength(3);
+			expect(await resolveApiKeyOnce(reviewer.calls[2]!.options?.apiKey)).toBe("old-key");
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
+			await live.dispose();
+		} finally {
+			setSystemTime();
+			auth.close();
+		}
+	});
+
+	it("does not retry a disposed advisor's queued review on a credential change or unblock", async () => {
+		const auth = createInMemoryAuthStorage();
+		const { alarm, cooldownMs, deadline } = quotaClock();
+		try {
+			const { live, reviewer } = await latchedAdvisor(auth, `429 insufficient_quota: retry-after-ms=${cooldownMs}`);
+			const expire = await alarm;
+			expect(live.setAdvisorEnabled(false)).toBe(false);
+			expect(live.setAdvisorEnabled(true)).toBe(true);
+			await auth.credentials.upsert(replacementModel.provider, { type: "api_key", key: "new-key", source: "login" });
+			setSystemTime(deadline);
+			expire();
+			await Promise.resolve();
+			expect(reviewer.calls).toHaveLength(2);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
+			await live.dispose();
+		} finally {
+			setSystemTime();
+			auth.close();
+		}
 	});
 
 	it("enforces budget precedence through advisor calls: per-advisor > shared WATCHDOG.yml > settings > default", async () => {

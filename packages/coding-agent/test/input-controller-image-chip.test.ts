@@ -23,8 +23,8 @@ afterEach(() => {
 
 it("labels a pasted image with the composer's chip glyph, and its card with the same token", async () => {
 	resetSettingsForTest();
-	await Settings.init({ inMemory: true, overrides: { "images.autoResize": false } });
-	using dir = TempDir.createSync("@omp-image-chip-");
+	await Settings.init({ inMemory: true, overrides: { "images.noAutoResize": true } });
+	using dir = TempDir.createSync("omp-image-chip-");
 	const nerd = presetSymbols("nerd");
 	const composer = new Composer({ symbol: key => nerd[key] ?? "" });
 	const ctx = {
@@ -43,7 +43,7 @@ it("labels a pasted image with the composer's chip glyph, and its card with the 
 
 	const token = `${nerd["chip.image"]} #1`;
 	expect(composer.text()).toBe(`${token} `);
-	expect(composer.chips().map(chip => chip.label)).toEqual([token]);
-	// The marker the model reads is unchanged by the glyph.
-	expect(composer.expandedText()).toBe("[Image #1, 1x1] ");
+	expect(composer.richText()).toEqual([expect.objectContaining({ type: "image", n: 1, dims: { w: 1, h: 1 } }), " "]);
+	// The XML definition the model reads is unchanged by the glyph.
+	expect(composer.expandedText()).toBe(`<IMG id="1" size="1x1" path="${file}"/> `);
 });

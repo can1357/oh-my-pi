@@ -35,6 +35,20 @@ export class TextTap implements JobTextSource {
 		}
 	}
 
+	/** Update a projected snapshot without appending a stale prefix after a rewrite. */
+	updateSnapshot(text: string): void {
+		if (!this.#open) return;
+		if (text.startsWith(this.#text)) {
+			this.append(text.slice(this.#text.length));
+			return;
+		}
+		// Readers with a cursor in the old snapshot see a gap, not an
+		// apparently contiguous suffix that could be joined to old content.
+		this.#start += this.#text.length + 1;
+		this.#text = "";
+		this.append(text);
+	}
+
 	/** No more text will arrive. */
 	close(): void {
 		this.#open = false;

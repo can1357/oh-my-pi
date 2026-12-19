@@ -269,18 +269,26 @@ function defaultChromiumProfile(exe: string): string {
 	return path.join(getBrowserProfilesDir(), `${slug}-${hash}`);
 }
 
+/** The profile omp owns for a spawned Chromium given no `--user-data-dir` of the caller's; null otherwise. */
+export function ownedChromiumProfile(exe: string, appArgs: string[]): string | null {
+	return isChromiumBrowserExecutable(exe) && findUserDataDirInArgs(appArgs) === null
+		? defaultChromiumProfile(exe)
+		: null;
+}
+
 /** Switches for a new process only. A running app need not have these defaults to be driven over CDP. */
 export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
 	const launchArgs = [...appArgs];
 	if (!appArgs.includes("--allow-file-access-from-files")) launchArgs.push("--allow-file-access-from-files");
-	if (!isChromiumBrowserExecutable(exe) || findUserDataDirInArgs(appArgs) !== null) return launchArgs;
+	const owned = ownedChromiumProfile(exe, appArgs);
+	if (owned === null) return launchArgs;
 	// Skip first-run tabs and keychain prompts on omp's profile. A caller-supplied profile keeps the
 	// real keystore: its existing cookies are encrypted with that key.
 	for (const flag of ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"]) {
 		if (!appArgs.includes(flag)) launchArgs.push(flag);
 	}
 	if (!appArgs.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
-	launchArgs.push(`--user-data-dir=${defaultChromiumProfile(exe)}`);
+	launchArgs.push(`--user-data-dir=${owned}`);
 	return launchArgs;
 }
 
@@ -371,9 +379,10 @@ function normalizeCandidateArgs(args: string[]): string[] {
  * Chromium links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must
  * still name the profile in its argv, so a stale lock whose pid was recycled is ignored.
  */
-async function findProfileLockOwner(
-	normalizedUserDataDir: string,
+export async function findProfileLockOwner(
+	userDataDir: string,
 ): Promise<{ owner: Process; executable: string } | null> {
+	const normalizedUserDataDir = normalizeUserDataDir(userDataDir);
 	const lock = await fs.readlink(path.join(normalizedUserDataDir, "SingletonLock")).catch(() => null);
 	const match = lock ? /^(.+)-(\d+)$/.exec(lock) : null;
 	if (!match || match[1] !== os.hostname()) return null;
@@ -620,7 +629,15 @@ export interface CdpTarget {
 
 /** The adoptable pages among CDP `/json` entries; malformed, discarded, and internal entries are skipped. */
 export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
-	const targets: CdpTarget[] = [];
+	return cdpTargetEntries(entries).map(entry => entry.target);
+}
+
+/**
+ * {@link cdpTargets} with each page's target id. The omp relay derives it from the extension's instance, the
+ * browser run and Chrome's tab id, so every relay a Chrome profile is linked to names the same tab by the same id.
+ */
+function cdpTargetEntries(entries: readonly unknown[]): Array<{ id: string; target: CdpTarget }> {
+	const targets: Array<{ id: string; target: CdpTarget }> = [];
 	for (const raw of entries) {
 		if (!isRecord(raw) || raw.type !== "page" || typeof raw.url !== "string") continue;
 		const entry: RelayJsonEntry = {
@@ -634,7 +651,7 @@ export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
 		if (!isAdoptableRelayEntry(entry)) continue;
 		const target: CdpTarget = { target: entry.url, title: entry.title, url: entry.url };
 		if (entry.active !== undefined) target.shown = entry.active === "true";
-		targets.push(target);
+		targets.push({ id: entry.id, target });
 	}
 	return targets;
 }
@@ -650,9 +667,39 @@ export function describeCdpTargets(targets: readonly CdpTarget[], source: string
 
 /** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
 export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
+	return (await listCdpTargetEntries(cdpUrl, signal)).map(entry => entry.target);
+}
+
+/** {@link listCdpTargets} with each page's target id, by which pages several relays list are told apart. */
+export async function listCdpTargetEntries(
+	cdpUrl: string,
+	signal?: AbortSignal,
+): Promise<Array<{ id: string; target: CdpTarget }>> {
 	const entries = await fetchRelayEntries(cdpUrl, signal);
 	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
-	return cdpTargets(entries);
+	return cdpTargetEntries(entries);
+}
+
+/**
+ * The pages of several relays' listings, in order, each Chrome tab once: a Chrome profile linked to more than one
+ * relay (a side panel's besides its discovery relay) lists every tab in each, under the same target id. A tab stays
+ * with the first relay listing it.
+ */
+export function dedupeRelayTargets<T extends { targets: Array<{ id: string; target: CdpTarget }> }>(
+	listings: readonly T[],
+): Array<T & { pages: CdpTarget[] }> {
+	const seen = new Set<string>();
+	return listings.map(listing => ({
+		...listing,
+		pages: listing.targets
+			.filter(({ id }) => {
+				if (!id) return true;
+				if (seen.has(id)) return false;
+				seen.add(id);
+				return true;
+			})
+			.map(({ target }) => target),
+	}));
 }
 
 /**

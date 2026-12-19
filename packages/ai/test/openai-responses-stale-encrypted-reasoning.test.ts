@@ -11,6 +11,8 @@ import { assistantMessage, scriptedFetch, toolResult, type WireItem } from "./he
 // another credential, idle resume); OpenCode's gateway wraps the same refusal.
 const META_REFUSAL = "reasoning `encrypted_content` was not issued to this caller";
 const GATEWAY_REFUSAL = `Upstream request failed: [invalid_request_error] ${META_REFUSAL}`;
+// A gateway in front of Bedrock refuses a blob from another account without naming `encrypted_content`.
+const BEDROCK_REFUSAL = "Bedrock us-east-1: encrypted reasoning was created for a different account or provider";
 
 const model: Model<"openai-responses"> = buildModel(
 	seedModels<"openai-responses">("meta").find(spec => spec.id === "muse-spark-1.3")!,
@@ -49,8 +51,8 @@ function staleHistory(): Context {
 	};
 }
 
-const refusal = (message: string) =>
-	Response.json({ error: { message, type: "invalid_request_error" } }, { status: 400 });
+const refusal = (message: string, param?: string) =>
+	Response.json({ error: { message, type: "invalid_request_error", param } }, { status: 400 });
 
 /** A successful text turn preceded by a reasoning item carrying a blob issued by the current key. */
 function answer(text: string, blob: string, id: string): ResponsesWireEvent[] {
@@ -81,6 +83,7 @@ function assistantTexts(input: WireItem[]): string[] {
 }
 
 const recovered = () => sse(answer("Summary.", "fresh-blob", "resp_recovered"));
+const bedrockRefusal = () => refusal(BEDROCK_REFUSAL, "validation_error");
 
 describe("Responses replay of refused encrypted reasoning", () => {
 	test("retries once without the refused blobs and keeps visible text and tool history", async () => {
@@ -107,6 +110,14 @@ describe("Responses replay of refused encrypted reasoning", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("was not issued to this caller");
 		expect(inputs).toHaveLength(2);
+	});
+
+	test("drops the refused blobs on the retry after a Bedrock gateway's refusal", async () => {
+		const { result, inputs } = await run(staleHistory(), bedrockRefusal, recovered);
+		expect(result.stopReason).toBe("stop");
+		expect(inputs).toHaveLength(2);
+		expect(blobs(inputs[0])).toEqual(["dead-blob-1", "dead-blob-2"]);
+		expect(blobs(inputs[1])).toEqual([]);
 	});
 
 	test("recovers an in-stream refusal only while no output has streamed", async () => {

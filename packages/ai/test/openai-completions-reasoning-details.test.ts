@@ -2,7 +2,6 @@ import { describe, expect, it } from "bun:test";
 import { completionsDropsOwnThinking, convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
-import { removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import {
 	assistantMessage,
 	chunk,
@@ -21,7 +20,6 @@ const openrouter = (id = "google/gemini-3-pro-preview") => model(id, "openrouter
 const format = "google-gemini-v1";
 // Built at runtime so no credential-shaped literal sits in the source.
 const token = `ghp_${"Ab1".repeat(12)}`;
-const DSML_LEAK = "Read the file first.</｜｜DSML｜｜parameter>";
 
 const call = (index: number, id: string, name = "get_weather", args = '{"city":"Paris"}') => ({
 	tool_calls: [{ index, id, type: "function", function: { name, arguments: args } }],
@@ -117,6 +115,26 @@ describe("openai-completions reasoning_details", () => {
 		expect(replayed.tool_calls).toMatchObject([{ id: "call_1", function: { name: "get_weather" } }]);
 	});
 
+	it("combines distinct channels live and replays the readable trace once, without the placeholder", async () => {
+		const { assistant, thinkingDeltas, replayed } = await replay(
+			openrouter("moonshotai/kimi-k3"),
+			turn(
+				{ reasoning_content: " … ", reasoning: "Read docs." },
+				{ reasoning_details: [text("Check implementation.")] },
+				{ content: "<think>Compare results.</think>Answer." },
+				call(0, "call_1"),
+			),
+		);
+		expect(thinkingDeltas.join("")).toBe("Read docs.Check implementation.Compare results.");
+		expect(assistant.content.filter(block => block.type === "thinking").map(block => block.thinking)).toEqual([
+			"Read docs.",
+			"Check implementation.",
+			"Compare results.",
+		]);
+		expect(replayed.reasoning).toBe("Read docs.\nCheck implementation.\nCompare results.");
+		expect(replayed.content).toBe("Answer.");
+	});
+
 	it("renders reasoning.text once when the mirrored reasoning string streams after it", async () => {
 		const { assistant, thinkingDeltas } = await replay(
 			openrouter(),
@@ -192,7 +210,7 @@ describe("openai-completions reasoning_details", () => {
 	);
 
 	// The first block holds entries covering both blocks' text, so a rewrite of the later
-	// block (credential redaction or DSML cleanup) means none of them can replay.
+	// block (credential redaction) means none of them can replay.
 	// OpenRouter mirrors its `reasoning` string into the entries; Bifrost sends only the entries.
 	it.each([
 		["redaction, mirrored", mirrored, `Use ${token} now.`, token],
@@ -202,24 +220,19 @@ describe("openai-completions reasoning_details", () => {
 			`Use ${token} now.`,
 			token,
 		],
-		["DSML cleanup", mirrored, DSML_LEAK, "DSML"],
 	] as const)(
 		"drops the turn's reasoning_details when %s rewrites a later thinking block",
-		async (label, reasoning, later, secret) => {
-			const dsml = label === "DSML cleanup";
-			const { assistant, replayed } = await withCredentialRedaction(!dsml, () =>
+		async (_label, reasoning, later, secret) => {
+			const { assistant, replayed } = await withCredentialRedaction(true, () =>
 				replayToolTurn(
-					dsml ? openrouter("deepseek/deepseek-v4-pro") : openrouter(),
+					openrouter(),
 					turn(
 						{ role: "assistant", ...reasoning("Plan.") },
 						{ content: "Working." },
 						reasoning(later),
 						call(0, "call_1"),
 					),
-					{
-						restore: true,
-						beforeReplay: dsml ? message => expect(removeDsmlToolMarkupLeak(message)).toBe(true) : undefined,
-					},
+					{ restore: true },
 				),
 			);
 
@@ -249,20 +262,6 @@ describe("openai-completions reasoning_details", () => {
 		expect(JSON.stringify(replayed)).not.toContain(token);
 		expect(replayed.reasoning_details).toEqual([untouched]);
 		expect(replayed.tool_calls).toMatchObject([{ id: "call_1" }, { id: "call_2" }]);
-	});
-
-	it("keeps DSML-cleaned reasoning from a reasoning_details turn for DeepSeek replay", async () => {
-		const { assistant, replayed } = await replayToolTurn(
-			openrouter("deepseek/deepseek-v4-pro"),
-			turn({ role: "assistant", ...mirrored(DSML_LEAK) }, call(0, "call_1", "read", "{}")),
-			{ restore: true, beforeReplay: message => expect(removeDsmlToolMarkupLeak(message)).toBe(true) },
-		);
-
-		expect(assistant.content.filter(block => block.type === "thinking")).toMatchObject([
-			{ thinking: "Read the file first." },
-		]);
-		expect(replayed.reasoning_content).toBe("Read the file first.");
-		expect(JSON.stringify(replayed)).not.toContain("DSML");
 	});
 
 	it("still replays encrypted entries persisted on tool calls by earlier versions", async () => {

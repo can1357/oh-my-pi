@@ -23,9 +23,22 @@ bun run serve --port 4700
    `dist/omp-linux-*` self-contained binaries).
 2. **Auth never enters containers.** A generated `models.yml` routes provider
    `baseUrl`s at the host pm2 auth-gateway; the gateway resolves credentials
-   host-side.
+   host-side. The runner asks the gateway which providers it serves (startup
+   fails if it is unreachable); providers it does not serve but the host
+   `~/.omp/agent/models.yml` defines go through a per-run loopback forwarder
+   that attaches their configured `headers`/`apiKey` on the host. OAuth
+   providers and per-model `headers`/`baseUrl` overrides cannot be forwarded
+   and fail at startup.
 3. **Harbor owns trials.** The runner/serve layer polls each trial's
    `result.json` for progress, spend, and outcomes.
+4. Harbor sends usage telemetry to PostHog by default
+   ([usage stats](https://harborframework.com/docs/usage-stats)); the runner sets
+   `HARBOR_TELEMETRY=0` unless the caller supplies a non-blank value.
+   Set it yourself when you run Harbor by hand:
+
+   ```bash
+   HARBOR_TELEMETRY=0 harbor run ...
+   ```
 
 ## Server
 
@@ -82,10 +95,11 @@ stays the source of truth and historical CLI runs are auto-discovered.
 
 ## Native Terminal-Bench 2.1 runner
 
-`bench:tb` bypasses Harbor and Docker. It boots each task's published OCI
-image as an x86_64 KVM microVM on a Vibemon host, streams omp's `--mode rpc`
-protocol through `vmon exec --pipe`, runs the verifier in the same mutated VM,
-and writes resumable epochs plus artifacts under `runs/tb`.
+`bench:tb` bypasses Harbor and Docker. It runs each task's published OCI
+image as an x86_64 KVM microVM on the Vibemon cluster, streams omp's
+`--mode rpc` protocol through a long-lived guest process, runs the verifier in
+the same mutated VM, and writes resumable epochs plus artifacts under
+`runs/tb`.
 
 ```bash
 bun run bench:tb \
@@ -111,16 +125,38 @@ unversioned/0423), Nemotron 3.5 Lightning, Laguna S 2.1, Tencent Hy3, and Step
 cheapest-provider routing; use `--openrouter-variant default|nitro|online|exacto`
 to override it. Repeat `--model provider/id` to replace the pool.
 
-Defaults target the workstation's `xeon.internal` KVM host and the local
-`/work/vibevmm` checkout. The runner cross-builds and caches a patched `vmon`
-binary when the remote copy lacks raw pipe support, owns a privileged TAP
-broker for its lifetime, and reverse-tunnels the loopback omp auth gateway so
-provider credentials never enter task VMs. Trial agents use a lean terminal
-tool allowlist, `edit.mode: replace`, and the same low-cost
-`openrouter/qwen/qwen3.7-flash` vision role; general orchestration tools are
-omitted from the benchmark prompt. Override infrastructure with
-`--vmon-host`, `--vmon-source`, `--vmon-bin`, `--vmon-home`,
-`--vmon-kernel`, `--vmon-agent`, and `--gateway-url`.
+The runner talks to the cluster driver's E2B-compatible API
+(`--vmon-url`, default `http://100.119.153.75:3000`, the horse driver over
+tailscale) with a team API key (`--vmon-token`, default `$E2B_API_KEY`);
+startup checks `GET /health` and the key. Sandbox traffic uses header routing
+on the same URL.
+
+- **Templates.** Each image becomes a template `tb-<image>-<hash>`, built once
+  with `fromImage` at the task's vCPUs (rounded up to 1 or even) and memory;
+  the hash covers the image's config digest and the size, so trials reuse it
+  until the image changes. Disk is the team's `max_disk_mb`; the task's
+  `storage_mb` is not applied. The image's `Env` and `WorkingDir` are read
+  from its registry and applied to every command, which runs as root under
+  `/bin/sh -c`.
+- **Auth stays on the host.** Sandboxes cannot open connections to private
+  or tailscale addresses, so the loopback omp auth gateway
+  (`--gateway-url`, default `http://127.0.0.1:4000`) is tunnelled the other
+  way: a relay (`src/tb/guest-relay.ts`, run by the uploaded omp binary as
+  Bun) listens on guest loopback and carries each connection over its stdio
+  to the runner, which dials the gateway. Provider credentials never enter
+  task VMs.
+- **Host-defined providers.** The gateway ignores the host `models.yml`, so a
+  `--model` whose provider the gateway's `/v1/models` does not list but
+  `~/.omp/agent/models.yml` defines goes through a
+  per-run loopback forwarder instead. It resolves that provider's `headers`
+  and `apiKey` on the host and proxies to its real `baseUrl`; guests get the
+  definition through the same tunnel with `baseUrl` pointed at the forwarder
+  and no credentials. OAuth providers and per-model `headers`/`baseUrl` are
+  rejected at startup.
+
+Trial agents use a lean terminal tool allowlist, `edit.mode: replace`, and
+the same low-cost `openrouter/qwen/qwen3.7-flash` vision role; general
+orchestration tools are omitted from the benchmark prompt.
 
 ## Compaction benchmark (ProgramBench baseline)
 
@@ -242,12 +278,14 @@ bun run bench:scope rescore ../../runs/scope/*/result.json   # after changing ta
 | `-i/-x, --include/--exclude <glob>`       | —                                  | Task filters (repeatable)                                                                                                                                                                                       |
 | `--timeout-multiplier <x>`                | —                                  | Scales task agent/verifier timeouts                                                                                                                                                                             |
 | `--agent-arg <arg>`                       | —                                  | Extra arg forwarded verbatim to the in-container omp CLI (repeatable)                                                                                                                                           |
-| `--env <KEY[=VALUE]>`                     | —                                  | Forward env into the omp container (repeatable); `KEY` alone forwards the host value                                                                                                                            |
+| `--env <KEY[=VALUE]>`                     | —                                  | Forward env into the omp container (repeatable); `KEY` alone forwards the host value. Nothing else from the host env reaches the container                                                                      |
 | `--binary <path>`                         | —                                  | Prebuilt omp binary (repeat for arm64+x64)                                                                                                                                                                      |
 | `--install <source\|local\|published>`    | `source`                           | `source` = repo bind-mount, `local` = tarball pack, `published` = npm `@oh-my-pi/pi-coding-agent`                                                                                                               |
 | `--environment <docker\|apple-container>` | `docker`                           | `apple-container` runs trials via Apple's `container` CLI (no Docker); source/deps mounts go through `harbor --mounts` and the gateway is auto-forwarded from `192.168.64.1:4000` to the loopback-bound gateway |
+| `--isolate-verifier-logs <auto\|on\|off>` | `auto`                             | Keep `/logs/verifier` inside the container so a verifier's permission hardening holds; `auto` turns it on for VM-backed Docker hosts (macOS, OrbStack, Docker Desktop), whose bind mounts ignore permissions    |
 | `--gateway-url <url>`                     | `http://host.docker.internal:4000` | `http://192.168.64.1:4000` under `--environment apple-container`                                                                                                                                                |
 | `--no-gateway`                            | off                                | Pass host provider keys into containers instead                                                                                                                                                                 |
+| `--spotlight`                             | off                                | Enable omp's Spotlight experiment, ranked through the gateway's `/v1/spotlight` with the host's stencil.so login (needs the gateway)                                                                            |
 | `-o, --jobs-dir <path>`                   | `<repo>/runs/harbor`               | Shared with the server                                                                                                                                                                                          |
 | `--resume <name\|path>`                   | —                                  | Resume that job dir via `harbor job resume`; original flags recovered automatically                                                                                                                             |
 | `--filter-error-type <T>`                 | `CancelledError`                   | With `--resume`: also re-run completed trials that errored with exception type `T` (repeatable)                                                                                                                 |
@@ -304,3 +342,8 @@ known-correct fix for a failed task), `--concurrency` (default 8).
   started with the bash tool's `name` stay up until teardown instead of
   stopping 3 s after omp exits. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>`
   wins.
+- **The agent is told its real time limit.** When Harbor enforces an agent
+  timeout other than the task's own (`--timeout-multiplier`,
+  `-- --agent-timeout-multiplier`), the instruction ends with a note
+  (`agent/time-budget-note.md`) stating the enforced limit in seconds; default
+  runs send the instruction unchanged.

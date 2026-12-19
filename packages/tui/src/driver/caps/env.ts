@@ -119,7 +119,7 @@ export function imageProtocolFromEnv(id: TerminalId, env: Env, context: ImageCon
 		id === "warp"
 			? context.platform === "win32" || context.wsl
 				? null
-				: "kitty"
+				: "iterm"
 			: (TERMINAL_PROFILES[id].images ?? imageProtocolFromTerm(id, env));
 	if (images === null || env.PASEO_TERMINAL_ID || hasMultiplexerSession("herdr", env)) return null;
 	// Through tmux a direct Kitty placement lands at tmux's outer cursor, not the pane's;
@@ -161,8 +161,14 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 	const { id } = context;
 	const colorterm = env.COLORTERM?.toLowerCase();
 	// `WT_SESSION` also counts where the profile is not Windows Terminal's (SSH, a multiplexer inside it).
+	// A local Windows console draws 24-bit color (conhost since Windows 10 1703, and Windows Terminal) but sets
+	// neither `TERM` nor `COLORTERM`; Windows Terminal omits `WT_SESSION` when it adopts a console started elsewhere.
 	const truecolor =
-		TERMINAL_PROFILES[id].trueColor || colorterm === "truecolor" || colorterm === "24bit" || Boolean(env.WT_SESSION);
+		TERMINAL_PROFILES[id].trueColor ||
+		colorterm === "truecolor" ||
+		colorterm === "24bit" ||
+		Boolean(env.WT_SESSION) ||
+		(context.platform === "win32" && !isSsh(env));
 	const colors = truecolor ? 16_777_216 : (env.TERM ?? "").includes("256") ? 256 : 16;
 	const multiplexer = contractMultiplexer(classifyMultiplexer(env));
 	return {
@@ -178,11 +184,14 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		background: null,
 		dark: darkFromColorFgBg(env) ?? true,
 		cell: null,
+		cellAspect: null,
 		multiplexer,
 		tsp: false,
 		emoji: emojiSupportFor(id, env),
 		styledUnderlines: TERMINAL_PROFILES[id].styledUnderlines,
 		italics: italicsDefault(env),
+		// Only the Glyph Protocol handshake confirms in-band icons.
+		glyphs: false,
 	};
 }
 

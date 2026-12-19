@@ -22,6 +22,7 @@ import {
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -202,6 +203,7 @@ describe("structured subagent policy", () => {
 	const config = (settings: Config): PolicyCase => ({ session: { config: settings } });
 	const tier = (overrides: Config) => config({ "task.agentServiceTierOverrides": overrides });
 	const threshold = (overrides: Config) => config({ "task.agentCompactionThresholdOverrides": overrides });
+	const retention = (overrides: Config) => config({ "task.agentCacheRetentionOverrides": overrides });
 	const ROLES = { request: GPT, override: GPT, definition: GPT };
 	/** The agent selects `model` (default `@definition`); every role alias resolves to GPT. */
 	const roles = (call: Request, settings: Config = {}, model = "@definition"): PolicyCase => ({
@@ -236,6 +238,8 @@ describe("structured subagent policy", () => {
 		["an exact threshold", threshold({ worker: "80%", task: 90000 }), { compactionThresholdOverride: PERCENT_80 }],
 		["no threshold for another case", threshold({ Worker: "80%" }), { compactionThresholdOverride: undefined }],
 		["no threshold from the task key", threshold({ task: 90000 }), { compactionThresholdOverride: undefined }],
+		["an exact cache retention", retention({ worker: "short", task: "none" }), { cacheRetentionOverride: "short" }],
+		["no cache retention for another case", retention({ Worker: "short" }), { cacheRetentionOverride: undefined }],
 		["role: request alias first", roles({ model: "@request" }, override("@override")), { modelRole: "request" }],
 		["role: override alias next", roles({}, override("@override")), { modelRole: "override" }],
 		["no role: concrete override", roles({}, override(GPT)), { modelRole: undefined }],
@@ -393,6 +397,24 @@ describe("structured subagent dispatch", () => {
 		expect(dispatched[0]?.effort).toBeUndefined();
 	});
 
+	it("pins a tagged agent to its model until an operator override or a spawn hook replaces it", async () => {
+		mockDiscovery();
+		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y"] };
+		const dispatched = captureDispatch();
+		const spawnTagged = (config: Config = {}, reroute?: string) => {
+			const parent = session({ sessionAgents: [tagged], config });
+			if (reroute) parent.emitBeforeSubagentSpawn = async () => ({ model: reroute });
+			return settle({ session: parent, agent: "m1" });
+		};
+
+		await spawnTagged();
+		await spawnTagged({ "task.agentModelOverrides": { m1: GPT } });
+		await spawnTagged({}, GPT);
+		await settle();
+
+		expect(dispatched.map(options => options.pinnedModel)).toEqual([true, false, false, false]);
+	});
+
 	it("holds the parent on an inline child until it settles, but not on a detached one", async () => {
 		mockDiscovery();
 		const awaits = AgentRegistry.global().awaits;
@@ -544,6 +566,25 @@ describe("structured subagent dispatch", () => {
 		for (const index of [0, 2, 3]) expect(options[index]?.mcpManager).toBeUndefined();
 	});
 
+	it("forwards a restricted parent's extension-tool opt-in to its children (#20291)", async () => {
+		mockDiscovery();
+		const preparedExtensions = [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: () => {}, error: null }];
+		const options = captureDispatch();
+		for (const runSession of [
+			Object.assign(session(), { preparedExtensions, restrictToolNames: true, allowRestrictedExtensionTools: true }),
+			Object.assign(session(), { preparedExtensions, restrictToolNames: true }),
+		]) {
+			await settle({ session: runSession });
+		}
+
+		expect(options[0]).toMatchObject({
+			restrictToolNames: true,
+			allowRestrictedExtensionTools: true,
+			preloadedPreparedExtensions: preparedExtensions,
+		});
+		expect(options[1]?.allowRestrictedExtensionTools).toBeFalsy();
+	});
+
 	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
 		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
 		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
@@ -578,7 +619,8 @@ describe("structured subagent dispatch", () => {
 		// The spy's call log holds each run's whole options; keep only `kept`.
 		vi.restoreAllMocks();
 
-		expect(await liveAfterGc(spawners)).toBe(0);
+		// A leak pins every spawner; the conservative stack scan may pin the last one dropped (see liveAfterGc).
+		expect(await liveAfterGc(spawners)).toBeLessThanOrEqual(1);
 		expect(kept).toHaveLength(3);
 		for (const options of kept) {
 			expect(options.extensionRoots?.()).toBe(roots);
@@ -637,6 +679,47 @@ describe("structured subagent artifacts and results", () => {
 		if (!patch.exitCode) expect(settled.result.structuredOutput?.data).toEqual({ ok: true });
 	});
 
+	it("keeps a parked agent's transcript in a temporary lease until its lifecycle releases it", async () => {
+		// `--no-session` runs lease a temp dir that also holds the child's transcript. The async job's
+		// cleanup used to delete it once the result was delivered, so a message to the parked agent
+		// failed to revive it (ENOENT on `<id>.jsonl`).
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		try {
+			mockDiscovery();
+			let transcript = "";
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				// What the executor does for a kept-alive child: transcript in the lease, then lifecycle adoption.
+				transcript = path.join(options.artifactsDir!, `${options.id}.jsonl`);
+				await Bun.write(transcript, "{}\n");
+				const ref = AgentRegistry.global().register({
+					id: options.id,
+					displayName: "worker",
+					kind: "sub",
+					session: null,
+					sessionFile: transcript,
+					status: "parked",
+				});
+				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
+				return { ...result(), id: options.id };
+			});
+			const retained: Array<() => Promise<void>> = [];
+
+			const settled = await settle({ detached: true, onArtifactsRetained: cleanup => retained.push(cleanup) });
+			expect(retained).toHaveLength(1);
+			await retained[0]!();
+
+			expect(await Bun.file(transcript).exists()).toBe(true);
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
+			expect(await AgentLifecycleManager.global().release(settled.result.id)).toBe(true);
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {
 		// Production 2026-09-21: a stream that died mid-prose was delivered as "schema invalid" with its
 		// half-streamed text as payload. Nothing was validated: status is "unavailable", the error is the
@@ -686,7 +769,7 @@ describe("structured subagent artifacts and results", () => {
 	});
 
 	it("persists nested patch text in the recovery hint, or names why it could not", async () => {
-		using dir = TempDir.createSync("@omp-structured-subagent-");
+		using dir = TempDir.createSync("omp-structured-subagent-");
 		const nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
 		const completed = {
 			...result(),
@@ -893,13 +976,13 @@ describe("session upstream routing inheritance", () => {
 		const ROUTED = "openrouter/z-ai/glm-4.7@cerebras";
 		const routedModel = parseModelPattern(ROUTED, [getBundledModel("openrouter", "z-ai/glm-4.7")!]).model;
 
-		using dir = TempDir.createSync("@omp-subagent-upstream-");
+		using dir = TempDir.createSync("omp-subagent-upstream-");
 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
 			authStorage,
-			settings: Settings.isolated({ "task.isolation.enabled": false, "async.enabled": false }),
+			settings: Settings.isolated({ "task.isolation.enabled": false }),
 			sessionManager: SessionManager.inMemory(dir.path()),
 			model: routedModel,
 			enableMCP: false,
@@ -915,6 +998,12 @@ describe("session upstream routing inheritance", () => {
 				tasks: [{ name: "Worker", solutionSpace: "single", steps: ["do work"] }],
 			});
 			expect(taskResult.isError).toBeFalsy();
+			const manager = parentSession.asyncJobManager;
+			const job = manager?.getJob("Worker");
+			if (!manager || !job) throw new Error("Worker was not scheduled");
+			manager.acknowledgeDeliveries([job.id]);
+			await job.promise;
+			expect(job.status, job.errorText).toBe("completed");
 			expect(dispatched).toHaveLength(1);
 			expect(dispatched[0]).toMatchObject({ modelOverride: [ROUTED], parentActiveModelPattern: ROUTED });
 		} finally {

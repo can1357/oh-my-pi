@@ -1,7 +1,8 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type {
 	CatalogPolicyInputs,
@@ -25,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -43,6 +45,7 @@ import { parseToolCallArguments, replayableToolCallArguments } from "../utils/to
 import {
 	type Api,
 	type AssistantMessage,
+	type AudioContent,
 	type CacheRetention,
 	type ComputerAction,
 	type ComputerToolCallMetadata,
@@ -52,6 +55,7 @@ import {
 	type MessageAttribution,
 	type Model,
 	type ProviderInputTransformation,
+	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
 	parseServiceTier,
@@ -67,6 +71,11 @@ import {
 	type ToolCall,
 	type ToolResultMessage,
 	type Usage,
+	type UserContentBlock,
+	type VideoReferenceContent,
+	type VideoMetadataToolCallMetadata,
+	type VideoReadFrameOptions,
+	type VideoReadToolCallMetadata,
 } from "../types";
 import { mergeHeaders } from "./anthropic-headers";
 import { resolveCopilotRequestIdentity } from "./github-copilot-headers";
@@ -97,6 +106,7 @@ import {
 	appendStreamingArguments,
 } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	escapeHarmonyControlTokens,
@@ -105,6 +115,7 @@ import {
 } from "../utils/harmony-leak";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { getOpenRouterHeaders } from "../utils/openrouter-headers";
+import { isReasoningPlaceholder, SYNTHETIC_REASONING_REPLAY_PLACEHOLDER } from "../utils/reasoning-source";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
 	buildCopilotDynamicHeaders,
@@ -115,17 +126,21 @@ import {
 } from "./github-copilot-headers";
 import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { customToolInput } from "./grammar";
 import { isOpenAIRequestValidationError } from "./openai-request-error";
 import type { ChatCompletionCreateParamsStreaming } from "./openai-chat-wire";
 import { type InputItem, sanitizeCodexCallId } from "./openai-codex/request-transformer";
 import type {
 	Response as OpenAIResponse,
+	ResponseClientVideoReference,
 	ResponseComputerToolCall,
 	ResponseContentPartAddedEvent,
 	ResponseCreateParamsStreaming,
 	ResponseCustomToolCall,
 	ResponseFunctionToolCall,
 	ResponseInput,
+	ResponseInputAudioFormat,
+	ResponseInputAudioURL,
 	ResponseInputContent,
 	ResponseInputImage,
 	ResponseInputItem,
@@ -135,6 +150,8 @@ import type {
 	ResponseReasoningItem,
 	ResponseStatus,
 	ResponseStreamEvent,
+	ResponseVideoMetadataCall,
+	ResponseVideoReadCall,
 } from "./openai-responses-wire";
 import {
 	applyInferenceHeaders,
@@ -142,9 +159,15 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
+import { applyStencilSpeedHeader, recordStencilServedTier } from "./stencil-speed";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
-import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
+import {
+	joinTextWithImagePlaceholder,
+	NON_AUDIO_PLACEHOLDER,
+	NON_VIDEO_PLACEHOLDER,
+	NON_VISION_IMAGE_PLACEHOLDER,
+} from "./vision-guard";
 
 export interface OpenAIModelIdentity {
 	provider: string;
@@ -175,6 +198,7 @@ export interface OpenAIStrictToolsState {
  */
 export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPolicyInputs {
 	headers?: Record<string, string>;
+	serviceTiers?: Model["serviceTiers"];
 	premiumMultiplier?: number;
 	compat?: Pick<ResolvedOpenAISharedCompat, "promptCacheSessionHeader" | "sessionHeader">;
 }
@@ -183,11 +207,14 @@ export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPol
 export interface OpenAICacheOptions {
 	cacheRetention?: CacheRetention;
 	sessionId?: string;
+	/** Conversation a side request branches from; routing follows it unless caching is off. */
+	parentSessionId?: string;
 	promptCacheKey?: string;
 }
 
 export interface OpenAIRequestSetupOptions {
 	apiKey?: string;
+	serviceTier?: ServiceTier;
 	extraHeaders?: Record<string, string>;
 	initiatorOverride?: MessageAttribution;
 	messages: Message[];
@@ -200,8 +227,8 @@ export interface OpenAIRequestSetupOptions {
 	};
 	sessionId?: string;
 	promptCacheSessionId?: string;
-	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
-	parentSessionId?: string;
+	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
+	affinitySessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
 	 * callers set it from the already-resolved `promptCacheSessionId` when an
@@ -367,7 +394,8 @@ export function resolveOpenAIRequestSetup(
 		query = { "api-version": options.azureChatCompletions.apiVersion };
 	}
 
-	// The conversation id stays authoritative for every native session header.
+	// The conversation id stays authoritative for identity headers; routing
+	// headers carry the resolved affinity session (a side request's parent).
 	// On Go lanes opted into KDL `shared-prompt-cache`, `x-opencode-session`
 	// carries the explicit shared cache key instead (see
 	// resolveOpenCodeGoCacheAffinity).
@@ -377,14 +405,15 @@ export function resolveOpenAIRequestSetup(
 		providerType: model.providerType,
 		protocol: "openai",
 		sessionId,
+		affinitySessionId: options.affinitySessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
-		parentSessionId: options.parentSessionId,
 		compat: model.compat,
 	});
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
 	}
 	applySessionHeader(headers, model.compat, options.sessionId);
+	if (model.provider === "stencil") applyStencilSpeedHeader(headers, model, options.serviceTier);
 
 	if (options.defaultBaseUrl !== undefined) {
 		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
@@ -411,7 +440,7 @@ export function applyOpenAIServiceTier(
 	serviceTier: ServiceTier | null | undefined,
 	model: Pick<Model, "provider" | "api" | "identity">,
 ): void {
-	if (!shouldSendServiceTier(serviceTier, model)) return;
+	if (model.provider === "stencil" || !shouldSendServiceTier(serviceTier, model)) return;
 	params.service_tier = serviceTier;
 }
 
@@ -457,7 +486,8 @@ export function scaleUsageCost(usage: Usage, multiplier: number): void {
  * multipliers. The served tier comes from the response echo, falling back to the
  * resolved request tier. Scoped to `provider: "openai"` (the only standard
  * Responses biller) so an echoed `service_tier` from an Azure/OpenRouter/Copilot
- * proxy can never skew those costs.
+ * proxy can never skew those costs. Stencil records the confirmed speed for
+ * usage statistics but never applies OpenAI pricing or infers a missing echo.
  *
  * Returns the tier the turn ran on for the caller to record on the message, and
  * counts the premium request the tier bills.
@@ -467,7 +497,11 @@ export function applyOpenAIResponsesServiceTierCost(
 	usage: AssistantMessage["usage"],
 	responseServiceTier: unknown,
 	requestServiceTier: ServiceTier | null | undefined,
+	priorResponseServiceTier?: ServiceTier,
 ): ServiceTier | undefined {
+	if (model.provider === "stencil") {
+		return recordStencilServedTier(model, usage, responseServiceTier, priorResponseServiceTier);
+	}
 	if (model.provider !== "openai") return undefined;
 	// The response echo is authoritative when present (OpenAI may downgrade a
 	// requested priority/flex turn to default under load); only fall back to the
@@ -482,18 +516,11 @@ export function applyOpenAIResponsesServiceTierCost(
 
 /**
  * Reconcile token-price estimates with a gateway's authoritative account charge.
- * BYOK turns (`is_byok: true`) price from the provider spend in
- * `cost_details.upstream_inference_cost` plus whatever credits charge
- * OpenRouter reports in `cost` (its BYOK fee is plan-dependent and can be $0),
- * so both are covered.
+ * Only credit-based reports exclude the upstream spend on BYOK turns.
  */
 export function applyProviderReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
-	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass") ||
-		typeof rawUsage !== "object" ||
-		rawUsage === null
-	)
-		return;
+	const mode = providerEntry(model.provider)?.reportedCost;
+	if (!mode || typeof rawUsage !== "object" || rawUsage === null) return;
 	let reportedCost = Reflect.get(rawUsage, "cost");
 	// BYOK turns run on the account's own provider key: `cost` carries only the
 	// credits charge OpenRouter bills the turn (its BYOK fee, plan-dependent and
@@ -501,7 +528,7 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	// carries the provider spend. Both are real charges, so add them (verified
 	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
 	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
-	if (Reflect.get(rawUsage, "is_byok") === true) {
+	if (mode === "credits" && Reflect.get(rawUsage, "is_byok") === true) {
 		const details = Reflect.get(rawUsage, "cost_details");
 		const upstreamCost =
 			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;
@@ -511,15 +538,19 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 			reportedCost = creditsCharge + upstreamCost;
 		}
 	}
+	applyReportedUsageCost(usage, reportedCost);
+}
+
+/** Replace an estimate with a valid total while keeping the cost components additive. */
+export function applyReportedUsageCost(usage: Usage, reportedCost: unknown): void {
 	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
 
 	const estimatedCost = usage.cost.total;
 	if (Number.isFinite(estimatedCost) && estimatedCost > 0) {
-		const scale = reportedCost / estimatedCost;
-		usage.cost.input *= scale;
-		usage.cost.output *= scale;
-		usage.cost.cacheRead *= scale;
-		usage.cost.cacheWrite *= scale;
+		usage.cost.input = (usage.cost.input / estimatedCost) * reportedCost;
+		usage.cost.output = (usage.cost.output / estimatedCost) * reportedCost;
+		usage.cost.cacheRead = (usage.cost.cacheRead / estimatedCost) * reportedCost;
+		usage.cost.cacheWrite = (usage.cost.cacheWrite / estimatedCost) * reportedCost;
 	} else {
 		// Keep legacy component-only aggregators additive when catalog pricing is unavailable.
 		usage.cost.input = reportedCost;
@@ -528,6 +559,28 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 		usage.cost.cacheWrite = 0;
 	}
 	usage.cost.total = reportedCost;
+}
+
+/** Cache-write tokens by TTL bucket, as OpenAI Responses-family usage reports them. */
+export interface ResponsesCacheWriteTtlDetails {
+	ttl_30m_tokens?: number | null;
+	ttl_12h_tokens?: number | null;
+}
+
+/**
+ * Cache writes reported by OpenAI Responses-family usage: the scalar
+ * `input_tokens_details.cache_write_tokens` wins; otherwise the TTL buckets sum.
+ */
+function responsesCacheWriteTokens(
+	cacheWriteTokens: number | null | undefined,
+	ttlDetails: ResponsesCacheWriteTtlDetails | null | undefined,
+): number | undefined {
+	if (typeof cacheWriteTokens === "number") return cacheWriteTokens;
+	// The Responses payload is unvalidated JSON: a non-number bucket counts as absent.
+	const ttl30m = ttlDetails?.ttl_30m_tokens;
+	const ttl12h = ttlDetails?.ttl_12h_tokens;
+	const total = (typeof ttl30m === "number" ? ttl30m : 0) + (typeof ttl12h === "number" ? ttl12h : 0);
+	return total > 0 ? total : undefined;
 }
 
 export interface OpenAIUsageAccountingInput {
@@ -649,10 +702,11 @@ export function getOpenAIResponsesRoutingSessionId(
 }
 
 export function getOpenRouterResponsesSessionId(
-	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId"> | undefined,
+	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId" | "parentSessionId"> | undefined,
 ): string | undefined {
 	if (resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
-	return normalizeOpenRouterResponsesSessionId(options?.sessionId);
+	// Sticky-routing key: a side request rides its parent's route to read the parent's prompt cache.
+	return normalizeOpenRouterResponsesSessionId(options?.parentSessionId ?? options?.sessionId);
 }
 
 export function parseAzureDeploymentNameMap(value: string | undefined): Map<string, string> {
@@ -701,12 +755,17 @@ export function isStrictToolsDisabledForScope(
 	);
 }
 
+/** Latch strict tools off for `scope`; returns true when this call flipped the session latch. */
 export function disableStrictToolsForScope(
 	state: OpenAIStrictToolsState | undefined,
 	scope: OpenAIStrictToolsScope | undefined,
-): void {
-	if (!scope) return;
-	state?.strictTools.disabledModelScopes.add(`${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`);
+): boolean {
+	if (!scope || !state) return false;
+	const scopes = state.strictTools.disabledModelScopes;
+	const key = `${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`;
+	if (scopes.has(key)) return false;
+	scopes.add(key);
+	return true;
 }
 
 /**
@@ -954,7 +1013,7 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
-	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all" };
+	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
 	chat_template_kwargs?: {
@@ -974,7 +1033,7 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 
 /** Reasoning-relevant slice of caller options the Chat Completions dialect dispatch reads. */
 export interface ChatCompletionsReasoningOptions {
-	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: `${Effort}`;
 	disableReasoning?: boolean;
 	thinkingBudgets?: Partial<Record<Effort, number>>;
 }
@@ -1032,7 +1091,6 @@ export interface OpenAICompatPolicy {
 		supportsMultipleSystemMessages: boolean;
 	};
 	stream: {
-		stripSpecialTokens: "deepseek" | false;
 		markupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 		reasoningDeltasMayBeCumulative: boolean;
 		emptyLengthFinishIsContextError: boolean;
@@ -1092,6 +1150,9 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 ): OpenAICompatPolicy {
 	const baseCompat = (options.compat ?? model.compat) as OpenAICompatPolicyCompat;
 	const requestedEffort = options.reasoning;
+	if (requestedEffort === "persistent") {
+		throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
+	}
 	const modelSupported = Boolean(model.reasoning);
 	const forcedToolChoiceSuppressesReasoning =
 		baseCompat.disableReasoningOnForcedToolChoice &&
@@ -1153,7 +1214,7 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 			requestedEffort === undefined &&
 			disableMode === "lowest-effort"
 		) {
-			const minEffort = getSupportedEfforts(model)[0];
+			const minEffort = minimumSupportedEffort(model);
 			if (minEffort === undefined) {
 				throw new AIError.ConfigurationError(
 					`Model ${model.provider}/${model.id} has no supported reasoning efforts`,
@@ -1199,7 +1260,6 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 			supportsMultipleSystemMessages: compat.supportsMultipleSystemMessages ?? true,
 		},
 		stream: {
-			stripSpecialTokens: compat.stripDeepseekSpecialTokens ? "deepseek" : false,
 			markupHealingPattern: compat.streamMarkupHealingPattern,
 			reasoningDeltasMayBeCumulative: compat.reasoningDeltasMayBeCumulative,
 			emptyLengthFinishIsContextError: compat.emptyLengthFinishIsContextError,
@@ -1226,7 +1286,10 @@ function encodeChatCompletionsDisabledReasoning(
 			params.chat_template_kwargs = { ...params.chat_template_kwargs, enable_thinking: false };
 			break;
 		case "chat-template-thinking-false":
-			params.chat_template_kwargs = { ...params.chat_template_kwargs, thinking: false };
+			// Engine chat-template dialect (vLLM/SGLang): DeepSeek templates read
+			// `thinking`, Qwen-style templates read `enable_thinking`; templates
+			// ignore kwargs they do not declare, so both ride together.
+			params.chat_template_kwargs = { ...params.chat_template_kwargs, thinking: false, enable_thinking: false };
 			break;
 		case "openrouter-enabled-false":
 		case "cline-enabled-false":
@@ -1274,7 +1337,7 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 		// `qwen` dialect rides the top-level field (the only place
 		// llama.cpp's `--jinja` hook AND Alibaba Cloud Model Studio's
 		// compatible-mode look) while the `qwen-chat-template` dialect
-		// (NVIDIA NIM, vLLM/SGLang's chat-template-kwargs path) MUST
+		// (NVIDIA NIM) and the vLLM/SGLang `chat-template` dialect MUST
 		// ride only the kwargs copy — NIM's request schema is
 		// `additionalProperties: false` and rejects every unknown
 		// top-level field, the very reason `enable_thinking` is
@@ -1302,6 +1365,9 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				}
 				params.thinking = { type: "enabled" };
 				if (policy.compat.thinkingKeep) params.thinking.keep = policy.compat.thinkingKeep;
+				if (policy.compat.thinkingFormat === "zai" && policy.compat.zaiPreservedThinking) {
+					params.thinking.clear_thinking = false;
+				}
 				if (policy.compat.supportsReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort as Effort;
 				}
@@ -1309,13 +1375,14 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 			case "qwen-enable-thinking-false":
 				params.enable_thinking = true;
 				// Qwen 3.8+ templates steer thinking depth via the
-				// `reasoning_effort` kwarg (low/medium/xhigh, template default
-				// xhigh) — without it every effort selection lands on xhigh.
+				// `reasoning_effort` kwarg (low/medium/xhigh with an xhigh default
+				// on 3.8, low/high/xhigh on Qwen4) — without it every effort
+				// selection lands on the template default.
 				// Twin emission mirrors `preserve_thinking` above: newer
 				// llama.cpp builds map the top-level OpenAI field into the
 				// template, older builds and Alibaba-style local servers read
-				// only the kwargs copy. The `qwen-chat-template` dialect (NIM,
-				// vLLM/SGLang) rides kwargs alone — NIM's request schema
+				// only the kwargs copy. The kwargs dialects (NIM `qwen-chat-template`,
+				// vLLM/SGLang `chat-template`) ride kwargs alone — NIM's request schema
 				// rejects unknown top-level fields (#2299).
 				if (policy.compat.qwenTemplateReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort;
@@ -1341,7 +1408,10 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				params.chat_template_kwargs = {
 					...params.chat_template_kwargs,
 					thinking: true,
-					...(reasoning.wireEffort !== undefined ? { reasoning_effort: reasoning.wireEffort } : {}),
+					enable_thinking: true,
+					...(!reasoning.omitReasoningEffort && reasoning.wireEffort !== undefined
+						? { reasoning_effort: reasoning.wireEffort }
+						: {}),
 				};
 				break;
 			case "openrouter-enabled-false":
@@ -1399,13 +1469,6 @@ export function applyChatCompletionsReasoningParams(
 	if (budget === undefined) return;
 	delete params.reasoning_effort;
 	params.reasoning = { ...params.reasoning, max_tokens: budget };
-}
-
-export function disableChatCompletionsReasoningForDialect(
-	params: OpenAICompletionsParams,
-	compat: ResolvedOpenAICompat,
-): void {
-	encodeChatCompletionsDisabledReasoning(params, compat.reasoningDisableMode);
 }
 
 /**
@@ -1629,13 +1692,50 @@ export function normalizeResponsesToolCallIdForTransform(
 }
 
 /** Tool family of a Responses call/output item. */
-export type ResponsesToolCallKind = "function" | "custom" | "computer";
+export type ResponsesToolCallKind = "function" | "custom" | "computer" | "video_metadata" | "video_read";
+
+/** Tracking sets for native Responses video tool calls within a single input build. */
+export interface ResponsesVideoCallIds {
+	readonly metadata: Set<string>;
+	readonly read: Set<string>;
+}
+
+/** Whether `model` declares native Responses `video_read` tool support. */
+export function modelSupportsVideoRead(model: Model<Api>): boolean {
+	return model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+}
+
+/** True when `input` carries any video reference or video-read call/output requiring the `video_read` tool. */
+export function hasResponsesVideoItems(input: ResponseInput | undefined): boolean {
+	if (!Array.isArray(input)) return false;
+	for (const item of input) {
+		if (!item || typeof item !== "object") continue;
+		if (
+			item.type === "video_metadata_call" ||
+			item.type === "video_read_call" ||
+			item.type === "video_metadata_call_output" ||
+			item.type === "video_read_call_output"
+		) {
+			return true;
+		}
+		if ("content" in item && Array.isArray(item.content)) {
+			for (const part of item.content) {
+				if (part && typeof part === "object" && "type" in part && part.type === "input_video_reference") {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
 
 /** Tool family of a Responses call item type, or `undefined` for any other item. */
 export function responsesToolCallKind(type: unknown): ResponsesToolCallKind | undefined {
 	if (type === "function_call") return "function";
 	if (type === "custom_tool_call") return "custom";
 	if (type === "computer_call") return "computer";
+	if (type === "video_metadata_call") return "video_metadata";
+	if (type === "video_read_call") return "video_read";
 	return undefined;
 }
 
@@ -1644,22 +1744,14 @@ export function responsesToolOutputKind(type: unknown): ResponsesToolCallKind | 
 	if (type === "function_call_output") return "function";
 	if (type === "custom_tool_call_output") return "custom";
 	if (type === "computer_call_output") return "computer";
+	if (type === "video_metadata_call_output") return "video_metadata";
+	if (type === "video_read_call_output") return "video_read";
 	return undefined;
 }
 
 function responseInputCallId(item: ResponseInput[number]): string | undefined {
 	if (!("call_id" in item)) return undefined;
 	return typeof item.call_id === "string" ? item.call_id : undefined;
-}
-
-export function collectKnownCallIds(messages: ResponseInput): Set<string> {
-	const knownCallIds = new Set<string>();
-	for (const item of messages) {
-		if (responsesToolCallKind(item.type) === undefined) continue;
-		const callId = responseInputCallId(item);
-		if (callId) knownCallIds.add(callId);
-	}
-	return knownCallIds;
 }
 
 /**
@@ -1694,34 +1786,17 @@ export function pickUnrecordedResponsesToolCalls(
 	for (const block of assistantMsg.content) {
 		if (block.type !== "toolCall") continue;
 		if (recordedIds.has(sanitizeCodexCallId(block.id))) continue;
-		if (block.providerMetadata?.type !== "computer" && isMalformedToolCallName(block.customWireName ?? block.name)) {
+		if (
+			block.providerMetadata?.type !== "computer" &&
+			block.providerMetadata?.type !== "video_metadata" &&
+			block.providerMetadata?.type !== "video_read" &&
+			isMalformedToolCallName(block.customWireName ?? block.name)
+		) {
 			continue;
 		}
 		missing.push(block);
 	}
 	return missing;
-}
-
-/** Scan replay items for call_ids that were originally custom tool calls. */
-export function collectCustomCallIds(messages: ResponseInput): Set<string> {
-	const customCallIds = new Set<string>();
-	for (const item of messages) {
-		if (item.type !== "custom_tool_call") continue;
-		const callId = responseInputCallId(item);
-		if (callId) customCallIds.add(callId);
-	}
-	return customCallIds;
-}
-
-/** Scan replay items for call_ids that were originally native computer calls. */
-export function collectComputerCallIds(messages: ResponseInput): Set<string> {
-	const computerCallIds = new Set<string>();
-	for (const item of messages) {
-		if (item.type !== "computer_call") continue;
-		const callId = responseInputCallId(item);
-		if (callId) computerCallIds.add(callId);
-	}
-	return computerCallIds;
 }
 
 /**
@@ -1763,7 +1838,12 @@ export function repairOrphanResponsesToolOutputs(input: ResponseInput): Response
 		}
 
 		if (!repaired) repaired = input.slice(0, index);
-		const toolName = outputKind === "computer" ? "computer" : "tool";
+		const toolName =
+			outputKind === "computer"
+				? "computer"
+				: outputKind === "video_metadata" || outputKind === "video_read"
+					? "video_read"
+					: "tool";
 		const rawOutput = "output" in item ? item.output : undefined;
 		let text: string;
 		if (typeof rawOutput === "string") text = rawOutput;
@@ -1804,7 +1884,7 @@ const ORPHAN_TOOL_CALL_PLACEHOLDER =
  * can recover (e.g. re-issue the call). Symmetric to
  * {@link repairOrphanResponsesToolOutputs}.
  */
-export function repairOrphanResponsesToolCalls(input: ResponseInput): ResponseInput {
+export function repairOrphanResponsesToolCalls(input: ResponseInput, wrapToolResultJson = false): ResponseInput {
 	const laterOutputs = new Set<string>();
 	const orphanIndexes = new Set<number>();
 	for (let index = input.length - 1; index >= 0; index--) {
@@ -1839,11 +1919,34 @@ export function repairOrphanResponsesToolCalls(input: ResponseInput): ResponseIn
 			} as ResponseInput[number]);
 			continue;
 		}
+		if (kind === "video_metadata") {
+			repaired.push(item);
+			repaired.push({
+				type: "video_metadata_call_output",
+				execution: "client",
+				call_id: callId,
+				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			} as ResponseInput[number]);
+			continue;
+		}
+		if (kind === "video_read") {
+			repaired.push(item);
+			repaired.push({
+				type: "video_read_call_output",
+				execution: "client",
+				call_id: callId,
+				status: "completed",
+				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			} as ResponseInput[number]);
+			continue;
+		}
 		repaired.push(item);
 		repaired.push({
 			type: kind === "custom" ? "custom_tool_call_output" : "function_call_output",
 			call_id: callId,
-			output: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			output: wrapToolResultJson
+				? wrapToolResultAsJson(ORPHAN_TOOL_CALL_PLACEHOLDER, false)
+				: ORPHAN_TOOL_CALL_PLACEHOLDER,
 		} as ResponseInput[number]);
 	}
 	return repaired;
@@ -2003,11 +2106,33 @@ function convertResponsesInputImage(image: ImageContent, supportsImageDetailOrig
 	};
 }
 
+/** Encode an `AudioContent` block as an OpenAI Responses `input_audio` data URL item. */
+export function convertResponsesInputAudio(item: AudioContent): ResponseInputAudioURL {
+	const audioUrl = `data:${item.mimeType};base64,${item.data}`;
+	if (!item.format) return { type: "input_audio", audio_url: audioUrl };
+	const format: ResponseInputAudioFormat =
+		item.format.type === "audio/pcm"
+			? { type: "audio/pcm", sample_rate: item.format.sampleRate ?? 16_000 }
+			: { type: item.format.type as Exclude<ResponseInputAudioFormat, { type: "audio/pcm" }>["type"] };
+	return { type: "input_audio", audio_url: audioUrl, format };
+}
+
+/** Encode a `VideoReferenceContent` block as an OpenAI Responses client-side `input_video_reference`. */
+export function convertResponsesInputVideoReference(item: VideoReferenceContent): ResponseClientVideoReference {
+	return {
+		type: "input_video_reference",
+		execution: "client",
+		video_id: item.videoId,
+	};
+}
+
 export function convertResponsesInputContent(
-	content: string | Array<TextContent | ImageContent>,
+	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 	supportsImageDetailOriginal: boolean,
 	escapeControlTokens = false,
+	supportsAudio = false,
+	supportsVideoRead = false,
 ): ResponseInputContent[] | undefined {
 	if (typeof content === "string") {
 		if (content.trim().length === 0) return undefined;
@@ -2020,19 +2145,50 @@ export function convertResponsesInputContent(
 		];
 	}
 
-	const { textBlocks, imageBlocks, omittedImages } = partitionVisionContent(content, supportsImages);
 	const normalizedContent: ResponseInputContent[] = [];
-	for (const item of textBlocks) {
-		const raw = item.text.toWellFormed();
-		const text = escapeControlTokens ? escapeHarmonyControlTokens(raw) : raw;
-		if (text.trim().length === 0) continue;
-		normalizedContent.push({
-			type: "input_text",
-			text,
-		} satisfies ResponseInputText);
+	const imageBlocks: ImageContent[] = [];
+	const mediaBlocks: ResponseInputContent[] = [];
+	let omittedImages = false;
+	for (const item of content) {
+		if (item.type === "text") {
+			const raw = item.text.toWellFormed();
+			const text = escapeControlTokens ? escapeHarmonyControlTokens(raw) : raw;
+			if (text.trim().length === 0) continue;
+			normalizedContent.push({
+				type: "input_text",
+				text,
+			} satisfies ResponseInputText);
+		} else if (item.type === "image") {
+			if (supportsImages) imageBlocks.push(item);
+			else omittedImages = true;
+		} else if (item.type === "audio") {
+			if (supportsAudio) {
+				mediaBlocks.push(convertResponsesInputAudio(item));
+			} else {
+				normalizedContent.push({
+					type: "input_text",
+					text: NON_AUDIO_PLACEHOLDER,
+				} satisfies ResponseInputText);
+			}
+		} else if (item.type === "video") {
+			if (supportsVideoRead) {
+				mediaBlocks.push(convertResponsesInputVideoReference(item));
+			} else if (item.preview) {
+				if (supportsImages) imageBlocks.push(item.preview);
+				else omittedImages = true;
+			} else {
+				normalizedContent.push({
+					type: "input_text",
+					text: NON_VIDEO_PLACEHOLDER,
+				} satisfies ResponseInputText);
+			}
+		}
 	}
 	for (const item of imageBlocks) {
 		normalizedContent.push(convertResponsesInputImage(item, supportsImageDetailOriginal));
+	}
+	for (const item of mediaBlocks) {
+		normalizedContent.push(item);
 	}
 	if (omittedImages) {
 		normalizedContent.push({
@@ -2066,13 +2222,40 @@ function resolveReplayCustomToolName(wireName: string, wireNameMap: ReadonlyMap<
  * advertise freeform custom tools (`applyPatchToolType === "freeform"`).
  * No-op (returns the same array reference) when freeform is supported.
  */
+function summarizeVideoReplayItemForFallback(item: ResponseInput[number]): string {
+	if (item.type === "video_metadata_call") {
+		return `[Previous video_read metadata call; call_id=${item.call_id}; video_id=${item.video_id ?? item.file_id ?? "unknown"}]`;
+	}
+	if (item.type === "video_read_call") {
+		const range =
+			item.start_seconds !== undefined && item.end_seconds !== undefined
+				? `${item.start_seconds}s-${item.end_seconds}s`
+				: "segment";
+		return `[Previous video_read call; call_id=${item.call_id}; video_id=${item.video_id ?? item.file_id ?? "unknown"}; ${range}]`;
+	}
+	if (item.type === "video_metadata_call_output") {
+		const summary = typeof item.output === "string" ? item.output : (stringifyJson(item.output) ?? "");
+		return `[Previous video_read metadata result; call_id=${item.call_id}]: ${summary}`;
+	}
+	if (item.type === "video_read_call_output") {
+		if (typeof item.output === "string") {
+			return `[Previous video_read result; call_id=${item.call_id}]: ${item.output}`;
+		}
+		const frames = item.output.frames?.length ?? 0;
+		const audio = item.output.audio ? ", with audio" : "";
+		return `[Previous video_read result; call_id=${item.call_id}]: ${frames} frame(s)${audio}`;
+	}
+	return "";
+}
+
 function adaptResponsesReplayItemsForModel(
 	input: ResponseInput,
 	supportsCustomToolCalls: boolean,
 	wireNameMap: ReadonlyMap<string, string> | undefined,
 	supportsComputerUse: boolean,
+	supportsVideoRead = false,
 ): ResponseInput {
-	if (supportsCustomToolCalls && supportsComputerUse) return input;
+	if (supportsCustomToolCalls && supportsComputerUse && supportsVideoRead) return input;
 
 	let changed = false;
 	const adapted: ResponseInput = [];
@@ -2105,6 +2288,21 @@ function adaptResponsesReplayItemsForModel(
 				type: "message",
 				role: "assistant",
 				content: `[Previous computer ${item.type === "computer_call" ? "call" : "result"}; call_id=${callId}]: ${stringifyJson(item) ?? ""}`,
+			} as ResponseInput[number]);
+			continue;
+		}
+		if (
+			!supportsVideoRead &&
+			(item.type === "video_metadata_call" ||
+				item.type === "video_read_call" ||
+				item.type === "video_metadata_call_output" ||
+				item.type === "video_read_call_output")
+		) {
+			changed = true;
+			adapted.push({
+				type: "message",
+				role: "assistant",
+				content: summarizeVideoReplayItemForFallback(item),
 			} as ResponseInput[number]);
 			continue;
 		}
@@ -2171,6 +2369,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	 * {@link OpenAIResponsesHistoryPayload.encryptedReasoningFloor} lose theirs.
 	 */
 	dropEncryptedReasoning?: boolean;
+	/** Builds the `additional_tools` item a developer message carrying `additionalTools` stands for. */
+	additionalToolsItem?: (tools: Tool[]) => ResponseInput[number];
 }
 
 /** A reasoning item carrying an opaque server-issued `encrypted_content` blob. */
@@ -2385,9 +2585,17 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	const customToolWireNameMap = supportsCustomToolCalls
 		? undefined
 		: buildCustomToolWireNameMap(options.context.tools);
+	const supportsAudio = options.model.input.includes("audio");
+	const supportsVideoRead = modelSupportsVideoRead(options.model);
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
+	const videoCallIds: ResponsesVideoCallIds = { metadata: new Set<string>(), read: new Set<string>() };
+	const pendingToolResultMedia: ResponseInputContent[] = [];
+	const flushPendingToolResultMedia = (): void => {
+		if (pendingToolResultMedia.length === 0) return;
+		messages.push({ role: "user", content: pendingToolResultMedia.splice(0) });
+	};
 	// A request-level `filterReasoningHistory` override removes the reasoning
 	// slot that same-model reasoning from another host would be carried into;
 	// the transform demotes it to text instead.
@@ -2413,6 +2621,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			unpushedCallIds.delete(callId);
 			if (kind === "custom") customCallIds.add(callId);
 			else if (kind === "computer") computerCallIds.add(callId);
+			else if (kind === "video_metadata") videoCallIds.metadata.add(callId);
+			else if (kind === "video_read") videoCallIds.read.add(callId);
 		}
 	};
 	const pushNativeReplayItems = (items: ResponseInput): void => {
@@ -2425,7 +2635,9 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.context.messages,
 		options.model,
 		normalizeResponsesToolCallIdForTransform,
-		{ targetCompat: filteredCompat },
+		{
+			targetCompat: filteredCompat,
+		},
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
 		options.nativeHistory?.filterReasoning
@@ -2455,7 +2667,12 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	let msgIndex = 0;
 	for (let position = 0; position < transformedMessages.length; position++) {
 		const msg = transformedMessages[position];
+		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
+		if (msg.role === "developer" && msg.additionalTools) {
+			if (options.additionalToolsItem) messages.push(options.additionalToolsItem(msg.additionalTools));
+			continue;
+		}
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory
@@ -2482,6 +2699,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					supportsCustomToolCalls,
 					customToolWireNameMap,
 					options.model.supportsComputerUse === true,
+					supportsVideoRead,
 				);
 				pushNativeReplayItems(escapeControlTokens ? escapeReplayedControlTokens(replayItems) : replayItems);
 				msgIndex++;
@@ -2492,6 +2710,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				options.model.input.includes("image"),
 				supportsImageDetailOriginal,
 				escapeControlTokens,
+				supportsAudio,
+				supportsVideoRead,
 			);
 			if (!content) continue;
 			const developerText =
@@ -2543,6 +2763,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 						supportsCustomToolCalls,
 						customToolWireNameMap,
 						options.model.supportsComputerUse === true,
+						supportsVideoRead,
 					);
 					// Calls cut by the output limit have no native item: rebuild them the way the cold path
 					// encodes calls (wire tool names included), and before the required-reasoning repair, so a
@@ -2566,6 +2787,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 										false,
 										false,
 										options.toolNaming,
+										videoCallIds,
 									),
 								]
 							: nativeItems;
@@ -2588,6 +2810,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 						knownCallIds.clear();
 						customCallIds.clear();
 						computerCallIds.clear();
+						videoCallIds.metadata.clear();
+						videoCallIds.read.clear();
 						messageCallIds.clear();
 						unpushedCallIds.clear();
 						recordPushedCallIds(wireItems);
@@ -2613,6 +2837,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				options.requiresReasoningReplayForAllTurns ?? false,
 				options.requiresReasoningReplayForToolCalls ?? false,
 				options.toolNaming,
+				videoCallIds,
 			);
 			const outputItems = suppressHiddenEmptyFallback
 				? sanitizeOpenAIResponsesAssistantFallbackItemsForReplay(convertedOutputItems)
@@ -2641,10 +2866,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				customCallIds,
 				supportsCustomToolCalls,
 				computerCallIds,
+				videoCallIds,
+				pendingToolResultMedia,
 			);
 		}
 		msgIndex++;
 	}
+	flushPendingToolResultMedia();
 
 	// Repair orphan outputs/calls first: both can inject an assistant `message`
 	// (an `[Orphan … result]` note, a `[Computer call interrupted …]` note) in
@@ -2653,7 +2881,11 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	// any wedged message — model-streamed or repair-injected — out of the batch,
 	// preserving the Responses call→output pairing (#11473, extends #8789).
 	const withRepairedOutputs = options.repairOrphanOutputs ? repairOrphanResponsesToolOutputs(messages) : messages;
-	const withRepairedCalls = repairOrphanResponsesToolCalls(withRepairedOutputs);
+	const wrapToolResultJson =
+		options.model.compat !== undefined &&
+		"wrapToolResultJson" in options.model.compat &&
+		options.model.compat.wrapToolResultJson;
+	const withRepairedCalls = repairOrphanResponsesToolCalls(withRepairedOutputs, wrapToolResultJson);
 	const hoisted = hoistInterleavedResponsesToolBatchMessages(withRepairedCalls);
 	return stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(hoisted);
 }
@@ -2672,20 +2904,6 @@ function parseResponseReasoningReplayItem(signature: string | undefined): Respon
 		return undefined;
 	}
 }
-
-/**
- * Non-empty `reasoning_text` shipped for a synthesized reasoning item when no
- * thinking text survived history reconstruction. DeepSeek-family Responses
- * targets (e.g. opencode-go) reject BOTH a missing reasoning item and one whose
- * `reasoning_text` is empty — "The reasoning_text in the thinking mode must be
- * passed back to the API" (#8248 covered the missing case, #10690 the empty
- * one). The item's presence plus a non-empty payload is what satisfies the
- * contract. Last resort only: these targets read replayed reasoning, so a
- * placeholder repeated across many turns is a few-shot pattern the model copies
- * into its own reasoning. Kept out of `reasoning_content="."`-territory since
- * DeepSeek rejects the bare-dot synthetic placeholder on the chat-completions path.
- */
-export const SYNTHETIC_REASONING_REPLAY_PLACEHOLDER = "reasoning unavailable";
 
 function createSyntheticResponsesReasoningItem(
 	text = SYNTHETIC_REASONING_REPLAY_PLACEHOLDER,
@@ -2788,6 +3006,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 	requiresReasoningReplayForAllTurns = false,
 	requiresReasoningReplayForToolCalls = false,
 	toolNaming?: ResponsesToolNaming,
+	videoCallIds?: ResponsesVideoCallIds,
 ): ResponseInput {
 	const outputItems: ResponseInput = [];
 	let unsignedTextBlocks = 0;
@@ -2811,22 +3030,24 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		assistantMsg.stopReason !== "error" &&
 		(requiresReasoningReplayForAllTurns ||
 			(requiresReasoningReplayForToolCalls && assistantMsg.content.some(block => block.type === "toolCall")));
-	let reasoningItemEmitted = false;
+	// A demoted block belongs in the required reasoning item OR in the visible
+	// fallback, never both. Native and carried items take precedence.
+	const synthesizeReasoning =
+		requiresReasoningItem && !hasReplayableReasoningItem && !assistantMsg.content.some(isCarriedReasoning);
 	const carriedReasoningTexts: string[] = [];
 	let synthesizedReasoningItemId: string | undefined;
 
 	for (const block of assistantMsg.content) {
 		if (block.type === "thinking" && assistantMsg.stopReason !== "error") {
-			if (requiresReasoningItem) {
+			if (synthesizeReasoning) {
 				if (block.itemId) synthesizedReasoningItemId ??= block.itemId;
-				if (block.thinking.trim().length > 0) carriedReasoningTexts.push(block.thinking);
+				if (!isReasoningPlaceholder(block.thinking)) carriedReasoningTexts.push(block.thinking);
 			}
 			// Reasoning carried from another host of the same model has no stored
 			// item (its id belonged to that host). Its plaintext item references no
 			// server state, so it replays on a cold session too.
 			if (isCarriedReasoning(block)) {
 				outputItems.push(createSyntheticResponsesReasoningItem(block.thinking));
-				reasoningItemEmitted = true;
 				continue;
 			}
 			if (!includeThinkingSignatures) {
@@ -2835,16 +3056,16 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			const reasoningItem = parseResponseReasoningReplayItem(block.thinkingSignature);
 			if (reasoningItem) {
 				outputItems.push(requiresReasoningItem ? withRequiredReasoningText(reasoningItem) : reasoningItem);
-				reasoningItemEmitted = true;
 			}
 			continue;
 		}
 
 		if (block.type === "text") {
-			// Another model's thinking, demoted to text by `transformMessages`:
-			// its source text fills the required reasoning item below.
-			const demotedThinking = requiresReasoningItem ? demotedThinkingSource(block) : undefined;
-			if (demotedThinking) carriedReasoningTexts.push(demotedThinking);
+			const demotedThinking = synthesizeReasoning ? demotedThinkingSource(block) : undefined;
+			if (demotedThinking !== undefined) {
+				if (!isReasoningPlaceholder(demotedThinking)) carriedReasoningTexts.push(demotedThinking);
+				continue;
+			}
 			const parsedSignature = parseTextSignature(block.textSignature);
 			let msgId = parsedSignature?.id;
 			if (!msgId) {
@@ -2902,6 +3123,60 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			} as ResponseInput[number]);
 			continue;
 		}
+		if (block.providerMetadata?.type === "video_metadata") {
+			const callId = normalizeResponsesToolCallId(block.id).callId;
+			if (!modelSupportsVideoRead(model)) {
+				outputItems.push({
+					type: "message",
+					role: "assistant",
+					content: `[Previous video_read metadata call; call_id=${callId}; video_id=${block.providerMetadata.videoId ?? block.providerMetadata.fileId ?? "unknown"}]`,
+				} as ResponseInput[number]);
+				continue;
+			}
+			knownCallIds.add(callId);
+			videoCallIds?.metadata.add(callId);
+			outputItems.push({
+				type: "video_metadata_call",
+				id: block.providerMetadata.providerItemId,
+				call_id: callId,
+				execution: block.providerMetadata.execution,
+				...(block.providerMetadata.videoId !== undefined ? { video_id: block.providerMetadata.videoId } : {}),
+				...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+			} as ResponseInput[number]);
+			continue;
+		}
+		if (block.providerMetadata?.type === "video_read") {
+			const callId = normalizeResponsesToolCallId(block.id).callId;
+			if (!modelSupportsVideoRead(model)) {
+				outputItems.push({
+					type: "message",
+					role: "assistant",
+					content: `[Previous video_read call; call_id=${callId}; video_id=${block.providerMetadata.videoId ?? block.providerMetadata.fileId ?? "unknown"}; ${block.providerMetadata.startSeconds}s-${block.providerMetadata.endSeconds}s]`,
+				} as ResponseInput[number]);
+				continue;
+			}
+			knownCallIds.add(callId);
+			videoCallIds?.read.add(callId);
+			outputItems.push({
+				type: "video_read_call",
+				id: block.providerMetadata.providerItemId,
+				call_id: callId,
+				execution: block.providerMetadata.execution,
+				status: "completed",
+				...(block.providerMetadata.videoId !== undefined ? { video_id: block.providerMetadata.videoId } : {}),
+				...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+				start_seconds: block.providerMetadata.startSeconds,
+				end_seconds: block.providerMetadata.endSeconds,
+				modalities: [...block.providerMetadata.modalities],
+				...(block.providerMetadata.frames !== undefined
+					? { frames: cloneJsonTree(block.providerMetadata.frames) }
+					: {}),
+				...(block.providerMetadata.compression !== undefined
+					? { compression: block.providerMetadata.compression }
+					: {}),
+			} as ResponseInput[number]);
+			continue;
+		}
 		const normalized = normalizeResponsesToolCallId(block.id, block.customWireName ? "ctc" : "fc");
 		let itemId: string | undefined = normalized.itemId;
 		if (
@@ -2943,14 +3218,9 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		});
 	}
 
-	if (requiresReasoningItem && !reasoningItemEmitted && outputItems.length > 0) {
-		// Replay the demoted reasoning (already present in `content` as visible
-		// text) as a structured reasoning item so the thinking-mode continuation
-		// carries the `reasoning_text` the provider requires. When no thinking
-		// text survived reconstruction (source turn had none, or reasoning was
-		// dropped by compaction/archive budget) the carried text is empty — and
-		// DeepSeek-family targets reject an empty `reasoning_text` exactly like a
-		// missing item (#10690), so substitute a non-empty placeholder. The
+	if (synthesizeReasoning && (outputItems.length > 0 || carriedReasoningTexts.length > 0)) {
+		// When no reasoning survived reconstruction, use a non-empty filler:
+		// DeepSeek rejects empty `reasoning_text` like a missing item (#10690). The
 		// `id` is only set when an upstream item id survived:
 		// providers that validate reasoning ids against their own store (Meta via
 		// OpenRouter) reject a fabricated `rs_…` with "Referenced reasoning item
@@ -2973,8 +3243,18 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
  * cannot carry the native output array.
  */
 export interface ResponsesToolResultOutputEncoding {
-	output: string | ResponseInputContent[];
+	output: string | Array<ResponseInputText | ResponseInputImage>;
 	outputText: string;
+}
+
+/**
+ * Wrap tool result text as a JSON object string (`{"output":…}` / `{"error":…}`)
+ * so gateways translating string tool outputs into Gemini's `functionResponse.response`
+ * Struct parse it directly via `JSON.parse` instead of falling back to a lossy
+ * brace/key-value scraper.
+ */
+export function wrapToolResultAsJson(text: string, isError: boolean): string {
+	return JSON.stringify(isError ? { error: text } : { output: text });
 }
 
 /**
@@ -2987,13 +3267,62 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	toolResult: ToolResultMessage,
 	model: Model<TApi>,
 	supportsImageDetailOriginal: boolean,
+	hoistedUserMedia?: ResponseInputContent[],
 ): ResponsesToolResultOutputEncoding {
 	const supportsImages = model.input.includes("image");
-	const textResult = toolResult.content
+	const supportsAudio = model.input.includes("audio");
+	const supportsVideoRead = modelSupportsVideoRead(model);
+	const escapeControlTokens = isHarmonyDialectModel(model);
+	const wrapJson =
+		model.compat !== undefined && "wrapToolResultJson" in model.compat && model.compat.wrapToolResultJson;
+
+	// Function call outputs on the Responses API only accept text, image, and file parts;
+	// audio and video references must ride in a user message immediately after the tool batch.
+	const effectiveBlocks: Array<TextContent | ImageContent> = [];
+	for (const block of toolResult.content) {
+		if (block.type === "text" || block.type === "image") {
+			effectiveBlocks.push(block);
+		} else if (block.type === "audio") {
+			if (supportsAudio && hoistedUserMedia) {
+				hoistedUserMedia.push(
+					{
+						type: "input_text",
+						text: block.sourcePath
+							? `Attached audio from ${toolResult.toolName || "tool"} (${block.sourcePath}):`
+							: `Attached audio from ${toolResult.toolName || "tool"}:`,
+					},
+					convertResponsesInputAudio(block),
+				);
+				effectiveBlocks.push({ type: "text", text: "(audio attached in following user message)" });
+			} else {
+				effectiveBlocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+			}
+		} else if (block.type === "video") {
+			if (supportsVideoRead && hoistedUserMedia) {
+				hoistedUserMedia.push(
+					{
+						type: "input_text",
+						text: `Attached video from ${toolResult.toolName || "tool"} (video_id: ${block.videoId}):`,
+					},
+					convertResponsesInputVideoReference(block),
+				);
+				effectiveBlocks.push({
+					type: "text",
+					text: `(video attached in following user message; inspect via video_read with video_id="${block.videoId}")`,
+				});
+			} else if (block.preview) {
+				effectiveBlocks.push(block.preview);
+			} else {
+				effectiveBlocks.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
+			}
+		}
+	}
+
+	const textResult = effectiveBlocks
 		.filter((block): block is TextContent => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
-	const hasImages = toolResult.content.some((block): block is ImageContent => block.type === "image");
+	const hasImages = effectiveBlocks.some((block): block is ImageContent => block.type === "image");
 	const omittedImages = hasImages && !supportsImages;
 	const rawOutput = (
 		omittedImages
@@ -3004,22 +3333,28 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 					? "(see attached image)"
 					: ""
 	).toWellFormed();
-	const escapeControlTokens = isHarmonyDialectModel(model);
 	// Harmony-server models reject reserved control-token spellings even as tool
 	// data; escape the transport copy so a grep/read result cannot poison the
 	// session (#6913). Covers every downstream branch that consumes `output`.
 	const outputText = escapeControlTokens ? escapeHarmonyControlTokens(rawOutput) : rawOutput;
-	const output: string | ResponseInputContent[] =
+	const output: string | Array<ResponseInputText | ResponseInputImage> =
 		hasImages && supportsImages
-			? toolResult.content.map((block): ResponseInputContent => {
-					if (block.type === "image") return convertResponsesInputImage(block, supportsImageDetailOriginal);
-					const text = block.text.toWellFormed();
+			? effectiveBlocks.map((block): ResponseInputText | ResponseInputImage => {
+					if (block.type === "image") {
+						return convertResponsesInputImage(block, supportsImageDetailOriginal) as
+							| ResponseInputText
+							| ResponseInputImage;
+					}
+					const rawText = block.text.toWellFormed();
+					const text = escapeControlTokens ? escapeHarmonyControlTokens(rawText) : rawText;
 					return {
 						type: "input_text",
-						text: escapeControlTokens ? escapeHarmonyControlTokens(text) : text,
+						text: wrapJson ? wrapToolResultAsJson(text, toolResult.isError) : text,
 					};
 				})
-			: outputText;
+			: wrapJson
+				? wrapToolResultAsJson(outputText, toolResult.isError)
+				: outputText;
 	return { output, outputText };
 }
 
@@ -3034,9 +3369,81 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 	customCallIds?: ReadonlySet<string>,
 	supportsCustomToolCalls = true,
 	computerCallIds?: ReadonlySet<string>,
+	videoCallIds?: ResponsesVideoCallIds,
+	hoistedUserMedia?: ResponseInputContent[],
 ): void {
-	const { output, outputText } = encodeResponsesToolResultOutput(toolResult, model, supportsImageDetailOriginal);
+	const supportsVideoRead = modelSupportsVideoRead(model);
 	const normalized = normalizeResponsesToolCallId(toolResult.toolCallId);
+	if (
+		(toolResult.providerMetadata?.type === "video_metadata" || toolResult.providerMetadata?.type === "video_read") &&
+		!supportsVideoRead
+	) {
+		const summary =
+			typeof toolResult.providerMetadata.output === "string"
+				? toolResult.providerMetadata.output
+				: toolResult.providerMetadata.type === "video_metadata"
+					? (stringifyJson(toolResult.providerMetadata.output) ?? "")
+					: `${toolResult.providerMetadata.output.frames?.length ?? 0} frame(s)${toolResult.providerMetadata.output.audio ? ", with audio" : ""}`;
+		messages.push({
+			type: "message",
+			role: "assistant",
+			content: `[Previous video_read result; call_id=${normalized.callId}]: ${summary}`,
+		} as ResponseInput[number]);
+		return;
+	}
+	if (videoCallIds?.metadata.has(normalized.callId)) {
+		if (strictResponsesPairing && !knownCallIds.has(normalized.callId)) {
+			messages.push({
+				type: "message",
+				role: "assistant",
+				content: `[Orphan video_read metadata result; call_id=${normalized.callId}]`,
+			} as ResponseInput[number]);
+			return;
+		}
+		const metaOutput =
+			toolResult.providerMetadata?.type === "video_metadata"
+				? cloneJsonTree(toolResult.providerMetadata.output)
+				: encodeResponsesToolResultOutput(toolResult, model, supportsImageDetailOriginal).outputText ||
+					"Video metadata unavailable.";
+		messages.push({
+			type: "video_metadata_call_output",
+			execution:
+				toolResult.providerMetadata?.type === "video_metadata" ? toolResult.providerMetadata.execution : "client",
+			call_id: normalized.callId,
+			output: metaOutput,
+		} as ResponseInput[number]);
+		return;
+	}
+	if (videoCallIds?.read.has(normalized.callId)) {
+		if (strictResponsesPairing && !knownCallIds.has(normalized.callId)) {
+			messages.push({
+				type: "message",
+				role: "assistant",
+				content: `[Orphan video_read result; call_id=${normalized.callId}]`,
+			} as ResponseInput[number]);
+			return;
+		}
+		const readOutput =
+			toolResult.providerMetadata?.type === "video_read"
+				? cloneJsonTree(toolResult.providerMetadata.output)
+				: encodeResponsesToolResultOutput(toolResult, model, supportsImageDetailOriginal).outputText ||
+					"Video read unavailable.";
+		messages.push({
+			type: "video_read_call_output",
+			execution:
+				toolResult.providerMetadata?.type === "video_read" ? toolResult.providerMetadata.execution : "client",
+			call_id: normalized.callId,
+			status: "completed",
+			output: readOutput,
+		} as ResponseInput[number]);
+		return;
+	}
+	const { output, outputText } = encodeResponsesToolResultOutput(
+		toolResult,
+		model,
+		supportsImageDetailOriginal,
+		hoistedUserMedia,
+	);
 	if (toolResult.providerMetadata?.type === "computer" && model.supportsComputerUse !== true) {
 		messages.push({
 			type: "message",
@@ -3134,6 +3541,80 @@ export function computerCallStreamingBlock(item: ResponseComputerToolCall): Resp
 		name: "computer",
 		arguments: {},
 		providerMetadata: computerCallMetadata(item),
+		[kStreamingPartialJson]: "",
+	};
+}
+
+/** Build the tool-call arguments exposed to `video_read` for a `video_metadata_call`. */
+export function videoMetadataToolArgs(item: ResponseVideoMetadataCall): Record<string, unknown> {
+	return {
+		action: "metadata",
+		...(item.video_id ? { video_id: item.video_id } : {}),
+		...(item.file_id ? { file_id: item.file_id } : {}),
+	};
+}
+
+/** Build the tool-call arguments exposed to `video_read` for a `video_read_call`. */
+export function videoReadToolArgs(item: ResponseVideoReadCall): Record<string, unknown> {
+	return {
+		action: "read",
+		...(item.video_id ? { video_id: item.video_id } : {}),
+		...(item.file_id ? { file_id: item.file_id } : {}),
+		...(item.start_seconds !== undefined ? { start_seconds: item.start_seconds } : {}),
+		...(item.end_seconds !== undefined ? { end_seconds: item.end_seconds } : {}),
+		...(item.modalities !== undefined ? { modalities: [...item.modalities] } : {}),
+		...(item.frames !== undefined ? { frames: cloneJsonTree(item.frames) } : {}),
+		...(item.compression !== undefined ? { compression: item.compression } : {}),
+	};
+}
+
+/** Build replay metadata for a Responses `video_metadata_call` item. */
+export function videoMetadataCallMetadata(item: ResponseVideoMetadataCall): VideoMetadataToolCallMetadata {
+	return {
+		type: "video_metadata",
+		providerItemId: item.id,
+		execution: item.execution ?? (item.file_id ? "server" : "client"),
+		...(typeof item.video_id === "string" ? { videoId: item.video_id } : {}),
+		...(typeof item.file_id === "string" ? { fileId: item.file_id } : {}),
+	};
+}
+
+/** Build replay metadata for a Responses `video_read_call` item. */
+export function videoReadCallMetadata(item: ResponseVideoReadCall): VideoReadToolCallMetadata {
+	return {
+		type: "video_read",
+		providerItemId: item.id,
+		execution: item.execution ?? (item.file_id ? "server" : "client"),
+		...(typeof item.video_id === "string" ? { videoId: item.video_id } : {}),
+		...(typeof item.file_id === "string" ? { fileId: item.file_id } : {}),
+		startSeconds: item.start_seconds ?? 0,
+		endSeconds: item.end_seconds ?? 0,
+		modalities: item.modalities ? [...item.modalities] : [],
+		...(item.frames !== undefined ? { frames: cloneJsonTree(item.frames) as VideoReadFrameOptions | null } : {}),
+		...(item.compression !== undefined ? { compression: item.compression } : {}),
+	};
+}
+
+/** The streaming block a Responses `video_metadata_call` item opens. */
+export function videoMetadataCallStreamingBlock(item: ResponseVideoMetadataCall): ResponsesToolCallBlock {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name: "video_read",
+		arguments: videoMetadataToolArgs(item),
+		providerMetadata: videoMetadataCallMetadata(item),
+		[kStreamingPartialJson]: "",
+	};
+}
+
+/** The streaming block a Responses `video_read_call` item opens. */
+export function videoReadCallStreamingBlock(item: ResponseVideoReadCall): ResponsesToolCallBlock {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name: "video_read",
+		arguments: videoReadToolArgs(item),
+		providerMetadata: videoReadCallMetadata(item),
 		[kStreamingPartialJson]: "",
 	};
 }
@@ -3509,22 +3990,38 @@ export function finalizeToolCallArgumentsDone(block: ResponsesToolCallBlock, arg
 	clearStreamingPartialJson(block);
 }
 
+/** The input of a custom tool call as `block`'s tool in `tools` reads it ({@link customToolInput}); raw without a declared format. */
+function customToolBlockInput(
+	tools: readonly Tool[] | undefined,
+	block: ResponsesToolCallBlock,
+	input: string,
+): string {
+	const wireName = block.customWireName ?? block.name;
+	const format = tools?.find(tool => (tool.customWireName ?? tool.name) === wireName)?.customFormat;
+	return format ? customToolInput(format, input) : input;
+}
+
 export function accumulateCustomToolCallInputDelta(
 	block: ResponsesToolCallBlock,
 	delta: string,
 	stream: AssistantMessageEventStream,
 	output: AssistantMessage,
 	contentIndex: number,
+	tools: readonly Tool[] | undefined,
 ): void {
 	delta = optionalResponsesText(delta, "custom tool input delta") ?? "";
 	if (!delta) return;
 	block[kStreamingPartialJson] += delta;
-	block.arguments = { input: block[kStreamingPartialJson] };
+	block.arguments = { input: customToolBlockInput(tools, block, block[kStreamingPartialJson]) };
 	stream.push({ type: "toolcall_delta", contentIndex, delta, partial: output });
 }
 
-export function finalizeCustomToolCallInputDone(block: ResponsesToolCallBlock, input: string): void {
-	block.arguments = { input };
+export function finalizeCustomToolCallInputDone(
+	block: ResponsesToolCallBlock,
+	input: string,
+	tools: readonly Tool[] | undefined,
+): void {
+	block.arguments = { input: customToolBlockInput(tools, block, input) };
 }
 
 /**
@@ -3584,6 +4081,8 @@ export interface ProcessResponsesStreamOptions {
 	 * the map lacks passes through unchanged.
 	 */
 	toolNamesByWire?: ReadonlyMap<string, string>;
+	/** The request's tools: a custom tool call's input is read through its format ({@link customToolInput}). */
+	tools?: readonly Tool[];
 }
 
 export function computerCallMetadata(item: ResponseComputerToolCall): ComputerToolCallMetadata {
@@ -3634,7 +4133,9 @@ export async function processResponsesStream<TApi extends Api>(
 			| ResponseOutputMessage
 			| ResponseFunctionToolCall
 			| ResponseCustomToolCall
-			| ResponseComputerToolCall;
+			| ResponseComputerToolCall
+			| ResponseVideoMetadataCall
+			| ResponseVideoReadCall;
 		block: ThinkingContent | TextContent | StreamingToolCallBlock;
 	}
 
@@ -3903,6 +4404,15 @@ export async function processResponsesStream<TApi extends Api>(
 
 	for await (const event of openaiStream) {
 		const terminalEvent = getOpenAIResponsesTerminalEvent(event);
+		// Cloud can forward a tier on the preamble and omit it on the usage-bearing final event.
+		if (model.provider === "stencil" && !terminalEvent && "response" in event && isRecord(event.response)) {
+			output.serviceTier = recordStencilServedTier(
+				model,
+				output.usage,
+				event.response.service_tier,
+				output.serviceTier,
+			);
+		}
 		if (event.type === "response.created") {
 			output.responseId = event.response.id;
 		} else if (event.type === "response.output_item.added") {
@@ -3940,6 +4450,12 @@ export async function processResponsesStream<TApi extends Api>(
 				);
 			} else if (item.type === "computer_call") {
 				const block: StreamingToolCallBlock = computerCallStreamingBlock(item);
+				openToolCall(block, { item, block }, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_metadata_call") {
+				const block: StreamingToolCallBlock = videoMetadataCallStreamingBlock(item);
+				openToolCall(block, { item, block }, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_read_call") {
+				const block: StreamingToolCallBlock = videoReadCallStreamingBlock(item);
 				openToolCall(block, { item, block }, event.output_index, item.id, item.call_id);
 			} else if (item.type === "custom_tool_call") {
 				const block: StreamingToolCallBlock = customToolCallStreamingBlock(item);
@@ -4044,13 +4560,20 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
-				accumulateCustomToolCallInputDelta(entry.block, event.delta, stream, output, contentIndexOf(entry.block));
+				accumulateCustomToolCallInputDelta(
+					entry.block,
+					event.delta,
+					stream,
+					output,
+					contentIndexOf(entry.block),
+					options?.tools,
+				);
 			}
 		} else if (event.type === "response.custom_tool_call_input.done") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
 			const input = optionalResponsesText(event.input, "custom tool input");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall" && input !== undefined) {
-				finalizeCustomToolCallInputDone(entry.block, input);
+				finalizeCustomToolCallInputDone(entry.block, input, options?.tools);
 				entry.block[kStreamingArgumentsDone] = true;
 			}
 		} else if (event.type === "response.output_item.done") {
@@ -4058,7 +4581,7 @@ export async function processResponsesStream<TApi extends Api>(
 			const entry =
 				item.type === "function_call" || item.type === "custom_tool_call"
 					? lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? item.call_id })
-					: lookupOpenItem({ output_index: event.output_index, item_id: item.id });
+					: lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? undefined });
 			if (item.type === "reasoning") {
 				// Prefer the routed entry; the bare itemId find misroutes when ids are
 				// absent (`undefined === undefined` matches the FIRST thinking block) and
@@ -4148,6 +4671,36 @@ export async function processResponsesStream<TApi extends Api>(
 					block.providerMetadata = toolCall.providerMetadata;
 				}
 				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_metadata_call") {
+				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
+				const toolCall: ToolCall = {
+					type: "toolCall",
+					id: encodeResponsesToolCallId(item.call_id, item.id),
+					name: "video_read",
+					arguments: videoMetadataToolArgs(item),
+					providerMetadata: videoMetadataCallMetadata(item),
+				};
+				if (block) {
+					block.id = toolCall.id;
+					block.arguments = toolCall.arguments;
+					block.providerMetadata = toolCall.providerMetadata;
+				}
+				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+			} else if (item.type === "video_read_call") {
+				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
+				const toolCall: ToolCall = {
+					type: "toolCall",
+					id: encodeResponsesToolCallId(item.call_id, item.id),
+					name: "video_read",
+					arguments: videoReadToolArgs(item),
+					providerMetadata: videoReadCallMetadata(item),
+				};
+				if (block) {
+					block.id = toolCall.id;
+					block.arguments = toolCall.arguments;
+					block.providerMetadata = toolCall.providerMetadata;
+				}
+				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
 			} else if (item.type === "custom_tool_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				// A supplied null/non-string terminal input is malformed; an empty or
@@ -4167,17 +4720,19 @@ export async function processResponsesStream<TApi extends Api>(
 							: streamedInput !== undefined && streamedInput.length > 0
 								? streamedInput
 								: "";
+				const format = options?.tools?.find(tool => (tool.customWireName ?? tool.name) === item.name)?.customFormat;
+				const input = format ? customToolInput(format, rawInput) : rawInput;
 				const toolCall: ToolCall = {
 					type: "toolCall",
 					id: encodeResponsesToolCallId(item.call_id, item.id),
 					name: item.name,
-					arguments: { input: rawInput },
+					arguments: { input },
 					customWireName: item.name,
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
 				if (block) {
 					// Persist the final input on the stored block, mirroring the function_call branch above.
-					block.arguments = { input: rawInput };
+					block.arguments = { input };
 					if (item.namespace) block.namespace = item.namespace;
 				}
 				endToolCall(
@@ -4217,11 +4772,13 @@ export async function processResponsesStream<TApi extends Api>(
 			recordResponsesInputTransformations(output, response?.input_transformations);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
+			const echo = (response as { service_tier?: unknown } | undefined)?.service_tier;
 			output.serviceTier = applyOpenAIResponsesServiceTierCost(
 				model,
 				output.usage,
-				(response as { service_tier?: unknown } | undefined)?.service_tier,
+				echo,
 				options?.requestServiceTier,
+				output.serviceTier,
 			);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 			const nativeError = getNativeFinishReasonError(
@@ -4406,7 +4963,7 @@ export function openAIRawSseObserver(
 				}
 			} catch {}
 		}
-		onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
+		onSseEvent(rawSseEvent(event), model);
 	};
 }
 
@@ -4438,12 +4995,13 @@ type CommonSamplingOptions = Pick<
 export function applyCommonResponsesSamplingParams<P extends CommonResponsesParams>(
 	params: P,
 	options: CommonSamplingOptions | undefined,
-	model: Pick<Model, "provider" | "api" | "id" | "omitMaxOutputTokens" | "maxTokens" | "identity"> & {
-		compat: Pick<
-			ResolvedOpenAISharedCompat,
-			"supportsSamplingParams" | "supportsPenaltyAndStopParams" | "clampOutputToModelMax"
-		>;
-	},
+	model: CatalogPolicyInputs &
+		Pick<Model, "omitMaxOutputTokens" | "maxTokens" | "identity"> & {
+			compat: Pick<
+				ResolvedOpenAISharedCompat,
+				"supportsSamplingParams" | "samplingParameters" | "supportsPenaltyAndStopParams" | "clampOutputToModelMax"
+			>;
+		},
 ): void {
 	if (options?.maxTokens && !model.omitMaxOutputTokens) {
 		params.max_output_tokens = Math.min(
@@ -4455,9 +5013,13 @@ export function applyCommonResponsesSamplingParams<P extends CommonResponsesPara
 	// OpenAI proprietary reasoning models (o-series, gpt-5+) reject explicit
 	// sampling params with a 400 on every serving host (#5606).
 	if (model.compat.supportsSamplingParams) {
-		if (options?.temperature !== undefined) params.temperature = options.temperature;
-		if (options?.topP !== undefined) params.top_p = options.topP;
-		if (options?.topK !== undefined) params.top_k = options.topK;
+		if (options?.temperature !== undefined || options?.topP !== undefined || options?.topK !== undefined) {
+			const allowed = resolveOpenAISamplingParameters(model, model.compat.samplingParameters);
+			if (options.temperature !== undefined && allowed.includes("temperature"))
+				params.temperature = options.temperature;
+			if (options.topP !== undefined && allowed.includes("top_p")) params.top_p = options.topP;
+			if (options.topK !== undefined && allowed.includes("top_k")) params.top_k = options.topK;
+		}
 		if (options?.minP !== undefined) params.min_p = options.minP;
 		if (model.compat.supportsPenaltyAndStopParams) {
 			if (options?.presencePenalty !== undefined) params.presence_penalty = options.presencePenalty;
@@ -4469,7 +5031,7 @@ export function applyCommonResponsesSamplingParams<P extends CommonResponsesPara
 
 type ReasoningOptions = {
 	reasoning?: string;
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	disableReasoning?: boolean;
 	toolChoice?: unknown;
 };
@@ -4481,8 +5043,8 @@ type ReasoningOptions = {
  */
 export function resolveReasoningSummaryOption(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
-	options: { reasoning?: string; reasoningSummary?: "auto" | "detailed" | "concise" | null } | undefined,
-): "auto" | "detailed" | "concise" | null | undefined {
+	options: { reasoning?: string; reasoningSummary?: ReasoningSummary | null } | undefined,
+): ReasoningSummary | null | undefined {
 	if (model.compat.supportsReasoningSummary) {
 		if (options?.reasoningSummary !== undefined) return options.reasoningSummary;
 		return options?.reasoning === undefined ? undefined : model.compat.reasoningSummaryDefault;
@@ -4491,7 +5053,7 @@ export function resolveReasoningSummaryOption(
 }
 
 export interface ApplyResponsesCompatPolicyOptions {
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	mapEffort?: (effort: string) => string;
 	/**
 	 * Suppress native reasoning by sending `reasoning.effort: "none"` — the only
@@ -4538,27 +5100,18 @@ export function applyResponsesCompatPolicy<P extends ResponseCreateParamsStreami
 		return;
 	}
 
-	if (reasoning.requestedEffort !== undefined || options?.reasoningSummary !== undefined) {
-		if (reasoning.omitReasoningEffort) {
-			if (options?.reasoningSummary !== undefined && options.reasoningSummary !== null) {
-				type ReasoningParam = NonNullable<ResponseCreateParamsStreaming["reasoning"]>;
-				params.reasoning = { summary: options.reasoningSummary || "auto" } as P["reasoning"] & ReasoningParam;
-			}
-			return;
-		}
-
-		const requested = reasoning.requestedEffort ?? "medium";
-		const wireEffort = reasoning.wireEffort ?? options?.mapEffort?.(requested) ?? requested;
-		type ReasoningParam = NonNullable<ResponseCreateParamsStreaming["reasoning"]>;
-		const reasoningParams: ReasoningParam = {
-			effort: wireEffort as ReasoningParam["effort"],
-		};
-		if (options?.reasoningSummary !== null) {
-			reasoningParams.summary = options?.reasoningSummary || "auto";
-		}
-		params.reasoning = reasoningParams as P["reasoning"];
+	type ReasoningParam = NonNullable<ResponseCreateParamsStreaming["reasoning"]>;
+	const summary = options?.reasoningSummary;
+	const requested = reasoning.requestedEffort;
+	if (requested === undefined || reasoning.omitReasoningEffort) {
+		// No effort on the wire: a summary level goes alone so the host keeps its default effort.
+		if (summary) params.reasoning = { summary } as P["reasoning"] & ReasoningParam;
 		return;
 	}
+	const wireEffort = reasoning.wireEffort ?? options?.mapEffort?.(requested) ?? requested;
+	const reasoningParams: ReasoningParam = { effort: wireEffort as ReasoningParam["effort"] };
+	if (summary !== null) reasoningParams.summary = summary ?? "auto";
+	params.reasoning = reasoningParams as P["reasoning"];
 }
 
 /**
@@ -4600,9 +5153,11 @@ export function populateResponsesUsageFromResponse(
 				input_tokens_details?: {
 					cached_tokens?: number | null;
 					cache_write_tokens?: number | null;
+					cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 					orchestration_input_tokens?: number | null;
 					orchestration_input_cached_tokens?: number | null;
 				} | null;
+				cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 				output_tokens_details?: {
 					reasoning_tokens?: number | null;
 					orchestration_output_tokens?: number | null;
@@ -4636,7 +5191,10 @@ export function populateResponsesUsageFromResponse(
 		outputTokens: Math.max(0, reportedOutputTokens - (primaryIncludesOrchestration ? orchestrationOutputTokens : 0)),
 		cachedTokens: Math.max(0, reportedCachedTokens - (primaryIncludesOrchestration ? orchestrationInputCached : 0)),
 		reasoningTokens: outputDetails?.reasoning_tokens ?? 0,
-		cacheWriteOpenRouter: details?.cache_write_tokens ?? undefined,
+		cacheWriteOpenRouter: responsesCacheWriteTokens(
+			details?.cache_write_tokens,
+			details?.cache_write_tokens_details ?? usage.cache_write_tokens_details,
+		),
 		cacheWriteDeepSeek: usage.prompt_cache_miss_tokens ?? undefined,
 		hasDeepSeekCacheHitAndMiss:
 			usage.prompt_cache_hit_tokens !== undefined && usage.prompt_cache_miss_tokens !== undefined,
@@ -4787,14 +5345,15 @@ export function isOpenAIResponsesStalePreviousResponseError(error: unknown): boo
  * The server refused a replayed `encrypted_content` blob it no longer honors:
  * issued under another key or credential (Meta: "reasoning `encrypted_content`
  * was not issued to this caller", also behind gateways that prefix their own
- * wording), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
+ * wording, and Bedrock with "encrypted reasoning was created for a different
+ * account or provider"), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
  * Resending the same history fails the same way; one without the blobs does not.
  */
 export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown): boolean {
 	if (!error || typeof error !== "object") return false;
 	if ("code" in error && error.code === "invalid_encrypted_content") return true;
 	if (!("message" in error) || typeof error.message !== "string") return false;
-	return /encrypted[ _]content\b.*?\b(?:was not issued to this caller|has expired|could not be verified)/i.test(
+	return /encrypted[ _](?:content|reasoning)\b.*?\b(?:was not issued to this caller|has expired|could not be verified|was created for a different account or provider)/i.test(
 		error.message,
 	);
 }

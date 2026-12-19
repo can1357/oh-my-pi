@@ -7,7 +7,11 @@ import {
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	getSupportedStandardEfforts,
+	mapEffortToAnthropicAdaptiveEffort,
+	minimumSupportedEffort,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -21,15 +25,18 @@ import {
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
 	readSseEvents,
+	type ServerSentEvent,
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { waitForRetry } from "../utils/retry-wait";
+import { reportProviderLatch } from "../utils/provider-latch";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { anthropicSendsFastMode } from "../types";
 import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
@@ -48,7 +55,6 @@ import type {
 	Context,
 	DeveloperMessage,
 	FetchImpl,
-	ImageContent,
 	Message,
 	Model,
 	ProviderInputTransformation,
@@ -56,6 +62,7 @@ import type {
 	ProviderSessionState,
 	RawSseEvent,
 	RedactedThinkingContent,
+	RefusalTimeline,
 	ServiceTier,
 	SimpleStreamOptions,
 	StopReason,
@@ -67,12 +74,14 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 	Usage,
+	UserContentBlock,
 } from "../types";
 import {
 	getHeaderCaseInsensitive,
 	isRecord,
 	normalizeSystemPrompts,
 	normalizeToolCallId,
+	resolveCacheAffinitySessionId,
 	resolveCacheRetention,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
@@ -91,7 +100,11 @@ import {
 } from "../utils/block-symbols";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
+import {
+	appendRawHttpRequestDumpForRefusal,
+	finalizeErrorMessage,
+	type RawHttpRequestDump,
+} from "../utils/http-inspector";
 import {
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
@@ -133,12 +146,17 @@ import {
 	type MessageParam,
 	type OutputConfig,
 	parseAnthropicInputTransformations,
+	type AnthropicStreamEvent,
+	type RawMessagePingEvent,
 	type RawMessageStreamEvent,
 	THINKING_BINDING_CONTROLS_BETA,
+	THINKING_DISPLAY_UPDATES_BETA,
+	type ThinkingDisplay,
 	type TextBlockParam,
 	type ThinkingConfigParam,
 } from "./anthropic-wire";
 import {
+	claudeBillingHeaderPrefix,
 	claudeCodeSystemInstruction,
 	adoptRequiredClaudeCodeVersion,
 	claudeToolPrefix,
@@ -157,8 +175,10 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
+import { applyStencilSpeedHeader, recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { applyFinalizeResult } from "./assistant-stream";
 import {
 	injectedClientBaseUrl,
 	resolvesToOfficialAnthropicEndpoint,
@@ -186,6 +206,7 @@ import {
 	midConversationToolChangesBeta,
 	midConversationOutputConfigBeta,
 	contextManagementBeta,
+	cacheDiagnosisBeta,
 	structuredOutputsBeta,
 	fallbackCreditBeta,
 	promptCachingScopeBeta,
@@ -202,7 +223,25 @@ import {
 	mergeHeaders,
 	normalizeExtraBetas,
 	messageThreadsBeta,
+	advancedToolUseBeta,
+	cacheTouchBetas,
+	rejectedAnthropicBetas,
 } from "./anthropic-headers";
+import {
+	CACHE_KEEPALIVE_HEADER,
+	CACHE_TOUCH_PATH,
+	armClaudeCacheKeepalive,
+	isClaudeCacheKeepaliveAvailable,
+	settleClaudeCacheKeepalive,
+	stopClaudeCacheKeepalive,
+} from "./anthropic-cache-keepalive";
+import { AnthropicRefusalCapture } from "./anthropic-refusal-timeline";
+import {
+	type ClaudeCodeTurn,
+	claudeCodeBillingFields,
+	claudeCodeDiagnostics,
+	resolveClaudeCodeTurn,
+} from "./claude-code-turn";
 import {
 	type AnthropicThreadChains,
 	AnthropicThreadTurn,
@@ -234,29 +273,28 @@ export { resolvesToOfficialAnthropicEndpoint, supportsAnthropicCompaction, suppo
 const FALLBACK_CREDIT_TTL_MS = 5 * 60 * 1000;
 
 /** Betas that govern breakpoint `ttl`/`scope`: a body without them advertises neither. */
-const promptCacheBetas: Record<string, true> = {
-	[extendedCacheTtlBeta]: true,
-	[promptCachingScopeBeta]: true,
-};
+const promptCacheBetas: ReadonlySet<string> = new Set([extendedCacheTtlBeta, promptCachingScopeBeta]);
 
 /** Betas gating the pre-release fields the `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` kill switch removes. */
-const killSwitchBetas: Record<string, true> = {
-	[THINKING_BINDING_CONTROLS_BETA]: true,
-	[contextManagementBeta]: true,
-	[COMPACTION_BETA]: true,
-	[LEGACY_COMPACTION_BETA]: true,
-	[structuredOutputsBeta]: true,
-	[taskBudgetBeta]: true,
-	[midConversationToolChangesBeta]: true,
-};
+const killSwitchBetas: ReadonlySet<string> = new Set([
+	THINKING_BINDING_CONTROLS_BETA,
+	contextManagementBeta,
+	COMPACTION_BETA,
+	LEGACY_COMPACTION_BETA,
+	structuredOutputsBeta,
+	taskBudgetBeta,
+	midConversationToolChangesBeta,
+]);
+
+const nativeSpeedBetas = new Set([fastModeBeta]);
 
 /** Remove the `dropped` betas from every `anthropic-beta` entry (any casing); the input when unchanged. */
-function stripHeaderBetas(headers: Record<string, string>, dropped: Record<string, true>): Record<string, string> {
+function stripHeaderBetas(headers: Record<string, string>, dropped: ReadonlySet<string>): Record<string, string> {
 	let stripped: Record<string, string> | undefined;
 	for (const key in headers) {
 		if (key.toLowerCase() !== "anthropic-beta") continue;
 		const betas = normalizeExtraBetas(headers[key]);
-		const kept = betas.filter(beta => dropped[beta] !== true);
+		const kept = betas.filter(beta => !dropped.has(beta));
 		if (kept.length === betas.length) continue;
 		stripped ??= { ...headers };
 		if (kept.length === 0) delete stripped[key];
@@ -316,6 +354,13 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	reportedPrefixDroppedThinking: Set<string>;
 	/** Account-scoped message-thread chains per routing session. */
 	threads: AnthropicThreadChains;
+	/** `anthropic-beta` values the endpoint refused for this credential: withheld from every request. */
+	rejectedBetas: Set<string>;
+	/**
+	 * Whether a request crossed the many-image threshold: the tighter cap then stays for the session so
+	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
+	 */
+	manyImageCapEngaged: boolean;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -324,14 +369,19 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		prefixDroppedThinkingBlocks: new Set(),
 		reportedPrefixDroppedThinking: new Set(),
 		threads: new Map(),
+		rejectedBetas: new Set(),
+		manyImageCapEngaged: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
+			stopClaudeCacheKeepalive(sessionId);
 		},
 		close: () => {
 			for (const flag of LEARNED_FLAGS) state[flag] = false;
 			state.prefixDroppedThinkingBlocks.clear();
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
+			state.rejectedBetas.clear();
+			state.manyImageCapEngaged = false;
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -394,6 +444,8 @@ function getAnthropicProviderSessionState(
 		existing.cacheControlUnsupported ??= false;
 		existing.cacheControlOptionsUnsupported ??= false;
 		existing.threads ??= new Map();
+		existing.rejectedBetas ??= new Set();
+		existing.manyImageCapEngaged ??= false;
 	} else {
 		store.set(key, state);
 	}
@@ -424,16 +476,15 @@ function getCacheControl(
 // in the leaf module so registry/usage consumers avoid an init cycle.
 export * from "./claude-code-fingerprint";
 
-const CLAUDE_BILLING_HEADER_PREFIX = "x-anthropic-billing-header:";
-
-function createClaudeBillingHeader(firstUserMessageText: string): string {
+function createClaudeBillingHeader(firstUserMessageText: string, turn: ClaudeCodeTurn | undefined): string {
 	// Fingerprint: SHA256(salt + msg[4] + msg[7] + msg[20] + version)[:3], as CC's
 	// computeFingerprint, seeded from the first conversational wire user turn.
 	const k = [4, 7, 20].map(i => firstUserMessageText[i] ?? "0").join("");
 	const version = getClaudeCodeVersion();
 	const versionSuffix = Bun.SHA256.hash(`59cf53e54c78${k}${version}`, "hex").slice(0, 3);
 	// The cch placeholder is replaced with the real attestation hash by wrapFetchForCch.
-	return `${CLAUDE_BILLING_HEADER_PREFIX} cc_version=${version}.${versionSuffix}; cc_entrypoint=cli; ${CCH_PLACEHOLDER_STR};`;
+	const turnFields = turn ? claudeCodeBillingFields(turn) : "";
+	return `${claudeBillingHeaderPrefix} cc_version=${version}.${versionSuffix}; cc_entrypoint=cli; ${CCH_PLACEHOLDER_STR};${turnFields}`;
 }
 
 // cch attestation: XXHash64(body_with_placeholder, seed) low-20-bits, 5 hex chars.
@@ -442,7 +493,7 @@ const CCH_PLACEHOLDER_STR = "cch=00000";
 const cchEncoder = new TextEncoder();
 const CCH_PLACEHOLDER = cchEncoder.encode(CCH_PLACEHOLDER_STR);
 // Exact JSON prefix of the billing block at system[0]; user content (in `messages`, system[2]) cannot match.
-const BILLING_SYSTEM_MARKER = cchEncoder.encode(`"system":[{"type":"text","text":"${CLAUDE_BILLING_HEADER_PREFIX}`);
+const BILLING_SYSTEM_MARKER = cchEncoder.encode(`"system":[{"type":"text","text":"${claudeBillingHeaderPrefix}`);
 const CCH_BILLING_SEARCH_WINDOW = 150;
 
 function patchCch(body: Uint8Array): "patched" | "no-billing-header" | "unanchored" {
@@ -530,14 +581,14 @@ type AnthropicToolResultContent = string | AnthropicTextOrImageBlock[];
  * the attaching turn (`rejectUnsupportedMedia`); older turns keep their stub.
  */
 function convertContentBlocks(
-	content: (TextContent | ImageContent)[],
+	content: ReadonlyArray<UserContentBlock>,
 	options: { supportsImages: boolean; rejectUnsupportedMedia?: boolean },
 ): AnthropicToolResultContent {
 	const { supportsImages, rejectUnsupportedMedia = false } = options;
 	const blocks: AnthropicTextOrImageBlock[] = [];
 	let sawText = false;
 	let sawImage = false;
-	for (const block of content) {
+	for (const block of flattenFallbackMediaBlocks(content)) {
 		if (block.type === "text") {
 			const text = block.text.toWellFormed();
 			if (text.trim().length === 0) continue;
@@ -581,8 +632,6 @@ function convertContentBlocks(
 }
 
 export type AnthropicEffort = AnthropicOutputEffort | "adaptive";
-export type AnthropicThinkingDisplay = "summarized" | "omitted";
-
 export interface AnthropicOptions extends StreamOptions {
 	/** Enable extended thinking: adaptive where supported, budget-based (`thinkingBudgetTokens`) otherwise. */
 	thinkingEnabled?: boolean;
@@ -594,8 +643,12 @@ export interface AnthropicOptions extends StreamOptions {
 	effort?: AnthropicEffort;
 	/** Reasoning level fallback, converted to adaptive effort when `effort` is not given. */
 	reasoning?: SimpleStreamOptions["reasoning"];
-	/** How thinking content is returned where the transport supports a display option (default "summarized"). */
-	thinkingDisplay?: AnthropicThinkingDisplay;
+	/**
+	 * How thinking content is returned where the transport supports a display option
+	 * (default "summarized"). `"updates"` falls back to `"summarized"` on models
+	 * without progress updates (`compat.supportsThinkingDisplayUpdates`).
+	 */
+	thinkingDisplay?: ThinkingDisplay;
 	interleavedThinking?: boolean;
 	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
 	betas?: string[] | string;
@@ -603,8 +656,6 @@ export interface AnthropicOptions extends StreamOptions {
 	serviceTier?: ServiceTier;
 	/** Force OAuth bearer auth mode for proxy tokens that don't match Anthropic token prefixes. */
 	isOAuth?: boolean;
-	/** Send no Claude Code app headers on an API-key request (adapters presenting another client's identity). */
-	omitClaudeCodeAppHeaders?: boolean;
 	/** Pre-built, structurally compatible Messages client (e.g. `AnthropicVertex`); skips client construction. */
 	client?: AnthropicMessagesClientLike;
 	/** Opt-in server-side fallback chain: sent with its beta; enables served-model promotion and per-attempt pricing. */
@@ -614,27 +665,34 @@ export interface AnthropicOptions extends StreamOptions {
 export type AnthropicClientOptionsArgs = {
 	model: Model<"anthropic-messages">;
 	apiKey: string;
+	serviceTier?: ServiceTier;
 	extraBetas?: string[];
 	stream?: boolean;
 	interleavedThinking?: boolean;
 	headers?: Record<string, string>;
 	dynamicHeaders?: Record<string, string>;
 	isOAuth?: boolean;
-	/** See {@link AnthropicOptions.omitClaudeCodeAppHeaders}. */
-	omitClaudeCodeAppHeaders?: boolean;
 	hasTools?: boolean;
 	/** Whether a tool in ANTHROPIC_BUFFERED_INPUT_TOOLS is present; suppresses the request-wide fine-grained streaming beta. */
 	hasBufferedInputTools?: boolean;
 	thinkingEnabled?: boolean;
-	thinkingDisplay?: AnthropicThinkingDisplay;
+	thinkingDisplay?: ThinkingDisplay;
 	disableStrictTools?: boolean;
 	/** Withhold the prompt-cache betas: the body carries no breakpoint, or none with `ttl`/`scope`. */
 	dropPromptCacheBetas?: boolean;
+	/** A prompt-cache breakpoint carries `ttl: "1h"`. */
+	extendedCacheTtl?: boolean;
+	/** Claude Code request attribution for the OAuth profile's headers. */
+	claudeCodeTurn?: ClaudeCodeTurn;
+	/** Betas the endpoint refused (see {@link rejectedAnthropicBetas}): stripped from every `anthropic-beta` header. */
+	rejectedBetas?: ReadonlySet<string>;
+	/** The request advertises the cache-keepalive beta (OAuth profile). */
+	cacheKeepalive?: boolean;
 	fetch?: FetchImpl;
 	maxRetryDelayMs?: number;
 	sessionId?: string;
-	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
-	parentSessionId?: string;
+	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
+	affinitySessionId?: string;
 	/** Working-identity cache key for this credential+host; undefined off the Copilot path. */
 	copilotCacheKey?: string;
 	/** Cached value the headers were built from (`null`: cache empty); `undefined` rereads it at dispatch. */
@@ -672,8 +730,6 @@ const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"content_block_stop",
 ]);
 
-type RawMessagePingEvent = { type: "ping" };
-type AnthropicStreamEvent = RawMessageStreamEvent | RawMessagePingEvent;
 const ANTHROPIC_PING_EVENT: RawMessagePingEvent = { type: "ping" };
 
 /** A content delta that carries no bytes: a stalled relay can repeat these forever, so they are not stream progress. */
@@ -716,7 +772,9 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 		? errorType
 			? `Anthropic stream error (${errorType}): ${message}`
 			: `Anthropic stream error: ${message}`
-		: data;
+		: data.trim()
+			? data
+			: "Anthropic stream error frame without a payload";
 	const httpStatus =
 		errorType !== undefined && Object.hasOwn(ANTHROPIC_STREAM_ERROR_STATUS, errorType)
 			? ANTHROPIC_STREAM_ERROR_STATUS[errorType]
@@ -737,8 +795,10 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 /** Anthropic SSE events of a raw Response, pings kept for liveness; malformed envelopes are logged and skipped. */
 async function* iterateAnthropicEvents(
 	response: Response,
+	requestId: string | null,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
+	capture?: AnthropicRefusalCapture,
 ): AsyncGenerator<AnthropicStreamEvent> {
 	if (!response.body) {
 		throw new AIError.AnthropicStreamEnvelopeError("Attempted to iterate over an Anthropic response with no body");
@@ -748,8 +808,19 @@ async function* iterateAnthropicEvents(
 	// A `message_delta` with `stop_reason` already ends generation (some gateways
 	// omit `message_stop`), so a later `error` frame is not a truncation.
 	let sawTerminalDelta = false;
-	for await (const sse of readSseEvents(response.body, signal, onSseEvent ? { captureRaw: true } : undefined)) {
-		notifyRawSseEvent(onSseEvent, sse);
+	const sseOptions =
+		onSseEvent || capture
+			? {
+					captureRaw: !!onSseEvent,
+					onComment: (comment: ServerSentEvent) => {
+						capture?.receive("comment");
+						notifyRawSseEvent(onSseEvent, comment, requestId);
+					},
+				}
+			: undefined;
+	for await (const sse of readSseEvents(response.body, signal, sseOptions)) {
+		const row = capture?.receive(sse.event);
+		notifyRawSseEvent(onSseEvent, sse, requestId);
 		if (sse.event === "error") {
 			throw createAnthropicSseStreamError(sse.data, sawMessageStart && !sawMessageEnd && !sawTerminalDelta);
 		}
@@ -760,6 +831,7 @@ async function* iterateAnthropicEvents(
 		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) continue;
 		try {
 			const event = JSON.parse(sse.data) as RawMessageStreamEvent;
+			if (row) capture?.decoded(row, event);
 			if (event.type !== sse.event) {
 				reportAnthropicEnvelopeAnomaly(`event type ${event.type} does not match SSE event ${sse.event}`);
 			}
@@ -830,12 +902,19 @@ function sumUsageTokens(usage: Usage): void {
 	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
+/** Anthropic's spend/processing `service_tier` is not its speed. Only usage.speed attests Fast. */
+function recordAnthropicSpeed(output: AssistantMessage, model: Model<Api>, usage: AnthropicWireUsage): void {
+	if (model.provider !== "stencil" || (usage.speed !== "fast" && usage.speed !== "standard")) return;
+	output.serviceTier = recordStencilServedTier(model, output.usage, usage.speed === "fast" ? "priority" : "default");
+}
+
 /** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
 function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
 	if (!isRecord(body) || !isRecord(body.usage)) {
 		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
 	}
 	const usage = body.usage as AnthropicWireUsage;
+	recordAnthropicSpeed(output, model, usage);
 	applyAnthropicUsageExtras(output.usage, usage);
 	setAnthropicUsageCounts(output.usage, usage);
 	sumUsageTokens(output.usage);
@@ -847,38 +926,62 @@ type AnthropicStreamResponse = {
 	events: AsyncIterable<AnthropicStreamEvent>;
 	response: Response;
 	requestId: string | null;
-	recordsRawSseEvents: boolean;
+	capture?: AnthropicRefusalCapture;
 };
 
 async function getAnthropicStreamResponse(
 	request: unknown,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
+	clientStart?: number,
+	fetchStarts?: WeakMap<Response, number>,
 ): Promise<AnthropicStreamResponse> {
 	if (hasAnthropicRawResponseRequest(request)) {
 		const response = await request.asResponse();
+		const requestId = response.headers.get("request-id") ?? response.headers.get("x-request-id");
+		const capture =
+			clientStart === undefined
+				? undefined
+				: new AnthropicRefusalCapture("sse", clientStart, fetchStarts?.get(response));
 		return {
-			events: iterateAnthropicEvents(response, signal, onSseEvent),
+			events: iterateAnthropicEvents(response, requestId, signal, onSseEvent, capture),
 			response,
-			requestId: response.headers.get("request-id"),
-			recordsRawSseEvents: true,
+			requestId,
+			capture,
 		};
 	}
 	if (hasAnthropicWithResponseRequest<AsyncIterable<AnthropicStreamEvent>>(request)) {
 		const { data, response, request_id } = await request.withResponse();
-		return { events: data, response, requestId: request_id, recordsRawSseEvents: false };
+		const requestId = response.headers.get("request-id") ?? request_id ?? response.headers.get("x-request-id");
+		const capture =
+			clientStart === undefined
+				? undefined
+				: new AnthropicRefusalCapture("sdk", clientStart, fetchStarts?.get(response));
+		// Observe the decoded transport here, before resumption rewrites or drops protocol events.
+		const events = onSseEvent || capture ? observeDecodedAnthropicEvents(data, requestId, onSseEvent, capture) : data;
+		return { events, response, requestId, capture };
 	}
 	throw new AIError.AnthropicStreamEnvelopeError("Anthropic SDK request did not expose a stream response");
 }
 
 async function* observeDecodedAnthropicEvents(
 	events: AsyncIterable<AnthropicStreamEvent>,
-	observer: (event: RawSseEvent) => void,
+	requestId: string | null,
+	observer?: (event: RawSseEvent) => void,
+	capture?: AnthropicRefusalCapture,
 ): AsyncGenerator<AnthropicStreamEvent> {
 	for await (const event of events) {
-		const data = JSON.stringify(event);
-		// Reconstructed from decoded transport events; not literal wire bytes.
-		notifyRawSseEvent(observer, { event: event.type, data, raw: [`event: ${event.type}`, `data: ${data}`] });
+		const row = capture?.receive(event.type);
+		if (row) capture?.decoded(row, event);
+		if (observer) {
+			const data = JSON.stringify(event);
+			// Only the explicitly raw observer gets reconstructed lines; they are not literal wire bytes.
+			notifyRawSseEvent(
+				observer,
+				{ event: event.type, data, raw: [`event: ${event.type}`, `data: ${data}`] },
+				requestId,
+			);
+		}
 		yield event;
 	}
 }
@@ -973,10 +1076,12 @@ function createEmptyUsage(premiumRequests?: number): Usage {
 export type AnthropicUsageLike = {
 	cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null;
 	server_tool_use?: { web_search_requests?: number | null; web_fetch_requests?: number | null } | null;
+	output_tokens_details?: { thinking_tokens?: number | null; reasoning_tokens?: number | null } | null;
 };
 
 /**
- * Capture Anthropic's cache-creation TTL breakdown and server-tool-use counters;
+ * Capture Anthropic's cache-creation TTL breakdown, server-tool-use counters,
+ * and compatible endpoints' output thinking-token details (e.g. MiniMax);
  * explicit zero-valued objects clear extras from earlier stream snapshots.
  */
 export function applyAnthropicUsageExtras(usage: Usage, source: AnthropicUsageLike): void {
@@ -1001,6 +1106,13 @@ export function applyAnthropicUsageExtras(usage: Usage, source: AnthropicUsageLi
 			usage.server = { ...(webSearch > 0 ? { webSearch } : {}), ...(webFetch > 0 ? { webFetch } : {}) };
 		} else {
 			delete usage.server;
+		}
+	}
+	const outputDetails = source.output_tokens_details;
+	if (outputDetails != null) {
+		const thinkingTokens = outputDetails.thinking_tokens ?? outputDetails.reasoning_tokens;
+		if (typeof thinkingTokens === "number" && Number.isFinite(thinkingTokens) && thinkingTokens >= 0) {
+			usage.reasoningTokens = thinkingTokens;
 		}
 	}
 }
@@ -1398,6 +1510,7 @@ const streamAnthropicOnce = (
 			timestamp: Date.now(),
 		};
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let pendingRefusal: { error: AIError.ProviderResponseError; timeline: RefusalTimeline } | undefined;
 		let transportPayload: unknown;
 		let activeAbortTracker = createAbortSourceTracker(options?.signal);
 
@@ -1547,24 +1660,45 @@ const streamAnthropicOnce = (
 			}
 			const targetModelId = options?.requestModelId ?? model.requestModelId ?? model.id;
 
+			// Identity/encoding negotiation can issue another physical fetch within one Messages call.
+			// Key the clock by the returned Response, not by the most recent request on the client.
+			const fetchStarts =
+				options?.dumpRefusals && !options.client && !transport ? new WeakMap<Response, number>() : undefined;
+			const fetchImpl: FetchImpl | undefined = fetchStarts
+				? async (input, init) => {
+						const start = performance.now();
+						const response = await (options?.fetch ?? fetch)(input, init);
+						fetchStarts.set(response, start);
+						return response;
+					}
+				: options?.fetch;
 			let clientArgs: AnthropicClientOptionsArgs | undefined;
 			// The Claude Code version the current client sent, so a
 			// `claude_code_version_too_old` rejection is judged against it.
 			let sentClaudeCodeVersion = getClaudeCodeVersion();
 			let requestExtraBetas: readonly string[] = [];
 			let clientDefaultHeaders: Record<string, string> | undefined;
+			// Claude Code attribution of this request; OAuth clients only.
+			let claudeCodeTurn: ClaudeCodeTurn | undefined;
+			// Betas the endpoint named as unexpected; the session keeps them withheld.
+			const rejectedBetas = providerSessionState?.rejectedBetas ?? new Set<string>();
+			// The request advertised the cache-keepalive beta.
+			let cacheKeepalive = false;
 			// Rebuilt when a retry changes the advertised beta set.
 			const resolveClient = (): { client: AnthropicMessagesClientLike; isOAuthToken: boolean } => {
 				if (options?.client && !transport) return { client: options.client, isOAuthToken: false };
 				let extraBetas = normalizeExtraBetas(options?.betas);
 				if (dropCacheControl || dropCacheControlOptions) {
-					extraBetas = extraBetas.filter(beta => promptCacheBetas[beta] !== true);
+					extraBetas = extraBetas.filter(beta => !promptCacheBetas.has(beta));
 				}
 				const add = (beta: string): void => {
 					if (!extraBetas.includes(beta)) extraBetas.push(beta);
 				};
+				const isOAuth = options?.isOAuth ?? isAnthropicOAuthToken(apiKey);
 				// A session that learned the endpoint rejects fast mode drops `speed` and its beta.
-				if (wantsAnthropicFastMode(model, options) && !dropFastMode) add(fastModeBeta);
+				if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier) && !dropFastMode) {
+					add(fastModeBeta);
+				}
 				if (options?.taskBudget) add(taskBudgetBeta);
 				// Effort pins on thinking-off/forced-tool turns need the beta too (#6589); never on
 				// Vertex rawPredict, whose betas live in the body (#5614).
@@ -1573,16 +1707,16 @@ const streamAnthropicOnce = (
 					isAdaptiveOnlyThinking(model) &&
 					(options?.thinkingEnabled === false ||
 						(model.compat.supportsForcedToolChoice && isForcedToolChoice(options?.toolChoice)));
-				// A resolved `effortBeta` (Factory Droid routes) replaces the heuristic.
 				const emitsEffortBeta =
-					model.compat.effortBeta !== undefined
-						? model.compat.effortBeta && options?.effort !== undefined
-						: model.reasoning &&
-							model.compat.supportsOutputEffort &&
-							((options?.thinkingEnabled && options.effort !== "adaptive") || sendsAdaptiveEffortPin);
+					model.reasoning &&
+					model.compat.supportsOutputEffort &&
+					((options?.thinkingEnabled && options.effort !== "adaptive") || sendsAdaptiveEffortPin);
 				if (emitsEffortBeta) add(effortBeta);
 				if (!vertexRawPredict) {
-					for (const beta of controlBetas) add(beta);
+					for (const beta of controlBetas) {
+						// Claude Code's OAuth profile names per-message effort `per-turn-control`.
+						if (!isOAuth || beta !== midConversationOutputConfigBeta) add(beta);
+					}
 					// Legacy encrypted replay keeps its original beta.
 					if (compactionSupported) {
 						if (
@@ -1599,19 +1733,14 @@ const streamAnthropicOnce = (
 						}
 					}
 				}
-				// `ttl: "1h"` needs its beta on API-key requests only (OAuth keeps CC's fingerprint);
-				// no breakpoint `ttl`, no beta.
-				const isOAuth = options?.isOAuth ?? isAnthropicOAuthToken(apiKey);
-				if (
-					!isOAuth &&
+				// A breakpoint `ttl: "1h"` rides with its beta (OAuth places it in Claude Code's
+				// profile); no breakpoint `ttl`, no beta.
+				const extendedCacheTtl =
 					!dropCacheControl &&
 					!dropCacheControlOptions &&
 					!vertexRawPredict &&
-					model.compat.extendedCacheTtlBeta !== false &&
-					getCacheControl(model, options?.cacheRetention, isOAuth).cacheControl?.ttl === "1h"
-				) {
-					add(extendedCacheTtlBeta);
-				}
+					getCacheControl(model, options?.cacheRetention, isOAuth).cacheControl?.ttl === "1h";
+				if (extendedCacheTtl && !isOAuth) add(extendedCacheTtlBeta);
 				if (!isOAuth && isOfficialAnthropicApiUrl(baseUrl)) add(fallbackCreditBeta);
 				// A forfeited frozen body is rebuilt fresh and keeps the betas computed above.
 				if (options?.fallbackCreditRedemption && !forfeitFrozenForKillSwitch) {
@@ -1630,26 +1759,44 @@ const streamAnthropicOnce = (
 					}
 				}
 				// Caller betas and a frozen redemption's beta list bypass compat.
-				if (killSwitchActive) extraBetas = extraBetas.filter(beta => killSwitchBetas[beta] !== true);
+				if (killSwitchActive) extraBetas = extraBetas.filter(beta => !killSwitchBetas.has(beta));
 
 				requestExtraBetas = extraBetas;
 				if (transport) return { client: transport.createClient(() => transportPayload), isOAuthToken: false };
+				claudeCodeTurn = isOAuth
+					? resolveClaudeCodeTurn(context.messages, {
+							agentRequest: !!context.tools?.length || options?.thinkingEnabled === true,
+							sessionId: options?.sessionId,
+						})
+					: undefined;
+				// Claude Code keeps only subscriber 1-hour caches alive, per session.
+				cacheKeepalive =
+					options?.anthropicCacheKeepalive === true &&
+					options.sessionId !== undefined &&
+					claudeCodeTurn?.requestClass === "main" &&
+					extendedCacheTtl &&
+					!options.prewarm &&
+					isOfficialAnthropicApiUrl(baseUrl) &&
+					isClaudeCacheKeepaliveAvailable();
 				clientArgs = {
 					model,
 					apiKey,
+					serviceTier: options?.serviceTier,
 					extraBetas,
 					stream: true,
 					interleavedThinking: options?.interleavedThinking ?? true,
 					headers: options?.headers,
 					dynamicHeaders: copilotDynamicHeaders?.headers,
 					isOAuth: options?.isOAuth,
-					omitClaudeCodeAppHeaders: options?.omitClaudeCodeAppHeaders,
 					hasTools: !!context.tools?.length,
 					hasBufferedInputTools:
 						context.tools?.some(tool => ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name)) ?? false,
+					extendedCacheTtl,
+					claudeCodeTurn,
+					cacheKeepalive,
 					thinkingEnabled: options?.thinkingEnabled,
 					thinkingDisplay: options?.thinkingDisplay,
-					fetch: options?.fetch,
+					fetch: fetchImpl,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					copilotCacheKey,
 					copilotCacheSnapshot: copilotCached ?? null,
@@ -1657,9 +1804,10 @@ const streamAnthropicOnce = (
 						options?.sessionId ??
 						extractClaudeMetadataSessionId(options?.metadata?.user_id) ??
 						options?.promptCacheKey,
-					parentSessionId: options?.parentSessionId,
+					affinitySessionId: resolveCacheAffinitySessionId(options),
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
+					rejectedBetas,
 				};
 				sentClaudeCodeVersion = getClaudeCodeVersion();
 				const created = createClient(model, clientArgs);
@@ -1689,7 +1837,18 @@ const streamAnthropicOnce = (
 				url: `${baseUrl}/v1/messages${isOAuthToken ? "?beta=true" : ""}`,
 				body,
 			});
-			const preparedContext = await prepareAnthropicImageContext(context, model);
+			const preparedImages = await prepareAnthropicImageContext(
+				context,
+				model,
+				providerSessionState?.manyImageCapEngaged ?? false,
+			);
+			const preparedContext = preparedImages.context;
+			// Once engaged the cap is sticky, so images change size at most once per session: a latch
+			// only when that first engagement re-encoded images already sent at full size.
+			if (providerSessionState && preparedImages.manyImageCap && !providerSessionState.manyImageCapEngaged) {
+				providerSessionState.manyImageCapEngaged = true;
+				if (preparedImages.tightCapResized) reportProviderLatch(options, model, "image-cap");
+			}
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
 				const built = buildParams(model, preparedContext, isOAuthToken, options, {
@@ -1707,6 +1866,7 @@ const streamAnthropicOnce = (
 					controlRecords: (controlRecords ??= collectAnthropicControlRecords(context.messages)),
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
+					claudeCodeTurn: isOAuthToken ? claudeCodeTurn : undefined,
 				});
 				let nextParams = built.params;
 				const offFields = transport?.forceThinkingOffFields;
@@ -1739,6 +1899,8 @@ const streamAnthropicOnce = (
 					for (const tool of nextParams.tools ?? []) delete tool.strict;
 				}
 				if (dropFastMode) delete nextParams.speed;
+				// `diagnostics` rides with its beta.
+				if (rejectedBetas.has(cacheDiagnosisBeta)) delete nextParams.diagnostics;
 				// Pre-hook snapshot: the empty-request diagnosis names which side emptied the conversation.
 				const encodedMessageCount = Array.isArray(nextParams.messages) ? nextParams.messages.length : 0;
 				const replacementPayload = transport ? undefined : await options?.onPayload?.(nextParams, model);
@@ -1886,10 +2048,12 @@ const streamAnthropicOnce = (
 				if (mode !== "transient") providerRetryAttempt = 0;
 				output.content.length = 0;
 				output.model = sourceModel.id;
+				output.serviceTier = undefined;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
 				output.errorMessage = undefined;
 				output.stopDetails = undefined;
+				pendingRefusal = undefined;
 				if (mode === "full") output.inputTransformations = undefined;
 				output.providerPayload = undefined;
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
@@ -1915,6 +2079,7 @@ const streamAnthropicOnce = (
 				return prepareParams();
 			};
 			const applyWireUsage = (source: AnthropicWireUsage): void => {
+				recordAnthropicSpeed(output, sourceModel, source);
 				applyAnthropicUsageExtras(output.usage, source);
 				const compacted = applyCompactionIterationUsage(output.usage, source);
 				sumUsageTokens(output.usage);
@@ -1961,6 +2126,9 @@ const streamAnthropicOnce = (
 						betas.push(effortBeta);
 					}
 					if (carriesThinkingBinding(params.thinking)) betas.push(THINKING_BINDING_CONTROLS_BETA);
+					if (params.thinking && "display" in params.thinking && params.thinking.display === "updates") {
+						betas.push(THINKING_DISPLAY_UPDATES_BETA);
+					}
 					if (carriesSignedCompaction(params)) betas.push(COMPACTION_BETA);
 					if (carriesLegacyCompactionEdit(params)) betas.push(LEGACY_COMPACTION_BETA);
 					for (const beta of betas) {
@@ -1980,6 +2148,10 @@ const streamAnthropicOnce = (
 								...(sentSlow ? { [ANTHROPIC_USAGE_LIMIT_HEADER]: ANTHROPIC_SLOW_USAGE_LIMIT } : {}),
 							}
 						: undefined;
+				// Claude Code mints a fresh `x-client-request-id` for every attempt.
+				if (isOAuthToken && claudeCodeTurn) {
+					perRequestHeaders = { ...perRequestHeaders, "x-client-request-id": crypto.randomUUID() };
+				}
 				// Union `beta` with the betas already chosen for this request.
 				const withBeta = (beta: string): Record<string, string> => ({
 					...perRequestHeaders,
@@ -1995,24 +2167,22 @@ const streamAnthropicOnce = (
 						.split(",")
 						.map(b => b.trim())
 						.filter(
-							b =>
-								b &&
-								!b.startsWith("server-side-fallback-") &&
-								(!killSwitchActive || killSwitchBetas[b] !== true),
+							b => b && !b.startsWith("server-side-fallback-") && (!killSwitchActive || !killSwitchBetas.has(b)),
 						);
 					if (!rawBetas.some(beta => beta.startsWith("fallback-credit-"))) rawBetas.push(fallbackCreditBeta);
 					perRequestHeaders = { ...perRequestHeaders, "anthropic-beta": rawBetas.join(",") };
 				}
-				// Betas riding with finalized body fields (pinned effort, block_binding, clear_thinking #3288).
+				// Betas riding with finalized body fields (block_binding, clear_thinking #3288).
 				if (!usingFallbackCredit && options?.client === undefined) {
-					if (
-						model.compat.effortBeta === true &&
-						(params.output_config as AnthropicOutputConfig | undefined)?.effort !== undefined
-					) {
-						perRequestHeaders = withBeta(effortBeta);
-					}
 					if (!vertexRawPredict && carriesThinkingBinding(params.thinking)) {
 						perRequestHeaders = withBeta(THINKING_BINDING_CONTROLS_BETA);
+					}
+					if (params.thinking && "display" in params.thinking && params.thinking.display === "updates") {
+						perRequestHeaders = withBeta(THINKING_DISPLAY_UPDATES_BETA);
+					}
+					// Claude Code's fingerprint: deferred tools advertise tool search.
+					if (isOAuthToken && params.tools?.some(tool => tool.defer_loading)) {
+						perRequestHeaders = withBeta(advancedToolUseBeta);
 					}
 					if (
 						!vertexRawPredict &&
@@ -2020,6 +2190,23 @@ const streamAnthropicOnce = (
 					) {
 						perRequestHeaders = withBeta(contextManagementBeta);
 					}
+				}
+				if (model.provider === "stencil") {
+					stripStencilBodySpeed(params);
+					if (params.anthropic_beta?.includes(fastModeBeta)) {
+						params.anthropic_beta = params.anthropic_beta.filter(beta => beta !== fastModeBeta);
+					}
+					// The fallback array can belong to the caller; another (direct Anthropic) turn may reuse it.
+					if (params.fallbacks?.some(entry => "speed" in entry || "service_tier" in entry)) {
+						params.fallbacks = params.fallbacks.map(entry => {
+							if (!("speed" in entry || "service_tier" in entry)) return entry;
+							const clean = { ...entry };
+							stripStencilBodySpeed(clean);
+							return clean;
+						});
+					}
+					if (perRequestHeaders) perRequestHeaders = stripHeaderBetas(perRequestHeaders, nativeSpeedBetas);
+					if (options?.client) applyStencilSpeedHeader((perRequestHeaders ??= {}), model, options.serviceTier);
 				}
 				const sentBetaHeader =
 					getHeaderCaseInsensitive(perRequestHeaders ?? {}, "anthropic-beta") ??
@@ -2030,7 +2217,9 @@ const streamAnthropicOnce = (
 				const threadRequest = threadTurn?.plan(params, sentBetaHeader);
 				const wireParams = threadRequest?.body ?? params;
 				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
-				const requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
+				let requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
+				// Per-request betas follow body fields; a refused one stays withheld regardless.
+				if (requestHeaders) requestHeaders = stripHeaderBetas(requestHeaders, rejectedBetas);
 				const requestOptions = {
 					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
 					// The provider loop owns retries.
@@ -2059,7 +2248,17 @@ const streamAnthropicOnce = (
 					output.stopReason = "length";
 					break;
 				}
-				const anthropicRequest = createMessage({ ...wireParams, stream: true });
+				const sendStream = (body: MessageCreateParams): Promise<AnthropicStreamResponse> => {
+					const clientStart = options?.dumpRefusals ? performance.now() : undefined;
+					return getAnthropicStreamResponse(
+						createMessage(body),
+						requestSignal,
+						rawSseObserver,
+						clientStart,
+						fetchStarts,
+					);
+				};
+				let capture: AnthropicRefusalCapture | undefined;
 				let streamedReplayUnsafeContent = false;
 
 				try {
@@ -2074,7 +2273,7 @@ const streamAnthropicOnce = (
 					// Cleared per attempt: one that throws before its response must not keep the last id.
 					output.requestId = undefined;
 					try {
-						streamResponse = await getAnthropicStreamResponse(anthropicRequest, requestSignal, rawSseObserver);
+						streamResponse = await sendStream({ ...wireParams, stream: true });
 					} catch (error) {
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;
@@ -2084,6 +2283,27 @@ const streamAnthropicOnce = (
 						clearTimeout(requestTimeout);
 					}
 					const { response, requestId } = streamResponse;
+					capture = streamResponse.capture;
+					// A live keepalive record replaces the session's last; any other answer ends it.
+					if (cacheKeepalive && options?.sessionId) {
+						const keepaliveSession = options.sessionId;
+						if (
+							requestId &&
+							client instanceof AnthropicMessagesClient &&
+							response.headers.get(CACHE_KEEPALIVE_HEADER) === "active"
+						) {
+							const touchClient = client;
+							armClaudeCacheKeepalive(keepaliveSession, requestId, signal =>
+								touchClient.post(
+									CACHE_TOUCH_PATH,
+									{ request_id: requestId },
+									{ headers: { "anthropic-beta": cacheTouchBetas }, signal, maxRetries: 0 },
+								),
+							);
+						} else {
+							stopClaudeCacheKeepalive(keepaliveSession);
+						}
+					}
 					output.requestId = requestId ?? undefined;
 					await notifyProviderResponse(options, response, sourceModel, requestId);
 					if (slowMode) {
@@ -2154,11 +2374,7 @@ const streamAnthropicOnce = (
 						onGraceEnd: () => drainRequestAbortController.abort(),
 						awaitDrainOnReturn: options?.waitForTerminalDrain,
 					});
-					const observedAnthropicStream =
-						rawSseObserver && !streamResponse.recordsRawSseEvents
-							? observeDecodedAnthropicEvents(drainedAnthropicStream, rawSseObserver)
-							: drainedAnthropicStream;
-					for await (const event of observedAnthropicStream) {
+					for await (const event of drainedAnthropicStream) {
 						sawEvent = true;
 
 						if (event.type === "message_start") {
@@ -2445,6 +2661,9 @@ const streamAnthropicOnce = (
 						}
 					}
 
+					if (cacheKeepalive && options?.sessionId && requestId) {
+						settleClaudeCacheKeepalive(options.sessionId, requestId);
+					}
 					const localAbortError = activeAbortTracker.getLocalAbortReason();
 					if (localAbortError) throw localAbortError;
 					if (activeAbortTracker.wasCallerAbort()) throw new AIError.AbortError();
@@ -2468,13 +2687,20 @@ const streamAnthropicOnce = (
 					openBlocks.clear();
 
 					if (output.stopReason === "aborted" || output.stopReason === "error") {
-						throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
+						const error = new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
 							provider: model.provider,
 							kind: "output",
 						});
+						if (capture && output.stopDetails?.type === "refusal") {
+							pendingRefusal = { error, timeline: capture.finish() };
+							capture = undefined;
+						}
+						throw error;
 					}
+					capture?.discard();
 					break;
 				} catch (streamError) {
+					capture?.discard();
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
 					if (transport) {
 						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
@@ -2517,7 +2743,10 @@ const streamAnthropicOnce = (
 							model: model.id,
 							error: await finalizeErrorMessage(streamFailure, rawRequestDump),
 						});
-						if (providerSessionState) providerSessionState.strictToolsDisabled = true;
+						if (providerSessionState && !providerSessionState.strictToolsDisabled) {
+							providerSessionState.strictToolsDisabled = true;
+							reportProviderLatch(options, model, "strict-tools");
+						}
 						disableStrictTools = true;
 						await replay("forfeit");
 						continue;
@@ -2531,6 +2760,12 @@ const streamAnthropicOnce = (
 							logger.warn("anthropic: fallback credit redemption temporarily unavailable, retrying same shape", {
 								model: model.id,
 								attempt: fallbackCreditTransientRetries,
+							});
+							notifyProviderRetry(options, model, {
+								attempt: fallbackCreditTransientRetries,
+								maxAttempts: 3,
+								reason: "fallback credit redemption temporarily unavailable",
+								delayMs: 500,
 							});
 							await waitForRetry(options?.providerRetryWait, 500, options?.signal);
 							resetStreamOutputState();
@@ -2583,7 +2818,11 @@ const streamAnthropicOnce = (
 						logger.warn("anthropic: thinking prefix changed, stripping bound thinking and retrying", routeLog);
 						prefixBindingRetryAttempted = true;
 						prefixMismatchBehavior = undefined;
+						const droppedBefore = providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0;
 						dropAllThinking = !rememberPrefixBindingFailure(params, streamFailureMessage, providerSessionState);
+						if ((providerSessionState?.prefixDroppedThinkingBlocks.size ?? 0) > droppedBefore) {
+							reportProviderLatch(options, model, "thinking-prefix-drop");
+						}
 						await replay("forfeit");
 						continue;
 					}
@@ -2601,7 +2840,11 @@ const streamAnthropicOnce = (
 						);
 						latestTurnThinkingRetryAttempted = true;
 						if (providerSessionState) {
+							const droppedBefore = providerSessionState.prefixDroppedThinkingBlocks.size;
 							for (const key of latestTurnKeys) providerSessionState.prefixDroppedThinkingBlocks.add(key);
+							if (providerSessionState.prefixDroppedThinkingBlocks.size > droppedBefore) {
+								reportProviderLatch(options, model, "thinking-prefix-drop");
+							}
 						} else {
 							dropAllThinking = true;
 						}
@@ -2613,7 +2856,10 @@ const streamAnthropicOnce = (
 						!isThinkingPrefixBindingError(streamFailureMessage) &&
 						isInvalidThinkingSignatureError(streamFailureMessage);
 					if (signatureRejected && !forceDemoteUnsignedThinking) {
-						if (providerSessionState) providerSessionState.replayUnsignedThinkingDisabled = true;
+						if (providerSessionState && !providerSessionState.replayUnsignedThinkingDisabled) {
+							providerSessionState.replayUnsignedThinkingDisabled = true;
+							reportProviderLatch(options, model, "unsigned-thinking-replay");
+						}
 						forceDemoteUnsignedThinking = true;
 						logger.warn(
 							"anthropic: signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying",
@@ -2625,7 +2871,10 @@ const streamAnthropicOnce = (
 					// Demotion only rewrites unsigned blocks: when every replayed signature is
 					// foreign (a failover proxy swapped upstreams), drop all replayed thinking.
 					if (signatureRejected && !dropAllThinking) {
-						if (providerSessionState) providerSessionState.thinkingReplayDisabled = true;
+						if (providerSessionState && !providerSessionState.thinkingReplayDisabled) {
+							providerSessionState.thinkingReplayDisabled = true;
+							reportProviderLatch(options, model, "thinking-replay");
+						}
 						droppedAllThinkingForSignature = true;
 						dropAllThinking = true;
 						logger.warn(
@@ -2635,14 +2884,30 @@ const streamAnthropicOnce = (
 						await replay("forfeit");
 						continue;
 					}
+					const refusedBetas = beforeContent
+						? rejectedAnthropicBetas(streamFailure).filter(beta => !rejectedBetas.has(beta))
+						: [];
+					if (refusedBetas.length > 0) {
+						logger.warn("anthropic: endpoint rejected anthropic-beta values, retrying without them", {
+							...routeLog,
+							betas: refusedBetas,
+						});
+						for (const beta of refusedBetas) rejectedBetas.add(beta);
+						({ client, isOAuthToken } = resolveClient());
+						await replay("fresh", "keepTransformations");
+						continue;
+					}
 					if (
 						!dropFastMode &&
-						wantsAnthropicFastMode(model, options) &&
+						anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier) &&
 						beforeContent &&
 						AIError.isFastModeUnsupported(streamFailure)
 					) {
 						logger.debug("anthropic: fast mode unsupported, retrying without speed", modelError);
-						if (providerSessionState) providerSessionState.fastModeDisabled = true;
+						if (providerSessionState && !providerSessionState.fastModeDisabled) {
+							providerSessionState.fastModeDisabled = true;
+							reportProviderLatch(options, model, "fast-mode");
+						}
 						dropFastMode = true;
 						await replay("forfeit", "keepTransformations");
 						continue;
@@ -2694,6 +2959,12 @@ const streamAnthropicOnce = (
 								attempt: slowWaitAttempts,
 							});
 							if (slowRetry.delayMs > 0) {
+								notifyProviderRetry(options, model, {
+									attempt: Math.max(1, slowWaitAttempts),
+									status: httpStatus,
+									reason: `slow mode: ${streamFailureMessage}`,
+									delayMs: slowRetry.delayMs,
+								});
 								await waitForRetry(options?.providerRetryWait, slowRetry.delayMs, options?.signal);
 							}
 							resetStreamOutputState();
@@ -2738,6 +3009,13 @@ const streamAnthropicOnce = (
 						throw streamFailure;
 					}
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
+					notifyProviderRetry(options, model, {
+						attempt: providerRetryAttempt,
+						maxAttempts: PROVIDER_MAX_RETRIES + 1,
+						status: AIError.status(streamFailure),
+						reason: streamFailureMessage,
+						delayMs,
+					});
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
 					resetStreamOutputState("transient");
 				}
@@ -2764,7 +3042,12 @@ const streamAnthropicOnce = (
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			const disabled: DisabledFeature[] = [];
-			if (dropFastMode && model.compat.firstPartyProvider && options?.serviceTier === "priority") {
+			if (
+				dropFastMode &&
+				model.provider !== "stencil" &&
+				model.compat.firstPartyProvider &&
+				options?.serviceTier === "priority"
+			) {
 				disabled.push("priority");
 			}
 			if (forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking) {
@@ -2778,8 +3061,15 @@ const streamAnthropicOnce = (
 			// Latch a `cache_control` refusal only now that its replay carried a turn.
 			// When both rungs ran, the field refusal is what the next turn starts from.
 			if (providerSessionState) {
-				if (cacheControlRejectionReplayed) providerSessionState.cacheControlUnsupported = true;
-				else if (cacheControlOptionRejectionReplayed) providerSessionState.cacheControlOptionsUnsupported = true;
+				if (cacheControlRejectionReplayed) {
+					if (!providerSessionState.cacheControlUnsupported) {
+						providerSessionState.cacheControlUnsupported = true;
+						reportProviderLatch(options, model, "cache-control");
+					}
+				} else if (cacheControlOptionRejectionReplayed && !providerSessionState.cacheControlOptionsUnsupported) {
+					providerSessionState.cacheControlOptionsUnsupported = true;
+					reportProviderLatch(options, model, "cache-control-options");
+				}
 			}
 			markMissingCopilotUsageFrame(model, output);
 			stream.push({ type: "done", reason: output.stopReason, message: withRetained(retained) });
@@ -2795,14 +3085,16 @@ const streamAnthropicOnce = (
 				abortTracker: activeAbortTracker,
 				rawRequestDump,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = transport ? result.message : maybeAddReplayUnsignedThinkingHint(model, result.message);
+			if (pendingRefusal && pendingRefusal.error === error && result.stopReason === "error") {
+				output.refusalTimeline = pendingRefusal.timeline;
+				result.message = await appendRawHttpRequestDumpForRefusal(result.message, rawRequestDump, output);
+			}
+			applyFinalizeResult(output, result);
+			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			markMissingCopilotUsageFrame(model, output);
-			stream.push({ type: "error", reason: output.stopReason, error: withRetained(retained) });
+			stream.push({ type: "error", reason: result.stopReason, error: withRetained(retained) });
 			stream.end();
 		}
 	})();
@@ -2848,7 +3140,7 @@ function withholdKillSwitchFields(params: MessageCreateParamsStreaming): void {
 		}
 	}
 	if (params.anthropic_beta) {
-		params.anthropic_beta = params.anthropic_beta.filter(beta => killSwitchBetas[beta] !== true);
+		params.anthropic_beta = params.anthropic_beta.filter(beta => !killSwitchBetas.has(beta));
 	}
 }
 
@@ -2889,6 +3181,8 @@ type SystemBlockOptions = {
 	extraInstructions?: string[];
 	/** Text of the first conversational wire user turn, used as the billing fingerprint seed. */
 	firstUserMessageText?: string;
+	/** Request attribution appended to the billing header. */
+	claudeCodeTurn?: ClaudeCodeTurn;
 	/** Breakpoint for the OAuth identity block; omitted → default `ephemeral`. */
 	cacheControl?: AnthropicCacheControl;
 	/** Emit no `cache_control` on any block: the endpoint rejected the field. */
@@ -2903,18 +3197,19 @@ export function buildAnthropicSystemBlocks(
 		includeClaudeCodeInstruction = false,
 		extraInstructions = [],
 		firstUserMessageText,
+		claudeCodeTurn,
 		cacheControl,
 		dropCacheControl = false,
 	} = options;
 	const sanitizedPrompts = normalizeSystemPrompts(systemPrompt);
 	const blocks: AnthropicSystemBlock[] = [];
-	if (
-		includeClaudeCodeInstruction &&
-		!sanitizedPrompts.some(prompt => prompt.startsWith(CLAUDE_BILLING_HEADER_PREFIX))
-	) {
+	if (includeClaudeCodeInstruction && !sanitizedPrompts.some(prompt => prompt.startsWith(claudeBillingHeaderPrefix))) {
 		const identityBlock: AnthropicSystemBlock = { type: "text", text: claudeCodeSystemInstruction };
 		if (!dropCacheControl) identityBlock.cache_control = cacheControl ? { ...cacheControl } : { type: "ephemeral" };
-		blocks.push({ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "") }, identityBlock);
+		blocks.push(
+			{ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "", claudeCodeTurn) },
+			identityBlock,
+		);
 	}
 	for (const text of [
 		...extraInstructions.map(instruction => instruction.trim()).filter(Boolean),
@@ -2940,7 +3235,7 @@ export interface GitHubCopilotAnthropicHeaderArgs {
 	/** Per-request Copilot headers (`buildCopilotDynamicHeaders`). */
 	dynamicHeaders?: Record<string, string>;
 	sessionId?: string;
-	parentSessionId?: string;
+	affinitySessionId?: string;
 	dropPromptCacheBetas?: boolean;
 }
 
@@ -2967,7 +3262,7 @@ export function buildGitHubCopilotAnthropicHeaders(args: GitHubCopilotAnthropicH
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId: args.sessionId,
-		parentSessionId: args.parentSessionId,
+		affinitySessionId: args.affinitySessionId,
 		compat: model.compat,
 	});
 	return headers;
@@ -2984,13 +3279,16 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		dynamicHeaders,
 		hasTools = false,
 		hasBufferedInputTools = false,
+		extendedCacheTtl = false,
+		claudeCodeTurn,
+		cacheKeepalive = false,
 		thinkingEnabled = false,
 		isOAuth,
-		omitClaudeCodeAppHeaders,
 		maxRetryDelayMs,
 		sessionId,
-		parentSessionId,
+		affinitySessionId,
 		dropPromptCacheBetas = false,
+		rejectedBetas,
 		copilotCacheKey,
 		copilotCacheSnapshot,
 	} = args;
@@ -3028,7 +3326,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		baseURL: baseUrl,
 		maxRetries: 5,
 		maxRetryDelayMs,
-		defaultHeaders,
+		defaultHeaders: rejectedBetas ? stripHeaderBetas(defaultHeaders, rejectedBetas) : defaultHeaders,
 		fetch: resultFetch,
 		fetchOptions,
 	});
@@ -3042,7 +3340,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			headers,
 			dynamicHeaders,
 			sessionId,
-			parentSessionId,
+			affinitySessionId,
 			dropPromptCacheBetas,
 		});
 		return result(
@@ -3074,11 +3372,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const cacheStrippedHeaders = dropPromptCacheBetas
 		? stripHeaderBetas(mergedRequestHeaders, promptCacheBetas)
 		: mergedRequestHeaders;
-	const defaultHeaders = buildAnthropicHeaders({
+	let defaultHeaders = buildAnthropicHeaders({
 		apiKey,
 		baseUrl,
 		isOAuth: oauthToken,
-		omitClaudeCodeAppHeaders,
 		extraBetas: betaFeatures,
 		stream,
 		modelHeaders: experimentalBetasDisabled(model)
@@ -3093,18 +3390,29 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 					thinkingRequest: thinkingEnabled,
 					disableStrictTools,
 					supportsContextManagement: compat.supportsContextManagement,
+					supportsPerMessageEffort: compat.supportsPerMessageEffort,
+					supportsMidConversationToolChanges: compat.supportsMidConversationToolChanges,
+					supportsTurnScopedSystem: compat.supportsTurnScopedSystem,
+					supportsThinkingBindingControls: compat.supportsThinkingBindingControls,
+					cacheKeepalive,
+					extendedCacheTtl,
 					dropPromptCacheBetas,
 				})
 			: [],
+		claudeCodeTurn: oauthToken ? claudeCodeTurn : undefined,
 	});
 	applyInferenceHeaders(defaultHeaders, {
 		provider: model.provider,
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId,
-		parentSessionId,
+		affinitySessionId,
 		compat,
 	});
+	if (model.provider === "stencil") {
+		defaultHeaders = stripHeaderBetas(defaultHeaders, nativeSpeedBetas);
+		applyStencilSpeedHeader(defaultHeaders, model, args.serviceTier);
+	}
 
 	if (model.provider === "cloudflare-ai-gateway") {
 		return result({ isOAuthToken: false, apiKey: null, authToken: null }, defaultHeaders);
@@ -3610,11 +3918,12 @@ export function resolveAnthropicCompactionEffort(
 	const records = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
-	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
+	if (!inForce) return requested && (getSupportedStandardEfforts(model).at(-1) ?? requested);
 	if (requested && mapEffortToAnthropicAdaptiveEffort(model, requested) === inForce) return requested;
 	return (
-		model.thinking?.efforts?.findLast(effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce) ??
-		requested
+		getSupportedStandardEfforts(model).findLast(
+			effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce,
+		) ?? requested
 	);
 }
 
@@ -3694,12 +4003,9 @@ type AnthropicParamBuildOptions = {
 	forceThinkingOff?: boolean;
 	/** Already-resolved effective endpoint (reroutes applied), for beta routing. */
 	effectiveBaseUrl: string;
+	/** Claude Code request attribution (OAuth profile): billing fields and `diagnostics`. */
+	claudeCodeTurn?: ClaudeCodeTurn;
 };
-
-/** Fast mode: a KDL fast-mode SKU, or a priority-tier request to first-party Anthropic. */
-function wantsAnthropicFastMode(model: Model<"anthropic-messages">, options: AnthropicOptions | undefined): boolean {
-	return model.compat.fastMode === true || (model.compat.firstPartyProvider && options?.serviceTier === "priority");
-}
 
 /** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
 function isThinkingLed(content: readonly unknown[]): boolean | undefined {
@@ -3712,11 +4018,11 @@ function isThinkingLed(content: readonly unknown[]): boolean | undefined {
 }
 
 /**
- * Whether the conversation has stopped being thinking-led (Factory Droid's rule
+ * Whether the conversation has stopped being thinking-led (the rule
  * for `compat.stripThinkingHistory`): no assistant turn opens with reasoning, or
  * the turn after the last user message does not.
  */
-export function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
+function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
 	let hasAssistant = false;
 	let anyThinkingLed = false;
 	for (const message of messages) {
@@ -3749,7 +4055,9 @@ function planAnthropicThinking(
 	messages: readonly Message[],
 	records: readonly AnthropicControlRecord[],
 ): { thinking: MessageCreateParamsStreaming["thinking"] | undefined; effort: AnthropicOutputEffort | undefined } {
-	const display = options?.thinkingDisplay ?? "summarized";
+	const requestedDisplay = options?.thinkingDisplay ?? "summarized";
+	const display =
+		requestedDisplay === "updates" && !model.compat.supportsThinkingDisplayUpdates ? "summarized" : requestedDisplay;
 	const disabledThinking = model.compat.disabledThinking;
 	if (
 		options?.thinkingEnabled === false &&
@@ -3757,7 +4065,7 @@ function planAnthropicThinking(
 		!(disabledThinking === "disabled" && effortControlsBlockDisabledThinking(model, messages, records))
 	) {
 		if (disabledThinking === "between-tools") {
-			return { thinking: { type: "between_tools" }, effort: model.compat.betweenToolsEffort };
+			return { thinking: { type: "between_tools" }, effort: undefined };
 		}
 		if (disabledThinking === "omit") return { thinking: undefined, effort: undefined };
 		if (disabledThinking === "adaptive") {
@@ -3796,10 +4104,8 @@ function planAnthropicThinking(
 	}
 	if (options?.thinkingEnabled === false) {
 		// Sonnet 5.5 rejects `disabled`; `between_tools` is its lowest setting and
-		// leaves effort alone unless the route pins one.
-		if (model.compat.supportsBetweenToolsThinking) {
-			return { thinking: { type: "between_tools" }, effort: model.compat.betweenToolsEffort };
-		}
+		// leaves effort alone.
+		if (model.compat.supportsBetweenToolsThinking) return { thinking: { type: "between_tools" }, effort: undefined };
 		// Adaptive-only models reject `disabled`: omit thinking and pin the lowest
 		// effort, so "thinking off" stays cheap instead of failing with a 400.
 		if (isAdaptiveOnlyThinking(model)) return { thinking: undefined, effort: "low" };
@@ -3830,6 +4136,7 @@ function buildParams(
 		compactionSupported,
 		forceThinkingOff,
 		effectiveBaseUrl,
+		claudeCodeTurn,
 	} = buildOptions;
 	// A session-learned unsigned-thinking demotion, without mutating the shared model.
 	const effectiveModel =
@@ -3848,6 +4155,7 @@ function buildParams(
 		firstUserMessageText: shouldInjectClaudeCodeInstruction
 			? extractClaudeCodeFirstWireUserMessageText(context.messages)
 			: "",
+		claudeCodeTurn,
 		cacheControl,
 		dropCacheControl,
 	});
@@ -3855,24 +4163,31 @@ function buildParams(
 	// An on-demand compaction request ends inside the conversation: it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
 	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
-	const toolPlan = planAnthropicToolControls(
-		context,
-		records,
-		model.compat.supportsMidConversationToolChanges === true,
-		!compactionRequest,
-	);
-	const tools = toolPlan.tools
-		? convertTools(
-				toolPlan.tools,
-				isOAuthToken,
-				disableStrictTools,
-				supportsEagerToolInputStreaming,
-				model.compat.escapeBuiltinToolNames,
-				useUmansGatewayWebSearch,
-			)
-		: isOAuthToken
-			? []
-			: undefined;
+	// Auto-only Anthropic endpoints (e.g. MiniMax) ignore `tool_choice: { type: "none" }`
+	// and still invoke attached tools; opt out by omitting both `tools` and `tool_choice`.
+	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
+	const toolPlan = suppressToolsForNone
+		? { tools: undefined, inserts: [], record: undefined }
+		: planAnthropicToolControls(
+				context,
+				records,
+				model.compat.supportsMidConversationToolChanges === true,
+				!compactionRequest,
+			);
+	const tools = suppressToolsForNone
+		? undefined
+		: toolPlan.tools
+			? convertTools(
+					toolPlan.tools,
+					isOAuthToken,
+					disableStrictTools,
+					supportsEagerToolInputStreaming,
+					model.compat.escapeBuiltinToolNames,
+					useUmansGatewayWebSearch,
+				)
+			: isOAuthToken
+				? []
+				: undefined;
 
 	// On first-party OAuth the serving credential owns the device identity (rotation-safe).
 	const servingAccountId = model.provider === "anthropic" ? options?.oauthIdentity?.accountId : undefined;
@@ -3907,7 +4222,7 @@ function buildParams(
 		}
 	}
 
-	// Factory Droid's thinking-history rule (see shouldStripThinkingHistory).
+	// Thinking-history rule (see shouldStripThinkingHistory).
 	const stripThinkingHistory =
 		model.compat.stripThinkingHistory === true &&
 		(thinking?.type === "disabled" || (thinking?.type === "enabled" && shouldStripThinkingHistory(context.messages)));
@@ -3934,9 +4249,8 @@ function buildParams(
 		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
 		: undefined;
 	// `minimizeEffort` lowers only an effort a per-message control can carry.
-	const lowestEffort = model.thinking?.efforts[0];
+	const lowestEffort = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
 	const minimizedEffort =
-		options?.minimizeEffort &&
 		outputConfigEffort !== undefined &&
 		lowestEffort !== undefined &&
 		model.compat.supportsPerMessageEffort === true &&
@@ -3964,6 +4278,7 @@ function buildParams(
 		droppedThinkingBlocks,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		credentialId: options?.credentialId,
+		omitToolChanges: suppressToolsForNone,
 		compactionRequest,
 	};
 	const { messages: wireMessages, demotedReasoningBlocks } = encodeAnthropicMessages(
@@ -3993,11 +4308,11 @@ function buildParams(
 	const maxOutputTokens = anthropicOutputLimit(model);
 
 	// A caller-owned client's URL routes body betas; otherwise the effective URL.
-	const vertexRequestUrl =
+	const requestUrl =
 		(options?.client !== undefined ? injectedClientBaseUrl(options.client) : undefined) ?? effectiveBaseUrl;
 	// Vertex rawPredict carries control, on-demand and legacy replay betas in the body.
 	const bodyBetas: string[] = [];
-	if (isVertexRawPredictUrl(vertexRequestUrl)) {
+	if (isVertexRawPredictUrl(requestUrl)) {
 		bodyBetas.push(...resolveAnthropicControlBetas(model));
 		if ((compactionRequest || signedReplay) && !bodyBetas.includes(COMPACTION_BETA)) bodyBetas.push(COMPACTION_BETA);
 		if (legacyReplay && !compactionRequest && !bodyBetas.includes(LEGACY_COMPACTION_BETA)) {
@@ -4005,8 +4320,10 @@ function buildParams(
 		}
 	}
 
-	// Canonical field order: model → messages → system → tools → metadata →
-	// max_tokens → thinking → context_management/compaction → output_config → stream.
+	// Only the first-party API accepts `diagnostics`; strict gateways reject unknown body fields (#21756).
+	const diagnostics = claudeCodeTurn && isOfficialAnthropicApiUrl(requestUrl) && claudeCodeDiagnostics(claudeCodeTurn);
+	// Canonical field order: model → messages → system → tools → metadata → max_tokens →
+	// thinking → context_management/compaction → output_config → diagnostics → stream.
 	const params: MessageCreateParamsStreaming = {
 		model: options?.requestModelId ?? model.requestModelId ?? model.id,
 		messages: wireMessages,
@@ -4025,6 +4342,7 @@ function buildParams(
 		...(Object.keys(outputConfig).length > 0 && { output_config: outputConfig }),
 		...(fallbacks?.length ? { fallbacks } : {}),
 		...(bodyBetas.length > 0 ? { anthropic_beta: bodyBetas } : {}),
+		...(diagnostics && { diagnostics }),
 		stream: true,
 	};
 
@@ -4033,7 +4351,7 @@ function buildParams(
 	const thinkingType = params.thinking?.type;
 	if (
 		model.compat.supportsSamplingParams &&
-		anthropicApiVersionAcceptsSamplingParams(resolveAnthropicApiVersion(vertexRequestUrl)) &&
+		anthropicApiVersionAcceptsSamplingParams(resolveAnthropicApiVersion(requestUrl)) &&
 		(thinkingType === undefined || thinkingType === "disabled")
 	) {
 		if (options?.temperature !== undefined) params.temperature = options.temperature;
@@ -4054,9 +4372,9 @@ function buildParams(
 				? stopSequences.slice(0, ANTHROPIC_STOP_SEQUENCES_MAX)
 				: stopSequences;
 	}
-	if (wantsAnthropicFastMode(model, options)) params.speed = "fast";
+	if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier)) params.speed = "fast";
 
-	const toolChoice = options?.toolChoice;
+	const toolChoice = suppressToolsForNone ? undefined : options?.toolChoice;
 	if (toolChoice) {
 		if (typeof toolChoice === "string") {
 			params.tool_choice = { type: toolChoice };
@@ -4226,13 +4544,16 @@ function collapseFallbackSegments(content: AssistantMessage["content"]): Assista
 
 /** History serialization choices {@link convertAnthropicMessages} applies to a request. */
 export type AnthropicConversionOptions = {
+	/** Drop foreign reasoning that would otherwise replay as text on an unclassified endpoint. */
+	omitDemotedReasoning?: boolean;
 	serverSideFallbackEnabled?: boolean;
 	replayCompaction?: boolean;
 	replayLegacyCompaction?: boolean;
 	dropAllThinking?: boolean;
 	thinkingEnabled?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
-	omitDemotedReasoning?: boolean;
+	/** Suppress mid-conversation tool-change blocks when `tools` are intentionally omitted (e.g. auto-only `toolChoice: "none"`). */
+	omitToolChanges?: boolean;
 	credentialId?: number;
 	/** On-demand compaction request: it ends inside the conversation, so it gets nothing live requests lack there. */
 	compactionRequest?: AnthropicCompactionRequest;
@@ -4287,21 +4608,23 @@ function encodeAnthropicMessages(
 		? { model, legacy: opts.replayLegacyCompaction !== false }
 		: undefined;
 
-	const transformedMessages = transformMessages(messages, model, id => normalizeToolCallId(id), {
+	const inputMessages = opts?.omitToolChanges
+		? messages.map(msg =>
+				msg.role === "developer" &&
+				msg.providerPayload?.type === "anthropicMessage" &&
+				msg.providerPayload.toolChanges
+					? { ...msg, providerPayload: { ...msg.providerPayload, toolChanges: undefined } }
+					: msg,
+			)
+		: messages;
+	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
 		targetCredentialId: opts?.credentialId,
 	});
 	// Strict validators (DeepSeek) need thinking on every assistant turn after the last user text.
-	const padsThinkingWindow =
+	// Every thinking-less turn is padded, not just that window: older turns accept the pad, and a
+	// position-dependent pad would vanish from already-sent bytes once a new user prompt arrives.
+	const padsThinkingPresence =
 		opts?.thinkingEnabled === true && !opts.dropAllThinking && model.compat.requiresThinkingPresence === true;
-	const thinkingWindowStart = padsThinkingWindow
-		? transformedMessages.findLastIndex(
-				message =>
-					(message.role === "user" || message.role === "developer") &&
-					(typeof message.content === "string"
-						? message.content.trim().length > 0
-						: message.content.some(block => block.type === "text" && block.text.trim().length > 0)),
-			)
-		: -1;
 	// The unanswered turn: only there does unsupported media fail the request.
 	let unansweredUserIndex = -1;
 	if (!opts?.compactionRequest) {
@@ -4476,9 +4799,9 @@ function encodeAnthropicMessages(
 				blocks.push(...nonToolUse, ...toolUse);
 			}
 			if (blocks.length === 0) continue;
-			// Inside the strict window a turn without a `thinking` block (only that
-			// type counts) gets a non-blank pad: litellm drops blank ones.
-			if (padsThinkingWindow && i > thinkingWindowStart && !blocks.some(block => block.type === "thinking")) {
+			// A turn without a `thinking` block (only that type counts) gets a
+			// non-blank pad: litellm drops blank ones.
+			if (padsThinkingPresence && !blocks.some(block => block.type === "thinking")) {
 				blocks.unshift({ type: "thinking", thinking: "(no reasoning was returned for this turn)", signature: "" });
 			}
 			const assistantParam: AnthropicMessageParam = { role: "assistant", content: blocks };
@@ -4544,13 +4867,19 @@ function encodeAnthropicMessages(
 			const hasEffort = developer.payload?.effort !== undefined && model.compat.supportsPerMessageEffort;
 			const hasToolChanges = (developer.payload?.toolChanges?.length ?? 0) > 0;
 			const effortConfig = hasEffort ? { output_config: { effort: developer.payload?.effort } } : {};
-			if (turnScoped && (hasEffort || hasToolChanges) && Array.isArray(content)) {
-				const scopedContent = content.filter(block => block.type === "text");
+			if (turnScoped && (hasEffort || hasToolChanges)) {
+				const blocks =
+					typeof content === "string"
+						? content.trim().length > 0
+							? [{ type: "text" as const, text: content }]
+							: []
+						: content;
+				const scopedContent = blocks.filter(block => block.type === "text");
 				if (scopedContent.length > 0) {
 					params[idx] = { ...params[idx], role: "system", content: scopedContent, clear_at: "next_user_message" };
 					const controlParam: AnthropicMessageParam = {
 						role: "system",
-						content: content.filter(block => block.type !== "text"),
+						content: blocks.filter(block => block.type !== "text"),
 						...effortConfig,
 					};
 					copyPerCallContextMessage(controlParam, params[idx]);
@@ -5050,8 +5379,10 @@ const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {
 	model_context_window_exceeded: "length",
 	tool_use: "toolUse",
 	refusal: "error",
-	// Stop is good enough -> resubmit.
+	// A pause ends the turn without discarding its partial reply.
 	pause_turn: "stop",
+	// The server's generation time limit cut the reply: valid content, truncated.
+	server_timeout: "length",
 	// pause_after_compaction: the summary block is the whole response.
 	compaction: "stop",
 	stop_sequence: "stop",

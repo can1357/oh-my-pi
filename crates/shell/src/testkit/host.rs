@@ -661,7 +661,7 @@ impl crate::bash::Host for FakeHost {
 		Box::pin(async move { spawned.await.map(|ext| CountedExt::wrap(ext, &census)) })
 	}
 
-	fn pipe_tap(&mut self) -> Option<Arc<dyn PipeTap>> {
+	fn pipe_tap(&mut self, _unit: Option<crate::bash::JobToken>) -> Option<Arc<dyn PipeTap>> {
 		self.pipe_tap.clone()
 	}
 

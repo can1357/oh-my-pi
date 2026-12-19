@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { createInputContext, submitDraft } from "./helpers/tcodingagen16";
 
 describe("approval composer routing from a focused view", () => {
 	it("steers the main session while its approval owns the composer, else the focused agent", async () => {
@@ -19,7 +19,7 @@ describe("approval composer routing from a focused view", () => {
 			});
 			const controller = new InputController(t.ctx);
 			controller.setupEditorSubmitHandler();
-			t.editor.onSubmit?.("keep the build dir");
+			submitDraft(t.editor, "keep the build dir");
 			await controller.waitForSubmissionDispatches();
 
 			expect(t.session.prompt).toHaveBeenCalledTimes(approvalOwnsComposer ? 1 : 0);

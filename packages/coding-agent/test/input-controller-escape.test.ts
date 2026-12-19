@@ -6,7 +6,7 @@ import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings"
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { createInputContext, type InputContextOptions, pngImage } from "./helpers/tcodingagen16";
+import { createInputContext, type InputContextOptions, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 const INTERRUPT = { reason: USER_INTERRUPT_LABEL };
 
@@ -22,7 +22,7 @@ function setup(options: InputContextOptions = {}) {
 		controller,
 		onInput,
 		esc: () => controller.handleInterrupt(),
-		submit: (text: string) => t.editor.onSubmit?.(text),
+		submit: (text: string) => submitDraft(t.editor, text),
 	};
 }
 
@@ -42,7 +42,7 @@ describe("InputController escape behavior", () => {
 		await t.submit("hello");
 
 		expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
-			{ text: "hello", images: undefined, imageLinks: undefined, streamingBehavior: "steer" },
+			{ text: "hello", richText: ["hello"], images: undefined, imageLinks: undefined, streamingBehavior: "steer" },
 			{ clearEditor: false },
 		);
 		expect(t.onInput).toHaveBeenCalledWith(t.fn.startPendingSubmission.mock.results[0]?.value);
@@ -71,7 +71,7 @@ describe("InputController escape behavior", () => {
 		await t.submit("/btw why is it doing that?");
 		expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("why is it doing that?", undefined);
 		expect(t.session.prompt).not.toHaveBeenCalled();
-		expect(t.editor.addToHistory).toHaveBeenCalledWith("/btw why is it doing that?");
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/btw why is it doing that?");
 	});
 
 	describe("side file commands", () => {
@@ -112,7 +112,7 @@ describe("InputController escape behavior", () => {
 
 			expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("Situation report. Focus:", undefined, "/sitrep");
 			expect(t.session.prompt).not.toHaveBeenCalled();
-			expect(t.editor.addToHistory).toHaveBeenCalledWith("/sitrep");
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/sitrep");
 			expect(t.editor.expandedText()).toBe("");
 		});
 
@@ -169,7 +169,7 @@ describe("InputController escape behavior", () => {
 			const t = withCommands([sitrep], { session: { extensionRunner } });
 			await t.submit("/sitrep");
 			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", { images: undefined });
+			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", { images: undefined, richText: ["/sitrep"] });
 		});
 
 		it("answers Enter and Ctrl+Enter side commands during compaction instead of queueing them", async () => {

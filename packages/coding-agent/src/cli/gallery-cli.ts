@@ -8,7 +8,8 @@ import "../ui/styles/tools";
 import "../ui/tools";
 import { printRows } from "../ui/print-rows";
 import { toolPresenter, toolPresenterNames } from "../ui/tools/registry";
-import { ToolBlock, ToolCall } from "../ui/transcript/tool-block";
+import { fileChangeCalls } from "../session/transcript/file-change-calls";
+import { fileChangeToolCall, ToolBlock, ToolCall } from "../ui/transcript/tool-block";
 import {
 	type GalleryFixture,
 	type GalleryPreviewEntry,
@@ -22,7 +23,7 @@ import {
 import { GALLERY_NOW } from "./gallery-fixtures/status-facts";
 import { captureGalleryScreenshots } from "./gallery-screenshot";
 
-import { cfgColorBlindMode, cfgSymbolPreset, cfgThemeDark, cfgThemeLight } from "../modes/settings";
+import { themePreferences } from "../modes/settings";
 import { initTheme } from "../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
@@ -151,7 +152,16 @@ export async function renderGalleryState(
 	}
 	if (state === "success") call.updateResult(fixture.result, false);
 	else if (state === "error") call.updateResult(fixture.errorResult ?? GENERIC_ERROR, false);
-	return printRows(() => ToolBlock({ call }), width, { now: GALLERY_NOW });
+	// The files a settled bash or eval call changed follow it as edit and write cards.
+	const result = state === "success" ? fixture.result : state === "error" ? fixture.errorResult : undefined;
+	const changes = fileChangeCalls(call.id, toolName, result?.details).map(change => {
+		const card = fileChangeToolCall(change, GALLERY_NOW);
+		card.setExpanded(expanded);
+		return card;
+	});
+	return printRows(() => [ToolBlock({ call }), ...changes.map(card => ToolBlock({ call: card }))], width, {
+		now: GALLERY_NOW,
+	});
 }
 
 /** Every tool the gallery knows: registered presenters plus curated fixtures. */
@@ -239,12 +249,7 @@ export async function runGalleryCommand(args: GalleryCommandArgs): Promise<void>
 	// terminal advertises its color support, so force truecolor before the theme
 	// (and therefore every SGR escape it emits) is built.
 	if (args.screenshot) process.env.COLORTERM = "truecolor";
-	initTheme({
-		symbolPreset: cfgSymbolPreset.get(settingsInstance),
-		colorBlindMode: cfgColorBlindMode.get(settingsInstance),
-		dark: cfgThemeDark.get(settingsInstance),
-		light: cfgThemeLight.get(settingsInstance),
-	});
+	initTheme(themePreferences(settingsInstance));
 
 	const width = resolveWidth(args.width);
 	for (const surface of resolveSurfaces(args)) {

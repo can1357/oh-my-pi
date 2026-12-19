@@ -157,7 +157,7 @@ describe("Kiro request transformation", () => {
 			},
 		});
 		expect(transformKiroRequest(gpt, context, { reasoning: Effort.Low }).additionalModelRequestFields).toEqual({
-			reasoning: { mode: "standard", effort: "low" },
+			reasoning: { effort: "low" },
 		});
 		// Omitted fields make Kiro apply the schema default (`high` here), so off must be sent explicitly.
 		for (const off of [{}, { reasoning: Effort.High, disableReasoning: true }]) {
@@ -165,7 +165,7 @@ describe("Kiro request transformation", () => {
 				thinking: { type: "disabled" },
 			});
 			expect(transformKiroRequest(gpt, context, off).additionalModelRequestFields).toEqual({
-				reasoning: { mode: "standard", effort: "none" },
+				reasoning: { effort: "none" },
 			});
 		}
 	});

@@ -4,7 +4,6 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
-	AppendOnlyContextManager,
 	type CompactionSummaryMessage,
 	resolveTelemetry,
 	type StreamFn,
@@ -44,6 +43,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
 	type AdvisorReviewMode,
@@ -111,7 +111,7 @@ import {
 } from "../thinking/levels";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
-import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
+import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,
@@ -146,9 +146,9 @@ import {
 	cfgAdvisorReviewMode,
 	cfgAdvisorSyncBacklog,
 } from "../advisor/settings";
-import { cfgCompaction, cfgContextPromotionEnabled } from "./context-settings";
+import { cfgCompaction, cfgContextPromotionEnabled, cfgToolsTextToolCalls } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTierAdvisor } from "./settings";
+import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
 
 const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
 
@@ -158,6 +158,8 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
  * Mirrors turn-recovery's `SIBLING_UNBLOCK_BUFFER_MS`.
  */
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
+/** Long quota windows can exceed the platform's single-timer limit. */
+const MAX_ADVISOR_QUOTA_TIMER_MS = 2_147_483_647;
 
 export interface AdvisorUsageLimitWaitArgs {
 	retryAtMs?: number;
@@ -174,13 +176,13 @@ export interface AdvisorUsageLimitWaitArgs {
 
 /**
  * Decide whether an advisor should wait out a usage-limit block and retry the
- * turn instead of latching {@link AdvisorRuntime}'s permanent quota state.
+ * turn instead of latching {@link AdvisorRuntime}'s quota pause.
  *
  * Mirrors the primary turn-recovery wait: a transient credential block (a short
  * provider retry-after / `blockedUntilMs`, or a sibling that frees soon via
  * `retryAtMs`) is waited out; a wait past `retry.maxDelayMs`, an exhausted retry
  * budget, or an error with no authoritative timing at all falls through to the
- * permanent latch (a genuine multi-hour quota window). Uses the block window,
+ * quota pause (e.g. a genuine multi-hour quota window). Uses the block window,
  * not the classification, so a per-minute burst limit misclassified as
  * `QUOTA_EXHAUSTED` still recovers.
  *
@@ -316,6 +318,8 @@ export interface PerAdvisorStat {
 	name: string;
 	status: AdvisorRuntimeStatus;
 	model?: Model;
+	/** Explicit WATCHDOG.yml selector that could not be resolved. */
+	unavailableModel?: string;
 	contextWindow: number;
 	contextTokens: number;
 	tokens: AdvisorStats["tokens"];
@@ -459,8 +463,7 @@ export interface AdvisorToolSlate {
 	createGrepTool?: (options: { context?: number; totalMatchLimit?: number }) => AgentTool | undefined;
 	/**
 	 * Build the `replace`-mode `edit` a Cursor `pi_edit` frame needs. The
-	 * advisor's own instance follows the configured `edit.mode` (`hashline` by
-	 * default), whose schema the frame's `old_string`/`new_string` args do not
+	 * advisor's own instance follows the configured `edit.mode`, whose schema the frame's `old_string`/`new_string` args do not
 	 * match, so without this every native advisor edit fails validation.
 	 */
 	createEditTool?: () => AgentTool | undefined;
@@ -484,8 +487,11 @@ export interface AdvisorToolSlate {
 export interface AdvisorToolFactory {
 	/** Every tool name a slate can hold. */
 	names(): readonly string[];
-	/** Build the granted `names` against a new tool session. */
-	create(names: ReadonlySet<string>): AdvisorToolSlate;
+	/**
+	 * Build the granted `names` against a new tool session. `agent` names who calls them for extension hooks and
+	 * approvals (default: the advisor).
+	 */
+	create(names: ReadonlySet<string>, agent?: ExtensionAgentIdentity): AdvisorToolSlate;
 }
 
 /** Inputs that configure the advisor roster owned by a session. */
@@ -548,6 +554,8 @@ export interface SessionAdvisorsHost {
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
 	imageDescriptions: ImageDescriptions | undefined;
 	providerSessionState: Map<string, ProviderSessionState>;
+	/** `options` reporting latches flipped in {@link providerSessionState} to the session (`AgentSession.observeProviderLatches`). */
+	observeProviderLatches(options: SimpleStreamOptions): SimpleStreamOptions;
 	/** Per-model WebSocket preference from the live transport settings (Codex and standard Responses). */
 	preferWebsockets(model: Model): boolean | undefined;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
@@ -605,11 +613,15 @@ export interface SessionAdvisorsHost {
 /**
  * One advisor's status-line slice: runtime status, whether it has finished
  * reviewing the current yield, its queued or in-flight review backlog, and
- * whether the live runtime is parked at the pause boundary.
+ * whether the live runtime is parked at the pause boundary. `model` names the
+ * live runtime's model by provider and id only, so transport fields such as
+ * credential headers never reach RPC clients or mirrored peers; absent while
+ * no runtime is attached.
  */
 export interface AdvisorStatusOverviewEntry {
 	name: string;
 	status: AdvisorRuntimeStatus;
+	model?: Pick<Model, "provider" | "id">;
 	yielded: boolean;
 	backlog: number;
 	isPaused: boolean;
@@ -635,7 +647,7 @@ export class SessionAdvisors {
 	#advisorConfigs: AdvisorConfig[] | undefined;
 	#advisorConfigWarnings: string[];
 	readonly #advisorConfigDir: string | undefined;
-	#advisorStatuses = new Map<string, { name: string; status: AdvisorRuntimeStatus }>();
+	#advisorStatuses = new Map<string, { name: string; status: AdvisorRuntimeStatus; unavailableModel?: string }>();
 	#advisorProviderSessionIds = new Map<string, string>();
 	#advisorCosts = new Map<string, number>();
 	/**
@@ -674,6 +686,8 @@ export class SessionAdvisors {
 	 * completed work.
 	 */
 	#advisorTerminalBoundaryOpen = false;
+	/** Named advisors the primary is parked on at a turn boundary; undefined when it is not parked. */
+	#catchupAdvisors: readonly string[] | undefined;
 	/**
 	 * Notes routed while {@link #advisorTerminalBoundaryOpen} is set. Everything
 	 * raised during a terminal-boundary window — deferred flush plus reviews
@@ -727,6 +741,13 @@ export class SessionAdvisors {
 		this.#advisorTerminalBoundaryOpen = !this.#advisorPrimaryWillContinue;
 		try {
 			this.#retuneAutoThinkingAdvisors();
+			if (this.#advisors.some(advisor => advisor.runtime.quotaExhausted)) {
+				// Notice logins from another process even when the primary uses a
+				// key override and its usual credential selection skips the store.
+				void this.#host.modelRegistry.authStorage.credentials
+					.poll()
+					.catch(err => logger.debug("advisor external credential poll failed", { err: String(err) }));
+			}
 			if (!this.#advisorPrimaryWillContinue) {
 				// Flush notes deferred during tool-loop steps at every terminal boundary.
 				// Delivery never pauses: advice already produced against work the
@@ -784,16 +805,30 @@ export class SessionAdvisors {
 			// turn reviewer never parks the primary.
 			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
 			const waits: Promise<boolean>[] = [];
+			const waitedOn: string[] = [];
 			for (const scheduled of scheduledAdvisors) {
 				const syncBacklog = scheduled.syncBacklog ?? globalSyncBacklog;
 				if (syncBacklog === "off") continue;
 				const strict = syncBacklog === "strict";
 				const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
+				if (!scheduled.runtime.parksCatchup(threshold, signal)) continue;
+				// The roster-less default advisor has no name of its own to show.
+				if (scheduled.slug) waitedOn.push(scheduled.name);
 				waits.push(scheduled.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
 			}
+			if (waits.length === 0) return;
+			// The primary is parked on its reviewers: surfaces name that wait instead of the last work.
+			this.#catchupAdvisors = waitedOn;
+			await this.#host.emitSessionEvent({ type: "advisor_catchup_start", advisors: waitedOn });
 			await Promise.all(waits);
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
+			if (this.#catchupAdvisors) {
+				this.#catchupAdvisors = undefined;
+				await this.#host
+					.emitSessionEvent({ type: "advisor_catchup_end" })
+					.catch(err => logger.debug("advisor catch-up end notification failed", { err: String(err) }));
+			}
 			// Window closed: deliver everything buffered during flush + catch-up
 			// wait as one merged message (one steer at most, else one card).
 			this.#flushAdvisorBoundaryNotes();
@@ -1008,19 +1043,14 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) advisor.runtime.rebaseDeliveredPrefix(reason);
 	}
 
-	/** Whether live runtimes still match the resolved advisor configuration. */
-	runtimeMatchesCurrentConfig(): boolean {
-		return this.#advisorRuntimeMatchesCurrentConfig();
-	}
-
-	/** Whether concern/blocker delivery is inside the post-interrupt immunity window. */
-	isInterruptImmuneTurnActive(): boolean {
-		return this.#isAdvisorInterruptImmuneTurnActive();
-	}
-
 	/** Latest aggregate recorder-close barrier. */
 	recorderClosed(): Promise<void> {
 		return this.#advisorRecorderClosed;
+	}
+
+	/** Named advisors the primary is parked on, between `advisor_catchup_start` and its end; else undefined. */
+	get catchupAdvisors(): readonly string[] | undefined {
+		return this.#catchupAdvisors;
 	}
 
 	/** Whether a user interrupt currently suppresses advisor-driven auto-resume. */
@@ -1238,7 +1268,11 @@ export class SessionAdvisors {
 				autoThinking = resolved.thinkingLevel === AUTO_THINKING;
 				thinkingLevel = concreteThinkingLevel(resolved.thinkingLevel);
 				if (!model) {
-					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model" });
+					this.#advisorStatuses.set(slug, {
+						name: config.name,
+						status: "no_model",
+						unavailableModel: config.model,
+					});
 					if (emitWarnings) {
 						this.#host.emitNotice(
 							"warning",
@@ -1446,7 +1480,6 @@ export class SessionAdvisors {
 				? `${primaryProviderSessionId}-advisor-${slug}`
 				: `${primaryProviderSessionId}-advisor`;
 			const advisorProviderSessionId = this.#advisorProviderSessionId(slug);
-			const appendOnlyContext = new AppendOnlyContextManager();
 
 			// Thread the primary's telemetry into the advisor loop so the advisor
 			// model's GenAI spans + usage/cost hooks fire stamped with the local advisor
@@ -1484,7 +1517,7 @@ export class SessionAdvisors {
 			const advisorCanMutateFiles = advisorToolMap.has("write") || advisorToolMap.has("edit");
 			// `pi_edit` speaks `replace`'s `old_string`/`new_string` schema, which the
 			// advisor's ordinary `EditTool` (built at the session's configured
-			// `edit.mode`, `hashline` by default) does not accept. The bridge map
+			// `edit.mode`) may not accept. The bridge map
 			// swaps in a `replace` instance for the exec channel only — the
 			// advisor's own loop keeps the tool it was given — and only when
 			// `edit` was actually granted.
@@ -1534,9 +1567,10 @@ export class SessionAdvisors {
 				) {
 					throw new Error("Advisor model is outside the active provider under --offline.");
 				}
-				// Read per request so transport setting changes reach existing advisors.
+				// Read per request so transport setting changes reach existing advisors. Advisors share the
+				// session's provider state, so a latch they flip there reaches the session too.
 				const options = {
-					...streamOptions,
+					...this.#host.observeProviderLatches(streamOptions ?? {}),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 				};
 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
@@ -1560,7 +1594,6 @@ export class SessionAdvisors {
 					thinkingLevel: toReasoningEffort(advisorThinkingLevel),
 					tools: advisorLoopTools,
 				},
-				appendOnlyContext,
 				sessionId: advisorProviderSessionId,
 				promptCacheKey: advisorPromptCacheKey,
 				providerSessionState: this.#host.providerSessionState,
@@ -1569,6 +1602,7 @@ export class SessionAdvisors {
 				getToolContext: getAdvisorScopedToolContext,
 				getApiKey: requestModel => this.#host.modelRegistry.resolver(requestModel, advisorProviderSessionId),
 				streamFn: advisorStreamFn,
+				textToolCalls: cfgToolsTextToolCalls.get(this.#host.settings),
 				// Maintenance installs compactionSummary messages; the core Agent's
 				// default converter drops custom roles and would discard their replay.
 				convertToLlm: (messages, reader) => this.#host.convertToLlmForSideRequest(messages, reader),
@@ -1612,6 +1646,8 @@ export class SessionAdvisors {
 			});
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
+			// Pin the advisor's own request head: its tool slate and model are final here.
+			advisorAgent.commitWireTools();
 			let advisorReviewStopped = false;
 			// Where the running review's messages begin; mid-review compaction moves it.
 			let advisorReviewStart = 0;
@@ -1633,6 +1669,14 @@ export class SessionAdvisors {
 				if (signal?.aborted) return;
 				advisorLoopGuard.recordTurn(messages, context);
 				if (!signal || !context?.willContinue || advisorReviewStopped) return;
+				// A long review reaches no new review, where the advisor's primary is otherwise restored
+				// once its cooldown ends, so check where a tool batch leads into a new turn, before the
+				// history is fitted below. Not when the next request continues this turn (after a
+				// `pause_turn` reply, a cut-off reply), and a review still recovering on the fallback
+				// finishes there, as the session skips an open retry.
+				if (!context.continuesTurn && !advisorRef.retryFallbackPendingSuccess) {
+					await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisorRef, signal);
+				}
 				// Drain-time maintenance cannot bound one long review: its reads keep
 				// growing the context, so check again before every continuing call.
 				// One compaction attempt per review: afterwards only earlier reviews'
@@ -1692,7 +1736,7 @@ export class SessionAdvisors {
 					advisorLoopGuard.reset();
 					advisorReviewStopped = false;
 					advisorAgent.reset();
-					appendOnlyContext.log.clear();
+					advisorAgent.commitWireTools();
 				},
 				rollbackTo: count => {
 					// Drop the failed user batch + synthetic assistant-error turn
@@ -1709,7 +1753,6 @@ export class SessionAdvisors {
 							summary.advisorUsageAnchorStartIndex = count;
 						}
 					}
-					appendOnlyContext.resetSyncCursor();
 					advisorAgent.state.error = undefined;
 				},
 				state: advisorAgent.state,
@@ -1802,10 +1845,11 @@ export class SessionAdvisors {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "quota_exhausted" });
 					this.#host.emitNotice(
 						"warning",
-						`Advisor "${advisorName}" quota exhausted — pausing until reset.`,
+						`Advisor "${advisorName}" quota exhausted — paused until a credential is available or the advisor is reset.`,
 						"advisor",
 					);
 				},
+				watchQuotaRecovery: resume => this.#watchAdvisorQuotaRecovery(advisorRef, resume),
 				notifyIdle: () => {
 					// Repaint on every idle transition, streaming or not: the status
 					// line masks `yielded` back to open while the primary streams, so
@@ -2137,7 +2181,7 @@ export class SessionAdvisors {
 		advisor.agent.setModel(model);
 		advisor.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
 		advisor.agent.setDisableReasoning(shouldDisableReasoning(nextThinkingLevel));
-		advisor.agent.appendOnlyContext?.invalidateForModelChange();
+		advisor.agent.commitWireTools();
 		advisor.model = model;
 		advisor.thinkingLevel = nextThinkingLevel;
 		return nextThinkingLevel;
@@ -2161,8 +2205,8 @@ export class SessionAdvisors {
 	 * primary turn's level, or the build-time default while the primary is off.
 	 *
 	 * Deliberately not {@link #setAdvisorModel}: the model is unchanged, and that
-	 * path invalidates the append-only context, which would throw away the
-	 * advisor's cached prefix on every turn. Only the effort moves here.
+	 * path rebuilds the advisor, which would throw away its cached prefix on
+	 * every turn. Only the effort moves here.
 	 */
 	#retuneAutoThinkingAdvisors(): void {
 		const requested = this.#autoAdvisorThinkingLevel();
@@ -2308,7 +2352,7 @@ export class SessionAdvisors {
 				{
 					retryAfterMs,
 					providerTimed: retryAfterMs !== undefined,
-					errorMessage: message,
+					modelScoped: AIError.isModelScopedLimit(assistantFailure ?? error),
 					baseUrl: currentModel.baseUrl,
 					modelId: currentModel.id,
 					signal,
@@ -2444,6 +2488,66 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+	}
+
+	/** Resume only on a newly unblocked or newly added candidate for the paused request. */
+	#watchAdvisorQuotaRecovery(advisor: ActiveAdvisor, resume: () => void): () => void {
+		const auth = this.#host.modelRegistry.authStorage;
+		const { provider, id: modelId } = advisor.agent.state.model;
+		const sessionId = advisor.providerSessionId;
+		let previous = new Map(
+			auth.limits.credentialBlocks(provider, sessionId, modelId).map(block => [block.credentialId, block]),
+		);
+		let timer: NodeJS.Timeout | undefined;
+		let queued = false;
+		let stopped = false;
+		const check = (): void => {
+			queued = false;
+			if (stopped) return;
+			clearTimeout(timer);
+			try {
+				const current = auth.limits.credentialBlocks(provider, sessionId, modelId);
+				const now = Date.now();
+				let nextDeadline = Infinity;
+				for (const block of current) {
+					if (block.blockedUntilMs === undefined) {
+						const prior = previous.get(block.credentialId);
+						// A guessed backoff expiring is not evidence of restored quota,
+						// even if an unrelated auth change happens to arrive afterward.
+						if (
+							prior === undefined ||
+							(prior.blockedUntilMs !== undefined && (prior.providerTimed || prior.blockedUntilMs > now))
+						) {
+							this.#resetRecoveryBudgets(advisor);
+							resume();
+							return;
+						}
+					} else if (block.providerTimed) {
+						nextDeadline = Math.min(nextDeadline, block.blockedUntilMs);
+					}
+				}
+				previous = new Map(current.map(block => [block.credentialId, block]));
+				if (Number.isFinite(nextDeadline)) {
+					timer = setTimeout(check, Math.min(MAX_ADVISOR_QUOTA_TIMER_MS, Math.max(1, nextDeadline - now))).unref();
+				}
+			} catch (err) {
+				logger.debug("advisor credential recovery check failed", { err: String(err) });
+			}
+		};
+		const scheduleCheck = (): void => {
+			// Pool notifications precede some local mutations' final bookkeeping.
+			// Defer the read and coalesce changes to credentials and their blocks.
+			if (queued || stopped) return;
+			queued = true;
+			queueMicrotask(check);
+		};
+		const unsubscribe = auth.credentials.onGeneration(scheduleCheck);
+		scheduleCheck();
+		return () => {
+			stopped = true;
+			unsubscribe();
+			clearTimeout(timer);
+		};
 	}
 
 	/**
@@ -2836,6 +2940,7 @@ export class SessionAdvisors {
 						metadata: advisorMetadata,
 						providerSessionState: this.#host.providerSessionState,
 						preferWebsockets: this.#host.preferWebsockets(candidate),
+						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
 						// The default transport, wrapped so every provider attempt is journaled.
@@ -3082,7 +3187,7 @@ export class SessionAdvisors {
 
 	/**
 	 * Swap the project context prompt handed to advisor sessions after context
-	 * files change (`/reload-plugins` edit/disable). Rebuilds live runtimes in
+	 * files change (`/reload keep` edit/disable). Rebuilds live runtimes in
 	 * place so the next advisor turn evaluates against the current instructions;
 	 * a no-op when the rendered prompt is unchanged.
 	 */
@@ -3098,7 +3203,7 @@ export class SessionAdvisors {
 	 * prompts. Unlike {@link setContextPrompt} this never rebuilds live
 	 * runtimes: hindsight/mnemopi refresh their instructions on every turn
 	 * (per-turn recall snippets), and tearing the advisor down each time would
-	 * drop its append-only context and prompt cache. Live advisors pick the new
+	 * drop its prompt cache. Live advisors pick the new
 	 * value up at the next natural runtime build (compaction, reset, toggle).
 	 */
 	setMemoryPrompt(memoryPrompt: string | undefined): void {
@@ -3154,10 +3259,18 @@ export class SessionAdvisors {
 		// clear on reset() but #advisorStatuses lags until the next build.
 		const liveStatusBySlug = new Map<
 			string,
-			{ status: AdvisorRuntimeStatus; yielded: boolean; canReview: boolean; backlog: number; isPaused: boolean }
+			{
+				status: AdvisorRuntimeStatus;
+				model: Pick<Model, "provider" | "id">;
+				yielded: boolean;
+				canReview: boolean;
+				backlog: number;
+				isPaused: boolean;
+			}
 		>();
 		for (const a of this.#advisors) {
 			liveStatusBySlug.set(a.slug, {
+				model: { provider: a.model.provider, id: a.model.id },
 				status: a.runtime.quotaExhausted ? "quota_exhausted" : a.runtime.failureNotified ? "error" : "running",
 				backlog: a.runtime.backlog,
 				yielded: a.runtime.yielded,
@@ -3170,6 +3283,7 @@ export class SessionAdvisors {
 			return {
 				name,
 				status: live?.status ?? status,
+				model: live?.model,
 				backlog: live?.backlog ?? 0,
 				isPaused: live?.isPaused ?? false,
 				// The eye only closes after the primary itself has yielded: while it
@@ -3222,6 +3336,7 @@ export class SessionAdvisors {
 				roster.push({
 					name: entry.name,
 					status: entry.status,
+					unavailableModel: entry.unavailableModel,
 					contextWindow: 0,
 					contextTokens: 0,
 					tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -3322,17 +3437,17 @@ export class SessionAdvisors {
 	 */
 	formatAdvisorStatus(): string {
 		const stats = this.getAdvisorStats();
+		const missingRole = "no model is assigned to the 'advisor' role";
 		if (!stats.active && stats.advisors.length === 0) {
-			return stats.configured
-				? "Advisor setting is enabled, but no model is assigned to the 'advisor' role."
-				: "Advisor is disabled.";
+			return stats.configured ? `Advisor setting is enabled, but ${missingRole}.` : "Advisor is disabled.";
 		}
 		if (stats.advisors.length <= 1) {
 			const s = stats.advisors[0];
 			if (s && s.status === "no_model") {
-				return stats.configured
-					? "Advisor setting is enabled, but no model is assigned to the 'advisor' role."
-					: "Advisor is disabled.";
+				if (!stats.configured) return "Advisor is disabled.";
+				return s.unavailableModel === undefined
+					? `Advisor setting is enabled, but ${missingRole}.`
+					: `Advisor "${s.name}": configured model "${s.unavailableModel}" is unavailable.`;
 			}
 			const contextLine =
 				s.contextWindow > 0
@@ -3347,6 +3462,14 @@ export class SessionAdvisors {
 		}
 		const lines = [`Advisors enabled (${stats.advisors.length}):`];
 		for (const s of stats.advisors) {
+			if (s.status === "no_model") {
+				const reason =
+					s.unavailableModel === undefined
+						? missingRole
+						: `configured model "${s.unavailableModel}" is unavailable`;
+				lines.push(`  • ${s.name} [no_model] — ${reason}`);
+				continue;
+			}
 			const ctx =
 				s.contextWindow > 0
 					? `${s.contextTokens.toLocaleString()} / ${s.contextWindow.toLocaleString()} (${Math.round((s.contextTokens / s.contextWindow) * 100)}%)`
@@ -3390,7 +3513,7 @@ export class SessionAdvisors {
 		if (this.#advisors.length === 0) return null;
 		const dump = (a: ActiveAdvisor): string =>
 			options?.compact
-				? formatSessionHistoryMarkdown(a.agent.state.messages)
+				? formatSessionHistoryMarkdown(a.agent.state.messages, { audience: "human" })
 				: formatSessionDumpText({
 						messages: a.agent.state.messages,
 						systemPrompt: a.agent.state.systemPrompt,

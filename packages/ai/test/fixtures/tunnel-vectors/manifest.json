@@ -1,0 +1,412 @@
+{
+	"protocol": "omp-tunnel.v1",
+	"note": "Each case: decode `frames` in order against `anchor` (files hold raw bytes); expect `rebuilt` bytes or `error`.",
+	"cases": [
+		{
+			"name": "full",
+			"description": "First request on a socket: base 0, keep 0, no dictionary.",
+			"max_frame": 262144,
+			"anchor": null,
+			"seq": 1,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 0,
+				"keep": 0,
+				"len": 23440,
+				"sum": "4b493ba314be44e5",
+				"plen": 7695
+			},
+			"frames": [
+				"full.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn5.body.bin"
+			}
+		},
+		{
+			"name": "append",
+			"description": "One assistant turn and one tool result appended; the assistant content matches the response dictionary.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 16238,
+				"len": 28059,
+				"sum": "9443b63eb6fbf279",
+				"plen": 1146
+			},
+			"frames": [
+				"append.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn6.body.bin"
+			}
+		},
+		{
+			"name": "no-response-dictionary",
+			"description": "Same append against an anchor whose turn did not complete: the dictionary is the anchor body alone.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": null
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 16238,
+				"len": 28059,
+				"sum": "9443b63eb6fbf279",
+				"plen": 1778
+			},
+			"frames": [
+				"no-response-dictionary.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn6.body.bin"
+			}
+		},
+		{
+			"name": "marker-move",
+			"description": "cache_control leaves the two newest user messages of the anchor and lands on the two newest of the new body.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5-marked.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 11534,
+				"len": 28133,
+				"sum": "ca670097eda9e5de",
+				"plen": 1082
+			},
+			"frames": [
+				"marker-move.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn6-marked.body.bin"
+			}
+		},
+		{
+			"name": "compaction",
+			"description": "History replaced by a summary; only the last four messages, system and tools survive from the anchor.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 88,
+				"len": 18463,
+				"sum": "4306ef335d44bba8",
+				"plen": 1556
+			},
+			"frames": [
+				"compaction.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn6-compacted.body.bin"
+			}
+		},
+		{
+			"name": "image",
+			"description": "A 60 KB incompressible image arrives; the payload spans REQ and several REQ_MORE frames at max_frame 16384.",
+			"max_frame": 16384,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 16238,
+				"len": 85104,
+				"sum": "83e1fae9b4a59806",
+				"plen": 45476
+			},
+			"frames": [
+				"image.frame-0.bin",
+				"image.frame-1.bin",
+				"image.frame-2.bin"
+			],
+			"expect": {
+				"rebuilt": "turn6-image.body.bin"
+			}
+		},
+		{
+			"name": "after-image",
+			"description": "The turn after the image: the image is reused from the anchor, not sent again.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 6,
+				"body": "turn6-image.body.bin",
+				"resp": "turn6-image.resp.bin"
+			},
+			"seq": 7,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 6,
+				"keep": 77902,
+				"len": 87619,
+				"sum": "a4468dbab0ba2680",
+				"plen": 639
+			},
+			"frames": [
+				"after-image.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn7-after-image.body.bin"
+			}
+		},
+		{
+			"name": "edited-history",
+			"description": "The first user message changed, so keep is small and nearly the whole body is matched from the dictionary.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 89,
+				"len": 28022,
+				"sum": "29205f47dfd36472",
+				"plen": 1219
+			},
+			"frames": [
+				"edited-history.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn6-edited.body.bin"
+			}
+		},
+		{
+			"name": "empty-suffix",
+			"description": "The body equals the anchor body: keep == len and the payload is a zstd frame of zero bytes.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 23440,
+				"len": 23440,
+				"sum": "4b493ba314be44e5",
+				"plen": 13
+			},
+			"frames": [
+				"empty-suffix.frame-0.bin"
+			],
+			"expect": {
+				"rebuilt": "turn5.body.bin"
+			}
+		},
+		{
+			"name": "bad-dictionary",
+			"description": "Frames encoded against a response the decoder does not hold: the content checksum (or sum) fails.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "other.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 16238,
+				"len": 28059,
+				"sum": "9443b63eb6fbf279",
+				"plen": 1146
+			},
+			"frames": [
+				"bad-dictionary.frame-0.bin"
+			],
+			"expect": {
+				"error": "bad_delta"
+			}
+		},
+		{
+			"name": "bad-sum",
+			"description": "A payload that decodes cleanly under a header whose sum belongs to another body.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 16238,
+				"len": 28059,
+				"sum": "4b493ba314be44e5",
+				"plen": 1146
+			},
+			"frames": [
+				"bad-sum.frame-0.bin"
+			],
+			"expect": {
+				"error": "bad_delta"
+			}
+		},
+		{
+			"name": "bad-keep",
+			"description": "keep points past the end of the anchor body.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 6,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 5,
+				"keep": 23441,
+				"len": 28059,
+				"sum": "9443b63eb6fbf279",
+				"plen": 1146
+			},
+			"frames": [
+				"bad-keep.frame-0.bin"
+			],
+			"expect": {
+				"error": "bad_delta"
+			}
+		},
+		{
+			"name": "base-unknown",
+			"description": "base names seq 4 while the decoder holds seq 5.",
+			"max_frame": 262144,
+			"anchor": {
+				"seq": 5,
+				"body": "turn5.body.bin",
+				"resp": "turn5.resp.bin"
+			},
+			"seq": 5,
+			"header": {
+				"path": "/v1/messages",
+				"h": {
+					"content-type": "application/json",
+					"anthropic-version": "2023-06-01",
+					"x-session-id": "vector-session"
+				},
+				"base": 4,
+				"keep": 16238,
+				"len": 28059,
+				"sum": "9443b63eb6fbf279",
+				"plen": 1146
+			},
+			"frames": [
+				"base-unknown.frame-0.bin"
+			],
+			"expect": {
+				"error": "base_unknown"
+			}
+		}
+	],
+	"response": {
+		"description": "A complete turn as sent by a server; RES_DATA chunks concatenate to one zstd frame of `body`.",
+		"seq": 6,
+		"frames": [
+			"response.frame-0.bin",
+			"response.frame-1.bin",
+			"response.frame-2.bin",
+			"response.frame-3.bin"
+		],
+		"body": "response.body.bin"
+	},
+	"control": {
+		"hello": "control.hello.bin",
+		"cancel": "control.cancel.bin",
+		"res_err": "control.res-err.bin",
+		"goaway": "control.goaway.bin",
+		"anchor_drop": "control.anchor-drop.bin"
+	}
+}

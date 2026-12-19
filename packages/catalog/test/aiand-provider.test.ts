@@ -31,7 +31,8 @@ describe("ai& provider support", () => {
 		const { fetch, calls } = listFetch([
 			{
 				id: "openai/gpt-oss-120b",
-				description: "OpenAI GPT OSS 120B",
+				name: "GPT OSS 120B",
+				description: "Open GPT reasoning model for self-hosted agents",
 				context_window: 131072,
 				capabilities: ["reasoning", "tool_calling"],
 				reasoning_efforts: ["low", "medium", "high"],
@@ -50,7 +51,8 @@ describe("ai& provider support", () => {
 
 		expect(calls).toMatchObject([{ url: "https://api.aiand.com/v1/models", authorization: "Bearer aiand-key" }]);
 		expect(models.get("openai/gpt-oss-120b")).toMatchObject({
-			name: "OpenAI GPT OSS 120B",
+			name: "GPT OSS 120B",
+			description: "Open GPT reasoning model for self-hosted agents",
 			reasoning: true,
 			thinking: { efforts: [Effort.Low, Effort.Medium, Effort.High], defaultLevel: Effort.Medium },
 			contextWindow: 131072,

@@ -30,7 +30,7 @@ describe("buildWorkspaceTree", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("sorts files and directories together by modification time", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		await seed(temp.path(), { "newest.txt": 4_000, "old.txt": 2_000, "recent-dir/": 3_000, "stale-dir/": 0 });
 		const { rendered } = await buildWorkspaceTree(temp.path());
 		expect(rendered.match(/newest\.txt|recent-dir\/|old\.txt|stale-dir\//g)).toEqual([
@@ -42,7 +42,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("keeps the newest entries, a truncation marker, and the oldest entry per directory", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		await seed(
 			temp.path(),
 			Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`file-${pad(i)}.txt`, (13 - i) * 1_000])),
@@ -58,7 +58,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("enforces the depth cap and skips hidden, excluded, and gitignored paths", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		await Bun.write(temp.join(".gitignore"), "ignored.txt\nignored-dir/\na/b/ignored-nested.txt\n");
 		await writeAll(temp, [
 			"kept.txt",
@@ -86,7 +86,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("lists dependency, VCS, and build directories in explicit directory reads only", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		await writeAll(temp, ["package.json", "dist/esm/index.js", "node_modules/dep/index.js", ".git/HEAD"]);
 		const listing = await buildDirectoryTree(temp.path(), { maxDepth: 2 });
 		for (const entry of ["- package.json", "- dist/", "- esm/", "- node_modules/", "- dep/", "- .git/", "- HEAD"]) {
@@ -98,7 +98,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("caps the rendered tree at the hard line limit", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		const entries: Record<string, number> = {};
 		for (let d = 0; d < 12; d += 1) {
 			for (let f = 0; f < 12; f += 1) entries[`dir-${pad(d)}/file-${pad(f)}.txt`] = f;
@@ -113,12 +113,12 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("rejects native scan failures instead of returning an empty listing", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		await expect(buildDirectoryTree(temp.join("missing"))).rejects.toThrow(/missing|not found/i);
 	});
 
 	it("renders an unreadable directory's error as one bounded, control-free line", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		vi.spyOn(natives, "listWorkspace").mockResolvedValue({
 			entries: [{ path: "blocked", fileType: natives.FileType.Dir, mtime: Date.now(), size: undefined }],
 			agentsMdFiles: [],
@@ -136,7 +136,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("can keep root entries uncapped while truncating child directories", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		const entries: Record<string, number> = { "child/": 30_000, ".DS_Store": 40_000 };
 		for (let i = 0; i < 13; i += 1) {
 			entries[`root-${pad(i)}.txt`] = i;
@@ -155,7 +155,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("returns AGENTS.md files at directory depths one through four", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		const dirs = ["", "one", "one/two", "one/two/three", "one/two/three/four", "one/two/three/four/five"];
 		const files = dirs.map(dir => path.posix.join(dir, "AGENTS.md"));
 		await writeAll(temp, files, "rules");
@@ -163,7 +163,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("surfaces gitignored AGENTS.md files but not AGENTS.md under ignored directories", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		await Bun.write(temp.join(".gitignore"), "src/AGENTS.md\nignored-dir/\nnode_modules/\n.git/\n.hidden/\n");
 		const ignored = ["ignored-dir", "node_modules", ".git", ".hidden"];
 		await writeAll(temp, ["src/AGENTS.md", "src/main.ts", ...ignored.map(dir => `${dir}/AGENTS.md`)], "rules");
@@ -174,7 +174,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("keeps aligned metadata and absolute mtimes stable in the workspace prompt", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		// Fixed past mtime (2025-01-02 03:04 UTC) so the absolute render is deterministic.
 		const fixed = Date.UTC(2025, 0, 2, 3, 4, 0) - BASE;
 		await seed(temp.path(), { "short.txt": fixed, "much-longer-name.txt": [fixed, "ten bytes!"] });
@@ -194,7 +194,7 @@ describe("buildWorkspaceTree", () => {
 	});
 
 	it("keeps relative ages with compact directory metadata spacing", async () => {
-		using temp = TempDir.createSync("@workspace-tree-");
+		using temp = TempDir.createSync("workspace-tree-");
 		await seed(temp.path(), { "recent.txt": 60_000 - 5 * 60_000 });
 		const tree = await buildDirectoryTree(temp.path(), { maxDepth: 1 });
 		expect(tree.rendered).toMatch(/^\.\n  - recent\.txt 1B \d+[smhdw]+ ago$/u);

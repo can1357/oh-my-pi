@@ -893,11 +893,6 @@ export async function traceFingerprintForEtag(fileParam: string): Promise<TraceF
 	}
 }
 
-export function traceMemoForTests(): { file: string; mtimeMs: number } | undefined {
-	if (!traceMemo) return undefined;
-	return { file: traceMemo.file, mtimeMs: traceMemo.entry.mtimeMs };
-}
-
 /**
  * Assemble the full span tree for one root session transcript.
  * Throws {@link TracePathError} for paths outside the sessions root; ENOENT

@@ -19,7 +19,7 @@ const managers: AsyncJobManager[] = [];
 
 beforeEach(() => {
 	settingsState = beginSettingsTest();
-	temp = TempDir.createSync("@eval-mcp-progress-");
+	temp = TempDir.createSync("eval-mcp-progress-");
 	setAgentDir(path.join(temp.path(), "agent"));
 });
 
@@ -35,7 +35,7 @@ function makeSession(tool: AgentTool): ToolSession {
 	return {
 		cwd: temp.path(),
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false, "eval.autoProvision": false }),
+		settings: Settings.isolated({ "eval.autoProvision": false }),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,
@@ -145,12 +145,10 @@ describe("MCP progress through the shared Eval tool bridge", () => {
 			asyncJobManager: manager,
 			settings: Settings.isolated({
 				"eval.autoProvision": false,
-				"eval.autoBackground.enabled": true,
-				"eval.autoBackground.thresholdMs": 10,
 			}),
 		});
 		try {
-			const run = runCell(evalTool, "background", CALL);
+			const run = runCell(evalTool, "background", CALL, 1.05);
 			const { frames } = run;
 			const result = await run.result;
 			expect(result.details?.async?.state).toBe("running");

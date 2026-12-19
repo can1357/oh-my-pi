@@ -53,6 +53,7 @@ async function openSettings(session: AgentSession, settings: Settings) {
 		statusLine: createInteractiveModeContext().statusLine,
 		shell: {
 			focus: () => {},
+			native: () => false,
 			overlays: {
 				show: (factory: () => unknown) => {
 					createRoot(factory);
@@ -134,7 +135,7 @@ describe("todo backend", () => {
 	let sessions: AgentSession[];
 
 	beforeEach(() => {
-		dir = TempDir.createSync("@omp-todo-backend-");
+		dir = TempDir.createSync("omp-todo-backend-");
 		sessions = [];
 	});
 
@@ -625,6 +626,18 @@ describe("todo backend", () => {
 			if (!tool) throw new Error("todo tool is not active");
 			return tool.execute("call", params, signal, undefined, context);
 		};
+		/** The todo tool without the wrappers the registered one sits behind. */
+		const bareTodo = (session: AgentSession): TodoTool =>
+			new TodoTool({
+				cwd: dir.path(),
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: session.settings,
+				getTodoPhases: () => session.getTodoPhases(),
+				setTodoPhases: phases => session.setTodoPhases(phases),
+				applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
+			});
 
 		it("an accepted change commits, and the backend then gets one replace of the committed list, even an unchanged one", async () => {
 			const backend = tracker("tracker", true);
@@ -752,16 +765,7 @@ describe("todo backend", () => {
 			] as const) {
 				const { session } = await open([...extensions], backend);
 				// The registered tool sits behind wrappers that defer its first step.
-				const result = new TodoTool({
-					cwd: dir.path(),
-					hasUI: false,
-					getSessionFile: () => null,
-					getSessionSpawns: () => "*",
-					settings: session.settings,
-					getTodoPhases: () => session.getTodoPhases(),
-					setTodoPhases: phases => session.setTodoPhases(phases),
-					applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
-				}).execute("call", { op: "init", items: ["a"] });
+				const result = bareTodo(session).execute("call", { op: "init", items: ["a"] });
 				expect(contents(session)).toEqual(["a"]);
 				await result;
 			}
@@ -949,7 +953,9 @@ describe("todo backend", () => {
 			const { session } = await open([backend.extension], "tracker");
 			const abort = new AbortController();
 			abort.abort();
-			const result = await call(session, { op: "init", items: ["a"] }, abort.signal);
+			// The registered tool's wrapper rejects an already-aborted call before the tool runs (see
+			// agent-session-acp-permission.test.ts); the tool itself must still leave the backend alone.
+			const result = await bareTodo(session).execute("call", { op: "init", items: ["a"] }, abort.signal);
 			await session.dispose();
 
 			expect(textOf(result)).toContain("aborted");

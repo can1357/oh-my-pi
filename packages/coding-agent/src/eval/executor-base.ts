@@ -12,12 +12,14 @@ import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../tools/output-meta";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
+import type { CellTouchLog } from "./touch-log";
 import type { EvalDisplayOutput } from "./types";
+import type { FileChange } from "../tools/file-changes";
 
 /**
  * Constructor for a language executor's cancellation error. Each backend
@@ -84,8 +86,10 @@ export interface KernelExecutorBaseOptions {
 	signal?: AbortSignal;
 	onStatus?: (event: JsStatusEvent) => void;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
+	/** Each file the cell's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
+	/** Host collector shared by this cell's I/O and bridged writes. */
+	touchLog?: CellTouchLog;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
@@ -361,7 +365,7 @@ function createBridgeAbortShield(source: AbortSignal | undefined): BridgeAbortSh
 		}
 		if (event.op !== EVAL_TIMEOUT_RESUME_OP || pauseDepth === 0) return;
 		pauseDepth--;
-		if (shield.abortRequested && !controller.signal.aborted) controller.abort(abortReason);
+		if (pauseDepth === 0 && shield.abortRequested && !controller.signal.aborted) controller.abort(abortReason);
 	};
 	shield.dispose = (): void => {
 		removeAbortListener?.();
@@ -414,6 +418,9 @@ export const MANAGED_KERNEL_ENV_KEYS = [
 	"PI_TOOL_BRIDGE_TOKEN",
 	"PI_TOOL_BRIDGE_SESSION",
 	"PI_EVAL_LOCAL_ROOTS",
+	"PI_TOUCH_SOCK",
+	"PI_TOUCH_ID",
+	"PI_TOUCH_SYNC",
 ] as const;
 
 interface ManagedKernelEnvOptions {
@@ -422,6 +429,8 @@ interface ManagedKernelEnvOptions {
 	bridgeSessionId?: string;
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
+	/** Shared touch endpoint and scoped route exported to the kernel and its subprocesses. */
+	touchLog?: { sock: string; id: string };
 }
 interface ManagedKernelEnvPolicy {
 	sparse?: boolean;
@@ -437,6 +446,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
+	const route = options.touchLog;
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
 		if (options.sessionFile) patch.PI_SESSION_FILE = options.sessionFile;
@@ -447,6 +457,11 @@ export function buildManagedKernelEnvPatch(
 			patch.PI_TOOL_BRIDGE_SESSION = options.bridgeSessionId ?? "";
 		}
 		if (localRoots) patch.PI_EVAL_LOCAL_ROOTS = JSON.stringify(localRoots);
+		if (route) {
+			patch.PI_TOUCH_SOCK = route.sock;
+			patch.PI_TOUCH_ID = route.id;
+			patch.PI_TOUCH_SYNC = "1";
+		}
 		return patch;
 	}
 	return {
@@ -456,6 +471,9 @@ export function buildManagedKernelEnvPatch(
 		PI_TOOL_BRIDGE_TOKEN: options.bridge?.token ?? null,
 		PI_TOOL_BRIDGE_SESSION: options.bridge && options.bridgeSessionId ? options.bridgeSessionId : null,
 		PI_EVAL_LOCAL_ROOTS: localRoots && Object.keys(localRoots).length > 0 ? JSON.stringify(localRoots) : null,
+		PI_TOUCH_SOCK: route?.sock ?? null,
+		PI_TOUCH_ID: route?.id ?? null,
+		PI_TOUCH_SYNC: route ? "1" : null,
 	};
 }
 
@@ -550,7 +568,7 @@ export async function executeWithKernelBase<
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});
@@ -607,7 +625,9 @@ export async function executeWithKernelBase<
 					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,
 					emitStatus,
-					onReply: options.onReply,
+					onText: text => sink.push(text),
+					onFileChange: options.onFileChange,
+					touchLog: options.touchLog,
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},
@@ -637,9 +657,11 @@ export async function executeWithKernelBase<
 			const timedOut = result.timedOut || abortShield.timedOut;
 			const annotation = timedOut
 				? formatKernelTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs, result.kernelKilled ?? false)
-				: result.kernelKilled && !abortShield.abortRequested
-					? "kernel died mid-cell; completion uncertain, not replayed"
-					: undefined;
+				: !result.kernelKilled
+					? undefined
+					: abortShield.abortRequested
+						? "interrupted; kernel killed, state gone"
+						: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,

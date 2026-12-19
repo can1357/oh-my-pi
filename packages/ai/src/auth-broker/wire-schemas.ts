@@ -26,7 +26,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -36,6 +36,7 @@ import type {
 	CredentialBlockResponse,
 	CredentialBlockSnapshot,
 	CredentialBlocksDeleteResponse,
+	CredentialDisableIfMatchesRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
@@ -75,8 +76,6 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
 	"refreshExpires?": "number",
 	"scope?": "string",
@@ -103,8 +102,6 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
 	"refreshExpires?": "number",
 	"scope?": "string",
@@ -261,6 +258,7 @@ const usageLimitSchema = type({
 	"window?": usageWindowSchema,
 	amount: usageAmountSchema,
 	"status?": readEnumOrUnknown(usageStatusSchema),
+	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
 });
 
@@ -390,6 +388,12 @@ export const credentialDisableRequestSchema: FluentType<{ cause?: string }> = ty
 
 export const credentialDisableResponseSchema: FluentType<CredentialDisableResponse> = type({
 	ok: "boolean",
+});
+
+export const credentialDisableIfMatchesRequestSchema: FluentType<CredentialDisableIfMatchesRequest> = type({
+	"+": "reject",
+	"cause?": "string",
+	expectedData: "string",
 });
 
 /** One disabled-credential tombstone — identity + cause, never token material. */

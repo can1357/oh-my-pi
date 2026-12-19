@@ -1,8 +1,8 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
-import { describe, expect, it, spyOn } from "bun:test";
+import { $env, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { describe, expect, it, spyOn, vi } from "bun:test";
 import {
 	type Answer,
 	type ApiKeyResolveContext,
@@ -23,8 +23,8 @@ import {
 	type TextBackend,
 	TextJudge,
 } from "@oh-my-pi/pi-ai";
-import type { ImageContent } from "@oh-my-pi/pi-ai/types";
-import { ConfigurationError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import type { ImageContent, Usage } from "@oh-my-pi/pi-ai/types";
+import { ConfigurationError, ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
 
@@ -100,8 +100,15 @@ const luna = model("gpt-6-luna-decisions", "openai-decisions", "openai", "https:
 const clefUrl = "https://api.cloudflare.com/client/v4/accounts/<account>/ai/run";
 const clef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl, TEXT_ONLY);
 const visionClef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl);
+const proxiedClef = model(
+	"@cf/cloudflare/clef",
+	"workers-ai-systemone",
+	"opencode-cf",
+	"https://clef-proxy.example/workers-ai/run",
+);
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
+const subq = model("subq-snap-1.3", "subq-systemone", "subq", "https://api.subq.ai");
 
 const request = {
 	state: "Help! My payouts have been failing for 3 days.",
@@ -303,6 +310,15 @@ describe("TextJudge", () => {
 			level: { type: "choice", choice: "high", probabilities: { low: 0, high: 1 }, confidence: 1 },
 			sev: { type: "score", score: 1, probabilities: { "0": 0, "1": 1 }, confidence: 1 },
 		});
+	});
+
+	it("keeps a __proto__ question id as an own answer in the text judge", async () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Proto?"},"normal":{"type":"noul","instructions":"Normal?"}}',
+		);
+		const { answers } = await new TextJudge(backend("__proto__: yes\nnormal: no")).judge({ state: "s", questions });
+		expect(Object.keys(answers).sort()).toEqual(["__proto__", "normal"]);
+		expect(Reflect.get(answers, "__proto__")).toEqual({ type: "noul", noul: 1 });
 	});
 
 	it("retries one malformed chat answer with the format-correction prompt", async () => {
@@ -630,6 +646,92 @@ describe("NativeJudge", () => {
 		expect(partial.cost.total).toBeCloseTo((5 * rates.input) / 1_000_000);
 	});
 
+	describe("Bifrost routing headers", () => {
+		const routedBy = (model: string, headers: Record<string, string>) =>
+			native({
+				model,
+				fetch: async () =>
+					Response.json(
+						{ model: "claude-sonnet-4-6", answers: { urgent: { type: "noul", noul: 0.92 } } },
+						{ headers },
+					),
+			}).judge(request);
+
+		it("records the model Bifrost reports serving in place of the sent selector", async () => {
+			const bare = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			expect(bare.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
+
+			const qualified = await routedBy("openai/judge", {
+				"x-bifrost-routing-info-requested-provider": "openai",
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			expect(qualified.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
+		});
+
+		it("reports no route for another request's headers, a same-model route, or no headers", async () => {
+			const foreign = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "other-judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			const resolvedOnly = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "judge",
+			});
+			const direct = await routedBy("judge", {});
+			for (const result of [foreign, resolvedOnly, direct]) expect(result.gatewayRoute).toBeUndefined();
+		});
+
+		it("prices each chunk of a split judgment at its own route before summing", async () => {
+			const routed = { provider: "anthropic", model: "claude-sonnet-4-6" };
+			const judge = native({
+				model: "judge",
+				maxQuestions: 1,
+				fetch: async (_url, init) => {
+					const [id] = Object.keys(JSON.parse(String(init?.body)).questions);
+					return Response.json(
+						{ model: "judge", answers: { [id]: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1 } },
+						{
+							headers:
+								id === "a"
+									? {
+											"x-bifrost-routing-info-requested-model": "judge",
+											"x-bifrost-routing-info-provider": routed.provider,
+											"x-bifrost-routing-info-model": routed.model,
+										}
+									: {},
+						},
+					);
+				},
+			});
+			const priced: (typeof routed | undefined)[] = [];
+			const result = await judge.judge(
+				{
+					state: "s",
+					questions: { a: { type: "noul", instructions: "A?" }, b: { type: "noul", instructions: "B?" } },
+				},
+				{
+					priceUsage: (usage, route) => {
+						priced.push(route);
+						usage.cost.total = route ? 10 : 1;
+					},
+				},
+			);
+			expect(priced).toHaveLength(2);
+			expect(priced).toContainEqual(routed);
+			expect(priced).toContainEqual(undefined);
+			expect(result.usage.cost.total).toBe(11);
+			expect(result.gatewayRoute).toEqual(routed);
+		});
+	});
+
 	it("preserves OpenRouter state roots and appends validated image data URLs to state", async () => {
 		const details = ["auto", "low", "high", "original"] as const;
 		const images = details.map(detail => ({ type: "image" as const, data: JEV_PNG, mimeType: "image/png", detail }));
@@ -674,6 +776,28 @@ describe("NativeJudge", () => {
 			image_url: { url: `data:${image.mimeType};base64,${image.data}` },
 		}));
 		expect(sent[3].body.state).toEqual([request.state, ...smallParts]);
+	});
+
+	it("posts Stencil Cloud systemone images as OpenRouter media parts, never TypeSafe's refused header", async () => {
+		const { sent, fetch } = recorder();
+		const image = { type: "image" as const, data: JEV_PNG, mimeType: "image/png" };
+		await native({
+			api: "stencil-systemone",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test/v1",
+			model: "jev-latest",
+			supportsImages: true,
+			fetch,
+		}).judge({ ...request, images: [image] });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://cloud.example.test/v1/systemone");
+		expect(sent[0].body.state).toEqual([
+			request.state,
+			{ type: "image_url", image_url: { url: `data:image/png;base64,${JEV_PNG}` } },
+		]);
+		expect(sent[0].body).not.toHaveProperty("assets");
+		expect(imageHeader(sent[0])).toBeNull();
 	});
 
 	it("posts OpenRouter decisions with the model's compat routing and extraBody, carrying the billed cost", async () => {
@@ -762,6 +886,35 @@ describe("NativeJudge", () => {
 		await expect(mismatched.judge(request)).rejects.toThrow(/missing a "noul" answer/);
 	});
 
+	it.each([1.2, -0.1, null])("rejects a noul answer of %p outside [0, 1], reporting the billed usage", async noul => {
+		const onPartialUsage = vi.fn();
+		const judge = native({ fetch: async () => answered({ urgent: { type: "noul", noul } }) });
+		const rejection = await judge.judge(request, { onPartialUsage }).catch((error: unknown) => error);
+		expect(rejection).toBeInstanceOf(ProviderResponseError);
+		expect(rejection).toMatchObject({ kind: "envelope", message: expect.stringMatching(/out-of-range "noul"/) });
+		expect(onPartialUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls[0][0]).toMatchObject({ input: 5, output: 1, totalTokens: 6 });
+	});
+
+	it("prices and reports the usage of a rejected response, and stays silent when none was reported", async () => {
+		const onPartialUsage = vi.fn();
+		const priceUsage = vi.fn((usage: Usage) => {
+			usage.cost.total = 0.25;
+		});
+		const mismatched = native({ fetch: async () => answered({ urgent: { type: "choice", choice: "x" } }) });
+		await expect(mismatched.judge(request, { onPartialUsage, priceUsage })).rejects.toThrow(/missing a "noul"/);
+		expect(priceUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls).toEqual([[expect.objectContaining({ input: 5, output: 1 })]]);
+		expect(onPartialUsage.mock.calls[0][0].cost.total).toBe(0.25);
+
+		onPartialUsage.mockClear();
+		const unbilled = native({
+			fetch: async () => answered({ urgent: { type: "choice", choice: "x" } }, { usage: {} }),
+		});
+		await expect(unbilled.judge(request, { onPartialUsage })).rejects.toThrow(/missing a "noul"/);
+		expect(onPartialUsage).not.toHaveBeenCalled();
+	});
+
 	it("splits a request above maxQuestions into chunks, merging answers and usage", async () => {
 		const questions = manyQuestions(20);
 		const judgeWith = (maxQuestions: number | undefined) => {
@@ -810,6 +963,41 @@ describe("NativeJudge", () => {
 			native({ maxQuestions: 8, fetch }).judge({ state: "s", questions: manyQuestions(20) }),
 		).rejects.toBeInstanceOf(JudgmentApiError);
 		expect(aborted).toBe(2);
+	});
+
+	it("counts a rejected chunk's usage with the answered chunks' in the partial usage", async () => {
+		const { promise: answered1, resolve } = Promise.withResolvers<void>();
+		const { fetch } = recorder(async body => {
+			if ("q1" in body.questions) {
+				// Reply only once the answered chunk is in, so the rejection cannot abort it.
+				await answered1;
+				return answered({ q1: { type: "choice", choice: "x" } }, { usage: { input_tokens: 7, output_tokens: 2 } });
+			}
+			return answered({ q0: { type: "noul", noul: 0.5 } }, { usage: { input_tokens: 10, output_tokens: 1 } });
+		});
+		const onPartialUsage = vi.fn();
+
+		await expect(
+			native({ maxQuestions: 1, fetch }).judge(
+				{ state: "s", questions: manyQuestions(2) },
+				{ onPartialUsage, priceUsage: () => resolve() },
+			),
+		).rejects.toThrow(/missing a "noul" answer for question "q1"/);
+		expect(onPartialUsage).toHaveBeenCalledTimes(1);
+		expect(onPartialUsage.mock.calls[0][0]).toMatchObject({ input: 17, output: 3, totalTokens: 20 });
+	});
+
+	it("keeps a __proto__ question id as an own answer, whole or split", async () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Proto?"},"normal":{"type":"noul","instructions":"Normal?"}}',
+		);
+		const { fetch } = recorder(body =>
+			answered(Object.fromEntries(Object.keys(body.questions).map(id => [id, { type: "noul", noul: 0.5 }]))),
+		);
+		const whole = await native({ fetch }).judge({ state: "s", questions });
+		expect(Object.keys(whole.answers).sort()).toEqual(["__proto__", "normal"]);
+		const split = await native({ maxQuestions: 1, fetch }).judge({ state: "s", questions });
+		expect(Object.keys(split.answers).sort()).toEqual(["__proto__", "normal"]);
 	});
 
 	it("keeps at most four chunks of one split judgment in flight", async () => {
@@ -877,6 +1065,73 @@ function decisionAnswers(damaged: string, team: string): Record<string, Answer> 
 		severity: { type: "score", score: 1.1, confidence: 0.7, probabilities: { "0": 0.1, "1": 0.7, "2": 0.2 } },
 	};
 }
+
+describe("NativeJudge GitHub Copilot decision models", () => {
+	// Rows keep the path-less host discovery used; each credential may name its own.
+	const copilotRoot = "https://api.githubcopilot.com";
+	const businessKey = JSON.stringify({ token: "gho_business", apiEndpoint: "https://api.business.githubcopilot.com" });
+	const systemOneAnswer = () =>
+		Response.json({ model: "microsoft-decision-1.1", answers: { urgent: { type: "noul", noul: 0.9 } } });
+
+	it.each([
+		["a plan endpoint", businessKey, "https://api.business.githubcopilot.com", "gho_business"],
+		[
+			"an enterprise domain",
+			JSON.stringify({ token: "ghu_enterprise", enterpriseUrl: "ghe.example.com" }),
+			"https://copilot-api.ghe.example.com",
+			"ghu_enterprise",
+		],
+		["a raw GitHub token", "gho_raw", copilotRoot, "gho_raw"],
+	])("posts System One for a credential with %s to its host with its GitHub token", async (_, key, host, token) => {
+		const { sent, fetch } = recorder(systemOneAnswer);
+		const microsoft = model("microsoft-decision-1-1", "typesafe", "github-copilot", copilotRoot);
+
+		const result = await createNativeJudge(microsoft, { apiKey: key, fetch }).judge(request);
+
+		expect([sent[0].url, sent[0].headers.get("authorization")]).toEqual([`${host}/v1/systemone`, `Bearer ${token}`]);
+		expect(result.answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+	});
+
+	it("replaces the catalog's CLI identity with COPILOT_INTEGRATION_ID", async () => {
+		const { sent, fetch } = recorder(systemOneAnswer);
+		const microsoft = model("microsoft-decision-1-1", "typesafe", "github-copilot", copilotRoot, {
+			headers: { "Copilot-Integration-Id": "copilot-developer-cli" },
+		});
+		const judge = createNativeJudge(microsoft, { apiKey: businessKey, headers: microsoft.headers, fetch });
+
+		const previous = $env.COPILOT_INTEGRATION_ID;
+		try {
+			delete $env.COPILOT_INTEGRATION_ID;
+			await judge.judge(request);
+			$env.COPILOT_INTEGRATION_ID = "copilot-chat";
+			await judge.judge(request);
+		} finally {
+			if (previous === undefined) delete $env.COPILOT_INTEGRATION_ID;
+			else $env.COPILOT_INTEGRATION_ID = previous;
+		}
+
+		expect(sent.map(call => call.headers.get("copilot-integration-id"))).toEqual([
+			"copilot-developer-cli",
+			"copilot-chat",
+		]);
+	});
+
+	it("posts OpenAI Decisions under the rule-owned `/v1` base path, after a provider override", async () => {
+		const { sent, fetch } = recorder(() =>
+			Response.json({ model: "gpt-6-luna", answers: [{ type: "predicate", name: "urgent", probability: 0.8 }] }),
+		);
+		const luna = model("gpt-6-luna-decisions", "openai-decisions", "github-copilot", copilotRoot);
+		const proxied = { ...luna, baseUrl: "https://copilot-proxy.example" };
+
+		await createNativeJudge(luna, { apiKey: businessKey, fetch }).judge(request);
+		await createNativeJudge(proxied, { apiKey: businessKey, fetch }).judge(request);
+
+		expect(sent.map(call => call.url)).toEqual([
+			"https://api.business.githubcopilot.com/v1/decisions",
+			"https://copilot-proxy.example/v1/decisions",
+		]);
+	});
+});
 
 describe("NativeJudge OpenAI Decisions dialect", () => {
 	const visionLuna = { ...luna, input: ["text" as const, "image" as const] };
@@ -1168,6 +1423,81 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 			await expect(judge.judge(request)).rejects.toBeInstanceOf(ConfigurationError);
 		});
 		expect(sent).toHaveLength(0);
+	});
+
+	it("posts SubQ Snap with its mediaType/base64 image objects and decodes System One answers", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		const result = await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({
+			state,
+			questions: URGENT,
+			images: IMAGE_REFS,
+		});
+
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer subq_sk_test");
+		expect(sent[0].body).toEqual({
+			state,
+			model: "subq-snap-1.3",
+			questions: URGENT,
+			images: [
+				{ mediaType: "image/png", base64: "AQID" },
+				{ mediaType: "image/jpeg", base64: "BAUG" },
+			],
+		});
+		expect(result.answers.urgent.noul).toBe(0.98);
+		expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+	});
+
+	it("omits the SubQ images field for a text-only judgment", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].body).toEqual({ state, model: "subq-snap-1.3", questions: URGENT });
+	});
+
+	it("strips a merged chat /v1 suffix before posting SubQ Snap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const proxied = model("subq-snap-1.3", "subq-systemone", "subq", "https://proxy.example/subq/v1/");
+
+		await createNativeJudge(proxied, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].url).toBe("https://proxy.example/subq/v1/systemone");
+	});
+
+	it("rejects a seventeenth SubQ image before fetching", async () => {
+		const { sent, fetch } = recorder();
+		const images = Array.from({ length: 17 }, () => IMAGE_REFS[0]);
+
+		await expectInvalid(
+			createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images }),
+		);
+
+		expect(sent).toHaveLength(0);
+	});
+
+	it("accepts a SubQ image batch above the retired 8 MiB total cap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const images = [png(3 * 1024 * 1024), png(3 * 1024 * 1024), png(3 * 1024 * 1024)];
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
+	});
+
+	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const judge = createNativeJudge(proxiedClef, { apiKey: "proxy-token", fetch });
+		await withEnv({ CLOUDFLARE_ACCOUNT_ID: undefined }, async () => {
+			const result = await judge.judge({ state, questions: URGENT, images: IMAGE_REFS });
+			expect(sent[0].url).toBe("https://clef-proxy.example/workers-ai/run/@cf/cloudflare/clef");
+			expect(sent[0].headers.get("authorization")).toBe("Bearer proxy-token");
+			expect(sent[0].body).toEqual({ state, model: "clef", questions: URGENT, images: IMAGE_URLS });
+			expect(result.answers.urgent.noul).toBe(0.98);
+			expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+		});
 	});
 
 	it("describes the media data URLs Drex rejects in state, instructions and criteria, keeping other text verbatim", async () => {

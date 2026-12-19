@@ -145,6 +145,7 @@ const validSamples: Record<SchemaName, unknown> = {
 	credentialRefreshResponseSchema: { entry: CREDENTIAL_ENTRY },
 	credentialDisableRequestSchema: {},
 	credentialDisableResponseSchema: { ok: true },
+	credentialDisableIfMatchesRequestSchema: { cause: "refresh failed", expectedData: '{"access":"a"}' },
 	disabledCredentialSummarySchema: {
 		id: 7,
 		provider: "anthropic",
@@ -181,7 +182,7 @@ describe("auth-broker public wire schemas", () => {
 		}
 	});
 
-	const routing = { region: "eu", inferenceRegion: "global", activeOrganizationId: "org-test" };
+	const routing = { region: "eu" };
 	test.each<[SchemaName, unknown]>([
 		["oauthCredentialSchema", { ...REAL_OAUTH, ...routing }],
 		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, ...routing }],
@@ -217,9 +218,7 @@ describe("auth-broker public wire schemas", () => {
 		["remoteOauthCredentialSchema", REAL_OAUTH],
 		["oauthCredentialSchema", { ...REAL_OAUTH, access: "" }],
 		["oauthCredentialSchema", { ...REAL_OAUTH, region: 42 }],
-		["oauthCredentialSchema", { ...REAL_OAUTH, inferenceRegion: "apac" }],
 		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, region: 42 }],
-		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, activeOrganizationId: 42 }],
 		["apiKeyCredentialSchema", { ...API_KEY, extra: true }],
 		["apiKeyCredentialSchema", { ...API_KEY, source: "environment" }],
 		["credentialUploadRequestSchema", { provider: "", credential: REAL_OAUTH }],
@@ -229,6 +228,8 @@ describe("auth-broker public wire schemas", () => {
 		["credentialBlockDeleteRequestSchema", { ...BLOCK }],
 		["credentialDisableRequestSchema", { cause: 1 }],
 		["credentialDisableRequestSchema", { extra: true }],
+		["credentialDisableIfMatchesRequestSchema", { cause: "refresh failed" }],
+		["credentialDisableIfMatchesRequestSchema", { expectedData: "{}", extra: true }],
 		["snapshotResponseSchema", { ...SNAPSHOT, generation: 1.5 }],
 		["snapshotEntrySchema", { ...SNAPSHOT_ENTRY, id: 1.5 }],
 		["snapshotStreamEventSchema", { ...STREAM_ENTRY, kind: "snapshot" }],

@@ -11,7 +11,7 @@ describe("/fresh slash command", () => {
 			return result;
 		});
 		await Promise.resolve();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(h.handleFreshCommand).toHaveBeenCalledTimes(1);
 		expect(settled).toBe(false);
 

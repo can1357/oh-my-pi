@@ -25,12 +25,12 @@ test.each([
 	["my-pkg@1.2.3", false],
 	["name@marketplace", false],
 ])("classifies %s for local linking or installation", (spec, local) => {
-	using dir = TempDir.createSync("@omp-install-");
+	using dir = TempDir.createSync("omp-install-");
 	expect(looksLikeLocalPath(spec, dir.path())).toBe(local);
 });
 
 test("only treats a bare name as local if its directory exists", async () => {
-	using dir = TempDir.createSync("@omp-install-");
+	using dir = TempDir.createSync("omp-install-");
 	await fs.mkdir(dir.join("vendored-ext"));
 	expect(looksLikeLocalPath("vendored-ext", dir.path())).toBe(true);
 	expect(looksLikeLocalPath("missing-pkg", dir.path())).toBe(false);

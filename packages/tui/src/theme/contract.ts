@@ -87,3 +87,16 @@ export interface Theme {
 	hex(color: string): string;
 	readonly symbols: SymbolSet;
 }
+
+const kCacheId = Symbol("pi-tui.theme.cache-id");
+let lastCacheId = 0;
+
+interface CacheTaggedTheme extends Theme {
+	[kCacheId]?: number;
+}
+
+/** A number unique to `theme` for render cache keys: a reloaded theme is a new object, so rows cached under the old one miss. */
+export function themeCacheId(theme: Theme): number {
+	const tagged: CacheTaggedTheme = theme;
+	return (tagged[kCacheId] ??= ++lastCacheId);
+}

@@ -1,21 +1,24 @@
-import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
+import { type ArtifactAllocator, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
-import { executeInVmContext, hasLiveVmContext } from "./context-manager";
+import { executeInVmContext, hasLiveVmContext, JsRunStoppedError } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
 import type { JsStatusEvent } from "./shared/types";
+import type { FileChange } from "../../tools/file-changes";
 
 import { cfgEvalAutoProvision } from "../settings";
+import { openCellTouchLog } from "../touch-log";
+import { touchHookDir } from "../touch-hook/stage";
 
 export interface JsExecutorOptions {
 	cwd?: string;
@@ -29,8 +32,8 @@ export interface JsExecutorOptions {
 	idleTimeoutMs?: number;
 	onChunk?: (chunk: string) => Promise<void> | void;
 	onStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
+	/** Each file the cell's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
 	signal?: AbortSignal;
 	sessionId: string;
 	parentToolCallId?: string;
@@ -66,11 +69,17 @@ function isTimeoutReason(reason: unknown): boolean {
 
 const JS_PACKAGE_INSTALL_TIMEOUT_MS = 10 * 60_000;
 
-function formatJsTimeoutAnnotation(timeoutMs: number | undefined): string {
-	// Timeout cancellation force-kills the worker (the only way to interrupt
-	// synchronous user code), which discards the persistent VM state. Say so,
-	// or the model will keep referencing variables that no longer exist.
-	return `${formatTimeoutNotice(timeoutMs)}; JS worker killed, state gone`;
+/**
+ * Notice for a cancelled cell that had started running: `cancellation` (`timed out after 30s`, `interrupted`), the
+ * host call it was waiting on, and whether its state survived. A run stuck in its own code is stopped by killing the
+ * worker (the only way to interrupt synchronous code), which discards every global; one only waiting on host calls
+ * unwinds with its state kept. Say which, or the model keeps referencing variables that no longer exist or rebuilds
+ * ones that do.
+ */
+function formatJsStopAnnotation(cancellation: string, error: unknown): string {
+	const stopped = error instanceof JsRunStoppedError ? error : undefined;
+	const during = stopped?.during ? ` while ${stopped.during} ran` : "";
+	return `${cancellation}${during}; ${stopped?.workerKilled === false ? "JS state kept" : "JS worker killed, state gone"}`;
 }
 
 function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean): string {
@@ -85,8 +94,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
 		allocateArtifact: options.allocateArtifact,
-		spillThreshold: DEFAULT_MAX_BYTES,
-		headBytes: resolveOutputSinkHeadBytes(options.session.settings),
+		...resolveOutputSinkWindows(options.session.settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(options.session.settings),
 		maxColumns: resolveOutputMaxColumns(options.session.settings),
 		onChunk: chunk => options.onChunk?.(chunk),
@@ -106,6 +114,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	let runtimeEntered = false;
 	const filename = options.filename ?? `js-cell-${crypto.randomUUID()}.js`;
 	const cwd = options.cwd ?? options.session.cwd;
+	// What the cell's own file I/O writes is recorded as the agent's edits.
+	const touchLog = await openCellTouchLog(options.session, options.onFileChange, options.parentToolCallId);
 
 	try {
 		const installOptions = {
@@ -155,9 +165,15 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			code,
 			filename,
 			timeoutMs: runtimeTimeoutMs ?? options.idleTimeoutMs,
+			touchLog: touchLog && {
+				sock: touchLog.sock,
+				id: touchLog.id,
+				hook: await touchHookDir(),
+			},
 			runState: {
 				signal,
-				onReply: options.onReply,
+				onFileChange: options.onFileChange,
+				touchLog,
 				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
@@ -195,14 +211,17 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			const timedOut = packageWorkComplete
 				? Boolean(timeoutSignal?.aborted) || isTimeoutReason(options.signal?.reason)
 				: isTimeoutReason(packageSignal?.reason);
-			if (timedOut) {
-				const annotation = runtimeEntered
-					? formatJsTimeoutAnnotation(runtimeTimeoutMs ?? options.idleTimeoutMs)
+			const annotation = runtimeEntered
+				? formatJsStopAnnotation(
+						timedOut ? formatTimeoutNotice(runtimeTimeoutMs ?? options.idleTimeoutMs) : "interrupted",
+						error,
+					)
+				: !timedOut
+					? undefined
 					: packageWorkComplete
 						? "timed out before JS ran; JS state kept"
 						: formatPackageInstallTimeoutAnnotation(packageTimeoutSignal?.aborted === true);
-				outputSink.push(`[${annotation}]`);
-			}
+			if (annotation) outputSink.push(`[${annotation}]`);
 			const summary = await outputSink.dump();
 			return {
 				output: summary.output,
@@ -252,6 +271,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			displayOutputs,
 		};
 	} finally {
+		await touchLog?.record();
 		await outputSink.dispose();
 	}
 }

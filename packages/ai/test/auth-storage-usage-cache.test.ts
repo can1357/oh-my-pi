@@ -14,6 +14,8 @@ import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
+import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
+import { stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 
 const claude = claudeUsage.claudeUsageProvider;
@@ -354,6 +356,46 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
 		expect(used(await firstReport(storage), "anthropic:5h")).toBe(25);
 		expect(usageRequests).toBe(2);
 	});
+
+	it("reuses an account's report whether callers pass the API root or its /v1 Messages URL", async () => {
+		let usageRequests = 0;
+		const usageFetch = routedFetch(() => {
+			usageRequests++;
+			return Response.json(claudeUsageBody);
+		});
+		const { store, storage } = await setup({ usageFetch });
+		await firstReport(storage);
+		const requestsAfterRoot = usageRequests;
+		const v1 = await open(store, { usageFetch });
+		await v1.usage.reports({ baseUrlResolver: () => "https://api.anthropic.com/v1" });
+		expect(usageRequests).toBe(requestsAfterRoot);
+	});
+
+	it("holds every account on the endpoint after a 429 for at least its Retry-After", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		let limited = true;
+		let usageRequests = 0;
+		const usageFetch = routedFetch(() => {
+			usageRequests++;
+			return limited
+				? Response.json({ error: { type: "rate_limit_error" } }, { status: 429, headers: { "retry-after": "600" } })
+				: Response.json(claudeUsageBody);
+		});
+		const { storage } = await setup({ usageFetch }, [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]);
+		await storage.usage.reports();
+		const throttled = usageRequests;
+		limited = false;
+
+		// Past each account's own one-minute cooldown, still inside the endpoint's Retry-After.
+		now += 120_000;
+		await storage.usage.reports();
+		expect(usageRequests).toBe(throttled);
+
+		now += 600_000;
+		await storage.usage.reports();
+		expect(usageRequests).toBeGreaterThan(throttled);
+	});
 });
 
 /** Anthropic provider whose first `fetchUsage` blocks on `release`; later calls return `later`. */
@@ -375,6 +417,77 @@ function gatedProvider(later?: UsageReport) {
 	});
 	return { provider, started, release, state };
 }
+
+describe("AuthStorage usage cache: on-demand allowance", () => {
+	it("keeps Ultra out of idle polls and inference while reusing one report per account for two minutes", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const provider = googleAiUltraUsageProvider.id;
+		const rows = [1, 2].map(id => ({ ...oauthRow(id, `${id}@example.com`), provider }));
+		let calls = 0;
+		const { storage } = await setup(
+			{
+				provider: googleAiUltraUsageProvider,
+				usageFetch: routedFetch(() => {
+					calls++;
+					return Response.json({ remainingPercentage: 95 });
+				}),
+			},
+			rows,
+		);
+
+		storage.usage.setRefreshInterval(30_000);
+		expect(await storage.usage.reports({ background: true })).toEqual([]);
+		expect(await storage.keys.get(provider, "session", { modelId: "gemini-4-neon" })).toMatch(/^oat-[12]$/);
+		expect(calls).toBe(0);
+		const reports = await storage.usage.reports({
+			baseUrlResolver: () => "https://generativelanguage.googleapis.com/v1beta",
+		});
+		expect(reports).toHaveLength(2);
+		expect(calls).toBe(2);
+
+		now += 119_999;
+		await storage.usage.invalidate();
+		expect(await storage.usage.reports({ provider })).toEqual(reports);
+		expect(await storage.usage.reports({ background: true })).toEqual(reports);
+		expect(calls).toBe(2);
+
+		now += 1;
+		await storage.usage.reports({ background: true });
+		expect(calls).toBe(2);
+		await storage.usage.reports();
+		expect(calls).toBe(4);
+	});
+
+	it("shares a manual refresh with an ongoing probe but discards a success superseded by a 429", async () => {
+		const { provider, started, release, state } = gatedProvider();
+		provider.minRefreshIntervalMs = 120_000;
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const { credential } = oauthRow(1, "a@example.com");
+		if (credential.type !== "oauth") throw new Error("expected an OAuth login");
+		await store.saveOAuth(provider.id, credential);
+		const storage = await open(store, { provider });
+		const credentialId = store.listAuthCredentials(provider.id)[0].id;
+
+		const pending = storage.usage.reports();
+		await started.promise;
+		await storage.usage.invalidate(provider.id);
+		const report = makeReport("a@example.com");
+		release.resolve(report);
+		expect(await pending).toEqual([withCredentialId(report, credentialId)]);
+		expect(state.calls).toBe(1);
+
+		storage.blocks.upsert({
+			credentialId,
+			providerKey: "anthropic:oauth",
+			blockScope: "",
+			blockedUntilMs: Date.now() + 60_000,
+		});
+		await storage.usage.invalidate();
+		expect(await storage.usage.reports()).toEqual([]);
+		expect(state.calls).toBe(1);
+	});
+});
 
 describe("AuthStorage usage cache: explicit invalidation", () => {
 	it("preserves failed-probe cooldown across repeated invalidation and storage recreation", async () => {
@@ -553,24 +666,150 @@ describe("AuthStorage usage cache: provider failure policy", () => {
 		expect(usageCalls).toBe(2);
 	});
 
-	it("writes per-credential cache TTLs with ±25% jitter so refreshes decorrelate", async () => {
+	it("expires per-credential reports in the last quarter of the refresh interval so refreshes decorrelate", async () => {
 		const { store, storage } = await setup({}, [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]);
 		vi.spyOn(claude, "fetchUsage").mockImplementation(async params => makeReport(params.credential.email ?? ""));
+		storage.usage.setRefreshInterval(60_000);
 
+		const before = Date.now();
 		await storage.usage.reports();
 
 		// The store TTL is the 24h durable-retention floor; the jittered freshness TTL lives in the payload.
 		const freshExpiries = [...store.cache.values()].map(entry => JSON.parse(entry.value).expiresAt);
 		expect(freshExpiries.length).toBeGreaterThanOrEqual(2);
-		const now = Date.now();
+		const after = Date.now();
 		for (const expiry of freshExpiries) {
-			expect(expiry - now).toBeGreaterThan(3.5 * 60_000);
-			expect(expiry - now).toBeLessThan(6.5 * 60_000);
+			expect(expiry - before).toBeGreaterThanOrEqual(45_000);
+			expect(expiry - after).toBeLessThanOrEqual(60_000);
 		}
+	});
+
+	it("with polling off, serves the last known report and fetches only on an explicit invalidation", async () => {
+		const { store, storage } = await setup();
+		const fetchSpy = stubClaude(makeReport("a@example.com"), makeReport("a@example.com"));
+
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		storage.usage.setRefreshInterval(null);
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		await storage.usage.invalidate("anthropic");
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+		// One probe per refresh: the next stale read stays on the cache.
+		expireCachePayloads(store);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it("with polling off, re-probes a report whose exhausted window has reset", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const exhausted: UsageReport = {
+			...makeReport("a@example.com"),
+			limits: [
+				{
+					...claudeLimit("5h", 100),
+					status: "exhausted",
+					window: { id: "5h", label: "5 Hour", resetsAt: now + 60_000 },
+				},
+			],
+		};
+		const { store, storage } = await setup();
+		const fetchSpy = stubClaude(exhausted, makeReport("a@example.com"));
+		storage.usage.setRefreshInterval(null);
+
+		await storage.usage.invalidate("anthropic");
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(100);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		expireCachePayloads(store);
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(100);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		now += 120_000;
+		expireCachePayloads(store);
+		expect(used(await firstReport(storage), "anthropic:5h")).toBe(42);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it("refetches a report cached under a longer interval once the interval shrinks", async () => {
+		const { storage } = await setup();
+		const fetchSpy = stubClaude(makeReport("a@example.com"));
+
+		await storage.usage.reports();
+		await storage.usage.reports();
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		storage.usage.setRefreshInterval(30_000);
+		await storage.usage.reports();
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
 	});
 });
 
 describe("AuthStorage usage cache: header ingestion", () => {
+	it("shows Stencil response gauges without delaying revalidation or polling before Cloud's hint", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const provider = stencilUsageProvider.id;
+		const origin = "https://cloud.example.test";
+		let calls = 0;
+		const { storage } = await setup(
+			{
+				provider: stencilUsageProvider,
+				usageFetch: routedFetch(() => {
+					if (++calls > 1) return new Response(null, { status: 304, headers: { etag: '"usage"' } });
+					return Response.json(
+						{
+							plan: { status: "active", name: "omp pass Pro" },
+							windows: {
+								rolling5h: { usedFraction: 0.25 },
+								weekly7d: { usedFraction: 0.1 },
+							},
+							pollAfter: 90,
+						},
+						{ headers: { etag: '"usage"' } },
+					);
+				}),
+			},
+			[{ ...oauthRow(1, "stencil@example.com"), provider }],
+		);
+
+		const poll = () => storage.usage.reports({ provider, baseUrlResolver: () => `${origin}/v1` });
+		storage.usage.setRefreshInterval(30_000);
+		expect((await poll())?.[0].limits.map(limit => limit.amount.used)).toEqual([25, 10]);
+
+		clock.mockReturnValue(start + 20_000);
+		await storage.usage.invalidate(provider);
+		await poll();
+		expect(calls).toBe(1);
+
+		clock.mockReturnValue(start + 89_999);
+		expect(
+			storage.usage.ingestHeaders(
+				provider,
+				{ "stencil-limit-5h-used": "0.5", "stencil-limit-5h-reset": "1900000000" },
+				{ baseUrl: origin, responseStatus: 200 },
+			),
+		).toBe(true);
+		const [passive] = (await poll()) ?? [];
+		expect(passive?.limits.map(limit => limit.amount.used)).toEqual([50, 10]);
+		expect(passive?.metadata?.subscriptionPlan).toBe("omp pass Pro");
+		expect(calls).toBe(1);
+
+		clock.mockReturnValue(start + 90_000);
+		const [revalidated] = (await poll()) ?? [];
+		expect(calls).toBe(2);
+		expect(revalidated?.limits.map(limit => limit.amount.used)).toEqual([50, 10]);
+		clock.mockReturnValue(start + 120_000);
+		await poll();
+		expect(calls).toBe(2);
+	});
+
 	/** Storage bound to session "s" with a controllable clock (`at(offsetMs)`). */
 	async function setupHeaders() {
 		const start = Date.now();
@@ -680,7 +919,8 @@ describe("AuthStorage usage cache: header ingestion", () => {
 			expect(ingest(fiveHour, sevenDay)).toBe(true);
 		}
 
-		at(299_999);
+		// Math.random 0.5: the report expires at 87.5% of the 5 minute interval.
+		at(262_499);
 		expect(used(await firstReport(storage), "anthropic:extra")).toBe(12.34);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
 
@@ -781,22 +1021,18 @@ describe("AuthStorage usage cache: cache identity", () => {
 		expect(reportKeys()).toEqual(keysBefore);
 	});
 
-	it("isolates usage caches across organizations, WorkOS selections and residency", () => {
+	it("isolates usage caches across organizations and residency", () => {
 		const credential = {
 			type: "oauth" as const,
 			accessToken: "token",
 			accountId: "user",
 			orgId: "org-a",
-			activeOrganizationId: "workos-a",
 			region: "global",
-			inferenceRegion: "us" as const,
 		};
 		const key = usageCacheIdentity(credential);
 		expect(key).toBe(usageCacheIdentity({ ...credential, accessToken: "refreshed" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, orgId: "org-b" }));
-		expect(key).not.toBe(usageCacheIdentity({ ...credential, activeOrganizationId: "workos-b" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, region: "eu" }));
-		expect(key).not.toBe(usageCacheIdentity({ ...credential, inferenceRegion: "global" }));
 	});
 });
 

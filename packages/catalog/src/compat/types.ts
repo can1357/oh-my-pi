@@ -30,6 +30,8 @@ export interface CompiledFamily {
 export interface CompiledRevisionPrefix {
 	prefix: string;
 	anywhere?: boolean;
+	/** A bare two-digit revision is separator-collapsed: `45` reads as `4.5`. */
+	collapsed?: boolean;
 }
 
 interface CompiledIdentityOverrideFields {
@@ -174,6 +176,8 @@ export interface CompiledDiscovery {
 	trailingMarkers: string[];
 	/** Markers stripped only for proxy-reference recovery, never canonical coalescing. */
 	referenceOnlyTrailingMarkers: string[];
+	/** The reference-only markers the frontier chart folds into the model they serve. */
+	frontierTrailingMarkers: string[];
 	/** Provider → reviewed base ids the generator projects `-pro` reasoning aliases from. */
 	proReasoningAliases: Record<string, string[]>;
 	/** Providers swept for stale generated pro aliases during regeneration. */
@@ -184,6 +188,8 @@ export interface CompiledDiscovery {
 	wrapperPrefixes: string[];
 	/** Synthetic namespace prefixes (`hf:`) stripped during canonical candidate expansion. */
 	syntheticPrefixes: string[];
+	/** Brand tokens in their canonical spelling; display names rewrite every case variant (`Glm`, `glm` → `GLM`). */
+	displayTokens: string[];
 }
 
 /** Compiled taxonomy: identity classes plus collapse/discovery vocabularies. */
@@ -213,8 +219,6 @@ export interface CompiledRule {
 	providers?: string[];
 	/** Request adapter identifiers matched by an `on-api` selector. */
 	apis?: string[];
-	/** Selected upstream behind a deployment, matched by `on-upstream`. */
-	upstreams?: string[];
 	family?: string;
 	revision?: CompiledRevisionTerm[];
 	models?: CompiledSelector[];
@@ -347,6 +351,8 @@ export interface CompiledBehavior {
 	cursorParameters: CompiledCursorParameter[];
 	quotaTiers: CompiledQuotaRule[];
 	hostedDefaults: CompiledHostedDefault[];
+	/** Bare wire ids for Stencil Cloud's dedicated Spotlight endpoint, default first. */
+	spotlightModels: string[];
 	apiRoutes: CompiledApiRoutes[];
 	modelLimits: CompiledModelLimits[];
 	excludeDiscoveryModes: CompiledExcludeDiscoveryModes[];
@@ -355,8 +361,6 @@ export interface CompiledBehavior {
 	pricingPeers: CompiledPricingPeer[];
 	retryResetTimezones: CompiledRetryResetTimezone[];
 	retiredProviders: string[];
-	/** Hosts whose prefix caches benefit from a stable append-only conversation. */
-	appendOnlyContextProviders: string[];
 	referenceIsolatedProviders: string[];
 	/** Built-in model selector chains per agent role, keyed by role in declaration order. */
 	roleDefaults: Record<string, string[]>;
@@ -402,6 +406,8 @@ export type CompiledAuthValidation =
 			kind: "models-endpoint";
 			label?: string;
 			url: string;
+			/** Model id the response roster must list; proves plan entitlement, not just key validity. */
+			model?: string;
 			/** Env var holding an alternate base URL; `baseUrlPath` is appended to it. */
 			baseUrlEnv?: string;
 			/** Path segment ensured on the `baseUrlEnv` value (appended when absent) before `baseUrlPath` is applied — e.g. `/v1` for bases that may be bare origins. */
@@ -410,6 +416,14 @@ export type CompiledAuthValidation =
 			baseUrlPath?: string;
 			/** Hook returning extra request headers (may throw a configuration error). */
 			headersHook?: string;
+			optional?: boolean;
+			trustForbidden?: boolean;
+	  }
+	| {
+			kind: "systemone";
+			label?: string;
+			url: string;
+			model: string;
 			optional?: boolean;
 			trustForbidden?: boolean;
 	  };
@@ -492,6 +506,8 @@ export interface CompiledCallback {
 	hostname: string;
 	redirectUri?: CompiledAuthValue;
 	portFallback: boolean;
+	/** Second port the provider has also registered for this redirect URI. */
+	fallbackPort?: number;
 	manualOnly: boolean;
 	/** Temporarily receive a custom-scheme redirect through the native OS handler. */
 	nativeScheme: boolean;
@@ -608,6 +624,14 @@ export interface CompiledAuthProvider {
 	allowsMissingApiKey?: boolean;
 	/** Login-sourced API keys use the provider's subscription quota rather than metered billing. */
 	loginSubscription?: boolean;
+	/**
+	 * Concurrent LLM request ceiling for this provider's plan, per credential:
+	 * requests queue in a credential-scoped lane through the slot broker on
+	 * the same best-effort path as ordinary limits (with no broker, or a lost
+	 * one, the request still dispatches under this process's own lane). A
+	 * settings entry may lower it, never raise it.
+	 */
+	maxInFlight?: number;
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
@@ -616,15 +640,32 @@ export interface CompiledAuthProvider {
 	nativeAuthApis?: string[];
 	available?: boolean;
 	showInLoginList?: boolean;
+	/**
+	 * Unix ms before which login pickers leave the provider out (a launch); it
+	 * stays reachable by id, and stored logins keep serving requests.
+	 */
+	listedFrom?: number;
 	/** Why the provider is turned off: no login, and no credential of any source reaches it. */
 	disabled?: string;
-	/** Optional menu shared by related sign-in methods. */
+	/** When {@link disabled} takes effect (`disabled … from="<instant>"`, Unix ms); always in effect when absent. */
+	disabledFrom?: number;
+	/**
+	 * The `/login` menu this provider shares with related sign-in methods
+	 * (`login-group` in `auth/_order.kdl`): `title` heads the menu, `label` is
+	 * its row in the roster, `order` (from 1) is this member's place in it.
+	 */
 	loginGroup?: { title: string; label: string; order: number };
+	/**
+	 * Provider id whose brand logo this provider shows, for a regional or
+	 * alternate deployment of another provider's product (`kimi-code` for
+	 * `kimi-code-global`).
+	 */
+	logo?: string;
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**
-	 * What every surface calls the provider once an account is linked (such as
-	 * "Acme Pro plan"); `name` stays the pre-sign-in `/login` label.
+	 * Overrides `name` on provider displays (such as "Acme Pro plan");
+	 * sign-in prompts for unlinked accounts still use `name`.
 	 */
 	connectedName?: string;
 	/**
@@ -701,7 +742,7 @@ export interface CompiledSeedModel {
 	provider: string;
 	baseUrl: string;
 	reasoning: boolean;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/** Wire model id sent upstream when it differs from the row id (`request-model-id`). */
 	requestModelId?: string;
 	supportsTools?: boolean;
@@ -745,8 +786,12 @@ export interface CompiledProvider {
 	baseUrlEnv?: string;
 	/** The runtime creates a model manager even without a valid API key. */
 	allowUnauthenticated?: boolean;
-	/** Successful runtime discovery replaces bundled provider models instead of merging. */
+	/** OpenAI-compatible usage.cost is the full USD charge, or excludes upstream BYOK spend. */
+	reportedCost?: "total" | "credits";
+	/** Successful runtime discovery replaces bundled chat models instead of merging. */
 	dynamicModelsAuthoritative?: boolean;
+	/** The roster also covers non-chat runners, so unlisted runners are unavailable. */
+	dynamicRunnersAuthoritative?: boolean;
 	/** Generator backfills never copy reasoning/input/limits from same-id rows on other hosts. */
 	skipCrossProviderReferenceFills?: boolean;
 	/** Runtime discovery keeps a bundled row's display name instead of the live one. */
@@ -759,6 +804,40 @@ export interface CompiledProvider {
 	kindApis?: Partial<Record<KindApiKind, Api>>;
 	/** Authored bundled rows, when the provider cannot be discovered at generation time. */
 	seed?: CompiledSeed;
+}
+
+/**
+ * What an endpoint type names: a self-hosted serving engine or a gateway that
+ * fronts other hosts. Declared by `endpoint-type` at a provider root.
+ */
+export type EndpointKind = "engine" | "gateway";
+
+/**
+ * One sufficient fingerprint of an endpoint type (`detect` under
+ * `endpoint-type`); every present field must hold. Entry fields test every
+ * entry of the `{base}/models` listing (an empty or unreadable listing never
+ * matches them); header fields test every probed response; `get` names one
+ * root-relative GET whose 2xx body carries the check.
+ */
+export interface EndpointDetectRule {
+	/** Every `/models` entry's `owned_by` equals this literal (`owned-by`). */
+	ownedBy?: string;
+	/** Every `/models` entry has exactly these keys, sorted (`entry-keys`). */
+	entryKeys?: string[];
+	/** Every `/models` entry has at least these keys, sorted (`entry-has`). */
+	entryHas?: string[];
+	/** Some probed response's `Server` header value starts with this (`server`). */
+	server?: string;
+	/** Some probed response carries a header whose lowercased name starts with this (`header-prefix`). */
+	headerPrefix?: string;
+	/** Root-relative path (base URL minus a trailing `/v1`) that must answer 2xx; a JSON body unless `textPrefix` is set (`get`). */
+	get?: string;
+	/** Dotted path into the `get` JSON body that must be present (`json-key`). */
+	jsonKey?: string;
+	/** String the `jsonKey` value must equal (`json-equals`). */
+	jsonEquals?: string;
+	/** Text the `get` body must start with (`text-prefix`). */
+	textPrefix?: string;
 }
 
 /** The complete compiled rule tree persisted as `rules.json`. */
@@ -777,6 +856,24 @@ export interface CompiledCompatRules {
 	auth: CompiledAuth;
 	/** Catalog provider entries keyed by provider id, sorted. */
 	providers: Record<string, CompiledProvider>;
+	/**
+	 * Provider ids a custom provider may name as its endpoint type (models.yml
+	 * `type`), keyed by id, sorted. Custom models then resolve that provider's
+	 * rules under their own provider name.
+	 */
+	endpointTypes: Record<string, EndpointKind>;
+	/**
+	 * Other engine names that serve an endpoint type's wire (`alias` under
+	 * `endpoint-type`), mapped to that type, sorted. models.yml `type` values
+	 * naming one resolve to its type.
+	 */
+	endpointTypeAliases: Record<string, string>;
+	/**
+	 * Fingerprints of endpoint types (`detect` under `endpoint-type`), keyed by
+	 * type, sorted; each type's rules keep declaration order. A type matches
+	 * when any of its rules does.
+	 */
+	endpointTypeDetection: Record<string, EndpointDetectRule[]>;
 }
 
 /** Structured identity of one classified model. */
@@ -801,8 +898,6 @@ export interface ResolveTarget {
 	provider: string;
 	/** Request adapter used to serialize the model. */
 	api: string;
-	/** Actual upstream chosen for this request, not the deployment provider. */
-	upstream?: string;
 	/** Centrally classified vendor lineage. */
 	class: string;
 	/** Classified product family within the class, when known. */
@@ -828,33 +923,4 @@ export interface ResolvedAxes {
 	 * wire contracts depending on whether it came from discovery or the bake.
 	 */
 	reasoning: boolean;
-}
-
-/** Selected-route request dialect. Absent fields impose no deployment override. */
-export interface RequestPolicy {
-	completionsReasoningMode?: "none" | "effort" | "opt-in" | "forced-on";
-	completionsReasoningHistory?: "omit" | "preserved" | "interleaved";
-	/** Send `allow_missing_thinking` with the effort so tool-call turns may arrive without reasoning. */
-	completionsAllowMissingThinking?: boolean;
-	anthropicThinking?: "adaptive" | "adaptive-summarized" | "budget-interleaved" | "budget-effort";
-	/** Advertise `fine-grained-tool-streaming-2025-05-14` on requests that carry tools. */
-	anthropicToolStreamingBeta?: boolean;
-	/** `OpenAI-Platform` header value the route sends on OpenAI-family wires. */
-	openaiPlatformHeader?: string;
-	responsesCacheRetention?: boolean;
-	responsesVerbosity?: "low";
-	responsesServiceTier?: "priority" | "ultrafast";
-	responsesParallelToolCalls?: boolean;
-	responsesSafetyIdentifier?: boolean;
-	/** Default `tool_choice` to `auto` when the request carries tools and the caller picks none. */
-	responsesToolChoiceAuto?: boolean;
-	googleThinking?: "level" | "level-medium";
-	/** Send no `temperature`, `topP` or `topK` in `generationConfig`. */
-	googleOmitSampling?: boolean;
-	/** Send `generationConfig.maxOutputTokens` as the model's output maximum. */
-	googlePinMaxOutputTokens?: boolean;
-	/** Replay the model's own turns as the native Gemini content it streamed. */
-	googleNativeReplay?: boolean;
-	/** The route locks its upstream for the session (`x-provider-routing-source: session_lock`). */
-	routingSessionLock?: boolean;
 }

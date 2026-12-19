@@ -30,7 +30,6 @@ afterEach(async () => {
 
 async function startAdvised(backend: string, inMemory = false) {
 	const settings = Settings.isolated({
-		"async.enabled": false,
 		"advisor.enabled": true,
 		"compaction.enabled": false,
 		"memory.backend": backend,
@@ -62,7 +61,7 @@ async function startAdvised(backend: string, inMemory = false) {
 
 describe("advisor memory context", () => {
 	it("injects the sharpshooter summary into main and advisor prompts without a recall tool", async () => {
-		tempDir = TempDir.createSync("@pi-advisor-memory-");
+		tempDir = TempDir.createSync("pi-advisor-memory-");
 		const decision = "Keep storage project-scoped for advisor memory test.";
 		const memoryFile = sharpshooterMemoryFilePath(tempDir.path(), tempDir.path(), "architecture.md");
 		await Bun.write(memoryFile, `- ${decision}\n`);
@@ -76,14 +75,14 @@ describe("advisor memory context", () => {
 	});
 
 	it("grants the default advisor roster a recall tool when the backend builds one", async () => {
-		tempDir = TempDir.createSync("@pi-advisor-memory-");
+		tempDir = TempDir.createSync("pi-advisor-memory-");
 		// Hindsight without apiUrl is inert at runtime but still builds the recall tool.
 		const { tools } = await startAdvised("hindsight");
 		expect(["recall", "read", "retain", "edit"].map(name => tools.has(name))).toEqual([true, true, false, false]);
 	});
 
 	it.each(["hindsight", "mnemopi"])("keeps in-memory advisor URL tools bound to the %s session", async backend => {
-		tempDir = TempDir.createSync("@pi-advisor-memory-urls-");
+		tempDir = TempDir.createSync("pi-advisor-memory-urls-");
 		const previousAgentDir = getAgentDir();
 		setAgentDir(tempDir.path());
 		try {
@@ -111,7 +110,7 @@ describe("advisor memory context", () => {
 				return;
 			}
 			for (let attempt = 0; !session.getMnemopiSessionState() && attempt < 100; attempt++) await Bun.sleep(10);
-			const id = session.getMnemopiSessionState()?.rememberInScope("Advisor scoped memory marker.");
+			const id = await session.getMnemopiSessionState()?.rememberInScope("Advisor scoped memory marker.");
 			const marker = "Advisor scoped memory marker";
 			for (const result of [
 				await call("read", { path: `memory://${id}` }),

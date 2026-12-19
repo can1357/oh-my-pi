@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { cosineSimilarityPairs, mmrRerankIndices, vectorIndexTopK } from "@oh-my-pi/pi-natives";
 import { jaccardSimilarity, mmrRerank } from "../src/core/mmr";
-import { buildExactVectorIndex, searchExactVectorIndex } from "../src/core/vector-index";
 import { cosineSimilarity } from "../src/core/vector-math";
 
 /** Deterministic LCG so parity failures reproduce exactly. */
@@ -128,20 +127,5 @@ describe("native vector kernel parity", () => {
 			{ content: "other", score: 0.7 },
 		];
 		expect(mmrRerank(surrogate, 0, 2)).toEqual(mmrRerank(surrogate, 0, 2, tsJaccard));
-	});
-
-	test("searchExactVectorIndex preserves the pre-native limit contract at u32 boundaries", () => {
-		const rows = Array.from({ length: 6 }, (_v, i) => ({
-			id: i,
-			vector: Array.from({ length: 8 }, (_x, j) => Math.sin(i * 8 + j)),
-		}));
-		const index = buildExactVectorIndex(rows);
-		const query = Array.from({ length: 8 }, (_x, j) => Math.cos(j));
-		const all = searchExactVectorIndex(index, query, index.count);
-		expect(all.length).toBe(index.count);
-		expect(searchExactVectorIndex(index, query, Number.POSITIVE_INFINITY)).toEqual(all);
-		expect(searchExactVectorIndex(index, query, 2 ** 32)).toEqual(all);
-		expect(searchExactVectorIndex(index, query, Number.NaN)).toEqual([]);
-		expect(searchExactVectorIndex(index, query, 0)).toEqual([]);
 	});
 });

@@ -73,6 +73,8 @@ describe("resolveModelTokenizer", () => {
 		expect(resolveModelTokenizer("xiaomi/mimo-v2.6-pro", "openrouter")).toBe("qwen2");
 		expect(resolveModelTokenizer("mimo-v2-flash")).toBe("qwen2");
 		expect(resolveModelTokenizer("minimax/minimax-m3.1-flash", "openrouter")).toBe("minimax");
+		expect(resolveModelTokenizer("MiniMax-M4")).toBe("minimax");
+		expect(resolveModelTokenizer("minimax/minimax-m4", "openrouter")).toBe("minimax");
 		expect(resolveModelTokenizer("MiniMax-M2.7-highspeed")).toBe("minimax");
 		expect(resolveModelTokenizer("MiniMaxAI/MiniMax-M1-80k")).toBe("minimax");
 		expect(resolveModelTokenizer("minimax-h3")).toBeUndefined();

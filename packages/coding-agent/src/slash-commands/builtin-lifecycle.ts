@@ -2,16 +2,30 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
-import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
+import { feedback } from "../modes/view-model/chrome/status-notice";
+import {
+	COMPACT_MODES,
+	findCompactMode,
+	formatShakeSummary,
+	type ParsedCompactArgs,
+	parseCompactArgs,
+	type ShakeMode,
+} from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
+import { compactionLabel } from "../session/compaction/labels";
+import { completedCompactionMethod } from "../session/compaction/presentation";
+import { saveLocalHandoff } from "../session/compaction/local-handoff";
+import type { SessionEntry } from "../session/session-entries";
+import type { SessionManager } from "../session/session-manager";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
-import { announceSessionMove } from "../session/session-move-notice";
+import { announceSessionMove, isEmptySession } from "../session/session-move-notice";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
 	cleanSourceCheckoutIfConfigured,
@@ -21,11 +35,12 @@ import {
 	runSessionWorktreeHook,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
 import { resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
+import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
+import { DEBUG_TOOLS } from "../debug/menu";
 import type {
 	ParsedSlashCommand,
 	SlashCommandResult,
@@ -40,15 +55,37 @@ function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs 
 		: parseCompactArgs(command.args);
 }
 
+async function localHandoffNotice(
+	branch: readonly SessionEntry[],
+	cwd: string,
+	manager: SessionManager,
+): Promise<string> {
+	const file = await saveLocalHandoff(branch, cwd, manager);
+	if (!file) return "No recorded task to hand off.";
+	return `Local handoff: ${file}\nReview it, then use /new in the same workspace and attach that file. No model was called; the original session is unchanged.`;
+}
+
+/** `/compact`'s ACP input hint naming `modes`; `available-commands.ts` narrows it to the modes a session can run. */
+export function compactInputHint(modes: readonly { name: string }[]): string {
+	return `[${modes.map(mode => mode.name).join("|")}] [focus]`;
+}
+
 async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	if (command.name === "handoff" && command.args.trim() === "--local") {
+		await runtime.output(
+			await localHandoffNotice(runtime.sessionManager.getBranchView(), runtime.cwd, runtime.sessionManager),
+		);
+		return commandConsumed();
+	}
 	const parsed = parseCompactionCommand(command);
 	if ("error" in parsed) return usage(parsed.error, runtime);
 	let failed = false;
 	const run = async (): Promise<void> => {
 		const before = runtime.session.getContextUsage?.()?.tokens;
+		const { mode, instructions } = parsed;
+		let result;
 		try {
-			const { mode, instructions } = parsed;
-			await runtime.session.compact(
+			result = await runtime.session.compact(
 				instructions,
 				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
 			);
@@ -57,17 +94,29 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
 				return;
 			}
+			if (err instanceof ManualCompactionNoOpError) {
+				await runtime.output(err.message);
+				return;
+			}
+			const label = compactionLabel(mode, "pending");
+			failed = true;
+			if (err instanceof CompactionCancelledError) {
+				await runtime.output(
+					err.message === "Compaction cancelled" ? `${label} cancelled` : `${label} cancelled: ${err.message}`,
+				);
+				return;
+			}
 			const message = errorMessage(err);
 			logger.error("Compaction failed", { error: message });
-			failed = true;
-			await runtime.output(`Compaction failed: ${message}`);
+			await runtime.output(`${label} failed: ${message}`);
 			return;
 		}
 		const after = runtime.session.getContextUsage?.()?.tokens;
+		const label = compactionLabel(completedCompactionMethod(result, mode), "done");
 		await runtime.output(
 			before == null || after == null
-				? "Compaction complete."
-				: `Compaction complete. Tokens: ${before} -> ${after} (saved ${before - after}).`,
+				? `${label}.`
+				: `${label}. Tokens: ${before} -> ${after} (saved ${before - after}).`,
 		);
 	};
 	if (runtime.runCommandInBackground) {
@@ -91,17 +140,36 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	// A switch still applying (or rolling back) decides which conversation is live.
 	if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
 	if (origin && !continuesConversation(ctx.sessionManager, origin)) {
-		restoreDetachedDraft(ctx.composer, command.text, runtime.input?.images, runtime.input?.imageLinks);
+		restoreDetachedDraft(
+			ctx.composer,
+			runtime.input?.richText ?? command.text,
+			runtime.input?.images,
+			runtime.input?.imageLinks,
+		);
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
+		return;
+	}
+	if (command.name === "handoff" && command.args.trim() === "--local") {
+		const viewed = ctx.viewSession.sessionManager;
+		ctx.showStatus(await localHandoffNotice(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
 		return;
 	}
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
 		// Background compaction doesn't hold the submission slot or its follow-ups.
 		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	} else if (origin && ctx.session.isStreaming) {
-		ctx.yieldCompaction = { ...origin, text: command.text, instructions: parsed.instructions, mode: parsed.mode };
+		ctx.yieldCompaction = {
+			...origin,
+			text: command.text,
+			...runtime.input,
+			instructions: parsed.instructions,
+			mode: parsed.mode,
+		};
 		ctx.updatePendingMessagesDisplay();
-		ctx.showStatus("Queued compaction for when the agent yields");
+		ctx.showStatus(
+			`${compactionLabel(parsed.mode, "pending", currentTheme().symbols)} queued for when the agent yields`,
+			feedback.state,
+		);
 		ctx.runYieldCompaction();
 	} else {
 		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
@@ -149,7 +217,7 @@ function relocateHandler(
 	run: (ctx: InteractiveModeContext, arg: string | undefined) => Promise<unknown>,
 ): SlashCommandSpec["handleTui"] {
 	return async (command, runtime) => {
-		runtime.ctx.composer.addToHistory(command.text);
+		runtime.ctx.composer.addToHistory(command.text, runtime.input?.richText);
 		clearSubmittedText(runtime);
 		await run(runtime.ctx, command.args || undefined);
 	};
@@ -163,13 +231,17 @@ function parseShakeMode(args: string): ShakeMode | { error: string } {
 	return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
 }
 
+/** The session's workspace directories, the working directory first and marked as such. */
+function workspaceDirectoryLines(runtime: SlashCommandRuntime): string[] {
+	return [
+		`${runtime.sessionManager.getCwd()} (working directory)`,
+		...runtime.sessionManager.getAdditionalDirectories(),
+	];
+}
+
 /** Format the session's workspace directories (cwd + additional) for display. */
 function formatWorkspaceDirectories(runtime: SlashCommandRuntime, note?: string): string {
-	const lines = [
-		"Workspace directories:",
-		`  ${runtime.sessionManager.getCwd()} (working directory)`,
-		...runtime.sessionManager.getAdditionalDirectories().map(d => `  ${d}`),
-	];
+	const lines = ["Workspace directories:", ...workspaceDirectoryLines(runtime).map(d => `  ${d}`)];
 	return note ? `${note}\n${lines.join("\n")}` : lines.join("\n");
 }
 
@@ -181,6 +253,21 @@ async function requireDirectory(resolved: string, runtime: SlashCommandRuntime):
 		return usage(`Directory does not exist: ${resolved}`, runtime);
 	}
 	return false;
+}
+
+/**
+ * A path as pasted from a shell or Finder's "Copy as Pathname": one pair of
+ * enclosing quotes goes, and outside Windows (where `\` separates) every
+ * backslash escape (`Mobile\ Documents`, `iCloud\~md\~obsidian`) is the
+ * character it escapes.
+ */
+export function shellPathArg(arg: string): string {
+	const trimmed = arg.trim();
+	const quote = trimmed[0];
+	if ((quote === '"' || quote === "'") && trimmed.length > 1 && trimmed.endsWith(quote)) {
+		return trimmed.slice(1, -1);
+	}
+	return process.platform === "win32" ? trimmed : trimmed.replace(/\\(.)/g, "$1");
 }
 
 /** `/add-dir` and `/remove-dir`: change the session's additional workspace directories and refresh the prompt. */
@@ -195,7 +282,7 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 				runtime,
 			);
 		}
-		const resolved = resolveToCwd(command.args, runtime.cwd);
+		const resolved = resolveToCwd(shellPathArg(command.args), runtime.cwd);
 		if (add) {
 			const missing = await requireDirectory(resolved, runtime);
 			if (missing) return missing;
@@ -214,7 +301,7 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 			await runtime.output(add ? `Already in the workspace: ${resolved}` : `Not a workspace directory: ${resolved}`);
 			return;
 		}
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await runtime.output(formatWorkspaceDirectories(runtime, `${add ? "Added" : "Removed"} ${changed}.`));
 	};
 }
@@ -334,7 +421,7 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 		case "clear":
 		case "reset":
 			await backend.clear(agentDir, cwd, session);
-			await session.refreshBaseSystemPrompt();
+			await session.forceHeadFold();
 			await runtime.output("Memory cleared.");
 			return;
 		case "enqueue":
@@ -363,6 +450,50 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 		default:
 			return usage("Usage: /memory <view|stats|diagnose|clear|reset|enqueue|rebuild|queue|sync>", runtime);
 	}
+}
+
+/**
+ * `/reload [tree] [keep]`. A main session first runs the host's plugin reload (plugin roots, task
+ * agents, file commands, TUI MCP servers); a subagent reloads only its own skills and commands. Then
+ * the head folds now, or with `keep` waits for the next allowed fold so the prompt cache survives.
+ * `tree` repeats this on every live subagent below the session.
+ */
+async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const words = new Set(command.args.trim().toLowerCase().split(/\s+/).filter(Boolean));
+	const tree = words.delete("tree");
+	const keepCache = words.delete("keep");
+	if (words.size > 0) return usage("Usage: /reload [tree] [keep]", runtime);
+	const { session } = runtime;
+	const main = session.agentKind !== "sub";
+	let changed = false;
+	if (!keepCache) {
+		changed = main ? await session.foldHead(() => runtime.reloadPlugins()) : await session.reloadContext(false);
+	} else if (main) {
+		await runtime.reloadPlugins();
+	} else {
+		await session.reloadContext(true);
+	}
+	const lines = [
+		keepCache
+			? session.headChangeHeld
+				? "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now."
+				: "Reloaded; the model already has the current context."
+			: changed
+				? "Applied the held context changes. The next request rewrites the cached prompt (one cache break)."
+				: "Nothing to apply; the model already has the current context.",
+		"Extension hooks and tools are unchanged; restart omp to apply their changes.",
+	];
+	if (tree) {
+		const result = await session.reloadSubagents(keepCache);
+		const failed = result.failed.length > 0 ? `; failed: ${result.failed.join(", ")}` : "";
+		const changedNote = keepCache ? "" : ` (${result.changed} changed)`;
+		lines.push(
+			result.reloaded + result.failed.length === 0
+				? "No live subagents to reload."
+				: `Reloaded ${result.reloaded} subagent${result.reloaded === 1 ? "" : "s"}${changedNote}${failed}.`,
+		);
+	}
+	await runtime.output(lines.join("\n"));
 }
 
 /** `/rename [title]` in ACP mode: set the typed title, or generate one (in the background when the host supports it). */
@@ -477,7 +608,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			description: mode.description,
 			usage: mode.rejectsFocus ? undefined : "[focus]",
 		})),
-		acpInputHint: `[${COMPACT_MODES.map(mode => mode.name).join("|")}] [focus]`,
+		acpInputHint: compactInputHint(COMPACT_MODES),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const usage = runtime.ctx.session.getContextUsage();
@@ -485,6 +616,25 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		},
 		handle: handleCompact,
 		handleTui: handleCompactTui,
+	},
+	{
+		name: "reload",
+		aliases: ["refresh"],
+		icon: "restart",
+		description:
+			"Reload everything that reaches the context (prompt files, rules, skills, agents, commands, MCP) and apply it now; breaks the prompt cache once",
+		acpDescription: "Reload context sources and apply them now (`keep` keeps the prompt cache)",
+		subcommands: subcommands({
+			tree: "Also reload every live subagent below this session",
+			keep: "Reload without breaking the prompt cache; changes apply at the next prompt refresh",
+		}),
+		acpInputHint: "[tree] [keep]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime =>
+			reloadTargetHoldsChange(runtime)
+				? "Reload: changes held to fold; /reload applies them now"
+				: "Reload: nothing held to fold; picks up disk edits",
+		handle: handleReload,
 	},
 	{
 		name: "shake",
@@ -501,7 +651,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handle: async (command, runtime) => {
 			const mode = parseShakeMode(command.args);
 			if (typeof mode !== "string") return usage(mode.error, runtime);
-			await runtime.output(formatShakeSummary(await runtime.session.shake(mode)));
+			const result = await runtime.session.shake(mode);
+			const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done");
+			await runtime.output(formatShakeSummary(result, label));
 		},
 		handleTui: clearThen(async (ctx, command) => {
 			const mode = parseShakeMode(command.args);
@@ -512,8 +664,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "handoff",
 		icon: "handoff",
-		description: "Compact in the background with a handoff summary (alias for /compact handoff)",
-		inlineHint: "[focus instructions]",
+		description: "Compact with a handoff summary, or export a model-free continuation brief with --local",
+		inlineHint: "[--local | focus instructions]",
 		allowArgs: true,
 		handle: handleCompact,
 		handleTui: handleCompactTui,
@@ -522,12 +674,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "resume",
 		icon: "history",
 		description: "Resume a different session",
-		inlineHint: "[session id|@claude|@codex]",
+		inlineHint: "[session id|@claude|@codex|@agy]",
 		allowArgs: true,
 		handleTui: clearThen(async (ctx, command) => {
 			const sessionArg = command.args.trim();
-			if (sessionArg === "@claude" || sessionArg === "@codex") {
-				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : "codex");
+			if (sessionArg === "@claude" || sessionArg === "@codex" || sessionArg === "@agy") {
+				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : sessionArg === "@codex" ? "codex" : "agy");
 				return;
 			}
 			if (!sessionArg) {
@@ -637,9 +789,20 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "debug",
+		inline: true,
 		icon: "bug",
 		description: "Open debug tools selector",
-		handleTui: thenClear(ctx => ctx.showDebugSelector()),
+		subcommands: DEBUG_TOOLS.map(tool => ({
+			name: tool.id,
+			description: tool.detail,
+			inline: "inline" in tool ? tool.inline : undefined,
+		})),
+		allowArgs: true,
+		// `/debug <tool>` runs that tool; bare `/debug` opens the menu.
+		handleTui: thenClear((ctx, command) => {
+			const tool = command.args.trim();
+			return tool ? ctx.runDebugTool(tool) : ctx.showDebugSelector();
+		}),
 	},
 	{
 		name: "memory",
@@ -677,15 +840,16 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		allowArgs: true,
 		handle: handleRename,
 		handleTui: clearThen(async (ctx, command) => {
-			const { session, sessionManager } = ctx;
+			const session = ctx.commandSession();
+			if (!session) return;
+			const { sessionManager } = session;
 			const sessionId = sessionManager.getSessionId();
 			// `renameTitle` resolves undefined for a generated title an interrupt cancelled.
 			const generation = session.renameTitle(command.args.trim());
 			const titleRevision = sessionManager.titleRevision;
 			const title = await generation;
 			if (
-				ctx.session !== session ||
-				ctx.sessionManager !== sessionManager ||
+				ctx.viewSession !== session ||
 				sessionManager.getSessionId() !== sessionId ||
 				sessionManager.titleRevision !== titleRevision ||
 				title === undefined
@@ -697,6 +861,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "move",
+		aliases: ["cd"],
 		icon: "folderMove",
 		description: "Move the current session to a different directory",
 		acpDescription: "Move the current session to a different directory",
@@ -705,6 +870,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handle: async (command, runtime) => {
 			if (!command.args) return usage("Usage: /move <path>", runtime);
 			const fromCwd = runtime.sessionManager.getCwd();
+			const quiet = isEmptySession(runtime.session);
 			const resolvedPath = resolveToCwd(command.args, runtime.cwd);
 			const missing = await requireDirectory(resolvedPath, runtime);
 			if (missing) return missing;
@@ -717,8 +883,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const failure = await relocateHeadlessSession(runtime, resolvedPath);
 			if (failure) return failure;
 			const cwd = runtime.sessionManager.getCwd();
-			// A move to the directory the session already ran in records no notice.
-			if (cwd !== fromCwd) await announceSessionMove(runtime.session, { fromCwd, cwd });
+			// Neither a move to the directory the session already ran in nor one of an empty session
+			// records a notice.
+			if (cwd !== fromCwd && !quiet) await announceSessionMove(runtime.session, { fromCwd, cwd });
 			await runtime.output(`Moved to ${cwd}.`);
 		},
 		handleTui: relocateHandler((ctx, arg) => ctx.handleMoveCommand(arg)),
@@ -786,10 +953,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "dirs",
+		inline: true,
 		description: "List this session's workspace directories",
 		acpDescription: "List this session's workspace directories",
 		handle: async (_command, runtime) => {
-			await runtime.output(formatWorkspaceDirectories(runtime));
+			if (runtime.report) runtime.report("Workspace Directories", workspaceDirectoryLines(runtime).join("\n"));
+			else await runtime.output(formatWorkspaceDirectories(runtime));
 		},
 	},
 	{

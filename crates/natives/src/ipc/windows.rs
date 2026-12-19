@@ -321,6 +321,14 @@ impl Stream {
 		}
 	}
 
+	/// Read no further than the end of one length-prefixed frame.
+	pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+		match self {
+			Self::Server(pipe) => pipe.try_read(buf),
+			Self::Client(pipe) => pipe.try_read(buf),
+		}
+	}
+
 	/// Read into `buf`'s spare capacity without initializing it first.
 	pub fn try_read_buf(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
 		match self {

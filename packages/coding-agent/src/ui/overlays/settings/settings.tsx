@@ -7,8 +7,8 @@
  * the open editor and its draft, the search query and its ranked results.
  * A Tern terminal draws the `prefs` node natively and reports what the user
  * did as UI events; the terminal backend's `prefs` widget turns keys into the
- * same events. Keys only the program can interpret — typing into a search or
- * a draft, Tab between section headings, the provider-limits editor — are
+ * same events. Keys only the program can interpret — typing into a search,
+ * a draft or an open menu's filter, Tab between section headings, the provider-limits editor — are
  * handled here first (`onKey`). The search query is also an `input` child
  * (`omp.prefs.search`): Tern draws it as the search field and edits it
  * natively (a click places the caret; ⇧-arrows, ⌘A and drags select), its
@@ -27,13 +27,16 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { PREFS_MENU_FOOTER_ROLE, PREFS_SEARCH_ROLE } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import type { PrefsTerm } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { slugify } from "@oh-my-pi/pi-utils";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow, TspPrefsSection, TspSpan } from "@oh-my-pi/pi-wire";
 import {
+	editedValues,
 	getSettingDef,
 	getSettingsForTab,
+	offeredOptions,
 	SETTING_TABS,
 	type SettingDef,
 	type SettingsHost,
@@ -42,8 +45,8 @@ import {
 } from "../../../config/settings-defs";
 import { sanitizeDisplayLineField, sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import type { PluginSettingsHost } from "../../../modes/view-model/overlays/plugin-settings";
-import { fuzzyRank } from "../../../utils/fuzzy";
-import { editLine, type LineState } from "./line-edit";
+import { fuzzyFilter, fuzzyRank } from "../../../utils/fuzzy";
+import { editLine, editSearchLine, type LineState } from "./line-edit";
 import { createProviderLimitsEditor, type ProviderLimitsEditor } from "./provider-limits";
 import { SETTINGS_PAGES } from "./pages";
 import "../../styles/settings/settings";
@@ -77,6 +80,8 @@ const PREVIEWED_SETTINGS: Readonly<Record<string, true>> = {
 };
 /** Thinking level offered before the model's own efforts. */
 const AUTO_THINKING = "auto";
+/** A menu's filter before anything is typed. */
+const EMPTY_LINE: LineState = { text: "", cursor: 0 };
 
 type PageId = SettingTab | typeof PLUGINS_PAGE;
 
@@ -164,8 +169,24 @@ interface Item {
 	readonly page?: SettingTab;
 }
 
+/** One choice an open menu lists. */
+interface MenuChoice {
+	readonly value: string;
+	readonly label: string;
+	readonly detail?: string;
+}
+
+/** An open choice menu: its highlighted option, the value it previewed from, and the typed filter narrowing it. */
+interface MenuEditing {
+	readonly kind: "menu";
+	readonly row: string;
+	readonly option: string;
+	readonly before: string;
+	readonly filter: LineState;
+}
+
 type Editing =
-	| { readonly kind: "menu"; readonly row: string; readonly option: string; readonly before: string }
+	| MenuEditing
 	| { readonly kind: "text"; readonly row: string; readonly line: LineState; readonly error?: string }
 	| { readonly kind: "multi"; readonly row: string; readonly option: string }
 	| { readonly kind: "limits"; readonly row: string; readonly editor: ProviderLimitsEditor };
@@ -195,13 +216,20 @@ function numericOption(value: string): number | undefined {
 	return value.trim() !== "" && Number.isFinite(n) ? n : undefined;
 }
 
+/** `choices` narrowed to `query`'s fuzzy matches, best first; all of them for a blank query. */
+function matchChoices(choices: MenuChoice[], query: string): MenuChoice[] {
+	const text = query.trim();
+	if (text === "") return choices;
+	return fuzzyFilter(
+		choices,
+		text,
+		choice => `${choice.label} ${choice.value}${choice.detail ? ` ${choice.detail}` : ""}`,
+	);
+}
+
 /** Text as a page row carries it: no styles, one line, trimmed. */
 function prefsLine(text: string): string {
-	return text
-		.replace(/\x1b\[[0-9;:]*m/g, "")
-		.replace(/[\r\n]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
+	return Bun.stripANSI(text).replace(/\s+/g, " ").trim();
 }
 
 function searchText(item: Item): string {
@@ -312,6 +340,29 @@ export function SettingsWindow(props: {
 		}));
 	};
 
+	/** Every choice a plain menu row lists: an enum's values, a non-numeric submenu's options; none for other rows. */
+	const menuChoices = (def: SettingDef): MenuChoice[] => {
+		if (def.type === "enum") return def.values.map(value => ({ value, label: value }));
+		if (def.type !== "submenu" || numberSteps(def)) return [];
+		return submenuOptions(def).map(option => ({
+			value: option.value,
+			label: option.label,
+			detail: option.description,
+		}));
+	};
+
+	/** The open menu's filter text (`""` with no menu open), so rows re-filter only when it changes. */
+	const menuFilter = computed((): string => {
+		const open = editing();
+		return open?.kind === "menu" ? open.filter.text : "";
+	});
+
+	/** The choices row `path` lists now: narrowed by the filter while its menu is the open one. */
+	const shownChoices = (path: string, choices: MenuChoice[]): MenuChoice[] => {
+		const text = menuFilter();
+		return text === "" || untrack(editing)?.row !== path ? choices : matchChoices(choices, text);
+	};
+
 	const submenuValue = (path: string, value: unknown): string => {
 		const raw = String(value ?? "");
 		if (
@@ -329,10 +380,11 @@ export function SettingsWindow(props: {
 	};
 
 	const multiValue = (def: SettingDef & { type: "multiselect" }, value: unknown): string => {
+		const offered = offeredOptions(def);
 		const labels = Array.isArray(value)
 			? value.flatMap(entry => {
 					const option =
-						typeof entry === "string" ? def.options.find(candidate => candidate.value === entry) : undefined;
+						typeof entry === "string" ? offered.find(candidate => candidate.value === entry) : undefined;
 					return option ? [option.label] : [];
 				})
 			: [];
@@ -344,7 +396,7 @@ export function SettingsWindow(props: {
 		const limits = settings.normalizeProviderLimits(value);
 		const pairs = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
 		if (pairs.length === 0) return "Unlimited";
-		return pairs.map(([provider, limit]) => `${provider}: ${limit}`).join(", ");
+		return pairs.map(([provider, limit]) => `${providerDisplayName(provider)}: ${limit}`).join(", ");
 	};
 
 	const defaultLabel = (def: SettingDef): string => {
@@ -649,7 +701,7 @@ export function SettingsWindow(props: {
 			case "boolean":
 				return;
 			case "enum":
-				editing.set({ kind: "menu", row: id, option: item.shown, before: item.shown });
+				editing.set({ kind: "menu", row: id, option: item.shown, before: item.shown, filter: EMPTY_LINE });
 				return;
 			case "submenu":
 				editing.set({
@@ -657,6 +709,7 @@ export function SettingsWindow(props: {
 					row: id,
 					option: item.shown,
 					before: def.path.startsWith("theme.") ? (callbacks.currentThemeName?.() ?? item.shown) : item.shown,
+					filter: EMPTY_LINE,
 				});
 				return;
 			case "text": {
@@ -665,7 +718,7 @@ export function SettingsWindow(props: {
 				return;
 			}
 			case "multiselect":
-				editing.set({ kind: "multi", row: id, option: def.options[0]?.value ?? "" });
+				editing.set({ kind: "multi", row: id, option: offeredOptions(def)[0]?.value ?? "" });
 				return;
 			case "providerLimits":
 				editing.set({
@@ -684,12 +737,35 @@ export function SettingsWindow(props: {
 	};
 
 	/** A pick from an open menu: store it and close. */
-	const pickMenu = (open: Extract<Editing, { kind: "menu" }>, value: string): void => {
+	const pickMenu = (open: MenuEditing, value: string): void => {
 		const def = getSettingDef(entries, open.row);
 		if (!def) return;
 		setValue(def.path, value);
 		callbacks.onChange(def.path, value);
 		closeEditor();
+	};
+
+	/** A new filter for the open menu: the highlight stays on its option while it matches, else takes the best match. */
+	const setMenuFilter = (open: MenuEditing, filter: LineState): void => {
+		const def = getSettingDef(entries, open.row);
+		if (!def) return;
+		const matches = matchChoices(menuChoices(def), filter.text);
+		const option = matches.some(choice => choice.value === open.option)
+			? open.option
+			: (matches[0]?.value ?? open.option);
+		editing.set({ ...open, filter, option });
+		if (option !== open.option) preview(open.row, option);
+	};
+
+	/** Typed text and line edits filter an open choice menu; false leaves the key to the widget (list keys, ⎋). */
+	const menuFilterKey = (open: MenuEditing, key: KeyEvent, nav: string): boolean => {
+		if (nav === "escape" || (!key.text && (LIST_KEYS.has(nav) || key.id === "ctrl+j"))) return false;
+		const def = getSettingDef(entries, open.row);
+		if (!def || menuChoices(def).length === 0) return false;
+		const line = editSearchLine(open.filter, key);
+		if (!line || (line.text === open.filter.text && line.cursor === open.filter.cursor)) return false;
+		setMenuFilter(open, line);
+		return true;
 	};
 
 	const submitText = (open: Extract<Editing, { kind: "text" }>): void => {
@@ -710,7 +786,7 @@ export function SettingsWindow(props: {
 	const applyMulti = (id: string, values: readonly string[]): void => {
 		const def = getSettingDef(entries, id);
 		if (def?.type !== "multiselect") return;
-		const next = values.filter(value => def.options.some(option => option.value === value));
+		const next = editedValues(def, settings.get(def.path), values);
 		settings.set(def.path, next);
 		callbacks.onChange(def.path, next);
 		if (editing()?.row === id) live.set(live() + 1);
@@ -856,7 +932,8 @@ export function SettingsWindow(props: {
 			open.editor.key(key);
 			return true;
 		}
-		// An open menu or multi-select is the widget's.
+		if (open?.kind === "menu" && menuFilterKey(open, key, nav)) return true;
+		// An open menu's list keys and an open multi-select are the widget's.
 		if (open) return false;
 
 		if (searching()) {
@@ -1087,22 +1164,18 @@ export function SettingsWindow(props: {
 			case "boolean":
 				return { k: "switch", on: value === true };
 			case "enum":
-				return { k: "choice", value: item.shown, options: def.values.map(v => ({ value: v, label: v })) };
+				return { k: "choice", value: item.shown, options: shownChoices(def.path, menuChoices(def)) };
 			case "submenu": {
 				const labels = numberSteps(def);
 				if (labels) {
 					const n = Number(value);
 					return { k: "number", value: Number.isFinite(n) ? n : -1, labels };
 				}
-				const options = submenuOptions(def).map(option => ({
-					value: option.value,
-					label: option.label,
-					detail: option.description,
-				}));
+				const options = menuChoices(def);
 				return {
 					k: "choice",
 					value: item.shown,
-					options,
+					options: shownChoices(def.path, options),
 					style: PREVIEWED_SETTINGS[def.path] || options.some(option => option.detail) ? "menu" : "auto",
 					mono: options.every(option => option.label === option.value),
 				};
@@ -1116,17 +1189,23 @@ export function SettingsWindow(props: {
 				};
 			case "providerLimits":
 				return { k: "action", label: "Edit…", act: "edit" };
-			case "multiselect":
+			case "multiselect": {
+				const offered = offeredOptions(def);
 				return {
 					k: "multi",
-					values: Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [],
-					options: def.options.map(option => ({
+					values: Array.isArray(value)
+						? value.filter(
+								(v): v is string => typeof v === "string" && offered.some(option => option.value === v),
+							)
+						: [],
+					options: offered.map(option => ({
 						value: option.value,
 						label: option.label,
 						detail: option.description,
 					})),
 					ordered: def.ordered || undefined,
 				};
+			}
 		}
 	};
 
@@ -1177,7 +1256,9 @@ export function SettingsWindow(props: {
 		if (!open) return null;
 		switch (open.kind) {
 			case "menu":
-				return { row: open.row, option: open.option };
+				return open.filter.text === ""
+					? { row: open.row, option: open.option }
+					: { row: open.row, option: open.option, draft: open.filter.text, cursor: open.filter.cursor };
 			case "multi":
 				return { row: open.row, option: open.option };
 			case "text": {

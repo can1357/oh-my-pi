@@ -109,13 +109,10 @@ impl super::GitRepo {
 	/// Convert worktree `data` found at each repo-relative path to the blob
 	/// `git add` would store: `.gitattributes` `text`/`eol`, `core.autocrlf`
 	/// (a path whose index blob holds CR keeps its CRLFs), `ident`, and clean
-	/// filter drivers such as Git LFS. A reftable repository cannot be opened
-	/// in-process and returns `data` unchanged.
+	/// filter drivers such as Git LFS. Reads only attributes, config and the
+	/// index, so reftable repositories convert too.
 	pub fn worktree_to_git(&self, entries: Vec<(String, Vec<u8>)>) -> Result<Vec<Vec<u8>>> {
-		if self.is_reftable() {
-			return Ok(entries.into_iter().map(|(_, data)| data).collect());
-		}
-		let repo = self.gix()?;
+		let repo = self.gix_objects()?;
 		let mut filter = WorktreeFilter::staging(&repo, "git add")?;
 		entries
 			.into_iter()

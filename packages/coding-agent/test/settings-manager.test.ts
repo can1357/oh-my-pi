@@ -28,17 +28,18 @@ import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import {
 	cfgSymbolPreset,
-	cfgDisplayShowTokenUsage,
+	cfgDisplayCacheMissMarker,
 	cfgThemeDark,
 	cfgTerminalShowProgress,
 	cfgSetupVersion,
 	cfgStatusLineLeftSegments,
+	cfgComposerPredictionTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
 	cfgRetryFallbackChains,
-	cfgProviderAppendOnlyContext,
 	cfgDefaultThinkingLevel,
 	cfgInlineToolDescriptors,
 	cfgRetryModelFallback,
@@ -57,6 +58,7 @@ import {
 import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgModelRoles, cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { cfgCompactionIdleEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 /** Lets microtask-coalesced setting listeners run. */
 const tick = () => Promise.resolve();
@@ -130,6 +132,14 @@ const migrationCases: MigrationCase[] = [
 	[{ compaction: { strategy: "context-full", remoteEnabled: false } }, { "compaction.methodOrder": ["soft"] }],
 	[{ inspect_image: { mode: "on", timeoutMs: 42 } }, { "images.questionTimeoutMs": 42 }, { inspect_image: undefined }],
 	[
+		{ provider: { appendOnlyContext: "on" }, ask: { timeout: 2000 } },
+		{ "ask.timeout": 2000 },
+		{ provider: undefined },
+	],
+	// Full-size images are an opt-in under the new key: an old `autoResize: false` must not carry over.
+	[{ images: { autoResize: false } }, { "images.noAutoResize": false }, { images: { autoResize: undefined } }],
+	[{ "images.autoResize": false }, { "images.noAutoResize": false }, { "images.autoResize": undefined }],
+	[
 		{ task: { isolation: { mode: "none" } } },
 		{ "task.isolation.enabled": false, "isolation.backend": "auto" },
 		{ task: { isolation: { enabled: false } } },
@@ -164,6 +174,13 @@ const migrationCases: MigrationCase[] = [
 		{ "computer.takeover": "fallback" },
 		{ computer: { enabled: true } },
 	],
+	[
+		{ providers: { stencilDeltaTunnel: false } },
+		{ "providers.deltaTunnel": false },
+		{ providers: { deltaTunnel: false } },
+	],
+	['"providers.stencilDeltaTunnel": false\n', { "providers.deltaTunnel": false }],
+	[{ providers: { stencilDeltaTunnel: false, deltaTunnel: true } }, { "providers.deltaTunnel": true }],
 	[{ providers: { tinyModel: "lfm2-350m" } }, tinyRole, { ...tinyRole, providers: undefined }],
 	[
 		'"providers.tinyModel": lfm2-350m\n',
@@ -208,14 +225,34 @@ const migrationCases: MigrationCase[] = [
 	[
 		{ display: { hideToolActivity: true } },
 		{ "display.toolActivity": "hidden" },
-		{ display: { toolActivity: "hidden", showTokenUsage: true } },
+		{ display: { toolActivity: "hidden", cacheMissMarker: true } },
 	],
 	[
 		{ display: { hideToolActivity: false } },
 		{ "display.toolActivity": "detailed" },
-		{ display: { toolActivity: "detailed", showTokenUsage: true } },
+		{ display: { toolActivity: "detailed", cacheMissMarker: true } },
 	],
 	['"display.hideToolActivity": true\ndisplay:\n  toolActivity: concise\n', { "display.toolActivity": "concise" }],
+	// The turn footer always showed; the old toggles added the request row's metrics and its Δ.
+	[
+		{ display: { showTokenUsage: true, showTurnTime: true } },
+		// Request cost and duration never showed before, so they do not migrate on.
+		{
+			"display.usage.items": [
+				...USAGE_ITEMS.filter(
+					item => item !== "request.delta" && item !== "request.cost" && item !== "request.duration",
+				),
+				"request.delta",
+			],
+		},
+	],
+	[{ display: { showTokenUsage: false, showTurnTime: true } }, { "display.usage.items": [...DEFAULT_USAGE_ITEMS] }],
+	// Quoted-dotted `false` too: it must still override a lower layer's migrated `true`.
+	['"display.showTokenUsage": false\n', { "display.usage.items": [...DEFAULT_USAGE_ITEMS] }],
+	[
+		'"display.showTokenUsage": true\ndisplay:\n  usage:\n    items: [request.rate]\n',
+		{ "display.usage.items": ["request.rate"] },
+	],
 	[{ search: { enabled: false, contextBefore: 2, contextAfter: 5 } }, grep],
 	[{ "search.enabled": false, "search.contextBefore": 2, "search.contextAfter": 5 }, grep],
 	[
@@ -311,7 +348,7 @@ describe("Settings", () => {
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
 		// TempDir retries on EBUSY from SQLite handle release delays on Windows.
-		tempDir = TempDir.createSync("@pi-settings-test-");
+		tempDir = TempDir.createSync("pi-settings-test-");
 		agentDir = tempDir.join("agent");
 		projectDir = tempDir.join("project");
 		fs.mkdirSync(agentDir, { recursive: true });
@@ -342,7 +379,7 @@ describe("Settings", () => {
 	const brokenBackups = (dir: string) => fs.readdirSync(dir).filter(name => name.startsWith("config.yml.broken-"));
 	/** Touches an unrelated key so the (migrated) tree is written back, then returns config.yml. */
 	const saveTouched = async (settings: Settings) => {
-		cfgDisplayShowTokenUsage.set(settings, true);
+		cfgDisplayCacheMissMarker.set(settings, true);
 		await settings.flush();
 		return readSettings();
 	};
@@ -810,6 +847,34 @@ describe("Settings", () => {
 	});
 
 	describe("live persisted reload", () => {
+		it("applies edits to the main config at its overlay position before saving", async () => {
+			const base = tempDir.join("config-base.yml");
+			const later = tempDir.join("config-later.yml");
+			await writeYaml(base, {
+				compaction: { idleEnabled: false },
+				modelRoles: { default: "openai/base", smol: "openai/base-smol" },
+			});
+			await writeSettings({ modelRoles: { default: "openai/local" } });
+			await writeYaml(later, { modelRoles: { smol: "openai/later" } });
+			const settings = await init({ configFiles: [base, getConfigPath(), later] });
+
+			cfgCompactionIdleEnabled.set(settings, true);
+			settings.setModelRole("default", "openai/new");
+			settings.setModelRole("smol", "openai/local-smol");
+			expect(cfgCompactionIdleEnabled.get(settings)).toBe(true);
+			expect(settings.getModelRole("default")).toBe("openai/new");
+			expect(settings.getModelRole("smol")).toBe("openai/later");
+
+			await settings.reloadFromDisk();
+			expect(cfgCompactionIdleEnabled.get(settings)).toBe(true);
+			expect(settings.getModelRole("default")).toBe("openai/new");
+			expect(settings.getModelRole("smol")).toBe("openai/later");
+
+			settings.setModelRole("default", undefined);
+			expect(settings.getModelRole("default")).toBe("openai/base");
+			await settings.flush();
+		});
+
 		it("rejects malformed live configs without moving them aside or replacing effective settings", async () => {
 			await writeSettings({ setupVersion: 1, modelRoles: { global_role: "openai/global" } });
 			await writeYaml(projectConfigPath(), { modelRoles: { project_role: "openai/project" } });
@@ -918,13 +983,13 @@ describe("Settings", () => {
 	describe("get()", () => {
 		it("resolves overrides, schema defaults, and falsey values", () => {
 			const isolated = Settings.isolated({
-				"display.showTokenUsage": false,
+				"display.cacheMissMarker": false,
 				setupVersion: 0,
 				shellPath: "",
 				enabledModels: [],
 			});
 
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(false);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(false);
 			expect(cfgSetupVersion.get(isolated)).toBe(0);
 			expect(cfgShellPath.get(isolated)).toBe("");
 			expect(cfgEnabledModels.get(isolated)).toEqual([]);
@@ -943,13 +1008,13 @@ describe("Settings", () => {
 		it("invalidates cached resolved values after set, override, and clearOverride", () => {
 			const isolated = Settings.isolated();
 
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(false);
-			cfgDisplayShowTokenUsage.set(isolated, true);
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(true);
-			cfgDisplayShowTokenUsage.override(isolated, false);
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(false);
-			cfgDisplayShowTokenUsage.clearOverride(isolated);
-			expect(cfgDisplayShowTokenUsage.get(isolated)).toBe(true);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(false);
+			cfgDisplayCacheMissMarker.set(isolated, true);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(true);
+			cfgDisplayCacheMissMarker.override(isolated, false);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(false);
+			cfgDisplayCacheMissMarker.clearOverride(isolated);
+			expect(cfgDisplayCacheMissMarker.get(isolated)).toBe(true);
 		});
 
 		it("isolates mutable defaults between instances and from the schema", () => {
@@ -1015,14 +1080,14 @@ describe("Settings", () => {
 	it("isolates a throwing listener so the rest still receive the value", async () => {
 		const isolated = Settings.isolated();
 		const received: string[] = [];
-		cfgProviderAppendOnlyContext.listen(isolated, () => {
+		cfgInlineToolDescriptors.listen(isolated, () => {
 			throw new Error("boom");
 		});
-		cfgProviderAppendOnlyContext.listen(isolated, value => {
+		cfgInlineToolDescriptors.listen(isolated, value => {
 			received.push(value);
 		});
 
-		cfgProviderAppendOnlyContext.set(isolated, "on");
+		cfgInlineToolDescriptors.set(isolated, "on");
 		await tick();
 		expect(received).toEqual(["on"]);
 	});
@@ -1065,20 +1130,20 @@ describe("Settings", () => {
 		});
 
 		it("reapplies runtime hooks when a later external edit wins", async () => {
-			await writeSettings({ provider: { appendOnlyContext: "auto" } });
+			await writeSettings({ inlineToolDescriptors: "auto" });
 			const settings = await init();
 			const received: string[] = [];
-			cfgProviderAppendOnlyContext.listen(settings, value => {
+			cfgInlineToolDescriptors.listen(settings, value => {
 				received.push(value);
 			});
 
-			cfgProviderAppendOnlyContext.set(settings, "on");
+			cfgInlineToolDescriptors.set(settings, "on");
 			await tick();
-			await writeSettings({ provider: { appendOnlyContext: "off" } });
+			await writeSettings({ inlineToolDescriptors: "off" });
 			await settings.flush();
 			await tick();
 
-			expect(cfgProviderAppendOnlyContext.get(settings)).toBe("off");
+			expect(cfgInlineToolDescriptors.get(settings)).toBe("off");
 			expect(received).toEqual(["on", "off"]);
 		});
 	});
@@ -1252,8 +1317,8 @@ describe("Settings", () => {
 					"openai/gpt-image-2",
 					"openai-codex/gpt-image-2",
 					"xai/grok-imagine-image",
-					"openrouter/google/gemini-3-pro-image",
-					"google/gemini-3-pro-image",
+					"openrouter/google/gemini-nano-banana-3",
+					"google/gemini-nano-banana-3",
 					"deepinfra/black-forest-labs/FLUX-2-pro",
 				]),
 			),
@@ -1391,7 +1456,7 @@ describe("Settings", () => {
 
 			expect(fs.readFileSync(markerPath, "utf8")).toBe("0.40.0");
 			expect("lastChangelogVersion" in onDisk).toBe(false);
-			expect((onDisk.display as Record<string, unknown>).showTokenUsage).toBe(true);
+			expect((onDisk.display as Record<string, unknown>).cacheMissMarker).toBe(true);
 
 			fs.writeFileSync(markerPath, "0.41.0");
 			await writeSettings({ lastChangelogVersion: "0.40.0" });
@@ -1593,5 +1658,23 @@ describe("Settings", () => {
 			await settings.reloadFromDisk();
 			expect(parseFailures()).toHaveLength(1);
 		});
+	});
+});
+
+describe("composer.predictionTimeoutMs", () => {
+	it("refuses a composer.predictionTimeoutMs that would arm an instant or invalid deadline, and takes any value from one second up", async () => {
+		using dir = TempDir.createSync("pi-prediction-timeout-");
+		const fromConfig = async (yaml: string) => {
+			await Bun.write(`${dir.path()}/config.yml`, `composer:\n  predictionTimeoutMs: ${yaml}\n`);
+			return cfgComposerPredictionTimeoutMs.get(
+				await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() }),
+			);
+		};
+		// A typo, a negative, too short for a prediction to ever arrive, beyond what AbortSignal.timeout
+		// accepts (it throws and kills the process), and a quoted number.
+		for (const yaml of ["soon", "-5", "500", "1e16", '"45000"']) {
+			await expect(fromConfig(yaml)).rejects.toThrow(/composer\.predictionTimeoutMs/);
+		}
+		expect(await fromConfig("1200")).toBe(1200);
 	});
 });

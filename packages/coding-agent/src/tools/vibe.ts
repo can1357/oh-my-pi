@@ -3,7 +3,7 @@
  * immediately; turn results self-deliver through the async job manager.
  */
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
 import vibeKillDescription from "../prompts/tools/vibe-kill.md" with { type: "text" };
 import vibeListDescription from "../prompts/tools/vibe-list.md" with { type: "text" };
@@ -135,10 +135,11 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 	constructor(readonly session: ToolSession) {}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: typeof vibeWaitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<VibeToolDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<VibeToolDetails>> {
 		const registry = vibeRegistry(this.session);
 		// Live TV-wall frames while the wait blocks. Cards on the wall when the wait starts stay for its
@@ -157,11 +158,14 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 		const progressTimer = onUpdate ? setInterval(emitProgress, WAIT_PROGRESS_INTERVAL_MS) : undefined;
 		emitProgress();
 		let outcome: VibeWaitOutcome;
+		const call = context?.toolCall;
 		try {
 			outcome = await registry.wait(this.session, {
 				sessions: params.sessions,
 				timeoutMs: params.timeout !== undefined ? params.timeout * 1000 : undefined,
 				signal,
+				// A wait invoked by another tool does not make its enclosing call quiescent.
+				toolCallId: call?.toolCalls[call.index]?.id === toolCallId ? toolCallId : undefined,
 			});
 		} finally {
 			clearInterval(progressTimer);

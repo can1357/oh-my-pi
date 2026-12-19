@@ -85,8 +85,10 @@ export interface UserMessageMetrics {
  * CRUD, `garbage` files) or plain opinion (`useless`, `awful`, `meh`,
  * `hate`). Pure frustration interjections (`ugh`, `argh`, `grr`) are
  * scored as anguish instead.
+ *
+ * Plain lowercase words, matched case-insensitively on word boundaries.
  */
-const PROFANITY: readonly string[] = [
+export const PROFANITY: readonly string[] = [
 	// f-word family
 	"fuck",
 	"fucks",
@@ -694,15 +696,3 @@ export function computeUserMessageMetrics(text: string): UserMessageMetrics {
 		blame,
 	};
 }
-
-/** Empty metrics constant for callers that need a default. */
-export const EMPTY_USER_METRICS: UserMessageMetrics = Object.freeze({
-	chars: 0,
-	words: 0,
-	yelling: 0,
-	profanity: 0,
-	anguish: 0,
-	negation: 0,
-	repetition: 0,
-	blame: 0,
-});

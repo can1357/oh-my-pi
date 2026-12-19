@@ -6,8 +6,8 @@
  * each entry's `bundle` policy.
  */
 import rules from "./rules.json";
-import type { Api, ModelSpec } from "../types";
-import type { CompiledProvider } from "./types";
+import { type Api, type Model, modelKind, type ModelSpec } from "../types";
+import type { CompiledProvider, EndpointKind } from "./types";
 
 const EMPTY: readonly ModelSpec<Api>[] = [];
 
@@ -19,6 +19,25 @@ export function providerEntries(): Readonly<Record<string, CompiledProvider>> {
 /** One provider's catalog entry, or `undefined` for ids without one. */
 export function providerEntry(provider: string): CompiledProvider | undefined {
 	return rules.providers[provider];
+}
+
+/** Whether an authoritative roster replaces this row. Most endpoints only enumerate chat models. */
+export function isRosterManagedModel(model: Pick<Model, "kind" | "provider">): boolean {
+	return modelKind(model) === "chat" || providerEntry(model.provider)?.dynamicRunnersAuthoritative === true;
+}
+
+/**
+ * Provider ids declared as endpoint types (`endpoint-type` in
+ * `providers/<id>.kdl`), keyed by id (sorted): the engines and gateways a
+ * custom provider may name with models.yml `type`.
+ */
+export function endpointTypes(): Readonly<Record<string, EndpointKind>> {
+	return rules.endpointTypes;
+}
+
+/** Engine names that share an endpoint type's wire, mapped to that type (`alias` under `endpoint-type`). */
+export function endpointTypeAliases(): Readonly<Record<string, string>> {
+	return rules.endpointTypeAliases;
 }
 
 /**

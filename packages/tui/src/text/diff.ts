@@ -16,11 +16,12 @@
  */
 import { diffWords } from "@oh-my-pi/pi-natives";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { TspDiffHunk } from "@oh-my-pi/pi-wire";
-import type { Theme } from "../theme/contract";
+import { type Theme, themeCacheId } from "../theme/contract";
 import { highlightCode } from "./highlight";
 import { languageFromPath } from "./lang";
-import { replaceTabs, spaces, TAB_WIDTH, visibleWidth, wrap } from "./width";
+import { replaceTabs, spaces, TAB_WIDTH, visibleWidth, widthEpoch, wrap } from "./width";
 
 type Marker = "+" | "-" | " ";
 
@@ -138,10 +139,25 @@ function exactRuns(text: string, runs: WordRun[]): WordRun[] {
 	return offset === text.length ? runs : projectWordRuns(text, runs);
 }
 
+const wordRunCache = new LRUCache<string, { readonly removed: readonly WordRun[]; readonly added: readonly WordRun[] }>(
+	{
+		max: 512,
+	},
+);
+
 /** Both sides of a one-for-one replacement as runs. Each side's first change leaves its leading whitespace unchanged. */
-export function changedWordRuns(removed: string, added: string): { removed: WordRun[]; added: WordRun[] } {
+export function changedWordRuns(
+	removed: string,
+	added: string,
+): { readonly removed: readonly WordRun[]; readonly added: readonly WordRun[] } {
 	if (removed === added || !withinWordBudget(removed, added)) {
 		return { removed: plainRun(removed), added: plainRun(added) };
+	}
+	const cacheable = removed.length + added.length <= 4096;
+	const cacheKey = cacheable ? `${removed.length}|${removed}\0${added}` : undefined;
+	if (cacheKey !== undefined) {
+		const cached = wordRunCache.get(cacheKey);
+		if (cached) return cached;
 	}
 	const before: WordRun[] = [];
 	const after: WordRun[] = [];
@@ -165,7 +181,9 @@ export function changedWordRuns(removed: string, added: string): { removed: Word
 		if (part.removed) firstRemoved = false;
 		else firstAdded = false;
 	}
-	return { removed: exactRuns(removed, before), added: exactRuns(added, after) };
+	const result = { removed: exactRuns(removed, before), added: exactRuns(added, after) };
+	if (cacheKey !== undefined) wordRunCache.set(cacheKey, result);
+	return result;
 }
 
 function renderWordRuns(runs: readonly WordRun[], theme: Theme): string {
@@ -206,15 +224,13 @@ function highlightContext(
 	return out;
 }
 
-/** omp compact diff text as styled rows, one per diff line (unwrapped; see `wrapDiffRow`). */
-export function renderDiff(text: string, options: DiffRenderOptions): string[] {
-	const { theme } = options;
-	const lines = sanitizeText(text).split("\n");
-	const rows = lines.map(parseRow);
-	// At least 3 digits, so a streaming diff keeps its gutter as it passes line 100.
-	let numberWidth = 3;
-	for (const row of rows) if (row !== undefined) numberWidth = Math.max(numberWidth, row.number.length);
-	const lang = options.lang ?? (options.path === undefined ? undefined : languageFromPath(options.path));
+function renderParsedRows(
+	rows: readonly (DiffRow | undefined)[],
+	rawLines: readonly string[],
+	numberWidth: number,
+	lang: string | undefined,
+	theme: Theme,
+): string[] {
 	const highlighted = highlightContext(rows, lang, theme);
 
 	let previous = "";
@@ -230,11 +246,12 @@ export function renderDiff(text: string, options: DiffRenderOptions): string[] {
 	};
 
 	const out: string[] = [];
-	for (let i = 0; i < lines.length;) {
+	for (let i = 0; i < rows.length;) {
 		const row = rows[i];
 		if (row === undefined) {
 			previous = "";
-			out.push(theme.fg("toolDiffContext", isGap(lines[i]!) ? "…" : replaceTabs(lines[i]!)));
+			const raw = rawLines[i]!;
+			out.push(theme.fg("toolDiffContext", isGap(raw) ? "…" : replaceTabs(raw)));
 			i++;
 			continue;
 		}
@@ -250,9 +267,9 @@ export function renderDiff(text: string, options: DiffRenderOptions): string[] {
 			continue;
 		}
 		const removed: DiffRow[] = [];
-		while (i < lines.length && rows[i]?.marker === "-") removed.push(rows[i++]!);
+		while (i < rows.length && rows[i]?.marker === "-") removed.push(rows[i++]!);
 		const added: DiffRow[] = [];
-		while (i < lines.length && rows[i]?.marker === "+") added.push(rows[i++]!);
+		while (i < rows.length && rows[i]?.marker === "+") added.push(rows[i++]!);
 		if (removed.length === 1 && added.length === 1) {
 			const runs = changedWordRuns(removed[0]!.content, added[0]!.content);
 			out.push(theme.fg("toolDiffRemoved", gutter("-", removed[0]!.number, renderWordRuns(runs.removed, theme))));
@@ -266,8 +283,21 @@ export function renderDiff(text: string, options: DiffRenderOptions): string[] {
 	return out;
 }
 
+/** omp compact diff text as styled rows, one per diff line (unwrapped; see `wrapDiffRow`). */
+export function renderDiff(text: string, options: DiffRenderOptions): string[] {
+	const { theme } = options;
+	const lines = sanitizeText(text).split("\n");
+	const rows = lines.map(parseRow);
+	// At least 3 digits, so a streaming diff keeps its gutter as it passes line 100.
+	let numberWidth = 3;
+	for (const row of rows) if (row !== undefined) numberWidth = Math.max(numberWidth, row.number.length);
+	const lang = options.lang ?? (options.path === undefined ? undefined : languageFromPath(options.path));
+	return renderParsedRows(rows, lines, numberWidth, lang, theme);
+}
+
 const LEADING_SGR = /^(?:\x1b\[[0-9;:]*m)*/;
 const DIFF_GUTTER = /^(\s*[+-]?\s*\d*)([|│])(.*)$/s;
+const wrappedDiffRowCache = new LRUCache<string, readonly string[]>({ max: 1024 });
 
 /**
  * One rendered diff row wrapped to `width`: content wraps beside the gutter,
@@ -275,22 +305,31 @@ const DIFF_GUTTER = /^(\s*[+-]?\s*\d*)([|│])(.*)$/s;
  * row's color and closes it at its end (`wrap` closes inverse at each break).
  * Rows without a gutter wrap plainly.
  */
-export function wrapDiffRow(row: string, width: number): string[] {
+export function wrapDiffRow(row: string, width: number): readonly string[] {
 	if (width <= 0) return [row];
 	if (row === "") return [""];
+	const cacheKey = row.length <= 4096 ? `${width}|${widthEpoch()}\0${row}` : undefined;
+	if (cacheKey !== undefined) {
+		const cached = wrappedDiffRowCache.get(cacheKey);
+		if (cached) return cached;
+	}
 	const open = LEADING_SGR.exec(row)![0];
 	const rest = row.slice(open.length);
 	const body = rest.endsWith("\x1b[39m") ? rest.slice(0, -5) : rest;
 	const match = DIFF_GUTTER.exec(body);
+	let wrapped: string[];
 	if (match === null || match[1] === "" || (match[2] === "|" && !/^[+\-\s]\s*\d+$/.test(match[1]!))) {
-		return wrap(row, width);
+		wrapped = wrap(row, width);
+	} else {
+		const prefix = `${match[1]}${match[2]}`;
+		const prefixWidth = visibleWidth(prefix);
+		const continuation = `${spaces(prefixWidth - 1)}${match[2]}`;
+		wrapped = wrap(match[3]!, Math.max(1, width - prefixWidth)).map(
+			(segment, index) => `${open}${index === 0 ? prefix : continuation}${segment}\x1b[39m`,
+		);
 	}
-	const prefix = `${match[1]}${match[2]}`;
-	const prefixWidth = visibleWidth(prefix);
-	const continuation = `${spaces(prefixWidth - 1)}${match[2]}`;
-	return wrap(match[3]!, Math.max(1, width - prefixWidth)).map(
-		(segment, index) => `${open}${index === 0 ? prefix : continuation}${segment}\x1b[39m`,
-	);
+	if (cacheKey !== undefined) wrappedDiffRowCache.set(cacheKey, wrapped);
+	return wrapped;
 }
 
 // ─── Hunks ──────────────────────────────────────────────────────────────────
@@ -383,7 +422,84 @@ export function compactDiffText(hunks: readonly TspDiffHunk[]): string {
 	return out.join("\n");
 }
 
+const hunkRowCache = new LRUCache<string, readonly string[]>({
+	max: 1024,
+	maxSize: 4 * 1024 * 1024,
+	sizeCalculation: (rows, key) => {
+		let size = key.length;
+		for (const row of rows) size += row.length;
+		return Math.max(1, size);
+	},
+});
+
+function hunkNumberWidth(hunks: readonly TspDiffHunk[]): number {
+	let maxNum = 999;
+	for (const hunk of hunks) {
+		if (Math.max(hunk.oldStart, hunk.newStart) + hunk.lines.length <= maxNum) continue;
+		let oldLine = hunk.oldStart;
+		let newLine = hunk.newStart;
+		for (const line of hunk.lines) {
+			const marker = line[0] === "+" || line[0] === "-" ? line[0] : " ";
+			if (marker === "+") {
+				if (newLine > maxNum) maxNum = newLine;
+				newLine++;
+			} else if (marker === "-") {
+				if (oldLine > maxNum) maxNum = oldLine;
+				oldLine++;
+			} else {
+				if (oldLine > maxNum) maxNum = oldLine;
+				oldLine++;
+				newLine++;
+			}
+		}
+	}
+	return maxNum <= 999 ? 3 : String(maxNum).length;
+}
+
+function renderSingleHunk(hunk: TspDiffHunk, numberWidth: number, lang: string | undefined, theme: Theme): string[] {
+	let oldLine = hunk.oldStart;
+	let newLine = hunk.newStart;
+	const rows: DiffRow[] = [];
+	const rawLines: string[] = [];
+	for (const line of hunk.lines) {
+		const marker: Marker = line[0] === "+" || line[0] === "-" ? line[0] : " ";
+		const content = sanitizeText(line.slice(1));
+		const number =
+			marker === "+" ? String(newLine++) : marker === "-" ? String(oldLine++) : (newLine++, String(oldLine++));
+		rows.push({ marker, number, content });
+		rawLines.push(content);
+	}
+	return renderParsedRows(rows, rawLines, numberWidth, lang, theme);
+}
+
 /** Hunks (the TSP `diff` kind) as styled rows wrapped to `width`, a dim `…` row between hunks. */
 export function renderDiffHunks(hunks: readonly TspDiffHunk[], width: number, options: DiffRenderOptions): string[] {
-	return renderDiff(compactDiffText(hunks), options).flatMap(row => wrapDiffRow(row, width));
+	if (hunks.length === 0) return [];
+	const { theme } = options;
+	const themeId = themeCacheId(theme);
+	const lang = options.lang ?? (options.path === undefined ? undefined : languageFromPath(options.path));
+	const numberWidth = hunkNumberWidth(hunks);
+	const epoch = widthEpoch();
+	const out: string[] = [];
+	let gapRows: readonly string[] | undefined;
+	for (const hunk of hunks) {
+		if (out.length > 0) {
+			gapRows ??= wrapDiffRow(theme.fg("toolDiffContext", "…"), width);
+			for (const row of gapRows) out.push(row);
+		}
+		if (hunk.lines.length === 0) continue;
+		const cacheKey = `${themeId}|${lang ?? ""}|${width}|${numberWidth}|${epoch}|${hunk.oldStart}|${hunk.newStart}\0${JSON.stringify(hunk.lines)}`;
+		let wrapped = hunkRowCache.get(cacheKey);
+		if (!wrapped) {
+			const rendered = renderSingleHunk(hunk, numberWidth, lang, theme);
+			const lines: string[] = [];
+			for (const row of rendered) {
+				for (const w of wrapDiffRow(row, width)) lines.push(w);
+			}
+			wrapped = lines;
+			hunkRowCache.set(cacheKey, wrapped);
+		}
+		for (const row of wrapped) out.push(row);
+	}
+	return out;
 }

@@ -1,7 +1,5 @@
 import type { ASIData, NumericMetricMap, ExperimentState } from "./tool-details";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "../extensibility/extensions";
-import type { SessionEntry } from "../session/session-entries";
 import type { DashboardController } from "./dashboard";
 
 export interface PendingRunSummary {
@@ -61,6 +59,3 @@ export interface AutoresearchToolFactoryOptions {
 	getRuntime(ctx: ExtensionContext): AutoresearchRuntime;
 	pi: ExtensionAPI;
 }
-
-export type AutoresearchToolResult<TDetails> = AgentToolResult<TDetails>;
-export type SessionEntries = SessionEntry[];

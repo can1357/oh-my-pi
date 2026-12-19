@@ -443,7 +443,7 @@ let cwd: string;
 
 describe("lsp regressions", () => {
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-lsp-");
+		tempDir = TempDir.createSync("omp-lsp-");
 		cwd = tempDir.path();
 	});
 
@@ -1420,6 +1420,34 @@ describe("lsp regressions", () => {
 		expect((await write(importer, await Bun.file(importer).text())).diagnostics?.summary).toBe("OK");
 	}, 30_000);
 
+	it("reports a server still importing its project instead of OK, and shows the import in status", async () => {
+		const target = path.join(cwd, "Main.kt");
+		await Bun.write(target, "fun main() {}\n");
+		fakeServer({}, (message, server) => {
+			if (message.method === "initialize") {
+				server.reply(message, { capabilities: {} });
+				const token = "import";
+				server.send({
+					method: "$/progress",
+					params: { token, value: { kind: "begin", title: "Importing Gradle project" } },
+				});
+				server.send({ method: "$/progress", params: { token, value: { kind: "report", percentage: 45 } } });
+				return true;
+			}
+			// The server answers every open with an empty placeholder report while it imports.
+			const doc = synced(message);
+			if (doc) publish(server, documentUri(message.params)!, [], doc.version);
+		});
+		useServers({ "kotlin-lsp": { command: "kotlin-lsp", fileTypes: [".kt"], rootMarkers: [] } });
+
+		const result = await runLsp({ action: "diagnostics", file: target, timeout: 5 });
+		expect(result).not.toBe("OK");
+		expect(result).toContain(
+			"kotlin-lsp is still indexing (Importing Gradle project (45%)); diagnostics not available yet",
+		);
+		expect(await runLsp({ action: "status" })).toContain("kotlin-lsp (indexing: Importing Gradle project (45%))");
+	});
+
 	it("refreshes an open document after a watched module is created", async () => {
 		const source = path.join(cwd, "UsesMissing.ts");
 		const modulePath = path.join(cwd, "MissingClass.ts");
@@ -1941,6 +1969,69 @@ describe("lsp regressions", () => {
 		);
 		expect(fs.existsSync(srcDir)).toBe(false);
 		for (const file of relative) expect(fs.existsSync(path.join(dstDir, file))).toBe(true);
+	});
+
+	it("rename_file moves the final symlink itself and names it as the workspace spells it", async () => {
+		const actual = path.join(await fs.promises.realpath(cwd), "actual");
+		const alias = path.join(cwd, "alias");
+		const referent = path.join(cwd, "referent");
+		await Bun.write(path.join(referent, "untouched.ts"), "export const value = 42;\n");
+		await fs.promises.mkdir(actual);
+		await fs.promises.symlink(actual, alias, "junction");
+		const source = path.join(alias, "old.ts");
+		const dest = path.join(alias, "new.ts");
+		await fs.promises.symlink(referent, source, "junction");
+		const server = renameServer({ result: null });
+
+		expect(textResult(await renameFile(source, dest))).toContain("Renamed");
+
+		const files = [{ oldUri: fileToUri(source), newUri: fileToUri(dest) }];
+		expect(server.messages("workspace/willRenameFiles").map(message => message.params)).toEqual([{ files }]);
+		expect((await server.waitFor("workspace/didRenameFiles")).params).toEqual({ files });
+		await expect(fs.promises.lstat(source)).rejects.toMatchObject({ code: "ENOENT" });
+		expect((await fs.promises.lstat(dest)).isSymbolicLink()).toBe(true);
+		expect(await fs.promises.readdir(actual)).toEqual(["new.ts"]);
+		expect(await Bun.file(path.join(referent, "untouched.ts")).text()).toBe("export const value = 42;\n");
+	});
+
+	it("rename_file closes the open document when the workspace is reached through a link", async () => {
+		const real = path.join(cwd, "real");
+		const link = path.join(cwd, "link");
+		await fs.promises.mkdir(real);
+		await fs.promises.symlink(real, link, "junction");
+		const source = path.join(link, "old.ts");
+		await Bun.write(source, "export const value = 1;\n");
+		const server = renameServer({ result: null });
+		const client = await lspClient.getOrCreateClient({ ...FAKE_TS, isLinter: true }, link, 1_000);
+		const document = await lspClient.workspaceDocumentPath(link, source);
+		await lspClient.ensureFileOpen(client, document);
+		const openUri = fileToUri(document);
+		expect((await server.waitFor("textDocument/didOpen")).params).toMatchObject({ textDocument: { uri: openUri } });
+
+		const output = await new LspTool(makeLspSession(link)).execute("lsp", {
+			action: "rename_file",
+			file: "old.ts",
+			new_name: "new.ts",
+		});
+
+		expect(textResult(output)).toContain("Renamed");
+		expect(server.messages("workspace/willRenameFiles").map(message => message.params)).toEqual([
+			{ files: [{ oldUri: openUri, newUri: fileToUri(path.join(link, "new.ts")) }] },
+		]);
+		expect((await server.waitFor("textDocument/didClose")).params).toEqual({ textDocument: { uri: openUri } });
+		expect(client.openFiles.has(openUri)).toBe(false);
+	});
+
+	it("rename_file moves a dangling final symlink without opening its referent", async () => {
+		const source = path.join(cwd, "old.ts");
+		const dest = path.join(cwd, "new.ts");
+		const missing = path.join(cwd, "missing");
+		await fs.promises.symlink(missing, source, "junction");
+
+		expect(textResult(await renameFile(source, dest))).toContain("Renamed");
+		await expect(fs.promises.lstat(source)).rejects.toMatchObject({ code: "ENOENT" });
+		expect((await fs.promises.lstat(dest)).isSymbolicLink()).toBe(true);
+		expect(fs.existsSync(missing)).toBe(false);
 	});
 
 	it("request action auto-builds document params, but forwards an explicit payload (even JSON null) verbatim", async () => {
@@ -2965,7 +3056,7 @@ describe("lsp regressions", () => {
 	});
 
 	it.each([
-		["source", "stat", "old.ts", "cannot read source path old.ts: EACCES during stat"],
+		["source", "lstat", "old.ts", "cannot read source path old.ts: EACCES during lstat"],
 		// A failed destination probe never proved the path free; treating it as absent could overwrite it.
 		["destination", "lstat", "new.ts", "cannot read destination path new.ts: EACCES during lstat"],
 	] as const)("rename_file reports an unreadable %s as a read failure", async (_, syscall, denied, message) => {
@@ -3008,7 +3099,7 @@ describe("lsp regressions", () => {
 		const destFile = path.join(lspHomeOverride, "other", "renamed.ts");
 		fs.mkdirSync(root, { recursive: true });
 		await Bun.write(sourceFile, "export const a = 1;\n");
-		denyAccess("stat", sourceFile);
+		denyAccess("lstat", sourceFile);
 
 		const output = await runLsp({ action: "rename_file", file: sourceFile, new_name: destFile, timeout: 5 }, root);
 		expect(output).toContain("cannot read source path ~");
@@ -3201,7 +3292,7 @@ describe("lsp regressions", () => {
 	describe("reload and truthful teardown", () => {
 		for (const scope of ["single-file", "workspace"] as const) {
 			it(`restarts typescript-language-server on ${scope} reload without a configuration change (#19238)`, async () => {
-				const tempDir = TempDir.createSync("@omp-lsp-typescript-restart-");
+				const tempDir = TempDir.createSync("omp-lsp-typescript-restart-");
 				const cwd = tempDir.path();
 				try {
 					const sourcePath = path.join(cwd, "index.ts");
@@ -3414,7 +3505,7 @@ describe("lsp regressions", () => {
 				},
 				{ stderr: "[10:00:00 INF] started\nsimulated LSP crash" },
 			);
-			const tempDir = TempDir.createSync("@omp-lsp-stale-client-");
+			const tempDir = TempDir.createSync("omp-lsp-stale-client-");
 			try {
 				const config: ServerConfig = { command: "fake-lsp", fileTypes: [".ts"], rootMarkers: [] };
 				const client = await lspClient.getOrCreateClient(config, tempDir.path(), 1_000);
@@ -3451,7 +3542,7 @@ describe("lsp regressions", () => {
 					srv.send({ jsonrpc: "2.0", id: message.id, result: [] });
 				}
 			});
-			const tempDir = TempDir.createSync("@omp-lsp-tsserver-exit-");
+			const tempDir = TempDir.createSync("omp-lsp-tsserver-exit-");
 			try {
 				const config: ServerConfig = { command: "typescript-language-server", fileTypes: [".ts"], rootMarkers: [] };
 				const client = await lspClient.getOrCreateClient(config, tempDir.path(), 1_000);

@@ -1,19 +1,22 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { isSettled, type JSXNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { isSettled, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
 import type { TurnUsageSummary } from "../../../../src/modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../../src/session/transcript/cache-invalidation-marker";
+import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../../src/session/transcript/messages";
 import type { ServedModelMismatch } from "../../../../src/session/transcript/served-model-marker";
 import { Transcript } from "../../../../src/ui/shell/transcript";
 import { figureWorkSettled } from "../../../../src/ui/transcript/figures/svg";
 import { AssistantMessageBlock, type ToolResultMedia } from "../../../../src/ui/transcript/messages/assistant-message";
+import { CustomMessageBlock } from "../../../../src/ui/transcript/messages/frame";
 import { nativeShell } from "../../../helpers/native-shell";
 import { KITTY } from "../figures/harness";
 import { screenSuite, single } from "./harness";
@@ -202,36 +205,6 @@ test("a recovered turn shows a compact model and error reason without terminal f
 	}
 });
 
-describe("assistant message tone", () => {
-	test("a toned reply (/live's spoken one) draws its prose in the tone, natively and in the terminal", () => {
-		const theme = loadThemeSync("dark");
-		const env = staticEnvironment(theme, { now: TS });
-		const accentOpen = theme.fg("accent", "\0").split("\0")[0]!;
-		const reply = (tone?: "accent") =>
-			single(
-				<AssistantMessageBlock
-					model={{
-						message: assistant([{ type: "text", text: "Spoken reply" }], 2),
-						finalized: true,
-						...(tone ? { tone } : {}),
-						now: () => 0,
-					}}
-				/>,
-			);
-		const toned = reply("accent");
-		const plain = reply();
-
-		const prose = (node: UiNode) => node.children().find(child => child.kind === "md")!;
-		expect((prose(toned).props() as { tone?: string }).tone).toBe("accent");
-		expect((prose(plain).props() as { tone?: string }).tone).toBeUndefined();
-
-		const row = (node: UiNode) => paintNode(env, node, 40).rows.find(line => line.includes("Spoken"))!;
-		expect(stripEscapes(row(toned))).toBe(stripEscapes(row(plain)));
-		expect(row(toned)).toContain(accentOpen);
-		expect(row(plain)).not.toContain(accentOpen);
-	});
-});
-
 test("an aborted reply tells the host it was interrupted, an Esc interrupt drawing no label included", () => {
 	const interrupted = (extra: Partial<AssistantMessage>) => {
 		const node = single(
@@ -280,6 +253,43 @@ function mountSixel(factory: () => JSXNode) {
 
 const img = (alt: string, data = PNG_1X1) => `<img src="data:image/png;base64,${data}" alt="${alt}">`;
 
+test("a text-only terminal keeps the prose around an SVG and points to its source instead of printing XML", () => {
+	const text = "Before\n\n```svg\n<svg viewBox='0 0 180 48'>\n<rect width='178' height='46'/>\n</svg>\n```\n\nAfter";
+	const message = assistant([{ type: "text", text }], 2);
+	const renderSvg = signal(true);
+	const node = single(
+		<AssistantMessageBlock model={{ message, finalized: true, renderSvg, figureCell: () => undefined }} />,
+	);
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const paint = () => stripEscapes(paintNode(env, node, 80).rows.join("\n"));
+	expect(paint()).not.toContain("viewBox");
+	expect(paint()).toMatch(/Before[\s\S]*\/copy[\s\S]*After/);
+
+	renderSvg.set(false);
+	expect(paint()).toContain("viewBox");
+});
+
+test("a streaming reply on a text-only terminal holds an SVG fence out of scrollback and replaces it when settled", () => {
+	const finalized = signal(false);
+	const renderSvg = signal(true);
+	const text = "Before\n\n```svg\n<svg viewBox='0 0 180 48'>\n<rect width='178' height='46'/>\n</svg>\n```\n\nAfter";
+	const message = assistant([{ type: "text", text }], 2);
+	const node = single(
+		<AssistantMessageBlock
+			model={{ message, transient: true, finalized, renderSvg, figureCell: () => undefined }}
+		/>,
+	);
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const streaming = paintNode(env, node, 80);
+	expect(stripEscapes(streaming.rows.join("\n"))).toContain("viewBox");
+	expect(stripEscapes(streaming.rows.slice(0, streaming.stable ?? 0).join("\n"))).not.toContain("viewBox");
+
+	finalized.set(true);
+	const settled = stripEscapes(paintNode(env, node, 80).rows.join("\n"));
+	expect(settled).not.toContain("viewBox");
+	expect(settled).toMatch(/Before[\s\S]*\/copy[\s\S]*After/);
+});
+
 test("a finished assistant SVG fence draws inline on SIXEL, not as XML", async () => {
 	const finalized = signal(false);
 	const renderSvg = signal(true);
@@ -305,6 +315,121 @@ test("a finished assistant SVG fence draws inline on SIXEL, not as XML", async (
 	expect(view.paint()).toContain("viewBox");
 });
 
+test("live speech and delegations read as differently colored italic text in both renderers", async () => {
+	await using ui = await nativeShell();
+	const message = signal(assistant([{ type: "text", text: "I’ll check." }], 10));
+	const spoken = () => <AssistantMessageBlock model={{ message, spoken: true, transient: true }} />;
+	const delegated = () => (
+		<CustomMessageBlock
+			expanded={false}
+			message={{ customType: LIVE_DELEGATION_MESSAGE_TYPE, content: "Check the last release." }}
+		/>
+	);
+	ui.shell.transcript.append(spoken);
+	ui.shell.transcript.append(delegated);
+	expect(ui.node("text", "t0").p.spans).toEqual([{ t: "I’ll check.", s: "accent em" }]);
+	expect(ui.node("text", "request").p.spans).toEqual([
+		{ t: "Delegated to agent · ", s: "muted strong" },
+		{ t: "Check the last release.", s: "muted em" },
+	]);
+	message.set(assistant([{ type: "text", text: "I’ll check *that*." }], 10));
+	expect(ui.node("text", "t0").p.spans).toEqual([{ t: "I’ll check *that*.", s: "accent em" }]);
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const speech = paintNode(env, single(spoken()), 80).rows.join("\n");
+	const handoff = paintNode(env, single(delegated()), 80).rows.join("\n");
+	expect(speech).toContain(env.theme().style("accent em", "I’ll check *that*."));
+	expect(speech).not.toContain("gpt-live");
+	expect(handoff).toContain(env.theme().style("muted em", "Check the last release."));
+	expect(handoff).toContain("Delegated to agent");
+});
+
+test("assistant Markdown masks placeholders in prose and inline code in both renderers", async () => {
+	const obfuscator = new SecretObfuscator([], "K".repeat(43));
+	const named = obfuscator.registerNamedSecret("deploy-token", "never-shown-secret-value");
+	const unknown = "$$C2FFEE$$";
+	const partial = "$$C2FFE$";
+	const message = signal(
+		assistant([{ type: "text", text: `Both \`echo ${named}\` and ${unknown}, then ${partial}` }], 10),
+	);
+	const ui = await nativeShell();
+	await using _ = ui;
+	const model = { message, transient: true, obfuscator: () => obfuscator };
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={model} />);
+
+	const node = ui.node("md", "t0").p;
+	expect(node.text).toContain("#deploy-token`");
+	expect(node.text).not.toContain("C2FFE");
+	expect(node.marks).toMatchObject([{ s: "warning strong" }, { s: "warning strong" }]);
+	expect(JSON.stringify(node)).not.toContain(named);
+
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const rows = paintNode(env, single(<AssistantMessageBlock model={model} />), 80).rows.join("\n");
+	expect(stripEscapes(rows)).toContain("#deploy-token");
+	expect(rows).not.toContain("C2FFE");
+	expect(rows).not.toContain("never-shown-secret-value");
+});
+
+test("Tern appends consecutive reasoning summaries to one live timeline and settles their combined time", async () => {
+	await using ui = await nativeShell();
+	const first: Content = { type: "thinking", thinking: "**Designing the server**\n\n<!-- -->", itemId: "rs_1" };
+	const second: Content = { type: "thinking", thinking: "**Choosing storage**", itemId: "rs_2" };
+	const message = signal(assistant([first], 10));
+	const finalized = signal(false);
+	let now = 0;
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, now: () => now }} />
+	));
+	const section = ui.node("section");
+	const body = ui.node("md", "body");
+	const sections = () => ui.children(ui.get(section.parent!)).filter(child => child.k === "section");
+	now = 1200;
+	const prefix: Content[] = [
+		{ ...first, duration: 1200 },
+		{ type: "text", text: " " },
+		{ type: "thinking", thinking: "<!-- -->" },
+	];
+	message.set(assistant(prefix, 15));
+	expect(sections().map(node => node.p.role)).toEqual(["omp.thinking.live"]);
+	message.set(assistant([...prefix, second], 22));
+	expect(sections().map(node => node.id)).toEqual([section.id]);
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking.live", collapsed: false });
+	expect(ui.get(body.id).p).toMatchObject({ text: "**Designing the server**\n\n**Choosing storage**", stream: true });
+
+	ui.send({ ev: "toggle", sf: ui.sf, id: section.id, collapsed: true });
+	message.set(assistant([...prefix, { ...second, duration: 850 }], 30));
+	expect(ui.get(section.id).p.collapsed).toBe(true);
+	finalized.set(true);
+	expect(sections().map(node => node.id)).toEqual([section.id]);
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking", collapsed: true, took: 2050 });
+	expect(ui.get(body.id).p.stream).toBeFalsy();
+});
+
+test("replayed thinking joins across item boundaries but stops at answers, tools and images", async () => {
+	await using ui = await nativeShell();
+	const thought = (thinking: string): Content => ({ type: "thinking", thinking, duration: 500 });
+	const message = assistant(
+		[
+			thought("One"),
+			thought("Two"),
+			{ type: "text", text: "Progress" },
+			thought("Three"),
+			{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
+			thought("Four"),
+			{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+			thought("Five"),
+		],
+		50,
+	);
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true }} />);
+	const sections = ui.children(ui.get(ui.node("section").parent!)).filter(node => node.k === "section");
+	expect(sections.map(node => [ui.children(node).find(child => child.k === "md")?.p.text, node.p.took])).toEqual([
+		["One\n\nTwo", 1000],
+		["Three", 500],
+		["Four", 500],
+		["Five", 500],
+	]);
+});
+
 test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to draw as it streamed", async () => {
 	const ui = await nativeShell();
 	await using _ = ui;
@@ -314,6 +439,41 @@ test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to 
 		<AssistantMessageBlock model={{ message, finalized: true, renderSvg: true, now: () => 0 }} />
 	));
 	expect(String(ui.node("md", "t0").p.text)).toBe(text);
+});
+
+test("in Tern a streaming reply lifts its pictures as their tags close, side by side, into the nodes they settle in", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const finalized = signal(false);
+	const reply = (text: string) => assistant([{ type: "text", text }], 2);
+	const message = signal(reply(`Look:\n\n${img("a")}\n\n<img src="data:image/png`));
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, renderEmbeds: true, now: () => 0 }} />
+	));
+	const gallery = ui.node("col", "embeds:t0.1");
+	expect(gallery.p.role).toBe("omp.embeds");
+	expect(ui.children(gallery).map(n => n.p.alt)).toEqual(["a"]);
+	// The tag still arriving shows nothing yet, not its source.
+	const shown = ui.children(ui.get(gallery.parent!)).map(n => n.id.slice(n.id.lastIndexOf("/") + 1));
+	expect(shown).toEqual(["t0", "embeds:t0.1"]);
+
+	message.set(reply(`Look:\n\n${img("a")}\n\n${img("b")}\n\nAft`));
+	expect(ui.node("md", "t0.2").p).toMatchObject({ text: "Aft", stream: true });
+	message.set(reply(`Look:\n\n${img("a")}\n\n${img("b")}\n\nAfter`));
+	const grown = ui.node("col", "embeds:t0.1");
+	expect(grown.id).toBe(gallery.id);
+	expect(ui.children(grown).map(n => [n.k, n.p.role, n.p.alt])).toEqual([
+		["image", "omp.embed", "a"],
+		["image", "omp.embed", "b"],
+	]);
+	const streamed = [...grown.c];
+	finalized.set(true);
+	const settled = ui.node("col", "embeds:t0.1");
+	expect(settled.id).toBe(gallery.id);
+	expect(settled.c).toEqual(streamed);
+	expect(ui.node("md", "t0").p.text).toBe("Look:");
+	expect(ui.node("md", "t0.2").p).toMatchObject({ text: "After" });
+	expect(ui.node("md", "t0.2").p.stream).toBeFalsy();
 });
 
 test("assistant embeds draw their image and page still, but do not load when images are turned off", async () => {

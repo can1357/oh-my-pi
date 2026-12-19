@@ -255,6 +255,42 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(invoke.attributes[OmpGenAIAttr.AgentStepCount]).toBe(2);
 	});
 
+	it("sanitizes thrown exception names, messages, and stacks before export", async () => {
+		const privateValue = "private-exception-value";
+		const redact = (text: string) => text.replaceAll(privateValue, "@@keyed@@");
+		await run(
+			toolTurns("fail"),
+			{
+				sanitizeToolText: redact,
+				transformToolResult: result => ({
+					...result,
+					content: result.content.map(block =>
+						block.type === "text" ? { ...block, text: redact(block.text) } : block,
+					),
+				}),
+			},
+			{
+				tools: [
+					tool("fail", async () => {
+						const error = new Error(`message: ${privateValue}`);
+						error.name = `class: ${privateValue}`;
+						error.stack = `stack: ${privateValue}`;
+						throw error;
+					}),
+				],
+			},
+		);
+
+		const span = findSpan("execute_tool fail");
+		expect(span?.status).toMatchObject({ code: SpanStatusCode.ERROR, message: "message: @@keyed@@" });
+		expect(span?.attributes[GenAIAttr.ErrorType]).toBe("class: @@keyed@@");
+		expect(span?.events.find(event => event.name === "exception")?.attributes).toMatchObject({
+			"exception.type": "class: @@keyed@@",
+			"exception.message": "message: @@keyed@@",
+			"exception.stacktrace": "stack: @@keyed@@",
+		});
+	});
+
 	it("records ERROR status + exception when a tool throws", async () => {
 		const fail = tool("fail", async () => {
 			throw new Error("boom");
@@ -340,6 +376,35 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		// Providers that surface no headers leave the event's headers unset.
 		expect(events[0]?.headers).toBeUndefined();
+	});
+
+	it("labels Stencil cost and usage by the served tier, not the requested maximum", async () => {
+		const { events, onChatUsage } = collectUsage();
+		const priced: CostEstimatorContext["serviceTier"][] = [];
+		for (const served of ["priority", "default", undefined] as const) {
+			await run(
+				[{ content: ["ok"] }],
+				{
+					serviceTier: "ultrafast",
+					telemetry: {
+						onChatUsage,
+						costEstimator: input => {
+							priced.push(input.serviceTier);
+							return { usd: 0 };
+						},
+					},
+				},
+				{
+					model: { id: "openai/gpt-6.2-sol", provider: "stencil" },
+					stream: relay(event => {
+						if (event.type === "done") event.message.serviceTier = served;
+						return event;
+					}),
+				},
+			);
+		}
+		expect(priced).toEqual(["priority", "default", undefined]);
+		expect(events.map(event => event.serviceTier)).toEqual(priced);
 	});
 
 	it("gives costEstimator the request's computed cost and the requested model's registry ids", async () => {

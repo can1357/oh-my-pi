@@ -29,7 +29,7 @@ beforeEach(async () => {
 	session = {
 		cwd: dir,
 		hasUI: false,
-		settings: Settings.isolated(),
+		settings: Settings.isolated({ "edit.mode": "hashline" }),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 	};

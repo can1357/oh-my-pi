@@ -6,10 +6,11 @@ import * as path from "node:path";
 import { Effort, type FetchImpl, type Model, type OpenAICompat, type ThinkingConfig } from "@oh-my-pi/pi-ai";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
-import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -1025,14 +1026,14 @@ describe("ModelRegistry", () => {
 				for (const id of ids) {
 					const model = initial.find("custom-thinking", id);
 					if (!model) throw new Error(`Expected custom-thinking/${id}`);
-					const capability = {
+					const enable = {
 						checkedAt: Date.now(),
 						format: "openai" as const,
 						efforts: [Effort.Medium],
 						observed: false,
 						attempts,
 					};
-					writeThinkingCapability(model, capability, dbPath);
+					writeThinkingCapability(model, { enable }, dbPath);
 				}
 
 				const restored = create(undefined, options);
@@ -1043,14 +1044,68 @@ describe("ModelRegistry", () => {
 				const plain = restored.find("custom-thinking", "authored-plain");
 				expect(plain?.reasoning).toBe(false);
 				expect(plain?.thinking).toBeUndefined();
+				// Known ladders on this unknown host keep their tiers, narrowed to the ones the host accepted.
 				expect(restored.find("custom-thinking", "authored-ladder")?.thinking?.efforts).toEqual(
 					ladder.thinking.efforts,
 				);
-				expect(restored.find("custom-thinking", "gpt-5")?.thinking).toEqual(
-					initial.find("custom-thinking", "gpt-5")?.thinking,
-				);
+				const gpt5 = initial.find("custom-thinking", "gpt-5")?.thinking;
+				if (!gpt5) throw new Error("Expected the catalog gpt-5 ladder");
+				expect(restored.find("custom-thinking", "gpt-5")?.thinking).toEqual({ ...gpt5, efforts: [Effort.Medium] });
 			},
 		);
+
+		test("probes thinking controls only for untyped custom hosts and projects a learned off switch", () => {
+			const deepseek = "deepseek-ai/DeepSeek-V4.1-Flash";
+			writeConfig({
+				"hosted-deepseek": customProvider("openai-completions", "https://hosted-app.example/v1", deepseek),
+				"hosted-typed": {
+					...customProvider("openai-completions", "https://hosted-app.example/v1", deepseek),
+					type: "sglang",
+				},
+				"hosted-configured": customProvider("openai-completions", "https://hosted-app.example/v1", {
+					id: deepseek,
+					compat: { reasoningDisableMode: "none-effort" },
+				}),
+			});
+			const initial = create();
+			const unknown = initial.find("hosted-deepseek", deepseek);
+			if (!unknown) throw new Error(`Expected hosted-deepseek/${deepseek}`);
+			expect(unknown.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.High, Effort.Max],
+				dialectUnverified: true,
+			});
+			expect(resolvedCompat(unknown)?.reasoningDisableMode).toBe("lowest-effort");
+			expect(initial.find("hosted-typed", deepseek)?.thinking?.dialectUnverified).toBeUndefined();
+			expect(initial.find("hosted-configured", deepseek)?.thinking?.dialectUnverified).toBeUndefined();
+
+			writeThinkingCapability(
+				unknown,
+				{
+					disable: {
+						checkedAt: Date.now(),
+						mode: "chat-template-thinking-false",
+						attempts: [{ mode: "chat-template-thinking-false", accepted: true, observed: false }],
+					},
+				},
+				cacheDb,
+			);
+			const learned = create().find("hosted-deepseek", deepseek);
+			expect(resolvedCompat(learned)?.reasoningDisableMode).toBe("chat-template-thinking-false");
+			expect(learned?.thinking).toEqual(unknown.thinking);
+		});
+
+		test("thinking overrides keep persistent's Codex mapping but cannot enable it on another transport", () => {
+			const thinking = { mode: "effort", efforts: [Effort.Low, Effort.Persistent] };
+			const registry = create({
+				"openai-codex": { modelOverrides: { "gpt-6.3-astra": { thinking } } },
+				anthropic: { modelOverrides: { "claude-opus-5-5": { thinking } } },
+			});
+			expect(registry.find("openai-codex", "gpt-6.3-astra")?.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			});
+			expect(registry.find("anthropic", "claude-opus-5-5")?.thinking?.efforts).toEqual([Effort.Low]);
+		});
 
 		test("custom rows keep explicit thinking verbatim; overrides replace it but keep catalog prefix binding", () => {
 			const customThinking: ThinkingConfig = { mode: "anthropic-adaptive", efforts: [Effort.Minimal, Effort.High] };
@@ -1249,6 +1304,72 @@ describe("ModelRegistry", () => {
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
 		});
 
+		test("an authored maxTokens, not the 64k OpenAI-compatible clamp, caps the request", async () => {
+			const groqId = "llama-3.1-8b-instant";
+			const registry = create({
+				radiance: customProvider("openai-completions", PROXY, { id: "qwen-next", maxTokens: 131_072 }),
+				groq: { modelOverrides: { [groqId]: { maxTokens: 100_000 } } },
+			});
+			const catalogRow = getBundledModels("groq").find(model => model.id === groqId);
+			const sentMaxTokens = async (model: Model | undefined) => {
+				if (!model) throw new Error("expected model");
+				let body: Record<string, unknown> = {};
+				const fetch: FetchImpl = async (_input, init) => {
+					body = JSON.parse(String(init?.body));
+					const chunk = { id: "c", object: "chat.completion.chunk", created: 0, model: "m" };
+					const events = [
+						{ ...chunk, choices: [{ index: 0, delta: { content: "OK" } }] },
+						{ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+					];
+					const payload = `${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+					return new Response(payload, { headers: { "Content-Type": "text/event-stream" } });
+				};
+				const context = { messages: [{ role: "user" as const, content: "Reply OK.", timestamp: 0 }] };
+				await streamSimple(model, context, { apiKey: "k", fetch }).result();
+				return body.max_completion_tokens ?? body.max_tokens;
+			};
+			expect(await sentMaxTokens(registry.find("radiance", "qwen-next"))).toBe(131_072);
+			expect(await sentMaxTokens(registry.find("groq", groqId))).toBe(100_000);
+			// The catalog's own 131072 stays clamped: only config-authored limits are trusted.
+			expect(catalogRow?.maxTokens).toBe(131_072);
+			expect(await sentMaxTokens(catalogRow)).toBe(64_000);
+		});
+
+		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
+			const id = "kimi-k2.7-code";
+			const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+			expect(reference?.provider).toBe("fireworks");
+			expect(reference?.compatConfig).toMatchObject({ supportsReasoningEffort: false });
+			const custom = (provider: string) =>
+				finalizeCustomModel(
+					{
+						id,
+						provider,
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						reasoning: true,
+						compat: { thinkingFormat: "openai" },
+					},
+					{ useDefaults: true },
+				).compatConfig;
+			// A gateway serving the same id decides for itself whether it accepts `reasoning_effort`.
+			expect(custom("my-gateway")).not.toHaveProperty("supportsReasoningEffort");
+			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
+		});
+
+		test("custom-model cost fallback never borrows a price across a TEE or MaaS route", () => {
+			const cost = (id: string) =>
+				finalizeCustomModel(
+					{ id, provider: "my-gateway", api: "openai-completions", baseUrl: "https://gateway.example/v1" },
+					{ useDefaults: true },
+				).cost;
+			// Only the base model's row matches: its price is not the route's.
+			expect(cost("kimi-k3.1-pro:tee").input).toBe(0);
+			expect(cost("deepseek-v4-flash-maas").input).toBe(0);
+			// A bundled row on the same route still prices it.
+			expect(cost("glm-5.1:tee").input).toBeGreaterThan(0);
+		});
+
 		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {
 			const registry = create({
 				gateway: {
@@ -1435,47 +1556,83 @@ describe("ModelRegistry", () => {
 				await registry.awaitBackgroundRefresh();
 			}
 		});
+	});
 
-		test("Factory Droid uses the selected token's region instead of a sibling account's region", async () => {
-			await authStorage.credentials.set("factory-droid", [
-				oauth("factory-global-token", { region: "global" }),
-				oauth("factory-eu-token", { region: "eu" }),
+	describe("discovery proxy routing", () => {
+		const PROVIDER_PROXY = "http://provider-proxy.example.com:8080";
+		let restoreProxyEnv: () => void;
+
+		beforeEach(() => {
+			restoreProxyEnv = clearEnv([
+				"PI_PROXY",
+				"PI_PROXY_ANTHROPIC",
+				"PI_PROXY_DEEPINFRA",
+				"PI_PROXY_DISCOVERY_PROVIDER",
 			]);
-			authStorage.keys.setRuntime("factory-droid", "factory-eu-token");
-			const eu = "https://api.eu.factory.ai/api";
-			const { fetch, requests, urls } = routes({
-				[`${eu}/feature-flags`]: { flags: {} },
-				[`${eu}/organization/managed-settings`]: { settings: { modelPolicy: { allowAllFactoryModels: true } } },
-			});
-			const registry = create(undefined, { fetch });
-			await registry.refreshProvider("factory-droid", "online");
-
-			expect(urls()).toEqual(expect.arrayContaining([`${eu}/feature-flags`, `${eu}/organization/managed-settings`]));
-			for (const request of requests) expect(request.headers.get("Authorization")).toBe("Bearer factory-eu-token");
-			expect(registry.find("factory-droid", "gpt-5.4")?.baseUrl).toBe(`${eu}/llm/o/v1`);
-			expect(registry.find("factory-droid", "kimi-k3")).toBeUndefined();
+			__resetProxyCache();
 		});
 
-		test("Factory Droid preserves native capacity despite reference-price and direct-host heuristics", async () => {
-			authStorage.keys.setRuntime("factory-droid", "factory-token");
-			const flags = Object.fromEntries(
-				factoryDroidRegistry().flatMap(({ policy }) =>
-					policy.entitlement.featureFlag ? [[policy.entitlement.featureFlag, true]] : [],
-				),
+		afterEach(() => {
+			restoreProxyEnv();
+			__resetProxyCache();
+		});
+
+		/** Records each request's URL with the `proxy` its init carried, answering `/models` listings. */
+		function recordProxies() {
+			const calls: Array<{ url: string; proxy: unknown }> = [];
+			const fetch: FetchImpl = async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
+				return Response.json(listing("discovered-model"));
+			};
+			return { fetch, calls };
+		}
+
+		function deepinfraProxies(calls: Array<{ url: string; proxy: unknown }>): unknown[] {
+			return calls.filter(call => new URL(call.url).hostname === "api.deepinfra.com").map(call => call.proxy);
+		}
+
+		test("routes built-in provider discovery through PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_DEEPINFRA = PROVIDER_PROXY;
+			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("deepinfra", "online");
+			const proxies = deepinfraProxies(calls);
+			expect(proxies.length).toBeGreaterThan(0);
+			expect(proxies).toEqual(proxies.map(() => PROVIDER_PROXY));
+		});
+
+		test("routes configured provider discovery through PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_DISCOVERY_PROVIDER = PROVIDER_PROXY;
+			const { fetch, calls } = recordProxies();
+			const registry = create(
+				{ "discovery-provider": discoveryProvider("openai-models-list", "https://discovery.example.com/v1") },
+				{ fetch },
 			);
-			const managed = { settings: { modelPolicy: { allowAllFactoryModels: true } } };
-			const registry = create(undefined, {
-				settings: extendedSettings(false),
-				fetch: async input => Response.json(String(input).endsWith("/api/feature-flags") ? { flags } : managed),
-			});
-			await registry.refreshProvider("factory-droid", "online");
-			// Reference-price tiers cannot shrink subscription capacity, and
-			// direct-host capacity heuristics cannot inflate the native input limit.
-			for (const id of ["gpt-6-astra", "grok-4.7", "gpt-5.4"]) {
-				expect(registry.find("factory-droid", id)?.contextWindow).toBe(
-					resolveFactoryDroidPolicy({ id })?.limits.contextWindow,
-				);
-			}
+			await registry.refreshProvider("discovery-provider", "online");
+			expect(calls).toContainEqual({ url: "https://discovery.example.com/v1/models", proxy: PROVIDER_PROXY });
+		});
+
+		test("keeps shared catalog requests off PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_ANTHROPIC = PROVIDER_PROXY;
+			authStorage.keys.setRuntime("anthropic", "sk-ant-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("anthropic", "online");
+			const catalog = calls.filter(call => new URL(call.url).hostname === "catalog.stencil.so");
+			const listing = calls.filter(call => new URL(call.url).hostname === "api.anthropic.com");
+			expect(catalog.length).toBeGreaterThan(0);
+			expect(catalog.map(call => call.proxy)).toEqual(catalog.map(() => undefined));
+			expect(listing.length).toBeGreaterThan(0);
+			expect(listing.map(call => call.proxy)).toEqual(listing.map(() => PROVIDER_PROXY));
+		});
+
+		test("leaves discovery unproxied when no proxy is set for the provider", async () => {
+			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("deepinfra", "online");
+			const proxies = deepinfraProxies(calls);
+			expect(proxies.length).toBeGreaterThan(0);
+			expect(proxies.every(proxy => proxy === undefined)).toBe(true);
 		});
 	});
 
@@ -1912,7 +2069,14 @@ describe("ModelRegistry", () => {
 				model: "provider-compact",
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
-			writeModelCache("cached-compact-proxy:openai-models-list-context-v9", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache(
+				"cached-compact-proxy:openai-models-list-context-v10",
+				Date.now(),
+				[cached],
+				true,
+				"",
+				cacheDb,
+			);
 			const provider = { ...discoveryProvider("openai-models-list", base, "openai-responses"), remoteCompaction };
 			const registry = create({ "cached-compact-proxy": provider });
 			expect(registry.find("cached-compact-proxy", cached.id)?.remoteCompaction).toEqual(remoteCompaction);
@@ -1944,10 +2108,10 @@ describe("ModelRegistry", () => {
 			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v10 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from rich-v11 alias rows without changing their API", () => {
 			const baseUrl = "http://litellm-proxy.example:4000/v1";
 			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
-			writeModelCache("litellm-proxy:litellm-rich-v10", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache("litellm-proxy:litellm-rich-v11", Date.now(), [cached], true, "", cacheDb);
 			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
 			const model = registry.find("litellm-proxy", cached.id);
 			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });
@@ -2052,6 +2216,114 @@ describe("ModelRegistry", () => {
 				expect(discovery).toMatchObject({ status: "unavailable", optional: false, stale: true, source: "bundled" });
 				expect(discovery?.fetchedAt).toBeUndefined();
 			}
+		});
+	});
+
+	describe("a models.yml entry that fails validation", () => {
+		const gateway = "https://gateway.example/v1";
+		const onVendorHost = (model: Model<Api>) => new URL(model.baseUrl).host !== new URL(gateway).host;
+		const listing: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			return Response.json({ data: [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-4-5" }] });
+		};
+		// Neither the provider nor these declared models name an api, so each model fails validation.
+		const withInvalidModels = () =>
+			customProvider(undefined, gateway, "claude-opus-5-5", { id: "claude-gateway-only", name: "Gateway Only" });
+
+		test("skips the invalid declared models alone; the provider keeps its gateway and key for every row", async () => {
+			// The reference roster comes from its own auth store and directory, so no key it
+			// installs can stand in for the key the registry under test must load.
+			const referenceDir = path.join(tempDir, "reference");
+			fs.mkdirSync(referenceDir);
+			const referencePath = path.join(referenceDir, "models.json");
+			const reference = { providers: { anthropic: customProvider(undefined, gateway) } };
+			fs.writeFileSync(referencePath, JSON.stringify(reference));
+			const referenceAuth = await AuthStorage.create(":memory:", { copilotBillingProbe: false });
+			const expectedIds = providerModels(new ModelRegistry(referenceAuth, referencePath), "anthropic")
+				.map(model => model.id)
+				.sort();
+			referenceAuth.close();
+			expect(expectedIds.length).toBeGreaterThan(1);
+
+			const registry = create({ anthropic: withInvalidModels() }, { fetch: listing });
+			const expectRoster = async () => {
+				const rows = providerModels(registry, "anthropic");
+				expect(rows.map(model => model.id).sort()).toEqual(expectedIds);
+				for (const row of rows) {
+					expect(row.baseUrl).toBe(gateway);
+					expect(await registry.getApiKey(row)).toBe("TEST_KEY");
+				}
+				expect(registry.find("anthropic", "claude-gateway-only")).toBeUndefined();
+			};
+
+			await expectRoster();
+			await registry.refreshProvider("anthropic", "online");
+			await expectRoster();
+			const message = registry.getError()?.message;
+			expect(message).toContain('Provider anthropic, model claude-opus-5-5: no "api" specified.');
+			expect(message).toContain('Provider anthropic, model claude-gateway-only: no "api" specified.');
+		});
+
+		test("keeps a valid declared model next to an invalid one", () => {
+			const valid = { id: "claude-gateway-extra", name: "Gateway Extra", api: "anthropic-messages" };
+			const registry = create({ anthropic: customProvider(undefined, gateway, valid, "claude-gateway-only") });
+			expect(registry.find("anthropic", "claude-gateway-extra")?.baseUrl).toBe(gateway);
+			expect(registry.find("anthropic", "claude-gateway-only")).toBeUndefined();
+			for (const row of providerModels(registry, "anthropic")) expect(row.baseUrl).toBe(gateway);
+			expect(registry.getError()?.message).toContain("model claude-gateway-only");
+		});
+
+		test("skips a provider whose own fields are invalid; another provider keeps its redirect", () => {
+			const registry = create({
+				anthropic: customProvider(undefined, gateway),
+				"broken-gateway": {
+					...customProvider(undefined, "https://broken.example/v1"),
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.length).toBeGreaterThan(1);
+			for (const row of rows) expect(row.baseUrl).toBe(gateway);
+			expect(registry.getError()?.message).toContain(
+				'Provider broken-gateway: "api" or "type" is required when discovery is enabled at provider level.',
+			);
+			expect(registry.getDiscoverableProviders()).not.toContain("broken-gateway");
+		});
+
+		test("never puts a key an extension registers after a file error on a vendor-host row", async () => {
+			const extensionKey = "EXTENSION_KEY";
+			const registry = create({ anthropic: withInvalidModels() });
+			registry.registerProvider("anthropic", {
+				api: "anthropic-messages",
+				baseUrl: gateway,
+				apiKey: extensionKey,
+				models: [
+					{
+						id: "claude-extension-1",
+						name: "Claude Extension 1",
+						input: ["text"],
+						cost: ZERO_COST,
+						contextWindow: 200_000,
+						maxTokens: 8_192,
+					},
+				],
+			});
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.some(row => !onVendorHost(row))).toBe(true);
+			for (const row of rows) {
+				if (onVendorHost(row)) expect(await registry.getApiKey(row)).not.toBe(extensionKey);
+			}
+		});
+
+		test("control: a provider at its own endpoint keeps it when a declared model is invalid", () => {
+			const registry = create({
+				anthropic: customProvider(undefined, "https://api.anthropic.com", "claude-gateway-only"),
+			});
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.length).toBeGreaterThan(1);
+			for (const row of rows) expect(new URL(row.baseUrl).host).toBe("api.anthropic.com");
+			expect(registry.getError()?.message).toContain("model claude-gateway-only");
 		});
 	});
 });

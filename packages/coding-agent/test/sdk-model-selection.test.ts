@@ -462,7 +462,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			};
 		});
 		const { session } = await deferred(RUNTIME, {
-			settings: Settings.isolated({ "async.enabled": false }),
+			settings: Settings.isolated(),
 			toolNames: ["task"],
 			inheritedSessionAgents: [modelAgent],
 		});
@@ -472,6 +472,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			agent: "m1",
 			task: "Inspect the target with the tagged model.",
 		});
+		await session.asyncJobManager?.waitForAll();
 		expect(dispatched[0]?.modelOverride).toEqual([RUNTIME]);
 	});
 
@@ -1005,7 +1006,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		"literal shadow",
 		"standard cache shadow",
 		"disabled shadow",
-		"unkeyed variant alias",
 	] as const)("preserves default model precedence at startup with %s", async selection => {
 		const authStorage = auth();
 		hideEnvAuth(authStorage);
@@ -1016,7 +1016,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const literal =
 			selection === "literal shadow" || selection === "standard cache shadow" || selection === "disabled shadow";
 		if (selection === "unrelated available roster") authStorage.keys.setRuntime("openrouter", "test-key");
-		const variantAlias = selection === "unkeyed variant alias";
 		const selector = `${provider}/${id}${routes ? "@test-upstream" : ""}:high`;
 		const model = { id, name: "Startup Reasoner", reasoning: true, contextWindow: 128_000, maxTokens: 16_384 };
 		await Bun.write(
@@ -1036,23 +1035,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			disabledProviders: selection === "disabled shadow" ? ["opencode-go"] : [],
 			modelRoles: { default: `@startupTest, ${provider}/${aliasTarget}`, startupTest: selector },
 		});
-		if (literal || variantAlias || selection === "thinking") {
+		if (literal || selection === "thinking") {
 			// A cached unkeyed roster by itself is not a competing model.
-			const cacheProvider =
-				selection === "standard cache shadow" ? "openai" : literal ? "opencode-go" : "factory-droid";
+			const cacheProvider = selection === "standard cache shadow" ? "openai" : literal ? "opencode-go" : "cursor";
 			const apiKey = literal ? "test-key" : undefined;
 			if (apiKey) authStorage.keys.setRuntime(cacheProvider, apiKey);
 			const cached = buildModel({
 				...model,
-				id: literal ? selector : variantAlias ? aliasTarget : "unrelated-public-model",
+				id: literal ? selector : "unrelated-public-model",
 				provider: cacheProvider,
-				api: literal ? "openai-responses" : "factory-droid-agent",
-				baseUrl: literal ? "https://opencode.ai/zen/go/v1" : "https://api.factory.ai",
+				api: literal ? "openai-responses" : "cursor-agent",
+				baseUrl: literal ? "https://opencode.ai/zen/go/v1" : "https://api2.cursor.sh",
 				input: ["text"],
 				cost: zeroCost,
-				...(variantAlias
-					? { thinking: { mode: "effort", efforts: [Effort.High], effortRouting: { [Effort.High]: selector } } }
-					: {}),
 			});
 			writeCache(
 				selection === "standard cache shadow"
@@ -1082,9 +1077,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		if (selection === "literal shadow" || selection === "standard cache shadow") {
 			expect(session.model?.provider).toBe(selection === "standard cache shadow" ? "openai" : "opencode-go");
 			expect(session.model?.id).toBe(selector);
-			expect(events[0]).toBe("hydrate-all");
-		} else if (variantAlias) {
-			expect(modelKey(session.model)).toBe(`${provider}/${aliasTarget}`);
 			expect(events[0]).toBe("hydrate-all");
 		} else {
 			expect(session.model && formatModelStringWithRouting(session.model)).toBe(

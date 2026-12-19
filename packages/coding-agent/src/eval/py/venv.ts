@@ -1,7 +1,19 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { $which, isEnoent, type RuntimeInstallPhase, withFileLock } from "@oh-my-pi/pi-utils";
+import { $which, $whichAll, isEnoent, type RuntimeInstallPhase, withFileLock } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
+
+/**
+ * Python executables found on `PATH`, with Windows `WindowsApps` execution aliases last. That folder holds
+ * the Microsoft Store's installer stub (which opens the Store instead of running Python) as well as a
+ * Store-installed Python, so an alias is kept, but any other interpreter is preferred over it.
+ */
+export function systemPythonCandidates(): string[] {
+	const found = [...$whichAll("python3"), ...$whichAll("python")];
+	if (process.platform !== "win32") return found;
+	const isAlias = (python: string) => /[\\/]WindowsApps[\\/]/i.test(python);
+	return [...found.filter(python => !isAlias(python)), ...found.filter(isAlias)];
+}
 
 /** Version-keyed Python environment provisioned by uv or a compatible system interpreter. */
 export interface ManagedVenvOptions {
@@ -26,9 +38,8 @@ async function systemPython(options: ManagedVenvOptions): Promise<string> {
 	const { min, below } = options.python;
 	const probe =
 		"import sys; lo,hi=(tuple(map(int,v.split('.'))) for v in sys.argv[1:]); sys.exit(0 if lo <= sys.version_info[:2] < hi else 1)";
-	const candidates = new Set([$which("python3"), $which("python")]);
-	for (const python of candidates) {
-		if (!python) continue;
+	// The version probe also rejects the Store's installer stub, which exits non-zero.
+	for (const python of new Set(systemPythonCandidates())) {
 		const check = await $`${python} -c ${probe} ${min} ${below}`.quiet().nothrow();
 		if (check.exitCode === 0) return python;
 	}

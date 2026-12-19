@@ -69,8 +69,9 @@ All three accept `-n N` / `--folder SUBSTR` to scope the query, plus
 `--since <h|d|w|m|Nh|Nd|Nw>` to keep only calls newer than a time window
 (per-call `timestamp`, so it slices long sessions precisely). The `edits`
 audit reads each call's `is_error` flag as the authoritative success/failure
-signal and decodes hashline op kinds (`replace`, `insert after`, `delete`,
-`replace_block`, …) into the verb distribution.
+signal. Its verb distribution includes hashline operations (`replace`, `insert after`, `delete`, `replace_block`, …) and sloppy edit actions. Current and
+archived sloppy actions share the same buckets: for example, `@@:repn` counts
+as `ReplaceN`, and `@@:before` counts as `Insert Before`.
 
 ## Usage audit (`audit.ts`)
 

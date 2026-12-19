@@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
 export * from "@oh-my-pi/pi-catalog/types";
 
 import type { Type } from "@oh-my-pi/omptype";
+import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
 import type {
 	DeleteArgs,
@@ -36,6 +37,7 @@ import type {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, FetchImpl, KnownApi, Model, Provider, ThinkingBudgets, Usage } from "@oh-my-pi/pi-catalog/types";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ApiKey } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
@@ -46,7 +48,6 @@ import type { AzureOpenAIResponsesOptions } from "./providers/azure-openai-respo
 import type { CursorOptions } from "./providers/cursor";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { DevinOptions } from "./providers/devin";
-import type { FactoryDroidOptions } from "./providers/factory-droid";
 import type { GitLabDuoWorkflowOptions } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
@@ -83,12 +84,11 @@ export interface ApiOptionsMap {
 	"openai-codex-responses": OpenAICodexResponsesOptions;
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
-	"google-interactions": GoogleInteractionsOptions;
 	"google-vertex": GoogleVertexOptions;
+	"google-interactions": GoogleInteractionsOptions;
 	"kiro-api": KiroOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
-	"factory-droid-agent": FactoryDroidOptions;
 	"gitlab-duo-agent": GitLabDuoWorkflowOptions;
 	"devin-agent": DevinOptions;
 	"antigravity-acp": AntigravityCliOptions;
@@ -114,7 +114,7 @@ export interface TokenTaskBudget {
 
 export type MessageAttribution = "user" | "agent";
 
-export type NativeToolMarker = { type: "computer" };
+export type NativeToolMarker = { type: "computer" } | { type: "video_read"; execution: "client" };
 
 export type ToolChoice =
 	| "auto"
@@ -167,7 +167,41 @@ export type ServiceTierFamily = (typeof SERVICE_TIER_FAMILIES)[number];
 export type ServiceTierByFamily = Partial<Record<ServiceTierFamily, ServiceTier>>;
 
 type ServiceTierModel = Pick<Model, "provider" | "api" | "identity"> &
-	Partial<Pick<Model, "serviceTiers" | "priorityLane">>;
+	Partial<Pick<Model, "serviceTiers" | "priorityLane" | "compat">>;
+
+/** The resolved Anthropic compat facts that decide whether a request sends Fast mode. */
+export interface AnthropicFastModeCompat {
+	fastMode?: boolean;
+	firstPartyProvider?: boolean;
+}
+
+/**
+ * Whether an Anthropic Messages request sends Fast mode (`speed: "fast"`): a
+ * fast-mode SKU always does, and a first-party host does when the request asks
+ * for the `priority` tier. Stencil never does: it carries its speed in its own
+ * header. The encoder and the service-tier checks share it.
+ */
+export function anthropicSendsFastMode(
+	provider: string,
+	compat: AnthropicFastModeCompat,
+	serviceTier: ServiceTier | null | undefined,
+): boolean {
+	return (
+		provider !== "stencil" &&
+		(compat.fastMode === true || (compat.firstPartyProvider === true && serviceTier === "priority"))
+	);
+}
+
+/** Whether `model` sends Fast mode on every request whatever the tier: an Anthropic Messages fast-mode SKU. */
+export function anthropicForcesFastMode(model: ServiceTierModel): boolean {
+	return (
+		model.api === "anthropic-messages" &&
+		model.compat !== undefined &&
+		"firstPartyProvider" in model.compat &&
+		anthropicSendsFastMode(model.provider, model.compat, undefined)
+	);
+}
+
 // The service-tier matrix below intentionally stays in TypeScript rather than
 // the KDL compat tree: `shouldSendServiceTier` accepts bare provider strings
 // (agent telemetry, google-shared header placement) and the stats parser
@@ -226,6 +260,12 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 /**
  * Reduce a per-family tier map to the single wire tier for `model` — the entry
  * for the model's family, or `undefined` when the model has no family.
+ *
+ * An `ultrafast` selection a model cannot send degrades to `priority` when that
+ * model realizes Fast (Codex models whose discovered tier list omits Ultrafast,
+ * GPT-6.3 Astra, a relay that advertises only Fast): a selection made on a
+ * supporting model keeps Fast when the session switches to one that lacks it,
+ * instead of leaving the turn untiered.
  */
 export function resolveModelServiceTier(
 	tiers: ServiceTierByFamily | null | undefined,
@@ -233,7 +273,12 @@ export function resolveModelServiceTier(
 ): ServiceTier | undefined {
 	if (!tiers) return undefined;
 	const family = serviceTierFamily(model);
-	return family ? tiers[family] : undefined;
+	if (!family) return undefined;
+	const tier = tiers[family];
+	// The pass is strictly opt-in per model and tier: never degrade Ultrafast to Fast.
+	if (model.provider === "stencil") return shouldSendServiceTier(tier, model) ? tier : undefined;
+	if (tier !== "ultrafast" || shouldSendServiceTier(tier, model)) return tier;
+	return realizesPriorityServiceTier("priority", model) ? "priority" : tier;
 }
 
 /**
@@ -263,6 +308,13 @@ export function shouldSendServiceTier(
 ): boolean {
 	if (!serviceTier || serviceTier === "auto") return false;
 	const provider = typeof target === "string" ? target : target?.provider;
+	if (provider === "stencil") {
+		return (
+			typeof target === "object" &&
+			(serviceTier === "priority" || serviceTier === "ultrafast") &&
+			target.serviceTiers?.includes(serviceTier) === true
+		);
+	}
 	if (
 		typeof target !== "string" &&
 		target?.api === "openai-codex-responses" &&
@@ -327,7 +379,11 @@ export function serviceTierOffersByAccount(
 
 /**
  * True when `priority` will actually be realized on the wire for `model`.
- * Direct Anthropic realizes fast mode; OpenAI/Google/Fireworks emit the
+ * An Anthropic Messages model with resolved compat realizes it when selecting
+ * `priority` changes what {@link anthropicSendsFastMode} sends: a first-party
+ * host does, while a fast-mode SKU sends Fast on every request whatever the
+ * tier. A model without compat (stats rebuilds) falls back to the provider
+ * (direct Anthropic realizes fast mode). OpenAI/Google/Fireworks emit the
  * service-tier field; OpenRouter realizes it only for its OpenAI- and
  * Google-family upstreams; Devin routes to the model's fast lane.
  * Bedrock/Vertex Claude and OpenRouter Anthropic models do not realize
@@ -338,6 +394,10 @@ export function realizesPriorityServiceTier(
 	model: ServiceTierModel,
 ): boolean {
 	if (serviceTier !== "priority") return false;
+	if (model.provider === "stencil") return shouldSendServiceTier(serviceTier, model);
+	if (model.api === "anthropic-messages" && model.compat && "firstPartyProvider" in model.compat) {
+		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
+	}
 	if (model.provider === "anthropic") return true;
 	if (model.api === "devin-agent") return model.priorityLane !== undefined;
 	if (model.provider === "openrouter") {
@@ -375,6 +435,9 @@ export function getPremiumServiceTierRequests(
 	options?: { served?: boolean },
 ): number {
 	const provider = model.provider;
+	if (provider === "stencil") {
+		return options?.served === true && (serviceTier === "priority" || serviceTier === "ultrafast") ? 1 : 0;
+	}
 	if (serviceTier === "ultrafast") {
 		if (provider !== "openai" && provider !== "openai-codex") return 0;
 		return options?.served === true || shouldSendServiceTier("ultrafast", model) ? 1 : 0;
@@ -395,6 +458,8 @@ export function getPremiumServiceTierRequests(
 /** Parse a provider-reported `service_tier` echo into a known tier, or `undefined` for anything else. */
 export function parseServiceTier(value: unknown): ServiceTier | undefined {
 	switch (value) {
+		case "fast":
+			return "priority";
 		case "auto":
 		case "default":
 		case "flex":
@@ -459,6 +524,43 @@ export interface ProviderSessionState {
 	releaseSession?(sessionId: string): void;
 }
 
+/**
+ * A request attempt a provider retried on its own: the failure that ended it and
+ * the wait before the next. Reported through {@link StreamOptions.onProviderRetry}
+ * and kept on the reply as {@link AssistantMessage.providerRetries}.
+ */
+export interface ProviderRetry {
+	/** Epoch ms the wait began. */
+	at: number;
+	/** 1-based number of the attempt that failed. */
+	attempt: number;
+	/** Attempts the provider makes before surfacing the failure; undefined when it does not bound them. */
+	maxAttempts?: number;
+	/** HTTP status of the failed attempt, when it got a response. */
+	status?: number;
+	/** First line of the failure (at most 200 characters), when it has one. */
+	reason?: string;
+	/** Wait before the next attempt (ms). */
+	delayMs: number;
+}
+
+/**
+ * A sticky serialization change a provider made for the rest of its provider
+ * session (e.g. strict tools disabled after a grammar 400): later requests for
+ * unchanged input serialize to different bytes than earlier ones. Reported
+ * through {@link StreamOptions.onProviderLatch} once, when the latch flips.
+ */
+export interface ProviderLatch {
+	/** `Model.provider` of the request that flipped the latch. */
+	provider: string;
+	/** `Model.api` of the request that flipped the latch. */
+	api: string;
+	/** `Model.id` of the request that flipped the latch. */
+	modelId: string;
+	/** Latch identifier, e.g. `"strict-tools"`, `"thinking-replay"`, `"cache-control"`, `"native-history"`. */
+	name: string;
+}
+
 export interface ProviderResponseMetadata {
 	status: number;
 	headers: Record<string, string>;
@@ -467,9 +569,13 @@ export interface ProviderResponseMetadata {
 }
 
 export interface RawSseEvent {
+	/** ID of the HTTP response that carried this frame, when the transport exposes it. */
+	requestId?: string;
 	event: string | null;
 	data: string;
 	raw: string[];
+	/** Set on a comment frame (an SSE keep-alive such as `: keep-alive`): its text; `event` is null, `data` empty. */
+	comment?: string;
 }
 
 /** Lifecycle fields shared by every Codex compaction implementation. */
@@ -539,6 +645,14 @@ export type OpenAIResponseInclude =
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 export interface StreamOptions {
+	/**
+	 * Whether a tool call the model writes as text runs, for models the
+	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
+	 * the model meant cannot always be told from call syntax it repeats out of
+	 * a file, a page or an image. Off, such a call is reported as a failed
+	 * tool call and nothing runs.
+	 */
+	textToolCalls?: boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
@@ -558,6 +672,8 @@ export interface StreamOptions {
 	 */
 	frequencyPenalty?: number;
 	maxTokens?: number;
+	/** @internal Estimated occupancy of the input used to fit this request's output cap. */
+	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
 	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
@@ -580,6 +696,12 @@ export interface StreamOptions {
 	 * request. Anthropic Messages only; other providers ignore it.
 	 */
 	omitDemotedReasoning?: boolean;
+	/**
+	 * Save each refused request, with the reply streamed before the refusal, to
+	 * the rejected-request dumps (`~/.omp/logs/http-400-requests/`). Also attach
+	 * the payload-free refusalTimeline to that reply. Anthropic Messages only.
+	 */
+	dumpRefusals?: boolean;
 	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
@@ -625,6 +747,14 @@ export interface StreamOptions {
 	loopGuard?: {
 		enabled?: boolean;
 		checkAssistantContent?: boolean;
+		/** Keep exact-cycle protection but skip semantic repetition heuristics. */
+		exactOnly?: boolean;
+		/**
+		 * Cut Gemini reasoning that narrates `GEMINI_HEADER_RUNAWAY_THRESHOLD`
+		 * titled thoughts without a tool call, and continue with a reminder to
+		 * act. Unset: on.
+		 */
+		toolCallReminder?: boolean;
 	};
 	/**
 	 * Advisory token budget for a full agentic loop. Anthropic encodes this as
@@ -667,6 +797,14 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
+	 * Gemini: stream function-call arguments as they are generated, on models whose
+	 * catalog row accepts it (`compat.streamFunctionCallArguments`: Vertex and the
+	 * Interactions API, Gemini 3+). Off unless `true`: with it on, Gemini fails
+	 * calls with long arguments as `malformed_tool_call` far more often. Ignored
+	 * elsewhere.
+	 */
+	streamFunctionCallArguments?: boolean;
+	/**
 	 * Request the Daybreak Blue cyber access program on Codex when the account
 	 * is eligible (see `openai-codex/access-programs.ts`). `false` omits
 	 * `access_programs`. Unset falls back to the host's
@@ -695,6 +833,19 @@ export interface StreamOptions {
 	 * parent's cache affinity (session headers).
 	 */
 	parentSessionId?: string;
+	/**
+	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
+	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
+	 * `configuration_update` effort baselines) are read from here, never written.
+	 */
+	parentProviderSessionState?: Map<string, ProviderSessionState>;
+	/**
+	 * Plan OpenAI `configuration_update` effort against a copy of this
+	 * session's controls: the request replays the conversation's recorded
+	 * updates, so it shares the turn's cached prefix, and its own effort never
+	 * reaches the session. Provider-native compaction re-issuing a turn sets it.
+	 */
+	forkEffortControls?: boolean;
 	/**
 	 * Run at the model's lowest effort where the transport carries the change as
 	 * a per-message control that keeps the cached prefix (Anthropic per-message
@@ -781,6 +932,29 @@ export interface StreamOptions {
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
+	 * Optional observer of retries a provider makes on its own: called as it starts
+	 * waiting to resend a request whose attempt failed (overload, rate limit,
+	 * transport error). Covers provider retry loops and `fetchWithRetry`'s HTTP
+	 * retries. Diagnostic only: providers ignore observer failures.
+	 */
+	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>) => void;
+	/**
+	 * Optional observer of sticky provider-session serialization changes: called
+	 * once when a provider flips a latch that alters the bytes of later requests
+	 * for unchanged input (see {@link ProviderLatch}). Only reported when the
+	 * latch persists past the request (in `providerSessionState` or the reply's
+	 * persisted provider payload). Diagnostic only: providers ignore observer
+	 * failures.
+	 */
+	onProviderLatch?: (latch: ProviderLatch) => void;
+	/**
+	 * Aborting this signal ends the request the way the stream idle watchdog does:
+	 * the stream fails with a retryable `StreamTimeoutError` (the "stalled" error),
+	 * not a caller abort, so a host's automatic retry resends it. Honored by every
+	 * built-in provider (the shared stream forwarder in `register-builtins`).
+	 */
+	stallSignal?: AbortSignal;
+	/**
 	 * Optional cap on Codex SSE pre-response attempts, including the initial
 	 * request. WebSocket retries and outer agent retries have separate budgets.
 	 * Finite values below `1` and non-finite values are clamped to one request;
@@ -834,6 +1008,14 @@ export interface StreamOptions {
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
 	/**
+	 * Keep an Anthropic subscription session's 1-hour prompt cache warm with
+	 * `cache_touch` renewals while the session is active (beta
+	 * `cache-keepalive-2026-09-03`; first-party OAuth agent-loop requests with a
+	 * `sessionId`). While a record is live the cache lapses about five minutes
+	 * after the last touch rather than an hour after the last request.
+	 */
+	anthropicCacheKeepalive?: boolean;
+	/**
 	 * Prompt-cache pre-warm (Anthropic Messages only). The provider builds the
 	 * request exactly as it would otherwise (same `onPayload` hooks, auth, and
 	 * headers, so the cache key is identical), then sends it non-streaming
@@ -843,7 +1025,7 @@ export interface StreamOptions {
 	 * and that usage. Ends in an `error` event, sending nothing, when the
 	 * request has budget thinking, a forced `tool_choice`, or structured
 	 * output, which the endpoint rejects. Other providers ignore the flag and generate normally,
-	 * so callers gate it on `isPromptCachePrewarmSupported`.
+	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
 }
@@ -870,6 +1052,9 @@ export interface LiveSteerClaim {
 	/** Not delivered: the caller sends the input with its next request. */
 	reject(): void;
 }
+
+/** Reasoning summary detail level (Responses/Converse `reasoning.summary`); provider options use `null` to suppress it. */
+export type ReasoningSummary = "auto" | "concise" | "detailed";
 
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
@@ -899,10 +1084,21 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/** Request a visible reasoning summary at this level, with or without an effort; `hideThinkingSummary` wins. */
+	reasoningSummary?: ReasoningSummary;
+	/**
+	 * Show the progress updates a model writes between tool calls instead of
+	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
+	 * "updates"`); reasoning comes back empty. Elsewhere summaries are unchanged.
+	 * {@link hideThinkingSummary} wins.
+	 */
+	thinkingProgressUpdates?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
+	/** Use the wire API's minimum output cap for a cache replay, including adaptive thinking. */
+	cacheReplay?: boolean;
 	/** Cursor exec handlers for local tool execution */
 	cursorExecHandlers?: CursorExecHandlers;
 	/**
@@ -942,6 +1138,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
 	/**
+	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
+	 * since the session's previous request. Applies to providers whose catalog rule sets
+	 * `supports-delta-tunnel` and to `transport: "pi-native"` providers (their gateway's
+	 * `/v1/tunnel`); default off.
+	 */
+	deltaTunnel?: boolean;
+	/**
 	 * OpenRouter routing-variant suffix automatically appended to model IDs when
 	 * the request targets OpenRouter (`model.provider === "openrouter"`). Common
 	 * values: `"nitro"` (throughput), `"floor"` (cheapest), `"online"` (web
@@ -964,8 +1167,6 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * provider. Non-Anthropic providers ignore the field.
 	 */
 	fallbacks?: FallbackParam[];
-	/** Factory Droid only: omit refusal fallbacks and reject responses served by another model. */
-	disableServerSideFallback?: boolean;
 }
 
 // Generic StreamFunction with typed options
@@ -1100,6 +1301,48 @@ export interface ImageContent {
 	url?: string;
 }
 
+/** Audio input block carried in user or tool-result messages for native audio models. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	/** Audio media type (e.g. `audio/mpeg`, `audio/wav`, `audio/mp4`, `audio/ogg`, `audio/webm`, `audio/pcm`). */
+	mimeType: string;
+	/** Optional audio format descriptor (required for headerless `audio/pcm`). */
+	format?: {
+		type: string;
+		sampleRate?: number;
+	};
+	/** Probed duration in seconds, when available. */
+	durationSeconds?: number;
+	/** Local path or `local://` session URL where the source file is kept. */
+	sourcePath?: string;
+}
+
+/** Client-backed video attachment for native `video_read` models, with an optional contact-sheet fallback preview. */
+export interface VideoReferenceContent {
+	type: "video";
+	/** Client video identifier (1..64 UTF-8 bytes) referenced by `input_video_reference` and `video_read` calls. */
+	videoId: string;
+	/** Local path or `local://` session URL where the video file is kept. */
+	sourcePath: string;
+	/** Container MIME type (e.g. `video/mp4`). */
+	mimeType: string;
+	/** Contact-sheet preview image used for UI display and fallback on models without native `video_read`. */
+	preview?: ImageContent;
+	/** Optional probed stream metadata. */
+	metadata?: {
+		durationSeconds?: number;
+		width?: number;
+		height?: number;
+		sourceFps?: number;
+		hasAudio?: boolean;
+	};
+}
+
+/** Content blocks permitted inside user, developer, and tool-result messages. */
+export type UserContentBlock = TextContent | ImageContent | AudioContent | VideoReferenceContent;
+
 export type ComputerAction =
 	| {
 			type: "click";
@@ -1130,7 +1373,49 @@ export interface ComputerToolCallMetadata {
 	pendingSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolCallProviderMetadata = ComputerToolCallMetadata;
+export interface VideoMetadataToolCallMetadata {
+	type: "video_metadata";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+}
+
+export interface VideoReadFrameCrop {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameSize {
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameOptions {
+	fps: number;
+	crop?: VideoReadFrameCrop | null;
+	size?: VideoReadFrameSize | null;
+}
+
+export interface VideoReadToolCallMetadata {
+	type: "video_read";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+	startSeconds: number;
+	endSeconds: number;
+	modalities: ("frames" | "audio")[];
+	frames?: VideoReadFrameOptions | null;
+	compression?: number | null;
+}
+
+export type ToolCallProviderMetadata =
+	| ComputerToolCallMetadata
+	| VideoMetadataToolCallMetadata
+	| VideoReadToolCallMetadata;
 
 export type ComputerScreenshotRef =
 	| { type: "computer_screenshot"; image_url: string; file_id?: never }
@@ -1142,7 +1427,45 @@ export interface ComputerToolResultMetadata {
 	acknowledgedSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolResultProviderMetadata = ComputerToolResultMetadata;
+export interface VideoMetadataWireOutput {
+	duration_seconds: number;
+	width: number;
+	height: number;
+	source_fps?: number | null;
+	has_audio: boolean;
+}
+
+export interface VideoMetadataToolResultMetadata {
+	type: "video_metadata";
+	execution: "client" | "server";
+	output: VideoMetadataWireOutput | string;
+}
+
+export interface VideoReadFrameWireOutput {
+	timestamp_seconds: number;
+	image_url: string;
+}
+
+export interface VideoReadAudioWireOutput {
+	start_seconds: number;
+	audio_url: string;
+}
+
+export interface VideoReadMediaWireOutput {
+	frames?: VideoReadFrameWireOutput[] | null;
+	audio?: VideoReadAudioWireOutput | null;
+}
+
+export interface VideoReadToolResultMetadata {
+	type: "video_read";
+	execution: "client" | "server";
+	output: VideoReadMediaWireOutput | string;
+}
+
+export type ToolResultProviderMetadata =
+	| ComputerToolResultMetadata
+	| VideoMetadataToolResultMetadata
+	| VideoReadToolResultMetadata;
 
 export interface ToolCall {
 	type: "toolCall";
@@ -1296,19 +1619,6 @@ export interface CursorHistoryPayload {
 	records: string[];
 }
 
-/**
- * The `candidates[0].content` a Gemini model streamed for one turn, every part
- * (thought text, signatures, call ids) merged in arrival order. Written and read
- * by the Factory Droid Gemini transport, which replays it unchanged to the same
- * model while the turn's content still matches `digest`.
- */
-export interface GeminiNativeContentPayload {
-	type: "geminiNativeContent";
-	/** Digest of the turn's text, thinking and tool calls when recorded; a rewritten turn rebuilds instead. */
-	digest: string;
-	content: { role?: string; parts: Record<string, unknown>[]; [key: string]: unknown };
-}
-
 /** Row counts of an agy conversation store at a turn end; truncating to them rewinds the conversation there. */
 export interface AntigravityCliCheckpoint {
 	steps: number;
@@ -1337,7 +1647,6 @@ export type ProviderPayload =
 	| AnthropicMessagePayload
 	| AnthropicCompactionPayload
 	| CursorHistoryPayload
-	| GeminiNativeContentPayload
 	| AntigravityCliPayload;
 
 /** Provider-reported rewrite applied to request content before inference. */
@@ -1350,7 +1659,9 @@ export interface ProviderInputTransformation {
 
 export interface UserMessage {
 	role: "user";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
+	/** Structured prompt; projected to provider content only at the request boundary. */
+	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
 	parentIrc?: { from: string; body: string };
 	/** True if the message was injected by the system (e.g., auto-continue). */
@@ -1372,7 +1683,7 @@ export interface UserMessage {
 
 export interface DeveloperMessage {
 	role: "developer";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1381,7 +1692,30 @@ export interface DeveloperMessage {
 	userInitiated?: boolean;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
+	/**
+	 * Set only on the message the OpenAI Responses provider inserts for a developer-role
+	 * `additional_tools` input item (see {@link ResponsesToolControls}); never stored.
+	 */
+	additionalTools?: Tool[];
 	timestamp: number; // Unix timestamp in milliseconds
+}
+
+/**
+ * The tool declaration an OpenAI Responses request kept stable (`supportsAdditionalTools`),
+ * recorded on its response so later requests over the same transcript replay a byte-identical
+ * prefix: top-level `tools` stays `declared`, and tools enabled since ride `additional_tools`
+ * items at the position each was first sent. Source tool names, not wire names.
+ */
+export interface ResponsesToolControls {
+	/**
+	 * `context.messages.length` of the request that produced this response, i.e. the response's
+	 * own index. A record found at another index belongs to a rewritten history and is not replayed.
+	 */
+	messageIndex: number;
+	/** Top-level `tools` in wire order. */
+	declared: string[];
+	/** Tools this request added in an `additional_tools` item placed right before its response. */
+	added: string[];
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
@@ -1432,6 +1766,41 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+/** A received Anthropic frame or SDK event. Only structural metadata is retained. */
+export interface RefusalStreamEvent {
+	/** Monotonic milliseconds from the request start specified by the timeline's clock. */
+	elapsedMs: number;
+	event: string;
+	index?: number;
+	blockType?: string;
+	deltaType?: string;
+	/** UTF-16 code units in the observed primary block-start or delta string; zero is meaningful. */
+	chars?: number;
+	toolName?: string;
+	toolId?: string;
+	messageId?: string;
+	stopReason?: string;
+	category?: string;
+	inputTokens?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	outputTokens?: number;
+	reasoningTokens?: number;
+	replayed?: boolean;
+	incomplete?: boolean;
+}
+
+/** Payload-free arrival log of the physical response that refused an opt-in Anthropic request. */
+export interface RefusalTimeline {
+	/** SSE decoder dispatch versus an already-decoded transport iterator (not reconstructed SSE). */
+	readonly source: "sse" | "sdk";
+	/** Dispatch of the returned response's fetch, or messages.create for an opaque transport. */
+	readonly clock: "fetch" | "client";
+	/** Epoch milliseconds at this response's clock origin (performance.timeOrigin + monotonic start). */
+	readonly startedAt: number;
+	readonly events: readonly RefusalStreamEvent[];
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (
@@ -1453,6 +1822,8 @@ export interface AssistantMessage {
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
+	/** Payload-free stream observations of this refused response; present only with dumpRefusals. */
+	refusalTimeline?: RefusalTimeline;
 	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:
@@ -1499,10 +1870,21 @@ export interface AssistantMessage {
 	/** Structured machine-readable error classifier; see `utils/error-id.ts` for bit layout and helpers. */
 	errorId?: number;
 	/**
+	 * True when the failure is a usage limit the provider stated for `model` alone
+	 * (a per-model quota pool): credential bookkeeping blocks only that model and
+	 * the credential's other models keep serving. Set from `AIError.markModelScopedLimit`.
+	 */
+	errorModelScoped?: boolean;
+	/**
 	 * True when the agent loop ended the turn with this error itself (for example, after the model
 	 * kept missing a soft tool requirement), so no provider request failed.
 	 */
 	errorFromAgentLoop?: boolean;
+	/**
+	 * True when the run threw this error and nothing marks it as a provider failure (no HTTP status,
+	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
+	 */
+	errorInternal?: boolean;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
@@ -1518,6 +1900,8 @@ export interface AssistantMessage {
 	 * requests over the same transcript replay a byte-identical prefix.
 	 */
 	requestControls?: AnthropicRequestControls;
+	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
+	responsesToolControls?: ResponsesToolControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
@@ -1529,19 +1913,41 @@ export interface AssistantMessage {
 	ttft?: number; // Time to first token in milliseconds
 	/** Local wall-clock time the response finished streaming (ms since epoch); stamped by the session at message_end so prompt→yield timing never depends on provider-reported duration. */
 	completedAt?: number;
+	/** Retries the provider made on its own before this response, oldest first; stamped by the session at message_end. */
+	providerRetries?: ProviderRetry[];
+	/**
+	 * Longest silence of the stream (ms): the widest gap between data frames after the
+	 * first, or from the last one (the response headers, when no frame came) to the end.
+	 * Stamped by the session at message_end, only when it reached the session's notice threshold.
+	 */
+	longestSilenceMs?: number;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {
 	role: "toolResult";
 	toolCallId: string;
 	toolName: string;
-	content: (TextContent | ImageContent)[]; // Supports text and images
+	content: UserContentBlock[];
 	details?: TDetails;
 	isError: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/**
+	 * Timestamp when this tool result and its paired toolCall block were collapsed
+	 * out of LLM context together (ms since epoch). Persisted for transcript display,
+	 * omitted from provider requests and token counts.
+	 */
+	collapsedAt?: number;
+	/**
+	 * Set when this result is the stub left behind by collapsing a paired
+	 * `toolCall` exchange: the call keeps an empty argument object and this
+	 * result carries a one-line note. Unlike `collapsedAt`, a stub still reaches
+	 * the provider — dropping it would orphan the kept `toolCall` — so it is
+	 * excluded from collapse planning without being hidden from the request.
+	 */
+	collapsedStub?: boolean;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**
@@ -1552,8 +1958,8 @@ export interface ToolResultMessage<TDetails = unknown> {
 	useless?: boolean;
 	/**
 	 * Tool-declared: the call was a poll with nothing to wait for. The loop guard
-	 * counts it like any other call, even when its tool is exempt. Never set
-	 * together with isError.
+	 * counts repeated empty polls toward its threshold even when the poll tool
+	 * is exempt. Never set together with isError.
 	 */
 	noop?: boolean;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1752,15 +2158,14 @@ export interface CursorExecHandlers {
 	 */
 	mcpApprovalPreflight?: (call: CursorMcpCall) => Promise<boolean>;
 	/**
-	 * How a locally executed MCP call is ordered against the run's other exec
-	 * frames: `"exclusive"` waits for every unfinished earlier frame and holds
-	 * later frames until it finishes, mirroring the agent loop's scheduling of
-	 * the same tool. Resolve it from the tool the call will actually run — the
-	 * frame's name may be an alias the host rewrites onto another tool.
-	 * Without it every MCP call is `"shared"`. Approval probes execute
-	 * nothing, so they are never classified.
+	 * What a locally executed MCP call does, ordering it against the run's
+	 * other exec frames by {@link effectWaitsFor}. Resolve it from the tool the
+	 * call will actually run — the frame's name may be an alias the host
+	 * rewrites onto another tool. `undefined` means the call runs nothing.
+	 * Without it every MCP call is `"exec"`; a throwing handler is `"write"`.
+	 * Approval probes execute nothing, so they are never classified.
 	 */
-	mcpConcurrency?: (call: CursorMcpCall) => "shared" | "exclusive";
+	mcpEffect?: (call: CursorMcpCall) => ToolEffect | undefined;
 	/**
 	 * Modern Cursor CLI Pi tool frames (`ExecServerMessage` 45-51). They are a
 	 * distinct frame family from the legacy `readArgs`/`shellArgs`/... set, not
@@ -1841,6 +2246,12 @@ export type ToolExample<TArgs = Record<string, unknown>> =
 	| ToolCompareExample<TArgs>
 	| ToolNoteExample;
 
+/** The grammar a custom (freeform) tool's raw input follows; see {@link Tool.customFormat}. */
+export interface CustomToolFormat {
+	syntax: "lark" | "regex";
+	definition: string;
+}
+
 export interface Tool<TParameters extends TSchema = TSchema> {
 	name: string;
 	description: string;
@@ -1856,7 +2267,7 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	 * this tool as `{type: "custom", format: {type: "grammar", …}}` instead of a
 	 * JSON function tool. Other providers ignore the field.
 	 */
-	customFormat?: { syntax: "lark" | "regex"; definition: string };
+	customFormat?: CustomToolFormat;
 	/**
 	 * Optional wire-level name used when this tool is emitted as a custom tool
 	 * (e.g. OpenAI's `{type: "custom"}` shape). Models trained on specific tool
@@ -1868,6 +2279,16 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	customWireName?: string;
 	/** Selects a provider-native hosted tool instead of a JSON-schema function tool. */
 	native?: NativeToolMarker;
+	/**
+	 * The tool's string arguments are an edit payload whose parser reads `@@:open`, `@@:find`,
+	 * `@@:rep` … rows as headers (omp's sloppy edit). A request offering such a tool shows every
+	 * model those headers defused, and what the model copies into this tool's arguments stays
+	 * defused: the payload's parser takes a copied header as text, never as another file or
+	 * operation. Other tools get the original bytes. The parser takes one zero-width space out of
+	 * every defused header it reads, so a payload that bypassed the request's defusing (written by
+	 * code, an eval cell's tool call) loses one from a header it holds literally.
+	 */
+	editPayload?: boolean;
 	/**
 	 * Illustrative calls/notes; the AI layer renders them into an `<examples>`
 	 * block in the model's native tool-call syntax and appends to the wire
@@ -1888,6 +2309,11 @@ export interface Context {
 	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
 	 */
 	inactiveTools?: Tool[];
+	/**
+	 * Set on the wire copy of a request once the markup its reply is parsed for has been defused
+	 * (`utils/tool-markup-defuse.ts`): no later layer defuses it again, and whoever set it restores the reply.
+	 */
+	markupDefused?: true;
 }
 
 export type AssistantMessageEvent =

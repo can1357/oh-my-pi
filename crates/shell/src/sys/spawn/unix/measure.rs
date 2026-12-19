@@ -49,7 +49,7 @@ use std::{
 
 use bstr::BString;
 
-use super::{Place, Program, Source, State, launch, reap};
+use super::{Place, Program, Seccomp, Source, State, launch, reap};
 
 /// Where the image loads; the code itself is position-independent.
 const BASE: u64 = 0x40_0000;
@@ -636,6 +636,7 @@ impl Report {
 		prog: &Program<'_>,
 		fds: &mut Vec<(i32, Source)>,
 		place: Place,
+		seccomp: Option<&Seccomp>,
 		direct: impl FnOnce(&[(i32, Source)]) -> io::Result<(i32, Place)>,
 	) -> (io::Result<(i32, Place)>, Option<File>) {
 		let Some(helper) = HELPER.as_ref() else {
@@ -650,7 +651,8 @@ impl Report {
 		]);
 		argv.extend_from_slice(prog.argv);
 		let wrapped = Program { path: &helper.path, argv: &argv, ..*prog };
-		let launched = launch(state, &wrapped, fds, place);
+		// The helper carries the filter: it reaches the program it execs.
+		let launched = launch(state, &wrapped, fds, place, seccomp);
 		// Only the helper holds the write end now: its exit ends the pipe.
 		fds.pop();
 		let Ok((pid, place)) = launched else {

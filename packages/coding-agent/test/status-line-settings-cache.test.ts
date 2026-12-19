@@ -88,7 +88,7 @@ describe("status-line live state", () => {
 
 	it.each([
 		{ segment: "cost", modes: { subagentTreeCost: 0.5 }, text: "(+0.50)" },
-		{ segment: "mode", modes: { plan: { enabled: true, paused: false } }, text: "Plan" },
+		{ segment: "mode", modes: { plan: true }, text: "Plan" },
 	] as const)("shows $text in the $segment segment as soon as its mode is set", ({ segment, modes, text }) => {
 		const line = makeLine({ preset: "custom", leftSegments: [segment], rightSegments: [] });
 		expect(lineText(line)).not.toContain(text);

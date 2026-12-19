@@ -6,7 +6,9 @@ import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { BashRunAccess } from "@oh-my-pi/pi-coding-agent/tools/bash-access";
 import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
+import { FileChanges } from "@oh-my-pi/pi-coding-agent/tools/file-changes";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
+import { trackedFilesPrefix } from "./helpers/tracked-files";
 
 /**
  * Run `script` in the embedded shell at `cwd` and fold what its filesystem reports into a
@@ -75,12 +77,12 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 	});
 
 	it("shows a changed file as an edit and a created one as a write", async () => {
-		const root = await tempDir("omp-bash-access-repo-");
+		const root = await tempDir(trackedFilesPrefix("omp-bash-access-repo-"));
 		await initRepo(root);
 		await commitFiles(root, { "notes.md": "one\ntwo\n" });
 
 		const access = await runObserved("sed -i 's/two/2/' notes.md\nprintf 'fresh\\n' > new.md", root);
-		const { changes } = access.details();
+		const { changes } = await access.details();
 
 		expect(changes?.map(change => [change.tool, change.args?.path])).toEqual([
 			["edit", path.join(root, "notes.md")],
@@ -91,5 +93,97 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 		expect(edit.diff).toContain("two");
 		expect(edit.diff).toContain("+");
 		expect(changes?.[1]?.args?.content).toBe("fresh\n");
+	});
+
+	it("reports large edits and deletions without a diff, without hiding later small edits", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "long-line.txt", before: "a".repeat(256 * 1024 + 1), after: null });
+		changes.add({ path: "rewrite.txt", before: "old\n".repeat(130), after: "new\n".repeat(130) });
+		changes.add({ path: "small.txt", before: "a\nb\n", after: "a\nc\n" });
+
+		expect((await changes.details()).changes).toEqual([
+			expect.objectContaining({ inner: { path: "long-line.txt", op: "delete", diff: "", diffOmitted: true } }),
+			expect.objectContaining({ inner: { path: "rewrite.txt", diff: "", diffOmitted: true } }),
+			expect.objectContaining({
+				inner: { path: "small.txt", firstChangedLine: 2, diff: " 1|a\n-2|b\n+2|c" },
+			}),
+		]);
+	});
+
+	it("lists cards for the first 32 changed files and counts the rest", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "restored.txt", before: "same\n", after: "other\n" });
+		changes.add({ path: "restored.txt", before: "other\n", after: "same\n" });
+		for (let i = 0; i < 2000; i++) changes.add({ path: `f${i}.txt`, before: `line ${i}\n`, after: null });
+
+		const { changes: cards, changesOmitted } = await changes.details();
+
+		expect(cards?.map(card => card.args?.path)).toEqual(Array.from({ length: 32 }, (_, i) => `f${i}.txt`));
+		expect(changesOmitted).toBe(2000 - 32);
+	});
+
+	it("stops listing cards once their text would pass 256 KiB", async () => {
+		const changes = new FileChanges();
+		for (let i = 0; i < 10; i++) changes.add({ path: `big${i}.txt`, before: null, after: "x".repeat(60 * 1024) });
+		changes.add({ path: "small.txt", before: null, after: "tiny\n" });
+
+		const { changes: cards, changesOmitted } = await changes.details();
+
+		expect(cards?.map(card => card.args?.path)).toEqual(["big0.txt", "big1.txt", "big2.txt", "big3.txt"]);
+		const text = cards?.reduce((sum, card) => sum + String(card.args?.content ?? "").length, 0) ?? 0;
+		expect(text).toBeLessThanOrEqual(256 * 1024);
+		expect(changesOmitted).toBe(7);
+	});
+
+	it("shows a moved file as one move, pairing identical files by name", async () => {
+		const root = await tempDir(trackedFilesPrefix("omp-bash-access-repo-"));
+		await initRepo(root);
+		await commitFiles(root, { "a.md": "same\n", "b.md": "same\n", "notes.md": "one\ntwo\n" });
+
+		const access = await runObserved("mkdir archive\nmv a.md b.md notes.md archive/", root);
+		const { changes } = await access.details();
+
+		expect(
+			changes
+				?.map(change => [change.tool, change.args?.path, change.args?.rename])
+				.sort(([, a], [, b]) => String(a).localeCompare(String(b))),
+		).toEqual(
+			["a.md", "b.md", "notes.md"].map(name => ["edit", path.join(root, name), path.join(root, "archive", name)]),
+		);
+		expect(changes?.find(change => change.args?.path === path.join(root, "notes.md"))?.inner).toEqual({
+			diff: "",
+			path: path.join(root, "archive", "notes.md"),
+			sourcePath: path.join(root, "notes.md"),
+			move: path.join(root, "archive", "notes.md"),
+		});
+	});
+
+	it("keeps a delete and a write apart unless the content matches, and empty files unless named alike", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "new/copy.txt", before: null, after: "kept\n" });
+		changes.add({ path: "old.txt", before: "gone\n", after: null });
+		changes.add({ path: "fresh.txt", before: null, after: "other\n" });
+		changes.add({ path: "kept.txt", before: "kept\n", after: null });
+		changes.add({ path: "empty.txt", before: "", after: null });
+		changes.add({ path: "blank.txt", before: null, after: "" });
+
+		const cards = (await changes.details()).changes ?? [];
+
+		expect(cards.map(card => [card.tool, card.args?.path, card.args?.rename])).toEqual([
+			// Copied, then the original removed: the move takes the copy's place.
+			["edit", "kept.txt", "new/copy.txt"],
+			["edit", "old.txt", undefined],
+			["write", "fresh.txt", undefined],
+			["edit", "empty.txt", undefined],
+			["write", "blank.txt", undefined],
+		]);
+	});
+
+	it("reports nothing for files changed and changed back", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "a.txt", before: "one\n", after: "two\n" });
+		changes.add({ path: "a.txt", before: "two\n", after: "one\n" });
+
+		expect(await changes.details()).toEqual({});
 	});
 });

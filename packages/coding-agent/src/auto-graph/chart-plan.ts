@@ -31,11 +31,14 @@ export type Rivals = "rows" | "columns";
  * - `stacked`: same-unit parts of one whole per category (`Cached + Uncached input + Output = Total`), one segmented bar each;
  *   outcome counts (`ok | fail`) as each category's mix ({@link ChartPlan.normalize}).
  * - `line`: measures over an ordered axis (dates, runs, sizes).
+ * - `calendar`: one daily count across weeks, as a Monday-first grid shaded by activity.
  * - `heatmap`: a matrix of same-unit values.
  * - `multiples`: measures in different units, each scaled on its own; transposed when each row is its own metric.
- * - `share`: parts of a whole in one bar: percentages summing to 100, or counts splitting one total (items by status).
+ * - `scorecard`: named rivals by mixed-unit measures, with each cell's figure above a bar scaled within its column.
+ * - `share`: a few parts of one whole in a single bar (items by status).
+ * - `treemap`: many parts of one whole as tiles whose area shows each part's share (disk usage by location).
  * - `diverging`: signed changes around zero.
- * - `scatter`: two continuous measures per item.
+ * - `scatter`: tradeoffs between two measures across alternatives.
  * - `change`: metrics in different units against a baseline column (before/after), as factors.
  * - `progress`: scores out of a total (`12/12`), as filled tracks.
  * - `timeline`: one measure's rows laid end to end on one axis, in table order or at an offset column
@@ -59,6 +62,8 @@ export type Rivals = "rows" | "columns";
  * - `histogram`: counts or shares over rows that are ordered bins (`1`, `2–5`, `6–20`, `100+`), as
  *   columns in bin order; two to four distributions side by side, as shares of each one's total when
  *   their totals differ ({@link ChartPlan.normalize}).
+ * - `sankey`: amounts moving between named states (`ready → failed | Count` or `From | To | Amount`),
+ *   as ribbons sized by each flow between source and destination totals.
  * - `stat`: a small table comparing two conditions (old vs new, on vs off) on one to four metrics, as a tile
  *   per metric: the factor between them in big figures over a short bar per condition ({@link statShape}).
  */
@@ -67,9 +72,12 @@ export type ChartKind =
 	| "paired"
 	| "grouped"
 	| "line"
+	| "calendar"
 	| "heatmap"
 	| "multiples"
+	| "scorecard"
 	| "share"
+	| "treemap"
 	| "diverging"
 	| "scatter"
 	| "change"
@@ -77,6 +85,7 @@ export type ChartKind =
 	| "stacked"
 	| "timeline"
 	| "waterfall"
+	| "sankey"
 	| "dots"
 	| "range"
 	| "slope"
@@ -165,6 +174,8 @@ export interface ChartPlan {
 	 * ({@link findTarget}).
 	 */
 	readonly target?: number;
+	/** `sankey`: destination column, when the source column names only the start rather than both ends. */
+	readonly destination?: number;
 	/** Which way each column improves, by column index; neutral columns absent. */
 	readonly polarity?: Readonly<Record<number, Polarity>>;
 	/** Which way each row's metric improves, by row index, where rows are metrics ({@link rowsAreMetrics}). */
@@ -285,6 +296,12 @@ export interface ChartSpec {
 		readonly dim: Dimension;
 		readonly unit: string;
 		readonly values: readonly number[];
+		/** The x figures as written, one per category. */
+		readonly texts: readonly string[];
+		/** Which way the x measure improves; absent when neutral. */
+		readonly polarity?: Polarity;
+		/** A scatter's notes where its x measure was not reported. */
+		readonly notes?: ChartSeries["notes"];
 	};
 	/** Total/summary rows, printed under the chart instead of skewing its scale. */
 	readonly caption?: string;
@@ -297,6 +314,12 @@ export interface ChartSpec {
 	 * state: its bars are gaps to that rival (`+22%` slower than `tsc-rs, 8`), never improvements or regressions.
 	 */
 	readonly rival?: boolean;
+	/** `calendar`: each category's UTC day since the Unix epoch, its highest count's index, and the sum. */
+	readonly calendar?: {
+		readonly days: readonly number[];
+		readonly peak: number | undefined;
+		readonly total: number;
+	};
 	/** How a heatmap shades its cells; `shared` when absent. */
 	readonly shading?: Shading;
 	/**
@@ -320,6 +343,8 @@ export interface ChartSpec {
 	 * statuses ({@link outcomeTones}) and they are not all alike.
 	 */
 	readonly tones?: readonly (Status | undefined)[];
+	/** `sankey`: source and destination nodes connected by the measured flows. */
+	readonly sankey?: ChartSankey;
 	/**
 	 * `waterfall`: the bar the steps build to — the table's total row as
 	 * written, else the steps' sum written like their figures (`~$8.0M`).
@@ -389,6 +414,23 @@ export interface ChartSpec {
 	 * there is one). Each series is named by its quantile (`p50`, `max`).
 	 */
 	readonly ladders?: readonly ChartLadder[];
+}
+
+/** One end of a `sankey` chart, with the sum of the flows that touch it. */
+export interface SankeyNode {
+	readonly name: string;
+	readonly total: ChartPoint;
+}
+
+/** A directional network of flows, sized by one additive quantity. */
+export interface ChartSankey {
+	readonly sourceName: string;
+	readonly targetName: string;
+	readonly sources: readonly SankeyNode[];
+	readonly targets: readonly SankeyNode[];
+	/** Each flow's source and target indices and its amount, in source then target order. */
+	readonly flows: readonly { readonly source: number; readonly target: number; readonly point: ChartPoint }[];
+	readonly total: ChartPoint;
 }
 
 /** One measurement's quantiles in a `ladder` chart: its name and its series, lowest quantile first. */
@@ -467,13 +509,17 @@ const SERIES_COLORS = 6;
 /** Most panels a small-multiples grid stays legible with. */
 export const MAX_PANELS = 6;
 
+/** Most rows a mixed-unit comparison keeps in a compact scorecard by default. */
+const MAX_SCORECARD_ROWS = 12;
+
 /** Most lines one line chart keeps apart. */
 export const MAX_LINES = 6;
 
 /** Fewest rows a line joins: three points draw a bend, not a trend. */
 const MIN_LINE_ROWS = 4;
 
-/** Fewest points a scatter needs before their cloud can show a relationship. */
+/** A labelled tradeoff needs three alternatives; an unlabelled cloud needs more to show a relationship. */
+const MIN_TRADEOFF_ROWS = 3;
 const MIN_SCATTER_ROWS = 5;
 
 /** Most series grouped bars hold; more draw as a heatmap. */
@@ -610,7 +656,9 @@ export function planChart(table: TableAnalysis): ChartPlan | undefined {
 	const guessed = guessShape(table);
 	// Two conditions on a few metrics read as a comparison where no chart of the rows would.
 	const drawn = guessed && buildChart(table, guessed);
-	const shape = (drawn && worthCharting(drawn) ? undefined : statShape(table, guessed)) ?? guessed;
+	const useful = drawn && worthCharting(drawn);
+	const tooShort = drawn !== undefined && !useful && !hasEnoughValues(drawn);
+	const shape = (useful ? undefined : statShape(table, guessed, tooShort)) ?? (tooShort ? undefined : guessed);
 	if (!shape) return undefined;
 	const plan = { ...shape, ...guessMeaning(table, shape) };
 	// Unprompted, a title states only a fact the figures alone make striking.
@@ -667,6 +715,7 @@ export function tableTakeaways(
 		plan.kind === "bullet" ||
 		plan.kind === "ladder" ||
 		plan.kind === "histogram" ||
+		plan.kind === "sankey" ||
 		plan.transpose
 	);
 	const facts: Fact[] = [];
@@ -726,13 +775,13 @@ export function guessMeaning(
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
 	// A comparison of two conditions reads money and sizes the way a change does: as what it cuts.
 	const change =
-		plan.kind === "change" || plan.kind === "stat" || table.columns.some(column => BEFORE.test(column.header));
+		plan.kind === "change" ||
+		plan.kind === "stat" ||
+		(plan.kind !== "scorecard" && table.columns.some(column => BEFORE.test(column.header)));
 	const polarity: Record<number, Polarity> = {};
 	for (const column of table.columns) {
-		// A signed delta's sign convention (saved vs. spent) is not in its unit.
-		if (column === label || column.role !== "measure" || DELTA.test(column.header) || column.signedShare >= 0.5)
-			continue;
-		const guessed = dimPolarity(column.dim, column.unit, change, column.scores);
+		if (column === label || column.role !== "measure") continue;
+		const guessed = plan.kind === "scatter" ? tradeoffPolarity(column) : measurePolarity(column, change);
 		if (guessed) polarity[column.index] = guessed;
 	}
 	const rowPolarity: Record<number, Polarity> = {};
@@ -745,15 +794,50 @@ export function guessMeaning(
 	return {
 		polarity,
 		rowPolarity,
-		rivals: label !== undefined && RIVALS.test(label.header) ? "rows" : undefined,
+		rivals: plan.kind === "scorecard" || (label !== undefined && RIVALS.test(label.header)) ? "rows" : undefined,
 		focus: guessFocus(table, label),
-		status: guessStatus(table, plan),
+		status: plan.kind === "scorecard" ? undefined : guessStatus(table, plan),
 	};
 }
 
 /** Whether `plan`'s rows may each be a metric of their own: a `change`, a transposed table, or mixed-unit columns. */
 export function rowsAreMetrics(table: TableAnalysis, plan: ChartPlan): boolean {
 	return plan.kind === "change" || plan.transpose || plan.series.some(index => table.columns[index]?.mixed);
+}
+
+/** A signed delta's sign convention (saved vs. spent) is not in its unit. */
+function measurePolarity(column: TableColumn, change: boolean): Polarity | undefined {
+	if (DELTA.test(column.header) || column.signedShare >= 0.5) return undefined;
+	return dimPolarity(column.dim, column.unit, change, column.scores);
+}
+
+/** Headers where the quantity is a burden or an outcome, not a budget, capacity, or share of a total. */
+const TRADEOFF_COST = /\b(?:cost|spend|price|expense)\b/i;
+const TRADEOFF_FOOTPRINT = /\b(?:footprint|rss|disk usage|memory usage)\b/i;
+const TRADEOFF_LOSS = /\b(?:error|failure|miss|drop|timeout)\s+rate\b/i;
+const TRADEOFF_SCORE = /\b(?:accuracy|pass(?:ed)?|success|precision|recall|auc|adherence)\b/i;
+const THROUGHPUT_HEADER = /\b(?:tps|qps|rps|throughput|tokens?(?:\/| per )s(?:ec(?:ond)?)?)\b/i;
+const TOKENS_PER_TASK = /\btokens?(?:\/| per )(?:task|run|request)\b/i;
+const ELAPSED_AGE = /\b(?:age|since)\b/i;
+
+/** A peer comparison trades results off only when the direction of each result is known. */
+function tradeoffPolarity(column: TableColumn): Polarity | undefined {
+	if (column.mixed || DELTA.test(column.header) || column.signedShare >= 0.5) return undefined;
+	if (column.dim === "duration" && ELAPSED_AGE.test(column.header)) return undefined;
+	if (
+		(column.dim === "currency" && TRADEOFF_COST.test(column.header)) ||
+		(column.dim === "bytes" && TRADEOFF_FOOTPRINT.test(column.header)) ||
+		(column.dim === "count" && TOKENS_PER_TASK.test(column.header)) ||
+		((column.dim === "percent" || column.dim === "rate") && TRADEOFF_LOSS.test(column.header))
+	)
+		return "lower";
+	if (
+		(column.dim === "percent" || column.dim === "count" || column.dim === "ratio") &&
+		TRADEOFF_SCORE.test(column.header)
+	)
+		return "higher";
+	if (column.dim === "count" && THROUGHPUT_HEADER.test(column.header)) return "higher";
+	return dimPolarity(column.dim, column.unit, false, column.scores);
 }
 
 /**
@@ -803,6 +887,9 @@ function guessStatus(table: TableAnalysis, plan: ChartPlan): number | undefined 
 function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	const { rows } = table;
 	let label = table.label;
+	// An arrow in a name is a route for an independent amount, not the two values of a paired measure.
+	const sankey = sankeyShape(table);
+	if (sankey) return sankey;
 	// A column of targets (`Target ≤ 200 µs`, `§6 budget`) is what each row's measure is read against.
 	const held = findTarget(table);
 	if (held)
@@ -910,7 +997,8 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	// build up as the amounts: a waterfall prints each step's share itself.
 	const flowing =
 		rows.length > MAX_SHARE_PARTS ? measures.map(column => amountBehind(table, column) ?? column) : measures;
-	const flow = guessFlow(table, label, flowing);
+	const share = !order || rows.length < MIN_LINE_ROWS ? shareColumn(table, label, measures) : undefined;
+	const flow = guessFlow(table, label, flowing, share !== undefined);
 	if (flow)
 		return {
 			...plan(flow.kind, [flow.column]),
@@ -951,6 +1039,7 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 		if (before && after) return plan("paired", [before, after]);
 	}
 	if (rows.length === 2 && measures.length === 1) return undefined;
+	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
 	if (order && rows.length >= MIN_LINE_ROWS) {
 		const lead = measures[0]!.dim;
 		return plan("line", measures.filter(column => column.dim === lead).slice(0, MAX_LINES));
@@ -965,23 +1054,42 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 		);
 		if (delta) return plan("diverging", [delta]);
 	}
-	const share = measures.find(column => column.dim === "percent" && !column.scores);
-	if (
-		share &&
-		rows.length <= MAX_SHARE_SEGMENTS &&
-		(measures.length === 1 || (measures.length === 2 && dims.size === 2))
-	) {
-		const values = columnValues(share, rows);
-		const sum = values.reduce((total, value) => total + value, 0);
-		if (values.every(value => value >= 0) && sum >= 97 && sum <= 103) return plan("share", [share]);
-	}
-	if (measures.length === 1 && splitsTotal(table, label, measures[0]!)) return plan("share", measures);
+	if (share) return plan(rows.length > MAX_SHARE_PARTS ? "treemap" : "share", [share]);
 	if (dotsFit(measures, rows)) return plan("dots", measures);
 	if (dims.size === 1 && measures.length >= 4 && rows.length >= 3)
 		return { ...plan("heatmap", measures), shading: guessShading(measures, rows) };
 	if (!label && measures.length === 2 && rows.length >= 6) return plan("scatter", measures);
+	const [first, second] = measures;
+	if (
+		label?.role === "label" &&
+		measures.length === 2 &&
+		first &&
+		second &&
+		dims.size === 2 &&
+		rows.length >= MIN_TRADEOFF_ROWS
+	) {
+		const a = tradeoffPolarity(first);
+		const b = tradeoffPolarity(second);
+		if (
+			a &&
+			b &&
+			!rows.some(row => TREE_NAME.test(label.cells[row]!.text)) &&
+			!derivedTradeoff(first, second, rows)
+		) {
+			let pairs = 0;
+			for (const row of rows) {
+				if (!columnCellFits(first.cells[row], first, true) || !columnCellFits(second.cells[row], second, true))
+					continue;
+				// Put a burden on x (time, spend, footprint) and the outcome on y (throughput, score).
+				if (++pairs >= MIN_TRADEOFF_ROWS)
+					return plan("scatter", a === "higher" && b === "lower" ? [second, first] : measures);
+			}
+		}
+	}
 	// Columns of one unit lying {@link QUANTITY_SPREAD}× apart count different things (`Tests` beside `Tokens`);
 	// timings and sizes spanning decades are one measurement, which dots placed on a log axis above.
+	if (dims.size >= 2 && rows.length <= MAX_SCORECARD_ROWS && measures.length <= MAX_PANELS)
+		return plan("scorecard", measures);
 	if (dims.size >= 2 || (!DOT_DIMS.has(measures[0]!.dim ?? "count") && guessShading(measures, rows) === "series"))
 		return plan("multiples", measures.slice(0, MAX_PANELS));
 	if (measures.length === 2)
@@ -990,14 +1098,79 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	return plan("bar", measures);
 }
 
+/** A rounded share can restate amounts even when the displayed rows are only a subset of the total. */
+function derivedTradeoff(a: TableColumn, b: TableColumn, rows: readonly number[]): boolean {
+	if (a.restates === b.index || b.restates === a.index) return true;
+	const isShare = (column: TableColumn) =>
+		column.dim === "percent" && !column.scores && /\b(?:share|percent of)\b|%\s*of\b/i.test(column.header);
+	const share = isShare(a) ? a : isShare(b) ? b : undefined;
+	if (!share) return false;
+	const amount = share === a ? b : a;
+	let lo = 0;
+	let hi = Number.POSITIVE_INFINITY;
+	let paired = 0;
+	for (const row of rows) {
+		const x = plainValue(amount, row);
+		const y = plainValue(share, row);
+		if (!x || !y) continue;
+		if (x.value <= 0 || y.value <= 0) {
+			if (x.value === 0 && y.value === 0) continue;
+			return false;
+		}
+		// Rounded estimates can be coarser than their last digit. Intersect the possible scales,
+		// rather than requiring exact normalization over an incomplete list of parts.
+		const dx = writtenSlack(x) + (x.approx ? x.value * 0.05 : 0);
+		const dy = writtenSlack(y) + (y.approx ? y.value * 0.05 : 0);
+		lo = Math.max(lo, (y.value - dy) / (x.value + dx));
+		hi = Math.min(hi, (y.value + dy) / (x.value - dx));
+		if (lo > hi) return false;
+		paired++;
+	}
+	return paired >= MIN_TRADEOFF_ROWS;
+}
+
 /** Label headers saying each row is a metric of its own (`Metric`, `Stat`, `Measure`). */
 const METRIC_HEADER = /^(?:metrics?|measures?|stats?|statistics?|quantit(?:y|ies))$/i;
 
-/** Most parts a count column may split its total into and still draw as one bar. */
+/** Most parts one share bar keeps legible; beyond this a treemap gives the parts room. */
 const MAX_SHARE_PARTS = 6;
 
-/** Most segments one share bar keeps legible; more parts read as bars (a planner's `share` pick included). */
-export const MAX_SHARE_SEGMENTS = 10;
+/** Most tiles that still compare at a glance. */
+const MAX_TREEMAP_PARTS = 40;
+
+/** Whether a row collects all unlisted parts of a whole. */
+export function isRemainder(name: string): boolean {
+	return /^(?:rest|others?|remainder|remaining|everything else|all others?)(?:\s*\([^)]*\))?$/i.test(name.trim());
+}
+
+/** The measure whose rows divide one whole: written shares near 100%, or amounts with evidence they add up. */
+function shareColumn(
+	table: TableAnalysis,
+	label: TableColumn | undefined,
+	measures: readonly TableColumn[],
+): TableColumn | undefined {
+	const { rows } = table;
+	if (rows.length < 3 || rows.length > MAX_TREEMAP_PARTS) return undefined;
+	const [first, second] = measures;
+	if (!first || (second && (measures.length > 2 || first.dim === second.dim))) return undefined;
+	const share = measures.find(column => column.dim === "percent" && !column.scores);
+	if (share) {
+		let positive = 0;
+		let sum = 0;
+		for (const row of rows) {
+			const value = additiveValue(share, row)?.value ?? -1;
+			if (value < 0) return undefined;
+			if (value > 0) positive++;
+			sum += value;
+		}
+		if (sum >= 97 && sum <= 103 && positive >= 2) {
+			if (rows.length <= MAX_SHARE_PARTS) return share;
+			const amount = amountBehind(table, share) ?? (share === first ? second : first);
+			return amount && matchesShare(amount, share, rows) ? amount : share;
+		}
+	}
+	return !second && splitsTotal(table, label, first) ? first : undefined;
+}
 
 /**
  * The amount column a share column restates (`Lines of Rust` behind `Share`, dropped from the measures in
@@ -1008,6 +1181,44 @@ function amountBehind(table: TableAnalysis, share: TableColumn): TableColumn | u
 	return table.columns.find(
 		column => column.restates === share.index && column.dim !== undefined && FLOW_DIMS[column.dim],
 	);
+}
+
+/** A non-rate measure that can make up parts of a whole. */
+function partAmount(column: TableColumn): boolean {
+	const { dim } = column;
+	return (
+		(dim === "count" || dim === "bytes" || dim === "currency") &&
+		!column.scores &&
+		!column.mixed &&
+		!PER_UNIT.test(column.header)
+	);
+}
+
+/** A bound such as `up to 35 GB` is not an amount that can be added to other rows. */
+function additiveValue(column: TableColumn, row: number): NumberCell | undefined {
+	const cell = plainValue(column, row);
+	return cell && !BOUND.test(cell.figure) ? cell : undefined;
+}
+
+/** `amount` gives the original figures for `share`, even where coarse rounding leaves both measures in the table. */
+function matchesShare(amount: TableColumn, share: TableColumn, rows: readonly number[]): boolean {
+	if (!partAmount(amount)) return false;
+	let positive = 0;
+	let total = 0;
+	for (const row of rows) {
+		const cell = additiveValue(amount, row);
+		if (!cell || cell.value < 0) return false;
+		if (cell.value > 0) positive++;
+		total += cell.value;
+	}
+	if (positive < 2 || !Number.isFinite(total)) return false;
+	return rows.every(row => {
+		const cell = plainValue(amount, row)!;
+		const percent = plainValue(share, row)!;
+		const expected = (cell.value / total) * 100;
+		const slack = writtenSlack(percent) + (writtenSlack(cell) / total) * 100;
+		return Math.abs(expected - percent.value) <= slack + 1e-9;
+	});
 }
 
 /** Relative slack between a total row and its parts' sum where either is written as an estimate (`~3900`). */
@@ -1021,32 +1232,43 @@ const BUCKET_HEADER =
 	/^(?:status|state|verdict|outcome|result|severity|priority|bucket|cohort|category|class|type|kind|tier|level|grade|cause|reason|disposition|resolution)$/i;
 
 /**
- * Whether `column`'s counts split one total among its rows, so their shares of
- * it are the point (`ported 248 | redesigned 125 | … | missing 786`): 3 to
- * {@link MAX_SHARE_PARTS} rows of whole counts, and either a total row the
- * counts add up to (exactly, or within {@link APPROX_SUM} where one is written
- * `~`), or a label header naming buckets ({@link BUCKET_HEADER}, or none)
- * beside a count header ({@link COUNT_HEADER}, or none).
+ * Whether `column`'s rows are amounts splitting one total: a total they match,
+ * counts classified into buckets, or amounts listed as parts or with a remainder.
+ * Independent values such as prices do not form a whole just because they can be added.
  */
 function splitsTotal(table: TableAnalysis, label: TableColumn | undefined, column: TableColumn): boolean {
 	const { rows } = table;
-	if (label?.role !== "label" || column.dim !== "count" || column.unit || column.scores) return false;
-	if (rows.length < 3 || rows.length > MAX_SHARE_PARTS) return false;
-	const values = columnValues(column, rows);
-	if (values.length !== rows.length || values.some(value => value < 0 || !Number.isInteger(value))) return false;
-	if (values.filter(value => value > 0).length < 2) return false;
-	const sum = values.reduce((total, value) => total + value, 0);
-	const approx = rows.some(row => {
-		const cell = column.cells[row];
-		return isNumber(cell) && cell.approx;
-	});
-	const totalled = table.totals.some(row => {
-		const cell = column.cells[row];
-		return isNumber(cell) && Math.abs(cell.value - sum) <= (approx || cell.approx ? APPROX_SUM * sum : 0.5);
-	});
+	if (label?.role !== "label" || !partAmount(column)) return false;
+	const cells: NumberCell[] = [];
+	let positive = 0;
+	let sum = 0;
+	for (const row of rows) {
+		const cell = additiveValue(column, row);
+		if (!cell || cell.value < 0) return false;
+		if (cell.value > 0) positive++;
+		sum += cell.value;
+		cells.push(cell);
+	}
+	if (positive < 2 || !Number.isFinite(sum)) return false;
+	const names = rows.map(row => label.cells[row]!.text);
+	if (names.some(name => TOTAL_NAME.test(name)) || nested(cells, names)) return false;
+	for (const row of table.totals) {
+		if (!TOTAL_NAME.test(label.cells[row]!.text)) continue;
+		const total = additiveValue(column, row);
+		if (total)
+			return (
+				addsUp(cells, total) ||
+				((total.approx || cells.some(cell => cell.approx)) && Math.abs(total.value - sum) <= APPROX_SUM * sum)
+			);
+	}
+	if (column.dim === "count" && !column.unit && (!column.header || COUNT_HEADER.test(column.header)))
+		return (
+			(!label.header || BUCKET_HEADER.test(label.header) || names.some(isRemainder)) &&
+			cells.every(cell => Number.isInteger(cell.value))
+		);
 	return (
-		totalled ||
-		((!label.header || BUCKET_HEADER.test(label.header)) && (!column.header || COUNT_HEADER.test(column.header)))
+		(column.dim !== "count" || buildsUp(column) || column.unit !== "") &&
+		(PART_HEADER.test(label.header) || BUCKET_HEADER.test(label.header) || names.some(isRemainder))
 	);
 }
 
@@ -1106,6 +1328,7 @@ function guessFlow(
 	table: TableAnalysis,
 	label: TableColumn | undefined,
 	measures: readonly TableColumn[],
+	hasShare: boolean,
 ): Flow | undefined {
 	const { rows } = table;
 	if (label?.role !== "label" || rows.length < 3) return undefined;
@@ -1133,14 +1356,22 @@ function guessFlow(
 		table.columns.some(other => other.restates === column.index && endsOf(other, column, rows));
 	if (!column.dim || !FLOW_DIMS[column.dim] || column.scores || column.mixed || PER_UNIT.test(column.header))
 		return undefined;
-	const cells = rows.map(row => plainValue(column, row));
-	if (cells.some(cell => !cell)) return undefined;
-	const values = cells.map(cell => cell!.value);
+	const cells: NumberCell[] = [];
+	for (const row of rows) {
+		const cell = additiveValue(column, row);
+		if (!cell) return undefined;
+		cells.push(cell);
+	}
+	const values = cells.map(cell => cell.value);
 	const negative = values.some(value => value < 0);
-	const totalRow = table.totals.find(row => plainValue(column, row));
-	const sums = totalRow !== undefined && addsUp(cells as NumberCell[], plainValue(column, totalRow)!);
+	let total: NumberCell | undefined;
+	for (const row of table.totals) {
+		total = additiveValue(column, row);
+		if (total) break;
+	}
+	const sums = total !== undefined && addsUp(cells, total);
 	// A total the rows miss is a subset or overlapping parts, not one run.
-	if ((totalRow !== undefined || led) && !sums) return undefined;
+	if ((total !== undefined || led) && !sums) return undefined;
 	const last = rows.at(-1)!;
 	// A cap stands above every step it caps (`Hard cap` $9.50 over `Video` $5.10).
 	const capped =
@@ -1171,6 +1402,8 @@ function guessFlow(
 	}
 	// Amounts that build up: money, sizes, and counts of a quantity (tokens, lines), not of things (issues, PRs).
 	if (!buildsUp(column)) return undefined;
+	// A ranked breakdown is not a sequence of steps unless something actually orders it.
+	if (hasShare && !capped && !running && !STEP_HEADER.test(label.header)) return undefined;
 	// Listed parts alone (`Bucket | Amount`) in descending order (one rise in eight steps allowed) are a
 	// ranking: bars read it.
 	const rises = values.filter((value, at) => at > 0 && value > values[at - 1]!).length;
@@ -1517,7 +1750,9 @@ function holdsInfinity(value: unknown): boolean {
 
 /** {@link buildChart} before it drops specs holding Infinity. */
 function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undefined {
+	if (plan.kind === "sankey") return sankeyChart(table, plan);
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
+	if (plan.kind === "calendar") return calendarChart(table, plan, label);
 	// A line over unordered categories draws a trend that is not there: they compare side by side, or, where
 	// the columns are the ordered steps (`Jul | Aug | Sep` beside metric rows), each row is a panel across them.
 	// Fewer than {@link MIN_LINE_ROWS} ordered rows draw a bend the table already states.
@@ -1531,8 +1766,9 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		});
 		return buildChart(table, across ? { ...plan, kind: "multiples", transpose: true } : { ...plan, kind: "grouped" });
 	}
-	// Three or four points show no relationship: an ordered axis joins them, else they compare side by side.
-	if (plan.kind === "scatter" && table.rows.length < MIN_SCATTER_ROWS)
+	// A few named alternatives still show a tradeoff; an unnamed cloud needs enough points to show a pattern.
+	const minScatter = label?.role === "label" ? MIN_TRADEOFF_ROWS : MIN_SCATTER_ROWS;
+	if (plan.kind === "scatter" && table.rows.length < minScatter)
 		return buildChart(table, { ...plan, kind: ordered && longEnough ? "line" : "grouped" });
 	const columns = plan.series.map(index => table.columns[index]).filter(column => column !== undefined);
 	if (columns.length === 0) return undefined;
@@ -1544,7 +1780,11 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	// Steps of a timeline or waterfall keep table order: regrouping would reorder the run.
 	const flowing = plan.kind === "timeline" || plan.kind === "waterfall";
 	const group =
-		plan.kind === "line" || flowing || plan.transpose || !namers.some(column => column !== grouper)
+		plan.kind === "line" ||
+		plan.kind === "treemap" ||
+		flowing ||
+		plan.transpose ||
+		!namers.some(column => column !== grouper)
 			? undefined
 			: grouper;
 	// Each row against its own target; without a target column (or two rows reaching it) the measure draws as bars.
@@ -1623,7 +1863,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const skipped =
 		rows === listed ? undefined : `Not plotted: ${nameRows(namers, undefined, unplotted).names.join(", ")}`;
 	// Names nest by their leading part where the chart lists rows down a label column.
-	const nest = !plan.transpose && plan.kind !== "line" && plan.kind !== "scatter";
+	const nest = !plan.transpose && plan.kind !== "line" && plan.kind !== "treemap";
 	const naming = nameRows(namers, group, rows, nest);
 
 	let categories: readonly string[];
@@ -1654,7 +1894,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	} else {
 		categories = naming.names;
 		series = columns.map(column => ({
-			...columnSeries(column, rows, column.header),
+			...columnSeries(column, rows, column.header, plan.kind === "scorecard", plan.kind === "scatter"),
 			// Plotted at their start, `a → b` cells rank where each began, not how it ended.
 			polarity: column.arrowShare >= 0.6 ? undefined : plan.polarity?.[column.index],
 		}));
@@ -1663,7 +1903,15 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	let x: ChartSpec["x"];
 	if (plan.kind === "scatter" && series.length >= 2) {
 		const xs = series[0]!;
-		x = { name: xs.name, dim: xs.dim, unit: xs.unit, values: xs.points.map(entry => entry?.value ?? Number.NaN) };
+		x = {
+			name: xs.name,
+			dim: xs.dim,
+			unit: xs.unit,
+			values: xs.points.map(point => point?.value ?? Number.NaN),
+			texts: xs.points.map(point => point?.text ?? ""),
+			polarity: xs.polarity,
+			notes: xs.notes,
+		};
 		series = [series[1]!];
 	} else if (plan.kind === "line" && label && !plan.transpose) {
 		const values = rows.map(row => label.cells[row]).map(cell => (isNumber(cell) ? cell.value : Number.NaN));
@@ -1674,6 +1922,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 				dim: isNumber(first) ? first.dim : "count",
 				unit: label.unit,
 				values,
+				texts: rows.map(row => label.cells[row]?.text ?? ""),
 			};
 		}
 	}
@@ -1780,7 +2029,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		(plan.normalize ?? (series.length >= 2 && Math.max(...totals) >= MIX_SPREAD * Math.min(...totals)));
 	if (shares) series = asShares(series);
 	// A share or a delta reads one series (a delta the first going negative); the rest would overdraw it.
-	if (kind === "share") series = series.slice(0, 1);
+	if ((kind === "share" || kind === "treemap") && series.length > 1) series = series.slice(0, 1);
 	if (kind === "diverging")
 		series = [series.find(entry => entry.points.some(point => point && point.value < 0)) ?? series[0]!];
 	const wholeColumn = plan.whole === undefined ? undefined : table.columns[plan.whole];
@@ -1817,6 +2066,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		kind !== "paired" &&
 		kind !== "stat" &&
 		kind !== "share" &&
+		kind !== "treemap" &&
 		kind !== "stacked" &&
 		kind !== "timeline" &&
 		kind !== "waterfall" &&
@@ -1831,8 +2081,9 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		// The compared columns are the categories: two suffice, and a delta column competes with none.
 		const rivals = columns.map(column => !DELTA.test(column.header) && column.signedShare < 0.5);
 		series = series.map(entry => ({ ...entry, best: bestPoint(entry, rivals, 2) }));
-	} else if (contest && plan.rivals === "rows") series = series.map(entry => ({ ...entry, best: bestPoint(entry) }));
-	else if (contest && plan.rivals === "columns") leaders = columnLeaders(categories, series);
+	} else if (contest && plan.rivals === "rows") {
+		series = series.map(entry => ({ ...entry, best: bestPoint(entry, undefined, kind === "scorecard" ? 2 : 3) }));
+	} else if (contest && plan.rivals === "columns") leaders = columnLeaders(categories, series);
 	// Intervals and dots read against what the table states as the bar to clear (`vs $200`, `20k budget`, 1×).
 	const stated = kind === "range" || kind === "dots" ? statedReferences(table, series, base?.name) : undefined;
 	// A ratio against that stated value (`Leverage vs $200`) restates the rule beside the intervals.
@@ -1857,7 +2108,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 			reference:
 				kind === "stat"
 					? [statBaseline(categories)]
-					: plan.transpose
+					: plan.transpose || kind === "scorecard"
 						? undefined
 						: referenceRows(table, plan.reference, group, rows),
 			whole,
@@ -1872,6 +2123,270 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		},
 		plan.transpose ? undefined : rows,
 	);
+}
+
+// ── Daily calendars ──────────────────────────────────────────────────────────
+
+/** Milliseconds in a UTC calendar day, independent of the local clock. */
+export const CALENDAR_DAY_MS = 86_400_000;
+
+/** A full date with no time of day. A partial date or date range cannot name one calendar cell. */
+function calendarDay(cell: Cell): number | undefined {
+	if (cell.kind !== "date") return undefined;
+	let iso = cell.text;
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+		const slash = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(iso);
+		if (slash) iso = `${slash[3]}-${slash[1]!.padStart(2, "0")}-${slash[2]!.padStart(2, "0")}`;
+		else {
+			const named =
+				/^([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/i.exec(iso) ?? /^(\d{1,2})\.?\s+([a-z]+)\.?\s+(\d{4})$/i.exec(iso);
+			if (!named) return undefined;
+			const [month, day] = /^\d/.test(named[1]!) ? [named[2], named[1]] : [named[1], named[2]];
+			const timestamp = Date.parse(`${month} 1, 2000 UTC`);
+			if (!Number.isFinite(timestamp)) return undefined;
+			iso = `${named[3]}-${new Date(timestamp).toISOString().slice(5, 7)}-${day!.padStart(2, "0")}`;
+		}
+	}
+	const time = Date.parse(iso);
+	// Date.parse can roll an impossible date (February 30) into the next month.
+	return Number.isFinite(time) && new Date(time).toISOString().startsWith(iso) ? time / CALENDAR_DAY_MS : undefined;
+}
+
+/** One row per absolute day over a span of at least four weeks, holding a single count or a missing value. */
+function calendarRows(
+	rows: readonly number[],
+	label: TableColumn | undefined,
+	measures: readonly TableColumn[],
+): Map<number, number> | undefined {
+	const column = measures[0];
+	if (rows.length < 21 || label?.role !== "temporal" || measures.length !== 1 || column?.dim !== "count")
+		return undefined;
+	const byDay = new Map<number, number>();
+	let first = Infinity;
+	let last = -Infinity;
+	let measured = 0;
+	for (const row of rows) {
+		const day = calendarDay(label.cells[row]!);
+		if (day === undefined || byDay.has(day)) return undefined;
+		const cell = column.cells[row]!;
+		if (isNumber(cell)) {
+			if (
+				cell.dim !== "count" ||
+				cell.value < 0 ||
+				cell.to !== undefined ||
+				cell.upper !== undefined ||
+				cell.error !== undefined ||
+				cell.values !== undefined
+			)
+				return undefined;
+			measured++;
+		}
+		byDay.set(day, row);
+		first = Math.min(first, day);
+		last = Math.max(last, day);
+	}
+	return last - first + 1 >= 28 && measured >= 2 ? byDay : undefined;
+}
+
+/** A date's placement is fixed by the calendar, not the table's row order or grouping. */
+function calendarChart(table: TableAnalysis, plan: ChartPlan, label: TableColumn | undefined): ChartSpec | undefined {
+	if (plan.transpose || !label || plan.series.length !== 1) return undefined;
+	const column = table.columns[plan.series[0]!];
+	if (!column || column === label) return undefined;
+	const byDay = calendarRows(table.rows, label, [column]);
+	if (!byDay) return undefined;
+	const days = [...byDay.keys()].sort((a, b) => a - b);
+	const rows = days.map(day => byDay.get(day)!);
+	const entry = columnSeries(column, rows, column.header);
+	let total = 0;
+	let highest = 0;
+	let peak: number | undefined;
+	entry.points.forEach((point, at) => {
+		if (!point) return;
+		total += point.value;
+		if (point.value > highest) {
+			highest = point.value;
+			peak = at;
+		}
+	});
+	return {
+		kind: "calendar",
+		axis: label.header,
+		categories: rows.map(row => label.cells[row]!.text),
+		series: [entry],
+		calendar: { days, peak, total },
+		caption: totalsCaption(table, label, [column], false),
+		title: plan.title,
+	};
+}
+
+// ── Transitions: Sankey flows ────────────────────────────────────────────────
+
+type SankeyRoutes = Map<string, Map<string, number[]>>;
+
+/** Short natural-language states, not code identifiers, units, or descriptions of a conversion. */
+const FLOW_STATE = /^\p{L}+(?:['’-]\p{L}+)*(?: (?:\p{L}+(?:['’-]\p{L}+)*|\d+)){0,3}$/u;
+
+/** Even when written as bare numbers, an average, rate, or score is not a flow amount. */
+const NON_FLOW_AMOUNT =
+	/\b(?:latency|duration|time|seconds?|percent(?:age)?|ratio|scores?|throughput|precision|accuracy)\b/i;
+
+/** A flow table names both ends of every route, in one arrow label or two text columns. */
+function sankeyRoutes(table: TableAnalysis, source: TableColumn, target?: TableColumn): SankeyRoutes | undefined {
+	const routes: SankeyRoutes = new Map();
+	for (const row of table.rows) {
+		const start = source.cells[row]!;
+		const end = target?.cells[row];
+		if (isNumber(start) || start.kind === "missing" || isNumber(end) || end?.kind === "missing") return undefined;
+		const ends = end ? [start.text, end.text] : start.text.split(ARROW);
+		const from = ends[0]?.trim();
+		const to = ends[1]?.trim();
+		if (ends.length !== 2 || !from || !to || !FLOW_STATE.test(from) || !FLOW_STATE.test(to)) return undefined;
+		let targets = routes.get(from);
+		if (!targets) routes.set(from, (targets = new Map()));
+		let rows = targets.get(to);
+		if (!rows) targets.set(to, (rows = []));
+		rows.push(row);
+	}
+	return routes;
+}
+
+/**
+ * The first additive measure with enough flows to compare routes. Equal amounts still describe a network,
+ * so a constant measure that would be uninformative as bars is eligible.
+ */
+export function sankeyShape(table: TableAnalysis): ChartPlan | undefined {
+	if (table.rows.length < 3) return undefined;
+	const named = (header: string) =>
+		table.columns.find(column => column.role === "label" && column.header.toLowerCase() === header);
+	const from = named("from");
+	const to = named("to");
+	const paired = from && to ? sankeyRoutes(table, from, to) : undefined;
+	const source = paired ? from : table.label;
+	if (!source) return undefined;
+	const routes = paired ?? sankeyRoutes(table, source);
+	if (!routes) return undefined;
+	for (const amount of table.columns) {
+		if (amount.role === "measure" && sankeyMeasure(amount, routes))
+			return {
+				kind: "sankey",
+				label: source.index,
+				destination: paired ? to?.index : undefined,
+				series: [amount.index],
+				transpose: false,
+			};
+	}
+	return undefined;
+}
+
+/** At least three distinct positive flows and a state shared by multiple routes, not isolated conversions. */
+function sankeyMeasure(column: TableColumn, routes: SankeyRoutes): boolean {
+	if (
+		column.mixed ||
+		PER_UNIT.test(column.header) ||
+		NON_FLOW_AMOUNT.test(column.header) ||
+		DELTA.test(column.header) ||
+		!(column.dim === "count" || column.dim === "bytes" || column.dim === "currency")
+	)
+		return false;
+	let size = 0;
+	let linked = false;
+	const states = new Set<string>();
+	for (const [source, destinations] of routes) {
+		for (const [target, rows] of destinations) {
+			let active = false;
+			for (const row of rows) {
+				const cell = additiveValue(column, row);
+				if (
+					!cell ||
+					!Number.isFinite(cell.value) ||
+					cell.value < 0 ||
+					cell.denominator !== undefined ||
+					cell.values ||
+					!sameChartUnit(cell, column)
+				)
+					return false;
+				active ||= cell.value > 0;
+			}
+			if (!active) continue;
+			size++;
+			linked ||= states.has(source) || states.has(target);
+			states.add(source);
+			states.add(target);
+		}
+	}
+	return size >= 3 && linked;
+}
+
+/** Parallel rows on the same route add to one ribbon; its number is shown in the table's units. */
+function sankeyChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undefined {
+	const label = table.columns[plan.label ?? -1];
+	const destination = table.columns[plan.destination ?? -1];
+	const amount = table.columns[plan.series[0] ?? -1];
+	if (!label || !amount) return undefined;
+	const routes = sankeyRoutes(table, label, destination);
+	if (!routes || !sankeyMeasure(amount, routes)) return undefined;
+	const combine = (points: readonly ChartPoint[]): ChartPoint =>
+		points.length === 1
+			? points[0]!
+			: {
+					value: points.reduce((sum, item) => sum + item.value, 0),
+					text: sumFigure(points),
+					emphasis: points.some(item => item.emphasis),
+				};
+	const sources: SankeyNode[] = [];
+	const targets: SankeyNode[] = [];
+	const incoming = new Map<string, ChartPoint[]>();
+	const edges: { source: number; target: string; point: ChartPoint }[] = [];
+	for (const [name, outgoing] of routes) {
+		const points: ChartPoint[] = [];
+		for (const [target, rows] of outgoing) {
+			const values: ChartPoint[] = [];
+			for (const row of rows) {
+				const cell = plainValue(amount, row)!;
+				if (cell.value > 0) values.push(point(cell));
+			}
+			if (!values.length) continue;
+			const flow = combine(values);
+			points.push(flow);
+			edges.push({ source: sources.length, target, point: flow });
+			let arrivals = incoming.get(target);
+			if (!arrivals) incoming.set(target, (arrivals = []));
+			arrivals.push(flow);
+		}
+		if (points.length) sources.push({ name, total: combine(points) });
+	}
+	// A state appearing on both sides stays in the same relative order; this keeps its self-loop
+	// from crossing other states' self-loops just because it happened to be named later on the right.
+	const targetIndex = new Map<string, number>();
+	const addTarget = (name: string) => {
+		const points = incoming.get(name);
+		if (!points || targetIndex.has(name)) return;
+		targetIndex.set(name, targets.length);
+		targets.push({ name, total: combine(points) });
+	};
+	for (const source of sources) addTarget(source.name);
+	for (const name of incoming.keys()) addTarget(name);
+	const flows = edges
+		.map(edge => ({ ...edge, target: targetIndex.get(edge.target)! }))
+		.sort((a, b) => a.source - b.source || a.target - b.target);
+	return {
+		kind: "sankey",
+		axis: destination ? `${label.header} → ${destination.header}` : label.header,
+		categories: flows.map(({ source, target }) => `${sources[source]!.name} → ${targets[target]!.name}`),
+		series: [
+			{ name: amount.header, dim: amount.dim!, unit: amount.unit, points: flows.map(flow => flow.point), notes: [] },
+		],
+		sankey: {
+			sourceName: destination ? label.header : "From",
+			targetName: destination?.header ?? "To",
+			sources,
+			targets,
+			flows,
+			total: combine(sources.map(node => node.total)),
+		},
+		title: plan.title,
+	};
 }
 
 // ── Distributions: quantile ladders and histograms ───────────────────────────
@@ -2663,7 +3178,13 @@ function flowSpec(
 	const starts = offsets && rows.map(row => plainValue(offsets, row)?.value ?? Number.NaN);
 	const x =
 		offsets && starts?.every(Number.isFinite)
-			? { name: offsets.header, dim: offsets.dim ?? entry.dim, unit: offsets.unit, values: starts }
+			? {
+					name: offsets.header,
+					dim: offsets.dim ?? entry.dim,
+					unit: offsets.unit,
+					values: starts,
+					texts: rows.map(row => offsets.cells[row]?.text ?? ""),
+				}
 			: undefined;
 	const row = column && table.totals.find(at => plainValue(column, at));
 	const cell = row === undefined || !column ? undefined : plainValue(column, row);
@@ -3134,6 +3655,7 @@ interface Fact extends Takeaway {
  * sentence over the figures as the table wrote them.
  */
 function chartFacts(spec: ChartSpec): Fact[] {
+	if (spec.sankey) return sankeyFacts(spec.sankey);
 	const facts: Fact[] = [];
 	const { categories, series } = spec;
 	const name = (at: number) => categories[at]!;
@@ -3160,7 +3682,6 @@ function chartFacts(spec: ChartSpec): Fact[] {
 				continue;
 			}
 			const consensus = consensusMove(
-				spec,
 				entry.points.map(point => point?.value),
 				entry.points.map((_, at) => spec.categoryPolarity?.[at] ?? entry.polarity),
 				`every ${rowNoun(spec)}`,
@@ -3195,15 +3716,28 @@ function chartFacts(spec: ChartSpec): Fact[] {
 			const polarity = after.polarity ?? before.polarity;
 			const polarities = factors.map(() => polarity);
 			const consensus =
-				consensusMove(
-					spec,
-					factors,
-					polarities,
-					`every ${rowNoun(spec)}`,
-					` from ${before.name} to ${after.name}`,
-				) ?? splitMove(spec, factors, polarities, at => `${before.points[at]!.text} → ${after.points[at]!.text}`);
+				consensusMove(factors, polarities, `every ${rowNoun(spec)}`, ` from ${before.name} to ${after.name}`) ??
+				splitMove(spec, factors, polarities, at => `${before.points[at]!.text} → ${after.points[at]!.text}`);
 			if (consensus) facts.push(consensus);
 		} else facts.push(...peerFacts(spec, before, after));
+	} else if (spec.calendar) {
+		const entry = series[0]!;
+		const { peak, total } = spec.calendar;
+		const point = peak === undefined ? undefined : entry.points[peak];
+		const solePeak = point && !entry.points.some((other, at) => at !== peak && other?.value === point.value);
+		if (solePeak)
+			facts.push({
+				key: `calendar:peak:${entry.name}`,
+				text: `Busiest day for ${entry.name}: ${name(peak!)} (${point.text})`,
+				weight: 2,
+				striking: true,
+			});
+		facts.push({
+			key: `calendar:total:${entry.name}`,
+			text: `${entry.name}: ${total.toLocaleString("en-US", { maximumSignificantDigits: 15 })} total`,
+			weight: 1,
+			striking: !solePeak,
+		});
 	} else if (spec.kind === "line") {
 		for (const entry of series.slice(0, TAKEAWAY_SERIES)) {
 			const present = entry.points.flatMap((point, at) => (point ? [{ at, point }] : []));
@@ -3266,23 +3800,26 @@ function chartFacts(spec: ChartSpec): Fact[] {
 		facts.push(...histogramFacts(spec));
 	} else if (spec.kind === "butterfly" && series.length === 2) {
 		facts.push(...butterflyFacts(spec));
-	} else if (spec.kind === "share") {
-		const top = byValue(series[0]!.points)[0];
-		const total = series[0]!.points.reduce((sum, point) => sum + Math.max(0, point?.value ?? 0), 0);
-		// Counts gain the share the table never wrote.
-		const share =
-			top && series[0]!.dim !== "percent" && total > 0
-				? `${top.point.text}, ${percentText((100 * top.point.value) / total)}`
-				: top?.point.text;
-		const majority = majorityPart(spec, series[0]!);
-		if (majority) facts.push(majority);
-		else if (top)
-			facts.push({
-				key: "share:top",
-				text: `${name(top.at)} is the largest share (${share})`,
-				weight: 1,
-				striking: false,
-			});
+	} else if (spec.kind === "share" || spec.kind === "treemap") {
+		const entry = series[0]!;
+		const fact = leadingPart(spec, entry);
+		if (fact) facts.push(fact);
+		else {
+			const top = byValue(entry.points)[0];
+			const total = entry.points.reduce((sum, point) => sum + Math.max(0, point?.value ?? 0), 0);
+			if (top) {
+				const share =
+					entry.dim !== "percent" && total > 0
+						? `${top.point.text}, ${percentText((top.point.value / total) * 100)}`
+						: top.point.text;
+				facts.push({
+					key: "share:top",
+					text: `${name(top.at)} is the largest share (${share})`,
+					weight: 1,
+					striking: false,
+				});
+			}
+		}
 	} else {
 		// Earlier columns are what the table leads with: their facts weigh a little more.
 		series.slice(0, TAKEAWAY_SERIES).forEach((entry, index) => {
@@ -3348,6 +3885,32 @@ function flowFacts(spec: ChartSpec, total: ChartPoint): Fact[] {
 			text: `${first.name} is ${Math.round(lead * 100)}% ${of}`,
 			weight: 1 + lead,
 			striking,
+		},
+	];
+}
+
+/** The leading route is a headline when it accounts for most of the amount or towers over the next. */
+function sankeyFacts({ sources, targets, flows, total }: ChartSankey): Fact[] {
+	let first = flows[0]!;
+	let runnerUp = 0;
+	for (let at = 1; at < flows.length; at++) {
+		const flow = flows[at]!;
+		if (flow.point.value > first.point.value) {
+			runnerUp = first.point.value;
+			first = flow;
+		} else runnerUp = Math.max(runnerUp, flow.point.value);
+	}
+	if (first.point.value === runnerUp) return [];
+	const from = sources[first.source]!.name;
+	const to = targets[first.target]!.name;
+	const share = first.point.value / total.value;
+	const amount = first.point.text && total.text ? `${first.point.text} of ${total.text}` : percentText(share * 100);
+	return [
+		{
+			key: `flow:${first.source}:${first.target}`,
+			text: from === to ? `${amount} stayed ${to}` : `${amount} moved from ${from} to ${to}`,
+			weight: 1 + share,
+			striking: share >= DOMINANT_PART || first.point.value / runnerUp >= STRIKING,
 		},
 	];
 }
@@ -3483,7 +4046,7 @@ function slopeFacts(spec: ChartSpec): Fact[] {
 	});
 	const polarities = factors.map(() => polarity);
 	const moves =
-		consensusMove(spec, factors, polarities, `every ${rowNoun(spec)}`, ` from ${first.name} to ${last.name}`) ??
+		consensusMove(factors, polarities, `every ${rowNoun(spec)}`, ` from ${first.name} to ${last.name}`) ??
 		splitMove(spec, factors, polarities, at => `${first.points[at]!.text} → ${last.points[at]!.text}`);
 	// Rows whose last step undoes the one before it: down then back up (or up then down).
 	const turns = categories.flatMap((_, at) => {
@@ -3556,7 +4119,6 @@ function ladderFacts(spec: ChartSpec): Fact[] {
 			return point && end && point.value > 0 ? end.value / point.value : undefined;
 		});
 		const move = consensusMove(
-			spec,
 			factors,
 			factors.map(() => moved.polarity ?? middle.polarity),
 			`every ${rowNoun(spec)}'s ${middle.name}`,
@@ -3634,7 +4196,7 @@ function butterflyFacts(spec: ChartSpec): Fact[] {
 	if (!(sums[high]! > 0)) return [];
 	const figure = (entry: ChartSeries, sum: number) =>
 		sumFigure(entry.points.flatMap(point => (point ? [point] : []))) || sum.toLocaleString("en-US");
-	const part = majorityPart(spec, big);
+	const part = leadingPart(spec, big);
 	const lead = part ? `; ${part.text.replace(/ of .*$/, ` of ${big.name}`)}` : "";
 	const factor = sums[low]! > 0 ? sums[high]! / sums[low]! : Number.POSITIVE_INFINITY;
 	return [
@@ -3651,25 +4213,32 @@ function butterflyFacts(spec: ChartSpec): Fact[] {
 const MAJORITY = 0.5;
 
 /**
- * The largest of a share's parts when it makes up a {@link MAJORITY} of their
- * sum (`missing is 51% of 1,543`), the sum written like the parts; striking at
- * twice the next part. Percent parts are of `the total`.
+ * The largest part's share of the whole (written like the parts). A treemap
+ * headlines a clear leader; a share bar needs a majority twice the next part.
  */
-function majorityPart(spec: ChartSpec, entry: ChartSeries): Fact | undefined {
-	// A part left out (`4.9+ GiB` unread) would shrink the sum it is a share of.
-	if (entry.points.some(point => !point || point.value < 0)) return undefined;
+function leadingPart(spec: ChartSpec, entry: ChartSeries): Fact | undefined {
+	let total = 0;
+	for (const point of entry.points) {
+		// A part left out (`4.9+ GiB` unread) shrinks the sum it is a share of.
+		if (!point || point.value < 0) return undefined;
+		total += point.value;
+	}
+	if (!(total > 0)) return undefined;
 	const [top, next] = byValue(entry.points);
-	const total = entry.points.reduce((sum, point) => sum + (point?.value ?? 0), 0);
-	if (!top || !(total > 0) || top.point.value / total < MAJORITY) return undefined;
+	if (!top) return undefined;
 	const part = top.point.value / total;
-	const sum = entry.dim === "percent" ? "" : sumFigure(entry.points.flatMap(point => (point ? [point] : [])));
+	const treemap = spec.kind === "treemap";
+	if (!treemap && part < MAJORITY) return undefined;
+	const sum = entry.dim === "percent" ? "" : sumFigure(entry.points.filter(point => point !== null));
 	// Parts under a thousand (`786`, `368`) sum past it without the separator a reader expects.
 	const whole = /^\d{4,}$/.test(sum) ? Number(sum).toLocaleString("en-US") : sum || "the total";
+	const figure = treemap && entry.dim === "percent" ? top.point.text : percentText(part * 100);
 	return {
 		key: "share:top",
-		text: `${spec.categories[top.at]} is ${percentText(part * 100)} of ${whole}`,
+		text: `${spec.categories[top.at]} ${treemap ? "holds" : "is"} ${figure} of ${whole}`,
 		weight: 1 + part,
-		striking: next !== undefined && top.point.value >= 2 * next.point.value,
+		striking:
+			next !== undefined && (treemap ? top.point.value > next.point.value : top.point.value >= 2 * next.point.value),
 	};
 }
 
@@ -3769,6 +4338,9 @@ function rankFacts(facts: Fact[]): Takeaway[] {
 function rivalry(spec: ChartSpec): Fact[] {
 	const { categories, series } = spec;
 	const facts: Fact[] = [];
+	const scorecard = spec.kind === "scorecard";
+	const ranked = scorecard ? series.filter(entry => entry.polarity).length : series.length;
+	const metric = scorecard ? "ranked measures" : "measures";
 	const bests = new Map<number, ChartSeries[]>();
 	for (const entry of series) {
 		if (entry.best === undefined) continue;
@@ -3776,16 +4348,17 @@ function rivalry(spec: ChartSpec): Fact[] {
 	}
 	for (const [at, won] of bests) {
 		if (won.length < 2) continue;
-		// Past three measures a list of their names outgrows a title line: their count says it.
+		// The scorecard lists its measures right below the title, so a count can stand in for their names.
 		const measures =
-			won.length <= 3
+			won.length <= (scorecard ? 2 : 3)
 				? list(won.map(entry => entry.name))
-				: won.length === series.length
-					? `all ${won.length} measures`
-					: `${won.length} of ${series.length} measures`;
+				: won.length === ranked
+					? `all ${won.length} ${metric}`
+					: `${won.length} of ${ranked} ${metric}`;
 		// One measure before and after (`Original`, `Round 1`, `Now`): the row best throughout restates how
 		// the rows rank, not a contest won; how they moved is the story.
 		const conditions =
+			!scorecard &&
 			won.every(entry => entry.dim === won[0]!.dim && entry.unit === won[0]!.unit) &&
 			isTransition(won[0]!.name, won.at(-1)!.name);
 		facts.push({
@@ -3867,7 +4440,6 @@ function movedFactors(factors: readonly (number | undefined)[]): { at: number; f
  * moving together is what a before/after is usually written to show.
  */
 function consensusMove(
-	spec: ChartSpec,
 	factors: readonly (number | undefined)[],
 	polarities: readonly (Polarity | undefined)[] | undefined,
 	subject: string,
@@ -4032,7 +4604,6 @@ function referenceMoves(spec: ChartSpec): Fact[] {
 	}
 	const moves = spec.series.slice(0, TAKEAWAY_SERIES).flatMap(entry => {
 		const fact = consensusMove(
-			spec,
 			referenceFactors(spec, entry),
 			spec.categories.map(() => entry.polarity),
 			// Rows named `Model · Arm` are arms within each model: the innermost part names them.
@@ -4172,6 +4743,27 @@ function roundFactor(factor: number): string {
 	return factor >= 10 ? Math.round(factor).toLocaleString("en-US") : Number(factor.toFixed(1)).toString();
 }
 
+/** A lone series needs three values or two intervals; a scatter needs three pairs to show a relationship. */
+export function hasEnoughValues({ kind, series, x }: ChartSpec): boolean {
+	if (kind === "stat" || kind === "calendar" || kind === "sankey") return true;
+	if (kind === "scatter" && x) {
+		let pairs = 0;
+		const points = series[0]!.points;
+		for (let at = 0; at < points.length; at++)
+			if (points[at] && Number.isFinite(x.values[at]) && ++pairs >= MIN_TRADEOFF_ROWS) return true;
+		return false;
+	}
+	if (series.length > 1) return true;
+	let points = 0;
+	let intervals = 0;
+	for (const point of series[0]!.points) {
+		if (!point) continue;
+		if (++points >= 3) return true;
+		if (kind === "range" && point.upper !== undefined && point.upper > point.value && ++intervals >= 2) return true;
+	}
+	return false;
+}
+
 /**
  * Whether a chart of `spec` reads faster than its table: at least four
  * categories (or small-multiple panels), and either nine plotted values or a
@@ -4185,6 +4777,10 @@ function roundFactor(factor: number): string {
 export function worthCharting(spec: ChartSpec): boolean {
 	const { kind, categories, series } = spec;
 	if (kind === "stat") return statStory(series) !== undefined;
+	if (!hasEnoughValues(spec)) return false;
+	if (kind === "scatter" || kind === "calendar") return true;
+	// The flows add endpoint totals and a picture of splitting or merging, even for equal amounts.
+	if (kind === "sankey") return spec.sankey !== undefined;
 	// Factors share no unit with the table's figures: three metrics are enough once one moves noticeably.
 	if (kind === "change")
 		return (
@@ -4193,6 +4789,8 @@ export function worthCharting(spec: ChartSpec): boolean {
 				entry.points.some(point => point && Math.abs(Math.log(point.value)) >= Math.log(NOTABLE_FACTOR)),
 			)
 		);
+	// A treemap shows how many parts make up a whole even when they are roughly equal.
+	if (kind === "treemap") return true;
 	// Counts splitting a total gain the shares the table never wrote: three parts are worth a bar.
 	if (kind === "share" && series[0]!.dim !== "percent") return categories.length >= 3;
 	// Rows held to targets: three say at a glance which meet theirs and by how much.
@@ -4232,14 +4830,14 @@ export function worthCharting(spec: ChartSpec): boolean {
 		);
 	}
 	// Small multiples compare within each panel, so four metrics count like four categories;
-	// a waterfall's total is a bar of its own.
+	// a waterfall's total is a bar of its own. Scorecards fit even a few rows when those are the rivals.
 	const bars =
 		kind === "multiples"
 			? Math.max(categories.length, series.length)
 			: kind === "waterfall"
 				? categories.length + 1
 				: categories.length;
-	if (bars < 4) return false;
+	if (bars < (kind === "scorecard" ? 2 : 4)) return false;
 	// One value in every category but one (`5/5` in eight of nine rows): a sentence says it, bars only repeat it.
 	// A share is the exception: one part holding nearly all of the whole is its point.
 	const uniform =
@@ -4271,14 +4869,25 @@ export function worthCharting(spec: ChartSpec): boolean {
  * up to four (more become a heatmap), and a scatter needs its x measure.
  */
 function fitKind(kind: ChartKind, series: readonly ChartSeries[], hasX: boolean): ChartKind {
-	// Panels and stat tiles scale each series on its own: any mix of units.
-	if (kind === "multiples" || kind === "stat") return kind;
+	// Panels, scorecards and stat tiles scale each series on its own: any mix of units.
+	if (kind === "multiples" || kind === "scorecard" || kind === "stat") return kind;
 	if (kind === "scatter" && hasX) return kind;
 	// Intervals band by unit, each band on its own axis ({@link buildChart} checks they are mostly intervals).
 	if (kind === "range") return kind;
-	// A share draws one series ({@link buildChart} keeps the first): a `%` column beside its counts restates them.
-	// Past {@link MAX_SHARE_SEGMENTS} parts its slivers stop reading; bars rank them instead.
-	if (kind === "share") return (series[0]?.points.length ?? 0) <= MAX_SHARE_SEGMENTS ? kind : "bar";
+	// A share bar and a treemap both draw one whole; enough parts make a strip of slivers hard to read.
+	if (kind === "share" || kind === "treemap") {
+		const points = series[0]!.points;
+		if (points.length <= MAX_SHARE_PARTS) return "share";
+		if (points.length > MAX_TREEMAP_PARTS) return "bar";
+		let positive = 0;
+		let sum = 0;
+		for (const point of points) {
+			if (!point || point.value < 0) return "bar";
+			if (point.value > 0) positive++;
+			sum += point.value;
+		}
+		return positive >= 2 && Number.isFinite(sum) ? "treemap" : "bar";
+	}
 	if (new Set(series.map(entry => `${entry.dim}:${entry.unit}`)).size > 1) return "multiples";
 	// A ladder without quantiles to read ({@link buildChart} draws real ones before fitting) compares as dots.
 	if (kind === "ladder") return fitKind("dots", series, hasX);
@@ -4351,6 +4960,9 @@ const ROW_AFTER = rowMarker("after|new|patched|fixed|optimi[sz]ed|proposed|pr|br
 /** Row names that are code identifiers (`` `PI_CHUNK_LINES` ``, `MAX_OP_RETURN_LEN`): settings, not metrics. */
 const IDENTIFIER = /^`|^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 
+/** Narrative text may describe a condition without naming a condition compared by the table. */
+const NARRATIVE_NAME = /^(?:subject|description|notes?|details?|summary)$/i;
+
 /** Row names of the two settings of one switch (`on` / `off`, `with` / `without`). */
 const SWITCH = /^(?:on|off|enabled|disabled|with|without|yes|no)\b/i;
 
@@ -4370,12 +4982,17 @@ const SWITCHED_OFF = /^(?:off|disabled|without|no)\b/i;
  * Every compared value is a positive plain number of its column's (or row's)
  * dimension, and the rows' names are text, not numbers.
  */
-function statShape(table: TableAnalysis, guess: ChartPlan | undefined): ChartPlan | undefined {
+function statShape(table: TableAnalysis, guess: ChartPlan | undefined, tooShort: boolean): ChartPlan | undefined {
 	const label = table.columns[guess?.label ?? table.label?.index ?? -1];
 	const { rows } = table;
 	// A label of numbers names rows only where it leads the table (`1 MiB (Windows default)`), not as a
 	// column of figures (`9.0s`, `up to 32.9s`) picked to name them.
-	if (label?.role !== "label" || (label.index > 0 && rows.some(row => isNumber(label.cells[row])))) return undefined;
+	if (
+		label?.role !== "label" ||
+		NARRATIVE_NAME.test(label.header) ||
+		(label.index > 0 && rows.some(row => isNumber(label.cells[row])))
+	)
+		return undefined;
 	const plain = (cell: Cell | undefined, dim: Dimension | undefined): cell is NumberCell =>
 		isNumber(cell) && cell.dim === dim && cell.value > 0 && cell.upper === undefined && cell.to === undefined;
 	const measures = table.measures.filter(column => column !== label && !DELTA.test(column.header));
@@ -4387,29 +5004,33 @@ function statShape(table: TableAnalysis, guess: ChartPlan | undefined): ChartPla
 			(SWITCH.test(first) && SWITCH.test(second)) ||
 			RIVALS.test(label.header);
 		const metrics = measures.filter(column => rows.every(row => plain(column.cells[row], column.dim)));
-		if (!conditions || metrics.length === 0 || metrics.length > MAX_STATS || metrics.length < measures.length)
-			return undefined;
-		const plan: ChartPlan = {
-			kind: "stat",
-			label: label.index,
-			qualifiers: [],
-			series: metrics.map(column => column.index),
-			transpose: false,
-		};
-		const spec = buildChart(table, plan);
-		return spec && statStory(spec.series) ? plan : undefined;
+		if (conditions && metrics.length > 0 && metrics.length <= MAX_STATS && metrics.length === measures.length) {
+			const plan: ChartPlan = {
+				kind: "stat",
+				label: label.index,
+				qualifiers: [],
+				series: metrics.map(column => column.index),
+				transpose: false,
+			};
+			const spec = buildChart(table, plan);
+			if (spec && statStory(spec.series)) return plan;
+		}
 	}
-	if (rows.length < 2 || rows.length > 3 || measures.length !== 2) return undefined;
+	// Two complete metrics can rescue an otherwise too-short single series of factors.
+	if (rows.length < 2 || rows.length > 3 || (rows.length === 2 && !tooShort) || measures.length !== 2)
+		return undefined;
 	const [before, after] = measures;
 	if (!before || !after || !isTransition(before.header, after.header)) return undefined;
 	// Settings change rather than measure; buckets of one population (`Severity | Open | Fixed`) split it.
 	if (BUCKET_HEADER.test(label.header) || rows.some(row => IDENTIFIER.test(label.cells[row]!.text.trim())))
 		return undefined;
-	const dims = rows.map(row => {
-		const cell = before.cells[row];
-		return isNumber(cell) ? cell.dim : undefined;
-	});
-	if (!rows.every((row, at) => dims[at] && plain(before.cells[row], dims[at]) && plain(after.cells[row], dims[at])))
+	if (
+		!rows.every(row => {
+			const first = before.cells[row];
+			const second = after.cells[row];
+			return isNumber(first) && plain(first, first.dim) && plain(second, first.dim) && sameChartUnit(first, second);
+		})
+	)
 		return undefined;
 	const plan: ChartPlan = {
 		kind: "stat",
@@ -5081,23 +5702,43 @@ function columnValues(column: TableColumn, rows: readonly number[]): number[] {
 	return values;
 }
 
-/** A column as a series: its cells of the column's dimension, other cells as gaps (status words kept as notes). */
-function columnSeries(column: TableColumn, rows: readonly number[], name: string): ChartSeries {
+/** Rates and money are not converted to base units (`TF/s` vs `TB/s`, EUR vs USD). */
+function sameChartUnit(a: NumberCell, b: Pick<TableColumn, "dim" | "unit">): boolean {
+	return a.dim === b.dim && ((a.dim !== "rate" && a.dim !== "currency") || a.unit === b.unit);
+}
+
+/** Whether a cell fits the dominant dimension, and the same unit where the comparison needs it. */
+function columnCellFits(cell: Cell | undefined, column: TableColumn, matchUnits: boolean): cell is NumberCell {
+	return isNumber(cell) && (matchUnits ? sameChartUnit(cell, column) : cell.dim === column.dim);
+}
+
+/** A column as a series: its cells of the chosen unit, other cells as gaps (unplotted scatter values kept as notes). */
+function columnSeries(
+	column: TableColumn,
+	rows: readonly number[],
+	name: string,
+	written = false,
+	matchUnits = false,
+): ChartSeries {
 	const points: (ChartPoint | null)[] = [];
 	const notes: (string | undefined)[] = [];
 	for (const row of rows) {
 		const cell = column.cells[row]!;
-		const fits = isNumber(cell) && cell.dim === column.dim;
+		const fits = columnCellFits(cell, column, matchUnits);
 		// A lone `5× → 2×` among plain values is where the row stands now: its end, not its start.
 		const moved = fits && cell.to !== undefined && column.arrowShare < 0.6;
 		points.push(
 			moved
-				? { value: cell.to!, text: `${cell.figure} → ${cell.toFigure}`, emphasis: cell.emphasis }
+				? {
+						value: cell.to!,
+						text: written ? cell.text : `${cell.figure} → ${cell.toFigure}`,
+						emphasis: cell.emphasis,
+					}
 				: fits
-					? point(cell)
+					? point(cell, written)
 					: null,
 		);
-		notes.push(!fits && cell.kind !== "missing" && !isNumber(cell) ? cell.text : undefined);
+		notes.push(!fits && cell.kind !== "missing" && (matchUnits || !isNumber(cell)) ? cell.text : undefined);
 	}
 	return { name, dim: column.dim ?? "count", unit: column.unit, points, notes };
 }
@@ -5120,8 +5761,14 @@ function rowSeries(name: string, columns: readonly TableColumn[], row: number): 
 }
 
 /** A numeric cell as a plotted point labelled with its written figure. */
-function point(cell: NumberCell): ChartPoint {
-	return { value: cell.value, text: cell.figure, emphasis: cell.emphasis, upper: cell.upper, error: cell.error };
+function point(cell: NumberCell, written = false): ChartPoint {
+	return {
+		value: cell.value,
+		text: written ? cell.text : cell.figure,
+		emphasis: cell.emphasis,
+		upper: cell.upper,
+		error: cell.error,
+	};
 }
 
 /** `Total: 2,964 · 2,310` for each summary row, over the plotted columns. */

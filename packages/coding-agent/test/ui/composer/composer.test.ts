@@ -2,8 +2,8 @@
  * Composer behaviour beyond the corpus: submission (atoms expanded, the
  * submit transform), extension hooks, the shape registry, undo and Vim.
  */
-import { describe, expect, test } from "bun:test";
-import { createRoot, signal } from "@oh-my-pi/pi-tui";
+import { describe, expect, test, vi } from "bun:test";
+import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -15,10 +15,10 @@ import {
 	type AutocompleteProvider,
 	Composer,
 	type ComposerOptions,
-	chipLabel,
 	composerShape,
 	registerComposerShape,
 } from "../../../src/ui/composer";
+import { formatAtomChip } from "../../../src/atoms";
 import { composerShapePreviewRows } from "../../../src/ui/styles/overlays/composer-shape-preview";
 import { typeKeys, withKeybindings } from "../../helpers/tcodingagen30-composer";
 import { fixtureProvider, sendPaste, settle } from "./harness";
@@ -37,6 +37,8 @@ const rows = (composer: Composer, width = 80) =>
 	plainRows([...paintNode(corpusEnvironment("dark"), composer.node, width).rows]);
 const SELECT_ALL = "\x1b[97;9u";
 const UP = "\x1b[A";
+const PASTE_LABEL = formatAtomChip({ type: "paste", n: 1, content: "" }).label;
+const IMAGE_LABEL = formatAtomChip({ type: "image", n: 1 }).label;
 const lines = (count: number, prefix = "l") => Array.from({ length: count }, (_, i) => `${prefix}${i}`).join("\n");
 
 test("submission expands pastes and chips, applies the transform (undefined keeps the draft), keeps history", () => {
@@ -44,16 +46,16 @@ test("submission expands pastes and chips, applies the transform (undefined keep
 	type("see ");
 	sendPaste(composer.node, composer.field, lines(12));
 	// The paste collapses into a text chip, staged with the space after it.
-	expect(composer.text()).toBe(`see ${chipLabel("paste", 1)} `);
+	expect(composer.text()).toBe(`see ${PASTE_LABEL} `);
 	composer.setSubmitTransform(() => undefined);
 	type("\r");
-	expect(composer.text()).toBe(`see ${chipLabel("paste", 1)} `);
+	expect(composer.text()).toBe(`see ${PASTE_LABEL} `);
 	composer.setSubmitTransform(text => text.toUpperCase());
 	type("\r");
 	expect(sent).toEqual([`SEE ${lines(12, "L")} `]);
 	expect(composer.text()).toBe("");
 	type(UP);
-	expect(composer.text()).toBe(`see ${chipLabel("paste", 1)} `);
+	expect(composer.text()).toBe(`see ${PASTE_LABEL} `);
 });
 
 describe("editing chords", () => {
@@ -125,6 +127,40 @@ describe("raw field selection", () => {
 		type("!");
 		expect(composer.text()).toBe("draft!");
 	});
+	test("Tab leaves a selected command intact even with a completion already open", async () => {
+		const autocomplete = fixtureProvider({ commands: [{ value: "settings", label: "settings" }], files: [] });
+		const { composer, type } = make({ autocomplete });
+		type("/sett");
+		await settle();
+		expect(composer.completing()).toBe(true);
+		type(SELECT_ALL, "\t");
+		expect(composer.text()).toBe("/sett");
+	});
+	test("hides the alternate prediction hint while Tab cannot open the list", () => {
+		const { composer, type } = make({ text: "test" });
+		composer.setPredictions({ choices: () => ["test", "try again"], shown() {}, accepted() {} });
+		expect(rows(composer).join("")).toContain("1 more");
+		type(SELECT_ALL, "\t");
+		expect(rows(composer).join("")).not.toContain("1 more");
+		expect(composer.completing()).toBe(false);
+		type("\x1b[C");
+		expect(rows(composer).join("")).toContain("1 more");
+	});
+	test("Tab preserves selected text and Right collapses the selection before a ghost can complete it", () => {
+		const { composer, type } = make({ text: "test" });
+		composer.setPredictions({ choices: () => ["testing now"], shown() {}, accepted() {} });
+		composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "ing", wordCompletionFeedback() {} });
+
+		type(SELECT_ALL, "\t");
+		expect(composer.text()).toBe("test");
+		expect(rows(composer).join("")).not.toContain("ing");
+		composer.setPredictions(undefined);
+		type("\t", "\x1b[C");
+		expect(composer.text()).toBe("test");
+		expect(rows(composer).join("")).toContain("ing");
+		type("\t");
+		expect(composer.text()).toBe("testing ");
+	});
 });
 
 describe("extension hooks", () => {
@@ -190,6 +226,31 @@ test("undo: typing is one step per word and its blanks; ctrl+- undoes it", () =>
 	expect(composer.text()).toBe("one ");
 	type("\x1f");
 	expect(composer.text()).toBe("");
+});
+
+test.each(["\x1e", "\x1b[54:94;6u"])("redo: %j restores an undone edit until a new edit replaces it", redo => {
+	const { composer, type } = make({ text: "ac" });
+	type("\x1b[D", "b", "\x1f", "\x1b[D", redo);
+	expect([composer.text(), composer.cursor()]).toEqual(["abc", 1]);
+	type("\x1f", "x", redo);
+	expect([composer.text(), composer.cursor()]).toEqual(["axc", 2]);
+});
+
+test("redo: keeps the caret within the draft after redoing a deletion", () => {
+	const { composer, type } = make({ text: "abc" });
+	type("\x7f", "\x1f", "\x1e");
+	expect([composer.text(), composer.cursor()]).toEqual(["ab", 2]);
+});
+
+test("undo and redo keep live dictation out of history", () => {
+	const { composer, type } = make();
+	type("one two", "\x1f");
+	composer.setVolatileText("preview");
+	type("\x1e", "\x1f");
+	expect(composer.text()).toBe("one preview");
+	composer.clearVolatileText();
+	type("\x1e");
+	expect(composer.text()).toBe("one two");
 });
 
 describe("the space a Tab word accept adds", () => {
@@ -269,7 +330,7 @@ describe("history recall with attachments", () => {
 	const IMAGE = { type: "image", data: "aGk=", mimeType: "image/png" } as const;
 	const withImage = (link?: string) => {
 		const made = make();
-		made.composer.insertAtom("[Image #1]", "[Image #1]", { kind: "image", image: IMAGE, link });
+		made.composer.attachImage(IMAGE, { link });
 		return made;
 	};
 
@@ -310,10 +371,10 @@ describe("history recall with attachments", () => {
 		expect(composer.text()).toBe("");
 		expect(composer.pendingImages).toHaveLength(0);
 		type(UP);
-		expect(composer.text()).toStartWith("[Image #1] ");
+		expect(composer.text()).toStartWith(`${IMAGE_LABEL} `);
 		expect(composer.pendingImages).toEqual([IMAGE]);
 		expect(composer.pendingImageLinks).toEqual(["/tmp/shot.png"]);
-		expect(composer.chips().map(chip => chip.kind)).toEqual(["image", "paste", "paste"]);
+		expect(composer.chips().map(chip => chip.data.type)).toEqual(["image", "paste", "paste"]);
 		type("\r");
 		expect(sent[1]).toBe(sent[0]);
 		expect(sent[1]).toContain("attached text");
@@ -326,7 +387,7 @@ describe("history recall with attachments", () => {
 		composer.clearDraft();
 		expect(composer.pendingImages).toHaveLength(0);
 		type(UP);
-		expect(composer.text()).toBe("[Image #1] look");
+		expect(composer.text()).toBe(`${IMAGE_LABEL} look`);
 		expect(composer.pendingImages).toEqual([IMAGE]);
 		expect(composer.chips()).toHaveLength(1);
 		type("\x1b[B");
@@ -535,10 +596,13 @@ describe("btw mode chip", () => {
 		const { line, chip, field } = modeLine(composer);
 		expect(chip?.props()).toMatchObject({
 			role: "omp.composer.mode",
+			tone: "accent",
 			title: "Asking the side question · back to the chat  esc",
 			actions: { click: "interrupt" },
 		});
-		expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "accent", t: "btw" }] });
+		expect(chip?.children()).toHaveLength(1);
+		expect(chip?.children()[0]?.kind).toBe("icon");
+		expect(chip?.children()[0]?.props()).toMatchObject({ name: "question" });
 		expect(field?.kind).toBe("editor");
 		composer.setState({});
 		expect(composer.node.props()).toMatchObject({ role: "omp.editor" });
@@ -551,9 +615,72 @@ describe("btw mode chip", () => {
 		expect(composer.node.props()).toMatchObject({ role: "omp.editor.btw-ask" });
 		const { chip, field } = modeLine(composer);
 		expect(chip?.props()).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "btwMode", t: "btw" }] });
+		expect(chip?.children()).toHaveLength(1);
+		expect(chip?.children()[0]?.kind).toBe("icon");
+		expect(chip?.children()[0]?.props()).toMatchObject({ name: "question" });
 		expect(field?.props()).toMatchObject({ decor: [{ from: 0, to: 2, s: "hide" }] });
 		expect(field?.props()).not.toHaveProperty("lang", expect.anything());
+	});
+
+	test("natively the line start is after the hidden `?`, and ⌫ there deletes it whole, the chip with it", () => {
+		const HOME = "\x01";
+		const BACKSPACE = "\x7f";
+		setNativeRenderingForTest(true);
+		try {
+			for (const [text, rest] of [
+				["?do we need it", "do we need it"],
+				["  ? what is this", "what is this"],
+			]) {
+				const { composer, type } = make({ text });
+				composer.setState({ shell: { kind: "btw", excluded: false } });
+				type(HOME);
+				expect(composer.cursor()).toBe(text.length - rest.length);
+				type(BACKSPACE);
+				expect(composer.text()).toBe(rest);
+				expect(composer.cursor()).toBe(0);
+			}
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+		// In the terminal the `?` shows: the caret goes before it and nothing is before the caret.
+		const { composer, type } = make({ text: "?do" });
+		composer.setState({ shell: { kind: "btw", excluded: false } });
+		type(HOME, BACKSPACE);
+		expect(composer.text()).toBe("?do");
+		expect(composer.cursor()).toBe(0);
+	});
+});
+
+describe("pending compaction", () => {
+	const BACKSPACE = "\x7f";
+	const HOME = "\x01";
+
+	test("Backspace at offset 0 cancels the queued compaction, while Backspace inside text edits normally", () => {
+		const cancelled: string[] = [];
+		const { composer, type } = make({ text: "hi" });
+		composer.addActionHandler(act => {
+			if (act !== "compaction.cancel") return false;
+			cancelled.push(act);
+			composer.setState({});
+			return true;
+		});
+		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
+
+		// Caret at end: Backspace deletes draft text, keeping the compaction.
+		type(BACKSPACE);
+		expect(composer.text()).toBe("h");
+		expect(cancelled).toEqual([]);
+
+		// Move to start: Backspace cancels the compaction without deleting `h`.
+		type(HOME, BACKSPACE);
+		expect(cancelled).toEqual(["compaction.cancel"]);
+		expect(composer.text()).toBe("h");
+
+		// On an empty draft, a single Backspace dismisses it too.
+		composer.setText("");
+		composer.setState({ pendingCompaction: { method: "shake", targetTokens: 80_000 } });
+		type(BACKSPACE);
+		expect(cancelled).toEqual(["compaction.cancel", "compaction.cancel"]);
 	});
 });
 
@@ -580,5 +707,111 @@ describe("IME-safe cursor layout", () => {
 		expect(last).toStartWith("╰─");
 		expect(last).toContain("hi");
 		expect(last).not.toBe(BOX_BOTTOM);
+	});
+});
+
+describe("push-to-talk mic glyph", () => {
+	const MIC = "M";
+	const last = (composer: Composer) => rows(composer, 20).at(-1) ?? "";
+
+	test("takes the caret's cell at the end of the draft when the hardware cursor marks the caret", () => {
+		const { composer } = make({ text: "hi", caret: "terminal" });
+		expect(last(composer)).not.toContain(MIC);
+		composer.setCaretGlyph(MIC);
+		expect(last(composer)).toContain(`hi${MIC}`);
+		composer.setCaretGlyph(undefined);
+		expect(last(composer)).not.toContain(MIC);
+	});
+
+	test("takes the caret's cell in Vim normal mode, where the end-of-line caret is a block", () => {
+		const { composer, type } = make({ vim: true });
+		type("\x1b");
+		expect(last(composer)).not.toContain(MIC);
+		composer.setCaretGlyph(MIC);
+		expect(last(composer)).toContain(MIC);
+	});
+
+	test("hides the hardware cursor while it shows and brings it back after", () => {
+		const { composer } = make({ text: "hi", caret: "terminal" });
+		const env = corpusEnvironment("dark");
+		env.setFocus(composer.field);
+		const cursor = () => paintNode(env, composer.node, 20).cursor;
+		expect(cursor()).toBeDefined();
+		composer.setCaretGlyph(MIC);
+		expect(cursor()).toBeUndefined();
+		composer.setCaretGlyph(undefined);
+		expect(cursor()).toBeDefined();
+	});
+});
+
+describe("push-to-talk where Tern reports holds", () => {
+	function hosted(options: ComposerOptions = {}, keys: readonly string[] = ["space"]) {
+		const made = make(options);
+		const feature = signal(true);
+		const enabled = signal(true);
+		const events: string[] = [];
+		made.composer.setSpaceHold(keys, {
+			enabled: () => enabled(),
+			hosted: () => feature(),
+			onStart: () => events.push("start"),
+			onEnd: () => events.push("end"),
+		});
+		const hold = (on: boolean, key = "space") =>
+			made.composer.field.handlers.onHold?.({ type: "hold", key: "input", held: key, on });
+		const listed = () => (made.composer.field.props() as { hold?: readonly string[] }).hold;
+		return { ...made, feature, enabled, events, hold, listed };
+	}
+
+	test("a held Space takes back the space its press typed and starts; its end stops", () => {
+		const { composer, type, events, hold } = hosted({ text: "hi" });
+		type(" ");
+		expect(composer.text()).toBe("hi ");
+		hold(true);
+		expect(composer.text()).toBe("hi");
+		expect(events).toEqual(["start"]);
+		hold(false);
+		hold(false);
+		expect(events).toEqual(["start", "end"]);
+	});
+
+	test("a hold keeps the space when the draft changed after it was typed", () => {
+		const { composer, type, events, hold } = hosted({ text: "hi" });
+		type(" ", "x");
+		hold(true);
+		expect(composer.text()).toBe("hi x");
+		expect(events).toEqual(["start"]);
+	});
+
+	test("Space presses at auto-repeat cadence keep typing and start nothing; without the feature the cadence does", () => {
+		const now = vi.spyOn(performance, "now").mockReturnValue(1000);
+		const { composer, type, events, feature } = hosted();
+		try {
+			type(" ", " ", " ", " ");
+			expect(composer.text()).toBe("    ");
+			expect(events).toEqual([]);
+			feature.set(false);
+			type(" ", " ", " ", " ");
+			expect(composer.text()).toBe("    ");
+			expect(events).toEqual(["start"]);
+		} finally {
+			composer.setSpaceHold([], undefined);
+			now.mockRestore();
+		}
+	});
+
+	test("the field lists the keys, in Tern's names, exactly while push-to-talk applies", () => {
+		const { type, feature, enabled, listed } = hosted({ vim: true }, ["space", "ctrl+super+pageUp"]);
+		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
+		type("\x1b");
+		expect(listed()).toBeUndefined();
+		type("i");
+		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
+		enabled.set(false);
+		expect(listed()).toBeUndefined();
+		enabled.set(true);
+		feature.set(false);
+		expect(listed()).toBeUndefined();
+		const off = hosted({}, []);
+		expect(off.listed()).toBeUndefined();
 	});
 });

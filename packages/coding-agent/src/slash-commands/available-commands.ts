@@ -6,6 +6,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { getSkillSlashCommandName, type Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
+import { compactInputHint } from "./builtin-lifecycle";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
 
 export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
@@ -28,6 +29,8 @@ export interface AvailableCommandsSession {
 	readonly effectiveExtensionRoots?: EffectiveExtensionRoots;
 	setSlashCommands(slashCommands: FileSlashCommand[]): void;
 	sessionManager: { getCwd(): string };
+	/** Whether Spotlight may serve the session; `/compact` advertises its `spotlight` mode only then. */
+	isSpotlightCompactionAvailable(): boolean;
 }
 
 export async function buildAvailableSlashCommands(
@@ -45,13 +48,19 @@ export async function buildAvailableSlashCommands(
 
 	for (const command of BUILTIN_SLASH_COMMANDS_INTERNAL) {
 		if (!command.handle) continue;
-		const hint = command.acpInputHint ?? command.inlineHint;
+		let { subcommands } = command;
+		let hint = command.acpInputHint ?? command.inlineHint;
+		// As in its TUI completions, `/compact` names `spotlight` only where Spotlight may serve the session.
+		if (command.name === "compact" && subcommands && !session.isSpotlightCompactionAvailable()) {
+			subcommands = subcommands.filter(mode => mode.name !== "spotlight");
+			hint = compactInputHint(subcommands);
+		}
 		appendCommand({
 			name: command.name,
 			aliases: command.aliases,
 			description: command.acpDescription ?? command.description,
 			input: hint ? { hint } : undefined,
-			subcommands: command.subcommands,
+			subcommands: subcommands?.map(({ name, description, usage }) => ({ name, description, usage })),
 			source: "builtin",
 		});
 		// ACP dispatch resolves builtin aliases before `session.prompt()` sees the

@@ -26,15 +26,6 @@ class Bits extends RarBits {
 		super(bytes, 16, 0xff, "RAR5");
 	}
 
-	peek15(): number {
-		const pos = this.pos;
-		const bit = this.bit;
-		const value = this.read(15);
-		this.pos = pos;
-		this.bit = bit;
-		return value;
-	}
-
 	byte(): number {
 		if (this.bit !== 0) fail("unaligned compressed data");
 		if (this.pos >= this.end) fail("truncated compressed data");

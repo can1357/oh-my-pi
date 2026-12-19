@@ -189,6 +189,11 @@ describe("derived thinking metadata", () => {
 			completions("qwen3.8-27b", "vllm", VLLM, { thinking: th("effort", "minimal low medium high") }),
 			th("effort", "minimal low medium high", { requiresEffort: true }),
 		],
+		// Qwen4 template: low/high/xhigh, and `medium` raises (#22030).
+		...(["llama.cpp", "lm-studio", "vllm"] satisfies Provider[]).map((provider): Row => [
+			completions("Qwen4-35B-A3B-Q4_K_M.gguf", provider, VLLM),
+			th("effort", "low high xhigh", { requiresEffort: true }),
+		]),
 	];
 	for (const [model, expected] of rows) it(label(model), () => expect(model.thinking).toEqual(expected));
 });
@@ -457,13 +462,13 @@ describe("thinking-related compat", () => {
 			}),
 			{ thinkingFormat: "chat-template", reasoningDisableMode: "chat-template-thinking-false" },
 		],
-		// Qwen 3.8 template ladder: local llama.cpp/vLLM only; vLLM reads only chat_template_kwargs.
+		// Qwen 3.8 template ladder: local llama.cpp/vLLM only; vLLM keeps its engine chat-template dialect.
 		[qwenLlamaCpp, { qwenTemplateReasoningEffort: true }],
 		[
 			completions("qwen3.8-27b", "vllm", VLLM),
 			{
-				thinkingFormat: "qwen-chat-template",
-				reasoningDisableMode: "qwen-template-false",
+				thinkingFormat: "chat-template",
+				reasoningDisableMode: "chat-template-thinking-false",
 				qwenTemplateReasoningEffort: true,
 			},
 		],
@@ -483,9 +488,16 @@ describe("thinking-related compat", () => {
 
 describe("Gemini 4", () => {
 	it("drives every line with its thinkingLevel ladder on direct Google transports, whatever discovery says", () => {
-		// Google documents LOW/MEDIUM/HIGH: thinkingBudget and THINKING_LEVEL_MINIMAL both 400.
-		for (const id of ["gemini-4-argon", "gemini-4-argon-cyber-permissive", "gemini-4-hydrogen"]) {
-			const ladder = id === "gemini-4-hydrogen" ? "low medium high xhigh" : "low medium high";
+		// Google documents LOW/MEDIUM/HIGH for Argon/Carbon, xhigh for Hydrogen, and minimal..xhigh for Helium.
+		const expectedLadders = {
+			"gemini-4-argon": "low medium high",
+			"gemini-4-argon-cyber-permissive": "low medium high",
+			"gemini-4-hydrogen": "low medium high xhigh",
+			"gemini-helium": MIN_TO_XHIGH,
+			"gemini-4-helium": MIN_TO_XHIGH,
+		} as const;
+		for (const id in expectedLadders) {
+			const ladder = expectedLadders[id as keyof typeof expectedLadders];
 			for (const [provider, api] of [
 				["google-vertex", "google-vertex"],
 				["google", "google-generative-ai"],
@@ -563,6 +575,15 @@ describe("model thinking runtime helpers", () => {
 		["climbs down past a missing tier", oxAlpha, Effort.Medium, Effort.Low],
 		["climbs down from xhigh on a gapped ladder", oxAlpha, Effort.XHigh, Effort.High],
 		["clamps max onto xhigh", bedrock("xai.grok-4.6"), Effort.Max, Effort.XHigh],
+		["never ranks persistent above max", gateway("low high max", {}), Effort.Persistent, undefined],
+		[
+			"uses the declared default when persistent is unavailable",
+			completions("example", "example", VLLM, {
+				thinking: th("effort", "low high max", { defaultLevel: Effort.High }),
+			}),
+			Effort.Persistent,
+			Effort.High,
+		],
 		["clamps from explicit metadata instead of the id", customReasoner, Effort.Minimal, Effort.Medium],
 		// Qwen 3.8: xhigh is a deliberate opt-in, so high floors to medium.
 		["keeps xhigh opt-in on the Qwen 3.8 ladder", qwenLlamaCpp, Effort.High, Effort.Medium],
@@ -603,6 +624,14 @@ describe("model thinking runtime helpers", () => {
 		it(`clampThinkingLevelForModel ${name}`, () =>
 			expect(clampThinkingLevelForModel(model, requested)).toBe(expected));
 	}
+
+	it("does not copy Codex persistent mode to another Responses provider", () => {
+		const model = mk("gpt-6.3-astra", "openai-responses", "openai", {
+			thinking: th("effort", "low high persistent", { effortMap: { persistent: "disabled" } }),
+		});
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
+		expect(model.thinking?.effortMap).toBeUndefined();
+	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {
 		const codexMini = mk("gpt-5.1-codex-mini", "openai-codex-responses", "openai-codex");

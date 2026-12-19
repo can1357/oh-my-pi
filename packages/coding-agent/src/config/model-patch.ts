@@ -1,11 +1,13 @@
 import type { Api, Model, ModelSpec, RemoteCompactionConfig, ThinkingConfig } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isVertexExpressOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { isRosterManagedModel, providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import { STENCIL_PROVIDER, stencilModelBaseUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createConfigHeaderResolver } from "./resolve-config-value";
 import { SPECIAL_MODEL_MANAGER_PROVIDER_IDS } from "./model-provider-discovery";
@@ -41,15 +43,18 @@ export interface ProviderOverride {
  * (#2555). An unscoped override names the OpenRouter `/api/v1` chat root, so
  * Decisions models move to its `/api/alpha` sibling on the same host.
  */
-export function resolveProviderBaseUrl<TApi extends Api, TUrl extends string | undefined = string | undefined>(
-	modelApi: TApi,
+export function resolveProviderBaseUrl<TUrl extends string | undefined>(
+	model: Pick<Model, "provider" | "api">,
 	modelBaseUrl: TUrl,
 	override: Pick<ProviderOverride, "baseUrl" | "baseUrlApis" | "transport"> | undefined,
 ): string | TUrl {
 	if (override?.baseUrl === undefined) return modelBaseUrl;
 	if (override.transport === "pi-native") return override.baseUrl;
-	if (override.baseUrlApis !== undefined && !override.baseUrlApis.includes(modelApi)) return modelBaseUrl;
-	if (override.baseUrlApis === undefined && modelApi === "openrouter-decisions") {
+	if (override.baseUrlApis !== undefined && !override.baseUrlApis.includes(model.api)) return modelBaseUrl;
+	if (override.baseUrlApis === undefined && model.provider === STENCIL_PROVIDER) {
+		return stencilModelBaseUrl(model.api, override.baseUrl);
+	}
+	if (override.baseUrlApis === undefined && model.api === "openrouter-decisions") {
 		return openrouterDecisionsBaseUrl(override.baseUrl);
 	}
 	return override.baseUrl;
@@ -97,7 +102,7 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	if (!existing && !providerOverride) return model;
 	const spec = toModelSpec(model);
 	const baseUrl = existing ? (model.baseUrl ?? existing.baseUrl) : model.baseUrl;
-	spec.baseUrl = resolveProviderBaseUrl(model.api, baseUrl, providerOverride);
+	spec.baseUrl = resolveProviderBaseUrl(model, baseUrl, providerOverride);
 	spec.headers = undefined;
 	spec.resolveHeaders = createConfigHeaderResolver(
 		[existing?.resolveHeaders ?? existing?.headers, model.resolveHeaders ?? model.headers, providerOverride?.headers],
@@ -143,14 +148,14 @@ export function providersWithAuthoritativeProjectCatalog(models: readonly Model<
 	return providers;
 }
 
-/** Removes a registry layer's provider models, optionally limited to one catalog kind. */
+/** Remove a provider layer entirely or just the rows its authoritative roster replaces. */
 export function dropProviderModels(
 	models: readonly Model<Api>[],
 	providers: ReadonlySet<string>,
-	options?: { kind?: ModelKind },
+	scope: "all" | "roster" = "all",
 ): Model<Api>[] {
 	return models.filter(
-		model => !providers.has(model.provider) || (options?.kind !== undefined && modelKind(model) !== options.kind),
+		model => !providers.has(model.provider) || (scope === "roster" && !isRosterManagedModel(model)),
 	);
 }
 
@@ -203,6 +208,18 @@ export function mergeCompat<TBase extends object | undefined, TOverride extends 
 			isRecord(baseValue) && isRecord(overrideValue) ? mergeCompat(baseValue, overrideValue) : overrideValue;
 	}
 	return merged as TBase & TOverride;
+}
+
+/**
+ * Sparse compat for a config-authored patch. An authored `maxTokens` states the
+ * endpoint's real output ceiling, so OpenAI-family requests clamp to it instead
+ * of the conservative 64k default that guards unreliable catalog limits
+ * (`resolveOpenAIOutputTokenParam`). Explicit `compat` keys still win. Used by
+ * `models.yml` custom models, `modelOverrides`, and extension-registered models.
+ */
+export function authoredPatchCompat(patch: Pick<ModelPatch, "maxTokens" | "compat">): ModelPatch["compat"] {
+	if (patch.maxTokens === undefined) return patch.compat;
+	return mergeCompat({ clampOutputToModelMax: true }, patch.compat);
 }
 
 export function mergeRemoteCompactionConfig<TApi extends Api>(
@@ -343,7 +360,13 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		}
 	}
 	const built = buildModel({ ...toModelSpec(result), compat } as ModelSpec<Api>);
-	if (patch.thinking !== undefined && built.thinking !== undefined) {
+	// A patch offering persistent must keep the catalog's result: it supplies
+	// the Codex wire mapping and removes the mode on unsupported transports.
+	if (
+		patch.thinking !== undefined &&
+		built.thinking !== undefined &&
+		!patch.thinking.efforts.includes(Effort.Persistent)
+	) {
 		// Config-authored capability metadata owns the explicit surface; build
 		// first so non-reasoning and wire-disabled models still suppress it.
 		// Prefix binding is a lineage safety invariant, not surface: keep the
@@ -396,5 +419,9 @@ function overrideKind(model: Model<Api>, override: ModelOverride): ModelKind | u
 }
 
 export function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<Api> {
-	return applyModelPatch(model, { ...(override as ModelPatch), kind: overrideKind(model, override) }, "merge");
+	return applyModelPatch(
+		model,
+		{ ...(override as ModelPatch), kind: overrideKind(model, override), compat: authoredPatchCompat(override) },
+		"merge",
+	);
 }

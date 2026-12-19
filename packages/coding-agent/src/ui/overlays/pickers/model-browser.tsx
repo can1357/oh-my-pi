@@ -13,6 +13,7 @@
  * (`styles/pickers/model-browser`).
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { For, type JSXNode } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
@@ -21,7 +22,6 @@ import {
 	heldRoles,
 	isFreeModel,
 	type ModelBrowserItem,
-	nextCreditRateNote,
 	previewPrice,
 	type RoleAssignment,
 	roleChipLabel,
@@ -62,7 +62,7 @@ export function roleChipSpans(current: boolean, roles: readonly RoleChip[]): Tsp
 
 function itemLabel(browser: ModelBrowserState, item: ModelBrowserItem, showProvider: boolean): TspSpan[] {
 	const label: TspSpan[] = [];
-	if (showProvider) label.push({ s: "dim", t: `${item.provider}/` });
+	if (showProvider) label.push({ s: "dim", t: `${providerDisplayName(item.provider)}/` });
 	label.push(item.labelColor ? { s: item.labelColor, t: item.id } : { t: item.id });
 	if (item.selector === browser.currentSelector) label.push({ s: "success", t: ` ${glyph("status.enabled")}` });
 	return label;
@@ -208,7 +208,6 @@ export function modelPreview(
 	const model = item.model;
 	const ctx = model.contextWindow ?? 0;
 	const out = model.maxTokens ?? 0;
-	const free = isFreeModel(model);
 	const warning = browser.isOverContext(item) ? (
 		<text
 			spans={[
@@ -225,9 +224,7 @@ export function modelPreview(
 		const facts: { k: TspText; v: TspText }[] = [];
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
 		if (out > 0) facts.push({ k: "out", v: tokenCount(out) });
-		facts.push({ k: "price", v: free ? "free" : formatCostDetail(model) });
-		const credits = nextCreditRateNote(model);
-		if (credits) facts.push({ k: "then", v: credits });
+		facts.push({ k: "price", v: isFreeModel(model) ? "free" : formatCostDetail(model) });
 		facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
 		const chips: JSXNode[] = [];
 		if (item.selector === current) chips.push(<badge text="current" tone="success" />);
@@ -278,7 +275,7 @@ export function modelPreview(
 		});
 	}
 	fact("Max output", out > 0 ? out.toLocaleString("en-US") : undefined);
-	fact("Price", free ? "free" : `${previewPrice(model)} per M`);
+	fact("Price", previewPrice(model));
 	fact("Speed", speed.length > 0 ? speed.join(" · ") : undefined);
 	fact("Intelligence", intelligenceOf(model) === undefined ? undefined : String(intelligenceOf(model)));
 	fact("Input", model.input.join(" · "));

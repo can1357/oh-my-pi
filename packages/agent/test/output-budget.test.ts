@@ -85,7 +85,7 @@ describe("fitOutputTokensToContextWindow", () => {
 			199_986,
 		],
 	])("%s", (_name, model, context, requested, expected) => {
-		expect(fitOutputTokensToContextWindow(model, context, requested, tokenizer)).toBe(expected);
+		expect(fitOutputTokensToContextWindow(model, context, requested, tokenizer).maxTokens).toBe(expected);
 	});
 
 	test("counts system prompt, active and retired tool definitions, not just messages", () => {
@@ -97,7 +97,7 @@ describe("fitOutputTokensToContextWindow", () => {
 			inactiveTools: [tool("r".repeat(100_000 * 4))],
 			messages: promptOf(300_000).messages,
 		};
-		const cap = fitOutputTokensToContextWindow(deepseek, context, undefined, tokenizer) ?? 0;
+		const cap = fitOutputTokensToContextWindow(deepseek, context, undefined, tokenizer).maxTokens ?? 0;
 		expect(cap).toBeLessThanOrEqual(1_000_000 - 700_000);
 	});
 
@@ -105,10 +105,14 @@ describe("fitOutputTokensToContextWindow", () => {
 		// The transport omits OpenRouter catalog defaults so upstreams self-cap;
 		// a fitted default would become an explicit, upstream-filtering cap.
 		const openrouter = { ...deepseek, compat: { isOpenRouterHost: true, alwaysSendMaxTokens: false } } as never;
-		expect(fitOutputTokensToContextWindow(openrouter, promptOf(800_000), undefined, tokenizer)).toBeUndefined();
-		expect(fitOutputTokensToContextWindow(openrouter, promptOf(800_000), 200_000, tokenizer)).toBe(120_000 - SLACK);
+		expect(
+			fitOutputTokensToContextWindow(openrouter, promptOf(800_000), undefined, tokenizer).maxTokens,
+		).toBeUndefined();
+		expect(fitOutputTokensToContextWindow(openrouter, promptOf(800_000), 200_000, tokenizer).maxTokens).toBe(
+			120_000 - SLACK,
+		);
 		const alwaysSends = { ...deepseek, compat: { isOpenRouterHost: true, alwaysSendMaxTokens: true } } as never;
-		expect(fitOutputTokensToContextWindow(alwaysSends, promptOf(800_000), undefined, tokenizer)).toBe(
+		expect(fitOutputTokensToContextWindow(alwaysSends, promptOf(800_000), undefined, tokenizer).maxTokens).toBe(
 			120_000 - SLACK,
 		);
 	});
@@ -117,8 +121,31 @@ describe("fitOutputTokensToContextWindow", () => {
 		// Local counting of the reported prefix would read 900k and floor the cap
 		// (the Opus 1024-token `length` loop); the provider measured it at 500k.
 		const context: Context = { messages: [userOf(900_000, 1), reported(500_000, 2), userOf(200_000, 3)] };
-		expect(fitOutputTokensToContextWindow(deepseek, context, undefined, tokenizer)).toBe(
+		expect(fitOutputTokensToContextWindow(deepseek, context, undefined, tokenizer).maxTokens).toBe(
 			1_000_000 - (500_000 + 220_000) - SLACK,
+		);
+	});
+
+	test("counts the whole prompt when the last report bills tokens but measured no context", () => {
+		// An Antigravity CLI step parked before agy reported context occupancy still carries a
+		// cancelled prompt's billed totals; its explicit zero occupancy must not anchor the 950k prefix.
+		const billed = reported(4_349, 2);
+		const parked: AssistantMessage = {
+			...billed,
+			stopReason: "toolUse",
+			usage: { ...billed.usage, contextTokens: 0 },
+		};
+		const result: Message = {
+			role: "toolResult",
+			toolCallId: "t1",
+			toolName: "read",
+			content: [{ type: "text", text: "A" }],
+			isError: false,
+			timestamp: 3,
+		};
+		const context: Context = { messages: [userOf(950_000, 1), parked, result] };
+		expect(fitOutputTokensToContextWindow(deepseek, context, undefined, tokenizer).maxTokens).toBe(
+			MIN_FITTED_OUTPUT_TOKENS,
 		);
 	});
 
@@ -129,14 +156,14 @@ describe("fitOutputTokensToContextWindow", () => {
 		for (const historyRewriteAt of [10, 4]) {
 			const summary: Message = { role: "user", content: "summary", historyRewriteAt, timestamp: 10 };
 			const stale: Context = { messages: [summary, reported(950_000, 5), userOf(1_000, 11)] };
-			expect(fitOutputTokensToContextWindow(deepseek, stale, undefined, tokenizer)).toBeUndefined();
+			expect(fitOutputTokensToContextWindow(deepseek, stale, undefined, tokenizer).maxTokens).toBeUndefined();
 		}
 
 		const summary: Message = { role: "user", content: "summary", historyRewriteAt: 4, timestamp: 10 };
 		const fresh: Context = {
 			messages: [summary, reported(950_000, 5), userOf(1_000, 11), reported(700_000, 12), userOf(1_000, 13)],
 		};
-		expect(fitOutputTokensToContextWindow(deepseek, fresh, undefined, tokenizer)).toBe(
+		expect(fitOutputTokensToContextWindow(deepseek, fresh, undefined, tokenizer).maxTokens).toBe(
 			1_000_000 - (700_000 + 1_100) - SLACK,
 		);
 	});
@@ -146,10 +173,10 @@ describe("fitOutputTokensToContextWindow", () => {
 		// `model_context_window_exceeded` instead of a 400, so fitting only
 		// takes output room away; older Claude still 400s and is fitted.
 		const opus = getBundledModel("anthropic", "claude-opus-5-5");
-		expect(fitOutputTokensToContextWindow(opus, promptOf(990_000), undefined, tokenizer)).toBeUndefined();
+		expect(fitOutputTokensToContextWindow(opus, promptOf(990_000), undefined, tokenizer).maxTokens).toBeUndefined();
 		// Same model on an unverified host keeps the fit.
 		const bedrockOpus = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
-		expect(fitOutputTokensToContextWindow(bedrockOpus, promptOf(990_000), undefined, tokenizer)).toBe(
+		expect(fitOutputTokensToContextWindow(bedrockOpus, promptOf(990_000), undefined, tokenizer).maxTokens).toBe(
 			MIN_FITTED_OUTPUT_TOKENS,
 		);
 		// Anthropic no longer serves Opus 4.1, so the catalog omits it; keep the
@@ -167,7 +194,7 @@ describe("fitOutputTokensToContextWindow", () => {
 			contextWindow: 200_000,
 			maxTokens: 32_000,
 		});
-		expect(fitOutputTokensToContextWindow(opus41, promptOf(199_000), undefined, tokenizer)).toBe(
+		expect(fitOutputTokensToContextWindow(opus41, promptOf(199_000), undefined, tokenizer).maxTokens).toBe(
 			MIN_FITTED_OUTPUT_TOKENS,
 		);
 	});
@@ -209,7 +236,7 @@ describe("fitOutputTokensToContextWindow", () => {
 		});
 		// The summary, the kept turn at its output size, and the tail.
 		const prompt = 2 + 12_000 + 4_000;
-		expect(fitOutputTokensToContextWindow(model, { messages }, 32_000, new Tokenizer(model))).toBe(
+		expect(fitOutputTokensToContextWindow(model, { messages }, 32_000, new Tokenizer(model)).maxTokens).toBe(
 			40_000 - (prompt + Math.ceil(prompt / 10) + 3 * MESSAGE_FRAMING_TOKENS) - OUTPUT_FIT_HEADWAY_TOKENS,
 		);
 	});
@@ -222,7 +249,7 @@ describe("fitOutputTokensToContextWindow", () => {
 		const results: Message[] = Array.from({ length: 40 }, (_, i) => userOf(10, 2 + i));
 		const context: Context = { messages: [reported(132_000, 1), ...results] };
 		const hostPrompt = 132_000 + 40 * (10 + 5);
-		const cap = fitOutputTokensToContextWindow(
+		const { maxTokens: cap } = fitOutputTokensToContextWindow(
 			{ ...deepseek, contextWindow: 262_144 },
 			context,
 			undefined,
@@ -251,9 +278,9 @@ describe("fitOutputTokensToContextWindow", () => {
 			timestamp: 5,
 		};
 		const context: Context = { messages: [turn, toolResult] };
-		expect(fitOutputTokensToContextWindow({ ...deepseek, contextWindow: 300_000 }, context, 32_000, tokenizer)).toBe(
-			32_000,
-		);
+		expect(
+			fitOutputTokensToContextWindow({ ...deepseek, contextWindow: 300_000 }, context, 32_000, tokenizer).maxTokens,
+		).toBe(32_000);
 	});
 });
 
@@ -276,5 +303,53 @@ describe("countContextOverrun", () => {
 		// still describes the 10k-token compacted prefix the provider was sent.
 		const context: Context = { messages: [userOf(1_200_000, 1), reported(10_000, 2)] };
 		expect(countContextOverrun(context, deepseek, tokenizer)).toBe(1_200_000);
+	});
+
+	test("does not refuse a prompt that only overruns when the thinking view replays its summary", () => {
+		const model = buildModel({
+			id: "optional-opaque-summary-test",
+			name: "Optional opaque summary",
+			api: "openai-completions",
+			provider: "my-host",
+			baseUrl: "https://my-server.example/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			compat: {
+				replayReasoningContent: false,
+				reasoningOpaqueReplay: false,
+				whenThinking: { reasoningOpaqueReplay: true },
+			},
+		});
+		const text = { type: "text", text: "Done." } as const;
+		const baseTurn: AssistantMessage = {
+			...createAssistantMessage([text]),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+		};
+		const summary = "Check the repository layout carefully. ".repeat(400);
+		const turn: AssistantMessage = {
+			...baseTurn,
+			content: [
+				{
+					type: "thinking",
+					thinking: summary,
+					thinkingSignature: JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state" }),
+				},
+				text,
+			],
+		};
+		const modelTokenizer = new Tokenizer(model);
+		const baseTokens = modelTokenizer.countMessage(baseTurn);
+		const context: Context = { messages: [turn] };
+		const exact = { ...model, contextWindow: baseTokens + minimumRequest };
+		expect(modelTokenizer.countMessage(turn)).toBe(baseTokens + modelTokenizer.countTokens(summary));
+		expect(countContextOverrun(context, exact, modelTokenizer)).toBeUndefined();
+		expect(countContextOverrun(context, { ...exact, contextWindow: exact.contextWindow - 1 }, modelTokenizer)).toBe(
+			baseTokens,
+		);
 	});
 });

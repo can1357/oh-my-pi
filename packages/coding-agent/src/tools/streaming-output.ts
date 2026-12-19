@@ -96,10 +96,13 @@ export interface OutputSinkOptions {
 	 * claims a spill file.
 	 */
 	allocateArtifact?: ArtifactAllocator;
+	/** Sanitize the assembled preview and the complete retained artifact before exposing either. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
-	 * `dump()` body never exceeds it (plus the elision marker).
+	 * `dump()` body never exceeds it (plus the elision marker). Output that
+	 * fits stays whole; output above it is cut to the head and tail windows.
 	 */
 	spillThreshold?: number;
 	/**
@@ -109,6 +112,16 @@ export interface OutputSinkOptions {
 	 * least half the inline budget. Default 0 = tail-only behavior.
 	 */
 	headBytes?: number;
+	/**
+	 * Bytes of the tail window kept inline once output exceeds
+	 * `spillThreshold`. Default: whatever the head window leaves of it.
+	 */
+	tailBytes?: number;
+	/**
+	 * Lines kept inline in each of the head and tail windows once output
+	 * exceeds `spillThreshold`. Default unbounded.
+	 */
+	tailLines?: number;
 	/**
 	 * Per-line byte cap. When > 0, lines wider than `maxColumns` bytes are
 	 * truncated with an ellipsis at write time; remaining bytes up to the next
@@ -209,6 +222,27 @@ function countNewlines(text: string): number {
 		pos = text.indexOf(NL, pos + 1);
 	}
 	return count;
+}
+
+/** The first `maxLines` lines of `text`, each with its newline. */
+function firstLines(text: string, maxLines: number): string {
+	let pos = -1;
+	for (let i = 0; i < maxLines; i++) {
+		pos = text.indexOf(NL, pos + 1);
+		if (pos === -1) return text;
+	}
+	return text.slice(0, pos + 1);
+}
+
+/** The last `maxLines` lines of `text`; a trailing newline ends the last line rather than starting another. */
+function lastLines(text: string, maxLines: number): string {
+	let pos = text.endsWith(NL) ? text.length - 1 : text.length;
+	for (let i = 0; i < maxLines; i++) {
+		if (pos <= 0) return text;
+		pos = text.lastIndexOf(NL, pos - 1);
+		if (pos === -1) return text;
+	}
+	return text.slice(pos + 1);
 }
 
 /** Zero-copy view of a Uint8Array as a Buffer (copies only if already a Buffer). */
@@ -932,6 +966,8 @@ export class TailBuffer {
 export class OutputSink {
 	#buffer = "";
 	#bufferBytes = 0;
+	/** Set once the tail window dropped bytes, i.e. the output exceeded the spill threshold; cleared by `replace()`. */
+	#tailOverflowed = false;
 	/** The overflowed tail window may exceed its budget until {@link #trimTail} runs. */
 	#tailUntrimmed = false;
 	#head = "";
@@ -976,8 +1012,14 @@ export class OutputSink {
 
 	/** Cleared when a claim comes back empty, so later chunks stop mirroring. */
 	#allocateArtifact?: ArtifactAllocator;
+	readonly #sanitizeOutput?: (text: string) => string;
+	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
+	/** Tail window kept once output overflows `#spillThreshold`; `Infinity` keeps the whole rolling buffer. */
+	readonly #tailWindowBytes: number;
+	/** Lines kept per head/tail window once output overflows; `Infinity` = unbounded. */
+	readonly #windowLines: number;
 	readonly #onChunk?: (chunk: string) => void;
 	readonly #chunkThrottleMs: number;
 	readonly #maxColumns: number;
@@ -1003,8 +1045,11 @@ export class OutputSink {
 	constructor(options?: OutputSinkOptions) {
 		const {
 			allocateArtifact,
+			sanitizeOutput,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
+			tailBytes = Number.POSITIVE_INFINITY,
+			tailLines = Number.POSITIVE_INFINITY,
 			maxColumns = 0,
 			onChunk,
 			chunkThrottleMs = 0,
@@ -1012,8 +1057,11 @@ export class OutputSink {
 			artifactHeadBytes,
 		} = options ?? {};
 		this.#allocateArtifact = allocateArtifact;
+		this.#sanitizeOutput = sanitizeOutput;
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
+		this.#tailWindowBytes = Math.max(0, tailBytes);
+		this.#windowLines = Math.max(0, tailLines);
 		this.#maxColumns = Math.max(0, maxColumns);
 		this.#onChunk = onChunk;
 		this.#chunkThrottleMs = chunkThrottleMs;
@@ -1269,6 +1317,7 @@ export class OutputSink {
 		}
 
 		// Overflow: keep only a tail window in memory.
+		this.#tailOverflowed = true;
 		this.#truncated = true;
 
 		// Avoid creating a giant intermediate string when chunk alone dominates.
@@ -1393,12 +1442,24 @@ export class OutputSink {
 	#recordArtifactError(operation: OutputArtifactError): void {
 		this.#artifactError ??= operation;
 		this.#pendingFileWrites = undefined;
+		this.#privateArtifactChunks = undefined;
 		this.#artifactTailRing = "";
 		this.#artifactTailRingBytes = 0;
 	}
 
 	#writeArtifact(chunk: string, operation: OutputArtifactError = "write"): void {
 		if (this.#artifactError) return;
+		if (this.#sanitizeOutput) {
+			// Chunk boundaries are not credential boundaries. Hold the retained
+			// artifact in memory, under the same head/tail capture budget, until
+			// it can be masked as one string. Never send these bytes to the writer.
+			if (this.#file || this.#pendingFileWrites) (this.#privateArtifactChunks ??= []).push(chunk);
+			return;
+		}
+		this.#writeArtifactChunk(chunk, operation);
+	}
+
+	#writeArtifactChunk(chunk: string, operation: OutputArtifactError): void {
 		if (!this.#file) {
 			// Still claiming the spill file; dropped if the claim comes back empty.
 			this.#pendingFileWrites?.push(chunk);
@@ -1431,6 +1492,7 @@ export class OutputSink {
 			if (!id || !path) {
 				this.#allocateArtifact = undefined;
 				this.#pendingFileWrites = undefined;
+				this.#privateArtifactChunks = undefined;
 				return;
 			}
 			// Bun's Windows FileSink defers the open: an unopenable target (e.g. a
@@ -1489,6 +1551,7 @@ export class OutputSink {
 		this.#headBytes = 0;
 		this.#headLines = 0;
 		this.#headRetentionDisabled = true;
+		this.#tailOverflowed = false;
 		this.#totalBytes = Buffer.byteLength(text, "utf-8");
 		this.#totalLines = countNewlines(text);
 		this.#sawData = text.length > 0;
@@ -1576,7 +1639,8 @@ export class OutputSink {
 	 * onChunk (`chunkThrottleMs`), not once per raw chunk.
 	 */
 	preview(): string {
-		return this.#composeBody().body;
+		const { body } = this.#composeBody();
+		return this.#sanitizeOutput?.(body) ?? body;
 	}
 
 	/**
@@ -1592,10 +1656,34 @@ export class OutputSink {
 	} {
 		this.#trimTail();
 		const totalLines = this.#sawData ? this.#totalLines + 1 : 0;
-		const headBytes = this.#headBytes;
-		const tailBuf = this.#buffer;
-		const tailBytes = this.#bufferBytes;
-		const headLines = this.#headLines + (headBytes > 0 && !this.#head.endsWith("\n") ? 1 : 0);
+		let headWin = this.#head;
+		let headBytes = this.#headBytes;
+		let headLines = this.#headLines + (headBytes > 0 && !headWin.endsWith("\n") ? 1 : 0);
+		let tailBuf = this.#buffer;
+		let tailBytes = this.#bufferBytes;
+		/** The tail window is known to start on a line boundary, so its first line is whole. */
+		let tailStartsLine = false;
+		if (this.#tailOverflowed) {
+			// Output exceeded the spill threshold: cut both windows to their configured budgets.
+			const lines = this.#windowLines;
+			const head = Number.isFinite(lines) ? firstLines(headWin, lines) : headWin;
+			if (head !== headWin) {
+				headWin = head;
+				headBytes = Buffer.byteLength(head, "utf-8");
+				headLines = countNewlines(head);
+			}
+			let tail = tailBuf;
+			if (tailBytes > this.#tailWindowBytes) tail = truncateTailBytes(tail, this.#tailWindowBytes).text;
+			if (Number.isFinite(lines)) {
+				const cut = lastLines(tail, lines);
+				tailStartsLine = cut !== tail;
+				tail = cut;
+			}
+			if (tail !== tailBuf) {
+				tailBuf = tail;
+				tailBytes = Buffer.byteLength(tail, "utf-8");
+			}
+		}
 		const tailLines = tailBuf.length > 0 ? countNewlines(tailBuf) + 1 : 0;
 
 		// Bytes that survived the column cap. Middle elision operates on these,
@@ -1606,13 +1694,13 @@ export class OutputSink {
 			// Middle was elided. Emit head + marker + tail, each window cut back to whole lines (a window that is one
 			// line fragment stays as is): a line split at the marker reads as two lines, and the counts below would
 			// no longer name the source lines shown.
-			const headCut = this.#head.endsWith("\n") ? -1 : this.#head.lastIndexOf("\n");
-			const head = headCut >= 0 ? this.#head.slice(0, headCut + 1) : this.#head;
-			const tailCut = tailBuf.indexOf("\n");
+			const headCut = headWin.endsWith("\n") ? -1 : headWin.lastIndexOf("\n");
+			const head = headCut >= 0 ? headWin.slice(0, headCut + 1) : headWin;
+			const tailCut = tailStartsLine ? -1 : tailBuf.indexOf("\n");
 			const tail = tailCut >= 0 && tailCut < tailBuf.length - 1 ? tailBuf.slice(tailCut + 1) : tailBuf;
-			const keptHeadBytes = head === this.#head ? headBytes : Buffer.byteLength(head, "utf-8");
+			const keptHeadBytes = head === headWin ? headBytes : Buffer.byteLength(head, "utf-8");
 			const keptTailBytes = tail === tailBuf ? tailBytes : Buffer.byteLength(tail, "utf-8");
-			const keptHeadLines = head === this.#head ? headLines : countNewlines(head);
+			const keptHeadLines = head === headWin ? headLines : countNewlines(head);
 			const keptTailLines = tail === tailBuf ? tailLines : countNewlines(tail) + 1;
 			const elidedBytes = Math.max(0, effectiveTotalBytes - keptHeadBytes - keptTailBytes);
 			const elidedLines = Math.max(0, totalLines - keptHeadLines - keptTailLines);
@@ -1630,7 +1718,7 @@ export class OutputSink {
 		}
 		if (headBytes > 0) {
 			// Head + tail combine into the full buffered output (no overlap or elision).
-			const body = `${this.#head}${tailBuf}`;
+			const body = `${headWin}${tailBuf}`;
 			return {
 				body,
 				outputBytes: headBytes + tailBytes,
@@ -1657,8 +1745,9 @@ export class OutputSink {
 		const { body, outputBytes, outputLines, elidedBytes, elidedLines } = this.#composeBody();
 		if (elidedBytes !== undefined) this.#truncated = true;
 
+		const output = `${noticeLine}${body}`;
 		return {
-			output: `${noticeLine}${body}`,
+			output: this.#sanitizeOutput?.(output) ?? output,
 			truncated: this.#truncated,
 			totalLines,
 			totalBytes: this.#totalBytes,
@@ -1707,6 +1796,11 @@ export class OutputSink {
 		// even when tail replay or flushing fails, and never advertise that file.
 		try {
 			this.#flushArtifactTailIfCapped();
+			if (this.#privateArtifactChunks && this.#sanitizeOutput) {
+				const chunks = this.#privateArtifactChunks;
+				this.#privateArtifactChunks = undefined;
+				this.#writeArtifactChunk(this.#sanitizeOutput(chunks.join("")), "flush");
+			}
 			if (this.#pendingArtifactWrites?.size) await Promise.all(this.#pendingArtifactWrites);
 			if (!this.#artifactError) await file.sink.flush();
 		} catch {

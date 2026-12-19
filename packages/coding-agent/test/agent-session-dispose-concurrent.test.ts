@@ -68,6 +68,9 @@ describe("AgentSession concurrent disposal", () => {
 		const session = createSession({ ownedAsyncJobManager: owned });
 		const hindsight: HindsightSessionState = Object.create(HindsightSessionState.prototype);
 		vi.spyOn(hindsight, "flushRetainQueue").mockImplementation(writer("hindsight"));
+		vi.spyOn(hindsight, "retainRemainingTurns").mockImplementation(async () => {
+			order.push("hindsight-turns");
+		});
 		vi.spyOn(hindsight, "dispose").mockImplementation(() => {});
 		session.setHindsightSessionState(hindsight);
 		const mnemopi: MnemopiSessionState = Object.create(MnemopiSessionState.prototype);
@@ -89,6 +92,31 @@ describe("AgentSession concurrent disposal", () => {
 		for (const end of ["async:end", "hindsight:end", "mnemopi:end"]) {
 			expect(closeAt).toBeGreaterThan(order.indexOf(end));
 		}
+		// Hindsight's final retain reads the transcript once the writers and the run have settled.
+		const finalRetainAt = order.indexOf("hindsight-turns");
+		expect(finalRetainAt).toBeGreaterThan(order.indexOf("hindsight:end"));
+		expect(closeAt).toBeGreaterThan(finalRetainAt);
+	});
+
+	it("bounds Hindsight's last retain by the shutdown budget and cancels it", async () => {
+		// The retain never settles, so the budget always expires.
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const session = createSession();
+		const hindsight: HindsightSessionState = Object.create(HindsightSessionState.prototype);
+		vi.spyOn(hindsight, "flushRetainQueue").mockResolvedValue();
+		const retain = vi
+			.spyOn(hindsight, "retainRemainingTurns")
+			.mockImplementation(() => Promise.withResolvers<void>().promise);
+		vi.spyOn(hindsight, "dispose").mockImplementation(() => {});
+		session.setHindsightSessionState(hindsight);
+
+		await session.dispose({ mnemopiConsolidateTimeoutMs: 20 });
+
+		expect(retain).toHaveBeenCalledTimes(1);
+		expect(retain.mock.calls[0][0]?.aborted).toBe(true);
+		expect(warn).toHaveBeenCalledWith("Session dispose: Hindsight final retain did not finish", {
+			error: "Error: Timed out retaining the last Hindsight turns during dispose",
+		});
 	});
 
 	it("bounds post-prompt work that ignores abort", async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
@@ -7,7 +8,7 @@ import type {
 	ExtensionUIDialogOptions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { elicitHandler } from "@oh-my-pi/pi-coding-agent/mcp/elicitation";
-import type { MCPElicitRequest, MCPElicitResult } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import { MCPElicitRequest, type MCPElicitResult } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { defaultFormData, type HtmlFormData, textValue } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
 import { type ChoiceField, parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 
@@ -91,6 +92,101 @@ describe("MCP elicitation through the session UI", () => {
 		const env = parseHtmlForm(forms[0]).fields.find(field => field.name === "env") as ChoiceField;
 		expect(env.other).toBe(false);
 		expect(env.options.map(option => option.value)).toEqual(["", "stg", "prod"]);
+	});
+
+	it("labels a legacy enum's choices with the enumNames paired with its values", async () => {
+		const { dialog, forms } = host(() => ({ data: {} }));
+		await ask(
+			request({
+				env: { type: "string", enum: ["stg", "prod"], enumNames: ["Staging", "Production"] },
+				regions: {
+					type: "array",
+					items: { type: "string", enum: ["us", "eu"], enumNames: ["United States", "Europe"] },
+				},
+				backup: { type: "string", enum: ["none", "hourly"], enumNames: ["Off"] },
+			}),
+			{ declinableFormDialog: dialog },
+		);
+
+		/** Every option of a field as `[value, the text it is shown as]`. */
+		const shown = (name: string) => {
+			const field = parseHtmlForm(forms[0]).fields.find(it => it.name === name) as ChoiceField;
+			return field.options.map(option => [option.value, option.label.map(span => span.text).join("")]);
+		};
+		// The optional single select leads with its empty choice.
+		expect(shown("env")).toEqual([
+			["", "—"],
+			["stg", "Staging"],
+			["prod", "Production"],
+		]);
+		expect(shown("regions")).toEqual([
+			["us", "United States"],
+			["eu", "Europe"],
+		]);
+		// Names that do not line up with the values are not labels.
+		expect(shown("backup")).toEqual([
+			["", "—"],
+			["none", "none"],
+			["hourly", "hourly"],
+		]);
+	});
+
+	it("keeps a legacy enum's enumNames on the ask as decoded from a server", () => {
+		const decoded = MCPElicitRequest({
+			mode: "form",
+			message: "Let the server read this thread?",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					approval_choice: {
+						type: "string",
+						enum: ["ALLOW_ONCE", "DENY_ONCE"],
+						enumNames: ["Allow once", "Don't allow"],
+					},
+				},
+				required: ["approval_choice"],
+			},
+		});
+		if (decoded instanceof type.errors) throw new Error(decoded.summary);
+
+		expect(decoded.requestedSchema.properties.approval_choice).toMatchObject({
+			enumNames: ["Allow once", "Don't allow"],
+		});
+	});
+
+	it("draws the server's Markdown message as the form's emphasis, not its symbols", async () => {
+		const { dialog, forms } = host(() => ({ data: { approve: "true" } }));
+		const result = await ask(
+			{
+				message: 'Read **"Quarterly report"** from `bob_corp`? <b>Confirm</b>\nThis approves one call.',
+				requestedSchema: { type: "object", properties: { approve: { type: "boolean" } } },
+			} as MCPElicitRequest,
+			{ declinableFormDialog: dialog },
+		);
+
+		expect(result).toEqual({ action: "accept", content: { approve: true } });
+		expect(forms[0]).toContain(
+			"<p>Read <strong>&quot;Quarterly report&quot;</strong> from <code>bob_corp</code>? &lt;b&gt;Confirm&lt;/b&gt;<br>This approves one call.</p>",
+		);
+		expect(forms[0]).not.toContain("**");
+	});
+
+	it("draws an address and an entity the way the transcript does", async () => {
+		const { dialog, forms } = host(() => ({ data: { approve: "true" } }));
+		await ask(
+			{
+				message: "Read mail from bob@corp.com? Tom &amp; Jerry wrote it.",
+				requestedSchema: { type: "object", properties: { approve: { type: "boolean" } } },
+			} as MCPElicitRequest,
+			{ declinableFormDialog: dialog },
+		);
+
+		// A GFM autolink is its own label: the `mailto:` target is not spelled out beside it.
+		expect(forms[0]).toContain("<p>Read mail from bob@corp.com? ");
+		expect(forms[0]).not.toContain("mailto:");
+		// A character reference is decoded once and escaped once, so the user reads "Tom & Jerry".
+		expect(forms[0]).toContain("Tom &amp; Jerry wrote it.");
+		expect(forms[0]).not.toContain("&amp;amp;");
 	});
 
 	it.each<{ name: string; field: object; bad?: string | string[]; good: string | string[]; problem?: string }>([

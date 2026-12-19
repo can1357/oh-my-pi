@@ -4,6 +4,17 @@ provider "amazon-bedrock" {
 	default-model "us.anthropic.claude-opus-5-5"
 	image-count-budget 90
 
+	on-api "bedrock-converse-stream" {
+		// Converse enforces `maxTokens: 1` including adaptive thinking. Models that
+		// do not cache never confirm an entry, so warming stops on their first response.
+		prompt-cache-refresh "replay"
+		// Astra can reject fitted requests just below the advertised window (#23407).
+		// Reserve room for the observed discrepancy and framing; the hard limit is unverified.
+		models "openai.gpt-6.3-astra" "*.openai.gpt-6.3-astra" {
+			output-fit-headway 4096
+		}
+	}
+
 	// The Converse assembler positions content blocks by wire index
 	// (`amazon-bedrock.ts`), so a block can land above text already rendered.
 	stream-revision "possible"
