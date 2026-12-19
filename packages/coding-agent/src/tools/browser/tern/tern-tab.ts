@@ -3161,13 +3161,13 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** Handle for ARIA snapshot ref `eN` (from the last `ariaSnapshot()`); its methods work before it is awaited. */
-	ref(id: string): PendingElement<TernElementHandle> {
-		return pendingElement(this.#ref(id));
+	ref(id: string, snapshotId?: string): PendingElement<TernElementHandle> {
+		return pendingElement(this.#ref(id, snapshotId));
 	}
 
-	async #ref(id: string): Promise<TernElementHandle> {
+	async #ref(id: string, snapshotId?: string): Promise<TernElementHandle> {
 		const ref = parseAriaRefSelector(id) ?? id.trim();
-		const spec: TernSelector = { engine: "ariaRef", ref };
+		const spec: TernSelector = { engine: "ariaRef", ref, snapshotId };
 		const held = this.#native ? await this.#refThroughKit(spec, null) : null;
 		if (this.#native ? held === null : (await this.#kit<number>("count", [spec])) === 0) {
 			throw new ToolError(
@@ -3299,7 +3299,11 @@ export class TernTab implements InProcessRunTab {
 		return await this.#quickRead("tab.ariaSnapshot()", async () => {
 			const payload = await this.#kit<{ snapshot: string; hrefs: Record<string, string> }>(
 				"ariaSnapshot",
-				[selector ? this.#spec(selector) : null, { depth: opts?.depth, boxes: opts?.boxes }, opts?.urls === true],
+				[
+					selector ? this.#spec(selector) : null,
+					{ depth: opts?.depth, boxes: opts?.boxes, snapshotId: opts?.snapshotId },
+					opts?.urls === true,
+				],
 				frame,
 			);
 			const snapshot = postProcessAriaSnapshot(payload.snapshot, opts, payload.hrefs);

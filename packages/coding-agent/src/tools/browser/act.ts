@@ -43,8 +43,9 @@ export function snapshotCandidates(snapshot: string): ActCandidate[] {
 /** How long one opened menu level gets to show its next level. */
 const REVEAL_MS = 1500;
 
-/** Selector of an element {@link pageMenuScan} tagged. */
-const taggedSelector = (tag: string): string => `[${MENU_TAG_ATTRIBUTE}="${tag}"]`;
+/** Scope a menu tag to the scan that issued it, so another scan cannot retarget an in-flight decision. */
+const taggedSelector = (snapshotId: string, tag: string): string =>
+	`[${MENU_TAG_ATTRIBUTE}=${JSON.stringify(`${snapshotId}:${tag}`)}]`;
 
 function readOpener(value: unknown): MenuOpener | undefined {
 	if (!isRecord(value)) return undefined;
@@ -96,18 +97,19 @@ export function hiddenMenuCandidate(item: HiddenMenuItem): ActCandidate {
 async function revealMenuItem(
 	call: (callChain: TabCallStep[]) => Promise<unknown>,
 	item: HiddenMenuItem,
+	snapshotId: string,
 	intent: string,
 ): Promise<void> {
 	const shows = async (tag: string): Promise<boolean> =>
 		(await call([
 			{
 				method: "evaluate",
-				args: [`(${pageWaitShown})(${JSON.stringify(taggedSelector(tag))}, ${REVEAL_MS})`],
+				args: [`(${pageWaitShown})(${JSON.stringify(taggedSelector(snapshotId, tag))}, ${REVEAL_MS})`],
 			},
 		])) === true;
 	for (const [index, opener] of item.reveal.entries()) {
 		const next = item.reveal[index + 1]?.tag ?? item.tag;
-		const selector = taggedSelector(opener.tag);
+		const selector = taggedSelector(snapshotId, opener.tag);
 		await call([{ method: "hover", args: [selector] }]);
 		if (await shows(next)) continue;
 		await call([{ method: "focus", args: [selector] }]);
@@ -152,6 +154,7 @@ function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal
 async function tabScreen(
 	session: ToolSession,
 	call: (callChain: TabCallStep[]) => Promise<unknown>,
+	snapshotId: string,
 	viewport: { width: number; height: number },
 ): Promise<PickScreen | undefined> {
 	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
@@ -163,7 +166,7 @@ async function tabScreen(
 		rectOf: async ({ ref, box }) => {
 			if (!box) return undefined;
 			const live = await call([
-				{ method: "ref", args: [ref] },
+				{ method: "ref", args: [ref, snapshotId] },
 				{ method: "boundingBox", args: [] },
 			]);
 			if (!live || typeof live !== "object" || !("x" in live && "y" in live && "width" in live && "height" in live))
@@ -202,7 +205,8 @@ export async function actInTab(
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
 	const call = tabCaller(session, name, timeoutMs, signal);
-	const snapshot = await call([{ method: "ariaSnapshot", args: [{ boxes: true }] }]);
+	const snapshotId = crypto.randomUUID();
+	const snapshot = await call([{ method: "ariaSnapshot", args: [{ boxes: true, snapshotId }] }]);
 	if (typeof snapshot !== "string") throw new ToolError("tab.act() needs a text ARIA snapshot of the tab");
 	const page = await call([
 		{
@@ -221,14 +225,22 @@ export async function actInTab(
 		await call([
 			{
 				method: "evaluate",
-				args: [`(${pageMenuScan})(null, ${HIDDEN_MENU_ITEMS}, ${JSON.stringify(MENU_TAG_ATTRIBUTE)})`],
+				args: [
+					`((attribute, id) => {
+						const scan = (${pageMenuScan})(null, ${HIDDEN_MENU_ITEMS}, attribute);
+						for (const node of document.querySelectorAll("[" + attribute + "]")) {
+							node.setAttribute(attribute, id + ":" + node.getAttribute(attribute));
+						}
+						return scan;
+					})(${JSON.stringify(MENU_TAG_ATTRIBUTE)}, ${JSON.stringify(snapshotId)})`,
+				],
 			},
 		]),
 	);
 	const { url, title, width, height } = page;
 	const screen =
 		typeof width === "number" && width > 0 && typeof height === "number" && height > 0 && seesScreens(session)
-			? () => tabScreen(session, call, { width, height })
+			? () => tabScreen(session, call, snapshotId, { width, height })
 			: undefined;
 	const decision = await pickTarget(
 		session,
@@ -247,8 +259,8 @@ export async function actInTab(
 	if (options.dryRun) return decision;
 	const menuItem = hidden.find(item => item.tag === decision.ref);
 	if (menuItem) {
-		await revealMenuItem(call, menuItem, intent);
-		const selector = taggedSelector(menuItem.tag);
+		await revealMenuItem(call, menuItem, snapshotId, intent);
+		const selector = taggedSelector(snapshotId, menuItem.tag);
 		if (options.fill !== undefined) {
 			await call([{ method: "fill", args: [selector, options.fill] }]);
 			return { ...decision, acted: "fill" };
@@ -260,7 +272,7 @@ export async function actInTab(
 		await call([{ method: "click", args: [selector] }]);
 		return { ...decision, acted: "click" };
 	}
-	const handle: TabCallStep = { method: "ref", args: [decision.ref] };
+	const handle: TabCallStep = { method: "ref", args: [decision.ref, snapshotId] };
 	if (options.fill !== undefined) {
 		await call([handle, { method: "fill", args: [options.fill] }]);
 		return { ...decision, acted: "fill" };
