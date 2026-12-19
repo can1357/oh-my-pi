@@ -863,7 +863,7 @@ describe("OpenCode provider discovery", () => {
 				name: "Gateway First Test Model",
 				api: "openai-completions",
 				baseUrl: ZEN_V1,
-				input: ["text", "image"],
+				input: ["text", "image", "video"],
 				...limits,
 			});
 			expect(getSupportedEfforts(model)).toEqual([

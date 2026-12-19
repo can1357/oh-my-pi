@@ -1,0 +1,8 @@
+// Chat Completions carries inline audio as `input_audio: {data, format}`, and
+// OpenAI's contract for `format` is `wav | mp3`. Audio in any other container
+// is transcoded before the request; a host that accepts more (an `audio-url`
+// wire such as vLLM) lists its formats in its own `openai-audio-formats` rule
+// or models.yml compat. priority=-1: a fallback any provider rule overrides.
+on-api "openai-completions" "openrouter" priority=-1 {
+	openai-audio-formats "wav" "mp3"
+}

@@ -1298,6 +1298,33 @@ Image handling:
   original context to the gateway, so the guard never runs client-side and the `images` column reports
   the declared `input`).
 
+Audio and video handling:
+
+Models declare `audio` and `video` in `input` like `image`. A declared modality is sent natively only
+when the model's transport encodes it (Google Generative AI, Vertex and Interactions; OpenAI Responses;
+OpenRouter; OpenAI-compatible Chat Completions); elsewhere the block is replaced by a text placeholder
+or, for video, its contact-sheet preview.
+
+- `stripAudioInput` / `stripVideoInput` — drop audio or video parts before the request is encoded, like
+  `stripImageInput`. Default: auto (catalog rules).
+- `openaiAudioFormats` — audio formats a Chat Completions or Responses host accepts (for example
+  `[wav, mp3]`). Audio in other formats is transcoded before sending. Default: `wav` and `mp3` for Chat
+  Completions; catalog rules also set it for llama.cpp and OpenRouter. Listing more formats only helps on
+  `audio-url` hosts: an `input_audio` part can only carry `wav` or `mp3`.
+- `openaiAudioInputFormat` — how a Chat Completions host takes audio: `input-audio` (`input_audio: {data,
+  format}`) or `audio-url` (an `audio_url` data URL). Default: `input-audio`.
+- `openaiVideoInputFormat` — how a Chat Completions host takes video: `video-url` (a `video_url` data URL,
+  as vLLM and SGLang serve Qwen Omni) or `input-video-raw` (an `input_video` part with raw base64 data).
+  Default: `video-url`.
+- `useAudioInVideo` — for Qwen Omni on vLLM/SGLang, send `mm_processor_kwargs.use_audio_in_video` so
+  the model hears a video's soundtrack when the request carries no separate audio. Default: auto
+  (catalog rules for Qwen Omni deployments).
+- `supportsResponsesAudioInput` / `supportsResponsesVideoInput` — whether an OpenAI Responses host
+  accepts `input_audio` / inline video parts. Default: auto (catalog rules; audio on by default, video off).
+
+A custom model's explicit `input` list is authoritative: catalog rules that add or remove input
+modalities for its model line do not apply to it.
+
 Reasoning / thinking:
 
 Custom models and overrides may define `thinking` with required `mode` and `efforts`, plus

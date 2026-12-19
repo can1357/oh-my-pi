@@ -253,6 +253,26 @@ class AudioContent(TypedDict):
     sampleRate: NotRequired[float]
     durationSeconds: NotRequired[float]
     sourcePath: NotRequired[str]
+    url: NotRequired[str]
+    providerFile: NotRequired[JsonObject]
+
+
+class VideoDataContent(TypedDict):
+    """Inline, remote-URL, or provider-uploaded video input block."""
+    type: Literal["video_data"]
+    data: str
+    """Base64-encoded video bytes, or empty when supplied via remote URL or `providerFile`."""
+    mimeType: str
+    durationSeconds: NotRequired[float]
+    width: NotRequired[float]
+    height: NotRequired[float]
+    fps: NotRequired[float]
+    hasAudio: NotRequired[bool]
+    startOffsetSec: NotRequired[float]
+    endOffsetSec: NotRequired[float]
+    sourcePath: NotRequired[str]
+    url: NotRequired[str]
+    providerFile: NotRequired[JsonObject]
 
 
 class ToolCall(TypedDict):
@@ -1929,7 +1949,7 @@ class LogoutResult:
     sign_out_error: str | None = None
 
 
-UserContent: TypeAlias = TextContent | ImageContent | AudioContent
+UserContent: TypeAlias = TextContent | ImageContent | AudioContent | VideoDataContent
 
 
 AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
@@ -1977,6 +1997,10 @@ parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozense
 
 parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
 """Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
+
+
+parse_video_data_content = cast("Decoder[VideoDataContent]", open_record("type", frozenset({"video_data"})))
+"""Decodes a `VideoDataContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
@@ -2107,7 +2131,7 @@ parse_select_option_detail = cast("Decoder[SelectOptionDetail]", open_record(Non
 """Decodes a `SelectOptionDetail` open record: checks the discriminator and keeps every key."""
 
 
-parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio"})))
+parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio", "video_data"})))
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -4687,6 +4711,7 @@ __all__ = [
     "UsageLimitWrapUp",
     "UserContent",
     "UserMessage",
+    "VideoDataContent",
     "WidgetPlacement",
     "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
@@ -4873,4 +4898,5 @@ __all__ = [
     "parse_usage_limit_wrap_up",
     "parse_user_content",
     "parse_user_message",
+    "parse_video_data_content",
 ]

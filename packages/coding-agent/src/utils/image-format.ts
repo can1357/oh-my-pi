@@ -1,3 +1,5 @@
+import { audioExtensionForMime } from "./audio-preview";
+
 const IMAGE_EXTENSION_BY_MIME: Record<string, string> = {
 	"image/png": "png",
 	"image/jpeg": "jpg",
@@ -5,6 +7,18 @@ const IMAGE_EXTENSION_BY_MIME: Record<string, string> = {
 	"image/gif": "gif",
 	"image/webp": "webp",
 	"image/svg+xml": "svg",
+};
+
+const VIDEO_EXTENSION_BY_MIME: Record<string, string> = {
+	"video/mp4": "mp4",
+	"video/webm": "webm",
+	"video/quicktime": "mov",
+	"video/x-matroska": "mkv",
+	"video/x-msvideo": "avi",
+	"video/mpeg": "mpeg",
+	"video/3gpp": "3gp",
+	"video/x-flv": "flv",
+	"video/x-ms-wmv": "wmv",
 };
 
 /** Normalize a safe sidecar extension for image display files. */
@@ -25,4 +39,20 @@ export function blobExtensionForImageMimeType(mimeType: string | undefined): str
 	if (!lower.startsWith("image/")) return undefined;
 	const subtype = lower.slice("image/".length).split(";")[0]?.split("+")[0];
 	return normalizeBlobExtension(subtype);
+}
+
+/** Resolve a safe display-file extension from any image, audio, or video MIME type. */
+export function blobExtensionForMediaMimeType(mimeType: string | undefined): string | undefined {
+	if (!mimeType) return undefined;
+	const lower = mimeType.toLowerCase().split(";")[0]?.trim() ?? "";
+	if (lower.startsWith("image/")) return blobExtensionForImageMimeType(lower);
+	const known = audioExtensionForMime(lower) ?? VIDEO_EXTENSION_BY_MIME[lower];
+	if (known) return known;
+	if (!lower.startsWith("audio/") && !lower.startsWith("video/")) return undefined;
+	return normalizeBlobExtension(
+		lower
+			.slice(lower.indexOf("/") + 1)
+			.split("+")[0]
+			?.replace(/^x-/, ""),
+	);
 }

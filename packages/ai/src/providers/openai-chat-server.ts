@@ -15,6 +15,7 @@ import * as AIError from "../error";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
+	AudioContent,
 	Context,
 	ImageContent,
 	Message,
@@ -228,19 +229,24 @@ function stringifyContent(content: string | OpenAIChatContentPart[] | undefined)
 
 function parseUserLikeContent(
 	content: string | OpenAIChatContentPart[] | undefined,
-): string | (TextContent | ImageContent)[] {
+): string | (TextContent | ImageContent | AudioContent)[] {
 	if (content === undefined) return "";
 	if (typeof content === "string") return content;
-	const parts: (TextContent | ImageContent)[] = [];
+	const parts: (TextContent | ImageContent | AudioContent)[] = [];
 	for (const part of content) {
 		if (part.type === "text") {
 			parts.push({ type: "text", text: part.text });
 			continue;
 		}
+		if (part.type === "input_audio") {
+			const mimeType = part.input_audio.format === "mp3" ? "audio/mpeg" : "audio/wav";
+			parts.push({ type: "audio", data: part.input_audio.data, mimeType });
+			continue;
+		}
 		if (part.type !== "image_url") continue;
-		// input_audio / file / refusal / unknown-type parts are accepted by the
-		// schema for forward-compat but dropped here — pi-ai's canonical user
-		// content only models text and image today.
+		// file / refusal / unknown-type parts are accepted by the schema for
+		// forward-compat but dropped here — pi-ai's canonical user content has no
+		// file or refusal block.
 		const url = typeof part.image_url === "string" ? part.image_url : part.image_url.url;
 		const decoded = decodeDataUri(url);
 		if (decoded) {

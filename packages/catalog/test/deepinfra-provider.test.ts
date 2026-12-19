@@ -121,4 +121,30 @@ describe("DeepInfra built-in provider", () => {
 			expect(models.find(item => item.id === "vendor/was-vision")?.input).toEqual(["text"]);
 		});
 	});
+	test("preserves bundled audio and video modalities while keeping live image authority", async () => {
+		const { fetch } = catalog(
+			row("Qwen/Qwen3.5-9B", { context_length: 131072, tags: ["chat", "vision", "vlm"] }),
+			row("vendor/dropped-vision-av", { context_length: 131072, tags: ["chat"] }),
+		);
+		const qwenBundled = spec("openai-completions", "deepinfra", "Qwen/Qwen3.5-9B", {
+			baseUrl: DEEPINFRA_BASE_URL,
+			input: ["text", "image", "video"],
+		});
+		const droppedVisionAv = spec("openai-completions", "deepinfra", "vendor/dropped-vision-av", {
+			baseUrl: DEEPINFRA_BASE_URL,
+			input: ["text", "image", "audio", "video"],
+		});
+		await withTempDir(async dir => {
+			const { models } = await resolveProviderModels<"openai-completions">(
+				{
+					...deepinfraModelManagerOptions({ fetch }),
+					staticModels: [qwenBundled, droppedVisionAv],
+					cacheDbPath: path.join(dir, "models.db"),
+				},
+				"online",
+			);
+			expect(models.find(item => item.id === "Qwen/Qwen3.5-9B")?.input).toEqual(["text", "image", "video"]);
+			expect(models.find(item => item.id === "vendor/dropped-vision-av")?.input).toEqual(["text", "audio", "video"]);
+		});
+	});
 });
