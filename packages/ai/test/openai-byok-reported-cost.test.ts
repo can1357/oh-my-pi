@@ -37,12 +37,6 @@ it("allocates upstream cost even when the local estimate has no priced tokens", 
 
 it.each([
 	[
-		"positive cost with zero catalog estimate",
-		0,
-		{ cost: 0.0000035 },
-		{ input: 0.0000035, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0000035 },
-	],
-	[
 		"positive cost scaling catalog estimate",
 		0.125,
 		{ cost: 0.25 },
