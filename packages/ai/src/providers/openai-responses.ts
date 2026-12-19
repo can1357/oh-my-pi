@@ -1708,7 +1708,21 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
 			options,
 			(attemptModel, attemptContextMessages, attemptOptions) =>
 				streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
-			{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
+			{
+				retryEmptyCompletion: () => attemptContext.mode === "sse",
+				reviseOptionsAfterError: failed => {
+					const overflow = AIError.parseOutputReservationOverflow(failed.errorMessage);
+					if (!overflow) return undefined;
+					const fitted = AIError.fitOutputForReservationOverflow(model, overflow);
+					if (fitted === undefined) return undefined;
+					return {
+						...options,
+						maxTokens: fitted,
+						maxTokensExplicit: true,
+						estimatedPromptTokens: overflow.inputTokens,
+					};
+				},
+			},
 		);
 		const grammar = replyCallGrammar(model, options?.textToolCalls);
 		return grammar

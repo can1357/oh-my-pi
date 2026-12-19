@@ -1,11 +1,13 @@
 import type { Context, Model, Tool } from "@oh-my-pi/pi-ai";
-import { outputFitHeadway, stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import {
+	MIN_FITTED_OUTPUT_TOKENS,
+	OUTPUT_FIT_HEADWAY_TOKENS,
+	outputFitHeadway,
+	stopsOutputAtContextWindow,
+} from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
 import { findRequestUsageAnchor, usageTailStart } from "./compaction/transcript-tokens";
 import type { Tokenizer } from "./tokenizer";
-
-/** Smallest output cap {@link fitOutputTokensToContextWindow} will request. */
-export const MIN_FITTED_OUTPUT_TOKENS = 1024;
 
 /**
  * Local counts are padded by 1/this before sizing the output cap: the
@@ -27,15 +29,6 @@ const PROMPT_ESTIMATE_MARGIN_DIVISOR = 10;
  * charge: the host's own report already includes their framing.
  */
 export const MESSAGE_FRAMING_TOKENS = 16;
-
-/**
- * Absolute headway subtracted from the remaining room (unconditionally, on anchored and
- * fully-local counts alike). Covers per-request framing no message count sees: the
- * generation prompt, the anchoring turn's end marker, reasoning wrappers. Measured
- * against a 262,144-token host: fitted caps landed +11 to +42 tokens over and were
- * rejected with 400s. The {@link MIN_FITTED_OUTPUT_TOKENS} floor still applies.
- */
-export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
 
 /** Cap to send and the prompt estimate available to contextualize validation errors. */
 export interface FittedOutputBudget {

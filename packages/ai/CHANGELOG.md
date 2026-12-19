@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `AIError.parseOutputReservationOverflow`, which reads the provider-reported input, requested output and context window from an input-plus-output rejection ([#23473](https://github.com/can1357/oh-my-pi/pull/23473) by [@abilliontokens](https://github.com/abilliontokens)).
+- Added `AIError.parseOutputReservationOverflow`, which reads the provider-reported input, requested output and context window from an input-plus-output rejection; OpenAI Responses and Chat Completions requests rejected that way now retry once with a fitted output cap ([#23473](https://github.com/can1357/oh-my-pi/pull/23473) by [@abilliontokens](https://github.com/abilliontokens)).
 
 ### Fixed
 

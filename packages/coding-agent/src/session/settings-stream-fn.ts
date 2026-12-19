@@ -12,21 +12,10 @@
  * `providers.openrouterVariant`, breaking sticky routing and OpenRouter
  * response-cache hits across advisor calls.
  */
-import {
-	fitOutputTokensToContextWindow,
-	MIN_FITTED_OUTPUT_TOKENS,
-	OUTPUT_FIT_HEADWAY_TOKENS,
-	type StreamFn,
-	Tokenizer,
-} from "@oh-my-pi/pi-agent-core";
+import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type Model, providerHasInFlightLimit, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { notifyProviderRetry } from "@oh-my-pi/pi-ai/utils/retry-wait";
-import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
-import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
@@ -136,11 +125,9 @@ function configuredThinkingBudgets(settings: Settings): SimpleStreamOptions["thi
  * the user has set are added here; an unset level keeps the model's own budget.
  * Standard Responses WS requires its opt-in setting and honors either explicit
  * false; the output cap is lowered when prompt plus cap would exceed the model's
- * context window (see {@link fitOutputTokensToContextWindow}); when a provider
- * still rejects input plus output before emitting any content, that request is
- * retried once on the same model with the cap fitted from the provider's exact
- * counts. Every request this session drives, including advisor reviews and side
- * turns like `/btw`, goes through here.
+ * context window (see {@link fitOutputTokensToContextWindow}); every request this
+ * session drives, including advisor reviews and side turns like `/btw`, goes
+ * through here.
  */
 export function createSettingsAwareStreamFn(
 	settings: Settings,
@@ -268,76 +255,6 @@ export function createSettingsAwareStreamFn(
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
-		// Synchronous first attempt: callers inspect the provider call the moment
-		// this returns, and ungated requests keep the exact passthrough below.
-		// `estimatedPromptTokens` is set only when the fit ran against a declared
-		// window and cap, so providers that never get a fitted cap pay nothing.
-		const firstAttempt = base(model, context, merged);
-		if (estimatedPromptTokens === undefined) return firstAttempt;
-		const outer = new AssistantMessageEventStream();
-		const run = async (): Promise<void> => {
-			let attempt = firstAttempt;
-			let retried = false;
-			for (;;) {
-				const inner = await attempt;
-				outer.forwardLocalWorkFrom(inner);
-				let sawAttemptContent = false;
-				// The retry reopens the message the consumer already has: drop its leading `start` only.
-				let dropRetryStart = retried;
-				let fittedRetry: number | undefined;
-				for await (const event of inner) {
-					if (event.type === "start") {
-						if (dropRetryStart) dropRetryStart = false;
-						else outer.push(event);
-						continue;
-					}
-					if (!sawAttemptContent && !retried && event.type === "error") {
-						const overflow = AIError.parseOutputReservationOverflow(event.error.errorMessage);
-						if (overflow) {
-							const fitted =
-								overflow.contextWindow -
-								overflow.inputTokens -
-								(outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
-							if (
-								!merged.signal?.aborted &&
-								fitted >= MIN_FITTED_OUTPUT_TOKENS &&
-								fitted < overflow.requestedOutputTokens
-							) {
-								logger.debug("settings-stream-fn: retrying reservation overflow with exact fitted cap", {
-									inputTokens: overflow.inputTokens,
-									requestedOutputTokens: overflow.requestedOutputTokens,
-									contextWindow: overflow.contextWindow,
-									fittedMaxTokens: fitted,
-								});
-								notifyProviderRetry(merged, model, {
-									attempt: 1,
-									maxAttempts: 2,
-									status: event.error.errorStatus,
-									reason: event.error.errorMessage,
-									delayMs: 0,
-								});
-								fittedRetry = fitted;
-								break;
-							}
-						}
-					}
-					if (event.type !== "error") sawAttemptContent = true;
-					outer.push(event);
-				}
-				outer.forwardLocalWorkFrom(undefined);
-				if (fittedRetry === undefined) {
-					// A stream may end through `end(result)` without a terminal event: hand
-					// its own settled result over rather than ending without one.
-					if (!outer.done) outer.end(await inner.result());
-					return;
-				}
-				retried = true;
-				attempt = base(model, context, { ...merged, maxTokens: fittedRetry });
-			}
-		};
-		void run().catch(error => {
-			if (!outer.done) outer.fail(error);
-		});
-		return outer;
+		return base(model, context, merged);
 	};
 }

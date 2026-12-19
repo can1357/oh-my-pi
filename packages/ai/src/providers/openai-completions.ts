@@ -2156,6 +2156,18 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (mo
 			retryEmptyCompletion: true,
 			retryProviderErrors: options?.maxHttpAttempts === undefined,
 			maxProviderErrorRetries: 1,
+			reviseOptionsAfterError: failed => {
+				const overflow = AIError.parseOutputReservationOverflow(failed.errorMessage);
+				if (!overflow) return undefined;
+				const fitted = AIError.fitOutputForReservationOverflow(resolvedModel, overflow);
+				if (fitted === undefined) return undefined;
+				return {
+					...options,
+					maxTokens: fitted,
+					maxTokensExplicit: true,
+					estimatedPromptTokens: overflow.inputTokens,
+				};
+			},
 		}),
 	);
 };

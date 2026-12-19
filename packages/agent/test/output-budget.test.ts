@@ -3,13 +3,8 @@ import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai"
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import {
-	countContextOverrun,
-	fitOutputTokensToContextWindow,
-	MESSAGE_FRAMING_TOKENS,
-	MIN_FITTED_OUTPUT_TOKENS,
-	OUTPUT_FIT_HEADWAY_TOKENS,
-} from "../src/output-budget";
+import { MIN_FITTED_OUTPUT_TOKENS, OUTPUT_FIT_HEADWAY_TOKENS } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { countContextOverrun, fitOutputTokensToContextWindow, MESSAGE_FRAMING_TOKENS } from "../src/output-budget";
 import { Tokenizer } from "../src/tokenizer";
 import { createAssistantMessage } from "./helpers";
 

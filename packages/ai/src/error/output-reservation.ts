@@ -7,6 +7,13 @@
  * for. Lowering that cap to `contextWindow - inputTokens` makes the same
  * request fit without dropping any history.
  */
+import {
+	MIN_FITTED_OUTPUT_TOKENS,
+	OUTPUT_FIT_HEADWAY_TOKENS,
+	outputFitHeadway,
+} from "@oh-my-pi/pi-catalog/compat/output-limits";
+import type { Model } from "../types";
+
 export interface OutputReservationOverflow {
 	inputTokens: number;
 	requestedOutputTokens: number;
@@ -52,4 +59,16 @@ export function parseOutputReservationOverflow(text: string | undefined): Output
 		}
 	}
 	return undefined;
+}
+
+/**
+ * The output cap that fits the provider's own counts: the window minus its
+ * exact input, minus the fitting headway. Valid only when it leaves at least
+ * {@link MIN_FITTED_OUTPUT_TOKENS} and actually lowers the requested cap;
+ * `undefined` otherwise, so the rejection surfaces for compaction instead.
+ */
+export function fitOutputForReservationOverflow(model: Model, overflow: OutputReservationOverflow): number | undefined {
+	const fitted =
+		overflow.contextWindow - overflow.inputTokens - (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
+	return fitted >= MIN_FITTED_OUTPUT_TOKENS && fitted < overflow.requestedOutputTokens ? fitted : undefined;
 }

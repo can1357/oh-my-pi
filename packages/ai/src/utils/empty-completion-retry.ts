@@ -83,13 +83,19 @@ export interface StreamRetryOptions {
 export const transportExhaustedMessages = new WeakSet<AssistantMessage>();
 
 /** Controls which replay-safe provider results may issue a fresh request. */
-export interface ReplaySafeStreamRetryPolicy {
+export interface ReplaySafeStreamRetryPolicy<O extends StreamRetryOptions = StreamRetryOptions> {
 	/** Retry benign terminal stops that contain no visible output. */
 	retryEmptyCompletion?: boolean | (() => boolean);
 	/** Retry transient provider errors before output is committed. */
 	retryProviderErrors?: boolean;
 	/** Maximum transient provider-error retries; empty completions keep their shared fixed budget. */
 	maxProviderErrorRetries?: number;
+	/**
+	 * Revise the request options after a pre-output provider error: return
+	 * replacement options for exactly one extra attempt with zero delay, or
+	 * `undefined` to surface the error. Never used twice.
+	 */
+	reviseOptionsAfterError?: (failed: AssistantMessage) => O | undefined;
 }
 
 class FinalizedProviderStreamError extends Error {
@@ -114,13 +120,15 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 	context: Context,
 	options: O | undefined,
 	attempt: (model: M, context: Context, options?: O) => AssistantMessageEventStream,
-	policy: ReplaySafeStreamRetryPolicy,
+	policy: ReplaySafeStreamRetryPolicy<O>,
 ): AssistantMessageEventStream {
 	const outer = new AssistantMessageEventStream();
 	const signal = options?.signal;
 	void (async () => {
 		let emptyRetries = 0;
 		let providerErrorRetries = 0;
+		let revisedRetries = 0;
+		let currentOptions = options;
 		while (true) {
 			const buffered: AssistantMessageEvent[] = [];
 			let committed = options?.acceptEmptyResponse === true;
@@ -134,7 +142,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				// The attempt factory can throw synchronously (e.g. a config error
 				// raised before it creates its stream); surface it on the outer stream
 				// rather than leaking an unhandled rejection that never settles.
-				inner = attempt(model, context, options);
+				inner = attempt(model, context, currentOptions);
 				for await (const event of inner) {
 					if (event.type === "done" || event.type === "error") {
 						terminal = event;
@@ -185,11 +193,24 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 						failedMessage.errorId,
 					),
 				);
+			const revisedOptions =
+				!committed &&
+				revisedRetries === 0 &&
+				!signal?.aborted &&
+				failedMessage?.stopReason === "error" &&
+				failedMessage.errorMessage !== undefined &&
+				!transportExhaustedMessages.has(failedMessage)
+					? policy.reviseOptionsAfterError?.(failedMessage)
+					: undefined;
+			const retryRevised = revisedOptions !== undefined;
 
 			let delayMs: number | undefined;
 			if (retryEmpty) {
 				delayMs = EMPTY_COMPLETION_BASE_DELAY_MS * 2 ** emptyRetries;
 				emptyRetries++;
+			} else if (retryRevised) {
+				delayMs = 0;
+				revisedRetries++;
 			} else if (retryProviderError) {
 				delayMs = EMPTY_COMPLETION_BASE_DELAY_MS * 2 ** providerErrorRetries;
 				providerErrorRetries++;
@@ -206,13 +227,21 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 								reason: "empty completion",
 								delayMs,
 							}
-						: {
-								attempt: providerErrorRetries,
-								maxAttempts: (policy.maxProviderErrorRetries ?? 0) + 1,
-								status: failedMessage?.errorStatus,
-								reason: failedMessage?.errorMessage,
-								delayMs,
-							},
+						: retryRevised
+							? {
+									attempt: 1,
+									maxAttempts: 2,
+									status: failedMessage?.errorStatus,
+									reason: failedMessage?.errorMessage,
+									delayMs,
+								}
+							: {
+									attempt: providerErrorRetries,
+									maxAttempts: (policy.maxProviderErrorRetries ?? 0) + 1,
+									status: failedMessage?.errorStatus,
+									reason: failedMessage?.errorMessage,
+									delayMs,
+								},
 				);
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, signal);
@@ -233,6 +262,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 					if (discarded && ((discarded.usage?.totalTokens ?? 0) > 0 || discarded.usage?.aiu !== undefined))
 						options?.onDiscardedAttempt?.(discarded, retryEmpty ? "empty-completion" : "provider-error");
 				} catch {}
+				if (retryRevised) currentOptions = revisedOptions;
 				continue;
 			}
 
