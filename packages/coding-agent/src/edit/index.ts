@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, pathIsWithin, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -267,12 +267,31 @@ function mergeDiagnosticsWithWarnings(
 	};
 }
 
-function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?: string): EditToolPerFileResult {
+// Hashline can retain a wrapped section name even after resolving the inner URL.
+function unwrapEditTarget(authored: string): string {
+	return unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, "");
+}
+
+function toPerFileResult(
+	file: EditFileOutcome,
+	mode: EditMode,
+	inputSandboxRoots: readonly string[] | undefined,
+	checkoutNotice?: string,
+): EditToolPerFileResult {
 	let diagnostics = parseDiagnostics(file.diagnosticsJson);
 	if (mode === "patch" || mode === "apply_patch") {
 		diagnostics = mergeDiagnosticsWithWarnings(diagnostics, file.warnings);
 	}
 	const resultPath = file.moveTo ?? file.path;
+	const meta = outputMeta().diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? []);
+	if (
+		inputSandboxRoots &&
+		!extractUriScheme(unwrapEditTarget(file.displayPath)) &&
+		// A move or deletion has already removed the source; its parent may be a symlink.
+		!inputSandboxRoots.some(root => pathIsWithin(root, file.path, { throughMissing: true }))
+	) {
+		meta.sourcePath(file.displayPath);
+	}
 	return {
 		path: resultPath,
 		checkoutNotice,
@@ -286,9 +305,7 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 		newText: file.newText,
 		snapshotsPruned: file.snapshotsPruned || undefined,
 		...(file.rejection ? { rejected: file.rejection } : {}),
-		meta: outputMeta()
-			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
-			.get(),
+		meta: meta.get(),
 	};
 }
 
@@ -299,11 +316,12 @@ function mutationKey(sourcePath: string, moveTo?: string): string {
 function aggregateDetails(
 	files: readonly EditFileOutcome[],
 	mode: EditMode,
+	inputSandboxRoots: readonly string[] | undefined,
 	checkoutNotices: ReadonlyMap<string, string>,
 ): EditToolDetails | undefined {
 	if (files.length === 0) return undefined;
 	const perFileResults = files.map(file =>
-		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+		toPerFileResult(file, mode, inputSandboxRoots, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
 	);
 	const rejections = files.filter(file => file.rejection);
 	const rejected =
@@ -469,9 +487,7 @@ function deferredPlaceholder(path: string): PerFileDiffPreview {
 
 /** Whether the authored edit target `authored` names the internal URL `url` as the native engine keys it. */
 function namesUrl(authored: string, url: string): boolean {
-	const normalized = InternalUrlRouter.instance().normalize(
-		unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, ""),
-	);
+	const normalized = InternalUrlRouter.instance().normalize(unwrapEditTarget(authored));
 	const authority = (value: string) => value.indexOf("://") + 3;
 	return (
 		normalized.slice(0, authority(normalized)).toLowerCase() === url.slice(0, authority(url)).toLowerCase() &&
@@ -893,7 +909,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			};
 		}
 
-		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		// Direct calls already name their path, which may differ from the display path (`[a.txt]` vs `a.txt`).
+		// Magic's internal replace calls come from a single input-only request.
+		// The sandbox can move between a streamed preview and execution.
+		const inputSandboxRoots =
+			"input" in params || this.#magic
+				? InternalUrlRouter.instance().sandboxRoots(current.resolveContext)
+				: undefined;
+		const details = aggregateDetails(outcome.files, this.mode, inputSandboxRoots, checkoutNotices);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {

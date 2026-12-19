@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

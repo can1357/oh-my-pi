@@ -49,6 +49,7 @@ export function localHandoff(entries: readonly SessionEntry[], cwd: string): str
 		if (entry.type === "session_init") delegatedTask = entry.task;
 		if (entry.type !== "message" || isExcludedFromContext(entry.message)) continue;
 		const message = entry.message;
+		extractFileOpsFromMessage(message, files);
 		if (message.role === "user" || message.role === "custom") {
 			const text =
 				message.role === "user" && message.attribution === undefined
@@ -59,7 +60,6 @@ export function localHandoff(entries: readonly SessionEntry[], cwd: string): str
 				for (const part of message.content) if (part.type === "image") imagesToReattach++;
 			}
 		} else if (message.role === "assistant") {
-			extractFileOpsFromMessage(message, files);
 			for (const block of message.content) if (block.type === "toolCall") tally(block.name).calls++;
 		} else if (message.role === "toolResult") {
 			const count = tally(message.toolName);
