@@ -1,8 +1,11 @@
 /**
  * Lossless compaction of data dumps: JSON (including pretty JSON cut mid-value) and Python reprs as `key: value`
- * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width padding collapsed. Every transform applies only
- * where it makes the text shorter.
+ * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width columns as `|`-delimited cells when the columns
+ * line up (their padding collapsed otherwise). Every transform applies only where it makes the text shorter.
  */
+
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 
 /** A number whose source spelling `JSON.stringify` would not preserve (`9007199254740993`, `1.0`), kept as-is. */
 interface RawJson {
@@ -381,6 +384,166 @@ function alignedBlock(lines: readonly string[]): LineBlock | undefined {
 	return run;
 }
 
+/** Printable ASCII: one UTF-16 code unit per display column. */
+const ASCII_LINE = /^[\x20-\x7e]*$/;
+
+/** How a line maps onto display columns: printable ASCII is one code unit per column. */
+type LineLayout =
+	| { readonly plain: true; readonly width: number }
+	| {
+			readonly plain: false;
+			readonly width: number;
+			readonly length: number;
+			/** Code-unit index of each grapheme start, ending with the line's length. */
+			readonly units: readonly number[];
+			/** Display column of each grapheme start, ending with the line's width. */
+			readonly columns: readonly number[];
+			/** One flag per grapheme: whether it is a single space. */
+			readonly blanks: readonly boolean[];
+	  };
+
+/** `line`'s display-column layout; undefined when a tab or zero-width grapheme makes its columns ambiguous. */
+function lineLayout(line: string): LineLayout | undefined {
+	if (line.includes("\t")) return undefined;
+	if (ASCII_LINE.test(line)) return { plain: true, width: line.length };
+	const units = [0];
+	const columns = [0];
+	const blanks: boolean[] = [];
+	let unit = 0;
+	let column = 0;
+	for (const { segment } of segmentGraphemes(line)) {
+		const width = visibleWidth(segment);
+		if (width < 1) return undefined;
+		blanks.push(segment === " ");
+		unit += segment.length;
+		column += width;
+		units.push(unit);
+		columns.push(column);
+	}
+	return { plain: false, width: column, length: line.length, units, columns, blanks };
+}
+
+/** Code-unit index where display `column` starts; undefined when the column splits a grapheme. */
+function indexAt(layout: LineLayout, column: number): number | undefined {
+	if (layout.plain) return Math.min(column, layout.width);
+	if (column >= layout.width) return layout.length;
+	let lo = 0;
+	let hi = layout.columns.length - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		const at = layout.columns[mid];
+		if (at === column) return layout.units[mid];
+		if (at < column) lo = mid + 1;
+		else hi = mid - 1;
+	}
+	return undefined;
+}
+
+/** Display columns occupied by non-space text on `line` in `blank` (1 = still blank). */
+function markBlank(line: string, layout: LineLayout, blank: Uint8Array): void {
+	if (layout.plain) {
+		for (let i = 0; i < line.length; i++) if (line[i] !== " ") blank[i] = 0;
+		return;
+	}
+	const { units, columns, blanks } = layout;
+	for (let k = 0; k + 1 < units.length; k++) {
+		if (blanks[k]) continue;
+		for (let c = columns[k]; c < columns[k + 1]; c++) blank[c] = 0;
+	}
+}
+
+/** `[start, end)` display columns of `line`'s non-space runs. */
+function tokenRuns(line: string, layout: LineLayout): [number, number][] {
+	const runs: [number, number][] = [];
+	if (layout.plain) {
+		for (let i = 0; i < line.length; i++) {
+			if (line[i] === " ") continue;
+			const start = i;
+			while (i < line.length && line[i] !== " ") i++;
+			runs.push([start, i]);
+		}
+		return runs;
+	}
+	const { columns, blanks } = layout;
+	for (let k = 0; k < blanks.length; k++) {
+		if (blanks[k]) continue;
+		const start = columns[k];
+		while (k < blanks.length && !blanks[k]) k++;
+		runs.push([start, columns[k]]);
+	}
+	return runs;
+}
+
+/** Strip only ASCII-space padding from both ends of `text`; other whitespace (e.g. U+00A0) is cell content. */
+function trimAsciiSpaces(text: string): string {
+	return text.replace(/^ +| +$/g, "");
+}
+
+/**
+ * The rows of a fixed-width block as `|`-delimited cells, or undefined when its columns cannot be told apart without
+ * moving a value out of its column. A boundary is a run of 2+ display columns blank on every row, so each row gets one
+ * separator per boundary and an empty cell stays in its column (`02||bb|cc`); padding blank on every row before the
+ * first value is every row's empty first cell (`|aa|bb|cc`). A row's first value may start inside its cell, but only
+ * when it is left-aligned there or right-aligned against the cell's edge; every later value must start at a cell edge,
+ * and one row must fill every cell but a leading empty one: a row that overflows its column, or padding that only some
+ * rows share, would otherwise put values in the wrong cells.
+ */
+function alignedCells(block: readonly string[]): string[] | undefined {
+	const layouts: LineLayout[] = [];
+	let width = 0;
+	for (const line of block) {
+		const layout = lineLayout(line);
+		if (!layout) return undefined;
+		layouts.push(layout);
+		width = Math.max(width, layout.width);
+	}
+	const blank = new Uint8Array(width).fill(1);
+	for (let i = 0; i < block.length; i++) markBlank(block[i], layouts[i], blank);
+	const boundaries: [number, number][] = [];
+	for (let c = 0; c < width; c++) {
+		if (!blank[c]) continue;
+		const start = c;
+		while (c < width && blank[c]) c++;
+		if (c < width && c - start >= 2) boundaries.push([start, c]);
+	}
+	if (!boundaries.length) return undefined;
+	// Leading padding is every row's empty first cell, so no row can have a value in that cell.
+	const leading = boundaries[0][0] === 0;
+	const edges = new Set(boundaries.map(([, end]) => end));
+	const cellStarts = [0, ...boundaries.map(([, end]) => end)];
+	const cellEnds = boundaries.map(([start]) => start);
+	let fullest = 0;
+	for (let i = 0; i < block.length; i++) {
+		const runs = tokenRuns(block[i], layouts[i]);
+		for (let k = 1; k < runs.length; k++) if (!edges.has(runs[k][0])) return undefined;
+		if (runs.length) {
+			// The first value has no separator before it: anchor it to its cell's left or right edge, so padding that
+			// puts it in a later cell (`aa|bb|cc`, an empty first cell) cannot be read as the first cell's own value.
+			const [start, end] = runs[0];
+			let cell = cellStarts.length - 1;
+			while (cell > 0 && cellStarts[cell] > start) cell--;
+			if (start !== cellStarts[cell] && end !== cellEnds[cell]) return undefined;
+		}
+		fullest = Math.max(fullest, runs.length);
+	}
+	if (fullest !== boundaries.length + (leading ? 0 : 1)) return undefined;
+	const rows: string[] = [];
+	for (let i = 0; i < block.length; i++) {
+		const line = block[i];
+		let row = "";
+		let from = 0;
+		for (const [start, end] of boundaries) {
+			const startIndex = indexAt(layouts[i], start);
+			const endIndex = indexAt(layouts[i], end);
+			if (startIndex === undefined || endIndex === undefined) return undefined;
+			row += `${trimAsciiSpaces(line.slice(from, startIndex))}|`;
+			from = endIndex;
+		}
+		rows.push(row + trimAsciiSpaces(line.slice(from)));
+	}
+	return rows;
+}
+
 /** numpy array body: ≥ 5 lines of only digits, brackets, dots and padding. */
 function numarrayBlock(lines: readonly string[]): LineBlock | undefined {
 	const run = longestRun(
@@ -400,7 +563,8 @@ const csvFields = (line: string, delim: string) =>
 
 /**
  * The lossless view of an output: truncated JSON salvaged, JSON/reprs densified, CSV quotes stripped, fixed-width
- * padding to `|` (when it saves ≥ 20% of the block and > 100 chars), numeric-array padding to one space (> 100 chars).
+ * columns to `|`-delimited cells when they line up (their padding collapsed otherwise; when it saves ≥ 20% of the block
+ * and > 100 chars), numeric-array padding to one space (> 100 chars).
  */
 export function losslessView(output: string): string {
 	const lines = densify(salvageTruncated(output), false).text.split("\n");
@@ -415,10 +579,10 @@ export function losslessView(output: string): string {
 	const aligned = alignedBlock(lines);
 	if (aligned && (!csv || aligned.start >= csv.end || csv.start >= aligned.end)) {
 		const block = lines.slice(aligned.start, aligned.end);
-		const collapsed = block.map(l => l.trimEnd().replace(/ {2,}/g, "|"));
+		const compacted = alignedCells(block) ?? block.map(l => l.trimEnd().replace(/ {2,}/g, "|"));
 		const before = block.join("\n").length;
-		const saved = before - collapsed.join("\n").length;
-		if (saved >= 0.2 * before && saved > 100) collapsed.forEach((l, k) => (lines[aligned.start + k] = l));
+		const saved = before - compacted.join("\n").length;
+		if (saved >= 0.2 * before && saved > 100) compacted.forEach((l, k) => (lines[aligned.start + k] = l));
 	}
 	const num = numarrayBlock(lines);
 	if (num) {
