@@ -159,7 +159,7 @@ import {
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
-import { readColdTransiently } from "./cold-store";
+import { isColdStowed, readColdTransiently } from "./cold-store";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
@@ -1344,9 +1344,11 @@ export class SessionMaintenance {
 		});
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
-		const probePlan = planProgressiveShake(branchEntries, this.#tokenizer, config, {
-			toolResultsOnly: opts.toolResultsOnly,
-		});
+		const probePlan = readColdTransiently(() =>
+			planProgressiveShake(branchEntries, this.#tokenizer, config, {
+				toolResultsOnly: opts.toolResultsOnly,
+			}),
+		);
 		if (probePlan.items.length === 0) {
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 		}
@@ -1360,7 +1362,7 @@ export class SessionMaintenance {
 							0,
 							branchEntries.findIndex(entry => entry.id === config.keepBoundaryId),
 						);
-			let candidates = collectAllShakeRegions(branchEntries, this.#tokenizer, config);
+			let candidates = readColdTransiently(() => collectAllShakeRegions(branchEntries, this.#tokenizer, config));
 			if (opts.toolResultsOnly) candidates = candidates.filter(region => region.kind === "toolResult");
 			let ownedClient: SpotlightClient | undefined;
 			const client = opts.spotlightClient ?? (ownedClient = this.#spotlightClient());
@@ -1396,11 +1398,13 @@ export class SessionMaintenance {
 		}
 		let artifactId = reservedArtifact.id;
 		const buildPlan = (id: string | undefined) =>
-			planProgressiveShake(branchEntries, this.#tokenizer, config, {
-				scores: ranking?.scores,
-				artifactId: id,
-				toolResultsOnly: opts.toolResultsOnly,
-			});
+			readColdTransiently(() =>
+				planProgressiveShake(branchEntries, this.#tokenizer, config, {
+					scores: ranking?.scores,
+					artifactId: id,
+					toolResultsOnly: opts.toolResultsOnly,
+				}),
+			);
 
 		let plan = buildPlan(artifactId);
 		// The reservation is an empty `<id>.log` until written; any exit that leaves it empty removes it.
@@ -1534,7 +1538,10 @@ export class SessionMaintenance {
 		// assistant. Only the continuity note can reclaim those tokens.
 		const before =
 			message.stopReason === "aborted"
-				? this.#tokenizer.countMessages(convertToLlm([message], wire.model), countOptions)
+				? this.#tokenizer.countMessages(
+						convertToLlm([isColdStowed(message, "content") ? { ...message } : message], wire.model),
+						countOptions,
+					)
 				: this.#tokenizer.countMessage(message, countOptions);
 		const after = this.#tokenizer.countMessage({ ...message, content: stripThinking(message.content) }, countOptions);
 		return Math.max(0, before - after);

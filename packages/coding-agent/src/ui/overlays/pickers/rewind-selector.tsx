@@ -56,6 +56,7 @@ import {
 	type TranscriptEntryLike,
 	userTurnLabel,
 } from "../../../session/transcript/transcript-entry";
+import { readColdTransiently } from "../../../session/cold-store";
 import type { JobResultLookup } from "../../../session/transcript/tool-execution";
 import "../../styles/pickers/rewind";
 import type { RewindLookTerm } from "../../styles/pickers/rewind";
@@ -142,30 +143,32 @@ export function hasRewindPoint(entries: readonly TranscriptEntryLike[]): boolean
 
 /** The rewind points of `entries`: one per user prompt and per assistant reply (tool results join the reply, which rewinds onto its last result). */
 function rewindTargets(entries: readonly TranscriptEntryLike[]): RewindTarget[] {
-	const targets: RewindTarget[] = [];
-	for (const entry of entries) {
-		if (isRewindPoint(entry)) {
-			const message = entry.message;
-			targets.push({
-				entryId: entry.id,
-				turnId: entry.id,
-				isUserTurn: message.role === "user",
-				text: textOf(message.content),
-				messages: [message],
-			});
-		} else if (entry.type === "message" && entry.message.role === "toolResult" && targets.length > 0) {
-			// The reply's rewind point moves onto its trailing result: rewinding keeps the tool output.
-			const message = entry.message;
-			const last = targets.pop()!;
-			targets.push({
-				...last,
-				entryId: entry.id,
-				text: `${last.text}\n${textOf(message.content)}`,
-				messages: [...last.messages, message],
-			});
+	return readColdTransiently(() => {
+		const targets: RewindTarget[] = [];
+		for (const entry of entries) {
+			if (isRewindPoint(entry)) {
+				const message = entry.message;
+				targets.push({
+					entryId: entry.id,
+					turnId: entry.id,
+					isUserTurn: message.role === "user",
+					text: textOf(message.content),
+					messages: [message],
+				});
+			} else if (entry.type === "message" && entry.message.role === "toolResult" && targets.length > 0) {
+				// The reply's rewind point moves onto its trailing result: rewinding keeps the tool output.
+				const message = entry.message;
+				const last = targets.pop()!;
+				targets.push({
+					...last,
+					entryId: entry.id,
+					text: `${last.text}\n${textOf(message.content)}`,
+					messages: [...last.messages, message],
+				});
+			}
 		}
-	}
-	return targets;
+		return targets;
+	});
 }
 
 /**
@@ -502,10 +505,12 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 				.map(path => {
 					// A sibling branch below a fork leaves the turns above it out.
 					const lane = laneOf(path.entries, path.entries[0]!.parentId !== null);
-					const firstUser = path.entries.find(isUserTurnEntry);
-					const label = replay
-						? (firstUser && userTurnLabel(firstUser)) || path.rootId
-						: (lane.targets?.[0]?.text.split("\n")[0] ?? "");
+					const label = readColdTransiently(() => {
+						const firstUser = path.entries.find(isUserTurnEntry);
+						return replay
+							? (firstUser && userTurnLabel(firstUser)) || path.rootId
+							: (lane.targets?.[0]?.text.split("\n")[0] ?? "");
+					});
 					return { rootId: path.rootId, label: counted(label, path.rootId), lane };
 				});
 			forks.set(turn.turnId, found);

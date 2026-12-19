@@ -20,7 +20,6 @@ import {
 	advisorTreeDisplay,
 	collectToolCalls,
 	entrySearchText,
-	formatToolCall,
 	joinTextContent,
 	modelUsageLabel,
 	SEARCH_TEXT_LIMIT,
@@ -182,7 +181,7 @@ function entryPartsImpl(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, 
 			}
 			case "toolResult": {
 				const call = message.toolCallId ? toolCalls.get(message.toolCallId) : undefined;
-				if (call) return [{ t: formatToolCall(call.name, call.arguments), s: "muted" }];
+				if (call) return [{ t: call.label, s: "muted" }];
 				return [{ t: `[${message.toolName ?? "tool"}]`, s: "muted" }];
 			}
 			case "bashExecution":

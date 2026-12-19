@@ -4994,10 +4994,12 @@ export class SessionManager {
 		return 0;
 	}
 
-	/** Restore stowed fields on entries inside the active context window after leaf navigation. */
+	/** Restore stowed fields on entries inside the active context window and active branch state after leaf navigation. */
 	#hydrateActiveContext(): void {
 		const branch = this.#index.branchView();
 		const contextStart = this.#activeContextStart(branch);
+		let sawModeChange = false;
+		const seenCustomTypes = new Set<string>();
 		for (let index = contextStart; index < branch.length; index++) {
 			const entry = branch[index]!;
 			if (entry.type === "message") {
@@ -5018,13 +5020,33 @@ export class SessionManager {
 				if (isColdStowed(entry, "content")) void entry.content;
 				if (isColdStowed(entry, "details")) void entry.details;
 			} else if (entry.type === "custom") {
+				seenCustomTypes.add(entry.customType);
 				if (isColdStowed(entry, "data")) {
 					void entry.data;
 					if (entry.customType === JOB_RESULT_CUSTOM_TYPE) forgetStowedJobResultCallId(entry);
 					else if (entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) forgetStowedToolStartCallId(entry);
 				}
 			} else if (entry.type === "mode_change") {
+				sawModeChange = true;
 				if (isColdStowed(entry, "data")) void entry.data;
+			}
+		}
+		// Hydrate the active branch's latest mode_change and latest custom entry per customType even when they sit
+		// before contextStart (e.g. after branching to an internal node whose mode/custom was superseded on leaves).
+		for (let index = contextStart - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "mode_change") {
+				if (sawModeChange) continue;
+				sawModeChange = true;
+				if (isColdStowed(entry, "data")) void entry.data;
+			} else if (entry.type === "custom") {
+				if (seenCustomTypes.has(entry.customType)) continue;
+				seenCustomTypes.add(entry.customType);
+				if (isColdStowed(entry, "data")) {
+					void entry.data;
+					if (entry.customType === JOB_RESULT_CUSTOM_TYPE) forgetStowedJobResultCallId(entry);
+					else if (entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) forgetStowedToolStartCallId(entry);
+				}
 			}
 		}
 	}

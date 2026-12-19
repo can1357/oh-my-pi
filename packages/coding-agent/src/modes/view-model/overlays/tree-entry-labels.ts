@@ -14,10 +14,10 @@ import { shortenPath, toPathList } from "../../../utils/render-utils";
 /** Per-message cap on text folded into a row or the search index. */
 export const SEARCH_TEXT_LIMIT = 200;
 
-/** An assistant tool call, looked up by a tool result's `toolCallId`. */
+/** An assistant tool call formatted for tree rows, without retaining full raw tool arguments. */
 export interface TreeToolCall {
 	name: string;
-	arguments: Record<string, unknown>;
+	label: string;
 }
 
 /** The shape of a tree node the label helpers walk. */
@@ -37,10 +37,9 @@ export function collectToolCalls(roots: readonly TreeNodeLike[]): Map<string, Tr
 			if (message?.role === "assistant" && Array.isArray(message.content)) {
 				for (const block of message.content) {
 					if (isRecord(block) && block.type === "toolCall" && typeof block.id === "string") {
-						calls.set(block.id, {
-							name: String(block.name),
-							arguments: isRecord(block.arguments) ? block.arguments : {},
-						});
+						const name = String(block.name);
+						const args = isRecord(block.arguments) ? block.arguments : {};
+						calls.set(block.id, { name, label: formatToolCall(name, args) });
 					}
 				}
 			}
