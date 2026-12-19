@@ -23,7 +23,7 @@ const arkSessionNotification = type({
 	sessionId: "string",
 	update: {
 		sessionUpdate:
-			"'agent_thought_chunk' | 'agent_message_chunk' | 'tool_call' | 'tool_call_update' | 'plan' | 'plan_update' | 'available_commands_update' | 'current_mode_update' | 'config_option_update' | 'session_info_update' | 'usage_update'",
+			"'agent_thought_chunk' | 'agent_message_chunk' | 'user_message_chunk' | 'tool_call' | 'tool_call_update' | 'plan' | 'plan_update' | 'available_commands_update' | 'current_mode_update' | 'config_option_update' | 'session_info_update' | 'usage_update'",
 	},
 });
 
@@ -179,6 +179,51 @@ describe("ACP event mapper", () => {
 		const delta = { type: "text_delta", delta: "final response" };
 		expect(map({ type: "message_update", message, assistantMessageEvent: delta }, streamed.options)).toHaveLength(1);
 		expect(map({ type: "message_end", message }, streamed.options)).toEqual([]);
+	});
+
+	it("forwards displayed custom messages live as they replay, and only once", () => {
+		const advisor = {
+			role: "custom",
+			customType: "advisor",
+			content: '<advisory severity="concern">Check the migration first.</advisory>',
+			display: true,
+			timestamp: Date.now(),
+		};
+		expect(map({ type: "message_start", message: advisor })).toEqual([]);
+		const updates = map({ type: "message_end", message: advisor });
+		expect(updates.map(update => update.update)).toEqual([
+			{
+				sessionUpdate: "user_message_chunk",
+				content: { type: "text", text: advisor.content },
+				messageId: expect.any(String),
+			},
+		]);
+
+		const hook = {
+			role: "hookMessage",
+			customType: "ext",
+			content: [
+				{ type: "text", text: "note" },
+				{ type: "image", data: "blob:1", mimeType: "image/png" },
+			],
+			display: true,
+		};
+		const hookUpdates = map({ type: "message_end", message: hook }, { resolveImageData: () => "aW1n" });
+		const [first] = hookUpdates;
+		const messageId = first?.update.sessionUpdate === "user_message_chunk" ? first.update.messageId : undefined;
+		expect(messageId).toEqual(expect.any(String));
+		expect(hookUpdates.map(update => update.update)).toEqual([
+			{ sessionUpdate: "user_message_chunk", content: { type: "text", text: "note" }, messageId },
+			{
+				sessionUpdate: "user_message_chunk",
+				content: { type: "image", data: "aW1n", mimeType: "image/png" },
+				messageId,
+			},
+		]);
+
+		// Hidden model-only reminders and the client's own prompt never echo.
+		expect(map({ type: "message_end", message: { ...advisor, display: false } })).toEqual([]);
+		expect(map({ type: "message_end", message: { role: "user", content: "hi", timestamp: 0 } })).toEqual([]);
 	});
 
 	it("keeps write agent:// messages off the ACP session stream", () => {
