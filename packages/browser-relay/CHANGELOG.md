@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The Chrome relay's pixel arrow fills on press and trails off during drags. Keycaps and scroll arrows replace the text labels.
+
 ## [19.8.0] - 2026-12-17
 
 ### Changed

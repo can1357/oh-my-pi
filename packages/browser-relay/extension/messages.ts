@@ -9,6 +9,7 @@
  */
 import type { ImageContent } from "@oh-my-pi/pi-wire";
 import type {
+	OverlayAppearance,
 	OverlayInput,
 	PanelCollabHost,
 	PanelInstall,
@@ -17,7 +18,7 @@ import type {
 
 export { NATIVE_HOST, OVERLAY_HOST_TAG } from "../../coding-agent/src/tools/browser/relay/protocol";
 export type { FromNativeHost, ToNativeHost } from "../../coding-agent/src/tools/browser/relay/protocol";
-export type { OverlayInput, PanelCollabHost, PanelInstall, PanelPastSession };
+export type { OverlayAppearance, OverlayInput, PanelCollabHost, PanelInstall, PanelPastSession };
 
 // ---- shared shapes -------------------------------------------------------------
 

@@ -112,10 +112,20 @@ export const CANCELLED_RELEASE_POINT = -7919;
 export type OverlayAction = "mount" | "unmount" | "hide" | "show";
 
 /**
+ * How the overlay draws the arrow of the agent that sent an input: `dark` for the dark face, `fill` its three gradient
+ * stops (0xRRGGBB). Without `fill` the arrow keeps omp's own colors; an input without an appearance draws the light face.
+ */
+export interface OverlayAppearance {
+	dark: boolean;
+	fill?: readonly [number, number, number];
+}
+
+/**
  * Acknowledged root-session input for the overlay to draw; `x`/`y` are viewport CSS pixels as sent to
  * `Input.dispatchMouseEvent`, and a move's `buttons` is the pressed-buttons mask it was sent with, if any.
+ * `appearance` is the one the sending client last set (`OMP.setCursorAppearance`) before it sent the input.
  */
-export type OverlayInput =
+export type OverlayInput = { appearance?: OverlayAppearance } & (
 	| { kind: "move"; x: number; y: number; buttons?: number }
 	| { kind: "release" | "wheel"; x: number; y: number }
 	| {
@@ -125,7 +135,8 @@ export type OverlayInput =
 			button: "left" | "middle" | "right" | "back" | "forward" | "none";
 			clickCount: number;
 	  }
-	| { kind: "key" };
+	| { kind: "key" }
+);
 
 /** Side-panel requests the extension forwards to the relay ({@link PANEL_PROTOCOL_VERSION}). */
 export type PanelCall =
