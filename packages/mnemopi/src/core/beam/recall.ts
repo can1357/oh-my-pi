@@ -544,11 +544,15 @@ function factsHaveScopeColumn(beam: BeamMemoryState): boolean {
 	return rows.some(row => asString(row.name) === "scope");
 }
 
-function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where: string; params: DbValue[] } {
-	const prefix = tableAlias.length === 0 ? "" : `${tableAlias}.`;
-	const scope = factsHaveScopeColumn(beam)
+/** The facts a session sees by scope: its own, and the global ones where a bank has `scope`. Bound: the session id. */
+function factScopeWhere(beam: BeamMemoryState, prefix: string): string {
+	return factsHaveScopeColumn(beam)
 		? `(${prefix}session_id = ? OR ${prefix}scope = 'global')`
 		: `${prefix}session_id = ?`;
+}
+
+function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where: string; params: DbValue[] } {
+	const prefix = tableAlias.length === 0 ? "" : `${tableAlias}.`;
 	// A fact is a derivative of the working_memory row it was extracted from: once that row is
 	// explicitly superseded (`memory_edit invalidate`) or has expired, the fact must stop
 	// surfacing — otherwise an explicit invalidation is silently defeated at the fact layer.
@@ -556,7 +560,26 @@ function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where
 	// fts_episodes visibility predicates). Facts whose source row no longer exists stay
 	// visible: nothing contradicts them.
 	const sourceSuperseded = `NOT EXISTS (SELECT 1 FROM working_memory w WHERE w.id = ${prefix}source_msg_id AND (w.superseded_by IS NOT NULL OR (w.valid_until IS NOT NULL AND w.valid_until <= ?)))`;
-	return { where: `${scope} AND ${sourceSuperseded}`, params: [beam.sessionId, nowIso()] };
+	return { where: `${factScopeWhere(beam, prefix)} AND ${sourceSuperseded}`, params: [beam.sessionId, nowIso()] };
+}
+
+/**
+ * The most facts in a session's scope that fact recall's substring fallback reads through the session (and scope)
+ * indexes. Over it, a token is looked up in the trigram index instead. A read of that many rows takes about 2 ms; the
+ * trigram index walks every posting of the token in the whole bank, other sessions' included, which on a bank where
+ * other sessions hold the token often takes far longer. At or under it the session read is the bounded one.
+ *
+ * @internal Exported for tests.
+ */
+export const FACT_SESSION_READ_CAP = 5_000;
+
+function sessionFactsWithinReadCap(beam: BeamMemoryState): boolean {
+	const row = queryGet(
+		beam,
+		`SELECT count(*) AS n FROM (SELECT 1 FROM facts WHERE ${factScopeWhere(beam, "")} LIMIT ?)`,
+		[beam.sessionId, FACT_SESSION_READ_CAP + 1],
+	);
+	return asNumber(row?.n) <= FACT_SESSION_READ_CAP;
 }
 
 function buildWhere(
@@ -1466,12 +1489,12 @@ export function factRecall(beam: BeamMemoryState, query: string, topK = 30): Fac
 	}
 	if (matched.length === 0) {
 		// Substring fallback: facts whose subject, predicate or object is `LIKE '%token%'`, which folds ASCII case
-		// and reads `_` as any one character. The trigram index finds candidates for each run of three or more
-		// characters between `_`s. It also folds non-ASCII case, so the `LIKE` test on each candidate keeps exactly
-		// the rows a scan of `facts` keeps, in the rowid order that scan returns them. A token with no such run
-		// cannot be served by a trigram index: it reads the visible facts through the session (and scope) indexes,
-		// in rowid order.
-		const trigram = tableExists(beam, "fts_facts_trigram");
+		// and reads `_` as any one character. A session whose scope holds at most FACT_SESSION_READ_CAP facts has
+		// them read through the session (and scope) indexes, in rowid order. A larger one has the trigram index find
+		// candidates for each run of three or more characters between `_`s. It also folds non-ASCII case, so the
+		// `LIKE` test on each candidate keeps exactly the rows a scan of `facts` keeps, in the rowid order that scan
+		// returns them. A token with no such run cannot be served by a trigram index, and reads the session as well.
+		const trigram = tableExists(beam, "fts_facts_trigram") && !sessionFactsWithinReadCap(beam);
 		const seen = new Set<number>();
 		const visibility = factVisibilityWhere(beam, "facts");
 		for (const token of expandedTokens(query).slice(0, 6)) {
