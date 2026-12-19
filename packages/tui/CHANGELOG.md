@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The working spinner is a three-dot snake around the full Braille cell (`⠙⠸⢰⣠⣄⡆⠇⠋`), so it sits vertically centered instead of high
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
 
 ### Fixed
 
