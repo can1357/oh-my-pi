@@ -4,6 +4,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Archive,
 	type ArchiveView,
@@ -58,6 +59,7 @@ import {
 	upsertFileOperations,
 	viewWithoutFrames,
 	viewWithoutThinking,
+	archiveFormatStalenessNote,
 	wrap,
 } from "../src";
 
@@ -1498,4 +1500,24 @@ describe("data URL elision", () => {
 		const marker = "[…78008ch elided…]";
 		expect(out).toContain(`${DIM_ON}${"[".repeat(1200)} ${marker} ${"[".repeat(792)};base64,${DIM_OFF}`);
 	}, 2_000);
+});
+
+describe("archiveFormatStalenessNote", () => {
+	const archive: Archive = { frames: [], totalChars: 0, truncatedChars: 0 };
+
+	it("returns no note for archives without a version stamp", () => {
+		expect(archiveFormatStalenessNote(archive)).toBeUndefined();
+		expect(archiveFormatStalenessNote(undefined)).toBeUndefined();
+	});
+
+	it("returns no note when the writing version matches the runtime", () => {
+		expect(archiveFormatStalenessNote({ ...archive, runtimeVersion: VERSION })).toBeUndefined();
+	});
+
+	it("names both versions for a foreign version stamp", () => {
+		const note = archiveFormatStalenessNote({ ...archive, runtimeVersion: "0.0.0-ancient" });
+		expect(note).toContain("0.0.0-ancient");
+		expect(note).toContain(VERSION);
+		expect(note).toContain("re-issue it in the current format");
+	});
 });

@@ -73,10 +73,11 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { resolveImageCountBudget, resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { renderSnapcompactPng, resolveSnapcompactFont } from "@oh-my-pi/pi-natives";
-import { formatGroupedPaths, isRecord, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { formatGroupedPaths, isRecord, prompt, VERSION, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import fileOperationsTemplate from "./prompts/file-operations.md" with { type: "text" };
 import snapcompactSummaryPrompt from "./prompts/snapcompact-summary.md" with { type: "text" };
+import archiveFormatStalenessTemplate from "./prompts/archive-format-staleness.md" with { type: "text" };
 
 // ============================================================================
 // Shapes
@@ -645,6 +646,10 @@ export interface Archive {
 	 *  reasoning ({@link SerializeOptions.includeThinking} `false`), when this
 	 *  archive carries it. Read through {@link viewWithoutThinking}. */
 	withoutThinking?: ArchiveView;
+	/** omp version that wrote this archive. A newer runtime uses it to flag
+	 *  archived tool calls that may use outdated tool formats
+	 *  (see {@link withArchiveFormatStaleness}). Absent on legacy archives. */
+	runtimeVersion?: string;
 }
 
 /** What a reader gets for one compaction: the summary text and the archive it introduces. */
@@ -1842,6 +1847,9 @@ function validateArchive(candidate: unknown): Archive | undefined {
 		frames,
 		totalChars: typeof archive.totalChars === "number" ? archive.totalChars : 0,
 		truncatedChars: typeof archive.truncatedChars === "number" ? archive.truncatedChars : 0,
+		...(typeof archive.runtimeVersion === "string" && archive.runtimeVersion.length > 0
+			? { runtimeVersion: archive.runtimeVersion }
+			: {}),
 		...(text !== undefined ? { text } : {}),
 		...(textHead !== undefined ? { textHead } : {}),
 		...(textTail !== undefined ? { textTail } : {}),
@@ -2508,6 +2516,27 @@ function summaryFileSection(summary: string): string | undefined {
 	return files.length > 0 ? files : undefined;
 }
 
+/**
+ * A note for archives written by a different runtime version, returned for the
+ * caller to attach as a leading text block beside the runtime-built archive
+ * blocks. Render layer only: the stored compaction summary is never modified,
+ * so `entry.summary === message.summary` matching in session maintenance keeps
+ * working. Archived tool calls are stored verbatim; when a tool default changed
+ * between the compacting and the running version (e.g. `edit.mode` hashline →
+ * sloppy), replaying them verbatim is rejected until the agent re-issues the
+ * call in the current format. Legacy archives predate the version stamp and
+ * get no note (#23295).
+ */
+export function archiveFormatStalenessNote(archive: Archive | undefined): string | undefined {
+	if (!archive?.runtimeVersion || archive.runtimeVersion === VERSION) return undefined;
+	return prompt
+		.render(archiveFormatStalenessTemplate, {
+			archiveVersion: archive.runtimeVersion,
+			runtimeVersion: VERSION,
+		})
+		.trimEnd();
+}
+
 /** Options for {@link viewWithoutFrames}. */
 export interface ViewWithoutFramesOptions {
 	/** `false` for a reader that excludes assistant reasoning ({@link readerIncludesThinking}). */
@@ -2671,11 +2700,20 @@ export async function compact<TMessage = Message>(
 					(excludeThinking ? unscopedTailLength(previousArchive) : 0)
 				: 0);
 
-		return { archiveText, high, low, maxFrames, droppedChars, includedPreviousSummary };
+		return {
+			archiveText,
+			high,
+			low,
+			maxFrames,
+			droppedChars,
+			includedPreviousSummary,
+			previousStamp: previousArchive?.runtimeVersion,
+			hasPreviousArchive: previousArchive !== undefined,
+		};
 	});
 	await Bun.sleep(0);
 
-	const { archiveText, high, includedPreviousSummary } = source;
+	const { archiveText, high, includedPreviousSummary, previousStamp, hasPreviousArchive } = source;
 	const planned = archiveText
 		? withLoopPhase(COMPACT_LOOP_PHASE, () => planArchive(archiveText, high, source.low, source.maxFrames))
 		: undefined;
@@ -2768,6 +2806,11 @@ export async function compact<TMessage = Message>(
 		layout.keptText.length > 0 && layout.textTail.length > 0
 			? `${layout.keptText.slice(0, layout.keptText.length - layout.textTail.length)}${textTail}`
 			: layout.keptText;
+	// Stamp the archive with the version that wrote it — but the archive is
+	// cumulative (earlier compactions' text is carried forward), so an existing
+	// stamp is kept (oldest wins) and a legacy unstamped archive stays unstamped;
+	// only a fresh archive gets the current version (#23295).
+	const runtimeVersion = previousStamp ?? (hasPreviousArchive ? undefined : VERSION);
 	const archive: Archive = {
 		frames,
 		totalChars,
@@ -2775,6 +2818,7 @@ export async function compact<TMessage = Message>(
 		...(persistedText.length > 0 ? { text: persistedText } : {}),
 		...(textHead ? { textHead } : {}),
 		...(textTail ? { textTail } : {}),
+		...(runtimeVersion ? { runtimeVersion } : {}),
 	};
 
 	const textNote = textChars > 0 ? ` (+${textChars.toLocaleString()} chars as text)` : "";
