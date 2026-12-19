@@ -188,16 +188,13 @@ pub(crate) fn defers_to_path(name: &BStr, argv: &[BString]) -> bool {
 /// Whether pi's command `name`, resolved to `resolved`, gives way to
 /// `PATH`'s program as the sole command of a background job
 /// ([`Host::prefers_background_program`](crate::bash::Host::prefers_background_program)):
-/// only those whose whole effect is a process lifetime (`sleep`, `yes`,
-/// `timeout`), so `$!` names a pid OS tools see. Any other extra keeps its
-/// own dialect and the `scheme://` paths only builtins open.
+/// only those whose whole effect is a process lifetime (`sleep`, `yes`), so
+/// `$!` names a pid OS tools see. Any other extra keeps its own dialect and
+/// the `scheme://` paths only builtins open. `timeout` is one of them: its
+/// operand is a shell command line (`timeout 30 pidwait -p "$pid"` runs pi's
+/// builtin), so `PATH`'s program, which execs its operand, cannot stand in.
 pub(crate) fn prefers_background_program(name: &BStr, resolved: &Resolved) -> bool {
-	const PROGRAMS: [&[u8]; 3] = [b"sleep", b"timeout", b"yes"];
-	// A GNU-style invocation must not acquire System32's incompatible
-	// grammar just because it has an `&` (notably `timeout N COMMAND`).
-	if cfg!(windows) && crate::cmd_dialect::shadows_windows_program(name) {
-		return false;
-	}
+	const PROGRAMS: [&[u8]; 2] = [b"sleep", b"yes"];
 	matches!(resolved, Resolved::Native(_) | Resolved::Tool(_))
 		&& PROGRAMS.contains(&name.as_bytes())
 }
