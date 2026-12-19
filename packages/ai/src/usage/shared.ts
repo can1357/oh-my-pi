@@ -1,6 +1,6 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
 import { ProviderHttpError } from "../error/classes";
-import type { UsageAmount, UsageStatus } from "../usage";
+import type { CredentialRankingStrategy, UsageAmount, UsageStatus } from "../usage";
 
 /** Milliseconds in one hour. */
 export const HOUR_MS = 60 * 60 * 1000;
@@ -59,6 +59,24 @@ export function throwOnUsageAuthFailure(response: Response, endpointName: string
 		);
 	}
 }
+
+/**
+ * Shared multi-key ranking for providers that expose rolling 5h, weekly, and
+ * monthly quota windows (OpenCode Go and OpenKodo). Ranks by real headroom on
+ * the rolling 5h primary and weekly secondary windows; the monthly window is
+ * display-only and excluded from credential-wide exhaustion scope.
+ */
+export const fiveHourWeeklyRankingStrategy: CredentialRankingStrategy = {
+	findWindowLimits: report => ({
+		primary: report.limits.find(limit => limit.id === "rolling-5h"),
+		secondary: report.limits.find(limit => limit.id === "weekly"),
+	}),
+	scopeLimits: report => report.limits.filter(limit => limit.id !== "monthly"),
+	windowDefaults: {
+		primaryMs: 5 * HOUR_MS,
+		secondaryMs: 7 * DAY_MS,
+	},
+};
 
 /**
  * Builds an amount from absolute counters. Without an authoritative

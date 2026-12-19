@@ -5790,7 +5790,7 @@ export function scalewayModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
-/** OpenKodo: public `/v1/models` roster; chat rows advertise `tools`, and the bundled seed carries prices. */
+/** OpenKodo: credential-scoped `/v1/models` chat roster; chat rows advertise `tools`, and the bundled seed carries prices. */
 function mapOpenKodoModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
@@ -5811,29 +5811,19 @@ function mapOpenKodoModel(
 			? reasoningInfo.efforts
 			: undefined;
 	const efforts = reasoning ? parseWireEfforts(levels) : [];
-	const acceptsNone = levels?.some(level => level === "none" || level === "off") ?? false;
-	const thinking: ThinkingConfig | undefined =
-		efforts.length > 0
-			? {
-					mode: "effort",
-					efforts,
-					...(efforts.includes(Effort.High) && { defaultLevel: Effort.High }),
-					requiresEffort: !acceptsNone,
-				}
-			: undefined;
+	const acceptsNone = levels?.includes("none") ?? false;
+	const advertised: AdvertisedReasoning = !reasoning
+		? { kind: "none" }
+		: efforts.length > 0
+			? { kind: "ladder", efforts, acceptsNone, requiresEffort: !acceptsNone }
+			: { kind: "native" };
+	const mapped = withAdvertisedEfforts(model, advertised, false) as ModelSpec<"openai-completions">;
 	const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 	const inputModalities = architecture?.input_modalities;
-	const compat = acceptsNone ? { ...model.compat, reasoningDisableMode: "none-effort" as const } : model.compat;
-	return {
-		...model,
-		reasoning,
-		input: Array.isArray(inputModalities) ? toInputCapabilities(inputModalities) : model.input,
-		...(thinking !== undefined ? { thinking } : { thinking: undefined }),
-		...(compat !== undefined && { compat }),
-	};
+	return Array.isArray(inputModalities) ? { ...mapped, input: toInputCapabilities(inputModalities) } : mapped;
 }
 
-/** OpenKodo: public authoritative `/v1/models`; the seed row is the sole bundled price reference. */
+/** OpenKodo: credential-scoped authoritative `/v1/models`; the seed row is the sole bundled price reference. */
 export function openkodoModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("openkodo") ?? "https://api.openkodo.ai/v1";
 	return createOpenAICompatibleModelManagerOptions({

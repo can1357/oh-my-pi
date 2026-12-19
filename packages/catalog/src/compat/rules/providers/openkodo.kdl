@@ -26,16 +26,13 @@ provider "openkodo" {
 
 	// `deepseek-v4.1-flash-1214` classifies as DeepSeek Flash revision 4.1.0;
 	// the DeepSeek class already supplies the low/high/max ladder and V4.1
-	// image carve-out. OpenKodo's rows advertise `none` alongside that ladder,
-	// so the deployment adds the explicit off switch and high default.
+	// image carve-out. OpenKodo's rows advertise `none` alongside that ladder
+	// and default to high, so only those deployment facts live here.
 	class "deepseek" {
 		family "flash" {
 			revision ">=4.1 <4.2" {
-				thinking-mode "effort"
-				thinking-efforts "low" "high" "max"
 				thinking-default-level "high"
 				reasoning-disable-mode "none-effort"
-				input-modalities "text" "image"
 			}
 		}
 	}

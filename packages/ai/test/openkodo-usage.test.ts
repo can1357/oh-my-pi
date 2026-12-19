@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { ProviderHttpError } from "../src/error";
 import { defaultRankingStrategy, defaultUsageProvider } from "../src/usage/registry";
-import { openkodoRankingStrategy, openkodoUsageProvider } from "../src/usage/openkodo";
+import { openkodoUsageProvider } from "../src/usage/openkodo";
+import { fiveHourWeeklyRankingStrategy } from "../src/usage/shared";
 import { recordingFetch } from "./helpers/tai12";
 
 const DEFAULT_USAGE_URL = "https://api.openkodo.ai/api/plugin/usage";
@@ -184,19 +185,24 @@ describe("openkodo ranking strategy", () => {
 		const report = await usage();
 		if (!report) throw new Error("expected report");
 
-		const windows = openkodoRankingStrategy.findWindowLimits(report);
+		const windows = fiveHourWeeklyRankingStrategy.findWindowLimits(report);
 		expect(windows.primary?.id).toBe("rolling-5h");
 		expect(windows.secondary?.id).toBe("weekly");
-		expect(openkodoRankingStrategy.scopeLimits?.(report).map(limit => limit.id)).toEqual(["rolling-5h", "weekly"]);
-		expect(openkodoRankingStrategy.windowDefaults).toEqual({
+		expect(fiveHourWeeklyRankingStrategy.scopeLimits?.(report).map(limit => limit.id)).toEqual([
+			"rolling-5h",
+			"weekly",
+		]);
+		expect(fiveHourWeeklyRankingStrategy.windowDefaults).toEqual({
 			primaryMs: 5 * 3_600_000,
 			secondaryMs: 7 * 24 * 3_600_000,
 		});
 	});
 
-	it("is wired into the default registries", () => {
+	it("is wired into the default registries alongside opencode-go", () => {
 		expect(defaultUsageProvider("openkodo")).toBe(openkodoUsageProvider);
-		expect(defaultRankingStrategy("openkodo")).toBe(openkodoRankingStrategy);
+		expect(defaultRankingStrategy("openkodo")).toBe(fiveHourWeeklyRankingStrategy);
+		expect(defaultRankingStrategy("opencode-go")).toBe(fiveHourWeeklyRankingStrategy);
+		expect(defaultRankingStrategy("openkodo")).toBe(defaultRankingStrategy("opencode-go"));
 		expect(openkodoUsageProvider.supports?.({ provider: "openkodo", credential: { type: "api_key" } })).toBe(true);
 		expect(openkodoUsageProvider.validatesCredentials).toBe(true);
 	});

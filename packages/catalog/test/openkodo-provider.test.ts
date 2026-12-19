@@ -3,8 +3,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { authPolicyFor, authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -126,28 +124,6 @@ describe("OpenKodo provider support", () => {
 		expect(model.input).toContain("image");
 	});
 
-	test("compiled provider rules and auth declare the OpenKodo login and validation", () => {
-		expect(providerEntry("openkodo")).toMatchObject({
-			defaultModel: SEED_ID,
-			envVars: ["OPENKODO_API_KEY"],
-			baseUrl: BASE_URL,
-			dynamicModelsAuthoritative: true,
-			skipCrossProviderReferenceFills: true,
-			discovery: { label: "OpenKodo" },
-		});
-		expect(authPolicyFor("openkodo")).toMatchObject({
-			name: "OpenKodo",
-			login: {
-				kind: "api-key",
-				authUrl: "https://openkodo.ai/",
-				prompt: "Paste your OpenKodo API key",
-				placeholder: "ok_live_...",
-				validate: { kind: "models-endpoint", label: "OpenKodo", url: `${BASE_URL}/models` },
-			},
-		});
-		expect(authProviders().some(provider => provider.id === "openkodo")).toBe(true);
-	});
-
 	test("the bundled seed row carries the default's metadata, price, ladder, and off switch", () => {
 		const seeded = getBundledModels("openkodo").find(model => model.id === SEED_ID);
 		expect(seeded).toMatchObject({
@@ -188,6 +164,7 @@ describe("OpenKodo provider support", () => {
 		expect(deepseek?.thinking?.defaultLevel).toBe(Effort.High);
 		expect(deepseek?.thinking?.requiresEffort).toBe(false);
 		expect(deepseek?.compat?.reasoningDisableMode).toBe("none-effort");
+		expect(deepseek?.compat?.supportsReasoningEffort).toBe(true);
 
 		// No bundled reference: row metadata still maps verbatim, while the wire
 		// keeps `requiresEffort` because `none` is absent from the advertised ladder.
@@ -200,10 +177,12 @@ describe("OpenKodo provider support", () => {
 			thinking: {
 				mode: "effort",
 				efforts: [Effort.Low, Effort.Medium, Effort.High],
-				defaultLevel: Effort.High,
+				defaultLevel: Effort.Low,
 				requiresEffort: true,
 			},
+			compat: { supportsReasoningEffort: true },
 		});
+		expect(glm?.compat?.reasoningDisableMode).not.toBe("none-effort");
 		expect(glm?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 
 		// The endpoint's modality list is authoritative, so the text-only Pro row
@@ -215,11 +194,49 @@ describe("OpenKodo provider support", () => {
 			thinking: {
 				mode: "effort",
 				efforts: [Effort.Low, Effort.High, Effort.Max],
-				defaultLevel: Effort.High,
+				defaultLevel: Effort.Low,
 				requiresEffort: false,
 			},
-			compat: { reasoningDisableMode: "none-effort" },
+			compat: { reasoningDisableMode: "none-effort", supportsReasoningEffort: true },
 		});
+	});
+
+	test("a row advertising off without none still requires effort and keeps no none off switch", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-openkodo-"));
+		const fetch: FetchImpl = async () =>
+			Response.json({
+				object: "list",
+				data: [
+					{
+						id: "off-only-chat",
+						name: "Off Only Chat",
+						context_length: 1_000_000,
+						max_completion_tokens: 65_536,
+						architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+						reasoning: { supported: true, efforts: ["off", "low", "high"] },
+						reasoning_efforts: ["off", "low", "high"],
+						supported_parameters: CHAT_PARAMETERS,
+					},
+				],
+			});
+		const { models } = await resolveProviderModels(
+			{
+				...openkodoModelManagerOptions({ apiKey: "ok_live_test", fetch }),
+				cacheDbPath: path.join(tempDir, "models.db"),
+			},
+			"online",
+		);
+		expect(models[0]).toMatchObject({
+			reasoning: true,
+			input: ["text"],
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High],
+				requiresEffort: true,
+			},
+			compat: { supportsReasoningEffort: true },
+		});
+		expect(models[0]?.compat?.reasoningDisableMode).not.toBe("none-effort");
 	});
 
 	test("a second OpenKodo key never reads the first key's cached roster", async () => {

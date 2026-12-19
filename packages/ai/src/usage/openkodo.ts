@@ -1,6 +1,5 @@
 import { ProviderHttpError } from "../error";
 import type {
-	CredentialRankingStrategy,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -11,7 +10,6 @@ import type {
 import { isRecord } from "../utils";
 import {
 	buildUsageAmount,
-	DAY_MS,
 	HOUR_MS,
 	parseIsoTimestamp,
 	parsePositiveTimestamp,
@@ -271,26 +269,4 @@ export const openkodoUsageProvider: UsageProvider = {
 	fetchUsage: fetchOpenKodoUsage,
 	supports: params => params.provider === OPENKODO_PROVIDER && params.credential.type === "api_key",
 	validatesCredentials: true,
-};
-
-/**
- * Multi-key pools rank by real headroom on the 5h and weekly windows.
- *
- * The monthly window is deliberately display-only, mirroring OpenCode Go: an
- * exhausted monthly allowance can still serve requests when the account's
- * balance fallback is usable, and the usage endpoint does not report that
- * flag — blocking on it would bench a working key until the billing period
- * ends. Hard monthly failures still rotate credentials via usage-limit error
- * classification.
- */
-export const openkodoRankingStrategy: CredentialRankingStrategy = {
-	findWindowLimits: report => ({
-		primary: report.limits.find(limit => limit.id === "rolling-5h"),
-		secondary: report.limits.find(limit => limit.id === "weekly"),
-	}),
-	scopeLimits: report => report.limits.filter(limit => limit.id !== "monthly"),
-	windowDefaults: {
-		primaryMs: 5 * HOUR_MS,
-		secondaryMs: 7 * DAY_MS,
-	},
 };
