@@ -53,6 +53,8 @@ function makeModel<TApi extends Api = "anthropic-messages">(overrides: Partial<M
 	} as ModelSpec<TApi>);
 }
 
+const FREE = { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, pricingStatus: "free" } as const;
+
 /** A Bedrock Converse model: the catalog declares a one-token replay as its refresh. */
 function converseModel(overrides: Partial<ModelSpec<"bedrock-converse-stream">> = {}) {
 	return makeModel<"bedrock-converse-stream">({
@@ -70,12 +72,12 @@ function lifetimeOf(model: Model, options: SimpleStreamOptions | undefined, isOA
 	return tier && promptCacheTtlMs(model, tier);
 }
 
-type UsageTokens = Partial<Pick<Usage, "cacheRead" | "cacheWrite" | "output" | "cttl">>;
+type UsageTokens = Partial<Pick<Usage, "input" | "cacheRead" | "cacheWrite" | "output" | "cttl">>;
 
 /** Usage with the given tokens; `dollars` overrides the billed total. */
 function makeUsage(tokens: UsageTokens, dollars = 0): Usage {
 	const usage: Usage = {
-		input: 1,
+		input: tokens.input ?? 1,
 		output: tokens.output ?? 0,
 		cacheRead: tokens.cacheRead ?? 0,
 		cacheWrite: tokens.cacheWrite ?? 0,
@@ -397,6 +399,17 @@ describe("cache warmer lifecycle", () => {
 		});
 		await advance(SHORT_DELAY_MS, 3);
 		expect(gateway.replays).toHaveLength(0);
+
+		const free = harness();
+		const freeEndpoint = makeModel({ ...FREE, baseUrl: GATEWAY_BASE_URL });
+		start(free, {}, freeEndpoint);
+		free.warmer.onResponse(replyFrom(freeEndpoint, makeMessage(makeUsage({ cacheRead: PROMPT_TOKENS }))));
+		expect(free.warmer.status).toMatchObject({
+			state: "inactive",
+			reason: "provider has no prompt-cache refresh",
+		});
+		await advance(SHORT_DELAY_MS, 3);
+		expect(free.replays).toHaveLength(0);
 	});
 
 	test("stops warming when the response used no prompt cache", async () => {
@@ -406,6 +419,59 @@ describe("cache warmer lifecycle", () => {
 		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "response used no prompt cache" });
 		await advance(SHORT_DELAY_MS, 3);
 		expect(h.replays).toHaveLength(0);
+	});
+
+	test("a free prefix at the reuse floor refreshes once, then waits for another real reply", async () => {
+		const model = makeModel(FREE);
+		const h = harness();
+		start(h, {}, model);
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheRead: 2_048, cacheWrite: 2_048 })));
+		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { action: "warm", expectedSavings: 0 } });
+		await advance(SHORT_DELAY_MS, 3);
+		expect(h.replays).toHaveLength(1);
+		expect(h.warmer.status.state).toBe("inactive");
+
+		start(h, {}, model);
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: 4_096 })));
+		await advance(SHORT_DELAY_MS);
+		expect(h.replays).toHaveLength(2);
+	});
+
+	test("only the confirmed free prefix counts, weighted by the chance of returning from idle", async () => {
+		const model = converseModel(FREE);
+		for (const [tokens, idle, count] of [
+			[4_095, false, 0],
+			[4_096, false, 1],
+			[27_306, true, 0],
+			[27_307, true, 1],
+		] as const) {
+			const h = harness();
+			start(h, {}, model);
+			const usage = makeUsage({ input: PROMPT_TOKENS, cacheRead: tokens });
+			h.warmer.onResponse(replyFrom(model, makeMessage(usage)));
+			if (idle) h.warmer.onAgentSettled();
+			await advance(SHORT_DELAY_MS, 2);
+			expect(h.replays).toHaveLength(count);
+		}
+	});
+
+	test("missing, aborted, mismatched, charged or unpriced replies cannot unlock a free refresh", async () => {
+		const model = makeModel(FREE);
+		const usage = makeUsage({ cacheRead: PROMPT_TOKENS });
+		for (const [requested, reply] of [
+			[model, undefined],
+			[model, makeMessage(usage, "aborted")],
+			[model, { ...makeMessage(usage), model: "another-model" }],
+			[model, makeMessage(makeUsage({ cacheRead: PROMPT_TOKENS }, 0.01))],
+			[model, makeMessage({ ...usage, credits: { committedCost: 1 } })],
+			[makeModel({ cost: FREE.cost }), makeMessage(usage)],
+		] as const) {
+			const h = harness();
+			start(h, {}, requested);
+			if (reply) h.warmer.onResponse(reply);
+			await advance(SHORT_DELAY_MS);
+			expect(h.replays).toHaveLength(0);
+		}
 	});
 
 	test("holds refreshes off while the cache keepalive renews the entry and pre-warms once it stops", async () => {

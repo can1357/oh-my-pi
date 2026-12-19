@@ -46,7 +46,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
@@ -102,6 +102,8 @@ export type PromptCacheTier = "short" | "long";
 const MAX_IDLE_WARMING_AGE_MS = 30 * 60_000;
 /** A refresh or bridge compaction is sent only when it is expected to save at least this many dollars. */
 const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
+/** Explicitly free models get one refresh per real reply, never a chain of zero-cost replays. */
+const MINIMUM_EXPECTED_REUSE_TOKENS = 4_096;
 /**
  * Chance that a real request arrives before the cache entry expires while the
  * agent sits idle. Measured from upstream usage over 5-minute entries;
@@ -297,10 +299,13 @@ export interface CacheWarmingDecision {
 	continuationProbability: number;
 	/** `continuationProbability * missCost - warmCost`. */
 	expectedSavings: number;
-	/** False when the prompt size or the model's prices are unknown. */
+	/** Expected reuse for a confirmed free prefix, in tokens rather than dollars. */
+	expectedReuseTokens?: number;
+	/** Whether the decision has a price or a confirmed free prefix to evaluate. */
 	economicsAvailable: boolean;
 	/**
-	 * The warmer's decision. Idle: "warm" when `expectedSavings` is at least $0.05. Streaming: "warm" while that
+	 * Free: one refresh when the expected reuse clears the token floor. Otherwise, idle: "warm" when
+	 * `expectedSavings` is at least $0.05. Streaming: "warm" while that
 	 * holds and `spentCost + warmCost` stays within the cheaper of `missCost` and `compactCost`; then "compact"
 	 * when compaction saves at least $0.05 over `missCost`, else "stop".
 	 */
@@ -456,6 +461,8 @@ interface TrackedCacheEntry {
 	change: () => PromptCacheChange | undefined;
 	refreshMissed?: boolean;
 	promptTokens?: number;
+	/** Only cache reads and writes reported by the real, unbilled reply, not uncached input. */
+	freeCacheTokens?: number;
 	/** Provider session the request went out under: the keepalive registry's key. */
 	sessionId?: string;
 	/** Provider request id of the response that confirmed the entry: the keepalive record that may hold it. */
@@ -591,6 +598,7 @@ export class CacheWarmer {
 	 * stops paying if prices hold. Undefined while streaming refreshes are free.
 	 */
 	#stopsAt(run: ActiveRun, decision: CacheWarmingDecision): number | undefined {
+		if (decision.expectedReuseTokens !== undefined) return run.nextWarmAt;
 		if (run.phase === "idle") return run.startedAt + MAX_IDLE_WARMING_AGE_MS;
 		if (decision.action !== "warm") return run.nextWarmAt;
 		if (decision.warmCost <= 0) return undefined;
@@ -723,6 +731,22 @@ export class CacheWarmer {
 			if (message.stopReason !== "error" && (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)) {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
+				const { usage } = message;
+				if (
+					message.stopReason !== "aborted" &&
+					message.model === pending.model.id &&
+					usage.cost.total === 0 &&
+					getModelPricingStatus(pending.model) === "free" &&
+					!usage.tokensMissing &&
+					!usage.aiuMissing &&
+					!usage.aiu?.nano &&
+					!usage.premiumRequests &&
+					!usage.credits?.cost &&
+					!usage.credits?.committedCost &&
+					!usage.credits?.acuCost
+				) {
+					pending.freeCacheTokens = usage.cacheRead + usage.cacheWrite;
+				}
 				pending.requestId = message.requestId;
 				this.#publish(pending);
 			} else if (
@@ -1032,7 +1056,9 @@ export class CacheWarmer {
 			// A hit proves the run's entry exists even before its own response
 			// confirmed it, and restarts its lifetime.
 			this.#touch(run, sentAt, message.usage);
-			if (this.#validateRun(run)) this.#schedule(run);
+			if (!this.#validateRun(run)) return;
+			if (run.entry.freeCacheTokens !== undefined) this.#stop("free refresh limit reached");
+			else this.#schedule(run);
 		} finally {
 			this.onRefreshEnd?.({
 				...refresh,
@@ -1167,9 +1193,12 @@ export class CacheWarmer {
 					: cacheHitCost + price(model, { output: this.#expectedReplayOutput(model) });
 		const missCost = Math.max(0, cacheMissCost - cacheHitCost);
 		const continuationProbability = run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1;
-		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
+		const freeTokens = run.entry.freeCacheTokens;
+		const economicsAvailable =
+			freeTokens !== undefined || (promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0));
 		const expectedSavings = continuationProbability * missCost - warmCost;
-		const compactCost = run.phase === "streaming" ? this.#compactCost(run, promptTokens) : undefined;
+		const compactCost =
+			freeTokens === undefined && run.phase === "streaming" ? this.#compactCost(run, promptTokens) : undefined;
 		const deadline = this.#compactDeadline(run);
 		const compactNow = compactCost !== undefined && deadline !== undefined && decisionAt <= deadline;
 		const decision: CacheWarmingDecision = {
@@ -1181,6 +1210,7 @@ export class CacheWarmer {
 			spentCost: run.spent,
 			continuationProbability,
 			expectedSavings,
+			...(freeTokens !== undefined ? { expectedReuseTokens: continuationProbability * freeTokens } : {}),
 			economicsAvailable,
 			action: "stop",
 		};
@@ -1188,9 +1218,11 @@ export class CacheWarmer {
 			? "cache economics unavailable"
 			: method === undefined
 				? "request cannot be refreshed"
-				: expectedSavings < CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS
-					? "expected savings below threshold"
-					: "refresh spend reached the cost of losing the cache";
+				: freeTokens !== undefined
+					? "expected token reuse below threshold"
+					: expectedSavings < CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS
+						? "expected savings below threshold"
+						: "refresh spend reached the cost of losing the cache";
 		decision.action = this.#act(run, decision, compactNow);
 		return { decision, stopReason, compactNow };
 	}
@@ -1203,6 +1235,9 @@ export class CacheWarmer {
 	 */
 	#act(run: ActiveRun, decision: CacheWarmingDecision, compactNow: boolean): CacheWarmingAction {
 		if (!decision.economicsAvailable) return "stop";
+		if (decision.expectedReuseTokens !== undefined) {
+			return decision.method && decision.expectedReuseTokens >= MINIMUM_EXPECTED_REUSE_TOKENS ? "warm" : "stop";
+		}
 		const rentPays =
 			decision.method !== undefined && decision.expectedSavings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS;
 		if (decision.phase === "idle") return rentPays ? "warm" : "stop";
