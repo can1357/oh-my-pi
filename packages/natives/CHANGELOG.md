@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `listProcessesWithEnvPrefixAsync` and `processInfoAsync` scan without blocking JavaScript, and `killProcessFamily` accepts scanned identities to skip reused PIDs ([#22683](https://github.com/can1357/oh-my-pi/pull/22683) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
