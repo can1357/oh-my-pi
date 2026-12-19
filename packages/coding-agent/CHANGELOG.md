@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in `shake` tool the agent can call to drop old tool output, thinking or images from its own context: `compaction.shakeTool.enabled` turns it on, `compaction.shakeTool.minContextPercent` and `compaction.shakeTool.cooldownTurns` limit when it is accepted, and `task.agentShakeToolOverrides` sets all three per agent ([#23057](https://github.com/can1357/oh-my-pi/pull/23057) by [@Samyazz](https://github.com/Samyazz)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed

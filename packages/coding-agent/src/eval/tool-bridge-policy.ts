@@ -18,9 +18,9 @@ export function isEvalBridgeToolCall(origin: object): boolean {
 }
 
 /**
- * Checkpoint/rewind need direct toolResult events to commit session changes;
+ * Checkpoint/rewind/shake need direct toolResult events to commit session changes;
  * yield needs direct loop events to finalize the delegated task.
  */
 export function isEvalBridgeToolCallable(tool: Pick<AgentTool, "name">): boolean {
-	return tool.name !== "checkpoint" && tool.name !== "rewind" && tool.name !== "yield";
+	return tool.name !== "checkpoint" && tool.name !== "rewind" && tool.name !== "yield" && tool.name !== "shake";
 }

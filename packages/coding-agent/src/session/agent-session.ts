@@ -348,6 +348,7 @@ import {
 	proposeDispatchDetails,
 } from "../tools/resolve";
 import { toolCommandDispatches } from "../tools/tool-commands";
+import { shakeToolRequest } from "../tools/shake";
 import { PROPOSE_COMMAND_NAME, REJECT_COMMAND_NAME } from "../tools/details/resolve";
 import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
@@ -3780,6 +3781,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (details.some(detail => isRecord(detail) && detail.requested === true)) return true;
 				}
 				return false;
+			},
+			takeAgentShakeRequests: context => {
+				const modes = new Set<ShakeMode>();
+				for (const toolResult of context?.toolResults ?? []) {
+					const mode = shakeToolRequest(toolResult);
+					if (mode) modes.add(mode);
+				}
+				return [...modes];
 			},
 			queueExperimentalContextNotesReminder: prompt => {
 				if (this.#isDisposed) return;

@@ -1137,8 +1137,9 @@ it("eval resolves nothing for disabled, ambiguous, or direct-result-only tools",
 		{ ...makeFakeTool("second"), customWireName: "shared" },
 		{ ...makeFakeTool("checkpoint"), customWireName: "savepoint" },
 		{ ...makeFakeTool("rewind"), customWireName: "restorepoint" },
+		makeFakeTool("shake"),
 	]);
-	await session!.setActiveToolsByName(["read", "first", "second", "checkpoint", "rewind"]);
+	await session!.setActiveToolsByName(["read", "first", "second", "checkpoint", "rewind", "shake"]);
 
 	for (const name of ["edit", "apply_patch", "shared"]) expect(session!.getToolForEvalBridge(name)).toBeUndefined();
 	expect(session!.getEvalBridgeToolNames()).toEqual(["first", "read", "second"]);

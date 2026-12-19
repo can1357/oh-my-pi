@@ -581,6 +581,8 @@ export interface SessionMaintenanceHost {
 	nonMessageTokenSource(): NonMessageTokenSource;
 	hasExperimentalContextRolloverTools(): boolean;
 	takeExperimentalContextRolloverRequest(context: AgentTurnEndContext | undefined): boolean;
+	/** Distinct shake modes the successful `shake` tool calls of this turn requested, in call order. */
+	takeAgentShakeRequests(context: AgentTurnEndContext | undefined): ShakeMode[];
 	queueExperimentalContextNotesReminder(prompt: string): void;
 	memoryBackendSession(): MemoryBackendOperationContext["session"];
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
@@ -1592,6 +1594,38 @@ export class SessionMaintenance {
 			}
 			return false;
 		}
+	}
+
+	/**
+	 * Run the shakes the agent requested with the `shake` tool this turn; returns whether history changed.
+	 * The tool already acknowledged them, so they run whatever the Auto-Compact and mid-turn toggles say.
+	 * Elide uses the automatic preset on tool results only: content the model can be steered by (tool
+	 * output) can never rewrite user or developer messages.
+	 */
+	async #runAgentShakes(
+		activeMessages: AgentMessage[],
+		signal: AbortSignal | undefined,
+		context: AgentTurnEndContext | undefined,
+	): Promise<boolean> {
+		const modes = this.#host.takeAgentShakeRequests(context);
+		if (modes.length === 0 || !(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return false;
+		let changed = false;
+		for (const mode of modes) {
+			try {
+				const result = await this.#host.shake(mode, {
+					config: DEFAULT_SHAKE_CONFIG,
+					requireArtifact: true,
+					toolResultsOnly: true,
+					signal,
+				});
+				if (countShakenItems(result) > 0) changed = true;
+			} catch (error) {
+				if (error instanceof CompactionCancelledError) break;
+				this.#host.emitNotice("warning", `Agent shake failed: ${toError(error).message}`, "compaction");
+			}
+		}
+		if (changed) this.#replaceActiveMessages(activeMessages);
+		return changed;
 	}
 
 	/** Concatenate original regions into the persisted shake artifact body. */
@@ -3880,19 +3914,21 @@ export class SessionMaintenance {
 		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
 
 		const ready = this.#readyCompaction;
+		let readyApplied = false;
 		if (ready && context) {
 			try {
-				if (
+				readyApplied =
 					(await this.#host.persistTurnMessagesForMidRunCompaction(context)) &&
 					!signal?.aborted &&
-					(await ready.apply(activeMessages))
-				) {
-					return;
-				}
+					(await ready.apply(activeMessages));
 			} catch (error) {
 				ready.fail(error);
 			}
 		}
+		// The `shake` tool already told the model its shake is scheduled, so it runs before every return below,
+		// including a turn that ends in the same batch.
+		const agentShakeRan = await this.#runAgentShakes(activeMessages, signal, context);
+		if (readyApplied) return;
 		// A user submission queued behind this turn goes out next, from a stop boundary too, so it gets what a typed
 		// prompt gets before its request: the pass its composer chip previews, then the threshold check.
 		const submission = this.#queuedSubmissionQuery(context);
@@ -3960,8 +3996,8 @@ export class SessionMaintenance {
 		// persistence; rewrites and dead-end cut-point rechecks do. Awaiting it on every tool turn lets
 		// a slow message_end listener leave the TUI "generating" with no provider
 		// request or tool running.
-		// A cold pass just rewrote the history this reply was billed for, so only the stored estimate measures it.
-		const billedContextTokens = coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage);
+		// A cold pass or agent shake just rewrote the history this reply was billed for, so only the stored estimate measures it.
+		const billedContextTokens = coldPassRan || agentShakeRan ? 0 : calculateContextTokens(lastAssistant.usage);
 		const storedContextTokens = this.#estimateStoredContextTokens();
 		const contextTokens = compactionContextTokens(billedContextTokens, storedContextTokens);
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever

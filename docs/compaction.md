@@ -229,6 +229,8 @@ Threshold, incomplete-output, and overflow recovery advance to the next configur
 
 Manual and automatic shakes append edits to the current branch. Future model requests replay those edits, including after a restart. The transcript keeps the original messages and shows a compaction divider; a fork from before the divider keeps its original context. This is context reduction, not deletion from the session file.
 
+With `compaction.shakeTool.enabled`, the model gets a [`shake`](tools/shake.md) tool and can request a reduction itself. The request runs at the next tool-loop boundary with the automatic elide preset limited to tool results, subject to a minimum context usage and a cooldown in model requests; `task.agentShakeToolOverrides` sets both per agent.
+
 `/shake thinking` excludes reasoning blocks and hidden notes that quote interrupted reasoning from the model context. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
 
 ### Snapcompact method

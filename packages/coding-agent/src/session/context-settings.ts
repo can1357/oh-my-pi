@@ -3,6 +3,7 @@ import {
 	validateModelCompactionThresholds,
 } from "../config/compaction-threshold";
 import { combine, register, type SettingValueOf } from "../config/registry";
+import { checkShakeToolField } from "../config/shake-tool";
 import {
 	COMPACTION_METHOD_CHOICES,
 	DEFAULT_COMPACTION_METHOD_ORDER,
@@ -462,6 +463,66 @@ export const cfgCompactionSpotlightTargetTokens = register({
 			{ value: "96000", label: "96K tokens" },
 			{ value: "128000", label: "128K tokens" },
 		],
+	},
+});
+
+export const cfgCompactionShakeToolEnabled = register({
+	id: "compaction.shakeTool.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Agent Shake Tool",
+		description:
+			"Give the agent a `shake` tool that drops old tool output (to recoverable local:// artifacts), thinking or images before its next request; per-agent entries in task.agentShakeToolOverrides",
+	},
+});
+
+export const cfgCompactionShakeToolMinContextPercent = register({
+	id: "compaction.shakeTool.minContextPercent",
+	type: "number",
+	default: 50,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Agent Shake Minimum Context",
+		description: "The shake tool refuses while context usage is below this percent of the window (0 = always)",
+		condition: "shakeToolEnabled",
+		options: [
+			{ value: "0", label: "Always" },
+			{ value: "25", label: "25%" },
+			{ value: "50", label: "50%" },
+			{ value: "60", label: "60%" },
+			{ value: "70", label: "70%" },
+			{ value: "80", label: "80%" },
+		],
+	},
+	validate: raw => {
+		if (raw !== undefined) checkShakeToolField("compaction.shakeTool.minContextPercent", "minContextPercent", raw);
+	},
+});
+
+export const cfgCompactionShakeToolCooldownTurns = register({
+	id: "compaction.shakeTool.cooldownTurns",
+	type: "number",
+	default: 10,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Agent Shake Cooldown",
+		description: "Model requests that must pass after an agent shake before the tool accepts another (0 = none)",
+		condition: "shakeToolEnabled",
+		options: [
+			{ value: "0", label: "None" },
+			{ value: "5", label: "5 requests" },
+			{ value: "10", label: "10 requests" },
+			{ value: "20", label: "20 requests" },
+			{ value: "50", label: "50 requests" },
+		],
+	},
+	validate: raw => {
+		if (raw !== undefined) checkShakeToolField("compaction.shakeTool.cooldownTurns", "cooldownTurns", raw);
 	},
 });
 
