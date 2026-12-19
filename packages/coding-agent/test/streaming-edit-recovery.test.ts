@@ -21,6 +21,7 @@ function createHarness() {
 		promptSequence: 0,
 		promptGeneration: 0,
 		disposed: false,
+		refused: false,
 	};
 	const aborts: unknown[] = [];
 	const appended: Record<string, unknown>[] = [];
@@ -56,7 +57,7 @@ function createHarness() {
 		schedulePostPromptTask(task) {
 			tasks.push(task);
 		},
-		latestRunRefused: () => false,
+		latestRunRefused: () => state.refused,
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
 }
@@ -99,6 +100,18 @@ describe("streaming edit recovery", () => {
 		state[key]++;
 		await runRecoveryTask(tasks[0]);
 		expect(appended).toEqual([]);
+		expect(continueCount()).toBe(0);
+	});
+
+	// Failure mode: the run the failed edit belonged to ends on a refusal its admission accepted, and the recovery still
+	// appends its notice and continues the agent: a hidden model call after the refused turn.
+	test("drops recovery when the run ends refused", async () => {
+		const { guard, state, tasks, appended, persisted, continueCount } = createHarness();
+		guard.maybeAbort(failure);
+		state.refused = true;
+		await runRecoveryTask(tasks[0]);
+		expect(appended).toEqual([]);
+		expect(persisted).toEqual([]);
 		expect(continueCount()).toBe(0);
 	});
 

@@ -1328,4 +1328,120 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			content: [{ type: "text", text: "ok" }],
 		});
 	});
+
+	const NEXT_TURN = "Next-turn context from an extension";
+	const nextTurnMessage = { customType: "next-turn-context", content: NEXT_TURN, display: false };
+
+	// Failure mode: a hidden next-turn message the agent or an extension queued while the run streamed starts a hidden
+	// turn after that run was refused; it must wait for the next explicit request, which still takes it.
+	it.each<{ name: string; send: (s: AgentSession) => unknown }>([
+		{
+			name: "sendCustomMessage with origin inside",
+			send: s =>
+				s.sendCustomMessage(nextTurnMessage, { deliverAs: "nextTurn", triggerTurn: true, origin: "inside" }),
+		},
+		{
+			name: "queueDeferredMessage",
+			send: s =>
+				s.queueDeferredMessage({ role: "custom", ...nextTurnMessage, attribution: "agent", timestamp: Date.now() }),
+		},
+	])("holds a next-turn turn queued by $name while the refused run streamed", async ({ send }) => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent, calls } = scriptedAgent(
+			[toolCallTurn([call("call_edit", "mock_edit")]), refusedTurn, recorded(contexts, finish())],
+			{ tools: [makeTool("mock_edit", "edit applied", () => live.session && send(live.session))] },
+		);
+		const s = start({ agent });
+		live.session = s;
+
+		await run(s, "Edit the file");
+
+		expect(calls.count).toBe(2);
+		await run(s, "Next request");
+		expect(calls.count).toBe(3);
+		expect(mentions(contexts[0]?.messages, NEXT_TURN)).toBe(true);
+	});
+
+	// Failure mode: holding next-turn turns after a refusal also holds one an outside caller (a person, relayed by an
+	// extension) asked for while the run streamed; that is outside input and starts its turn as a fresh run.
+	it("starts a next-turn turn an outside caller asked for while the refused run streamed", async () => {
+		const contexts: Context[] = [];
+		const live: { session?: AgentSession } = {};
+		const { agent, calls } = scriptedAgent(
+			[toolCallTurn([call("call_edit", "mock_edit")]), refusedTurn, recorded(contexts, finish())],
+			{
+				tools: [
+					makeTool("mock_edit", "edit applied", () =>
+						live.session?.sendCustomMessage(nextTurnMessage, {
+							deliverAs: "nextTurn",
+							triggerTurn: true,
+							origin: "outside",
+						}),
+					),
+				],
+			},
+		);
+		const s = start({ agent });
+		live.session = s;
+
+		await run(s, "Edit the file");
+
+		expect(calls.count).toBe(3);
+		expect(mentions(contexts[0]?.messages, NEXT_TURN)).toBe(true);
+	});
+
+	// Failure mode: the refusal check also holds a next-turn message an outside caller sends to the idle session after
+	// the refusal; that call starts its turn directly, as a new request.
+	it("starts a turn for a next-turn message sent with origin outside after the refusal", async () => {
+		const contexts: Context[] = [];
+		const { agent, calls } = scriptedAgent([refusedTurn, recorded(contexts, finish())]);
+		const s = start({ agent });
+
+		await run(s, "First request");
+		await s.sendCustomMessage(nextTurnMessage, { deliverAs: "nextTurn", triggerTurn: true, origin: "outside" });
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(2);
+		expect(mentions(contexts[0]?.messages, NEXT_TURN)).toBe(true);
+	});
+
+	// Failure mode: with queue drains paused when the run is refused (a mode exit's teardown), nothing withholds TTSR's
+	// notice, so the turn that starts once drains resume carries it alongside the IRC message that arrived meanwhile.
+	it("keeps TTSR's notice out of the turn an IRC message starts once paused queue drains resume", async () => {
+		const contexts: Context[] = [];
+		const edit = call("call_edit", "mock_edit");
+		const { agent, calls } = scriptedAgent(
+			[
+				stream => {
+					const partial = assistant([{ type: "text", text: UNWRAP }, edit], "toolUse");
+					stream.push({ type: "start", partial });
+					stream.push({ type: "text_delta", contentIndex: 0, delta: UNWRAP, partial });
+					stream.push({ type: "toolcall_start", contentIndex: 1, partial });
+					stream.push({ type: "toolcall_end", contentIndex: 1, toolCall: edit, partial });
+					stream.push({ type: "done", reason: "toolUse", message: partial });
+				},
+				refusedTurn,
+				recorded(contexts, finish()),
+			],
+			{ tools: [makeTool("mock_edit", "edit applied")] },
+		);
+		const s = start({ agent, ttsrManager: ttsr(testRule, { interruptMode: "never" }) });
+		const teardown = Promise.withResolvers<void>();
+		const paused = s.withQueueDrainPaused(() => teardown.promise);
+
+		await run(s, "Write some Rust code");
+		await s.deliverIrcMessage({ id: "paused-wake", from: "peer", to: "main", body: "Peer message.", ts: Date.now() });
+		await s.waitForIdle();
+		expect(calls.count).toBe(2);
+
+		teardown.resolve();
+		await paused;
+		await s.waitForIdle();
+
+		expect(calls.count).toBe(3);
+		expect(mentions(contexts[0]?.messages, "Peer message.")).toBe(true);
+		expect(mentions(contexts[0]?.messages, NOTICE)).toBe(false);
+		expect(agent.peekFollowUpQueue().filter(isTtsrInjection)).toHaveLength(1);
+	});
 });

@@ -900,9 +900,9 @@ type PostPromptSkipReason = "aborted" | "stale-generation" | "refused";
 
 /**
  * How a post-prompt task meets the accepted refusal of the run that ended last. Unset, the task is an automatic
- * continuation and does not run. `"queued"` delivers queued user input only. `"outside"` (an IRC message or a job's result
- * that arrived after the refusal) runs without the input the agent or an extension queued itself. `"explicit"` (an
- * explicit host request) runs.
+ * continuation and does not run. `"queued"` delivers queued user input only. `"outside"` (outside input: an IRC message or
+ * a job's result that arrived after the refusal, or a next turn an outside caller asked for) runs without the input the
+ * agent or an extension queued itself. `"explicit"` (an explicit host request) runs.
  */
 type AfterRefusal = "queued" | "outside" | "explicit";
 
@@ -1366,6 +1366,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	/** Next-turn messages an outside caller sent: they still start their turn after the run they waited for was refused. */
+	readonly #outsideNextTurnMessages = new WeakSet<CustomMessage>();
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
 	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
@@ -12797,8 +12799,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return delivered;
 	}
 
-	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean): void {
+	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean, outside = false): void {
 		this.#pushPendingNextTurnMessage(message);
+		if (outside) this.#outsideNextTurnMessages.add(message);
 		if (!triggerTurn) return;
 		const generation = this.#promptGeneration;
 		if (this.#scheduledHiddenNextTurnGeneration === generation) {
@@ -12813,6 +12816,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#pendingNextTurnMessages.length === 0) {
 					return;
 				}
+				// A turn asked for while a run streams starts once that run ends. After a refused run only a message an
+				// outside caller sent starts it; the rest waits for the next explicit prompt, which takes it along.
+				await this.agent.waitForIdle();
+				const outside = this.#pendingNextTurnMessages.some(pending => this.#outsideNextTurnMessages.has(pending));
+				if (this.#refusalHolds(outside ? "outside" : undefined)) return;
 				try {
 					await this.#promptQueuedHiddenNextTurnMessages();
 				} catch {
@@ -12821,6 +12829,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			{
 				generation,
+				// The task decides once the run it waits for has ended.
+				afterRefusal: "explicit",
 				onSkip: () => {
 					if (this.#scheduledHiddenNextTurnGeneration === generation) {
 						this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -13212,7 +13222,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// from another prompt's setup claims nothing (that prompt decides).
 			outcome.sessionClaimed = this.agent.state.isStreaming;
 			if (options?.deliverAs === "nextTurn") {
-				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
+				this.#queueHiddenNextTurnMessage(
+					normalizedAppMessage,
+					options?.triggerTurn ?? false,
+					options?.origin === "outside",
+				);
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
